@@ -27,7 +27,7 @@ jobs:
           gradle :app:testDebugUnitTest --stacktrace > /tmp/gradle.log 2>&1
           code=$?
           tail -100 /tmp/gradle.log
-          grep -E '^e: |error:|FAILED|What went wrong' -A3 /tmp/gradle.log | head -60 | while IFS= read -r line; do echo "::error::$line"; done
+          grep -E '^e: |error:|FAILED|What went wrong' /tmp/gradle.log | head -80 | while IFS= read -r line; do echo "::error::$line"; done
           exit $code
       - name: Build APKs
         run: gradle :app:assembleDebug :app:assembleRelease --stacktrace

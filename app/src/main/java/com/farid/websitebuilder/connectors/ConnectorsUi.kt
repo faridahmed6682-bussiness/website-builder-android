@@ -8,7 +8,6 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
-import android.os.IBinder
 import android.text.InputType
 import android.view.Gravity
 import android.view.LayoutInflater
@@ -380,7 +379,6 @@ object ConnectorOAuth {
 
         val intent = Intent(Intent.ACTION_VIEW, uri).apply {
             // Request a Custom Tab (see class doc); harmless if unsupported.
-            putExtra("android.support.customtabs.extra.SESSION", null as IBinder?)
             putExtra("android.support.customtabs.extra.TITLE_VISIBILITY", 1)
         }
         try {
