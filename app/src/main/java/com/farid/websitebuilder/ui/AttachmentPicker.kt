@@ -14,6 +14,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
@@ -110,7 +111,7 @@ class AttachmentPicker(
             return
         }
         if (pending.size >= MAX_ATTACHMENTS) {
-            onToast("একবারে সর্বোচ্চ $MAX_ATTACHMENTSটি ফাইল যোগ করা যায়।")
+            onToast("একবারে সর্বোচ্চ ${MAX_ATTACHMENTS}টি ফাইল যোগ করা যায়।")
             return
         }
         AlertDialog.Builder(activity)
@@ -119,7 +120,7 @@ class AttachmentPicker(
                 try {
                     if (which == 0) {
                         photoLauncher.launch(
-                            ActivityResultContracts.PickVisualMediaRequest(
+                            PickVisualMediaRequest(
                                 ActivityResultContracts.PickVisualMedia.ImageOnly,
                             ),
                         )
@@ -200,7 +201,7 @@ class AttachmentPicker(
                     if (item == null) {
                         skipped++
                         if (firstError == null) {
-                            firstError = "একবারে সর্বোচ্চ $MAX_ATTACHMENTSটি ফাইল, " +
+                            firstError = "একবারে সর্বোচ্চ ${MAX_ATTACHMENTS}টি ফাইল, " +
                                 "মোট ${formatSize(MAX_TOTAL_BYTES)} পর্যন্ত যোগ করা যায়।"
                         }
                     } else {
@@ -219,7 +220,7 @@ class AttachmentPicker(
             if (skipped > 0 && firstError != null) {
                 onToast(
                     if (skipped == 1) firstError!!
-                    else "$firstError ($skippedটি ফাইল বাদ গেছে)"
+                    else "$firstError (${skipped}টি ফাইল বাদ গেছে)"
                 )
             }
         }
