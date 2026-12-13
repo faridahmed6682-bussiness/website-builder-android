@@ -63,7 +63,7 @@ jobs:
           gradle :app:testDebugUnitTest --stacktrace > /tmp/gradle.log 2>&1
           code=$?
           tail -100 /tmp/gradle.log
-          grep -E '^e: |error:|FAILED|What went wrong' /tmp/gradle.log | head -80 | while IFS= read -r line; do echo "::error::$line"; done
+          grep -E '^e: |error:|FAILED|What went wrong|AAPT|attribute|not found' /tmp/gradle.log | head -80 | while IFS= read -r line; do echo "::error::$line"; done
           for f in app/build/test-results/testDebugUnitTest/*.xml; do [ -f "$f" ] && grep -o '<failure message="[^"]*"' "$f" | head -20 | while IFS= read -r line; do echo "::error::$line"; done; done
           exit $code
       - name: Build APKs
@@ -107,6 +107,16 @@ jobs:
             dist/website-builder-debug.apk
             dist/website-builder-release.apk
             dist/SHA256SUMS.txt
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            /tmp/gradle.log
+            /tmp/gradle-build.log
+            app/build/test-results/testDebugUnitTest/*.xml
+          if-no-files-found: ignore
       - name: Remove decoded keystore
         if: always()
         run: rm -rf "$RUNNER_TEMP/signing"
