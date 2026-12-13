@@ -1,0 +1,447 @@
+package com.farid.websitebuilder.keys
+
+import android.app.AlertDialog
+import android.content.Context
+import android.os.Bundle
+import android.text.InputType
+import android.view.Gravity
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Spinner
+import android.widget.TextView
+import android.widget.Toast
+import androidx.fragment.app.DialogFragment
+import androidx.fragment.app.Fragment
+import androidx.fragment.app.FragmentManager
+import androidx.lifecycle.lifecycleScope
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+
+/**
+ * Keys screen (slice S3): Bengali fragment/dialog UI, built in code so
+ * this slice needs no layout resources.
+ *
+ * Add (bulk paste, provider auto-detected by prefix), list masked,
+ * delete with confirmation, re-enable, and test a key against the
+ * provider's models endpoint. The full key is never displayed, never
+ * logged, and the paste box is cleared as soon as keys are added.
+ * Error text shown to the user is generated here from the HTTP status
+ * only — provider response bodies are never read or shown, so a body
+ * echoing the key can never leak onto the screen.
+ */
+object KeysUi {
+    fun newFragment(): Fragment = KeysFragment()
+
+    fun showDialog(fragmentManager: FragmentManager) {
+        KeysDialogFragment().show(fragmentManager, "wba_keys")
+    }
+}
+
+class KeysFragment : Fragment() {
+    override fun onCreateView(
+        inflater: LayoutInflater,
+        container: ViewGroup?,
+        savedInstanceState: Bundle?,
+    ): View = KeysPanel(requireContext(), lifecycleScope).root
+}
+
+class KeysDialogFragment : DialogFragment() {
+    override fun onCreateView(
+        inflater: LayoutInflater,
+        container: ViewGroup?,
+        savedInstanceState: Bundle?,
+    ): View = KeysPanel(requireContext(), lifecycleScope).root
+
+    override fun onStart() {
+        super.onStart()
+        dialog?.window?.setLayout(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+    }
+}
+
+/**
+ * Live key test against the provider's models endpoint (findings R8):
+ * Gemini `GET /v1beta/models` with the `x-goog-api-key` header (never
+ * `?key=` in the URL), Groq/OpenRouter `GET …/models` with Bearer.
+ * Custom keys have no known endpoint, so they cannot be tested here.
+ * Returns the HTTP status, or 0 on network failure. The key value is
+ * used only as a header and is never logged.
+ */
+internal object KeyTester {
+    private val client: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+
+    /** True when this provider has a testable models endpoint. */
+    fun canTest(provider: KeyProvider): Boolean = provider != KeyProvider.CUSTOM
+
+    suspend fun test(provider: KeyProvider, value: String): Int =
+        withContext(Dispatchers.IO) {
+            val request = when (provider) {
+                KeyProvider.GEMINI -> Request.Builder()
+                    .url(
+                        "https://generativelanguage.googleapis.com" +
+                            "/v1beta/models?pageSize=1"
+                    )
+                    .header("x-goog-api-key", value)
+                    .build()
+                KeyProvider.GROQ -> Request.Builder()
+                    .url("https://api.groq.com/openai/v1/models")
+                    .header("Authorization", "Bearer $value")
+                    .build()
+                KeyProvider.OPENROUTER -> Request.Builder()
+                    .url("https://openrouter.ai/api/v1/models")
+                    .header("Authorization", "Bearer $value")
+                    .header("X-Title", "Website Builder")
+                    .build()
+                KeyProvider.CUSTOM -> return@withContext -1
+            }
+            try {
+                client.newCall(request).execute().use { it.code }
+            } catch (e: IOException) {
+                0
+            }
+        }
+}
+
+private class KeysPanel(
+    context: Context,
+    private val scope: CoroutineScope,
+) {
+    private val appContext: Context = context.applicationContext
+    private val store = KeyStore(appContext)
+    private val pool = KeyPool(appContext, store)
+
+    private val statusText: TextView
+    private val listContainer: LinearLayout
+    private val bulkInput: EditText
+    private val groupInput: EditText
+    private val providerSpinner: Spinner
+
+    val root: View
+
+    init {
+        val pad = dp(16)
+        val column = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
+        }
+
+        column.addView(text(context, "API কী", 20f, bold = true))
+        column.addView(
+            text(
+                context,
+                "কীগুলো শুধু এই ফোনেই এনক্রিপ্ট করে রাখা হয়। " +
+                    "পুরো কী কখনো দেখানো হয় না — শুধু প্রথম ৪ অক্ষর দেখা যায়।",
+                14f,
+            )
+        )
+
+        bulkInput = EditText(context).apply {
+            hint = "কী পেস্ট করুন — এক লাইনে একটা করে\n" +
+                "Gemini (AIza… / AQ.…), Groq (gsk_…), OpenRouter (sk-or-…) " +
+                "নিজে নিজে চেনা হবে"
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            minLines = 3
+            gravity = Gravity.TOP or Gravity.START
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        column.addView(bulkInput, matchWrap(topMargin = dp(12)))
+
+        groupInput = EditText(context).apply {
+            hint = "Gmail / গ্রুপের নাম (ঐচ্ছিক) — যেমন: gmail1"
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        column.addView(groupInput, matchWrap(topMargin = dp(8)))
+
+        providerSpinner = Spinner(context).apply {
+            adapter = ArrayAdapter(
+                context,
+                android.R.layout.simple_spinner_dropdown_item,
+                listOf(
+                    "Provider: অটো (prefix দেখে চিনবে)",
+                    "Provider: Gemini",
+                    "Provider: Groq",
+                    "Provider: OpenRouter",
+                    "Provider: Custom",
+                ),
+            )
+        }
+        column.addView(providerSpinner, matchWrap(topMargin = dp(8)))
+
+        val addButton = Button(context).apply {
+            text = "কী যোগ করুন"
+            setOnClickListener { onAddClicked() }
+        }
+        column.addView(addButton, matchWrap(topMargin = dp(8)))
+
+        column.addView(
+            text(
+                context,
+                "খেয়াল রাখুন: Groq আর OpenRouter-এ বেশি কী মানেই বেশি quota নয় — " +
+                    "ওদের দৈনিক লিমিট সব কী মিলিয়ে একটাই। Gemini-তে আলাদা " +
+                    "project/Gmail-এর কী আলাদা quota পায়, তাই গ্রুপের নাম দিলে ভালো।",
+                12f,
+            ),
+            matchWrap(topMargin = dp(8)),
+        )
+
+        statusText = text(context, "", 14f)
+        column.addView(statusText, matchWrap(topMargin = dp(12)))
+
+        column.addView(
+            text(context, "রাখা কীগুলো", 16f, bold = true),
+            matchWrap(topMargin = dp(16)),
+        )
+        listContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        column.addView(listContainer, matchWrap())
+
+        root = ScrollView(context).apply { addView(column) }
+        refresh()
+    }
+
+    private fun onAddClicked() {
+        val pasted = bulkInput.text.toString()
+        if (pasted.isBlank()) {
+            showStatus("আগে কী পেস্ট করুন।")
+            return
+        }
+        val defaultProvider = when (providerSpinner.selectedItemPosition) {
+            1 -> KeyProvider.GEMINI
+            2 -> KeyProvider.GROQ
+            3 -> KeyProvider.OPENROUTER
+            4 -> KeyProvider.CUSTOM
+            else -> null
+        }
+        val result = store.addBulk(
+            text = pasted,
+            defaultProvider = defaultProvider,
+            group = groupInput.text.toString(),
+        )
+        // Clear the paste box immediately: full keys should not stay
+        // on screen after adding.
+        bulkInput.text.clear()
+
+        val parts = mutableListOf<String>()
+        if (result.added > 0) parts += "যোগ হয়েছে ${result.added}টি"
+        if (result.exists > 0) parts += "আগে থেকেই ছিল ${result.exists}টি"
+        if (result.unrecognized > 0) {
+            parts += "চেনা যায়নি ${result.unrecognized}টি " +
+                "(provider বেছে দিয়ে আবার চেষ্টা করুন)"
+        }
+        if (result.invalid > 0) parts += "ভুল/অসম্পূর্ণ ${result.invalid}টি"
+        showStatus(
+            if (parts.isEmpty()) "কিছু যোগ হয়নি।" else parts.joinToString(" • ")
+        )
+        refresh()
+    }
+
+    private fun refresh() {
+        val context = listContainer.context
+        listContainer.removeAllViews()
+        val statuses = pool.statuses()
+        if (statuses.isEmpty()) {
+            listContainer.addView(
+                text(context, "এখনো কোনো কী রাখা হয়নি। উপরে পেস্ট করে যোগ করুন।", 14f),
+                matchWrap(topMargin = dp(8)),
+            )
+            return
+        }
+        val now = System.currentTimeMillis()
+        for (status in statuses) {
+            listContainer.addView(keyRow(context, status, now), matchWrap(topMargin = dp(12)))
+        }
+    }
+
+    private fun keyRow(context: Context, status: KeyStatus, nowMs: Long): View {
+        val key = status.key
+        val row = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+
+        val title = buildString {
+            append(key.provider.displayName)
+            append("  ")
+            append(key.masked)
+            if (key.group.isNotBlank()) append("  •  গ্রুপ: ").append(key.group)
+            if (key.label.isNotBlank()) append("  •  ").append(key.label)
+        }
+        row.addView(text(context, title, 15f, bold = true))
+        row.addView(text(context, statusLine(status, nowMs), 13f))
+
+        val buttons = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val testButton = Button(context).apply {
+            text = "টেস্ট করুন"
+            setOnClickListener { onTestClicked(status, this) }
+        }
+        buttons.addView(testButton, wrapWrap())
+        if (key.disabled) {
+            val enableButton = Button(context).apply {
+                text = "চালু করুন"
+                setOnClickListener {
+                    pool.reEnable(key.id)
+                    showStatus("${key.provider.displayName} ${key.masked} আবার চালু করা হলো।")
+                    refresh()
+                }
+            }
+            buttons.addView(enableButton, wrapWrap())
+        }
+        val deleteButton = Button(context).apply {
+            text = "মুছুন"
+            setOnClickListener { onDeleteClicked(status) }
+        }
+        buttons.addView(deleteButton, wrapWrap())
+        row.addView(buttons, matchWrap(topMargin = dp(4)))
+        return row
+    }
+
+    private fun statusLine(status: KeyStatus, nowMs: Long): String {
+        val state = when {
+            status.key.disabled -> "অবস্থা: বন্ধ (ভুল কী অথবা নিজে বন্ধ করেছেন)"
+            status.isParked(nowMs) -> {
+                val until = SimpleDateFormat("HH:mm", Locale.getDefault())
+                    .format(Date(status.cooldownUntilMs))
+                val kind = when (status.limitKind) {
+                    KeyLimitKind.RPD -> "দৈনিক লিমিট শেষ"
+                    KeyLimitKind.RPM -> "মিনিটের লিমিট"
+                    else -> "সাময়িক সমস্যা"
+                }
+                "অবস্থা: অপেক্ষায় ($kind, $until পর্যন্ত)"
+            }
+            else -> "অবস্থা: সক্রিয়"
+        }
+        return "$state  •  আজ ব্যবহার: ${status.usesToday} বার"
+    }
+
+    private fun onTestClicked(status: KeyStatus, button: Button) {
+        val key = status.key
+        if (!KeyTester.canTest(key.provider)) {
+            showStatus("Custom কী-র টেস্টের ঠিকানা জানা নেই, তাই টেস্ট করা যাবে না।")
+            return
+        }
+        val value = store.keyValue(key.id)
+        if (value == null) {
+            showStatus("কীটি পাওয়া যাচ্ছে না। তালিকা আবার খুলুন।")
+            refresh()
+            return
+        }
+        button.isEnabled = false
+        button.text = "টেস্ট হচ্ছে…"
+        scope.launch {
+            val code = KeyTester.test(key.provider, value)
+            when {
+                code in 200..299 -> {
+                    pool.recordTestSuccess(key.id)
+                    showStatus("✅ ${key.provider.displayName} ${key.masked} — কী ঠিক আছে।")
+                }
+                code == 401 -> {
+                    pool.recordFailure(key.id, code)
+                    showStatus(
+                        "❌ ${key.provider.displayName} ${key.masked} — " +
+                            "কীটি গ্রহণ করা হয়নি (HTTP 401), বন্ধ করে দেওয়া হলো।"
+                    )
+                }
+                code == 403 -> {
+                    pool.recordFailure(key.id, code)
+                    showStatus(
+                        "❌ ${key.provider.displayName} ${key.masked} — " +
+                            "অনুমতি মেলেনি (HTTP 403), কিছুক্ষণ অপেক্ষায় রাখা হলো।"
+                    )
+                }
+                code == 429 -> {
+                    pool.recordFailure(key.id, code)
+                    showStatus(
+                        "⚠️ ${key.provider.displayName} ${key.masked} — " +
+                            "কী ঠিক থাকতে পারে, কিন্তু এখন লিমিটে আটকে আছে (HTTP 429)।"
+                    )
+                }
+                code == 0 -> {
+                    showStatus("ইন্টারনেটে পৌঁছানো যাচ্ছে না। সংযোগ দেখে আবার টেস্ট করুন।")
+                }
+                else -> {
+                    pool.recordFailure(key.id, code)
+                    showStatus(
+                        "⚠️ ${key.provider.displayName} ${key.masked} — " +
+                            "টেস্টে সমস্যা হয়েছে (HTTP $code)।"
+                    )
+                }
+            }
+            refresh()
+        }
+    }
+
+    private fun onDeleteClicked(status: KeyStatus) {
+        val key = status.key
+        AlertDialog.Builder(listContainer.context)
+            .setTitle("কী মুছবেন?")
+            .setMessage(
+                "${key.provider.displayName} ${key.masked} মুছে ফেলা হবে। " +
+                    "এটা ফেরত আনা যাবে না।"
+            )
+            .setPositiveButton("মুছুন") { _, _ ->
+                store.delete(key.id)
+                pool.forget(key.id)
+                showStatus("${key.provider.displayName} ${key.masked} মুছে ফেলা হলো।")
+                refresh()
+            }
+            .setNegativeButton("না", null)
+            .show()
+    }
+
+    private fun showStatus(message: String) {
+        statusText.text = message
+        Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun text(
+        context: Context,
+        value: String,
+        sizeSp: Float,
+        bold: Boolean = false,
+    ): TextView = TextView(context).apply {
+        text = value
+        textSize = sizeSp
+        if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+    }
+
+    private fun dp(value: Int): Int =
+        (value * appContext.resources.displayMetrics.density).toInt()
+
+    private fun matchWrap(topMargin: Int = 0): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { this.topMargin = topMargin }
+
+    private fun wrapWrap(): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+}

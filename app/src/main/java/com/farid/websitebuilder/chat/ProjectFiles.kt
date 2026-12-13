@@ -1,0 +1,394 @@
+package com.farid.websitebuilder.chat
+
+import android.content.Context
+import java.io.File
+import java.io.IOException
+
+/** Showable file-tool failure; the message goes back to the model verbatim. */
+class ProjectFileException(message: String) : Exception(message)
+
+data class ProjectFileInfo(
+    /** Project-relative, `/`-separated. */
+    val path: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val modifiedAtMs: Long,
+)
+
+data class SearchMatch(
+    val path: String,
+    /** 1-based. */
+    val line: Int,
+    val text: String,
+)
+
+/**
+ * One project's files inside the app sandbox
+ * (`filesDir/projects/<projectId>/`), the only place the agent's file
+ * tools may touch.
+ *
+ * Path-traversal guard: every incoming path is normalised and resolved
+ * against the canonical root; absolute paths, `..` escapes, NUL bytes
+ * and symlink escapes (canonical path outside the root) are refused
+ * before any IO. The root itself can never be deleted or overwritten.
+ *
+ * Caps keep a runaway model from filling the phone: writes ≤
+ * [MAX_WRITE_BYTES], reads/search skip files over [MAX_READ_BYTES],
+ * listings and searches are result-capped with an explicit truncation
+ * note in the tool result text built by [AgentEngine].
+ *
+ * All operations are synchronised on one lock: tool calls run
+ * sequentially in the engine, but subagent slices may share an instance.
+ * Pure `java.io` (plus a [Context] factory) so it is JVM-unit-testable.
+ */
+class ProjectFiles(rootDir: File) {
+
+    /** Canonical project root; created on first use. */
+    val root: File = rootDir.canonicalFile
+
+    private val lock = Any()
+
+    init {
+        if (!root.exists()) root.mkdirs()
+        if (!root.isDirectory) {
+            throw ProjectFileException("Project root is not a folder: ${root.path}")
+        }
+    }
+
+    // ------------------------------------------------------------- resolve
+
+    /**
+     * Resolve a model-supplied path to a file guaranteed inside [root].
+     * [allowRoot] permits "." / "" (list/search the root); file-mutating
+     * operations pass false.
+     */
+    fun resolve(rawPath: String, allowRoot: Boolean = false): File {
+        if (rawPath.contains('\u0000')) {
+            throw ProjectFileException("Path contains a NUL byte.")
+        }
+        // Windows separators / drive letters never mean anything here;
+        // normalise so "..\x" cannot sneak past as one odd filename.
+        val cleaned = rawPath.trim().replace('\\', '/')
+        if (cleaned.startsWith("/") || DRIVE_PATTERN.containsMatchIn(cleaned)) {
+            throw ProjectFileException(
+                "Absolute paths are not allowed; use a project-relative path: $rawPath",
+            )
+        }
+        val segments = cleaned.split('/').filter { it.isNotEmpty() && it != "." }
+        if (segments.any { it == ".." }) {
+            throw ProjectFileException("Path escapes the project folder: $rawPath")
+        }
+        if (segments.isEmpty()) {
+            if (allowRoot) return root
+            throw ProjectFileException("Path must name a file inside the project.")
+        }
+        // Canonicalising resolves symlinks in existing components, so a
+        // symlinked folder pointing outside the sandbox is caught here.
+        val target = File(root, segments.joinToString("/")).canonicalFile
+        val rootPath = root.path
+        if (target.path != rootPath && !target.path.startsWith(rootPath + File.separator)) {
+            throw ProjectFileException("Path escapes the project folder: $rawPath")
+        }
+        return target
+    }
+
+    /** Project-relative `/`-separated path for display / tool results. */
+    fun relative(file: File): String {
+        val rel = file.canonicalFile.path.removePrefix(root.path)
+            .trimStart(File.separatorChar)
+        return if (rel.isEmpty()) "." else rel.replace(File.separatorChar, '/')
+    }
+
+    // ---------------------------------------------------------------- read
+
+    /**
+     * Read [path] as UTF-8 text, lines [offset]..[offset]+[limit]-1
+     * (1-based). Returns the text plus a header line the model can use
+     * to page further. Binary-looking content is refused, not mangled.
+     */
+    fun read(path: String, offset: Int = 1, limit: Int = DEFAULT_READ_LINES): String =
+        synchronized(lock) {
+            val file = resolve(path)
+            if (!file.exists()) throw ProjectFileException("No such file: $path")
+            if (file.isDirectory) {
+                throw ProjectFileException("$path is a folder; use list_files.")
+            }
+            if (file.length() > MAX_READ_BYTES) {
+                throw ProjectFileException(
+                    "$path is ${file.length()} bytes (limit $MAX_READ_BYTES); " +
+                        "search_files can still find lines in smaller files only.",
+                )
+            }
+            val bytes = file.readBytes()
+            if (bytes.contains(0.toByte())) {
+                throw ProjectFileException("$path looks binary; only text files can be read.")
+            }
+            val lines = String(bytes, Charsets.UTF_8).split('\n')
+            val from = (offset - 1).coerceIn(0, lines.size)
+            val to = (from + limit.coerceIn(1, MAX_READ_LINES)).coerceAtMost(lines.size)
+            buildString {
+                append("# ").append(relative(file))
+                append(" (lines ").append(from + 1).append('-').append(to)
+                append(" of ").append(lines.size).append(")\n")
+                for (i in from until to) {
+                    append(i + 1).append('\t').append(lines[i]).append('\n')
+                }
+                if (to < lines.size) {
+                    append("# … ").append(lines.size - to)
+                        .append(" more lines; read again with offset=").append(to + 1)
+                }
+            }
+        }
+
+    // --------------------------------------------------------------- write
+
+    /** Create/overwrite [path] atomically (temp file + rename in place). */
+    fun write(path: String, content: String): ProjectFileInfo = synchronized(lock) {
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        if (bytes.size > MAX_WRITE_BYTES) {
+            throw ProjectFileException(
+                "Content is ${bytes.size} bytes (limit $MAX_WRITE_BYTES); split the file.",
+            )
+        }
+        val file = resolve(path)
+        if (file.isDirectory) throw ProjectFileException("$path is a folder.")
+        val parent = file.parentFile
+            ?: throw ProjectFileException("Cannot write at the project root itself: $path")
+        if (!parent.exists() && !parent.mkdirs()) {
+            throw ProjectFileException("Could not create folder ${relative(parent)}")
+        }
+        // Re-check after mkdirs: a parent created through a symlink race
+        // must still land inside the root.
+        val checked = resolve(path)
+        val tmp = File(parent, ".${checked.name}.tmp-${System.nanoTime()}")
+        try {
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(checked)) {
+                // Some filesystems refuse rename-over; fall back to copy.
+                checked.writeBytes(bytes)
+                tmp.delete()
+            }
+        } catch (e: IOException) {
+            tmp.delete()
+            throw ProjectFileException("Write failed for $path: ${e.message}")
+        }
+        infoOf(checked)
+    }
+
+    /**
+     * Replace exact [oldText] with [newText]. Refuses a missing snippet
+     * and (unless [replaceAll]) an ambiguous one, so an edit never
+     * silently lands in the wrong place.
+     */
+    fun edit(
+        path: String,
+        oldText: String,
+        newText: String,
+        replaceAll: Boolean = false,
+    ): ProjectFileInfo = synchronized(lock) {
+        if (oldText.isEmpty()) throw ProjectFileException("old_text must not be empty.")
+        val file = resolve(path)
+        if (!file.isFile) throw ProjectFileException("No such file: $path")
+        if (file.length() > MAX_READ_BYTES) {
+            throw ProjectFileException("$path is too large to edit (${file.length()} bytes).")
+        }
+        val original = String(file.readBytes(), Charsets.UTF_8)
+        val occurrences = countOccurrences(original, oldText)
+        if (occurrences == 0) {
+            throw ProjectFileException(
+                "old_text not found in $path; read the file and copy the exact text.",
+            )
+        }
+        if (occurrences > 1 && !replaceAll) {
+            throw ProjectFileException(
+                "old_text occurs $occurrences times in $path; add surrounding " +
+                    "context to make it unique, or set replace_all=true.",
+            )
+        }
+        val updated = if (replaceAll) {
+            original.replace(oldText, newText)
+        } else {
+            original.replaceFirst(oldText, newText)
+        }
+        // write() re-enters the same lock (synchronized is reentrant).
+        write(path, updated)
+    }
+
+    // ---------------------------------------------------------------- list
+
+    fun list(
+        path: String = ".",
+        recursive: Boolean = true,
+        maxEntries: Int = MAX_LIST_ENTRIES,
+    ): List<ProjectFileInfo> = synchronized(lock) {
+        val start = resolve(path, allowRoot = true)
+        if (!start.exists()) throw ProjectFileException("No such folder: $path")
+        if (start.isFile) return listOf(infoOf(start))
+        val out = ArrayList<ProjectFileInfo>()
+        val stack = ArrayDeque<File>()
+        stack.addLast(start)
+        while (stack.isNotEmpty() && out.size < maxEntries) {
+            val dir = stack.removeLast()
+            val children = dir.listFiles()?.sortedBy { it.name.lowercase() } ?: continue
+            // Push reversed so traversal stays alphabetical.
+            for (child in children.asReversed()) {
+                if (child.name in SKIPPED_DIRS && child.isDirectory) continue
+                if (child.isDirectory && recursive) stack.addLast(child)
+            }
+            for (child in children) {
+                if (child.name in SKIPPED_DIRS && child.isDirectory) continue
+                if (out.size >= maxEntries) break
+                out.add(infoOf(child))
+            }
+        }
+        out.sortedBy { it.path }
+    }
+
+    // -------------------------------------------------------------- search
+
+    fun search(
+        query: String,
+        path: String = ".",
+        isRegex: Boolean = false,
+        maxResults: Int = DEFAULT_SEARCH_RESULTS,
+    ): List<SearchMatch> = synchronized(lock) {
+        if (query.isBlank()) throw ProjectFileException("query must not be empty.")
+        val pattern = if (isRegex) {
+            try {
+                Regex(query)
+            } catch (e: Exception) {
+                throw ProjectFileException("Invalid regex: ${e.message}")
+            }
+        } else {
+            null
+        }
+        val start = resolve(path, allowRoot = true)
+        if (!start.exists()) throw ProjectFileException("No such folder: $path")
+        val cap = maxResults.coerceIn(1, MAX_SEARCH_RESULTS)
+        val matches = ArrayList<SearchMatch>()
+        var filesScanned = 0
+        val candidates: Sequence<File> = if (start.isFile) {
+            sequenceOf(start)
+        } else {
+            start.walkTopDown()
+                .onEnter { dir -> dir == start || dir.name !in SKIPPED_DIRS }
+                .filter { it.isFile }
+        }
+        for (file in candidates) {
+            if (matches.size >= cap || filesScanned >= MAX_SEARCH_FILES) break
+            if (file.length() > MAX_READ_BYTES) continue
+            // A symlinked file could point outside; never read through it.
+            val canonical = file.canonicalFile
+            if (!canonical.path.startsWith(root.path + File.separator)) continue
+            filesScanned++
+            val bytes = try {
+                file.readBytes()
+            } catch (e: IOException) {
+                continue
+            }
+            if (bytes.contains(0.toByte())) continue
+            val lines = String(bytes, Charsets.UTF_8).split('\n')
+            for ((index, line) in lines.withIndex()) {
+                val hit = if (pattern != null) {
+                    pattern.containsMatchIn(line)
+                } else {
+                    line.contains(query, ignoreCase = true)
+                }
+                if (hit) {
+                    matches.add(
+                        SearchMatch(
+                            path = relative(file),
+                            line = index + 1,
+                            text = line.trim().take(MAX_MATCH_LINE_CHARS),
+                        ),
+                    )
+                    if (matches.size >= cap) break
+                }
+            }
+        }
+        matches
+    }
+
+    // -------------------------------------------------------------- delete
+
+    /** Delete a file, or a folder when [recursive]. Root is refused. */
+    fun delete(path: String, recursive: Boolean = false): String = synchronized(lock) {
+        val file = resolve(path)
+        if (file.path == root.path) {
+            throw ProjectFileException("Refusing to delete the project root.")
+        }
+        if (!file.exists()) throw ProjectFileException("No such path: $path")
+        val rel = relative(file)
+        val ok = if (file.isDirectory) {
+            if (!recursive) {
+                throw ProjectFileException(
+                    "$path is a folder; pass recursive=true to delete it and its contents.",
+                )
+            }
+            file.deleteRecursively()
+        } else {
+            file.delete()
+        }
+        if (!ok) throw ProjectFileException("Delete failed for $path")
+        rel
+    }
+
+    fun exists(path: String): Boolean = synchronized(lock) {
+        runCatching { resolve(path, allowRoot = true).exists() }.getOrDefault(false)
+    }
+
+    fun info(path: String): ProjectFileInfo? = synchronized(lock) {
+        val file = runCatching { resolve(path, allowRoot = true) }.getOrNull()
+            ?: return null
+        if (!file.exists()) null else infoOf(file)
+    }
+
+    /** Total bytes under the project (skipped dirs excluded). */
+    fun totalBytes(): Long = synchronized(lock) {
+        root.walkTopDown()
+            .onEnter { dir -> dir == root || dir.name !in SKIPPED_DIRS }
+            .filter { it.isFile }
+            .sumOf { it.length() }
+    }
+
+    private fun infoOf(file: File): ProjectFileInfo = ProjectFileInfo(
+        path = relative(file),
+        isDirectory = file.isDirectory,
+        sizeBytes = if (file.isFile) file.length() else 0L,
+        modifiedAtMs = file.lastModified(),
+    )
+
+    private fun countOccurrences(text: String, needle: String): Int {
+        var count = 0
+        var index = text.indexOf(needle)
+        while (index >= 0) {
+            count++
+            index = text.indexOf(needle, index + needle.length)
+        }
+        return count
+    }
+
+    companion object {
+        const val MAX_WRITE_BYTES = 2 * 1024 * 1024
+        const val MAX_READ_BYTES = 512 * 1024
+        const val DEFAULT_READ_LINES = 400
+        const val MAX_READ_LINES = 2_000
+        const val MAX_LIST_ENTRIES = 500
+        const val DEFAULT_SEARCH_RESULTS = 50
+        const val MAX_SEARCH_RESULTS = 200
+        const val MAX_SEARCH_FILES = 1_000
+        const val MAX_MATCH_LINE_CHARS = 240
+
+        /** Never listed/searched: build output and VCS internals. */
+        val SKIPPED_DIRS: Set<String> = setOf(".git", "node_modules", "dist", ".gradle")
+
+        private val DRIVE_PATTERN = Regex("^[A-Za-z]:")
+
+        /** `filesDir/projects/<projectId>/`; id is sanitised to one segment. */
+        fun forProject(context: Context, projectId: String): ProjectFiles {
+            val safe = projectId.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .trim('.', '_').ifEmpty { "default" }
+            return ProjectFiles(File(context.filesDir, "projects/$safe"))
+        }
+    }
+}

@@ -1,0 +1,42 @@
+name: Android APK Release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Unit tests
+        run: gradle :app:testDebugUnitTest --stacktrace
+      - name: Build APKs
+        run: gradle :app:assembleDebug :app:assembleRelease --stacktrace
+      - name: Collect APKs
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/website-builder-debug.apk
+          cp app/build/outputs/apk/release/app-release.apk dist/website-builder-release.apk
+          cd dist && sha256sum *.apk > SHA256SUMS.txt && ls -la
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: Website Builder v1.0.${{ github.run_number }}
+          files: |
+            dist/website-builder-debug.apk
+            dist/website-builder-release.apk
+            dist/SHA256SUMS.txt

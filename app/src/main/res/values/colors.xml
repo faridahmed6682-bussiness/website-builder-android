@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Dark-first palette, matching the website: near-black navy background,
+     slate text, indigo accent, emerald = live/ok, rose = error/listening,
+     amber = waking/waiting. -->
+<resources>
+
+    <!-- Brand / accent -->
+    <color name="primary">#818CF8</color>
+    <color name="on_primary">#1E1B4B</color>
+    <color name="primary_container">#312E81</color>
+    <color name="on_primary_container">#E0E7FF</color>
+    <color name="secondary">#94A3B8</color>
+    <color name="on_secondary">#0F172A</color>
+    <color name="secondary_container">#1E293B</color>
+    <color name="on_secondary_container">#E2E8F0</color>
+    <color name="tertiary">#34D399</color>
+    <color name="on_tertiary">#022C22</color>
+    <color name="tertiary_container">#064E3B</color>
+    <color name="on_tertiary_container">#D1FAE5</color>
+
+    <!-- Surfaces -->
+    <color name="background">#020617</color>
+    <color name="on_background">#E2E8F0</color>
+    <color name="surface">#0B1120</color>
+    <color name="on_surface">#E2E8F0</color>
+    <color name="surface_variant">#1E293B</color>
+    <color name="on_surface_variant">#94A3B8</color>
+    <color name="surface_container">#0F172A</color>
+    <color name="surface_container_high">#1E293B</color>
+    <color name="surface_container_highest">#334155</color>
+    <color name="outline">#475569</color>
+    <color name="outline_variant">#334155</color>
+
+    <!-- Status -->
+    <color name="error">#FB7185</color>
+    <color name="on_error">#4C0519</color>
+    <color name="error_container">#881337</color>
+    <color name="on_error_container">#FFE4E6</color>
+    <color name="success">#34D399</color>
+    <color name="warning">#FBBF24</color>
+    <color name="info">#38BDF8</color>
+
+    <!-- Chat bubbles -->
+    <color name="bubble_user">#312E81</color>
+    <color name="bubble_user_text">#EEF2FF</color>
+    <color name="bubble_assistant">#0F172A</color>
+    <color name="bubble_assistant_text">#E2E8F0</color>
+    <color name="bubble_error">#4C0519</color>
+    <color name="bubble_error_text">#FFE4E6</color>
+
+    <!-- Launcher icon -->
+    <color name="ic_launcher_background">#020617</color>
+    <color name="ic_launcher_foreground">#E0E7FF</color>
+    <color name="ic_launcher_accent">#818CF8</color>
+
+    <!-- Misc -->
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+    <color name="transparent">#00000000</color>
+    <color name="scrim">#B3020617</color>
+    <color name="divider">#1E293B</color>
+    <color name="text_primary">#E2E8F0</color>
+    <color name="text_secondary">#94A3B8</color>
+    <color name="text_hint">#64748B</color>
+
+</resources>

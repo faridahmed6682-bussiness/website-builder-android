@@ -1,0 +1,172 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Bengali-first UI strings. English is kept only for proper nouns and
+     familiar loanwords (প্রিভিউ, ব্রাউজার, কী, লগ), matching the website. -->
+<resources>
+
+    <!-- App / chrome / navigation -->
+    <string name="app_name">ওয়েবসাইট বিল্ডার</string>
+    <string name="app_tagline">বাংলায় বলুন, ওয়েবসাইট তৈরি হয়ে যাবে</string>
+    <string name="nav_chat">চ্যাট</string>
+    <string name="nav_preview">প্রিভিউ</string>
+    <string name="nav_artifacts">ফাইল</string>
+    <string name="nav_browser">ব্রাউজার</string>
+    <string name="menu">মেনু</string>
+    <string name="new_chat">নতুন চ্যাট</string>
+    <string name="more_actions">আরো অপশন</string>
+    <string name="back">পিছনে</string>
+    <string name="close">বন্ধ করুন</string>
+    <string name="cancel">বাতিল</string>
+    <string name="save">সেভ করুন</string>
+    <string name="delete">মুছুন</string>
+    <string name="retry">আবার চেষ্টা করুন</string>
+    <string name="dashboard">ড্যাশবোর্ড</string>
+    <string name="settings">সেটিংস</string>
+    <string name="logs">লগ</string>
+    <string name="assistant">অ্যাসিস্ট্যান্ট</string>
+    <string name="recent_chats">সাম্প্রতিক প্রজেক্ট ও চ্যাট</string>
+    <string name="search_chats_hint">চ্যাট খুঁজুন…</string>
+    <string name="no_chats_yet">এখনো কোনো চ্যাট নেই — নতুন চ্যাট শুরু করুন।</string>
+
+    <!-- Modes -->
+    <string name="select_mode">মোড বেছে নিন</string>
+    <string name="mode_general">সাধারণ সহকারী</string>
+    <string name="mode_coder">ওয়েব বিল্ডার</string>
+    <string name="mode_image">ছবি বানানো</string>
+    <string name="mode_search">ওয়েব সার্চ</string>
+    <string name="team">টিম</string>
+    <string name="multi_agent">মাল্টি-এজেন্ট টিম</string>
+
+    <!-- Chat / composer -->
+    <string name="empty_title">কী বানাবো আজ?</string>
+    <string name="empty_body">যেকোনো ওয়েবসাইট, অনলাইন দোকান, ড্যাশবোর্ড বা গেম তৈরি করতে নিচে লিখুন, অথবা একটি উদাহরণ বেছে নিন।</string>
+    <string name="composer_hint">কী বানাতে চান, লিখুন…</string>
+    <string name="composer_hint_image">ছবির বিস্তারিত বর্ণনা লিখুন…</string>
+    <string name="composer_hint_search">কী খুঁজতে চান, লিখুন…</string>
+    <string name="send">পাঠান</string>
+    <string name="stop">থামান</string>
+    <string name="attach_image">ছবি যোগ করুন</string>
+    <string name="remove_image">ছবি সরান</string>
+    <string name="copy">কপি</string>
+    <string name="copied">কপি হয়েছে</string>
+    <string name="redo">আবার করুন</string>
+    <string name="checkpoint">চেকপয়েন্ট</string>
+    <string name="restore">ফিরিয়ে আনুন</string>
+    <string name="see_live_preview">Live Preview-এ দেখুন</string>
+    <string name="agent_working">কাজ চলছে…</string>
+    <string name="agent_thinking">ভাবছে…</string>
+    <string name="agent_done">কাজ শেষ হয়েছে</string>
+    <string name="agent_failed">কাজটি হয়নি</string>
+    <string name="ask_question_title">একটি প্রশ্ন আছে</string>
+    <string name="ask_other_option">অন্য কোনো পছন্দ…</string>
+    <string name="ask_skip">ডিফল্ট দিয়ে এগিয়ে যান</string>
+    <string name="ask_answer">উত্তর দিন</string>
+
+    <!-- Live call / voice -->
+    <string name="call_start">লাইভ কল শুরু করুন</string>
+    <string name="call_end">কল শেষ করুন</string>
+    <string name="call_mute">মিউট</string>
+    <string name="call_unmute">আনমিউট</string>
+    <string name="call_connecting">সংযোগ হচ্ছে…</string>
+    <string name="call_waking">সার্ভার জাগানো হচ্ছে…</string>
+    <string name="call_listening">শুনছি… বলুন</string>
+    <string name="call_speaking">বলছি…</string>
+    <string name="call_failed">কল হয়নি</string>
+    <string name="call_you">আপনি</string>
+    <string name="call_assistant">সহকারী</string>
+    <string name="call_use_ptt">চেপে ধরে বলুন</string>
+    <string name="ptt_hint">চেপে ধরে বাংলায় বলুন</string>
+    <string name="ptt_listening">শুনছি, বলতে থাকুন…</string>
+    <string name="mic_permission_needed">কথা বলতে মাইক্রোফোনের অনুমতি লাগবে।</string>
+    <string name="mic_permission_denied">মাইক্রোফোনের অনুমতি দেওয়া হয়নি — সেটিংস থেকে অনুমতি দিন।</string>
+
+    <!-- Keys -->
+    <string name="keys_title">API কী ও মডেল</string>
+    <string name="keys_active_count">%1$dটি সচল কী</string>
+    <string name="keys_add">কী যোগ করুন</string>
+    <string name="keys_provider">প্রোভাইডার</string>
+    <string name="keys_model">মডেল</string>
+    <string name="keys_paste_hint">কী এখানে পেস্ট করুন</string>
+    <string name="keys_bulk_hint">একসাথে অনেক কী পেস্ট করুন — এক লাইনে একটি</string>
+    <string name="keys_group_hint">অ্যাকাউন্ট / গ্রুপের নাম (ঐচ্ছিক)</string>
+    <string name="keys_refresh_models">মডেলের তালিকা আপডেট করুন</string>
+    <string name="keys_pinned">সচল কী</string>
+    <string name="keys_delete">কী মুছুন</string>
+    <string name="keys_limited">লিমিট শেষ, কিছুক্ষণ অপেক্ষা করুন</string>
+    <string name="keys_none">এখনো কোনো কী যোগ করা হয়নি।</string>
+    <string name="keys_already_exists">এই কী আগেই পুলে আছে।</string>
+    <string name="keys_saved">কী সেভ হয়েছে</string>
+    <string name="mcp_title">কানেক্টর (MCP সার্ভার)</string>
+    <string name="connector_connected">সংযুক্ত</string>
+    <string name="connector_disconnected">সংযুক্ত নয়</string>
+    <string name="connector_connect">সংযোগ করুন</string>
+    <string name="connector_disconnect">সংযোগ ছিন্ন করুন</string>
+
+    <!-- Dashboard -->
+    <string name="dash_usage">ব্যবহার</string>
+    <string name="dash_chain">মডেল চেইন</string>
+    <string name="dash_projects">প্রজেক্ট</string>
+    <string name="dash_jobs">কাজ</string>
+    <string name="dash_no_projects">এখনো কোনো প্রজেক্ট বানানো হয়নি — সহকারীকে ওয়েবসাইট বানাতে বলুন, এখানে দেখা যাবে।</string>
+    <string name="dash_no_jobs">এখনো কোনো কাজ চলছে না।</string>
+
+    <!-- Preview / files -->
+    <string name="preview_desktop">ডেস্কটপ ভিউ</string>
+    <string name="preview_mobile">মোবাইল ভিউ</string>
+    <string name="preview_reload">রিফ্রেশ</string>
+    <string name="preview_share">প্রিভিউ শেয়ার করুন</string>
+    <string name="preview_error">প্রিভিউতে সমস্যা হয়েছে</string>
+    <string name="preview_fix">সহকারী দিয়ে ঠিক করুন</string>
+    <string name="preview_empty">এখনো প্রিভিউ নেই — আগে একটি ওয়েবসাইট বানান।</string>
+    <string name="files_search">ফাইল খুঁজুন…</string>
+    <string name="files_empty">এখনো কোনো ফাইল নেই।</string>
+    <string name="version_history">ভার্সন ইতিহাস</string>
+    <string name="checkpoint_history">চেকপয়েন্ট ইতিহাস</string>
+    <string name="download">ডাউনলোড</string>
+    <string name="share">শেয়ার করুন</string>
+
+    <!-- Browser -->
+    <string name="browser_take_over">আমি চালাবো</string>
+    <string name="browser_give_back">সহকারীকে ফেরত দিন</string>
+    <string name="browser_type_hint">পেজে লিখতে এখানে লিখুন</string>
+    <string name="browser_reader">পড়ার মোড</string>
+    <string name="browser_translate_bn">বাংলায় অনুবাদ</string>
+    <string name="browser_cookies">কুকি ইমপোর্ট</string>
+    <string name="browser_address_hint">ওয়েবসাইটের ঠিকানা লিখুন</string>
+
+    <!-- Account / settings -->
+    <string name="sign_in">সাইন ইন করুন</string>
+    <string name="sign_out">সাইন আউট</string>
+    <string name="signed_in_as">সাইন ইন করা আছে: %1$s</string>
+    <string name="not_signed_in">সাইন ইন করা নেই</string>
+    <string name="settings_server">সার্ভারের ঠিকানা</string>
+    <string name="settings_notifications">নোটিফিকেশন</string>
+    <string name="settings_about">সম্পর্কে</string>
+    <string name="settings_language">ভাষা</string>
+    <string name="settings_free_lanes">ফ্রি মডেল ব্যবহার করুন</string>
+    <string name="deploy">প্রকাশ করুন (Deploy)</string>
+    <string name="deploy_done">প্রকাশ হয়েছে</string>
+
+    <!-- Status / errors -->
+    <string name="offline">ইন্টারনেট নেই — সংযোগ ফিরলে আবার চলবে</string>
+    <string name="server_waking">সার্ভার জাগছে, একটু অপেক্ষা করুন…</string>
+    <string name="loading">লোড হচ্ছে…</string>
+    <string name="error_generic">কিছু একটা সমস্যা হয়েছে</string>
+    <string name="error_network">ইন্টারনেট সংযোগে সমস্যা — আবার চেষ্টা করুন।</string>
+    <string name="error_server">সার্ভারে সমস্যা হয়েছে — কিছুক্ষণ পরে আবার চেষ্টা করুন।</string>
+    <string name="error_no_keys">কোনো সচল কী নেই — Keys থেকে কী যোগ করুন, অথবা ফ্রি মডেল চালু করুন।</string>
+
+    <!-- Notifications -->
+    <string name="channel_agent_work_name">চলমান কাজ</string>
+    <string name="channel_agent_work_desc">সহকারীর কাজ চলার সময় দেখানো হয়</string>
+    <string name="channel_agent_done_name">কাজ শেষ</string>
+    <string name="channel_agent_done_desc">কাজ শেষ হলে বা সমস্যা হলে জানানো হয়</string>
+    <string name="channel_live_call_name">লাইভ কল</string>
+    <string name="channel_live_call_desc">লাইভ ভয়েস কল চলার সময় দেখানো হয়</string>
+    <string name="notif_agent_working_title">সহকারী কাজ করছে</string>
+    <string name="notif_agent_done_title">কাজ শেষ হয়েছে</string>
+    <string name="notif_agent_failed_title">কাজে সমস্যা হয়েছে</string>
+    <string name="notif_live_call_title">লাইভ কল চলছে</string>
+    <string name="notif_tap_to_open">খুলতে ট্যাপ করুন</string>
+    <string name="notification_permission_needed">কাজ শেষ হলে জানাতে নোটিফিকেশনের অনুমতি লাগবে।</string>
+
+</resources>
