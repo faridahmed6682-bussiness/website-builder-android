@@ -363,18 +363,114 @@ class LiveCall(
     private fun speakNow(text: String) {
         val engine = tts ?: return
         setPhase(LiveCallPhase.SPEAKING)
-        // Unique id per utterance: QUEUE_FLUSH interrupts the previous
-        // utterance, whose late onError must not be mistaken for this one
-        // finishing (that restarted listening mid-reply).
-        val utteranceId = "$UTTERANCE_ID-${++utteranceSeq}"
-        currentUtteranceId = utteranceId
-        val params = Bundle()
-        val result = engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
-        if (result == TextToSpeech.ERROR) {
-            currentUtteranceId = null
+        // Long replies are chunked by sentence under the engine's input
+        // limit and queued sequentially: first chunk QUEUE_FLUSH (drops
+        // whatever was speaking), the rest QUEUE_ADD in order. A single
+        // over-limit speak() is refused/truncated by TTS engines, which
+        // silently cut long replies off.
+        val chunks = chunkForSpeech(text)
+        var lastQueuedId: String? = null
+        chunks.forEachIndexed { index, chunk ->
+            // Unique id per utterance: QUEUE_FLUSH interrupts the previous
+            // utterance, whose late onError must not be mistaken for this
+            // one finishing (that restarted listening mid-reply).
+            val utteranceId = "$UTTERANCE_ID-${++utteranceSeq}"
+            val mode = if (index == 0) {
+                TextToSpeech.QUEUE_FLUSH
+            } else {
+                TextToSpeech.QUEUE_ADD
+            }
+            if (engine.speak(chunk, mode, Bundle(), utteranceId) ==
+                TextToSpeech.SUCCESS
+            ) {
+                lastQueuedId = utteranceId
+            }
+        }
+        // Only the last successfully queued chunk ends the turn:
+        // intermediate onDone/onError ids never match currentUtteranceId,
+        // so listening does not restart between chunks. If a later chunk
+        // failed to queue, the last queued one still closes the turn
+        // instead of leaving the call stuck in SPEAKING.
+        currentUtteranceId = lastQueuedId
+        if (lastQueuedId == null) {
             listener.onError("ভয়েসে উত্তর বলা যাচ্ছে না — উত্তর লেখা আকারে দেখুন।")
             afterSpeaking()
         }
+    }
+
+    /**
+     * Split [text] into chunks of at most [MAX_TTS_CHUNK_CHARS] (under the
+     * 4000-char TTS input limit), preferring sentence boundaries
+     * (. ! ? । and newlines). A single sentence longer than the limit is
+     * split at the last whitespace before the limit, or hard-cut if there
+     * is none. Chunks are trimmed and never empty.
+     */
+    private fun chunkForSpeech(text: String): List<String> {
+        val trimmed = text.trim()
+        if (trimmed.length <= MAX_TTS_CHUNK_CHARS) return listOf(trimmed)
+
+        // Sentence pieces, delimiter kept with its sentence. A '.' only
+        // ends a sentence when followed by whitespace/end, so decimals
+        // like 3.5 stay intact.
+        val sentences = mutableListOf<String>()
+        var start = 0
+        for (i in trimmed.indices) {
+            val c = trimmed[i]
+            val boundary = c == '\n' ||
+                ((c == '.' || c == '!' || c == '?' || c == '।') &&
+                    (i == trimmed.lastIndex || trimmed[i + 1].isWhitespace()))
+            if (boundary) {
+                trimmed.substring(start, i + 1).trim()
+                    .takeIf { it.isNotEmpty() }?.let { sentences.add(it) }
+                start = i + 1
+            }
+        }
+        if (start < trimmed.length) {
+            trimmed.substring(start).trim()
+                .takeIf { it.isNotEmpty() }?.let { sentences.add(it) }
+        }
+
+        val chunks = mutableListOf<String>()
+        val current = StringBuilder()
+        fun flushCurrent() {
+            if (current.isNotEmpty()) {
+                chunks.add(current.toString())
+                current.setLength(0)
+            }
+        }
+        for (sentence in sentences) {
+            if (sentence.length > MAX_TTS_CHUNK_CHARS) {
+                flushCurrent()
+                // Over-long sentence: emit limit-sized pieces; keep the
+                // final piece in `current` so following sentences can
+                // still pack onto it.
+                var rest = sentence
+                while (rest.length > MAX_TTS_CHUNK_CHARS) {
+                    val space = rest.lastIndexOf(' ', MAX_TTS_CHUNK_CHARS)
+                    val cut = when {
+                        // Word boundary, unless it would leave a tiny
+                        // piece (e.g. one short word then a huge URL).
+                        space >= MAX_TTS_CHUNK_CHARS / 2 -> space
+                        // Never split a surrogate pair across chunks.
+                        rest[MAX_TTS_CHUNK_CHARS - 1].isHighSurrogate() ->
+                            MAX_TTS_CHUNK_CHARS - 1
+                        else -> MAX_TTS_CHUNK_CHARS
+                    }
+                    chunks.add(rest.substring(0, cut).trim())
+                    rest = rest.substring(cut).trimStart()
+                }
+                current.append(rest)
+            } else if (current.isEmpty()) {
+                current.append(sentence)
+            } else if (current.length + 1 + sentence.length <= MAX_TTS_CHUNK_CHARS) {
+                current.append(' ').append(sentence)
+            } else {
+                flushCurrent()
+                current.append(sentence)
+            }
+        }
+        flushCurrent()
+        return chunks.ifEmpty { listOf(trimmed.take(MAX_TTS_CHUNK_CHARS)) }
     }
 
     private fun afterSpeaking() {
@@ -509,6 +605,8 @@ class LiveCall(
 
     private companion object {
         const val UTTERANCE_ID = "live-call-reply"
+        /** Under the 4000-char TextToSpeech input limit, with margin. */
+        const val MAX_TTS_CHUNK_CHARS = 3_900
         const val RESTART_DELAY_MS = 350L
         const val BUSY_RETRY_DELAY_MS = 800L
         const val MAX_CONSECUTIVE_ERRORS = 5

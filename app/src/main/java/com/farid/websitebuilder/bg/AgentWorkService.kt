@@ -130,11 +130,22 @@ class AgentWorkService : Service() {
     @Volatile private var generation = 0
     /** Most recent startId; stopSelf must use it or the FGS never stops. */
     @Volatile private var latestStartId = 0
+    /**
+     * Serialises start/stop/timeout decisions (main thread) against the
+     * finish() tail (IO thread): without it a start command landing while
+     * finish() is between "no queued job" and stopSelf() could be queued
+     * into, or run on, a service finish() then stops. Lock order is
+     * always stateLock -> pendingJobs.
+     */
+    private val stateLock = Any()
     private var lastNotifyAtMs = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int =
+        synchronized(stateLock) { onStartCommandLocked(intent, flags, startId) }
+
+    private fun onStartCommandLocked(intent: Intent?, flags: Int, startId: Int): Int {
         latestStartId = startId
         when (intent?.action) {
             // STOP is only ever sent via startService / a notification
@@ -250,6 +261,12 @@ class AgentWorkService : Service() {
 
     private fun finish(job: AgentJob, gen: Int, outcome: AgentTurnOutcome) {
         if (gen != generation) return // stopped/timed out meanwhile
+        // Capture the startId this finish belongs to NOW. Reading
+        // latestStartId at stop time raced a start command that landed
+        // while finishing: stopSelf(that newer id) killed the service
+        // under the just-queued/just-started job.
+        val startIdAtFinish = latestStartId
+        val generationAtFinish = gen
         releaseWakeLock()
         _state.value = AgentWorkUiState(running = false, jobId = job.jobId, chatId = job.chatId)
         when (outcome) {
@@ -285,26 +302,53 @@ class AgentWorkService : Service() {
                 )
             }
         }
-        currentJob = null
-        turnJob = null
-        val next = synchronized(pendingJobs) { pendingJobs.removeFirstOrNull() }
-        if (next != null) {
-            // Queued while this turn ran: stay foreground and run it now.
-            if (promoteToForeground(next, next.label)) {
-                runTurn(next)
-                return
+        // Tail under stateLock so a start command cannot interleave
+        // between dequeuing and the stop decision (see stateLock).
+        synchronized(stateLock) {
+            // Superseded while finishing (stop / timeout / a newer turn
+            // already running): that path owns the service now — do not
+            // clear its job, dequeue its queue, or stop it.
+            if (generation != generationAtFinish) return
+            currentJob = null
+            turnJob = null
+            while (true) {
+                val next = synchronized(pendingJobs) {
+                    pendingJobs.removeFirstOrNull()
+                }
+                if (next == null) break
+                // Queued while this turn ran (possibly by a start command
+                // that landed during finish): stay foreground, run it now.
+                if (promoteToForeground(next, next.label)) {
+                    runTurn(next)
+                    return
+                }
+                AgentCheckpoint.save(this, next, AgentCheckpoint.STATE_INTERRUPTED)
+                Notifications.notifySafe(
+                    this, Notifications.doneId(next.jobId),
+                    Notifications.resumeNotification(this, next.jobId, next.chatId)
+                )
+                // Promotion refused for that job; try the next queued
+                // one, else fall through to the stop decision.
             }
-            AgentCheckpoint.save(this, next, AgentCheckpoint.STATE_INTERRUPTED)
-            Notifications.notifySafe(
-                this, Notifications.doneId(next.jobId),
-                Notifications.resumeNotification(this, next.jobId, next.chatId)
-            )
+            // Stop only if nothing newer arrived while finishing. If a
+            // start command landed meanwhile (latestStartId moved) it
+            // has already queued (handled above), started a turn
+            // (generation check above), or stopped/checkpointed itself —
+            // stopping here with its startId would kill that work.
+            if (generation == generationAtFinish &&
+                latestStartId == startIdAtFinish
+            ) {
+                stopForegroundCompat()
+                stopSelf(startIdAtFinish)
+            }
         }
-        stopForegroundCompat()
-        stopSelf(latestStartId)
     }
 
     private fun stopTurn(userStopped: Boolean) {
+        synchronized(stateLock) { stopTurnLocked(userStopped) }
+    }
+
+    private fun stopTurnLocked(userStopped: Boolean) {
         generation++ // a late outcome from the cancelled runner is ignored
         turnJob?.cancel()
         turnJob = null
@@ -340,6 +384,10 @@ class AgentWorkService : Service() {
     }
 
     private fun handleTimeout() {
+        synchronized(stateLock) { handleTimeoutLocked() }
+    }
+
+    private fun handleTimeoutLocked() {
         val job = currentJob
         generation++
         turnJob?.cancel()
@@ -360,10 +408,13 @@ class AgentWorkService : Service() {
     }
 
     override fun onDestroy() {
-        turnJob?.cancel()
-        releaseWakeLock()
-        scope.cancel()
-        _state.value = AgentWorkUiState(running = false)
+        synchronized(stateLock) {
+            generation++ // a finish() tail still in flight must not stop/restart anything
+            turnJob?.cancel()
+            releaseWakeLock()
+            scope.cancel()
+            _state.value = AgentWorkUiState(running = false)
+        }
         super.onDestroy()
     }
 

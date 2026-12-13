@@ -369,6 +369,14 @@ class App : Application() {
                 else -> TaskClass.CHAT
             },
             preferFree = Prefs.get(this).freeLanesEnabled,
+            // Free lanes only when the toggle is on, or when no usable
+            // own key exists (keyless visitor / all keys dead/parked);
+            // toggle off + usable own keys = own keys only. "custom"
+            // keys have no Router provider, so they do not count.
+            allowKeyless = Prefs.get(this).freeLanesEnabled ||
+                com.farid.websitebuilder.keys.KeyProvider.entries.none {
+                    it.id != "custom" && keyPool.hasUsable(it)
+                },
         ),
     )
 

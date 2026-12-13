@@ -298,7 +298,7 @@ object Wiring {
             AgentEngine.CHECKPOINT_PREFS, Context.MODE_PRIVATE,
         ),
         browser = browserHandler(),
-        delegate = delegateHandler(context, router, sessionId, config.preferFree),
+        delegate = delegateHandler(context, router, sessionId, config.preferFree, config.allowKeyless),
         questions = questionHandler(sessionId),
         webSearch = webSearchHandler(),
         config = config,
@@ -513,6 +513,7 @@ object Wiring {
         router: Router,
         sessionId: String,
         preferFree: Boolean,
+        allowKeyless: Boolean = true,
     ): DelegateToolHandler = DelegateToolHandler { args ->
         val request = parseDelegateRequest(args)
         val project = ProjectFiles.forProject(context, sessionId)
@@ -540,7 +541,7 @@ object Wiring {
         ).apply { mkdirs() }
         val engine = SubagentEngine(
             runner = SliceRunner { sliceContext ->
-                runSlice(sliceContext, router, project, preferFree)
+                runSlice(sliceContext, router, project, preferFree, allowKeyless)
             },
             merger = sliceMerger(project, stagingRoot, baseHashes),
             stagingRoot = stagingRoot,
@@ -614,6 +615,7 @@ object Wiring {
         router: Router,
         project: ProjectFiles,
         preferFree: Boolean,
+        allowKeyless: Boolean = true,
     ): SliceOutcome {
         val staging = context.stagingDir?.let { ProjectFiles(it) }
         val tools = buildList {
@@ -655,6 +657,7 @@ object Wiring {
                     tools = tools,
                     maxTokens = context.role.maxOutputTokens,
                     preferFree = preferFree,
+                    allowKeyless = allowKeyless,
                 )
             } catch (e: NoProviderAvailableException) {
                 val status = e.lastError?.httpStatus
@@ -676,13 +679,32 @@ object Wiring {
                     tokensOut = tokensOut,
                 )
             }
+            // Normalize tool-call ids BEFORE echoing: some lanes send
+            // blank or duplicate ids, and strict providers reject the
+            // next round when an assistant tool_call id is blank,
+            // repeated, or does not match its tool result. Seed with
+            // ids already on the wire so ids stay unique across rounds;
+            // the same normalized ids are used for the tool results.
+            val seenCallIds = wire.flatMap { it.toolCalls }
+                .map { it.id }
+                .filter { it.isNotBlank() }
+                .toMutableSet()
+            val normalizedCalls = routed.result.toolCalls.mapIndexed { index, call ->
+                var id = call.id.ifBlank { "call-$index-${call.name}" }
+                if (!seenCallIds.add(id)) {
+                    var suffix = 2
+                    while (!seenCallIds.add("$id-$suffix")) suffix++
+                    id = "$id-$suffix"
+                }
+                if (id == call.id) call else call.copy(id = id)
+            }
             wire.add(
                 WireMessage.assistant(
                     routed.result.content.ifEmpty { null },
-                    routed.result.toolCalls,
+                    normalizedCalls,
                 ),
             )
-            for (call in routed.result.toolCalls) {
+            for (call in normalizedCalls) {
                 currentCoroutineContext().ensureActive()
                 context.reportProgress(
                     detail = "টুল: ${call.name}",
@@ -698,7 +720,9 @@ object Wiring {
                 }
                 wire.add(
                     WireMessage.toolResult(
-                        call.id.ifBlank { "call-${call.name}" },
+                        // Normalized above: non-blank, unique, and the
+                        // exact id echoed in the assistant tool_calls.
+                        call.id,
                         resultText.take(SLICE_TOOL_RESULT_CHARS),
                     ),
                 )

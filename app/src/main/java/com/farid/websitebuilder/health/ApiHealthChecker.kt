@@ -109,6 +109,12 @@ object DefaultHealthProbe : HealthProbe {
             )
         } catch (e: IOException) {
             ProbeResult(httpStatus = null, timedOut = isTimeout(e))
+        } catch (e: IllegalArgumentException) {
+            // Defence in depth: listModels now wraps a non-JSON 200 in
+            // ApiException, but a malformed-body/URL IllegalArgument
+            // from any probe path must classify as a lane/key failure,
+            // never abort the whole health run.
+            ProbeResult(httpStatus = 502, errorSnippet = "malformed probe response")
         }
     }
 

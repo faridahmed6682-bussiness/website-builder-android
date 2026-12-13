@@ -137,8 +137,11 @@ class FilesFragment : Fragment() {
         // set, but the fresh layout has editorPanel GONE — that left a
         // blank tab. Restore the editor with its unsaved draft.
         val pendingFile = editingFile
-        if (pendingFile != null && !isInsideRoot(pendingFile)) {
-            // Restored editor points outside this chat's project: drop it.
+        if (pendingFile != null &&
+            (!isInsideRoot(pendingFile) || isProtectedEnvFile(pendingFile))
+        ) {
+            // Restored editor points outside this chat's project (or at a
+            // protected .env file, e.g. saved by an older version): drop it.
             editingFile = null
             editorDraft = null
             restoredEditorPending = false
@@ -170,6 +173,8 @@ class FilesFragment : Fragment() {
             outState.putString(STATE_PROJECT_DIR, projectDirOverride)
         }
         val file = editingFile ?: return
+        // Never persist a protected .env file's path/draft in saved state.
+        if (isProtectedEnvFile(file)) return
         outState.putString(STATE_EDITING_PATH, file.canonicalPath)
         // Only the unsaved draft, and only when small: saved state has
         // a ~1 MB process-wide budget and originalContent (re-readable
@@ -299,6 +304,8 @@ class FilesFragment : Fragment() {
             val path = file.canonicalPath
             if (!expandedDirs.remove(path)) expandedDirs.add(path)
             rebuildRows()
+        } else if (isProtectedEnvFile(file)) {
+            toast("এটি সুরক্ষিত .env ফাইল — এখানে খোলা বা সম্পাদনা করা যাবে না।")
         } else {
             confirmDiscardIfDirty { openInEditor(file) }
         }
@@ -337,6 +344,11 @@ class FilesFragment : Fragment() {
             )
             textView.text = if (row.file.isDirectory) {
                 (if (row.expanded) "▾ " else "▸ ") + row.file.name + "/"
+            } else if (isProtectedEnvFile(row.file)) {
+                // Shown so the user knows it exists, marked protected:
+                // tapping it explains instead of opening the editor.
+                "• " + row.file.name + "  (" + formatSize(row.file.length()) +
+                    ") — সুরক্ষিত"
             } else {
                 "• " + row.file.name + "  (" + formatSize(row.file.length()) + ")"
             }
@@ -355,6 +367,10 @@ class FilesFragment : Fragment() {
     private fun openInEditor(file: File, restoreDraft: String? = null) {
         if (!isInsideRoot(file) || !file.isFile) {
             toast("ফাইলটি খোলা গেল না।")
+            return
+        }
+        if (isProtectedEnvFile(file)) {
+            toast("এটি সুরক্ষিত .env ফাইল — এখানে খোলা বা সম্পাদনা করা যাবে না।")
             return
         }
         if (!isTextFile(file)) {
@@ -437,6 +453,10 @@ class FilesFragment : Fragment() {
         val content = editor?.text?.toString() ?: return
         if (!isInsideRoot(file)) {
             toast("প্রজেক্টের বাইরে সংরক্ষণ করা যাবে না।")
+            return
+        }
+        if (isProtectedEnvFile(file)) {
+            toast("এটি সুরক্ষিত .env ফাইল — এখানে সংরক্ষণ করা যাবে না।")
             return
         }
         if (content.toByteArray(Charsets.UTF_8).size > MAX_SAVE_BYTES) {
@@ -545,7 +565,20 @@ class FilesFragment : Fragment() {
     private fun isTempFile(name: String): Boolean =
         name.startsWith(".") && ".tmp-" in name
 
+    /**
+     * .env-style files hold secrets (API keys etc.): never editable or
+     * viewable here, whatever their extension — .env, .env.local,
+     * .env.production, .env-example, foo.env, .envrc.
+     */
+    private fun isProtectedEnvFile(file: File): Boolean {
+        val name = file.name.lowercase()
+        return name == ".env" || name == ".envrc" ||
+            name.startsWith(".env.") || name.startsWith(".env-") ||
+            name.endsWith(".env")
+    }
+
     private fun isTextFile(file: File): Boolean {
+        if (isProtectedEnvFile(file)) return false
         val ext = file.extension.lowercase()
         if (ext.isEmpty()) return file.name.lowercase() in TEXT_FILENAMES
         return ext in TEXT_EXTENSIONS
@@ -637,14 +670,16 @@ class FilesFragment : Fragment() {
         private const val MAX_SAVED_DRAFT_CHARS = 100_000
         private val SKIPPED_UI_DIRS = setOf(".git", "node_modules", ".gradle")
 
+        // NOTE: no "env" extension / ".env" filename here on purpose —
+        // .env files are protected (see isProtectedEnvFile), not editable.
         private val TEXT_EXTENSIONS = setOf(
             "html", "htm", "css", "js", "mjs", "ts", "tsx", "jsx", "json",
             "txt", "md", "xml", "svg", "csv", "yml", "yaml", "toml", "ini",
-            "env", "gitignore", "sh", "kt", "java", "py", "php", "rb", "go",
+            "gitignore", "sh", "kt", "java", "py", "php", "rb", "go",
             "rs", "c", "h", "cpp", "sql", "properties", "gradle"
         )
         private val TEXT_FILENAMES = setOf(
-            "readme", "license", "dockerfile", "makefile", ".gitignore", ".env"
+            "readme", "license", "dockerfile", "makefile", ".gitignore"
         )
 
         fun newInstance(projectDir: String? = null): FilesFragment =

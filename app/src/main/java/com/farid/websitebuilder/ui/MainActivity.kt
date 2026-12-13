@@ -24,6 +24,7 @@ import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -34,6 +35,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.farid.websitebuilder.R
 import com.farid.websitebuilder.agents.SliceStatus
+import com.farid.websitebuilder.auth.SiteClient
 import com.farid.websitebuilder.bg.AgentWorkService
 import com.farid.websitebuilder.bg.LiveCallService
 import com.farid.websitebuilder.bg.NotificationPermission
@@ -53,6 +55,7 @@ import com.farid.websitebuilder.core.Prefs
 import com.farid.websitebuilder.core.Session
 import com.farid.websitebuilder.core.Wiring
 import com.google.android.material.tabs.TabLayout
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -131,6 +134,16 @@ class MainActivity : AppCompatActivity() {
     private val avatarPicker = AvatarPickerController(this) {
         refreshAvatars()
     }
+
+    // Google account picker for Firebase sign-in (WorkingPanel identity
+    // tab). Field, so the launcher registers before STARTED.
+    private val signInLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result -> onSignInResult(result.data) }
+
+    /** Unsent composer text per chat session (in-memory; the open
+     *  chat's draft also persists via Prefs.unsentDraft in onPause). */
+    private val composerDrafts = mutableMapOf<String, String>()
 
     private lateinit var chatAdapter: ChatAdapter
     private lateinit var sessionAdapter: SessionAdapter
@@ -266,6 +279,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         PushTokenRegistrar.registerCurrentToken(this)
+        runCatching { com.farid.websitebuilder.health.HealthStore(this).load() }
         HealthScheduler.schedule(this)
         NotificationPermission.maybeRequestOnce(this, notificationPermissionLauncher)
     }
@@ -288,6 +302,7 @@ class MainActivity : AppCompatActivity() {
         // existed for this but was never wired up).
         if (::etComposer.isInitialized) {
             Prefs.get(this).unsentDraft = etComposer.text.toString()
+            stashComposerDraft()
         }
         super.onPause()
     }
@@ -705,6 +720,8 @@ class MainActivity : AppCompatActivity() {
             this,
             WorkingPanelHooks(
                 onEditAvatarClick = { avatarPicker.showDialog() },
+                onSignInClick = { startSignIn() },
+                onSignOutClick = { startSignOut() },
                 currentSessionId = { currentSessionId },
                 liveToolSteps = {
                     chatAdapter.snapshot()
@@ -738,10 +755,90 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    /**
+     * Identity-tab sign-in: Google account picker via the panel's
+     * shared [com.farid.websitebuilder.auth.AuthManager] (one instance,
+     * one Firebase listener). Null intent = Firebase not configured in
+     * this build — say so, never crash.
+     */
+    private fun startSignIn() {
+        val intent = WorkingPanel.auth(this).signInIntent()
+        if (intent == null) {
+            toast("এই বিল্ডে Google সাইন ইন সেটআপ করা নেই।")
+            return
+        }
+        runCatching { signInLauncher.launch(intent) }
+            .onFailure { toast("সাইন ইন খোলা গেল না — আবার চেষ্টা করুন।") }
+    }
+
+    /** Account-picker result: Firebase session, then site pairing. */
+    private fun onSignInResult(data: Intent?) {
+        val auth = WorkingPanel.auth(this)
+        lifecycleScope.launch {
+            auth.handleSignInResult(data).fold(
+                onSuccess = { user ->
+                    val prefs = Prefs.get(this@MainActivity)
+                    prefs.accountEmail = user.email.orEmpty()
+                    prefs.accountDisplayName = user.displayName.orEmpty()
+                    // Hand the Firebase ID token to the site so this
+                    // device keeps its pairing (AuthManager contract).
+                    // Best-effort: Firebase sign-in already succeeded,
+                    // a site/network failure must not undo it.
+                    val paired = try {
+                        val token = auth.idToken()
+                        if (token == null) false
+                        else SiteClient(this@MainActivity).signIn(token)
+                            .pairingStored
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
+                    toast(
+                        if (paired) "সাইন ইন হয়েছে ✓"
+                        else "সাইন ইন হয়েছে — সাইটের সঙ্গে যুক্ত করা যায়নি, " +
+                            "ইন্টারনেট দেখে আবার চেষ্টা করুন।"
+                    )
+                    workingPanel?.refresh()
+                    sideMenu?.refresh()
+                },
+                onFailure = { error ->
+                    // Backing out of the picker is not an error to shout.
+                    if (error.message != "Sign-in was cancelled.") {
+                        toast("সাইন ইন ব্যর্থ: ${error.message}")
+                    }
+                    workingPanel?.refresh()
+                },
+            )
+        }
+    }
+
+    /** Identity-tab sign-out: Firebase + site pairing + saved account. */
+    private fun startSignOut() {
+        lifecycleScope.launch {
+            WorkingPanel.auth(this@MainActivity).signOut()
+            runCatching { SiteClient(this@MainActivity).clearPairing() }
+            Prefs.get(this@MainActivity).clearAccount()
+            toast("সাইন আউট হয়েছে।")
+            workingPanel?.refresh()
+            sideMenu?.refresh()
+        }
+    }
+
     private fun refreshAvatars() {
         val name = Prefs.get(this).assistantName
         if (::avatarHeader.isInitialized) avatarHeader.refresh(name)
         workingPanel?.refreshAvatar()
+    }
+
+    /** Save the composer's current text under the open chat's id. */
+    private fun stashComposerDraft() {
+        if (!::etComposer.isInitialized) return
+        // Only for a chat that still exists (not a just-deleted one).
+        if (sessions.none { it.id == currentSessionId }) return
+        val text = etComposer.text.toString()
+        if (text.isEmpty()) composerDrafts.remove(currentSessionId)
+        else composerDrafts[currentSessionId] = text
     }
 
     private fun newSession(space: SideMenuSpace? = null) {
@@ -775,7 +872,28 @@ class MainActivity : AppCompatActivity() {
             newSession()
             return
         }
-        currentSessionId = session.id
+        if (session.id != currentSessionId) {
+            // Per-chat composer: stash the outgoing chat's unsent text,
+            // restore the incoming chat's (or clear). Same-session
+            // reselection must not clobber what is being typed.
+            stashComposerDraft()
+            if (attachmentPicker?.hasPending == true) {
+                // AttachmentPicker.pending is private with no
+                // stash/restore API, so picked files cannot move with
+                // the chat yet — warn instead of silently carrying
+                // them into another chat's project folder on send.
+                toast(
+                    "সংযুক্ত ফাইল এই চ্যাট বদলালেও থেকে যাবে — " +
+                        "পাঠানোর আগে দেখে নিন।"
+                )
+            }
+            currentSessionId = session.id
+            if (::etComposer.isInitialized) {
+                val draft = composerDrafts[session.id].orEmpty()
+                etComposer.setText(draft)
+                etComposer.setSelection(etComposer.text.length)
+            }
+        }
         // Per-chat preview/files: both tabs must show THIS chat's
         // project (the folder the agent writes via ProjectFiles),
         // never the default/first project or the previous chat's.
@@ -819,6 +937,7 @@ class MainActivity : AppCompatActivity() {
             }.getOrDefault(false)
         runCatching { SessionStore(this).deleteSession(sessionId) }
         sessions.removeAll { it.id == sessionId }
+        composerDrafts.remove(sessionId)
         prefs.edit().remove(messagesKey(sessionId)).apply()
         saveSessions()
         sessionAdapter.notifyDataSetChanged()
@@ -1529,11 +1648,18 @@ class MainActivity : AppCompatActivity() {
             "connectors" -> tabLayout.getTabAt(TAB_CONNECTORS)?.select()
             "chat" -> tabLayout.getTabAt(TAB_CHAT)?.select()
         }
-        if ((intent.getBooleanExtra(EXTRA_OPEN_CALL, false) ||
-                intent.getBooleanExtra("bg_open_live_call", false)) && !callActive
+        if (intent.getBooleanExtra(EXTRA_OPEN_CALL, false) ||
+            intent.getBooleanExtra("bg_open_live_call", false)
         ) {
-            // নোটিফিকেশন থেকে এলে প্যানেলটাই সামনে থাকে; কল নিজে থেকে শুরু হয় না।
-            setCallStatus(getString(R.string.call_start))
+            // Notification tap during a live call: bring the full call
+            // screen forward. callActive may lag on cold start (the
+            // state collector is async), so ask the service directly.
+            // No call running: never auto-start one from a notification.
+            if (callActive || LiveCallService.state.value.inCall) {
+                callPanel?.show()
+            } else {
+                setCallStatus(getString(R.string.call_start))
+            }
         }
     }
 

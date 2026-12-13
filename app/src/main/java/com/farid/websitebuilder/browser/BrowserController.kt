@@ -35,7 +35,11 @@ import kotlinx.coroutines.withTimeoutOrNull
  *   through evaluateJavascript callbacks only.
  * - Agent navigation is gated: http(s) (+ about:blank) only; file:, content:,
  *   javascript:, data: and other schemes are refused; private/LAN targets need
- *   explicit user confirmation ([navigate] allowPrivateNetwork).
+ *   explicit user confirmation ([navigate] allowPrivateNetwork). Perception
+ *   and actions ([snapshot], [readText], [screenshot], [click], [type]) gate
+ *   the current page the same way with no private-network allowance, so a
+ *   LAN/cleartext page the user opened themselves is never read or driven
+ *   by the agent (same rule as agent reload/history moves).
  * - Budget: [MAX_ACTIONS] agent actions per [BUDGET_WINDOW_MS] (site parity:
  *   40 / 10 min). User gestures through the *User methods are not counted.
  * - Takeover: while [paused] is true, agent actions fail fast with
@@ -432,9 +436,19 @@ class BrowserController(val webView: WebView) {
         // stale, not be re-stamped with the new page's generation.
         val gen = generation
         val text = evalFixed(JS_SNAPSHOT)
+            .getOrElse { return Result.failure(it) }
             ?: return Result.failure(BrowserError.PageError("Snapshot failed (page not ready?)."))
         snapshotGeneration = gen
-        val (url, title) = withContext(Dispatchers.Main) { webView.url to webView.title }
+        // Re-gate after evaluating: the page may have navigated onto the
+        // LAN/cleartext while the expression ran, in which case the text
+        // may describe that private page and must not be handed back.
+        val page = withContext(Dispatchers.Main) {
+            gateCurrentPage()?.let {
+                return@withContext Result.failure<Pair<String?, String?>>(it)
+            }
+            Result.success(webView.url to webView.title)
+        }
+        val (url, title) = page.getOrElse { return Result.failure(it) }
         return Result.success(
             Snapshot(
                 url = url,
@@ -449,7 +463,12 @@ class BrowserController(val webView: WebView) {
     suspend fun readText(): Result<String> {
         chargeAction()?.let { return Result.failure(it) }
         val text = evalFixed(JS_READ_TEXT)
+            .getOrElse { return Result.failure(it) }
             ?: return Result.failure(BrowserError.PageError("Could not read page text."))
+        // Re-gate after evaluating (see snapshot): text read from a page
+        // that landed on the LAN/cleartext mid-evaluation is not returned.
+        withContext(Dispatchers.Main) { gateCurrentPage() }
+            ?.let { return Result.failure(it) }
         return Result.success(text.take(MAX_TEXT_CHARS))
     }
 
@@ -460,6 +479,9 @@ class BrowserController(val webView: WebView) {
     suspend fun screenshot(): Result<Bitmap> {
         chargeAction()?.let { return Result.failure(it) }
         return withContext(Dispatchers.Main) {
+            // Gate and draw in the same main-thread block so the page
+            // cannot swap to a LAN/cleartext page between check and draw.
+            gateCurrentPage()?.let { return@withContext Result.failure(it) }
             val w = webView.width
             val h = webView.height
             if (w <= 0 || h <= 0) {
@@ -498,6 +520,7 @@ class BrowserController(val webView: WebView) {
             return Result.failure(BrowserError.StaleRef(ref))
         }
         val reply = evalFixed(JS_CLICK.replace("__REF__", quoteJs(ref)))
+            .getOrElse { return Result.failure(it) }
             ?: return Result.failure(BrowserError.PageError("Click failed (page not ready?)."))
         val result = interpretReply(reply, ref)
         if (result.isSuccess) delay(SETTLE_MS) // let navigation/DOM settle before next snapshot
@@ -522,6 +545,7 @@ class BrowserController(val webView: WebView) {
             .replace("__SUBMIT__", if (submit) "true" else "false")
             .replace("__TEXT__", quoteJs(text))
         val reply = evalFixed(js)
+            .getOrElse { return Result.failure(it) }
             ?: return Result.failure(BrowserError.PageError("Typing failed (page not ready?)."))
         val result = interpretReply(reply, ref ?: "focused field")
         if (result.isSuccess && submit) delay(SETTLE_MS)
@@ -556,21 +580,40 @@ class BrowserController(val webView: WebView) {
     // ------------------------------------------------------------------ JS plumbing
 
     /**
+     * Gate for agent perception/actions on the page already open: the same
+     * [gate] navigation uses, with no private-network allowance. A blank
+     * tab (no URL yet / about:blank) has nothing private to protect.
+     * Main thread only (reads [WebView.getUrl]).
+     */
+    private fun gateCurrentPage(): BrowserError? {
+        val url = webView.url ?: return null
+        if (url == "about:blank") return null
+        return gate(url, allowPrivateNetwork = false)
+    }
+
+    /**
      * Runs one of the fixed expressions above and returns its string result.
      * evaluateJavascript hands back a JSON-encoded string (or "null"); decode
-     * it manually so this file has no org.json dependency.
+     * it manually so this file has no org.json dependency. The current page
+     * is gated on the main thread immediately before evaluating, so
+     * snapshot/readText/click/type can never run on a private/LAN or
+     * cleartext page the user happened to leave open.
      */
-    private suspend fun evalFixed(js: String): String? = withContext(Dispatchers.Main) {
-        // Bounded: if the page navigates away or the WebView is destroyed
-        // mid-evaluation the callback may never fire, and an unbounded
-        // wait would hang the agent turn forever.
-        val raw = withTimeoutOrNull(EVAL_TIMEOUT_MS) {
-            suspendCancellableCoroutine<String?> { cont ->
-                webView.evaluateJavascript(js) { value -> if (cont.isActive) cont.resume(value) }
+    private suspend fun evalFixed(js: String): Result<String?> =
+        withContext(Dispatchers.Main) {
+            gateCurrentPage()?.let { return@withContext Result.failure(it) }
+            // Bounded: if the page navigates away or the WebView is destroyed
+            // mid-evaluation the callback may never fire, and an unbounded
+            // wait would hang the agent turn forever.
+            val raw = withTimeoutOrNull(EVAL_TIMEOUT_MS) {
+                suspendCancellableCoroutine<String?> { cont ->
+                    webView.evaluateJavascript(js) { value ->
+                        if (cont.isActive) cont.resume(value)
+                    }
+                }
             }
+            Result.success(decodeJsString(raw))
         }
-        decodeJsString(raw)
-    }
 
     companion object {
         const val MAX_ACTIONS = 40

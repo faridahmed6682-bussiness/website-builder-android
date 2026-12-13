@@ -1,5 +1,6 @@
 package com.farid.websitebuilder.net
 
+import com.farid.websitebuilder.health.HealthGate
 import java.security.MessageDigest
 import java.time.Instant
 import java.time.ZoneId
@@ -196,6 +197,9 @@ class Router(
             val provider = Providers.byId(candidate.providerId) ?: continue
             // A tool-needing turn must not land on a chat-only lane/model.
             if (tools.isNotEmpty() && (!provider.supportsTools || !candidate.supportsTools)) continue
+            // Health auto-skip: a lane the checker recently found dead /
+            // quota-parked is not retried until its skip window lapses.
+            if (HealthGate.isLaneSkipped(provider.id, clock())) continue
             // Discovery lanes carry a blank model until resolved: parking
             // must key on the RESOLVED id, never the blank placeholder
             // (that would block the whole lane until midnight even after
@@ -317,8 +321,14 @@ class Router(
                             park = !reasoningOnly,
                         )
                         if (emitted) throw PartialStreamException(e)
-                        // Request-fault 400: every model would reject it.
-                        if (e.httpStatus == 400 && !e.isModelFault) throw e
+                        // Non-model 400: often lane/model-shaped in
+                        // practice (strict parameter validation, context
+                        // caps, unsupported fields) even when the body
+                        // does not name the model, so do NOT abort the
+                        // whole chain — skip this candidate's other keys
+                        // (same model would reject identically) and let
+                        // the next candidate try.
+                        if (e.httpStatus == 400 && !e.isModelFault) skipCandidate = true
                         // Reasoning-only is model-shaped: the same model
                         // on the next key would likely repeat it.
                         if (reasoningOnly) skipCandidate = true

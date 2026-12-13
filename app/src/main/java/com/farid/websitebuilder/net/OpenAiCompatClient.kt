@@ -298,7 +298,24 @@ class OpenAiCompatClient(
         discoveryHttp.newCall(builder.build()).execute().use { response ->
             if (!response.isSuccessful) throw errorFrom(response, "", apiKey)
             val text = response.body?.string().orEmpty()
-            val root = MiniJson.parse(text) as? Map<*, *> ?: return emptyList()
+            // A 200 with a non-JSON body (HTML error/login page from a
+            // lane or proxy) is a provider failure, not a caller bug:
+            // surface ApiException like every other failure here, never
+            // MiniJson's IllegalArgumentException (which crashed the
+            // health probe). 502, not the raw 200, so status-based
+            // classification does not read it as a healthy reply.
+            val root = try {
+                MiniJson.parse(text) as? Map<*, *> ?: return emptyList()
+            } catch (e: IllegalArgumentException) {
+                throw ApiException(
+                    provider.id, "", 502,
+                    scrub(
+                        "models list returned HTTP ${response.code} with a non-JSON body",
+                        apiKey,
+                    ),
+                    cause = e,
+                )
+            }
             val data = root["data"] as? List<*> ?: return emptyList()
             return data.mapNotNull { (it as? Map<*, *>)?.get("id") as? String }
         }
