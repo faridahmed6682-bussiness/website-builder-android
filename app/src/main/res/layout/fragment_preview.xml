@@ -16,26 +16,46 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="প্রিভিউ"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="@string/nav_preview"
             android:textAppearance="?android:attr/textAppearanceLarge" />
 
         <Button
             android:id="@+id/btnPhone"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="ফোন" />
+            android:minHeight="48dp"
+            android:minWidth="0dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="@string/preview_phone" />
 
         <Button
             android:id="@+id/btnDesktop"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="ডেস্কটপ" />
+            android:minHeight="48dp"
+            android:minWidth="0dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="@string/preview_desktop_short" />
 
         <Button
             android:id="@+id/btnReload"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="রিলোড" />
+            android:minHeight="48dp"
+            android:minWidth="0dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="@string/preview_reload_short" />
     </LinearLayout>
 
     <FrameLayout
@@ -54,7 +74,7 @@
             android:layout_height="match_parent"
             android:gravity="center"
             android:padding="24dp"
-            android:text="প্রিভিউ দেখানোর মতো index.html পাওয়া যায়নি। আগে প্রজেক্ট তৈরি করুন।"
+            android:text="@string/preview_no_index"
             android:textAppearance="?android:attr/textAppearanceMedium"
             android:visibility="gone" />
     </FrameLayout>

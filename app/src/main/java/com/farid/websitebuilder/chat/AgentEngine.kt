@@ -154,6 +154,12 @@ class AgentEngine(
     private val questions: QuestionHandler? = null,
     private val webSearch: WebSearchHandler? = null,
     private val config: AgentEngineConfig = AgentEngineConfig(),
+    /**
+     * Per-chat workspace store: checkpoints are mirrored here so each
+     * chat keeps its own resume point (the prefs checkpoint is a
+     * single global slot two chats would overwrite). Null in tests.
+     */
+    private val workspaceStore: ChatWorkspaceStore? = null,
 ) {
 
     @Volatile
@@ -445,7 +451,11 @@ class AgentEngine(
         pendingOptions: List<String> = emptyList(),
         clearCheckpoint: Boolean = true,
     ): TurnResult {
-        if (clearCheckpoint) clearCheckpoint()
+        if (clearCheckpoint) {
+            clearCheckpoint()
+            // Clean finish: this chat's workspace turn goes idle too.
+            runCatching { workspaceStore?.markTurnFinished(request.sessionId) }
+        }
         if (request.persist) {
             sessions?.appendMessage(
                 ChatMessage(
@@ -481,15 +491,23 @@ class AgentEngine(
         state: String,
         visibleText: StringBuilder,
     ) {
-        val prefs = checkpointPrefs ?: return
-        prefs.edit()
-            .putString(KEY_CP_SESSION, sessionId)
-            .putString(KEY_CP_TURN, turnId)
-            .putInt(KEY_CP_ROUND, round)
-            .putString(KEY_CP_STATE, state)
-            .putLong(KEY_CP_UPDATED, System.currentTimeMillis())
-            .putString(KEY_CP_PARTIAL, visibleText.toString().takeLast(MAX_PARTIAL_TAIL_CHARS))
-            .apply()
+        val now = System.currentTimeMillis()
+        val tail = visibleText.toString().takeLast(MAX_PARTIAL_TAIL_CHARS)
+        checkpointPrefs?.edit()
+            ?.putString(KEY_CP_SESSION, sessionId)
+            ?.putString(KEY_CP_TURN, turnId)
+            ?.putInt(KEY_CP_ROUND, round)
+            ?.putString(KEY_CP_STATE, state)
+            ?.putLong(KEY_CP_UPDATED, now)
+            ?.putString(KEY_CP_PARTIAL, tail)
+            ?.apply()
+        // Mirror into THIS chat's workspace (never another chat's);
+        // a workspace write failure must not break the turn.
+        runCatching {
+            workspaceStore?.saveCheckpoint(
+                TurnCheckpoint(sessionId, turnId, round, state, now, tail),
+            )
+        }
     }
 
     // ---------------------------------------------------------------- tools
@@ -931,6 +949,7 @@ class AgentEngine(
             questions = questions,
             webSearch = webSearch,
             config = config,
+            workspaceStore = ChatWorkspaceStore(context),
         )
 
         val DEFAULT_SYSTEM_PROMPT: String = """

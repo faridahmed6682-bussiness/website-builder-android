@@ -1,7 +1,6 @@
 package com.farid.websitebuilder.agents
 
 import android.content.Context
-import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
@@ -11,6 +10,8 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import androidx.core.content.ContextCompat
+import com.farid.websitebuilder.R
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.color.MaterialColors
 
@@ -53,15 +54,26 @@ object TeamUi {
         SliceStatus.INTERRUPTED -> "!"
     }
 
-    /** Fixed status colours, legible on light and dark surfaces. */
-    fun statusColor(status: SliceStatus): Int = when (status) {
-        SliceStatus.QUEUED, SliceStatus.DEFERRED -> Color.rgb(0x8A, 0x8A, 0x8A)
-        SliceStatus.RUNNING, SliceStatus.MERGING -> Color.rgb(0x1E, 0x88, 0xE5)
-        SliceStatus.DONE -> Color.rgb(0x2E, 0x7D, 0x32)
-        SliceStatus.FAILED -> Color.rgb(0xC6, 0x28, 0x28)
-        SliceStatus.CANCELLED -> Color.rgb(0xEF, 0x6C, 0x00)
-        SliceStatus.INTERRUPTED -> Color.rgb(0xAD, 0x14, 0x57)
-    }
+    /**
+     * Status colours from res/values/colors.xml (+ values-night twin):
+     * each name resolves to its light/dark value, so status text and
+     * chip strokes stay AA-legible in both modes. The old fixed
+     * mid-tone hexes were too pale on light surfaces / too dark on
+     * dark ones.
+     */
+    fun statusColor(context: Context, status: SliceStatus): Int =
+        ContextCompat.getColor(
+            context,
+            when (status) {
+                SliceStatus.QUEUED, SliceStatus.DEFERRED ->
+                    R.color.text_secondary
+                SliceStatus.RUNNING, SliceStatus.MERGING -> R.color.info
+                SliceStatus.DONE -> R.color.success
+                SliceStatus.FAILED -> R.color.error
+                SliceStatus.CANCELLED -> R.color.warning
+                SliceStatus.INTERRUPTED -> R.color.primary
+            },
+        )
 
     fun formatElapsed(elapsedMs: Long): String {
         val totalSeconds = (elapsedMs / 1_000L).coerceAtLeast(0L)
@@ -89,26 +101,28 @@ object TeamUi {
         val surface = MaterialColors.getColor(
             context,
             com.google.android.material.R.attr.colorSurfaceVariant,
-            Color.LTGRAY,
+            ContextCompat.getColor(context, R.color.surface_variant),
         )
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(context, 16).toFloat()
             setColor(surface)
-            if (status != null) setStroke(dp(context, 1), statusColor(status))
+            if (status != null) {
+                setStroke(dp(context, 1), statusColor(context, status))
+            }
         }
     }
 
     internal fun onSurfaceColor(context: Context): Int = MaterialColors.getColor(
         context,
         com.google.android.material.R.attr.colorOnSurface,
-        Color.BLACK,
+        ContextCompat.getColor(context, R.color.text_primary),
     )
 
     internal fun onSurfaceVariantColor(context: Context): Int = MaterialColors.getColor(
         context,
         com.google.android.material.R.attr.colorOnSurfaceVariant,
-        Color.DKGRAY,
+        ContextCompat.getColor(context, R.color.text_secondary),
     )
 }
 
@@ -266,7 +280,7 @@ class SliceListView(context: Context) : LinearLayout(context) {
         texts.addView(TextView(context).apply {
             text = meta
             textSize = 12f
-            setTextColor(TeamUi.statusColor(state.status))
+            setTextColor(TeamUi.statusColor(context, state.status))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         })

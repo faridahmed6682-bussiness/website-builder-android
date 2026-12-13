@@ -152,7 +152,7 @@ object PushTokenRegistrar {
 
     private fun devicesRef(uid: String) =
         FirebaseFirestore.getInstance()
-            .collection("users").document(uid)
+            .collection("nexus_users").document(uid)
             .collection("devices")
 
     private fun storeToken(context: Context, token: String) {

@@ -50,6 +50,7 @@ import com.farid.websitebuilder.connectors.ConnectorStore
 import com.farid.websitebuilder.core.App
 import com.farid.websitebuilder.core.MessageRole
 import com.farid.websitebuilder.core.Prefs
+import com.farid.websitebuilder.core.Session
 import com.farid.websitebuilder.core.Wiring
 import com.google.android.material.tabs.TabLayout
 import kotlinx.coroutines.delay
@@ -118,6 +119,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnSend: Button
     private lateinit var tvStatus: TextView
     private lateinit var tvTitle: TextView
+    private lateinit var avatarHeader: AvatarView
+
+    /** Drawer side menu (installed in setupDrawer, replaces old panel). */
+    private var sideMenu: SideMenuView? = null
+
+    /** "Is working" bottom sheet, while open (header avatar tap). */
+    private var workingPanel: WorkingPanelHandle? = null
+
+    // Field, so the photo-picker launcher registers before STARTED.
+    private val avatarPicker = AvatarPickerController(this) {
+        refreshAvatars()
+    }
 
     private lateinit var chatAdapter: ChatAdapter
     private lateinit var sessionAdapter: SessionAdapter
@@ -185,6 +198,11 @@ class MainActivity : AppCompatActivity() {
         btnSend = findViewById(R.id.btnSend)
         tvStatus = findViewById(R.id.tvStatus)
         tvTitle = findViewById(R.id.tvTitle)
+        avatarHeader = findViewById(R.id.avatarHeader)
+        avatarHeader.showStatusDot = true
+        avatarHeader.isWorking = agentWorking
+        avatarHeader.setOnClickListener { showWorkingPanel() }
+        refreshAvatars()
 
         loadSessions()
         setupChat()
@@ -256,6 +274,13 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleLaunchIntent(intent, freshLaunch = true)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Avatar/name may have changed elsewhere (panel, settings).
+        if (::avatarHeader.isInitialized) refreshAvatars()
+        sideMenu?.refresh()
     }
 
     override fun onPause() {
@@ -588,6 +613,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun setAgentWorking(working: Boolean) {
         agentWorking = working
+        if (::avatarHeader.isInitialized) avatarHeader.isWorking = working
         btnSend.text = if (working) getString(R.string.stop) else getString(R.string.send)
         tvStatus.text = if (working) getString(R.string.agent_working) else ""
     }
@@ -596,6 +622,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupDrawer() {
         findViewById<Button>(R.id.btnMenu).setOnClickListener {
+            sideMenu?.refresh()
             drawer.openDrawer(Gravity.START)
         }
         findViewById<Button>(R.id.btnNewChat).setOnClickListener { newSession() }
@@ -607,16 +634,130 @@ class MainActivity : AppCompatActivity() {
         rvSessions.layoutManager = LinearLayoutManager(this)
         rvSessions.adapter = sessionAdapter
         refreshDrawerEmpty()
+        // Rich side menu replaces the panel's old children (btnNewChat /
+        // rvSessions / tvDrawerEmpty are gone after this; the lookups
+        // above must stay before it). WhatsApp hook stays null: no
+        // integration exists yet, so the row explains that honestly.
+        sideMenu = SideMenu.installInto(
+            findViewById(R.id.drawerPanel),
+            SideMenuCallbacks(
+                onOpenConnectors = {
+                    drawer.closeDrawer(Gravity.START)
+                    tabLayout.getTabAt(TAB_CONNECTORS)?.select()
+                },
+                onOpenChat = { session ->
+                    ensureUiSession(session)
+                    selectSession(session.id, closeDrawer = true)
+                    tabLayout.getTabAt(TAB_CHAT)?.select()
+                },
+                onNewChat = { space -> newSession(space) },
+                onSettings = {
+                    drawer.closeDrawer(Gravity.START)
+                    tabLayout.getTabAt(TAB_KEYS)?.select()
+                },
+                onDeleteChat = { session -> deleteSession(session.id) },
+            ),
+            sessionsProvider = {
+                // Store rows first (projectId/preview/running), then
+                // UI-only empty chats the store does not know yet.
+                val stored = runCatching {
+                    SessionStore(this).listSessions()
+                }.getOrDefault(emptyList())
+                val uiOnly = sessions.map { ui ->
+                    Session(
+                        id = ui.id,
+                        title = ui.title,
+                        updatedAtMs = ui.updatedAt,
+                    )
+                }
+                (stored + uiOnly).distinctBy { it.id }
+            },
+            currentSessionIdProvider = { currentSessionId },
+        )
     }
 
+    /**
+     * Old drawer-empty label is replaced by the side menu; every
+     * sessions-changed call site now just refreshes the menu.
+     */
     private fun refreshDrawerEmpty() {
-        findViewById<TextView>(R.id.tvDrawerEmpty).visibility =
-            if (sessions.isEmpty()) View.VISIBLE else View.GONE
+        sideMenu?.refresh()
     }
 
-    private fun newSession() {
+    /** Make sure a SessionStore chat exists in the UI session list. */
+    private fun ensureUiSession(session: Session) {
+        if (sessions.none { it.id == session.id }) {
+            sessions.add(
+                0,
+                UiSession(
+                    id = session.id,
+                    title = session.title.ifBlank { DEFAULT_SESSION_TITLE },
+                    updatedAt = session.updatedAtMs,
+                ),
+            )
+            saveSessions()
+        }
+    }
+
+    /** Header avatar tap: "is working" panel with avatar-edit hook. */
+    private fun showWorkingPanel() {
+        workingPanel = WorkingPanel.show(
+            this,
+            WorkingPanelHooks(
+                onEditAvatarClick = { avatarPicker.showDialog() },
+                currentSessionId = { currentSessionId },
+                liveToolSteps = {
+                    chatAdapter.snapshot()
+                        .filterIsInstance<ChatItem.ToolStep>()
+                },
+                browserState = {
+                    browserFragment?.controller?.let { ctrl ->
+                        WorkingBrowserState(
+                            url = ctrl.currentUrl,
+                            title = ctrl.currentTitle,
+                            paused = ctrl.paused,
+                            canGoBack = ctrl.canGoBack,
+                            canGoForward = ctrl.canGoForward,
+                            actionsUsed = ctrl.actionsUsed,
+                            actionsRemaining = ctrl.actionsRemaining,
+                        )
+                    }
+                },
+                onOpenBrowserTab = {
+                    tabLayout.getTabAt(TAB_BROWSER)?.select()
+                },
+                onSessionClick = { sessionId ->
+                    val stored = runCatching {
+                        SessionStore(this).getSession(sessionId)
+                    }.getOrNull()
+                    if (stored != null) ensureUiSession(stored)
+                    selectSession(sessionId, closeDrawer = true)
+                    tabLayout.getTabAt(TAB_CHAT)?.select()
+                },
+            ),
+        )
+    }
+
+    private fun refreshAvatars() {
+        val name = Prefs.get(this).assistantName
+        if (::avatarHeader.isInitialized) avatarHeader.refresh(name)
+        workingPanel?.refreshAvatar()
+    }
+
+    private fun newSession(space: SideMenuSpace? = null) {
+        // Inside a space the session must exist in SessionStore with
+        // projectId = space id, or the side-menu space filter/count
+        // can never see it. Plain new chat keeps the old UI-only flow.
+        val storedId = space?.let {
+            runCatching {
+                SessionStore(this).createSession(
+                    title = DEFAULT_SESSION_TITLE,
+                    projectId = it.id,
+                ).id
+            }.getOrNull()
+        }
         val session = UiSession(
-            id = UUID.randomUUID().toString(),
+            id = storedId ?: UUID.randomUUID().toString(),
             title = DEFAULT_SESSION_TITLE,
             updatedAt = System.currentTimeMillis(),
         )
@@ -658,21 +799,35 @@ class MainActivity : AppCompatActivity() {
             .setMessage("“${session.title}” চ্যাটটি মুছে যাবে।")
             .setNegativeButton(R.string.cancel, null)
             .setPositiveButton(R.string.delete) { _, _ ->
-                // SessionStore is merged back into the drawer on load /
-                // sessions-changed, so deleting only the UI cache would
-                // resurrect the chat.
-                runCatching { SessionStore(this).deleteSession(session.id) }
-                sessions.removeAll { it.id == session.id }
-                prefs.edit().remove(messagesKey(session.id)).apply()
-                saveSessions()
-                sessionAdapter.notifyDataSetChanged()
-                refreshDrawerEmpty()
-                if (currentSessionId == session.id) {
-                    if (sessions.isEmpty()) newSession()
-                    else selectSession(sessions.first().id, closeDrawer = false)
-                }
+                deleteSession(session.id)
             }
             .show()
+    }
+
+    /**
+     * Delete a chat everywhere (SessionStore + UI cache). Returns true
+     * when the chat existed. Shared by the old drawer long-press and
+     * the side menu's onDeleteChat (which confirms before calling).
+     */
+    private fun deleteSession(sessionId: String): Boolean {
+        // SessionStore is merged back into the drawer on load /
+        // sessions-changed, so deleting only the UI cache would
+        // resurrect the chat.
+        val existed = sessions.any { it.id == sessionId } ||
+            runCatching {
+                SessionStore(this).getSession(sessionId) != null
+            }.getOrDefault(false)
+        runCatching { SessionStore(this).deleteSession(sessionId) }
+        sessions.removeAll { it.id == sessionId }
+        prefs.edit().remove(messagesKey(sessionId)).apply()
+        saveSessions()
+        sessionAdapter.notifyDataSetChanged()
+        refreshDrawerEmpty()
+        if (currentSessionId == sessionId) {
+            if (sessions.isEmpty()) newSession()
+            else selectSession(sessions.first().id, closeDrawer = false)
+        }
+        return existed
     }
 
     private fun onSessionsChanged(intent: Intent) {

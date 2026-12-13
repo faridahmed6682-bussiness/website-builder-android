@@ -19,6 +19,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.ContextCompat
+import com.farid.websitebuilder.R
 import com.farid.websitebuilder.chat.SessionStore
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.core.Prefs
@@ -388,6 +390,54 @@ class SideMenuView(
     private var currentSessionIdOverride: String? = null
     private var whatsAppStatusOverride: WhatsAppStatus? = null
     private var whatsAppDetail: String = ""
+
+    // Palette from res/values/colors.xml (+ values-night twin), resolved
+    // once per view creation so light/dark both work. Never hard-code
+    // hex here: the old dark-only constants made the drawer unreadable
+    // in light mode.
+    private fun themeColor(resId: Int): Int =
+        ContextCompat.getColor(context, resId)
+
+    private val COLOR_PRIMARY: Int = themeColor(R.color.primary)
+    // Pressed compose pill: on_primary_container is darker than primary
+    // in light mode and lighter in dark mode, readable with on_primary.
+    private val COLOR_PRIMARY_PRESSED: Int =
+        themeColor(R.color.on_primary_container)
+    private val COLOR_ON_PRIMARY: Int = themeColor(R.color.on_primary)
+    private val COLOR_PRIMARY_CONTAINER: Int =
+        themeColor(R.color.primary_container)
+    private val COLOR_ON_PRIMARY_CONTAINER: Int =
+        themeColor(R.color.on_primary_container)
+    private val COLOR_TERTIARY_CONTAINER: Int =
+        themeColor(R.color.tertiary_container)
+    private val COLOR_SURFACE: Int = themeColor(R.color.surface)
+    private val COLOR_SURFACE_CONTAINER: Int =
+        themeColor(R.color.surface_container)
+    private val COLOR_SURFACE_CONTAINER_HIGH: Int =
+        themeColor(R.color.surface_container_high)
+    private val COLOR_DIVIDER: Int = themeColor(R.color.divider)
+    private val COLOR_TEXT_PRIMARY: Int = themeColor(R.color.text_primary)
+    private val COLOR_TEXT_SECONDARY: Int =
+        themeColor(R.color.text_secondary)
+    private val COLOR_TEXT_HINT: Int = themeColor(R.color.text_hint)
+    private val COLOR_SUCCESS: Int = themeColor(R.color.success)
+    private val COLOR_WARNING: Int = themeColor(R.color.warning)
+    private val COLOR_ERROR: Int = themeColor(R.color.error)
+    // Glyph on the container-coloured space tiles: flips with the mode
+    // (dark indigo on pale tiles in light, pale on deep tiles in dark).
+    private val COLOR_ON_TILE: Int =
+        themeColor(R.color.on_primary_container)
+    // WhatsApp tile: tertiary green + its on-colour, so the glyph stays
+    // readable when tertiary lightens in dark mode.
+    private val COLOR_WHATSAPP_TILE: Int = themeColor(R.color.tertiary)
+    private val COLOR_ON_WHATSAPP_TILE: Int =
+        themeColor(R.color.on_tertiary)
+    private val COLOR_SPACE_TILE_BLUE: Int =
+        themeColor(R.color.info_container)
+    private val COLOR_SPACE_TILE_AMBER: Int =
+        themeColor(R.color.warning_container)
+    private val COLOR_SPACE_TILE_ROSE: Int =
+        themeColor(R.color.error_container)
 
     private val searchInput: EditText
     private val clearSearchButton: TextView
@@ -790,7 +840,7 @@ class SideMenuView(
         val row = actionRow(
             glyph = "✆",
             glyphBackground = rounded(COLOR_WHATSAPP_TILE, 10),
-            glyphColor = Color.WHITE,
+            glyphColor = COLOR_ON_WHATSAPP_TILE,
             title = "WhatsApp",
             subtitle = subtitle,
             trailing = "›",
@@ -1120,8 +1170,8 @@ class SideMenuView(
         subtitle: String,
         trailing: String?,
         selected: Boolean,
-        glyphColor: Int = COLOR_TEXT_PRIMARY,
-        titleColor: Int = COLOR_TEXT_PRIMARY,
+        glyphColor: Int? = null,
+        titleColor: Int? = null,
         trailingSizeSp: Float = 16f,
         statusDotColor: Int? = null,
         onClick: () -> Unit,
@@ -1142,11 +1192,14 @@ class SideMenuView(
             setOnClickListener { onClick() }
         }
         row.addView(
-            tileView(glyph, 15f, glyphBackground, glyphColor, sizeDp = 38)
+            tileView(
+                glyph, 15f, glyphBackground,
+                glyphColor ?: COLOR_TEXT_PRIMARY, sizeDp = 38,
+            )
         )
         val texts = LinearLayout(context).apply { orientation = VERTICAL }
         texts.addView(
-            label(title, 14f, titleColor, bold = selected)
+            label(title, 14f, titleColor ?: COLOR_TEXT_PRIMARY, bold = selected)
         )
         texts.addView(label(subtitle, 11f, COLOR_TEXT_SECONDARY))
         row.addView(
@@ -1338,31 +1391,5 @@ class SideMenuView(
         return value.toString().map { ch ->
             if (ch in '0'..'9') digits[ch - '0'] else ch
         }.joinToString("")
-    }
-
-    private companion object {
-        // Palette mirrors res/values/colors.xml (dark-first site theme);
-        // hard-coded so this file needs no R/layout resources.
-        val COLOR_PRIMARY: Int = Color.parseColor("#818CF8")
-        val COLOR_PRIMARY_PRESSED: Int = Color.parseColor("#6366F1")
-        val COLOR_ON_PRIMARY: Int = Color.parseColor("#1E1B4B")
-        val COLOR_PRIMARY_CONTAINER: Int = Color.parseColor("#312E81")
-        val COLOR_ON_PRIMARY_CONTAINER: Int = Color.parseColor("#E0E7FF")
-        val COLOR_TERTIARY_CONTAINER: Int = Color.parseColor("#064E3B")
-        val COLOR_SURFACE: Int = Color.parseColor("#0B1120")
-        val COLOR_SURFACE_CONTAINER: Int = Color.parseColor("#0F172A")
-        val COLOR_SURFACE_CONTAINER_HIGH: Int = Color.parseColor("#1E293B")
-        val COLOR_DIVIDER: Int = Color.parseColor("#1E293B")
-        val COLOR_TEXT_PRIMARY: Int = Color.parseColor("#E2E8F0")
-        val COLOR_TEXT_SECONDARY: Int = Color.parseColor("#94A3B8")
-        val COLOR_TEXT_HINT: Int = Color.parseColor("#64748B")
-        val COLOR_SUCCESS: Int = Color.parseColor("#34D399")
-        val COLOR_WARNING: Int = Color.parseColor("#FBBF24")
-        val COLOR_ERROR: Int = Color.parseColor("#FB7185")
-        val COLOR_ON_TILE: Int = Color.parseColor("#E0E7FF")
-        val COLOR_WHATSAPP_TILE: Int = Color.parseColor("#128C4B")
-        val COLOR_SPACE_TILE_BLUE: Int = Color.parseColor("#0C4A6E")
-        val COLOR_SPACE_TILE_AMBER: Int = Color.parseColor("#713F12")
-        val COLOR_SPACE_TILE_ROSE: Int = Color.parseColor("#881337")
     }
 }

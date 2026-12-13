@@ -37,6 +37,16 @@
                 android:textColor="@color/text_primary"
                 android:textSize="20sp" />
 
+            <!-- সহকারীর অ্যাভাটার: ট্যাপে "কাজ চলছে" প্যানেল (WorkingPanel)
+                 খোলে; প্যানেলের ব্যাজ থেকে ছবি বদলানো যায়। -->
+            <com.farid.websitebuilder.ui.AvatarView
+                android:id="@+id/avatarHeader"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:layout_marginStart="2dp"
+                android:layout_marginEnd="8dp"
+                android:contentDescription="@string/avatar_content_description" />
+
             <TextView
                 android:id="@+id/tvTitle"
                 android:layout_width="0dp"
@@ -193,7 +203,7 @@
                     android:gravity="center"
                     android:lineSpacingExtra="5sp"
                     android:padding="28dp"
-                    android:text="ব্রাউজার এখানে খুলবে — সহকারী ওয়েবসাইট ঘেঁটে কাজ করবে, আপনি চাইলে নিজে চালাতে পারবেন।"
+                    android:text="@string/browser_placeholder"
                     android:textColor="@color/text_secondary"
                     android:textSize="14sp" />
             </FrameLayout>
@@ -239,7 +249,7 @@
                     android:gravity="center"
                     android:lineSpacingExtra="5sp"
                     android:padding="28dp"
-                    android:text="GitHub, Gmail, Calendar, Drive-এর মতো সার্ভিস এখান থেকে এক ট্যাপে সংযোগ করা যাবে।"
+                    android:text="@string/connectors_placeholder"
                     android:textColor="@color/text_secondary"
                     android:textSize="14sp" />
             </FrameLayout>
@@ -264,39 +274,47 @@
                 <Button
                     android:id="@+id/btnModeCoder"
                     android:layout_width="wrap_content"
-                    android:layout_height="38dp"
+                    android:layout_height="48dp"
                     android:minWidth="0dp"
                     android:tag="coder"
+                    android:ellipsize="end"
+                    android:maxLines="1"
                     android:text="@string/mode_coder"
                     android:textSize="12sp" />
 
                 <Button
                     android:id="@+id/btnModeGeneral"
                     android:layout_width="wrap_content"
-                    android:layout_height="38dp"
+                    android:layout_height="48dp"
                     android:layout_marginStart="8dp"
                     android:minWidth="0dp"
                     android:tag="general"
+                    android:ellipsize="end"
+                    android:maxLines="1"
                     android:text="@string/mode_general"
                     android:textSize="12sp" />
 
                 <Button
                     android:id="@+id/btnModeImage"
                     android:layout_width="wrap_content"
-                    android:layout_height="38dp"
+                    android:layout_height="48dp"
                     android:layout_marginStart="8dp"
                     android:minWidth="0dp"
                     android:tag="image"
+                    android:ellipsize="end"
+                    android:maxLines="1"
                     android:text="@string/mode_image"
                     android:textSize="12sp" />
 
                 <Button
                     android:id="@+id/btnModeSearch"
                     android:layout_width="wrap_content"
-                    android:layout_height="38dp"
+                    android:layout_height="48dp"
                     android:layout_marginStart="8dp"
                     android:minWidth="0dp"
                     android:tag="search"
+                    android:ellipsize="end"
+                    android:maxLines="1"
                     android:text="@string/mode_search"
                     android:textSize="12sp" />
             </LinearLayout>
@@ -336,7 +354,7 @@
                 android:id="@+id/btnAttach"
                 android:layout_width="48dp"
                 android:layout_height="52dp"
-                android:contentDescription="ছবি বা ফাইল যোগ করুন"
+                android:contentDescription="@string/attach_file"
                 android:minWidth="0dp"
                 android:text="＋"
                 android:textSize="20sp" />
@@ -346,7 +364,7 @@
                 android:layout_width="48dp"
                 android:layout_height="52dp"
                 android:layout_marginStart="4dp"
-                android:contentDescription="বলে লিখুন"
+                android:contentDescription="@string/voice_input"
                 android:minWidth="0dp"
                 android:text="🎤"
                 android:textSize="18sp" />
@@ -378,6 +396,8 @@
                 android:layout_height="52dp"
                 android:layout_marginStart="8dp"
                 android:minWidth="64dp"
+                android:ellipsize="end"
+                android:maxLines="1"
                 android:text="@string/send"
                 android:textSize="14sp" />
         </LinearLayout>
@@ -414,7 +434,9 @@
             android:layout_width="match_parent"
             android:layout_height="48dp"
             android:layout_marginTop="16dp"
-            android:text="＋ নতুন চ্যাট"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="@string/new_chat_plus"
             android:textSize="14sp" />
 
         <TextView
@@ -449,7 +471,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
             android:lineSpacingExtra="4sp"
-            android:text="সেশন চেপে ধরলে মুছতে পারবেন।"
+            android:text="@string/drawer_footer_hint"
             android:textColor="@color/text_hint"
             android:textSize="11sp" />
     </LinearLayout>

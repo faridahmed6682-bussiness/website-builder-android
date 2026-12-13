@@ -37,7 +37,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
-            android:text="লাইভ কল"
+            android:text="@string/call_title"
             android:textColor="@color/text_primary"
             android:textSize="15sp"
             android:textStyle="bold" />
@@ -50,7 +50,7 @@
             android:layout_weight="1"
             android:ellipsize="end"
             android:maxLines="1"
-            android:text="কল বন্ধ আছে"
+            android:text="@string/call_status_off"
             android:textColor="@color/text_secondary"
             android:textSize="12sp" />
 
@@ -91,6 +91,8 @@
             android:layout_height="48dp"
             android:layout_weight="1.2"
             android:contentDescription="@string/call_start"
+            android:ellipsize="end"
+            android:maxLines="1"
             android:minWidth="0dp"
             android:text="@string/call_start"
             android:textSize="13sp" />
@@ -102,6 +104,8 @@
             android:layout_marginStart="8dp"
             android:layout_weight="0.7"
             android:contentDescription="@string/call_mute"
+            android:ellipsize="end"
+            android:maxLines="1"
             android:minWidth="0dp"
             android:text="@string/call_mute"
             android:textSize="13sp"
@@ -114,6 +118,8 @@
             android:layout_marginStart="8dp"
             android:layout_weight="1"
             android:contentDescription="@string/call_use_ptt"
+            android:ellipsize="end"
+            android:maxLines="1"
             android:minWidth="0dp"
             android:text="@string/call_use_ptt"
             android:textSize="13sp"

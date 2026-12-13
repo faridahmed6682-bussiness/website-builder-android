@@ -16,20 +16,34 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="ফাইলসমূহ"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="@string/files_title"
             android:textAppearance="?android:attr/textAppearanceLarge" />
 
         <Button
             android:id="@+id/btnCollapseAll"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="সব বন্ধ" />
+            android:minHeight="48dp"
+            android:minWidth="0dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="@string/files_collapse_all" />
 
         <Button
             android:id="@+id/btnRefresh"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="রিফ্রেশ" />
+            android:minHeight="48dp"
+            android:minWidth="0dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="@string/files_refresh" />
     </LinearLayout>
 
     <TextView
@@ -61,7 +75,7 @@
             android:layout_height="match_parent"
             android:gravity="center"
             android:padding="24dp"
-            android:text="এই প্রজেক্টে এখনো কোনো ফাইল নেই।"
+            android:text="@string/files_project_empty"
             android:textAppearance="?android:attr/textAppearanceMedium"
             android:visibility="gone" />
 
@@ -93,13 +107,25 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:enabled="false"
-                    android:text="সংরক্ষণ" />
+                    android:minHeight="48dp"
+            android:minWidth="0dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+                    android:text="@string/editor_save" />
 
                 <Button
                     android:id="@+id/btnCloseEditor"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="বন্ধ" />
+                    android:minHeight="48dp"
+            android:minWidth="0dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+                    android:text="@string/editor_close" />
             </LinearLayout>
 
             <EditText
@@ -109,7 +135,7 @@
                 android:layout_margin="8dp"
                 android:layout_weight="1"
                 android:gravity="top|start"
-                android:hint="ফাইলের লেখা এখানে দেখা যাবে"
+                android:hint="@string/editor_hint"
                 android:inputType="textMultiLine|textNoSuggestions"
                 android:overScrollMode="always"
                 android:padding="10dp"

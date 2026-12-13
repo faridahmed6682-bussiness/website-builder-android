@@ -1,14 +1,189 @@
 # ওয়েবসাইট বিল্ডার (Website Builder Agent — Android)
 
-Android app version of the website-builder agent. Bengali-first UI, chat + tool
-calling, website building with preview/files, in-app browser automation,
-background agent work with notifications, live voice call (background too),
-subagent team with live activity feed, one-click connectors (GitHub, Gmail,
-Calendar, Drive, Facebook Page, Supabase, Railway, Stripe, Sentry, Figma).
+বাংলা-প্রথম Android অ্যাপ: ওয়েবসাইট বিল্ডার এজেন্টের মোবাইল সংস্করণ।
+[English below](#english).
 
-- Light work runs phone-direct (own Gemini/Groq/OpenRouter keys + keyless free
-  lanes); heavy verify/MCP goes to the Render site API.
-- Firebase Auth (Google) + Firestore preferences, same project as the website.
-  Add `app/google-services.json` from Firebase console to enable sign-in.
-- APK: every push to `main` builds debug+release APK via GitHub Actions and
-  publishes a GitHub Release with the APKs attached.
+## কী কী আছে
+
+- **চ্যাট + টুল কলিং** — বাংলায় বলুন বা লিখুন; মোড: ওয়েব বিল্ডার, সাধারণ
+  সহকারী, ছবি বানানো, ওয়েব সার্চ। `＋` বোতামে ছবি/ফাইল যোগ, মাইকে বলে লেখা।
+- **ওয়েবসাইট তৈরি** — প্রিভিউ (ফোন/ডেস্কটপ ভিউ) ও ফাইল ট্যাবে তৈরি
+  প্রজেক্টের ফাইল দেখা ও সম্পাদনা।
+- **লাইভ কল** — উপরের বারে শুধু 📞 আইকন; ট্যাপে কল স্ক্রিন খোলে, কল
+  ব্যাকগ্রাউন্ডেও চলে (নোটিফিকেশনসহ), কথায় কাজও করানো যায়।
+- **সাব-এজেন্ট টিম** — লাইভ অ্যাক্টিভিটি তালিকায় কে কী করছে দেখা যায়।
+- **ব্যাকগ্রাউন্ড কাজ** — অ্যাপ বন্ধ/স্ক্রিন অফ থাকলেও কাজ চলতে থাকে,
+  শেষ হলে বা উত্তরের দরকার হলে নোটিফিকেশন আসে।
+- **ইন-অ্যাপ ব্রাউজার** — সহকারী নিজে ওয়েবসাইট ঘেঁটে কাজ করে; চাইলে
+  নিজে চালিয়েও নিতে পারবেন।
+- **এক-ট্যাপ কানেক্টর** — GitHub, Gmail, Calendar, Drive, Facebook Page,
+  Supabase, Railway, Stripe, Sentry, Figma ইত্যাদি।
+- **কী ও ফ্রি মডেল** — নিজের Gemini/Groq/OpenRouter কী (কী ট্যাব) অথবা
+  কী-ছাড়া ফ্রি মডেল; হালকা কাজ ফোন থেকেই সরাসরি চলে, ভারী যাচাই/MCP
+  কাজ যায় Render সার্ভারে (অ্যাপ খুললেই সার্ভার জাগানো হয়)।
+- **সাইন ইন** — Firebase Auth (Google) + Firestore, ওয়েবসাইটের একই
+  প্রজেক্ট; প্রতি-চ্যাট অবস্থা অ্যাপ বন্ধ করে খুললেও থাকে।
+
+## ইনস্টল
+
+1. GitHub রিপোর **Releases** থেকে সবশেষ রিলিজের
+   `website-builder-release.apk` ডাউনলোড করুন (সাধারণ ফোনের জন্য এটাই;
+   `website-builder-debug.apk` পরীক্ষার জন্য, সব ধরনের প্রসেসরে চলে)।
+2. ফাইলটি খুলে ইনস্টল করুন। প্রথমবার Android "অজানা উৎস থেকে ইনস্টল"
+   অনুমতি চাইতে পারে — ব্রাউজার/ফাইল অ্যাপের জন্য অনুমতি দিন।
+3. দরকার: Android 8.0 (API 26) বা তার উপরে। রিলিজ APK শুধু
+   arm64-v8a ফোনের জন্য তৈরি।
+4. আপডেট: নতুন রিলিজের APK আবার ইনস্টল করলেই হবে — তবে সাইনিং কী
+   বদলে গেলে (নিচে দেখুন) Android আপডেট নেবে না; তখন পুরোনো অ্যাপ
+   আনইনস্টল করে নতুনটি বসাতে হবে (চ্যাট/কী মুছে যাবে, তাই আগে সাইন ইন
+   করে সিঙ্ক থাকা ভালো)।
+
+## GitHub Actions রিলিজ
+
+- `main`-এ প্রতিটি পুশে (বা Actions ট্যাব থেকে হাতে চালালে)
+  `.github/workflows/android-release.yml` চলে: ইউনিট টেস্ট →
+  debug + release APK বিল্ড → সাইনিং ফিঙ্গারপ্রিন্ট যাচাই →
+  `v1.0.<run নম্বর>` ট্যাগে GitHub Release, সঙ্গে দুটি APK ও
+  `SHA256SUMS.txt`।
+- টেস্ট বা বিল্ড ফেল করলে রিলিজ প্রকাশ হয় না।
+
+## সাইনিং সিক্রেট (স্থায়ী কী)
+
+সিক্রেট না থাকলে প্রতিটি CI রানে অস্থায়ী debug কী দিয়ে সাইন হয় —
+SHA-1 প্রতিবার বদলায়, ফলে Google সাইন-ইন ভাঙে এবং পুরোনো APK-র
+উপরে আপডেটও বসে না। স্থায়ী সাইনিংয়ের জন্য রিপোর
+**Settings → Secrets and variables → Actions**-এ এই ৪টি সিক্রেট দিন
+(সবগুলোই লাগবে; আংশিক দিলে বিল্ড ইচ্ছে করেই ফেল করবে):
+
+| সিক্রেট | মান |
+|---|---|
+| `ANDROID_KEYSTORE_BASE64` | keystore ফাইলের base64 (`base64 -w0 pinned.keystore`) |
+| `ANDROID_KEYSTORE_PASSWORD` | keystore-এর পাসওয়ার্ড |
+| `ANDROID_KEY_ALIAS` | কী-এর alias |
+| `ANDROID_KEY_PASSWORD` | কী-এর পাসওয়ার্ড |
+
+keystore ফাইল ও পাসওয়ার্ড কখনো রিপোতে কমিট করবেন না (`.gitignore`-এ
+`*.jks`/`*.keystore` বন্ধ করা আছে) এবং keystore-এর ব্যাকআপ নিজের কাছে
+নিরাপদে রাখুন — হারালে একই সাইনিংয়ে আর আপডেট দেওয়া যাবে না।
+
+## Firebase SHA-1 (Google সাইন-ইন)
+
+1. Actions রানের **Summary**-তে (এবং লগের notice-এ) APK-র
+   `SHA-1` ও `SHA-256` ছাপা হয়।
+2. Firebase Console → ওয়েবসাইটের একই প্রজেক্ট → Project settings →
+   Android অ্যাপ `com.farid.websitebuilder` → **Add fingerprint**-এ
+   দুটোই যোগ করুন। সাইনিং কী বদলালে নতুন ফিঙ্গারপ্রিন্ট আবার যোগ
+   করতে হবে, নাহলে Google সাইন-ইন কাজ করবে না।
+3. সেখান থেকে `google-services.json` ডাউনলোড করে `app/` ফোল্ডারে
+   রাখুন (ফাইলটি থাকলেই Firebase চালু হয়; না থাকলে অ্যাপ লোকাল
+   মোডে চলে, সাইন-ইন থাকে না)।
+
+## নিজে বিল্ড
+
+JDK 17 ও Gradle 8.11.1 লাগবে (রিপোতে wrapper jar নেই, তাই Android
+Studio দিয়ে খুলুন অথবা নিজের Gradle ব্যবহার করুন):
+
+```bash
+gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
+```
+
+স্থানীয়ভাবে স্থায়ী কী দিয়ে সাইন করতে চাইলে একই ৪টি মান env হিসেবে
+দিন, তবে base64-এর বদলে ফাইলের পথ: `ANDROID_KEYSTORE_PATH`,
+`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`।
+
+---
+
+<a id="english"></a>
+
+# Website Builder Agent — Android (English)
+
+Bengali-first Android app: the mobile version of the website-builder agent.
+
+## Features
+
+- **Chat + tool calling** — type or speak in Bengali; modes: web builder,
+  general assistant, image creation, web search. `＋` attaches a photo/file,
+  the mic dictates.
+- **Website building** — preview (phone/desktop view) and a Files tab to
+  browse and edit the generated project.
+- **Live call** — a single 📞 icon in the top bar opens the call screen;
+  the call keeps running in the background (with a notification) and spoken
+  commands execute tools.
+- **Subagent team** — live activity list showing who is doing what.
+- **Background work** — turns keep running with the app closed or screen
+  off; a notification arrives when done or when input is needed.
+- **In-app browser** — the agent browses and acts on websites itself; you
+  can take over manually.
+- **One-tap connectors** — GitHub, Gmail, Calendar, Drive, Facebook Page,
+  Supabase, Railway, Stripe, Sentry, Figma, and more.
+- **Keys + free models** — your own Gemini/Groq/OpenRouter keys (Keys tab)
+  or keyless free models; light work runs phone-direct, heavy verify/MCP
+  goes to the Render server (woken when the app opens).
+- **Sign-in** — Firebase Auth (Google) + Firestore, same project as the
+  website; per-chat state survives closing and reopening the app.
+
+## Install
+
+1. Download `website-builder-release.apk` from the latest **Release** on
+   GitHub (that's the one for normal phones; `website-builder-debug.apk`
+   is for testing and runs on every CPU type).
+2. Open the file and install. Android may ask for "install from unknown
+   sources" permission for your browser/file app the first time.
+3. Requires Android 8.0 (API 26) or newer. The release APK is built for
+   arm64-v8a phones only.
+4. To update, install the newer release APK over the old one — unless the
+   signing key changed (see below), in which case Android refuses the
+   update and you must uninstall first (chats/keys are wiped, so sign in
+   and sync beforehand).
+
+## GitHub Actions release
+
+- Every push to `main` (or a manual run from the Actions tab) runs
+  `.github/workflows/android-release.yml`: unit tests → debug + release
+  APKs → signing-fingerprint verification → a GitHub Release tagged
+  `v1.0.<run number>` with both APKs and `SHA256SUMS.txt`.
+- If tests or the build fail, no release is published.
+
+## Signing secrets (pinned key)
+
+With no secrets, each CI run signs with an ephemeral debug key — the
+SHA-1 changes every run, which breaks Google sign-in and prevents
+installing updates over the previous APK. For pinned signing, add these
+four secrets under **Settings → Secrets and variables → Actions**
+(all four are required; a partial set fails the build on purpose):
+
+| Secret | Value |
+|---|---|
+| `ANDROID_KEYSTORE_BASE64` | base64 of the keystore file (`base64 -w0 pinned.keystore`) |
+| `ANDROID_KEYSTORE_PASSWORD` | keystore password |
+| `ANDROID_KEY_ALIAS` | key alias |
+| `ANDROID_KEY_PASSWORD` | key password |
+
+Never commit the keystore or its passwords (`.gitignore` blocks
+`*.jks`/`*.keystore`), and keep a safe backup of the keystore — if it is
+lost, updates can never be signed with the same key again.
+
+## Firebase SHA-1 (Google sign-in)
+
+1. Each Actions run prints the APK `SHA-1` and `SHA-256` in its
+   **Summary** (and as log notices).
+2. Firebase Console → the same project as the website → Project
+   settings → Android app `com.farid.websitebuilder` → **Add
+   fingerprint**: add both. If the signing key ever changes, add the new
+   fingerprints again or Google sign-in will not work.
+3. Download `google-services.json` from there into `app/` (Firebase is
+   enabled only when the file is present; without it the app runs in
+   local mode with no sign-in).
+
+## Build locally
+
+Needs JDK 17 and Gradle 8.11.1 (the repo has no wrapper jar, so open it
+in Android Studio or use your own Gradle):
+
+```bash
+gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
+```
+
+To sign locally with the pinned key, set the same four values as env
+vars, with a file path instead of base64: `ANDROID_KEYSTORE_PATH`,
+`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`.

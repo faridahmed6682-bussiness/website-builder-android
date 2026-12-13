@@ -18,6 +18,7 @@ import com.farid.websitebuilder.browser.BrowserController
 import com.farid.websitebuilder.chat.AgentEngine
 import com.farid.websitebuilder.chat.AgentEngineConfig
 import com.farid.websitebuilder.chat.BrowserToolHandler
+import com.farid.websitebuilder.chat.ChatWorkspaceStore
 import com.farid.websitebuilder.chat.DelegateToolHandler
 import com.farid.websitebuilder.chat.ProjectFiles
 import com.farid.websitebuilder.chat.QuestionHandler
@@ -301,6 +302,8 @@ object Wiring {
         questions = questionHandler(sessionId),
         webSearch = webSearchHandler(),
         config = config,
+        // Per-chat checkpoint mirror (chat/ChatWorkspace.kt).
+        workspaceStore = ChatWorkspaceStore(context),
     )
 
     fun questionHandler(sessionId: String): QuestionHandler =

@@ -16,7 +16,9 @@ import android.media.ExifInterface
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.IconCompat
+import com.farid.websitebuilder.R
 import com.farid.websitebuilder.core.Prefs
 import java.io.File
 import java.io.FileOutputStream
@@ -122,9 +124,6 @@ object AvatarStore {
     private const val TMP_NAME = "agent_avatar.jpg.tmp"
     private const val JPEG_QUALITY = 88
     private const val MIN_SIDE_PX = 48
-
-    /** Flatten colour for transparent PNGs: the app surface (#0B1120). */
-    private const val FLATTEN_COLOR = 0xFF0B1120.toInt()
 
     /** Import failure with a Bengali, user-showable message. */
     class AvatarImportException(messageBn: String) : Exception(messageBn)
@@ -248,7 +247,7 @@ object AvatarStore {
             if (upright !== decoded) decoded.recycle()
         }
         val flattened = try {
-            flatten(square)
+            flatten(appContext, square)
         } finally {
             if (square !== upright) upright.recycle()
         }
@@ -407,7 +406,12 @@ object AvatarStore {
         return cluster.uppercase(Locale.ROOT)
     }
 
-    // Dark, white-text-safe gradient pairs (brand indigo first).
+    // Identity gradient pairs (brand indigo first). Deliberately the
+    // same in light and dark mode — like the launcher-icon colours in
+    // colors.xml — because the initial is always white on a saturated
+    // dark gradient (AA on every pair), so the avatar reads identically
+    // on either surface. These are not surface/text colours; do not
+    // "theme" them per mode or the same name would change identity.
     private val GRADIENTS = arrayOf(
         intArrayOf(0xFF4338CA.toInt(), 0xFF0369A1.toInt()), // indigo → sky
         intArrayOf(0xFF5B21B6.toInt(), 0xFF9D174D.toInt()), // violet → rose
@@ -601,12 +605,19 @@ object AvatarStore {
         return Bitmap.createBitmap(bitmap, x, y, side, side, matrix, true)
     }
 
-    /** Composite onto the surface colour so JPEG storage loses no alpha edge. */
-    private fun flatten(bitmap: Bitmap): Bitmap {
+    /**
+     * Composite onto the current mode's surface colour (R.color.surface,
+     * light/dark twin) so JPEG storage loses no alpha edge. The old
+     * hard-coded dark navy baked a dark background into transparent
+     * PNGs even in light mode. Note the colour is baked at import time:
+     * flipping the system theme afterwards does not re-flatten an
+     * already-stored avatar (re-import to refresh it).
+     */
+    private fun flatten(context: Context, bitmap: Bitmap): Bitmap {
         if (!bitmap.hasAlpha()) return bitmap
         val out = Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
-        canvas.drawColor(FLATTEN_COLOR)
+        canvas.drawColor(ContextCompat.getColor(context, R.color.surface))
         canvas.drawBitmap(bitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
         return out
     }

@@ -213,21 +213,15 @@ class ConnectorStore(context: Context) {
                 // EncryptedSharedPreferences failure after keystore changes)
                 // would otherwise crash every launch forever, because the
                 // store is opened eagerly in init. Fail closed instead:
-                // wipe the unreadable encrypted file and its master key,
+                // wipe only the unreadable encrypted file,
                 // then retry ONCE. Tokens are lost and the user reconnects;
                 // there is still no plaintext fallback. If the retry also
                 // fails, that exception propagates loudly.
                 if (e is IOException || e is java.security.GeneralSecurityException) {
+                    // Delete ONLY this store's file. Never delete the
+                    // shared master-key alias: keys/pool/pairing/push
+                    // stores share it and would be orphaned permanently.
                     runCatching { context.deleteSharedPreferences(PREFS_NAME) }
-                    runCatching {
-                        KeyStore.getInstance("AndroidKeyStore").apply {
-                            load(null)
-                            // MasterKey.Builder's default alias.
-                            if (containsAlias(MASTER_KEY_ALIAS)) {
-                                deleteEntry(MASTER_KEY_ALIAS)
-                            }
-                        }
-                    }
                     createEncryptedPrefs(context)
                 } else {
                     throw e

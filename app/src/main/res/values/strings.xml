@@ -10,6 +10,8 @@
     <string name="nav_preview">প্রিভিউ</string>
     <string name="nav_artifacts">ফাইল</string>
     <string name="nav_browser">ব্রাউজার</string>
+    <string name="nav_keys">কী</string>
+    <string name="nav_connectors">কানেক্টর</string>
     <string name="menu">মেনু</string>
     <string name="new_chat">নতুন চ্যাট</string>
     <string name="more_actions">আরো অপশন</string>
@@ -51,7 +53,7 @@
     <string name="redo">আবার করুন</string>
     <string name="checkpoint">চেকপয়েন্ট</string>
     <string name="restore">ফিরিয়ে আনুন</string>
-    <string name="see_live_preview">Live Preview-এ দেখুন</string>
+    <string name="see_live_preview">লাইভ প্রিভিউতে দেখুন</string>
     <string name="agent_working">কাজ চলছে…</string>
     <string name="agent_thinking">ভাবছে…</string>
     <string name="agent_done">কাজ শেষ হয়েছে</string>
@@ -154,7 +156,7 @@
     <string name="settings_about">সম্পর্কে</string>
     <string name="settings_language">ভাষা</string>
     <string name="settings_free_lanes">ফ্রি মডেল ব্যবহার করুন</string>
-    <string name="deploy">প্রকাশ করুন (Deploy)</string>
+    <string name="deploy">প্রকাশ করুন</string>
     <string name="deploy_done">প্রকাশ হয়েছে</string>
 
     <!-- Status / errors -->
@@ -164,7 +166,7 @@
     <string name="error_generic">কিছু একটা সমস্যা হয়েছে</string>
     <string name="error_network">ইন্টারনেট সংযোগে সমস্যা — আবার চেষ্টা করুন।</string>
     <string name="error_server">সার্ভারে সমস্যা হয়েছে — কিছুক্ষণ পরে আবার চেষ্টা করুন।</string>
-    <string name="error_no_keys">কোনো সচল কী নেই — Keys থেকে কী যোগ করুন, অথবা ফ্রি মডেল চালু করুন।</string>
+    <string name="error_no_keys">কোনো সচল কী নেই — কী ট্যাব থেকে কী যোগ করুন, অথবা ফ্রি মডেল চালু করুন।</string>
 
     <!-- Notifications -->
     <string name="channel_agent_work_name">চলমান কাজ</string>
@@ -183,5 +185,28 @@
     <string name="notification_permission_allow">অনুমতি দিন</string>
     <string name="notification_permission_later">পরে</string>
     <string name="notification_permission_needed">কাজ শেষ হলে জানাতে নোটিফিকেশনের অনুমতি লাগবে।</string>
+
+    <!-- Layout text (moved out of layout XML so every visible string
+         lives here; audit pass 2) -->
+    <string name="avatar_content_description">সহকারীর ছবি — কাজের অবস্থা দেখতে ট্যাপ করুন</string>
+    <string name="attach_file">ছবি বা ফাইল যোগ করুন</string>
+    <string name="voice_input">বলে লিখুন</string>
+    <string name="new_chat_plus">＋ নতুন চ্যাট</string>
+    <string name="drawer_footer_hint">সেশন চেপে ধরলে মুছতে পারবেন।</string>
+    <string name="browser_placeholder">ব্রাউজার এখানে খুলবে — সহকারী ওয়েবসাইট ঘেঁটে কাজ করবে, আপনি চাইলে নিজে চালাতে পারবেন।</string>
+    <string name="connectors_placeholder">GitHub, Gmail, Calendar, Drive-এর মতো সার্ভিস এখান থেকে এক ট্যাপে সংযোগ করা যাবে।</string>
+    <string name="call_title">লাইভ কল</string>
+    <string name="call_status_off">কল বন্ধ আছে</string>
+    <string name="files_title">ফাইলসমূহ</string>
+    <string name="files_collapse_all">সব বন্ধ</string>
+    <string name="files_refresh">রিফ্রেশ</string>
+    <string name="files_project_empty">এই প্রজেক্টে এখনো কোনো ফাইল নেই।</string>
+    <string name="editor_save">সংরক্ষণ</string>
+    <string name="editor_close">বন্ধ</string>
+    <string name="editor_hint">ফাইলের লেখা এখানে দেখা যাবে</string>
+    <string name="preview_phone">ফোন</string>
+    <string name="preview_desktop_short">ডেস্কটপ</string>
+    <string name="preview_reload_short">রিলোড</string>
+    <string name="preview_no_index">প্রিভিউ দেখানোর মতো index.html পাওয়া যায়নি। আগে প্রজেক্ট তৈরি করুন।</string>
 
 </resources>
