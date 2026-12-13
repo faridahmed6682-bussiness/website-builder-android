@@ -8,7 +8,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.util.Base64
-import java.util.concurrent.TimeUnit
+import com.farid.websitebuilder.net.Http
 
 /**
  * S10 — GitHub REST client (PAT-based).
@@ -71,6 +71,20 @@ class GitHubClient(
     private val http: OkHttpClient = defaultHttp(),
     private val baseUrl: String = "https://api.github.com",
 ) {
+    init {
+        // The token must only ever go to an https endpoint (loopback http
+        // is allowed for a local test double). Audit A5.
+        require(Http.isAllowedUrl(baseUrl)) { "GitHub base URL must be https" }
+    }
+
+    /** Validated `/repos/{owner}/{repo}` — owner/repo can never be a path. */
+    private fun repoPath(owner: String, repo: String): String {
+        require(OWNER_OR_REPO.matches(owner) && REPO.matches(repo)) {
+            "Invalid GitHub owner/repo"
+        }
+        return "/repos/$owner/$repo"
+    }
+
     /** Convenience: read the GitHub PAT straight from the encrypted store. */
     constructor(store: ConnectorStore) : this(tokenProvider = { store.tokenFor(Connectors.GITHUB.id) })
 
@@ -110,7 +124,7 @@ class GitHubClient(
 
     /** HEAD sha of [branch], or null if the branch does not exist. */
     suspend fun branchSha(owner: String, repo: String, branch: String): String? = try {
-        request("GET", "/repos/$owner/$repo/git/ref/heads/${branch.urlPath()}")
+        request("GET", "${repoPath(owner, repo)}/git/ref/heads/${branch.urlPath()}")
             .asObject().obj("object")?.str("sha")
     } catch (e: GitHubException) {
         if (e.statusCode == 404) null else throw e
@@ -132,7 +146,7 @@ class GitHubClient(
         val fromSha = branchSha(owner, repo, fromBranch)
             ?: throw GitHubException(404, "Branch '$fromBranch' not found in $owner/$repo")
         val json = request(
-            "POST", "/repos/$owner/$repo/git/refs",
+            "POST", "${repoPath(owner, repo)}/git/refs",
             body = mapOf("ref" to "refs/heads/$newBranch", "sha" to fromSha),
         ).asObject()
         return json.obj("object")?.str("sha") ?: fromSha
@@ -153,13 +167,14 @@ class GitHubClient(
         require(files.isNotEmpty()) { "No files to push" }
         val headSha = branchSha(owner, repo, branch)
             ?: throw GitHubException(404, "Branch '$branch' not found in $owner/$repo")
-        val headCommit = request("GET", "/repos/$owner/$repo/git/commits/$headSha").asObject()
+        val headCommit = request("GET", "${repoPath(owner, repo)}/git/commits/${headSha.requireSha()}").asObject()
         val baseTreeSha = headCommit.obj("tree")?.str("sha")
             ?: throw GitHubException(0, "Could not read base tree of $owner/$repo@$branch")
 
         val treeEntries = files.map { file ->
+            requireSafeTreePath(file.path)
             val blob = request(
-                "POST", "/repos/$owner/$repo/git/blobs",
+                "POST", "${repoPath(owner, repo)}/git/blobs",
                 body = mapOf(
                     "content" to Base64.getEncoder().encodeToString(file.content.toByteArray(Charsets.UTF_8)),
                     "encoding" to "base64",
@@ -174,19 +189,19 @@ class GitHubClient(
         }
 
         val tree = request(
-            "POST", "/repos/$owner/$repo/git/trees",
+            "POST", "${repoPath(owner, repo)}/git/trees",
             body = mapOf("base_tree" to baseTreeSha, "tree" to treeEntries),
         ).asObject()
         val treeSha = tree.str("sha") ?: throw GitHubException(0, "Tree creation failed")
 
         val commit = request(
-            "POST", "/repos/$owner/$repo/git/commits",
+            "POST", "${repoPath(owner, repo)}/git/commits",
             body = mapOf("message" to message, "tree" to treeSha, "parents" to listOf(headSha)),
         ).asObject()
         val commitSha = commit.str("sha") ?: throw GitHubException(0, "Commit creation failed")
 
         request(
-            "PATCH", "/repos/$owner/$repo/git/refs/heads/${branch.urlPath()}",
+            "PATCH", "${repoPath(owner, repo)}/git/refs/heads/${branch.urlPath()}",
             body = mapOf("sha" to commitSha, "force" to false),
         )
         return commitSha
@@ -202,7 +217,7 @@ class GitHubClient(
         body: String = "",
     ): GitHubPullRequest {
         val json = request(
-            "POST", "/repos/$owner/$repo/pulls",
+            "POST", "${repoPath(owner, repo)}/pulls",
             body = mapOf(
                 "title" to title,
                 "head" to head,
@@ -254,16 +269,38 @@ class GitHubClient(
     }
 
     private fun String.urlPath(): String =
-        split('/').joinToString("/") { java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
+        split('/').joinToString("/") { segment ->
+            // "." / ".." segments must never reach the URL as-is: OkHttp
+            // would resolve them and walk the API path (audit A5).
+            if (segment == "." || segment == "..") {
+                segment.replace(".", "%2E")
+            } else {
+                java.net.URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
+            }
+        }
+
+    private fun String.requireSha(): String {
+        require(SHA.matches(this)) { "Invalid commit sha" }
+        return this
+    }
+
+    private fun requireSafeTreePath(path: String) {
+        val segments = path.trim().replace('\\', '/').split('/')
+        require(
+            path.isNotBlank() && !path.startsWith("/") &&
+                segments.none { it.isEmpty() || it == "." || it == ".." } &&
+                segments.firstOrNull() != ".git",
+        ) { "Unsafe repo file path: $path" }
+    }
 
     companion object {
+        private val OWNER_OR_REPO = Regex("[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?")
+        private val REPO = Regex("\\.?[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?")
+        private val SHA = Regex("[0-9a-fA-F]{7,64}")
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
-        fun defaultHttp(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(60, TimeUnit.SECONDS)
-            .build()
+        /** Shared guarded client (cleartext/downgrade/redirect rules). */
+        fun defaultHttp(): OkHttpClient = Http.standard
     }
 }
 

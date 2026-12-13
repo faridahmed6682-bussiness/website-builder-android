@@ -167,6 +167,10 @@
     <string name="notif_agent_failed_title">কাজে সমস্যা হয়েছে</string>
     <string name="notif_live_call_title">লাইভ কল চলছে</string>
     <string name="notif_tap_to_open">খুলতে ট্যাপ করুন</string>
+    <string name="notification_permission_title">নোটিফিকেশন চালু করবেন?</string>
+    <string name="notification_permission_rationale">কাজ শেষ হলে বা সহকারীর আপনার উত্তরের দরকার হলে আমরা জানিয়ে দেবো, যাতে অ্যাপ বন্ধ থাকলেও খবর পান। বিজ্ঞাপন বা অপ্রয়োজনীয় নোটিফিকেশন পাঠানো হবে না।</string>
+    <string name="notification_permission_allow">অনুমতি দিন</string>
+    <string name="notification_permission_later">পরে</string>
     <string name="notification_permission_needed">কাজ শেষ হলে জানাতে নোটিফিকেশনের অনুমতি লাগবে।</string>
 
 </resources>

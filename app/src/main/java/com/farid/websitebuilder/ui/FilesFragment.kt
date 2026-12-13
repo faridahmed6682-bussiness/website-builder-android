@@ -24,11 +24,12 @@ import java.io.File
  *
  * Host usage:
  *   FilesFragment.newInstance(projectDir.absolutePath)
- * [ARG_PROJECT_DIR] may be an absolute path inside the app sandbox
- * (filesDir / cacheDir / external files dir) or a bare project id / relative
- * path, which is resolved under filesDir/projects/. Anything resolving
- * outside the sandbox (e.g. via "../" or a symlink) is refused — for the
- * root, for every listed entry, and again before reading or writing a file.
+ * [ARG_PROJECT_DIR] may be an absolute path under a `projects/` folder in
+ * the app sandbox (filesDir / cacheDir / external files dir) or a bare
+ * project id / relative path, resolved under filesDir/projects/. Anything
+ * else is refused — in particular the sandbox root itself, which would
+ * expose shared_prefs/, the cookie vault and chat history (audit A5) —
+ * for the root, every listed entry, and again before reading/writing.
  * With no argument the default is filesDir/projects/current, else the first
  * project folder under filesDir/projects/.
  */
@@ -347,14 +348,15 @@ class FilesFragment : Fragment() {
 
     // ---- Sandbox / path-traversal guard ------------------------------------
 
-    private fun sandboxBases(): List<File> {
+    /** Only `<sandbox>/projects/<project>/...` may ever be a project root. */
+    private fun projectBases(): List<File> {
         val ctx = context ?: return emptyList()
         return listOfNotNull(
             ctx.filesDir,
             ctx.cacheDir,
             ctx.getExternalFilesDir(null),
             ctx.externalCacheDir
-        ).map { it.canonicalFile }
+        ).map { File(it, "projects").canonicalFile }
     }
 
     private fun isInside(root: File, candidate: File): Boolean {
@@ -379,8 +381,13 @@ class FilesFragment : Fragment() {
         }
         val dir = if (candidate.isFile) candidate.parentFile ?: candidate else candidate
         val canonical = dir.canonicalFile
-        // Refuse anything outside the app sandbox (../ escapes, symlinks out).
-        if (sandboxBases().none { isInside(it, canonical) }) return null
+        // Refuse anything that is not strictly inside a projects/ folder
+        // (../ escapes, symlinks out, and the sandbox root itself, which
+        // holds shared_prefs/ + cookie vault + chat files — audit A5).
+        if (projectBases().none { base ->
+                canonical.path.startsWith(base.path + File.separator)
+            }
+        ) return null
         return canonical
     }
 

@@ -79,6 +79,9 @@ class BrowserController(val webView: WebView) {
     private var lastMainFrameError: String? = null
     private val loadWaiters = mutableListOf<(String?) -> Unit>()
 
+    /** True only after the user themselves navigated to a LAN/local page. */
+    @Volatile private var allowPrivateCurrent = false
+
     private var budgetUsed = 0
     private var budgetWindowStartMs = 0L
 
@@ -112,7 +115,9 @@ class BrowserController(val webView: WebView) {
             setSupportMultipleWindows(false)
         }
         CookieManager.getInstance().setAcceptCookie(true)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+        // Third-party cookies off: first-party sign-in still works, but
+        // embedded trackers/iframes get no cookie jar (audit A5).
+        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -121,7 +126,25 @@ class BrowserController(val webView: WebView) {
                 // app deep links, file:, javascript:, data:) is refused here so
                 // an agent action can never silently launch another app; the UI
                 // layer may offer the user a confirmation for user taps.
-                return scheme !in ALLOWED_SCHEMES
+                if (scheme !in ALLOWED_SCHEMES) return true
+                if (request.isForMainFrame && scheme != "about") {
+                    // Redirects and in-page links must obey the same gate as
+                    // agent navigation: a public page must not bounce the
+                    // (signed-in) browser onto the LAN or down to cleartext.
+                    // Only a page the user themselves opened on the LAN may
+                    // keep navigating there (audit A5).
+                    val host = request.url.host?.lowercase()
+                    if (host == null) return true
+                    if (!allowPrivateCurrent && isPrivateHost(host)) {
+                        onError?.invoke("Blocked navigation to a private/local address: $host")
+                        return true
+                    }
+                    if (scheme == "http" && !allowPrivateCurrent) {
+                        onError?.invoke("Blocked cleartext http navigation to $host")
+                        return true
+                    }
+                }
+                return false
             }
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
@@ -196,6 +219,7 @@ class BrowserController(val webView: WebView) {
         val url = normalizeUrl(rawUrl)
             ?: return Result.failure(BrowserError.NavigationBlocked(rawUrl, "empty or unusable address"))
         gate(url, allowPrivateNetwork)?.let { return Result.failure(it) }
+        allowPrivateCurrent = allowPrivateNetwork
         return loadAndWait(url)
     }
 
@@ -204,6 +228,7 @@ class BrowserController(val webView: WebView) {
         val url = normalizeUrl(rawUrl)
             ?: return Result.failure(BrowserError.NavigationBlocked(rawUrl, "empty or unusable address"))
         gate(url, allowPrivateNetwork = true)?.let { return Result.failure(it) }
+        allowPrivateCurrent = true
         return loadAndWait(url)
     }
 
@@ -397,8 +422,13 @@ class BrowserController(val webView: WebView) {
      * it manually so this file has no org.json dependency.
      */
     private suspend fun evalFixed(js: String): String? = withContext(Dispatchers.Main) {
-        val raw = suspendCancellableCoroutine<String?> { cont ->
-            webView.evaluateJavascript(js) { value -> if (cont.isActive) cont.resume(value) }
+        // Bounded: if the page navigates away or the WebView is destroyed
+        // mid-evaluation the callback may never fire, and an unbounded
+        // wait would hang the agent turn forever.
+        val raw = withTimeoutOrNull(EVAL_TIMEOUT_MS) {
+            suspendCancellableCoroutine<String?> { cont ->
+                webView.evaluateJavascript(js) { value -> if (cont.isActive) cont.resume(value) }
+            }
         }
         decodeJsString(raw)
     }
@@ -410,6 +440,7 @@ class BrowserController(val webView: WebView) {
         const val MAX_TEXT_CHARS = 8_000
         const val SCREENSHOT_MAX_WIDTH = 720
         private const val LOAD_TIMEOUT_MS = 30_000L
+        private const val EVAL_TIMEOUT_MS = 10_000L
         private const val SETTLE_MS = 600L
         private val ALLOWED_SCHEMES = setOf("http", "https", "about")
         private val REF_PATTERN = Regex("e\\d{1,4}")
@@ -420,7 +451,18 @@ class BrowserController(val webView: WebView) {
             if (input.isEmpty()) return null
             if (input.equals("about:blank", ignoreCase = true)) return "about:blank"
             val lower = input.lowercase()
-            if (lower.startsWith("http://") || lower.startsWith("https://")) return input
+            if (lower.startsWith("https://")) return input
+            if (lower.startsWith("http://")) {
+                // Upgrade public http to https (cleartext is blocked by the
+                // manifest anyway); keep http only for LAN/localhost pages
+                // the user opens themselves.
+                val host = Uri.parse(input).host?.lowercase()
+                return if (host != null && isPrivateHost(host)) {
+                    input
+                } else {
+                    "https://" + input.substring("http://".length)
+                }
+            }
             // Any other explicit scheme is left as-is so the gate can refuse it by name.
             if (Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:").containsMatchIn(input)) return input
             val hostPart = input.substringBefore('/').substringBefore('?').substringBefore('#')
@@ -447,6 +489,12 @@ class BrowserController(val webView: WebView) {
             }
             val host = uri.host?.lowercase()
                 ?: return BrowserError.NavigationBlocked(url, "missing host")
+            if (scheme == "http" && !allowPrivateNetwork) {
+                return BrowserError.NavigationBlocked(
+                    url,
+                    "cleartext http needs the user's explicit confirmation; use https",
+                )
+            }
             if (!allowPrivateNetwork && isPrivateHost(host)) {
                 return BrowserError.NavigationBlocked(
                     url,
@@ -457,20 +505,116 @@ class BrowserController(val webView: WebView) {
         }
 
         fun isPrivateHost(host: String): Boolean {
-            if (host == "localhost" || host.endsWith(".local")) return true
-            if (host == "::1" || host.startsWith("fe80:") || host.startsWith("fc") && host.contains(':') ||
-                host.startsWith("fd") && host.contains(':')
+            val h = host.lowercase().trim().trim('[', ']').trimEnd('.')
+            if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") ||
+                h.endsWith(".internal") || h.endsWith(".home.arpa")
             ) return true
+            if (h.contains(':')) return isPrivateIpv6(h)
+            parseIpv4(h)?.let { return isNonGlobalIpv4(it) }
+            return false
+        }
+
+        /**
+         * Parse dotted / shortened / integer / hex / octal IPv4 forms
+         * (127.1, 2130706433, 0x7f000001, 0177.0.0.1) that browsers accept
+         * but a plain dotted-quad check would wave through to the LAN.
+         */
+        private fun parseIpv4(host: String): Long? {
+            if (host.isEmpty()) return null
             val parts = host.split('.')
-            if (parts.size != 4) return false
-            val octets = parts.map { it.toIntOrNull() ?: return false }
-            if (octets.any { it !in 0..255 }) return false
-            val (a, b) = octets
-            return a == 10 || a == 127 || a == 0 ||
-                (a == 172 && b in 16..31) ||
-                (a == 192 && b == 168) ||
-                (a == 169 && b == 254) ||
-                (a == 100 && b in 64..127)
+            if (parts.size > 4) return null
+            val values = ArrayList<Long>(parts.size)
+            for (part in parts) {
+                if (part.isEmpty()) return null
+                val value = when {
+                    part.startsWith("0x") || part.startsWith("0X") ->
+                        part.substring(2).toLongOrNull(16)
+                    part.length > 1 && part.startsWith("0") &&
+                        part.all { it in '0'..'7' } -> part.toLongOrNull(8)
+                    part.all { it.isDigit() } -> part.toLongOrNull(10)
+                    else -> return null
+                } ?: return null
+                values.add(value)
+            }
+            // inet_aton semantics: the last part fills the remaining bytes.
+            val lastBits = 8 * (5 - values.size)
+            if (values.dropLast(1).any { it > 255 } ||
+                values.last() >= (1L shl lastBits)
+            ) return null
+            var addr = values.last()
+            for (i in 0 until values.size - 1) {
+                addr = addr or (values[i] shl (24 - 8 * i))
+            }
+            return addr
+        }
+
+        private fun isNonGlobalIpv4(addr: Long): Boolean {
+            val a = (addr shr 24) and 0xFF
+            val b = (addr shr 16) and 0xFF
+            val c = (addr shr 8) and 0xFF
+            return a == 0L || a == 10L || a == 127L ||
+                (a == 100L && b in 64..127) ||          // CGNAT 100.64/10
+                (a == 169L && b == 254L) ||             // link-local
+                (a == 172L && b in 16..31) ||           // 172.16/12
+                (a == 192L && b == 0L && c == 0L) ||    // 192.0.0/24
+                (a == 192L && b == 0L && c == 2L) ||    // TEST-NET-1
+                (a == 192L && b == 88L && c == 99L) ||  // 6to4 relay (deprecated)
+                (a == 192L && b == 168L) ||             // 192.168/16
+                (a == 198L && b in 18..19) ||           // benchmarking 198.18/15
+                (a == 198L && b == 51L && c == 100L) || // TEST-NET-2
+                (a == 203L && b == 0L && c == 113L) ||  // TEST-NET-3
+                a >= 224L                               // multicast + reserved
+        }
+
+        private fun isPrivateIpv6(host: String): Boolean {
+            val h = host.substringBefore('%') // strip zone id
+            if (h == "::" || h == "::1") return true
+            // IPv4-mapped / compatible tail: ::ffff:127.0.0.1, ::ffff:7f00:1
+            val tail = h.substringAfterLast(':')
+            if (tail.contains('.')) {
+                parseIpv4(tail)?.let { return isNonGlobalIpv4(it) }
+            }
+            val groups = expandIpv6(h) ?: return true // unparseable: fail closed
+            if (groups.all { it == 0 }) return true
+            // ::ffff:a.b.c.d in expanded form
+            if (groups[0] == 0 && groups[1] == 0 && groups[2] == 0 && groups[3] == 0 &&
+                groups[4] == 0 && groups[5] == 0xFFFF
+            ) {
+                val addr = (groups[6].toLong() shl 16) or groups[7].toLong()
+                return isNonGlobalIpv4(addr)
+            }
+            val first = groups[0]
+            return first in 0xFE80..0xFEBF ||  // link-local fe80::/10
+                first in 0xFC00..0xFDFF ||      // unique-local fc00::/7
+                first in 0xFF00..0xFFFF ||      // multicast
+                (first == 0x2001 && groups[1] == 0x0DB8) // documentation
+        }
+
+        private fun expandIpv6(host: String): IntArray? {
+            var h = host
+            // Embedded dotted IPv4 tail counts as two groups.
+            if (h.contains('.')) {
+                val idx = h.lastIndexOf(':')
+                if (idx < 0) return null
+                val v4 = parseIpv4(h.substring(idx + 1)) ?: return null
+                h = h.substring(0, idx + 1) +
+                    ((v4 shr 16) and 0xFFFF).toString(16) + ":" +
+                    (v4 and 0xFFFF).toString(16)
+            }
+            val halves = h.split("::")
+            if (halves.size > 2) return null
+            fun parseGroups(text: String): List<Int>? {
+                if (text.isEmpty()) return emptyList()
+                return text.split(':').map { it.toIntOrNull(16)?.takeIf { v -> v in 0..0xFFFF } ?: return null }
+            }
+            val head = parseGroups(halves[0]) ?: return null
+            val tailGroups = if (halves.size == 2) parseGroups(halves[1]) ?: return null else emptyList()
+            if (halves.size == 1 && head.size != 8) return null
+            if (head.size + tailGroups.size > 8) return null
+            val out = IntArray(8)
+            head.forEachIndexed { i, v -> out[i] = v }
+            tailGroups.forEachIndexed { i, v -> out[8 - tailGroups.size + i] = v }
+            return out
         }
 
         /** JSON string literal for embedding an argument into a fixed expression. */
@@ -662,6 +806,9 @@ class BrowserController(val webView: WebView) {
               if(el.isContentEditable){
                 document.execCommand('selectAll',false,null);
                 document.execCommand('insertText',false,text);
+              }else if(tag==='INPUT'&&((el.getAttribute('type')||'').toLowerCase()==='password'||
+                  (el.getAttribute('autocomplete')||'').toLowerCase()==='one-time-code')){
+                return 'err password/OTP fields are never typed into by the agent; the user must enter it';
               }else if(tag==='INPUT'||tag==='TEXTAREA'){
                 var proto=tag==='INPUT'?window.HTMLInputElement.prototype:window.HTMLTextAreaElement.prototype;
                 var setter=Object.getOwnPropertyDescriptor(proto,'value');

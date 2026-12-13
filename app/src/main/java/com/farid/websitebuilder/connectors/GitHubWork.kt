@@ -140,6 +140,10 @@ class GitHubWork(
     private val http: OkHttpClient = Http.standard,
     private val baseUrl: String = "https://api.github.com",
 ) {
+    init {
+        require(Http.isAllowedUrl(baseUrl)) { "GitHub base URL must be https" }
+    }
+
     /** Read the stored GitHub credential (OAuth token or PAT) at call time. */
     constructor(store: ConnectorStore) : this(
         tokenProvider = { store.tokenFor(Connectors.GITHUB.id) },
@@ -172,7 +176,7 @@ class GitHubWork(
         private: Boolean = true,
         autoInit: Boolean = true,
     ): GitHubRepo {
-        require(name.isNotBlank() && REPO_NAME.matches(name)) {
+        require(name.isNotBlank() && REPO_NAME.matches(name) && name != "." && name != "..") {
             "Repo name may only contain letters, digits, '.', '-' and '_'"
         }
         val body = mutableMapOf<String, Any?>(
@@ -537,7 +541,7 @@ class GitHubWork(
     // --- transport ------------------------------------------------------------------
 
     private fun repoPath(owner: String, repo: String): String {
-        require(OWNER_OR_REPO.matches(owner) && OWNER_OR_REPO.matches(repo)) {
+        require(OWNER_OR_REPO.matches(owner) && REPO.matches(repo)) {
             "Invalid GitHub owner/repo: $owner/$repo"
         }
         return "/repos/$owner/$repo"
@@ -589,14 +593,20 @@ class GitHubWork(
 
     /** Encode each path segment, keeping '/' separators. */
     private fun String.urlPath(): String =
-        trimStart('/').split('/').joinToString("/") { it.urlQuery() }
+        trimStart('/').split('/').joinToString("/") { segment ->
+            // Never let "." / ".." reach the URL: OkHttp resolves them and
+            // the request walks out of /repos/{owner}/{repo}/contents/.
+            if (segment == "." || segment == "..") segment.replace(".", "%2E")
+            else segment.urlQuery()
+        }
 
     private fun String.urlQuery(): String =
         URLEncoder.encode(this, "UTF-8").replace("+", "%20")
 
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
-        private val OWNER_OR_REPO = Regex("[A-Za-z0-9_.-]+")
+        private val OWNER_OR_REPO = Regex("[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?")
+        private val REPO = Regex("\\.?[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?")
         private val REPO_NAME = Regex("[A-Za-z0-9_.-]{1,100}")
     }
 }

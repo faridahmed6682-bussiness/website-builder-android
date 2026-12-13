@@ -485,7 +485,10 @@ class AgentEngine(
         val running = ToolCall(
             id = callId,
             name = call.name,
-            argumentsJson = call.argumentsJson.ifBlank { "{}" },
+            // Stored/displayed copy: browse_type text (may be a password or
+            // OTP the model was told) and URL query strings (may carry
+            // tokens) never persist in plain session history (audit A5).
+            argumentsJson = redactArgumentsForStorage(call.name, call.argumentsJson),
             status = ToolCallStatus.RUNNING,
             summary = summaryFor(call.name, call.argumentsJson),
             startedAtMs = startedAt,
@@ -651,6 +654,27 @@ class AgentEngine(
         this[key]?.asStringOrNull()?.takeIf { it.isNotBlank() }
             ?: throw ProjectFileException("Missing required string argument: $key")
 
+    /** URL without userinfo/query/fragment, safe to display or persist. */
+    private fun stripUrlSecrets(url: String): String =
+        url.substringBefore('?').substringBefore('#')
+            .replace(Regex("://[^/@]+@"), "://***@")
+
+    private fun redactArgumentsForStorage(name: String, argumentsJson: String): String {
+        if (argumentsJson.isBlank()) return "{}"
+        if (name != ToolDefs.BROWSE_TYPE && name != ToolDefs.BROWSE_NAVIGATE &&
+            name != ToolDefs.WEB_FETCH
+        ) return argumentsJson
+        val obj = Json.parseOrNull(argumentsJson)?.asObject() ?: return "{}"
+        val entries = LinkedHashMap(obj.entries)
+        if (name == ToolDefs.BROWSE_TYPE && entries.containsKey("text")) {
+            entries["text"] = JsonValue.Str("***")
+        }
+        (entries["url"] as? JsonValue.Str)?.let {
+            entries["url"] = JsonValue.Str(stripUrlSecrets(it.value))
+        }
+        return Json.stringify(JsonValue.Obj(entries))
+    }
+
     /** Short human line for the action-history UI; never throws. */
     private fun summaryFor(name: String, argumentsJson: String): String {
         val args = Json.parseOrNull(argumentsJson)?.asObject()
@@ -660,7 +684,7 @@ class AgentEngine(
                 args?.optString("path", "") ?: ""
             ToolDefs.SEARCH_FILES, "grep" -> args?.optString("query", "") ?: ""
             ToolDefs.BROWSE_NAVIGATE, ToolDefs.WEB_FETCH ->
-                args?.optString("url", "") ?: ""
+                stripUrlSecrets(args?.optString("url", "") ?: "")
             ToolDefs.WEB_SEARCH -> args?.optString("query", "") ?: ""
             ToolDefs.ASK_QUESTION -> args?.optString("question", "") ?: ""
             ToolDefs.DELEGATE_SLICES -> args?.optString("goal", "") ?: ""
@@ -683,12 +707,20 @@ class AgentEngine(
             when (message.role) {
                 MessageRole.USER ->
                     if (content.isBlank()) null else WireMessage.user(content)
-                MessageRole.ASSISTANT -> WireMessage.assistant(
-                    content.ifEmpty { null },
-                    message.toolCalls.map {
-                        WireToolCall(it.id, it.name, it.argumentsJson)
-                    },
-                )
+                MessageRole.ASSISTANT ->
+                    // A blank assistant row with no tool calls would
+                    // serialise as a role-only wire message (content
+                    // null is omitted), which providers reject.
+                    if (content.isBlank() && message.toolCalls.isEmpty()) {
+                        null
+                    } else {
+                        WireMessage.assistant(
+                            content.ifEmpty { null },
+                            message.toolCalls.map {
+                                WireToolCall(it.id, it.name, it.argumentsJson.ifBlank { "{}" })
+                            },
+                        )
+                    }
                 MessageRole.SYSTEM ->
                     if (content.isBlank()) null else WireMessage.system(content)
                 MessageRole.TOOL ->

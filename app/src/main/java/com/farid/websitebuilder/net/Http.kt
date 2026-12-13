@@ -1,7 +1,12 @@
 package com.farid.websitebuilder.net
 
+import java.io.IOException
+import java.util.Collections
+import java.util.WeakHashMap
 import java.util.concurrent.TimeUnit
+import okhttp3.Call
 import okhttp3.Dispatcher
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 
 /**
@@ -10,6 +15,15 @@ import okhttp3.OkHttpClient
  * Deliberately NO HttpLoggingInterceptor: request headers carry the user's
  * API keys and a BODY/HEADERS log would leak them into logcat/crash reports.
  * Never add one, even in debug builds that get shared as APKs.
+ *
+ * Transport guards (audit A5):
+ * - cleartext http is refused except to loopback (local dev server), so a
+ *   misconfigured base URL can never send a key/token in plain text;
+ * - HTTPS->HTTP redirect downgrades are not followed;
+ * - on a cross-host redirect, credential headers are stripped. OkHttp
+ *   already strips Authorization itself, but NOT custom headers such as
+ *   x-goog-api-key / x-nexus-pairing, which would otherwise leak to the
+ *   redirect target.
  */
 object Http {
 
@@ -51,8 +65,56 @@ object Http {
             .build()
     }
 
+    /** First host seen per call, to spot cross-host redirect hops. */
+    private val firstHostByCall: MutableMap<Call, String> =
+        Collections.synchronizedMap(WeakHashMap())
+
+    private val SENSITIVE_HEADERS = listOf(
+        "Authorization", "x-goog-api-key", "x-api-key", "x-nexus-pairing", "Cookie",
+    )
+
+    fun isLoopbackHost(host: String): Boolean {
+        val h = host.lowercase().trim('[', ']')
+        return h == "localhost" || h.endsWith(".localhost") || h == "::1" ||
+            h.startsWith("127.")
+    }
+
+    /** True for https anywhere, or http to loopback only. */
+    fun isAllowedUrl(url: String): Boolean {
+        val parsed = url.toHttpUrlOrNull()
+            ?: return false
+        return parsed.isHttps || isLoopbackHost(parsed.host)
+    }
+
     private fun baseBuilder(): OkHttpClient.Builder =
         OkHttpClient.Builder()
+            .followSslRedirects(false)
+            .addInterceptor { chain ->
+                val request = chain.request()
+                if (!request.url.isHttps && !isLoopbackHost(request.url.host)) {
+                    throw IOException(
+                        "Refusing cleartext http request to ${request.url.host}; https is required.",
+                    )
+                }
+                chain.proceed(
+                    request.newBuilder()
+                        .header("User-Agent", USER_AGENT)
+                        .build(),
+                )
+            }
+            .addNetworkInterceptor { chain ->
+                val request = chain.request()
+                val call = chain.call()
+                val firstHost = firstHostByCall.getOrPut(call) { request.url.host }
+                val guarded = if (firstHost != request.url.host) {
+                    request.newBuilder().apply {
+                        SENSITIVE_HEADERS.forEach { removeHeader(it) }
+                    }.build()
+                } else {
+                    request
+                }
+                chain.proceed(guarded)
+            }
             .dispatcher(
                 Dispatcher().apply {
                     // Parallel coders are the design point (up to 4); keep
@@ -62,11 +124,4 @@ object Http {
                 },
             )
             .retryOnConnectionFailure(true)
-            .addInterceptor { chain ->
-                chain.proceed(
-                    chain.request().newBuilder()
-                        .header("User-Agent", USER_AGENT)
-                        .build(),
-                )
-            }
 }

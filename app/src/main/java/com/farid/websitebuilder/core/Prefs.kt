@@ -2,6 +2,7 @@ package com.farid.websitebuilder.core
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.farid.websitebuilder.net.Http
 
 /**
  * App settings backed by [SharedPreferences].
@@ -22,8 +23,19 @@ class Prefs private constructor(context: Context) {
 
     /** Base URL of the agent server, without a trailing slash. */
     var serverUrl: String
-        get() = prefs.getString(KEY_SERVER_URL, DEFAULT_SERVER_URL) ?: DEFAULT_SERVER_URL
-        set(value) = prefs.edit().putString(KEY_SERVER_URL, value.trim().trimEnd('/')).apply()
+        get() {
+            val stored = prefs.getString(KEY_SERVER_URL, DEFAULT_SERVER_URL)
+                ?: DEFAULT_SERVER_URL
+            // Never hand back a cleartext/non-https server URL: callers send
+            // auth tokens to it (audit A5).
+            return if (Http.isAllowedUrl(stored)) stored else DEFAULT_SERVER_URL
+        }
+        set(value) {
+            val cleaned = value.trim().trimEnd('/')
+            if (Http.isAllowedUrl(cleaned)) {
+                prefs.edit().putString(KEY_SERVER_URL, cleaned).apply()
+            }
+        }
 
     // -- Account (display state only, no credentials) ---------------------
 

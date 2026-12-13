@@ -28,7 +28,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
-import okhttp3.OkHttpClient
+import com.farid.websitebuilder.net.Http
 import okhttp3.Request
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -347,7 +347,7 @@ private fun dp(context: Context, value: Int): Int =
  */
 object ConnectorOAuth {
 
-    private val http = OkHttpClient()
+    private val http get() = Http.standard
 
     fun launch(context: Context, def: ConnectorDef, store: ConnectorStore, config: ConnectorConfig) {
         val clientId = config.clientId(def.id)

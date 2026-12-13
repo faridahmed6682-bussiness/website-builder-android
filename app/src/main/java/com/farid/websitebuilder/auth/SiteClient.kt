@@ -152,6 +152,13 @@ class SiteClient(
 ) {
     private val base: String = baseUrl.trim().trimEnd('/')
 
+    init {
+        // signIn() sends the Firebase ID token and every call sends the
+        // pairing id: the destination must be https (loopback http only
+        // for a local dev server). Audit A5.
+        require(Http.isAllowedUrl(base)) { "Site base URL must be https" }
+    }
+
     private val pairingPrefs: SharedPreferences by lazy {
         val masterKey = MasterKey.Builder(context.applicationContext)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)

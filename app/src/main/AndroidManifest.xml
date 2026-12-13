@@ -12,10 +12,24 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <!-- Live voice call and push-to-talk voice input. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- LiveCallService switches to MODE_IN_COMMUNICATION for the call. -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- Keep an in-flight agent turn / live call alive while the screen is off. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Resume scheduled/background agent work after a reboot. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!-- Android 11+ package visibility: without these, SpeechRecognizer
+         reports no recognition service and TextToSpeech cannot find an
+         engine on some devices, so the live call never starts. -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
 
     <application
         android:name=".core.App"
@@ -26,6 +40,8 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.WebsiteBuilder"
         android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         tools:targetApi="34">
 
         <activity
@@ -39,7 +55,31 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Connector OAuth redirect: websitebuilder://oauth/<connectorId>
+                 (Connectors.redirectUri). MainActivity forwards the URI to
+                 ConnectorOAuth.handleCallback; singleTop delivers it via
+                 onNewIntent when the app is already running. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="oauth"
+                    android:scheme="websitebuilder" />
+            </intent-filter>
         </activity>
+
+        <!-- After reboot/update: only enqueues the resume check (posts a
+             "tap to resume" notification); never starts a foreground
+             service from boot. -->
+        <receiver
+            android:name=".bg.BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <!-- Background agent turns: keeps a build/chat turn alive (and its
              progress notification visible) while the app is in the background. -->
@@ -47,6 +87,29 @@
             android:name=".bg.AgentWorkService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Firebase Cloud Messaging: token refresh + data-payload pushes
+             become agent_done notifications with deep-link extras.
+             exported=false; only FCM (via the MESSAGING_EVENT action,
+             delivered by Play services) can reach it. Inert when Firebase
+             is not configured in the build. -->
+        <service
+            android:name=".bg.PushService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+
+        <!-- Backgrounded notification-payload pushes are displayed by FCM
+             itself: land them on the existing agent_done channel with the
+             app icon, matching PushService's local notifications. -->
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="agent_done" />
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_icon"
+            android:resource="@drawable/ic_launcher_foreground" />
 
         <!-- Live voice call: microphone foreground service so the call survives
              leaving the app. RECORD_AUDIO must be granted before it starts. -->

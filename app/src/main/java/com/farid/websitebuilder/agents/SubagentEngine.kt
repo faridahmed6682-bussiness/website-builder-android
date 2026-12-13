@@ -243,6 +243,7 @@ const val MAX_ARCHITECTURE_CHARS = 2_000
 const val MAX_SLICE_PROMPT_CHARS = 4_000
 const val MAX_SUMMARY_CHARS = 4_000
 const val MAX_TIMEOUT_MS = 180_000L
+private val SLICE_ID = Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 const val DEFAULT_MAX_CONCURRENT = 2
 
 /**
@@ -285,6 +286,11 @@ fun validateDelegateRequest(request: DelegateRequest): ValidationResult {
 
     val ids = request.slices.map { it.id.trim() }
     ids.filter { it.isBlank() }.forEach { errors += "a slice id is blank" }
+    // Slice ids become staging folder names (File(stagingRoot, slice.id)):
+    // a model-supplied id like "../../x" must never be a path (audit A5).
+    ids.filter { it.isNotBlank() && !SLICE_ID.matches(it) }.forEach {
+        errors += "slice id '$it' is invalid (letters, digits, '-' and '_' only)"
+    }
     ids.groupBy { it }.filterValues { it.size > 1 }.keys
         .forEach { errors += "duplicate slice id '$it'" }
     val knownIds = ids.toSet()
@@ -605,7 +611,13 @@ class SubagentEngine(
                                 architecture = request.architecture,
                                 slice = slice,
                             ),
-                            stagingDir = stagingRoot?.let { File(it, slice.id) },
+                            stagingDir = stagingRoot?.let { staging ->
+                                // Defence in depth if validation was bypassed:
+                                // staging must stay a direct child of the root.
+                                val rootCanonical = staging.canonicalFile
+                                val dir = File(rootCanonical, slice.id).canonicalFile
+                                dir.takeIf { it.parentFile == rootCanonical }
+                            },
                             attempt = attempt,
                             progress = { detail, tool, filesDone ->
                                 updateState(slice.id) { state ->

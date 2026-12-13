@@ -115,7 +115,8 @@ object Notifications {
         chatId: String? = null,
         jobId: String? = null,
         openLiveCall: Boolean = false,
-        resumeJob: Boolean = false
+        resumeJob: Boolean = false,
+        extras: Map<String, String> = emptyMap()
     ): PendingIntent {
         val intent = (context.packageManager.getLaunchIntentForPackage(context.packageName)
             ?: Intent(Intent.ACTION_MAIN).setPackage(context.packageName)).apply {
@@ -126,6 +127,8 @@ object Notifications {
             jobId?.let { putExtra(EXTRA_JOB_ID, it) }
             if (openLiveCall) putExtra(EXTRA_OPEN_LIVE_CALL, true)
             if (resumeJob) putExtra(EXTRA_RESUME_JOB, true)
+            // Extra deep-link values (e.g. FCM data payload as push_*).
+            for ((key, value) in extras) putExtra(key, value)
         }
         return PendingIntent.getActivity(
             context, requestCode, intent,
@@ -150,6 +153,15 @@ object Notifications {
             .setShowWhen(false)
             .setProgress(0, 0, true)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            // Status text may quote the user's request: keep it off the
+            // lock screen (audit A5).
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                NotificationCompat.Builder(context, CHANNEL_AGENT_WORK)
+                    .setSmallIcon(android.R.drawable.stat_sys_download)
+                    .setContentTitle(context.getString(R.string.notif_agent_working_title))
+                    .build()
+            )
             .setPriority(NotificationCompat.PRIORITY_LOW)
             // Show immediately; Android 12+ otherwise may delay FGS
             // notifications by up to 10s.
@@ -185,6 +197,15 @@ object Notifications {
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setAutoCancel(true)
+            // Body may contain assistant/user text: lock screen gets a
+            // generic version only (audit A5).
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                NotificationCompat.Builder(context, CHANNEL_AGENT_DONE)
+                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle(title)
+                    .build()
+            )
             .setCategory(
                 if (needsInput) NotificationCompat.CATEGORY_MESSAGE
                 else NotificationCompat.CATEGORY_STATUS

@@ -6,3 +6,13 @@ local.properties
 *.keystore
 .idea/
 *.iml
+# Secrets / credentials — never commit (audit A5)
+.env
+.env.*
+!.env.example
+cookies.txt
+*.cookies.txt
+*.pem
+*.key
+*.p12
+keystore.properties

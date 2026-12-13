@@ -3,6 +3,7 @@ package com.farid.websitebuilder.chat
 import android.content.Context
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 
 /** Showable file-tool failure; the message goes back to the model verbatim. */
 class ProjectFileException(message: String) : Exception(message)
@@ -229,7 +230,15 @@ class ProjectFiles(rootDir: File) {
         stack.addLast(start)
         while (stack.isNotEmpty() && out.size < maxEntries) {
             val dir = stack.removeLast()
-            val children = dir.listFiles()?.sortedBy { it.name.lowercase() } ?: continue
+            // Skip symlinks escaping the root: listing must not even reveal
+            // names/sizes outside the project (audit A5).
+            val children = dir.listFiles()
+                ?.filter { child ->
+                    val canonical = child.canonicalFile
+                    canonical.path == root.path ||
+                        canonical.path.startsWith(root.path + File.separator)
+                }
+                ?.sortedBy { it.name.lowercase() } ?: continue
             // Push reversed so traversal stays alphabetical.
             for (child in children.asReversed()) {
                 if (child.name in SKIPPED_DIRS && child.isDirectory) continue
@@ -325,12 +334,28 @@ class ProjectFiles(rootDir: File) {
                     "$path is a folder; pass recursive=true to delete it and its contents.",
                 )
             }
-            file.deleteRecursively()
+            deleteTreeNoFollow(file)
         } else {
             file.delete()
         }
         if (!ok) throw ProjectFileException("Delete failed for $path")
         rel
+    }
+
+    /**
+     * Recursive delete that never follows symlinks: a symlinked folder
+     * inside the project is unlinked itself, its target's contents are
+     * never touched (File.deleteRecursively follows them — audit A5).
+     */
+    private fun deleteTreeNoFollow(file: File): Boolean {
+        if (Files.isSymbolicLink(file.toPath()) || !file.isDirectory) {
+            return file.delete()
+        }
+        var ok = true
+        file.listFiles()?.forEach { child ->
+            if (!deleteTreeNoFollow(child)) ok = false
+        }
+        return file.delete() && ok
     }
 
     fun exists(path: String): Boolean = synchronized(lock) {
@@ -346,8 +371,11 @@ class ProjectFiles(rootDir: File) {
     /** Total bytes under the project (skipped dirs excluded). */
     fun totalBytes(): Long = synchronized(lock) {
         root.walkTopDown()
-            .onEnter { dir -> dir == root || dir.name !in SKIPPED_DIRS }
-            .filter { it.isFile }
+            .onEnter { dir ->
+                (dir == root || dir.name !in SKIPPED_DIRS) &&
+                    !Files.isSymbolicLink(dir.toPath())
+            }
+            .filter { it.isFile && !Files.isSymbolicLink(it.toPath()) }
             .sumOf { it.length() }
     }
 

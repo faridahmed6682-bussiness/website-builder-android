@@ -24,12 +24,11 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
+import com.farid.websitebuilder.net.Http
 import okhttp3.Request
 
 /**
@@ -85,12 +84,9 @@ class KeysDialogFragment : DialogFragment() {
  * used only as a header and is never logged.
  */
 internal object KeyTester {
-    private val client: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .build()
-    }
+    // Shared guarded client: no cleartext, no HTTPS->HTTP downgrade,
+    // credential headers stripped on cross-host redirects (audit A5).
+    private val client get() = Http.standard
 
     /** True when this provider has a testable models endpoint. */
     fun canTest(provider: KeyProvider): Boolean = provider != KeyProvider.CUSTOM

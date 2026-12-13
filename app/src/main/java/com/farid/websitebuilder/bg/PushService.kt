@@ -1,0 +1,116 @@
+package com.farid.websitebuilder.bg
+
+import androidx.core.app.NotificationCompat
+import com.farid.websitebuilder.R
+import com.google.firebase.messaging.FirebaseMessagingService
+import com.google.firebase.messaging.RemoteMessage
+
+/**
+ * Firebase Cloud Messaging entry point.
+ *
+ * - [onNewToken]: hands the token to [PushTokenRegistrar] (encrypted
+ *   on-device store + Firestore `users/{uid}/devices` upload when signed
+ *   in). The token is never logged.
+ * - [onMessageReceived]: turns a push into a local notification on the
+ *   existing `agent_done` channel (see [Notifications]), with deep-link
+ *   extras the launcher activity already understands (`bg_chat_id`,
+ *   `bg_job_id`) plus every data key forwarded as a `push_<key>` extra.
+ *
+ * Expected data payload (all optional):
+ *   title, body          — alert text (falls back to the notification
+ *                          payload, then to Bengali defaults)
+ *   chat_id / session_id — chat to open on tap
+ *   job_id               — agent job the alert belongs to (also the
+ *                          notification id seed, so updates replace)
+ *   type                 — e.g. agent_done / agent_failed / needs_input;
+ *                          needs_input raises priority
+ *   needs_input          — "true" also raises priority
+ *
+ * Notification-payload messages received while the app is backgrounded are
+ * displayed by the system/FCM itself (on the manifest's
+ * default_notification_channel_id = agent_done) and do not reach this
+ * method; data-payload messages and foreground messages do. Senders
+ * should prefer data payloads so the deep-link extras above are honoured
+ * in every state.
+ *
+ * Graceful when Firebase is not configured: without google-services.json
+ * FCM never starts this service, and the rest of the app (local
+ * notifications from [AgentWorkService]) is unaffected.
+ */
+class PushService : FirebaseMessagingService() {
+
+    override fun onNewToken(token: String) {
+        super.onNewToken(token)
+        // Never log the token.
+        PushTokenRegistrar.onNewToken(this, token)
+    }
+
+    override fun onMessageReceived(message: RemoteMessage) {
+        super.onMessageReceived(message)
+        val data = message.data
+        val title = data["title"]?.takeIf { it.isNotBlank() }
+            ?: message.notification?.title?.takeIf { it.isNotBlank() }
+            ?: getString(R.string.notif_agent_done_title)
+        val body = data["body"]?.takeIf { it.isNotBlank() }
+            ?: message.notification?.body?.takeIf { it.isNotBlank() }
+            ?: getString(R.string.notif_tap_to_open)
+        val chatId = data["chat_id"]?.takeIf { it.isNotBlank() }
+            ?: data["session_id"]?.takeIf { it.isNotBlank() }
+        val jobId = data["job_id"]?.takeIf { it.isNotBlank() }
+        val needsInput = data["needs_input"]?.equals("true", ignoreCase = true) == true ||
+            data["type"] == "needs_input"
+
+        // Forward the whole data payload as push_* extras so future
+        // deep-link types need no service change; bg_chat_id / bg_job_id
+        // are added by openAppPendingIntent itself.
+        val extras = data.entries.associate { (key, value) -> "push_$key" to value }
+
+        Notifications.ensureChannels(this)
+        val notification = NotificationCompat.Builder(this, Notifications.CHANNEL_AGENT_DONE)
+            .setSmallIcon(
+                if (needsInput) android.R.drawable.ic_dialog_alert
+                else android.R.drawable.stat_sys_download_done
+            )
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setAutoCancel(true)
+            // Body may quote the user's request / assistant text: the lock
+            // screen gets a generic version only (same rule as
+            // Notifications.agentDoneNotification, audit A5).
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                NotificationCompat.Builder(this, Notifications.CHANNEL_AGENT_DONE)
+                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle(title)
+                    .build()
+            )
+            .setCategory(
+                if (needsInput) NotificationCompat.CATEGORY_MESSAGE
+                else NotificationCompat.CATEGORY_STATUS
+            )
+            .setPriority(
+                if (needsInput) NotificationCompat.PRIORITY_HIGH
+                else NotificationCompat.PRIORITY_DEFAULT
+            )
+            .setContentIntent(
+                Notifications.openAppPendingIntent(
+                    this,
+                    requestCode = REQUEST_CODE_PUSH,
+                    chatId = chatId,
+                    jobId = jobId,
+                    extras = extras,
+                )
+            )
+            .build()
+
+        // Stable id per job (updates replace, not stack); messages without
+        // a job fall back to the FCM message id, then to title+body.
+        val idSeed = jobId ?: message.messageId ?: "$title|$body"
+        Notifications.notifySafe(this, Notifications.doneId(idSeed), notification)
+    }
+
+    private companion object {
+        const val REQUEST_CODE_PUSH = 1105
+    }
+}

@@ -24,10 +24,11 @@ import java.io.File
  *
  * Host usage:
  *   PreviewFragment.newInstance(projectDir.absolutePath)
- * [ARG_PROJECT_DIR] may be an absolute path inside the app sandbox
- * (filesDir / cacheDir / external files dir) or a bare project id / relative
- * path, which is resolved under filesDir/projects/. Anything resolving
- * outside the sandbox (e.g. via "../") is refused. With no argument the
+ * [ARG_PROJECT_DIR] may be an absolute path under a `projects/` folder in
+ * the app sandbox (filesDir / cacheDir / external files dir) or a bare
+ * project id / relative path, which is resolved under filesDir/projects/.
+ * Anything else is refused — in particular the sandbox root itself, which
+ * would expose shared_prefs/, the cookie vault and chat history (A5). With no argument the
  * default is filesDir/projects/current, else the first project folder under
  * filesDir/projects/ that contains an index.html.
  */
@@ -118,6 +119,14 @@ class PreviewFragment : Fragment() {
             allowContentAccess = false
             allowFileAccessFromFileURLs = false
             allowUniversalAccessFromFileURLs = false
+            // Generated code is untrusted: no mixed content, no popups /
+            // new windows, Safe Browsing on (audit A5).
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            javaScriptCanOpenWindowsAutomatically = false
+            setSupportMultipleWindows(false)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                safeBrowsingEnabled = true
+            }
             cacheMode = WebSettings.LOAD_NO_CACHE
             builtInZoomControls = true
             displayZoomControls = false
@@ -143,7 +152,7 @@ class PreviewFragment : Fragment() {
                             true
                         }
                     }
-                    "http", "https" -> {
+                    "https" -> {
                         // External links open in the system browser, not here.
                         try {
                             startActivity(Intent(Intent.ACTION_VIEW, url))
@@ -152,7 +161,10 @@ class PreviewFragment : Fragment() {
                         }
                         true
                     }
-                    "about", "data", "blob" -> false
+                    // about:blank only; data:/blob: main-frame navigations
+                    // (phishing-shaped pages with no address bar) and
+                    // cleartext http links are refused.
+                    "about" -> url.toString() != "about:blank"
                     else -> true
                 }
             }
@@ -206,14 +218,15 @@ class PreviewFragment : Fragment() {
 
     // ---- Sandbox / path-traversal guard ------------------------------------
 
-    private fun sandboxBases(): List<File> {
+    /** Only `<sandbox>/projects/<project>/...` may ever be a project root. */
+    private fun projectBases(): List<File> {
         val ctx = context ?: return emptyList()
         return listOfNotNull(
             ctx.filesDir,
             ctx.cacheDir,
             ctx.getExternalFilesDir(null),
             ctx.externalCacheDir
-        ).map { it.canonicalFile }
+        ).map { File(it, "projects").canonicalFile }
     }
 
     private fun isInside(root: File, candidate: File): Boolean {
@@ -234,8 +247,13 @@ class PreviewFragment : Fragment() {
         // An argument pointing straight at index.html means its folder.
         val dir = if (candidate.isFile) candidate.parentFile ?: candidate else candidate
         val canonical = dir.canonicalFile
-        // Refuse anything outside the app sandbox (../ escapes, symlinks out).
-        if (sandboxBases().none { isInside(it, canonical) }) return null
+        // Refuse anything that is not strictly inside a projects/ folder
+        // (../ escapes, symlinks out, and the sandbox root itself, which
+        // holds shared_prefs/ + cookie vault + chat files — audit A5).
+        if (projectBases().none { base ->
+                canonical.path.startsWith(base.path + File.separator)
+            }
+        ) return null
         return canonical
     }
 
@@ -255,10 +273,13 @@ class PreviewFragment : Fragment() {
     private fun findIndex(dir: File): File? {
         if (!dir.isDirectory) return null
         val exact = File(dir, "index.html")
-        if (exact.isFile) return exact
+        // A symlinked index.html must not pull a file from outside the
+        // project into the preview WebView (audit A5).
+        if (exact.isFile && isInside(dir, exact)) return exact.canonicalFile
         return dir.listFiles()?.firstOrNull {
-            it.isFile && it.name.equals("index.html", ignoreCase = true)
-        }
+            it.isFile && it.name.equals("index.html", ignoreCase = true) &&
+                isInside(dir, it)
+        }?.canonicalFile
     }
 
     companion object {

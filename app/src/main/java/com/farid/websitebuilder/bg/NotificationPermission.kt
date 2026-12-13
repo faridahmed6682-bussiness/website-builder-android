@@ -1,0 +1,154 @@
+package com.farid.websitebuilder.bg
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import com.farid.websitebuilder.R
+
+/**
+ * POST_NOTIFICATIONS runtime-permission flow (API 33+).
+ *
+ * In-context only: the caller asks at the moment notifications first
+ * matter (first background agent job, first live call, sign-in completing)
+ * — never cold on first launch. When Android says a rationale should be
+ * shown, a short Bengali explanation dialog comes first and the system
+ * prompt only follows if the user taps through; a "পরে" (later) tap asks
+ * nothing and records nothing, so the next in-context moment can ask
+ * again. [maybeRequestOnce] additionally caps the automatic ask to once
+ * ever; an explicit settings-row tap should use [requestInContext]
+ * directly (and [openNotificationSettings] once permanently denied).
+ *
+ * Usage from an Activity:
+ * ```
+ * private val notificationPermission =
+ *     NotificationPermission.register(this) { granted -> /* optional */ }
+ * // later, in context:
+ * NotificationPermission.maybeRequestOnce(this, notificationPermission)
+ * ```
+ * [register] must be called before the activity is STARTED (field
+ * initialiser / onCreate), per the Activity Result API contract.
+ */
+object NotificationPermission {
+
+    private const val PREFS_FILE = "notification_permission"
+    private const val KEY_ASKED_ONCE = "asked_once"
+
+    /** True when notifications can be posted without asking anything. */
+    fun isGranted(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return ContextCompat.checkSelfPermission(
+            context, Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    /** True when the runtime permission still needs to be requested. */
+    fun needsPermission(context: Context): Boolean = !isGranted(context)
+
+    /**
+     * Register the result launcher. Call from a field initialiser or
+     * onCreate; keep the returned launcher and pass it to
+     * [requestInContext] / [maybeRequestOnce].
+     */
+    fun register(
+        activity: ComponentActivity,
+        onResult: (granted: Boolean) -> Unit = {},
+    ): ActivityResultLauncher<String> =
+        activity.registerForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) { granted -> onResult(granted) }
+
+    /**
+     * Ask now, in context. No-op (returns false) when already granted or
+     * below API 33. Shows the Bengali rationale dialog first when Android
+     * recommends one; otherwise launches the system prompt directly.
+     * Returns true when a dialog/prompt was shown.
+     */
+    fun requestInContext(
+        activity: Activity,
+        launcher: ActivityResultLauncher<String>,
+    ): Boolean {
+        if (!needsPermission(activity)) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ActivityCompat.shouldShowRequestPermissionRationale(
+                activity, Manifest.permission.POST_NOTIFICATIONS
+            )
+        ) {
+            AlertDialog.Builder(activity)
+                .setTitle(R.string.notification_permission_title)
+                .setMessage(R.string.notification_permission_rationale)
+                .setPositiveButton(R.string.notification_permission_allow) { _, _ ->
+                    launch(activity, launcher)
+                }
+                .setNegativeButton(R.string.notification_permission_later, null)
+                .show()
+        } else {
+            launch(activity, launcher)
+        }
+        return true
+    }
+
+    /**
+     * The automatic in-context ask: at most once ever (the first
+     * background job / live call / sign-in). If the user declines, only
+     * an explicit settings action ([requestInContext] /
+     * [openNotificationSettings]) asks again — the app never nags.
+     */
+    fun maybeRequestOnce(
+        activity: Activity,
+        launcher: ActivityResultLauncher<String>,
+    ): Boolean {
+        if (!needsPermission(activity)) return false
+        val prefs = activity.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_ASKED_ONCE, false)) return false
+        prefs.edit().putBoolean(KEY_ASKED_ONCE, true).apply()
+        return requestInContext(activity, launcher)
+    }
+
+    /**
+     * True when the user has permanently denied ("don't ask again") and
+     * only the system settings page can re-enable notifications. Only
+     * meaningful after at least one request has been made.
+     */
+    fun isPermanentlyDenied(activity: Activity): Boolean {
+        if (!needsPermission(activity)) return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        val asked = activity.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
+            .getBoolean(KEY_ASKED_ONCE, false)
+        return asked && !ActivityCompat.shouldShowRequestPermissionRationale(
+            activity, Manifest.permission.POST_NOTIFICATIONS
+        )
+    }
+
+    /** Open this app's system notification-settings page. */
+    fun openNotificationSettings(context: Context) {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        } else {
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", context.packageName, null),
+            )
+        }
+        runCatching { context.startActivity(intent) }
+    }
+
+    private fun launch(activity: Activity, launcher: ActivityResultLauncher<String>) {
+        // Mark as asked here too, so isPermanentlyDenied works even when
+        // the caller used requestInContext directly.
+        activity.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_ASKED_ONCE, true).apply()
+        runCatching { launcher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+    }
+}

@@ -17,6 +17,9 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
@@ -25,10 +28,26 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.drawerlayout.widget.DrawerLayout
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.farid.websitebuilder.R
+import com.farid.websitebuilder.agents.SliceStatus
+import com.farid.websitebuilder.bg.AgentWorkService
+import com.farid.websitebuilder.bg.LiveCallService
+import com.farid.websitebuilder.browser.BrowserFragment
+import com.farid.websitebuilder.chat.SessionStore
+import com.farid.websitebuilder.connectors.ConnectorConfig
+import com.farid.websitebuilder.connectors.ConnectorOAuth
+import com.farid.websitebuilder.connectors.ConnectorStore
+import com.farid.websitebuilder.core.App
+import com.farid.websitebuilder.core.MessageRole
+import com.farid.websitebuilder.core.Prefs
+import com.farid.websitebuilder.core.Wiring
 import com.google.android.material.tabs.TabLayout
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -70,8 +89,9 @@ import java.util.UUID
  *  - [ACTION_PREVIEW_REFRESH] — প্রিভিউ ফ্র্যাগমেন্ট রিলোড হয়।
  *
  * ধারণা (assumptions):
- *  - AndroidManifest-এ .ui.MainActivity (launcher), .bg.AgentWorkService ও
- *    .bg.LiveCallService ঘোষিত আছে (ম্যানিফেস্ট স্লাইসে আছে)।
+ *  - AndroidManifest-এ .ui.MainActivity (launcher + websitebuilder://oauth
+ *    deep link), .bg.AgentWorkService, .bg.LiveCallService ও
+ *    .bg.BootReceiver ঘোষিত আছে; ব্রিজ/ব্রডকাস্ট ওয়্যারিং core/App-এ।
  *  - PreviewFragment এই প্যাকেজেই আছে (ui স্লাইস); ফাইল/ব্রাউজার/কী/কানেক্টর
  *    ফ্র্যাগমেন্ট থাকলে reflection দিয়ে বসে (নিচের candidate নামগুলো),
  *    না থাকলে বাংলা প্লেসহোল্ডার দেখায় — কোনোটিতেই ক্র্যাশ নয়।
@@ -116,6 +136,8 @@ class MainActivity : AppCompatActivity() {
 
     private val hostedTabs = mutableSetOf<Int>()
     private var previewFragment: PreviewFragment? = null
+    private var browserFragment: BrowserFragment? = null
+    private var activityFeed: ActivityFeedView? = null
 
     private val prefs by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
 
@@ -152,17 +174,26 @@ class MainActivity : AppCompatActivity() {
         setupComposer()
         setupLiveCallPanel()
         registerEventReceiver()
-        handleLaunchIntent(intent)
+        observeServiceStates()
+        // Browser tab hosted eagerly (page stays hidden): the agent's
+        // browse_* tools drive its WebView through Wiring, so the
+        // controller must exist before the first turn, not only after
+        // the user happens to open the tab.
+        hostTabFragment(TAB_BROWSER)
+        // OAuth deep link only on a fresh launch: on recreation the same
+        // intent returns, but its code/state are already consumed.
+        handleLaunchIntent(intent, freshLaunch = savedInstanceState == null)
         selectSession(currentSessionId, closeDrawer = false)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleLaunchIntent(intent)
+        handleLaunchIntent(intent, freshLaunch = true)
     }
 
     override fun onDestroy() {
+        browserFragment?.controller?.let { Wiring.unregisterBrowser(it) }
         timerHandler.removeCallbacks(timerTick)
         try {
             unregisterReceiver(eventReceiver)
@@ -178,6 +209,108 @@ class MainActivity : AppCompatActivity() {
         chatAdapter = ChatAdapter(onOption = { option -> sendUserText(option) })
         rvChat.layoutManager = LinearLayoutManager(this).apply { stackFromEnd = true }
         rvChat.adapter = chatAdapter
+        setupActivityFeed()
+    }
+
+    /**
+     * Delegate slice checklist pinned above the chat list (W1): hidden
+     * until a delegate_slices batch runs, then fed live from
+     * [Wiring.sliceStates]. Built in code so the layout file is
+     * untouched; the feed scrolls internally past ~38% of the page.
+     */
+    private fun setupActivityFeed() {
+        val pageChat = findViewById<FrameLayout>(R.id.pageChat)
+        val feed = ActivityFeedView(this)
+        activityFeed = feed
+        val feedScroll = ScrollView(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(
+                ContextCompat.getColor(this@MainActivity, R.color.surface)
+            )
+            addView(
+                feed,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        // Re-parent chat list + empty state under a column: feed on
+        // top, chat below. Their layout params are rebuilt to match.
+        pageChat.removeView(rvChat)
+        pageChat.removeView(emptyChat)
+        val chatFrame = FrameLayout(this).apply {
+            addView(
+                rvChat,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            addView(
+                emptyChat,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+        }
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(
+                feedScroll,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    (resources.displayMetrics.heightPixels * 0.38f).toInt(),
+                ),
+            )
+            addView(
+                chatFrame,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+                ),
+            )
+        }
+        pageChat.addView(
+            column,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        var hideJob: kotlinx.coroutines.Job? = null
+        lifecycleScope.launch {
+            Wiring.sliceStates.collect { states ->
+                hideJob?.cancel()
+                feedScroll.visibility =
+                    if (states.isEmpty()) View.GONE else View.VISIBLE
+                if (states.isNotEmpty()) feed.submitSlices(states)
+                // Finished checklist lingers a minute for reading,
+                // then gives the chat its space back.
+                if (states.isNotEmpty() && states.all { it.status.isTerminal }) {
+                    hideJob = launch {
+                        delay(60_000)
+                        if (Wiring.sliceStates.value == states) {
+                            feedScroll.visibility = View.GONE
+                        }
+                    }
+                }
+            }
+        }
+        // Elapsed-time ticker, only while a slice is actually running.
+        lifecycleScope.launch {
+            while (isActive) {
+                delay(1000)
+                val states = Wiring.sliceStates.value
+                if (states.any {
+                        it.status == SliceStatus.RUNNING ||
+                            it.status == SliceStatus.MERGING
+                    }
+                ) {
+                    feed.tick()
+                }
+            }
+        }
     }
 
     private fun appendItem(item: ChatItem, persist: Boolean = true) {
@@ -212,8 +345,10 @@ class MainActivity : AppCompatActivity() {
             tvTitle.text = session.title
         }
         setAgentWorking(true)
-        // আগে broadcast: chat স্লাইস বার্তাটি SessionStore-এ তুলে রাখে
-        // (AgentWorkService শুধু job_id/chat_id নেয়, payload নেয় না)।
+        // AgentWorkService শুধু job_id/chat_id নেয়, payload নেয় না — তাই
+        // লেখাটা আগে core/App-এর ব্রিজে জমা রাখি (broadcast-এর delivery
+        // সার্ভিস শুরুর সঙ্গে race করতে পারে, সরাসরি stash পারে না)।
+        App.stashPendingTurn(currentSessionId, text, currentMode)
         sendBroadcast(
             Intent(ACTION_SEND_MESSAGE)
                 .setPackage(packageName)
@@ -251,6 +386,19 @@ class MainActivity : AppCompatActivity() {
             return
         }
         when (intent.getStringExtra(EXTRA_TYPE)) {
+            // লাইভ কলে বলা কথা (core/App-এর listener পাঠায়)।
+            "user" -> {
+                val text = intent.getStringExtra(EXTRA_TEXT).orEmpty()
+                if (text.isNotBlank()) {
+                    appendItem(
+                        ChatItem.Message(
+                            id = UUID.randomUUID().toString(),
+                            role = ChatItem.Role.USER,
+                            text = text,
+                        )
+                    )
+                }
+            }
             "assistant" -> {
                 val text = intent.getStringExtra(EXTRA_TEXT).orEmpty()
                 if (text.isNotBlank()) {
@@ -371,6 +519,8 @@ class MainActivity : AppCompatActivity() {
         }
         currentSessionId = session.id
         prefs.edit().putString(KEY_CURRENT_SESSION, currentSessionId).apply()
+        // core/App-এর লাইভ-কল ব্রিজ এই session-এই উত্তর জমা রাখে।
+        Prefs.get(this).activeSessionId = currentSessionId
         tvTitle.text = session.title
         chatAdapter.submit(loadMessages(session.id))
         refreshEmptyState()
@@ -416,8 +566,13 @@ class MainActivity : AppCompatActivity() {
                 )
             }
             if (incoming.isEmpty()) return
+            // Merge, replace নয়: SessionStore-এ শুধু যেসব চ্যাটে turn
+            // চলেছে সেগুলো থাকে; UI-তে তৈরি খালি চ্যাট হারানো যাবে না।
+            val merged = (incoming + sessions)
+                .distinctBy { it.id }
+                .sortedByDescending { it.updatedAt }
             sessions.clear()
-            sessions.addAll(incoming.sortedByDescending { it.updatedAt })
+            sessions.addAll(merged)
             saveSessions()
             sessionAdapter.notifyDataSetChanged()
             refreshDrawerEmpty()
@@ -541,14 +696,18 @@ class MainActivity : AppCompatActivity() {
                     "com.farid.websitebuilder.ui.ArtifactsFragment",
                 ),
             )
-            TAB_BROWSER -> hostReflective(
-                containerId = R.id.containerBrowser,
-                placeholderId = R.id.tvBrowserPlaceholder,
-                candidates = listOf(
-                    "com.farid.websitebuilder.browser.BrowserFragment",
-                    "com.farid.websitebuilder.ui.BrowserFragment",
-                ),
-            )
+            TAB_BROWSER -> {
+                // Direct (not reflective): Wiring needs the fragment's
+                // BrowserController for the agent's browse_* tools.
+                val fragment = BrowserFragment.newInstance(uid = "local")
+                browserFragment = fragment
+                supportFragmentManager.beginTransaction()
+                    .replace(R.id.containerBrowser, fragment)
+                    .commitNowAllowingStateLoss()
+                findViewById<View>(R.id.tvBrowserPlaceholder).visibility =
+                    View.GONE
+                fragment.controller?.let { Wiring.registerBrowser(it) }
+            }
             TAB_KEYS -> hostReflective(
                 containerId = R.id.containerKeys,
                 placeholderId = R.id.tvKeysPlaceholder,
@@ -718,6 +877,9 @@ class MainActivity : AppCompatActivity() {
             toast(getString(R.string.mic_permission_needed))
             return
         }
+        // LiveCallService session_id extra পড়ে না — ব্রিজকে সরাসরি জানাই
+        // কোন চ্যাটে বলা কথা/উত্তর যাবে।
+        App.activeCallSessionId = currentSessionId
         val started = startNamedService(
             LIVE_CALL_SERVICE_CLASS,
             Intent(ACTION_CALL_START).putExtra(EXTRA_SESSION_ID, currentSessionId),
@@ -768,6 +930,7 @@ class MainActivity : AppCompatActivity() {
     private fun onCallState(intent: Intent) {
         when (intent.getStringExtra(EXTRA_STATE)) {
             "connecting" -> setCallStatus(getString(R.string.call_connecting))
+            "thinking" -> setCallStatus(getString(R.string.agent_thinking))
             "waking" -> setCallStatus(getString(R.string.call_waking))
             "listening" -> setCallStatus(getString(R.string.call_listening))
             "speaking" -> setCallStatus(getString(R.string.call_speaking))
@@ -835,21 +998,99 @@ class MainActivity : AppCompatActivity() {
 
     private fun startNamedService(className: String, intent: Intent): Boolean {
         val serviceIntent = Intent(intent).setClassName(packageName, className)
+        // শুধু START-এ startForegroundService: STOP/END/TOGGLE_MUTE-এও FGS
+        // start দিলে সার্ভিসকে আবার startForeground ডাকতে হয়, নইলে
+        // "did not then call Service.startForeground()" crash হতে পারে
+        // (mute toggle সেই পথে promote-ই করে না)। চলমান সার্ভিসে plain
+        // startService-ই সঠিক; সার্ভিস না চললেও UI foreground বলে চলবে,
+        // আর ওই branch-গুলো নিজেরাই promote করে থামে।
+        val foregroundStart = intent.action == ACTION_AGENT_START ||
+            intent.action == ACTION_CALL_START
         return try {
-            ContextCompat.startForegroundService(this, serviceIntent)
+            if (foregroundStart) {
+                ContextCompat.startForegroundService(this, serviceIntent)
+            } else {
+                startService(serviceIntent)
+            }
             true
         } catch (_: Exception) {
-            try {
-                startService(serviceIntent)
-                true
-            } catch (_: Exception) {
-                false
+            if (!foregroundStart) {
+                // থামানোর অনুরোধ পৌঁছায়নি — সার্ভিসটাই বন্ধ করে দিই।
+                runCatching {
+                    stopService(Intent().setClassName(packageName, className))
+                }
+            }
+            false
+        }
+    }
+
+    /**
+     * সার্ভিসের StateFlow-ই সত্য: notification থেকে stop/mute/end হলে
+     * প্যানেল/বোতামও মিলে যায় (broadcast মিস হলেও)। Optimistic UI
+     * অবস্থা এখানে উল্টায় না — flow শুধু বদলালেই emit করে।
+     */
+    private fun observeServiceStates() {
+        lifecycleScope.launch {
+            AgentWorkService.state.collect { state ->
+                if (state.running) {
+                    if (!agentWorking) setAgentWorking(true)
+                    if (state.statusText.isNotBlank()) tvStatus.text = state.statusText
+                } else if (agentWorking) {
+                    agentWorking = false
+                    btnSend.text = getString(R.string.send)
+                }
+            }
+        }
+        lifecycleScope.launch {
+            LiveCallService.state.collect { state ->
+                if (state.inCall && !callActive) {
+                    callActive = true
+                    callStartedAtMs = state.startedAtWallMs
+                        .takeIf { it > 0 } ?: System.currentTimeMillis()
+                    paintCallPanel()
+                    timerHandler.removeCallbacks(timerTick)
+                    timerHandler.post(timerTick)
+                } else if (!state.inCall && callActive) {
+                    callActive = false
+                    timerHandler.removeCallbacks(timerTick)
+                    paintCallPanel()
+                    setCallStatus("কল শেষ হয়েছে")
+                }
+                if (state.inCall && state.muted != callMuted) {
+                    callMuted = state.muted
+                    findViewById<Button>(R.id.btnCallMute).text =
+                        getString(if (callMuted) R.string.call_unmute else R.string.call_mute)
+                }
             }
         }
     }
 
-    private fun handleLaunchIntent(intent: Intent?) {
+    private fun handleLaunchIntent(intent: Intent?, freshLaunch: Boolean) {
         intent ?: return
+        // Connector OAuth redirect: websitebuilder://oauth/<id>?code&state
+        // (manifest intent-filter)। Fragment তৈরি থাকুক বা না থাকুক,
+        // সরাসরি ConnectorOAuth-এ দিই — cold start-এও কাজ করে।
+        val data = intent.data
+        if (freshLaunch && data != null &&
+            data.scheme == "websitebuilder" && data.host == "oauth"
+        ) {
+            tabLayout.getTabAt(TAB_CONNECTORS)?.select()
+            lifecycleScope.launch {
+                val result = ConnectorOAuth.handleCallback(
+                    this@MainActivity,
+                    ConnectorStore(this@MainActivity),
+                    ConnectorConfig(this@MainActivity),
+                    data,
+                )
+                toast(
+                    result.fold(
+                        onSuccess = { "${it.name} সংযুক্ত হয়েছে ✓" },
+                        onFailure = { "সংযোগ ব্যর্থ: ${it.message}" },
+                    )
+                )
+            }
+            return
+        }
         // bg/Notifications-এর extras: bg_chat_id, bg_open_live_call।
         (intent.getStringExtra(EXTRA_SESSION_ID) ?: intent.getStringExtra("bg_chat_id"))
             ?.takeIf { it.isNotBlank() }?.let { id ->
@@ -888,6 +1129,20 @@ class MainActivity : AppCompatActivity() {
             }
         } catch (_: Exception) {
             sessions.clear()
+        }
+        // SessionStore-এর চ্যাটও মেলাই (লাইভ কল/ব্যাকগ্রাউন্ড turn সেখানেই
+        // জমে; prefs ক্যাশ হারালেও ড্রয়ার খালি দেখাবে না)।
+        runCatching {
+            val stored = SessionStore(this).listSessions().map {
+                UiSession(
+                    id = it.id,
+                    title = it.title.ifBlank { DEFAULT_SESSION_TITLE },
+                    updatedAt = it.updatedAtMs,
+                )
+            }
+            val merged = (stored + sessions).distinctBy { it.id }
+            sessions.clear()
+            sessions.addAll(merged)
         }
         sessions.sortByDescending { it.updatedAt }
         if (sessions.isEmpty()) {
@@ -945,7 +1200,26 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
             // নষ্ট ক্যাশ হলে খালি চ্যাট — ক্র্যাশ নয়।
         }
-        return result
+        // ব্যাকগ্রাউন্ড/লাইভ turn-এর broadcast মিস হলে prefs ক্যাশ পিছিয়ে
+        // থাকে; SessionStore-এ বেশি বার্তা থাকলে সেটাই সত্য।
+        val stored = runCatching {
+            SessionStore(this).messages(sessionId)
+                .filter { it.content.isNotBlank() }
+                .map { message ->
+                    ChatItem.Message(
+                        id = message.id,
+                        role = when (message.role) {
+                            MessageRole.USER -> ChatItem.Role.USER
+                            MessageRole.ERROR -> ChatItem.Role.ERROR
+                            MessageRole.SYSTEM, MessageRole.TOOL -> ChatItem.Role.SYSTEM
+                            MessageRole.ASSISTANT -> ChatItem.Role.ASSISTANT
+                        },
+                        text = message.content,
+                        timestampMs = message.createdAtMs,
+                    )
+                }
+        }.getOrDefault(emptyList())
+        return if (stored.size > result.size) stored else result
     }
 
     private fun persistMessage(item: ChatItem.Message) {

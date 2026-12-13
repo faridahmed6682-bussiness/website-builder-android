@@ -123,8 +123,12 @@ class CookieVault(context: Context, private val uid: String) {
         val manager = CookieManager.getInstance()
         manager.setAcceptCookie(true)
         for (cookie in cookies) {
+            // Re-validate at injection time: name/value/domain/path are
+            // concatenated into a Set-Cookie string, so a crafted import
+            // containing ';' could otherwise smuggle its own Domain=/Path=
+            // attributes and plant a cookie on another site (audit A5).
+            if (!isValidCookie(cookie.domain, cookie.path, cookie.name, cookie.value)) continue
             val host = cookie.domain.removePrefix(".")
-            if (host.isEmpty()) continue
             val url = "https://$host${cookie.path.ifEmpty { "/" }}"
             val sb = StringBuilder()
             sb.append(cookie.name).append('=').append(cookie.value)
@@ -135,7 +139,9 @@ class CookieVault(context: Context, private val uid: String) {
             if (cookie.expiresEpochSec > 0) {
                 sb.append("; Expires=").append(formatExpiry(cookie.expiresEpochSec))
             }
-            if (cookie.secure) sb.append("; Secure")
+            // Always Secure: cleartext is blocked app-wide, and a session
+            // cookie must never ride a downgraded http request.
+            sb.append("; Secure")
             if (cookie.httpOnly) sb.append("; HttpOnly")
             manager.setCookie(url, sb.toString())
         }
@@ -169,8 +175,13 @@ class CookieVault(context: Context, private val uid: String) {
                     if (name.isEmpty() || value.length > MAX_VALUE_CHARS) continue
                     seen++
                     val existing = merged.values.firstOrNull {
-                        it.name == name &&
-                            (it.domain.removePrefix(".") == host || host.endsWith(it.domain))
+                        // Proper domain match only: "evilgoogle.com" must not
+                        // match a "google.com" cookie, and a host-only cookie
+                        // must not be refreshed from a subdomain (audit A5).
+                        val bare = it.domain.removePrefix(".").lowercase()
+                        it.name == name && (host.lowercase() == bare ||
+                            ((it.domain.startsWith(".") || it.includeSubdomains) &&
+                                host.lowercase().endsWith(".$bare")))
                     }
                     if (existing != null) {
                         if (existing.value != value) {
@@ -285,6 +296,7 @@ class CookieVault(context: Context, private val uid: String) {
         val key = secretKey()
         val sb = StringBuilder(FILE_HEADER).append('\n')
         for (cookie in cookies) {
+            if (!isValidCookie(cookie.domain, cookie.path, cookie.name, cookie.value)) continue
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, key)
             cipher.updateAAD(aad(cookie.domain, cookie.name, cookie.path))
@@ -369,6 +381,36 @@ class CookieVault(context: Context, private val uid: String) {
         private const val GCM_TAG_BITS = 128
         private const val FILE_HEADER = "WBCOOKIES1"
 
+        private val DOMAIN_RE = Regex(
+            "^\\.?[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$",
+        )
+        private val COOKIE_NAME_RE = Regex("^[!#\$%&'*+\\-.^_`|~0-9A-Za-z]+$")
+
+        /**
+         * A cookie record is only safe to store/inject when no field can
+         * break out of its slot: domain is a plain hostname, path is an
+         * absolute path with no separators/whitespace, name is a token,
+         * and the value contains no ';', whitespace or control chars
+         * (attribute smuggling / file-format corruption — audit A5).
+         */
+        internal fun isValidCookie(
+            domain: String,
+            path: String,
+            name: String,
+            value: String,
+        ): Boolean {
+            if (!DOMAIN_RE.matches(domain) || domain.length > 253) return false
+            if (!path.startsWith("/") || path.length > 512 ||
+                path.any { it == ';' || it == '\\' || it.isWhitespace() || it.code < 0x20 }
+            ) return false
+            if (!COOKIE_NAME_RE.matches(name) || name.length > 256) return false
+            if (value.length > MAX_VALUE_CHARS) return false
+            if (value.any { it == ';' || it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) {
+                return false
+            }
+            return true
+        }
+
         private fun formatExpiry(epochSec: Long): String {
             val format = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US)
             format.timeZone = TimeZone.getTimeZone("GMT")
@@ -397,12 +439,7 @@ class CookieVault(context: Context, private val uid: String) {
                 val path = f[2].trim().ifEmpty { "/" }
                 val name = f[5].trim()
                 val value = f[6]
-                if (domain.isEmpty() || name.isEmpty()) continue
-                if (value.length > MAX_VALUE_CHARS) continue
-                if (listOf(domain, path, name).any { field ->
-                        field.any { it == '\t' || it == '\n' || it == '\r' }
-                    }
-                ) continue
+                if (!isValidCookie(domain, path, name, value)) continue
                 out.add(
                     VaultCookie(
                         domain = domain,

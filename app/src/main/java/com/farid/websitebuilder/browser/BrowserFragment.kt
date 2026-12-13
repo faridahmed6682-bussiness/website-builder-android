@@ -265,7 +265,10 @@ class BrowserFragment : Fragment() {
     private fun harvestCurrentPage(url: String?) {
         val currentVault = vault ?: return
         if (url.isNullOrBlank() || url == "about:blank") return
-        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+        // Fragment scope, not viewLifecycleOwner: onDestroyView calls this,
+        // and the view scope is cancelled immediately after, which would
+        // kill the IO harvest before it writes the vault.
+        lifecycleScope.launch(Dispatchers.IO) {
             runCatching { currentVault.harvest(listOf(url)) }
         }
     }
@@ -292,9 +295,11 @@ class BrowserFragment : Fragment() {
 
     override fun onDestroyView() {
         harvestCurrentPage(controller?.currentUrl)
+        // Detach before destroy: WebView.destroy() on an attached view
+        // leaves the parent holding a dead child.
+        webView?.let { page -> (page.parent as? ViewGroup)?.removeView(page) }
         controller?.destroy()
         controller = null
-        webView?.let { page -> (page.parent as? ViewGroup)?.removeView(page) }
         webView = null
         addressBar = null
         backButton = null

@@ -213,10 +213,18 @@ class LiveCallService : Service() {
         } catch (_: SecurityException) {
             // Mic prerequisite lost between check and promotion (revoked).
             // Retry typeless so we can stop cleanly instead of crashing.
+            // On API 34+ a typeless startForeground falls back to the
+            // manifest type (microphone), so the retry can throw the same
+            // SecurityException — swallow it; the caller stops the service.
             if (type != 0) {
-                ServiceCompat.startForeground(
-                    this, Notifications.ID_LIVE_CALL, callNotification(), 0
-                )
+                try {
+                    ServiceCompat.startForeground(
+                        this, Notifications.ID_LIVE_CALL, callNotification(), 0
+                    )
+                } catch (_: SecurityException) {
+                    // Promotion impossible without the mic grant; stop path
+                    // in the caller is the only remaining move.
+                }
             }
         }
     }

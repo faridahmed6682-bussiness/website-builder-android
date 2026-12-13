@@ -181,7 +181,7 @@ class OpenAiCompatClient(
             override fun onFailure(call: Call, e: IOException) {
                 if (handle.markCancelled()) callback.onCancelled()
                 else callback.onError(
-                    ApiException(provider.id, model, null, e.message ?: "network error", cause = e),
+                    ApiException(provider.id, model, null, scrub(e.message ?: "network error", apiKey), cause = e),
                 )
             }
 
@@ -194,13 +194,13 @@ class OpenAiCompatClient(
                         }
                         val body = response.body
                             ?: throw IOException("empty response body")
-                        callback.onComplete(readStream(body.source(), model, callback, handle))
+                        callback.onComplete(readStream(body.source(), model, apiKey, callback, handle))
                     } catch (e: ApiException) {
                         if (handle.markCancelled()) callback.onCancelled() else callback.onError(e)
                     } catch (e: IOException) {
                         if (handle.markCancelled()) callback.onCancelled()
                         else callback.onError(
-                            ApiException(provider.id, model, null, e.message ?: "stream error", cause = e),
+                            ApiException(provider.id, model, null, scrub(e.message ?: "stream error", apiKey), cause = e),
                         )
                     }
                 }
@@ -327,6 +327,7 @@ class OpenAiCompatClient(
     private fun readStream(
         source: okio.BufferedSource,
         model: String,
+        apiKey: String?,
         callback: StreamCallback,
         handle: CallHandle,
     ): ChatResult {
@@ -348,7 +349,7 @@ class OpenAiCompatClient(
             (chunk["error"] as? Map<*, *>)?.let { err ->
                 val code = (err["code"] as? Number)?.toInt()
                 val message = err["message"] as? String ?: "mid-stream error"
-                throw ApiException(provider.id, model, code ?: 502, scrub(message, null))
+                throw ApiException(provider.id, model, code ?: 502, scrub(message, apiKey))
             }
             (chunk["model"] as? String)?.let { responseModel = it }
             (chunk["usage"] as? Map<*, *>)?.let { u ->
@@ -438,12 +439,20 @@ class OpenAiCompatClient(
     private fun scrub(text: String, apiKey: String?): String {
         var out = text
         if (!apiKey.isNullOrBlank()) out = out.replace(apiKey, "***")
-        return out.replace(BEARER_REGEX, "Bearer ***")
+        out = out.replace(BEARER_REGEX, "Bearer ***")
+        // A provider error may echo a key without the Bearer prefix, or a
+        // different key than the one sent: scrub known key shapes too.
+        return out.replace(KEY_SHAPE_REGEX, "***")
     }
 
     private companion object {
         val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
         val BEARER_REGEX = Regex("""Bearer\s+[A-Za-z0-9._\-]{8,}""")
+        val KEY_SHAPE_REGEX = Regex(
+            """(AIza[0-9A-Za-z_\-]{10,}|AQ\.[0-9A-Za-z_\-]{10,}|gsk_[0-9A-Za-z]{10,}|""" +
+                """sk-(or-v1-)?[0-9A-Za-z_\-]{10,}|gh[pousr]_[0-9A-Za-z]{10,}|""" +
+                """github_pat_[0-9A-Za-z_]{10,})""",
+        )
     }
 }
 
