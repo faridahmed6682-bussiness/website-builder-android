@@ -19,6 +19,13 @@
     <!-- Resume scheduled/background agent work after a reboot. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
+    <!-- Voice input / live call are optional: without this, RECORD_AUDIO
+         implies a required microphone and devices without one cannot
+         install the (otherwise fully usable) builder at all. -->
+    <uses-feature
+        android:name="android.hardware.microphone"
+        android:required="false" />
+
     <!-- Android 11+ package visibility: without these, SpeechRecognizer
          reports no recognition service and TextToSpeech cannot find an
          engine on some devices, so the live call never starts. -->
@@ -117,6 +124,19 @@
             android:name=".bg.LiveCallService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+
+        <!-- WorkManager's library manifest declares SystemForegroundService
+             with every FGS type (location|camera|health|specialUse|
+             systemExempted|...), none of which this app uses or holds the
+             matching FOREGROUND_SERVICE_* permission for. The only
+             expedited worker (ResumeCheckWorker, pre-API-31 FGS path)
+             promotes as dataSync, so restrict the merged declaration to
+             exactly that; other library attributes (exported=false etc.)
+             still merge in. -->
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            android:foregroundServiceType="dataSync"
+            tools:replace="android:foregroundServiceType" />
 
     </application>
 

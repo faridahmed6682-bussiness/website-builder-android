@@ -117,41 +117,101 @@ object AgentCheckpoint {
 class AgentWorkService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var turnJob: Job? = null
+    @Volatile private var turnJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
-    private var currentJob: AgentJob? = null
+    @Volatile private var currentJob: AgentJob? = null
+    /** Jobs started while a turn is already running; run in order after it. */
+    private val pendingJobs = ArrayDeque<AgentJob>()
+    /**
+     * Bumped whenever the active turn is superseded (stop / timeout / next
+     * job). A cancelled runner that still returns an outcome must not post
+     * a done alert or resurrect a checkpoint after the user stopped it.
+     */
+    @Volatile private var generation = 0
+    /** Most recent startId; stopSelf must use it or the FGS never stops. */
+    @Volatile private var latestStartId = 0
     private var lastNotifyAtMs = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // startForeground first, whatever the action: a service started with
-        // startForegroundService must promote within ~5s or the system kills it.
-        val job = intent?.let { jobFromIntent(it) } ?: currentJob
-        if (job != null) currentJob = job
-        promoteToForeground(job, job?.label ?: getString(R.string.agent_working))
-
+        latestStartId = startId
         when (intent?.action) {
+            // STOP is only ever sent via startService / a notification
+            // PendingIntent, never startForegroundService, so there is no
+            // promotion contract to honour — promoting first would flash a
+            // "working" notification for a service that is ending.
             ACTION_STOP -> stopTurn(userStopped = true)
             ACTION_START, null -> {
-                if (job == null) {
-                    // Null intent / no job: nothing legal to resume here.
-                    stopForegroundCompat()
+                val job = intent?.let { jobFromIntent(it) } ?: currentJob
+                // startForeground first: a service started with
+                // startForegroundService must promote within ~5s or the
+                // system kills it. While a turn runs, keep showing THAT
+                // job, not the newly queued one.
+                val shown = currentJob ?: job
+                if (!promoteToForeground(shown, shown?.label ?: getString(R.string.agent_working))) {
+                    if (turnJob?.isActive == true) {
+                        // Already foreground with a running turn: a failed
+                        // notification refresh must not kill it. Queue and go.
+                        if (job != null) {
+                            synchronized(pendingJobs) {
+                                if (job.jobId != currentJob?.jobId &&
+                                    pendingJobs.none { it.jobId == job.jobId }
+                                ) pendingJobs.addLast(job)
+                            }
+                        }
+                        return START_NOT_STICKY
+                    }
+                    // Promotion refused (e.g. Android 15 dataSync budget
+                    // exhausted): checkpoint so the user gets a resume
+                    // prompt instead of a crash or a silently lost job.
+                    job?.let {
+                        AgentCheckpoint.save(this, it, AgentCheckpoint.STATE_INTERRUPTED)
+                        Notifications.notifySafe(
+                            this, Notifications.doneId(it.jobId),
+                            Notifications.resumeNotification(this, it.jobId, it.chatId)
+                        )
+                    }
                     stopSelf(startId)
-                } else if (turnJob?.isActive != true) {
-                    runTurn(job, startId)
+                    return START_NOT_STICKY
                 }
-                // Already running: the promotion above refreshed the notification.
+                when {
+                    job == null -> {
+                        // Null intent / no job: nothing legal to resume here.
+                        stopForegroundCompat()
+                        stopSelf(startId)
+                    }
+                    turnJob?.isActive == true -> {
+                        // A second message while a turn runs must queue, not
+                        // overwrite currentJob and vanish — previously the
+                        // first turn's stopSelf(oldStartId) then never
+                        // stopped the service, leaving a stuck FGS.
+                        synchronized(pendingJobs) {
+                            if (job.jobId != currentJob?.jobId &&
+                                pendingJobs.none { it.jobId == job.jobId }
+                            ) {
+                                pendingJobs.addLast(job)
+                            }
+                        }
+                    }
+                    else -> runTurn(job)
+                }
+            }
+            else -> {
+                // Unknown action: never sit in the foreground doing nothing.
+                if (turnJob?.isActive != true) stopSelf(startId)
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun runTurn(job: AgentJob, startId: Int) {
+    private fun runTurn(job: AgentJob) {
+        currentJob = job
+        val gen = ++generation
         val runner = AgentEngineBridge.runner
         if (runner == null) {
             finish(
-                job, startId,
+                job, gen,
                 AgentTurnOutcome.Failed("সহকারী এখনো তৈরি হয়নি — অ্যাপ খুলে আবার চেষ্টা করুন।")
             )
             return
@@ -162,7 +222,7 @@ class AgentWorkService : Service() {
 
         turnJob = scope.launch {
             val outcome = try {
-                runner.runTurn(job) { status -> onProgress(job, status) }
+                runner.runTurn(job) { status -> onProgress(job, gen, status) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -171,23 +231,25 @@ class AgentWorkService : Service() {
                         ?: getString(R.string.error_generic)
                 )
             }
-            finish(job, startId, outcome)
+            finish(job, gen, outcome)
         }
     }
 
-    private fun onProgress(job: AgentJob, status: String) {
+    private fun onProgress(job: AgentJob, gen: Int, status: String) {
+        if (gen != generation) return // superseded turn; stay silent
         _state.value = AgentWorkUiState(true, job.jobId, job.chatId, status)
         acquireWakeLock() // renew the timed lock while chunks keep arriving
         val now = System.currentTimeMillis()
         if (now - lastNotifyAtMs < NOTIFY_THROTTLE_MS) return
         lastNotifyAtMs = now
-        Notifications.notifySafe(
+        Notifications.notifyForegroundSafe(
             this, Notifications.ID_AGENT_WORK,
             Notifications.agentWorkNotification(this, status, job.chatId, stopPendingIntent())
         )
     }
 
-    private fun finish(job: AgentJob, startId: Int, outcome: AgentTurnOutcome) {
+    private fun finish(job: AgentJob, gen: Int, outcome: AgentTurnOutcome) {
+        if (gen != generation) return // stopped/timed out meanwhile
         releaseWakeLock()
         _state.value = AgentWorkUiState(running = false, jobId = job.jobId, chatId = job.chatId)
         when (outcome) {
@@ -224,13 +286,29 @@ class AgentWorkService : Service() {
             }
         }
         currentJob = null
+        turnJob = null
+        val next = synchronized(pendingJobs) { pendingJobs.removeFirstOrNull() }
+        if (next != null) {
+            // Queued while this turn ran: stay foreground and run it now.
+            if (promoteToForeground(next, next.label)) {
+                runTurn(next)
+                return
+            }
+            AgentCheckpoint.save(this, next, AgentCheckpoint.STATE_INTERRUPTED)
+            Notifications.notifySafe(
+                this, Notifications.doneId(next.jobId),
+                Notifications.resumeNotification(this, next.jobId, next.chatId)
+            )
+        }
         stopForegroundCompat()
-        stopSelf(startId)
+        stopSelf(latestStartId)
     }
 
     private fun stopTurn(userStopped: Boolean) {
+        generation++ // a late outcome from the cancelled runner is ignored
         turnJob?.cancel()
         turnJob = null
+        synchronized(pendingJobs) { pendingJobs.clear() }
         releaseWakeLock()
         currentJob?.let {
             // User stopped it on purpose: no resume prompt afterwards.
@@ -263,8 +341,10 @@ class AgentWorkService : Service() {
 
     private fun handleTimeout() {
         val job = currentJob
+        generation++
         turnJob?.cancel()
         turnJob = null
+        synchronized(pendingJobs) { pendingJobs.clear() }
         releaseWakeLock()
         if (job != null) {
             AgentCheckpoint.save(this, job, AgentCheckpoint.STATE_INTERRUPTED)
@@ -287,7 +367,8 @@ class AgentWorkService : Service() {
         super.onDestroy()
     }
 
-    private fun promoteToForeground(job: AgentJob?, status: String) {
+    /** False when Android refuses promotion; caller must stop, not crash. */
+    private fun promoteToForeground(job: AgentJob?, status: String): Boolean {
         Notifications.ensureChannels(this)
         val notification = Notifications.agentWorkNotification(
             this, status, job?.chatId, stopPendingIntent()
@@ -295,7 +376,16 @@ class AgentWorkService : Service() {
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         } else 0
-        ServiceCompat.startForeground(this, Notifications.ID_AGENT_WORK, notification, type)
+        return try {
+            ServiceCompat.startForeground(this, Notifications.ID_AGENT_WORK, notification, type)
+            true
+        } catch (_: SecurityException) {
+            false
+        } catch (_: IllegalStateException) {
+            // Includes ForegroundServiceStartNotAllowedException (API 31+),
+            // e.g. the Android 15 dataSync budget is exhausted.
+            false
+        }
     }
 
     private fun stopForegroundCompat() {

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- লাইভ কল অবস্থার বিন্দু (মিনি-বার); CallPanel রং বদলায়। -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="oval">
+    <solid android:color="@color/text_hint" />
+</shape>

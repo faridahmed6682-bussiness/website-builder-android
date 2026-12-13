@@ -61,6 +61,13 @@ data class AgentEngineConfig(
     val maxToolResultChars: Int = 24_000,
     /** History messages replayed to the model (newest kept). */
     val maxHistoryMessages: Int = 40,
+    /**
+     * Total chars of tool-result content kept verbatim on the wire.
+     * Older results beyond this budget (newest kept first) are pruned
+     * to a short stub before each round, so a long tool loop does not
+     * re-send an ever-growing transcript until the provider rejects it.
+     */
+    val maxWireToolResultChars: Int = 72_000,
     val taskClass: TaskClass = TaskClass.CODING,
     /** Signed-in free-lane toggle / keyless visitor: prefer free lanes. */
     val preferFree: Boolean = false,
@@ -243,6 +250,14 @@ class AgentEngine(
                 currentCoroutineContext().ensureActive()
                 round++
                 saveCheckpoint(request.sessionId, turnId, round, STATE_RUNNING, visibleText)
+                // Bound the wire before every send: history results and
+                // earlier rounds' results shrink to stubs, newest kept.
+                pruneWireToolResults(wire)
+                // Text streamed by THIS round only. Tracking it per round
+                // (not via visibleText.isEmpty() for the whole turn) is
+                // what stops a non-streaming final round's content being
+                // dropped just because an earlier round streamed text.
+                val roundStreamed = StringBuilder()
 
                 val routed = router.chat(
                     task = config.taskClass,
@@ -253,6 +268,7 @@ class AgentEngine(
                     preferFree = config.preferFree,
                     allowKeyless = config.allowKeyless,
                     onDelta = { delta ->
+                        roundStreamed.append(delta)
                         visibleText.append(delta)
                         emit(AgentEvent.textDelta(request.sessionId, turnId, delta))
                     },
@@ -270,16 +286,20 @@ class AgentEngine(
                 usedKeyless = routed.usedKeylessLane
                 val result = routed.result
 
+                // Some lanes return content without streaming deltas (or
+                // stream only a prefix of it). Reconcile against what
+                // THIS round streamed, in tool rounds and the final
+                // round alike, so returned text is never dropped and
+                // never duplicated.
+                val unstreamed = unstreamedSuffix(roundStreamed.toString(), result.content)
+                if (unstreamed.isNotEmpty()) {
+                    visibleText.append(unstreamed)
+                    emit(
+                        AgentEvent.textDelta(request.sessionId, turnId, unstreamed),
+                    )
+                }
+
                 if (result.toolCalls.isEmpty()) {
-                    // Some lanes return content without streaming deltas.
-                    if (visibleText.isEmpty() && result.content.isNotEmpty()) {
-                        visibleText.append(result.content)
-                        emit(
-                            AgentEvent.textDelta(
-                                request.sessionId, turnId, result.content,
-                            ),
-                        )
-                    }
                     return finish(
                         request, turnId, visibleText.toString(), round, executed,
                         finishReason = "stop",
@@ -289,11 +309,15 @@ class AgentEngine(
                     )
                 }
 
-                // Echo the assistant tool-call message verbatim, then
-                // answer every call with a tool result, in order.
-                wire.add(WireMessage.assistant(result.content.ifEmpty { null }, result.toolCalls))
+                // Echo the assistant tool-call message, then answer
+                // every call with a tool result, in order. Ids are
+                // normalised first: a blank or duplicated id echoed
+                // verbatim could never be matched by its tool result,
+                // and providers reject such orphan tool_calls.
+                val calls = normalizeWireToolCalls(result.toolCalls)
+                wire.add(WireMessage.assistant(result.content.ifEmpty { null }, calls))
 
-                for (call in result.toolCalls) {
+                for (call in calls) {
                     currentCoroutineContext().ensureActive()
 
                     val signature = call.name + "\n" + call.argumentsJson
@@ -321,7 +345,10 @@ class AgentEngine(
                     executed.add(record.toolCall)
                     wire.add(
                         WireMessage.toolResult(
-                            call.id.ifBlank { record.toolCall.id },
+                            // Exactly the id echoed in the assistant
+                            // message above — that pairing is the wire
+                            // contract providers enforce.
+                            call.id,
                             record.resultText.take(config.maxToolResultChars),
                         ),
                     )
@@ -698,42 +725,173 @@ class AgentEngine(
     /**
      * Core history → wire messages. Tool-role history has no tool-call
      * id in the core model, so it is folded into a labelled user note
-     * (providers reject orphan tool messages); assistant tool calls
-     * are echoed so the model remembers what it already did.
+     * (providers reject orphan tool messages).
+     *
+     * Assistant tool calls are echoed ONLY together with a matching
+     * tool result for every call, immediately after the assistant
+     * message: providers reject an assistant `tool_calls` message that
+     * is not answered by one tool message per call id (orphan
+     * tool_calls), which previously broke every follow-up turn after
+     * any tool-using turn. The result comes from the stored
+     * [ToolCall.resultJson]; a call with no stored result (interrupted
+     * / never finished) is dropped from the echo rather than faked,
+     * and a blank or duplicated id gets a synthetic unique id so its
+     * stored result can still be paired with it.
      */
     private fun historyToWire(history: List<ChatMessage>): List<WireMessage> =
-        history.takeLast(config.maxHistoryMessages).mapNotNull { message ->
+        history.takeLast(config.maxHistoryMessages).flatMapIndexed { msgIndex, message ->
             val content = message.content.take(MAX_HISTORY_CHARS)
             when (message.role) {
                 MessageRole.USER ->
-                    if (content.isBlank()) null else WireMessage.user(content)
-                MessageRole.ASSISTANT ->
-                    // A blank assistant row with no tool calls would
-                    // serialise as a role-only wire message (content
-                    // null is omitted), which providers reject.
-                    if (content.isBlank() && message.toolCalls.isEmpty()) {
-                        null
-                    } else {
-                        WireMessage.assistant(
-                            content.ifEmpty { null },
-                            message.toolCalls.map {
-                                WireToolCall(it.id, it.name, it.argumentsJson.ifBlank { "{}" })
-                            },
-                        )
+                    if (content.isBlank()) emptyList()
+                    else listOf(WireMessage.user(content))
+                MessageRole.ASSISTANT -> {
+                    val seenIds = HashSet<String>()
+                    val paired = ArrayList<Pair<WireToolCall, String>>()
+                    for ((callIndex, call) in message.toolCalls.withIndex()) {
+                        if (call.name.isBlank()) continue
+                        val resultText = storedToolResult(call) ?: continue
+                        val id = call.id.takeIf { it.isNotBlank() && seenIds.add(it) }
+                            ?: "call-history-$msgIndex-$callIndex".also { seenIds.add(it) }
+                        val args = call.argumentsJson.takeIf {
+                            Json.parseOrNull(it)?.asObject() != null
+                        } ?: "{}"
+                        paired.add(WireToolCall(id, call.name, args) to resultText)
                     }
+                    // A blank assistant row with no surviving tool calls
+                    // would serialise as a role-only wire message
+                    // (content null is omitted), which providers reject.
+                    if (content.isBlank() && paired.isEmpty()) {
+                        emptyList()
+                    } else {
+                        listOf(
+                            WireMessage.assistant(
+                                content.ifEmpty { null },
+                                paired.map { it.first },
+                            ),
+                        ) + paired.map { (call, resultText) ->
+                            WireMessage.toolResult(call.id, resultText)
+                        }
+                    }
+                }
                 MessageRole.SYSTEM ->
-                    if (content.isBlank()) null else WireMessage.system(content)
+                    if (content.isBlank()) emptyList()
+                    else listOf(WireMessage.system(content))
                 MessageRole.TOOL ->
-                    if (content.isBlank()) null
-                    else WireMessage.user("[Earlier tool result]\n$content")
-                MessageRole.ERROR -> null // error bubbles are UI, not context
+                    if (content.isBlank()) emptyList()
+                    else listOf(WireMessage.user("[Earlier tool result]\n$content"))
+                MessageRole.ERROR -> emptyList() // error bubbles are UI, not context
             }
         }
+
+    /**
+     * The tool-result text stored on a finished [ToolCall]
+     * (`{"result": …}`, see executeTool), or null when the call never
+     * produced one. Legacy/plain-text resultJson is passed through;
+     * a JSON object without a `result` string is re-serialised so the
+     * information is not lost.
+     */
+    private fun storedToolResult(call: ToolCall): String? {
+        val raw = call.resultJson?.takeIf { it.isNotBlank() } ?: return null
+        val obj = Json.parseOrNull(raw)?.asObject()
+        val text = when {
+            obj == null -> raw
+            obj["result"]?.asStringOrNull() != null -> obj.optString("result")
+            else -> Json.stringify(obj)
+        }
+        return text.take(MAX_HISTORY_TOOL_RESULT_CHARS).ifBlank { "(no output)" }
+    }
+
+    /** Blank/duplicated model-issued ids get a fresh unique id. */
+    private fun normalizeWireToolCalls(calls: List<WireToolCall>): List<WireToolCall> {
+        val seenIds = HashSet<String>()
+        return calls.map { call ->
+            if (call.id.isNotBlank() && seenIds.add(call.id)) {
+                call
+            } else {
+                val fresh = "call-" + UUID.randomUUID().toString()
+                seenIds.add(fresh)
+                call.copy(id = fresh)
+            }
+        }
+    }
+
+    /**
+     * The part of a round's returned [content] that was not already
+     * streamed via deltas: all of it when nothing streamed, the tail
+     * when only a prefix streamed, and nothing when the streamed text
+     * already covers it. Divergent content (neither is a prefix of
+     * the other) is not appended — the streamed text is already on
+     * screen and cannot be retracted, and appending would duplicate.
+     */
+    private fun unstreamedSuffix(streamed: String, content: String): String = when {
+        content.isEmpty() -> ""
+        streamed.isEmpty() -> content
+        content.startsWith(streamed) -> content.substring(streamed.length)
+        else -> ""
+    }
+
+    /**
+     * Bound tool-result growth on the wire, in place. Messages are
+     * never removed or reordered (that would orphan tool_calls); only
+     * the content of older `tool` messages shrinks. Newest results
+     * keep the [AgentEngineConfig.maxWireToolResultChars] budget
+     * first; older ones become a head-plus-marker stub (or a bare
+     * marker when very old), so the model can re-read a file if it
+     * still needs the pruned detail. Idempotent across rounds.
+     */
+    private fun pruneWireToolResults(wire: MutableList<WireMessage>) {
+        var remaining = config.maxWireToolResultChars.coerceAtLeast(0)
+        var toolIndexFromNewest = 0
+        for (i in wire.indices.reversed()) {
+            val message = wire[i]
+            if (message.role != "tool") continue
+            toolIndexFromNewest++
+            val content = message.content ?: continue
+            if (content.length <= remaining) {
+                remaining -= content.length
+                continue
+            }
+            if (content.endsWith(PRUNED_SUFFIX)) {
+                // Already a stub from an earlier round; don't shrink
+                // it further or stack markers.
+                remaining = 0
+                continue
+            }
+            val stub = if (remaining >= MIN_KEPT_TOOL_RESULT_CHARS) {
+                // Partially inside the budget: keep as much head as fits.
+                val head = content.take((remaining - PRUNED_MARKER.length - 32).coerceAtLeast(0))
+                remaining = 0
+                head + "\n$PRUNED_MARKER ${content.length - head.length} chars omitted; " +
+                    PRUNED_SUFFIX
+            } else if (toolIndexFromNewest <= PRUNED_HEAD_KEEP_RESULTS) {
+                remaining = 0
+                content.take(PRUNED_HEAD_CHARS) +
+                    "\n$PRUNED_MARKER ${content.length} chars originally; " +
+                    PRUNED_SUFFIX
+            } else {
+                remaining = 0
+                "$PRUNED_MARKER ${content.length} chars originally; " +
+                    PRUNED_SUFFIX
+            }
+            wire[i] = message.copy(content = stub)
+        }
+    }
 
     companion object {
         private const val MAX_IDENTICAL_CALLS = 3
         private const val MAX_HISTORY_CHARS = 8_000
+        /** Stored results are already capped at 4_000 (executeTool). */
+        private const val MAX_HISTORY_TOOL_RESULT_CHARS = 4_000
         private const val MAX_PARTIAL_TAIL_CHARS = 2_000
+
+        // Wire pruning (see pruneWireToolResults).
+        private const val PRUNED_MARKER = "[Older tool result pruned to save context:"
+        private const val PRUNED_SUFFIX =
+            "re-run the tool or re-read the file if still needed.]"
+        private const val PRUNED_HEAD_CHARS = 240
+        private const val PRUNED_HEAD_KEEP_RESULTS = 12
+        private const val MIN_KEPT_TOOL_RESULT_CHARS = 2_000
 
         private const val STATE_RUNNING = "running"
         private const val STATE_INTERRUPTED = "interrupted"

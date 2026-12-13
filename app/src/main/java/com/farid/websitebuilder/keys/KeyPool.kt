@@ -148,7 +148,14 @@ class KeyPool(
     private val nowMs: () -> Long = System::currentTimeMillis,
 ) {
     private val prefs: SharedPreferences = encryptedPrefs(context, PREFS_FILE)
-    private val lock = Any()
+
+    // Process-wide, not per-instance: several KeyPool instances share
+    // this state file (App, Keys screen, health checker), and
+    // acquire's count-the-use-immediately only spreads parallel
+    // callers if they actually exclude each other. Lock order is
+    // always pool -> store (recordFailure/reEnable call into the
+    // store while holding this lock); nothing takes them in reverse.
+    private val lock: Any get() = sharedLock
 
     /**
      * Picks the next usable key for [provider] and counts the use
@@ -231,10 +238,35 @@ class KeyPool(
         )
     }
 
-    /** True if at least one key for [provider] could be leased now. */
+    /**
+     * True if at least one key for [provider] could be leased now —
+     * same eligibility as [acquire], daily budgets included (a key
+     * that is merely not parked but over budget cannot be leased).
+     */
     fun hasUsable(provider: KeyProvider): Boolean {
         val now = nowMs()
-        return statuses(provider).any { it.isUsable(now) }
+        val all = statuses(provider)
+        val sharedBudget = when (provider) {
+            KeyProvider.GROQ -> KeyPoolRules.GROQ_DAILY_BUDGET_SHARED
+            KeyProvider.OPENROUTER -> KeyPoolRules.OPENROUTER_DAILY_BUDGET_SHARED
+            else -> null
+        }
+        if (sharedBudget != null && all.sumOf { it.usesToday } >= sharedBudget) {
+            return false
+        }
+        val geminiGroupUses: Map<String, Int> =
+            if (provider == KeyProvider.GEMINI) {
+                all.groupBy { it.key.group.ifBlank { it.key.id } }
+                    .mapValues { (_, keys) -> keys.sumOf { it.usesToday } }
+            } else {
+                emptyMap()
+            }
+        return all.any { status ->
+            status.isUsable(now) &&
+                (provider != KeyProvider.GEMINI ||
+                    (geminiGroupUses[status.key.group.ifBlank { status.key.id }] ?: 0) <
+                    KeyPoolRules.GEMINI_DAILY_BUDGET_PER_GROUP)
+        }
     }
 
     fun statuses(provider: KeyProvider? = null): List<KeyStatus> =
@@ -421,5 +453,6 @@ class KeyPool(
 
     private companion object {
         const val PREFS_FILE = "wba_key_pool_state_encrypted"
+        val sharedLock = Any()
     }
 }

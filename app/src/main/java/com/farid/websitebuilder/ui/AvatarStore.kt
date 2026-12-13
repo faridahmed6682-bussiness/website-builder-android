@@ -1,0 +1,617 @@
+package com.farid.websitebuilder.ui
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.Typeface
+import android.media.ExifInterface
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import androidx.core.graphics.drawable.IconCompat
+import com.farid.websitebuilder.core.Prefs
+import java.io.File
+import java.io.FileOutputStream
+import java.text.BreakIterator
+import java.util.Locale
+import java.util.concurrent.Executors
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * Agent avatar storage: one user-chosen photo, copied into app-private
+ * storage, or a generated initial-on-gradient avatar when none is set.
+ *
+ * ## Picking (permission-free)
+ * [createPickIntent] uses `ACTION_OPEN_DOCUMENT` for images. The system
+ * picker grants a temporary read grant for the chosen item only, so the app
+ * needs NO `READ_MEDIA_IMAGES` / storage permission and no manifest change.
+ * Because [importFromUri] copies + re-encodes the image immediately, no
+ * persistable URI permission is taken either — the original can be deleted
+ * from the gallery afterwards and the avatar keeps working.
+ * [createFallbackPickIntent] (`ACTION_PICK`) is only for devices whose
+ * DocumentsUI is missing/disabled.
+ *
+ * ## Storage
+ * The image is centre-cropped square, downscaled to at most [MAX_DIM_PX],
+ * EXIF-rotated upright, flattened onto the app surface colour and written
+ * as JPEG to `filesDir/avatar/agent_avatar.jpg` (atomic tmp-file + rename,
+ * so a failed import never destroys the previous avatar). The absolute path
+ * + update time are persisted in the `agent_avatar` SharedPreferences file
+ * (kept separate from [Prefs] so this slice does not edit core/Prefs.kt;
+ * the assistant *name* is still read from [Prefs] for the default initial).
+ * [clearAvatar] deletes the file and the prefs entry (reset to default).
+ *
+ * ## Threading
+ * [importFromUri] and a cold [loadCustomBitmap] do disk + decode work: call
+ * them off the main thread, or use the `…Async` variants (callbacks are
+ * delivered on the main thread). [notificationLargeIcon] is cached after
+ * first use; its first call may decode the 512px JPEG (a few ms).
+ * Bitmaps handed out here are owned by the cache — draw them, never
+ * recycle or mutate them.
+ *
+ * ## Hook lines (do not edit those files from this slice — for the integrator)
+ *
+ * Chat header — `res/layout/activity_main.xml`, inside the top bar between
+ * `btnMenu` and `tvTitle`:
+ * ```xml
+ * <com.farid.websitebuilder.ui.AvatarView
+ *     android:id="@+id/avatarHeader"
+ *     android:layout_width="36dp"
+ *     android:layout_height="36dp"
+ *     android:layout_marginStart="2dp"
+ *     android:layout_marginEnd="8dp"
+ *     android:contentDescription="সহকারীর ছবি — বদলাতে ট্যাপ করুন" />
+ * ```
+ * `ui/MainActivity.kt` (field, so the result launcher registers before
+ * STARTED; then wire in `onCreate`, refresh in `onResume`):
+ * ```kotlin
+ * private val avatarPicker = AvatarPickerController(this) { refreshAvatars() }
+ * // in onCreate, after findViewById calls:
+ * findViewById<AvatarView>(R.id.avatarHeader).setOnClickListener { avatarPicker.showDialog() }
+ * // helper + call it from onResume() too (avatar may change elsewhere):
+ * private fun refreshAvatars() {
+ *     val name = Prefs.get(this).assistantName
+ *     findViewById<AvatarView>(R.id.avatarHeader).refresh(name)
+ *     activityFeed?.refreshAvatar(name, agentWorking)
+ * }
+ * ```
+ * Working panel — `ui/WorkingPanel.kt` already consumes this store
+ * (`assistantDisplayName` / `peekCachedBitmap` / `defaultBitmap` /
+ * `loadCustomBitmapAsync` / `hasCustomAvatar` / `lastUpdatedAtMs`) and
+ * exposes `WorkingPanelHandle.refreshAvatar()`; MainActivity only wires
+ * `onEditAvatarClick = { avatarPicker.showDialog() }` in
+ * `WorkingPanelHooks` and calls `workingPanel?.refreshAvatar()` from the
+ * picker's `onChanged` (see WorkingPanel's own hook KDoc). For any other
+ * programmatic header (e.g. ActivityFeed), embed
+ * `AvatarView.create(context, sizeDp = 28f, showStatusDot = true)`, set
+ * `isWorking` from the running state, and call `refresh(name)` on change.
+ *
+ * Notifications — `bg/Notifications.kt`: `import com.farid.websitebuilder.ui.AvatarStore`,
+ * then in `agentWorkNotification(...)` and `agentDoneNotification(...)`
+ * builders add `.setLargeIcon(AvatarStore.notificationLargeIcon(context))`,
+ * and in `liveCallNotification(...)` add
+ * `.setIcon(AvatarStore.personIcon(context))` to the `Person.Builder`.
+ * Deliberately do NOT add it to the `setPublicVersion(...)` builders:
+ * the lock-screen version stays generic, matching the existing
+ * `VISIBILITY_PRIVATE` handling there.
+ */
+object AvatarStore {
+
+    /** Stored avatar edge length cap; 512px is plenty for header + large icon. */
+    const val MAX_DIM_PX = 512
+
+    /** Default notification large-icon edge length. */
+    const val NOTIFICATION_ICON_PX = 256
+
+    const val DEFAULT_NAME_BN = "সহকারী"
+
+    private const val PREFS_NAME = "agent_avatar"
+    private const val KEY_PATH = "agent_avatar_path"
+    private const val KEY_UPDATED_AT = "agent_avatar_updated_at_ms"
+    private const val DIR_NAME = "avatar"
+    private const val FILE_NAME = "agent_avatar.jpg"
+    private const val TMP_NAME = "agent_avatar.jpg.tmp"
+    private const val JPEG_QUALITY = 88
+    private const val MIN_SIDE_PX = 48
+
+    /** Flatten colour for transparent PNGs: the app surface (#0B1120). */
+    private val FLATTEN_COLOR = Color.rgb(0x0B, 0x11, 0x20)
+
+    /** Import failure with a Bengali, user-showable message. */
+    class AvatarImportException(messageBn: String) : Exception(messageBn)
+
+    data class ImportResult(
+        val file: File,
+        val widthPx: Int,
+        val heightPx: Int,
+        val sizeBytes: Long,
+    )
+
+    private val lock = Any()
+    private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "avatar-io").apply { isDaemon = true }
+    }
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
+    // Cache guarded by [lock]. Key = path|lastModified|length of the file.
+    private var cachedBitmap: Bitmap? = null
+    private var cachedKey: String? = null
+    private var cachedLargeIcon: Bitmap? = null
+    private var cachedLargeIconKey: String? = null
+
+    // ------------------------------------------------------------------ pick
+
+    /**
+     * Permission-free system photo picker intent. Launch it (directly or via
+     * [AvatarPickerController]) and pass the returned `data.data` Uri to
+     * [importFromUriAsync]. No permission request, no manifest entry.
+     */
+    fun createPickIntent(): Intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+        addCategory(Intent.CATEGORY_OPENABLE)
+        type = "image/*"
+        // Still images only in practice: animated GIF/WebP import as their
+        // first frame via BitmapFactory; SVG/HEIC decode only where the
+        // device supports them and are rejected cleanly otherwise.
+        putExtra(
+            Intent.EXTRA_MIME_TYPES,
+            arrayOf("image/jpeg", "image/png", "image/webp", "image/gif", "image/heic", "image/heif"),
+        )
+    }
+
+    /** Fallback for devices without a working DocumentsUI. Also permission-free. */
+    fun createFallbackPickIntent(): Intent =
+        Intent(Intent.ACTION_PICK).apply { type = "image/*" }
+
+    // --------------------------------------------------------------- queries
+
+    /** Assistant display name for the default avatar; never blank. */
+    fun assistantDisplayName(context: Context): String =
+        Prefs.get(context).assistantName.trim().ifBlank { DEFAULT_NAME_BN }
+
+    fun hasCustomAvatar(context: Context): Boolean = resolveAvatarFile(context) != null
+
+    /** Persisted absolute path of the custom avatar, or null when default. */
+    fun avatarPath(context: Context): String? = resolveAvatarFile(context)?.absolutePath
+
+    /** Epoch ms of the last successful import; 0 when never / reset. */
+    fun lastUpdatedAtMs(context: Context): Long =
+        prefs(context).getLong(KEY_UPDATED_AT, 0L)
+
+    private fun prefs(context: Context) =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun avatarDir(context: Context): File =
+        File(context.applicationContext.filesDir, DIR_NAME)
+
+    private fun avatarFile(context: Context): File = File(avatarDir(context), FILE_NAME)
+
+    /**
+     * The stored file, or null. The persisted path is honoured only when it
+     * still points inside our private avatar dir (a tampered/restored prefs
+     * value must not make us read arbitrary files); if prefs were lost but
+     * the file survived, the fixed location is used as a fallback.
+     */
+    private fun resolveAvatarFile(context: Context): File? {
+        val dir = avatarDir(context)
+        val stored = prefs(context).getString(KEY_PATH, null)
+        if (!stored.isNullOrBlank()) {
+            val candidate = File(stored)
+            val inside = runCatching {
+                candidate.canonicalPath.startsWith(dir.canonicalPath + File.separator)
+            }.getOrDefault(false)
+            if (inside && candidate.isFile && candidate.length() > 0L) return candidate
+        }
+        val fixed = avatarFile(context)
+        return fixed.takeIf { it.isFile && it.length() > 0L }
+    }
+
+    // ---------------------------------------------------------------- import
+
+    /**
+     * Copy [uri] into private storage as the new avatar. Blocking: call off
+     * the main thread. On any failure throws [AvatarImportException] with a
+     * Bengali message and leaves the previous avatar untouched.
+     */
+    fun importFromUri(context: Context, uri: Uri): ImportResult {
+        val appContext = context.applicationContext
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+        if (scheme != "content" && scheme != "file" && scheme != "android.resource") {
+            throw AvatarImportException("এই ছবিটি খোলা যায়নি — গ্যালারি থেকে একটি ছবি বেছে নিন।")
+        }
+        val mime = runCatching { appContext.contentResolver.getType(uri) }.getOrNull()
+        if (mime != null && !mime.startsWith("image/") && mime != "application/octet-stream") {
+            throw AvatarImportException("এটি ছবি নয় — একটি ছবি বেছে নিন।")
+        }
+
+        val orientation = readExifOrientation(appContext, uri)
+        val decoded = try {
+            decodeSampled(appContext, uri)
+        } catch (e: AvatarImportException) {
+            throw e
+        } catch (e: Exception) {
+            // SecurityException (grant revoked), FileNotFound, provider died…
+            throw AvatarImportException("ছবিটি খোলা যায়নি — অন্য ছবি বেছে নিন।")
+        }
+        val upright = applyOrientation(decoded, orientation)
+        val square = try {
+            centreCropSquare(upright)
+        } finally {
+            if (upright !== decoded) decoded.recycle()
+        }
+        val flattened = try {
+            flatten(square)
+        } finally {
+            if (square !== upright) upright.recycle()
+        }
+
+        val dir = avatarDir(appContext)
+        if (!dir.exists() && !dir.mkdirs()) {
+            flattened.recycle()
+            throw AvatarImportException("ছবিটি সেভ করা যায়নি — আবার চেষ্টা করুন।")
+        }
+        val tmp = File(dir, TMP_NAME)
+        val dest = File(dir, FILE_NAME)
+        try {
+            FileOutputStream(tmp).use { out ->
+                if (!flattened.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)) {
+                    throw AvatarImportException("ছবিটি সেভ করা যায়নি — আবার চেষ্টা করুন।")
+                }
+                out.flush()
+                runCatching { out.fd.sync() }
+            }
+            // Verify what we wrote actually decodes before replacing the old one.
+            val check = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(tmp.absolutePath, check)
+            if (check.outWidth <= 0 || check.outHeight <= 0 || tmp.length() == 0L) {
+                throw AvatarImportException("ছবিটি সেভ করা যায়নি — আবার চেষ্টা করুন।")
+            }
+            synchronized(lock) {
+                // Same-directory rename replaces atomically on Android/Linux.
+                if (!tmp.renameTo(dest)) {
+                    throw AvatarImportException("ছবিটি সেভ করা যায়নি — আবার চেষ্টা করুন।")
+                }
+                // commit(), not apply(): we are on a background thread and
+                // the path must survive an immediate process kill.
+                prefs(appContext).edit()
+                    .putString(KEY_PATH, dest.absolutePath)
+                    .putLong(KEY_UPDATED_AT, System.currentTimeMillis())
+                    .commit()
+                cachedBitmap = flattened
+                cachedKey = cacheKey(dest)
+                cachedLargeIcon = null
+                cachedLargeIconKey = null
+            }
+        } catch (e: Exception) {
+            tmp.delete()
+            if (cachedBitmap !== flattened) flattened.recycle()
+            if (e is AvatarImportException) throw e
+            throw AvatarImportException("ছবিটি সেভ করা যায়নি — আবার চেষ্টা করুন।")
+        }
+        return ImportResult(dest, flattened.width, flattened.height, dest.length())
+    }
+
+    /** [importFromUri] on the IO thread; [onResult] runs on the main thread. */
+    fun importFromUriAsync(
+        context: Context,
+        uri: Uri,
+        onResult: (Result<ImportResult>) -> Unit,
+    ) {
+        val appContext = context.applicationContext
+        ioExecutor.execute {
+            val result = runCatching { importFromUri(appContext, uri) }
+            mainHandler.post { onResult(result) }
+        }
+    }
+
+    /**
+     * Reset to the generated default avatar: deletes the stored file and the
+     * persisted path. Cheap (one small file), safe to call on the main thread.
+     * Returns true when a custom avatar existed.
+     */
+    fun clearAvatar(context: Context): Boolean {
+        val appContext = context.applicationContext
+        synchronized(lock) {
+            val existed = resolveAvatarFile(appContext) != null
+            avatarFile(appContext).delete()
+            File(avatarDir(appContext), TMP_NAME).delete()
+            prefs(appContext).edit().remove(KEY_PATH).remove(KEY_UPDATED_AT).commit()
+            cachedBitmap = null
+            cachedKey = null
+            cachedLargeIcon = null
+            cachedLargeIconKey = null
+            return existed
+        }
+    }
+
+    // ----------------------------------------------------------------- load
+
+    /**
+     * The custom avatar bitmap, or null when none is set (draw the default).
+     * First call after process start decodes the stored JPEG; later calls
+     * return the cache. A corrupt stored file self-heals: it is deleted and
+     * null is returned so the default shows instead of a broken image.
+     * Returned bitmap is cache-owned — do not recycle/mutate.
+     */
+    fun loadCustomBitmap(context: Context): Bitmap? {
+        val appContext = context.applicationContext
+        synchronized(lock) {
+            val file = resolveAvatarFile(appContext) ?: run {
+                cachedBitmap = null
+                cachedKey = null
+                return null
+            }
+            val key = cacheKey(file)
+            cachedBitmap?.takeIf { cachedKey == key && !it.isRecycled }?.let { return it }
+            val decoded = runCatching {
+                BitmapFactory.decodeFile(file.absolutePath)
+            }.getOrNull()
+            if (decoded == null) {
+                // Corrupt/truncated file: drop it so every surface falls
+                // back to the generated default instead of failing forever.
+                file.delete()
+                prefs(appContext).edit().remove(KEY_PATH).remove(KEY_UPDATED_AT).commit()
+                cachedBitmap = null
+                cachedKey = null
+                cachedLargeIcon = null
+                cachedLargeIconKey = null
+                return null
+            }
+            cachedBitmap = decoded
+            cachedKey = key
+            return decoded
+        }
+    }
+
+    /** Cached bitmap only, never decodes — for first-frame drawing. */
+    fun peekCachedBitmap(context: Context): Bitmap? {
+        synchronized(lock) {
+            val file = resolveAvatarFile(context.applicationContext) ?: return null
+            return cachedBitmap?.takeIf { cachedKey == cacheKey(file) && !it.isRecycled }
+        }
+    }
+
+    /** [loadCustomBitmap] on the IO thread; [onLoaded] runs on the main thread. */
+    fun loadCustomBitmapAsync(context: Context, onLoaded: (Bitmap?) -> Unit) {
+        val appContext = context.applicationContext
+        ioExecutor.execute {
+            val bitmap = runCatching { loadCustomBitmap(appContext) }.getOrNull()
+            mainHandler.post { onLoaded(bitmap) }
+        }
+    }
+
+    private fun cacheKey(file: File): String =
+        "${file.absolutePath}|${file.lastModified()}|${file.length()}"
+
+    // ------------------------------------------------------- default avatar
+
+    /**
+     * First grapheme cluster of [name] (so Bengali "মিলি" → "মি", not a
+     * broken half-letter), upper-cased for Latin names. Blank → "স".
+     */
+    fun initialFor(name: String?): String {
+        val trimmed = name?.trim().orEmpty()
+        if (trimmed.isEmpty()) return initialFor(DEFAULT_NAME_BN)
+        val iterator = BreakIterator.getCharacterInstance(Locale.forLanguageTag("bn-BD"))
+        iterator.setText(trimmed)
+        val end = iterator.next()
+        val cluster = if (end > 0) trimmed.substring(0, end) else trimmed.take(1)
+        return cluster.uppercase(Locale.ROOT)
+    }
+
+    // Dark, white-text-safe gradient pairs (brand indigo first).
+    private val GRADIENTS = arrayOf(
+        intArrayOf(0xFF4338CA.toInt(), 0xFF0369A1.toInt()), // indigo → sky
+        intArrayOf(0xFF5B21B6.toInt(), 0xFF9D174D.toInt()), // violet → rose
+        intArrayOf(0xFF065F46.toInt(), 0xFF0F766E.toInt()), // emerald → teal
+        intArrayOf(0xFF1E3A8A.toInt(), 0xFF155E75.toInt()), // blue → cyan
+        intArrayOf(0xFF78350F.toInt(), 0xFF92400E.toInt()), // amber-brown
+    )
+
+    /** Deterministic gradient for [name] (same name → same colours). */
+    fun gradientColorsFor(name: String?): IntArray {
+        val key = name?.trim().orEmpty().ifBlank { DEFAULT_NAME_BN }
+        return GRADIENTS[Math.floorMod(key.hashCode(), GRADIENTS.size)]
+    }
+
+    /**
+     * Draw the generated default avatar (gradient circle + initial) into
+     * [bounds] without allocating a bitmap — used by [AvatarView.onDraw].
+     */
+    fun drawDefaultAvatar(canvas: Canvas, bounds: RectF, name: String?) {
+        val size = min(bounds.width(), bounds.height())
+        if (size <= 0f) return
+        val cx = bounds.centerX()
+        val cy = bounds.centerY()
+        val radius = size / 2f
+        val colors = gradientColorsFor(name)
+        val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                cx - radius, cy - radius, cx + radius, cy + radius,
+                colors[0], colors[1], Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawCircle(cx, cy, radius, circlePaint)
+
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+            textSize = size * 0.42f
+        }
+        val metrics = textPaint.fontMetrics
+        val baseline = cy - (metrics.ascent + metrics.descent) / 2f
+        canvas.drawText(initialFor(name), cx, baseline, textPaint)
+    }
+
+    /** Generated default avatar as a circular bitmap (transparent corners). */
+    fun defaultBitmap(sizePx: Int, name: String?): Bitmap {
+        val size = sizePx.coerceAtLeast(1)
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        drawDefaultAvatar(
+            Canvas(bitmap),
+            RectF(0f, 0f, size.toFloat(), size.toFloat()),
+            name,
+        )
+        return bitmap
+    }
+
+    /** Circular-cropped copy of [source] at [sizePx] (source is not recycled). */
+    fun circularBitmap(source: Bitmap, sizePx: Int): Bitmap {
+        val size = sizePx.coerceAtLeast(1)
+        val scaled = if (source.width == size && source.height == size) {
+            source
+        } else {
+            Bitmap.createScaledBitmap(source, size, size, true)
+        }
+        val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            shader = android.graphics.BitmapShader(
+                scaled, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawCircle(size / 2f, size / 2f, size / 2f, paint)
+        if (scaled !== source) scaled.recycle()
+        return out
+    }
+
+    // ------------------------------------------------------------ notification
+
+    /**
+     * Bitmap for `NotificationCompat.Builder.setLargeIcon(...)`: the custom
+     * photo circular-cropped, or the generated default. Cached; the returned
+     * bitmap is cache-owned — do not recycle it.
+     */
+    fun notificationLargeIcon(
+        context: Context,
+        sizePx: Int = NOTIFICATION_ICON_PX,
+        name: String? = null,
+    ): Bitmap {
+        val appContext = context.applicationContext
+        val displayName = name ?: assistantDisplayName(appContext)
+        val custom = loadCustomBitmap(appContext)
+        val key = "${custom?.let { cacheKeyOf(it) } ?: "default"}|$sizePx|$displayName"
+        synchronized(lock) {
+            cachedLargeIcon?.takeIf { cachedLargeIconKey == key && !it.isRecycled }
+                ?.let { return it }
+            val icon = if (custom != null) {
+                circularBitmap(custom, sizePx)
+            } else {
+                defaultBitmap(sizePx, displayName)
+            }
+            cachedLargeIcon = icon
+            cachedLargeIconKey = key
+            return icon
+        }
+    }
+
+    /** Icon for `Person.Builder.setIcon(...)` in the live-call notification. */
+    fun personIcon(context: Context, sizePx: Int = NOTIFICATION_ICON_PX): IconCompat =
+        IconCompat.createWithBitmap(notificationLargeIcon(context, sizePx))
+
+    private fun cacheKeyOf(bitmap: Bitmap): String = synchronized(lock) {
+        if (bitmap === cachedBitmap) cachedKey ?: "custom" else "custom"
+    }
+
+    // ------------------------------------------------------------- internals
+
+    private fun readExifOrientation(context: Context, uri: Uri): Int = runCatching {
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            ExifInterface(input).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+        } ?: ExifInterface.ORIENTATION_NORMAL
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+    private fun decodeSampled(context: Context, uri: Uri): Bitmap {
+        val resolver = context.contentResolver
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { input ->
+            BitmapFactory.decodeStream(input, null, bounds)
+        } ?: throw AvatarImportException("ছবিটি খোলা যায়নি — অন্য ছবি বেছে নিন।")
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            throw AvatarImportException(
+                "ছবিটি পড়া যায়নি — অন্য ছবি বেছে নিন। (JPG/PNG ছবি সবচেয়ে ভালো চলবে।)",
+            )
+        }
+        val pixels = bounds.outWidth.toLong() * bounds.outHeight.toLong()
+        if (pixels > 500_000_000L) {
+            throw AvatarImportException("ছবিটি অনেক বড় — ছোট একটি ছবি বেছে নিন।")
+        }
+        // Power-of-two sampling: decoded longest edge lands in (512, 2048],
+        // so a 200MP photo never allocates its full bitmap on a 4GB phone.
+        var sample = 1
+        val longest = maxOf(bounds.outWidth, bounds.outHeight)
+        while (longest / (sample * 2) >= MAX_DIM_PX * 2) sample *= 2
+
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val decoded = resolver.openInputStream(uri)?.use { input ->
+            BitmapFactory.decodeStream(input, null, options)
+        }
+        return decoded ?: throw AvatarImportException(
+            "ছবিটি পড়া যায়নি — অন্য ছবি বেছে নিন। (JPG/PNG ছবি সবচেয়ে ভালো চলবে।)",
+        )
+    }
+
+    private fun applyOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f); matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f); matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            else -> return bitmap
+        }
+        return runCatching {
+            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        }.getOrDefault(bitmap)
+    }
+
+    private fun centreCropSquare(bitmap: Bitmap): Bitmap {
+        val side = min(bitmap.width, bitmap.height)
+        if (side < MIN_SIDE_PX) {
+            throw AvatarImportException("ছবিটি খুব ছোট — বড় একটি ছবি বেছে নিন।")
+        }
+        val target = min(side, MAX_DIM_PX)
+        val x = (bitmap.width - side) / 2
+        val y = (bitmap.height - side) / 2
+        if (target == side && x == 0 && y == 0) return bitmap
+        val scale = target.toFloat() / side.toFloat()
+        val matrix = Matrix().apply { postScale(scale, scale) }
+        return Bitmap.createBitmap(bitmap, x, y, side, side, matrix, true)
+    }
+
+    /** Composite onto the surface colour so JPEG storage loses no alpha edge. */
+    private fun flatten(bitmap: Bitmap): Bitmap {
+        if (!bitmap.hasAlpha()) return bitmap
+        val out = Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        canvas.drawColor(FLATTEN_COLOR)
+        canvas.drawBitmap(bitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+        return out
+    }
+
+    /** dp → px helper shared with [AvatarView] (kept here to avoid a util file). */
+    internal fun dp(context: Context, value: Float): Int =
+        (value * context.resources.displayMetrics.density).roundToInt()
+}

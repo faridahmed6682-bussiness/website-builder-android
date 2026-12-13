@@ -1,0 +1,360 @@
+package com.farid.websitebuilder.ui
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Rect
+import android.graphics.RectF
+import android.net.Uri
+import android.util.AttributeSet
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import com.farid.websitebuilder.R
+import kotlin.math.min
+import kotlin.math.sqrt
+
+/**
+ * Circular agent avatar: the user's chosen photo when one is set in
+ * [AvatarStore], otherwise the generated initial-on-gradient default.
+ *
+ * Usable from XML (`<com.farid.websitebuilder.ui.AvatarView …/>`, e.g. the
+ * chat header) or from code via [create] (e.g. the working/activity panel
+ * header, which is built programmatically). Call [refresh] after the avatar
+ * or the assistant name changes, and once when the screen resumes; the
+ * default avatar draws immediately and the photo swaps in when its
+ * (cached / async) load finishes, so there is never a blank circle.
+ *
+ * An optional status dot (bottom-right) shows agent state in the working
+ * panel: amber while [isWorking], emerald otherwise. It is off by default
+ * so the chat header stays clean.
+ *
+ * Bengali strings are kept in this file (not res/values/strings.xml) so this
+ * slice touches no shared resource file; move them to strings.xml during
+ * integration if desired: avatar_title "সহকারীর ছবি",
+ * avatar_pick "ছবি বেছে নিন", avatar_reset "ডিফল্ট ছবিতে ফিরুন",
+ * avatar_saved "সহকারীর ছবি সেভ হয়েছে", avatar_reset_done "ডিফল্ট ছবি ফিরে এসেছে".
+ *
+ * Integration hooks (header / working panel / notifications) are documented
+ * in [AvatarStore]'s KDoc — this slice deliberately does not edit
+ * MainActivity, ActivityFeed, Notifications or any layout.
+ */
+class AvatarView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+    defStyleAttr: Int = 0,
+) : View(context, attrs, defStyleAttr) {
+
+    /** Name whose initial/gradient the default avatar shows. */
+    var avatarName: String = AvatarStore.assistantDisplayName(context)
+        set(value) {
+            field = value.ifBlank { AvatarStore.DEFAULT_NAME_BN }
+            invalidate()
+        }
+
+    /** Show the bottom-right status dot (working panel). */
+    var showStatusDot: Boolean = false
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    /** Dot colour: amber while working, emerald when idle/done. */
+    var isWorking: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                if (showStatusDot) invalidate()
+            }
+        }
+
+    /** Ring stroke width in dp; 0 hides the ring. */
+    var ringWidthDp: Float = 1f
+        set(value) {
+            field = value.coerceAtLeast(0f)
+            invalidate()
+        }
+
+    private var customBitmap: Bitmap? = null
+    private var loadGeneration = 0
+
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = ContextCompat.getColor(context, R.color.outline_variant)
+    }
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val clipPath = Path()
+    private val bounds = RectF()
+    private val srcRect = Rect()
+
+    init {
+        if (contentDescription.isNullOrBlank()) {
+            contentDescription = "সহকারীর ছবি"
+        }
+        // First frame: cached photo if we have it, default otherwise;
+        // refresh() then loads from disk off the main thread if needed.
+        customBitmap = AvatarStore.peekCachedBitmap(context)
+        refresh()
+    }
+
+    /**
+     * Reload from [AvatarStore] (and optionally update the display [name]).
+     * Safe on the main thread: disk decode happens async, the default (or
+     * the previously shown photo) stays up until the new bitmap arrives.
+     */
+    fun refresh(name: String? = null) {
+        if (!name.isNullOrBlank()) avatarName = name
+        if (!AvatarStore.hasCustomAvatar(context)) {
+            loadGeneration++
+            customBitmap = null
+            invalidate()
+            return
+        }
+        AvatarStore.peekCachedBitmap(context)?.let {
+            loadGeneration++
+            customBitmap = it
+            invalidate()
+            return
+        }
+        val generation = ++loadGeneration
+        AvatarStore.loadCustomBitmapAsync(context) { bitmap ->
+            // Ignore stale loads (reset / newer refresh / detached view).
+            if (generation == loadGeneration && isAttachedToWindow) {
+                customBitmap = bitmap
+                invalidate()
+            }
+        }
+    }
+
+    /** Show [bitmap] directly (preview), or null for the generated default. */
+    fun setCustomBitmap(bitmap: Bitmap?) {
+        loadGeneration++
+        customBitmap = bitmap
+        invalidate()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        // The init-time async load may have landed before attach and been
+        // dropped; retry once we are on screen.
+        if (customBitmap == null && AvatarStore.hasCustomAvatar(context)) refresh()
+    }
+
+    override fun onDetachedFromWindow() {
+        loadGeneration++
+        super.onDetachedFromWindow()
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val desired = AvatarStore.dp(context, DEFAULT_SIZE_DP)
+        val width = resolveSize(desired, widthMeasureSpec)
+        val height = resolveSize(desired, heightMeasureSpec)
+        val size = min(width, height)
+        setMeasuredDimension(size, size)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val contentWidth = width - paddingLeft - paddingRight
+        val contentHeight = height - paddingTop - paddingBottom
+        val size = min(contentWidth, contentHeight).toFloat()
+        if (size <= 0f) return
+        val left = paddingLeft + (contentWidth - size) / 2f
+        val top = paddingTop + (contentHeight - size) / 2f
+        bounds.set(left, top, left + size, top + size)
+        val cx = bounds.centerX()
+        val cy = bounds.centerY()
+        val radius = size / 2f
+
+        val bitmap = customBitmap?.takeIf { !it.isRecycled }
+        if (bitmap != null) {
+            // Centre-crop source square (stored avatars already are square;
+            // this also covers previews set via setCustomBitmap).
+            val side = min(bitmap.width, bitmap.height)
+            val sx = (bitmap.width - side) / 2
+            val sy = (bitmap.height - side) / 2
+            srcRect.set(sx, sy, sx + side, sy + side)
+            clipPath.reset()
+            clipPath.addCircle(cx, cy, radius, Path.Direction.CW)
+            canvas.save()
+            canvas.clipPath(clipPath)
+            canvas.drawBitmap(bitmap, srcRect, bounds, bitmapPaint)
+            canvas.restore()
+        } else {
+            AvatarStore.drawDefaultAvatar(canvas, bounds, avatarName)
+        }
+
+        if (ringWidthDp > 0f) {
+            val ringWidth = AvatarStore.dp(context, ringWidthDp).toFloat().coerceAtLeast(1f)
+            ringPaint.strokeWidth = ringWidth
+            canvas.drawCircle(cx, cy, radius - ringWidth / 2f, ringPaint)
+        }
+
+        if (showStatusDot) {
+            val dotRadius = (size * 0.11f).coerceAtLeast(3f)
+            val offset = (radius - dotRadius * 0.35f) / sqrt(2f)
+            val dotCx = cx + offset
+            val dotCy = cy + offset
+            // Cut-out ring in the background colour so the dot reads as a
+            // badge sitting on the avatar edge, not part of the photo.
+            dotPaint.color = ContextCompat.getColor(context, R.color.background)
+            canvas.drawCircle(dotCx, dotCy, dotRadius + AvatarStore.dp(context, 1.5f), dotPaint)
+            dotPaint.color = ContextCompat.getColor(
+                context,
+                if (isWorking) R.color.warning else R.color.success,
+            )
+            canvas.drawCircle(dotCx, dotCy, dotRadius, dotPaint)
+        }
+    }
+
+    companion object {
+        const val DEFAULT_SIZE_DP = 40f
+
+        /** Code-created avatar (working panel header, dialog preview, …). */
+        fun create(
+            context: Context,
+            sizeDp: Float = 36f,
+            name: String? = null,
+            showStatusDot: Boolean = false,
+        ): AvatarView = AvatarView(context).apply {
+            if (!name.isNullOrBlank()) avatarName = name
+            this.showStatusDot = showStatusDot
+            val px = AvatarStore.dp(context, sizeDp)
+            layoutParams = ViewGroup.MarginLayoutParams(px, px)
+        }
+    }
+}
+
+/**
+ * Bengali avatar dialog + import glue. Hosts either use
+ * [AvatarPickerController] (recommended; owns the activity-result launcher)
+ * or call [showDialog] / [importPicked] from their own result handling.
+ */
+object AvatarUi {
+
+    /**
+     * "সহকারীর ছবি" dialog: preview, [onPickRequested] for choosing a photo,
+     * reset-to-default when a custom photo exists, and close. After a reset,
+     * [onChanged] fires so every visible [AvatarView] can [AvatarView.refresh].
+     */
+    fun showDialog(
+        activity: Activity,
+        onPickRequested: () -> Unit,
+        onChanged: () -> Unit,
+    ) {
+        val preview = AvatarView.create(activity, sizeDp = 96f)
+        val container = FrameLayout(activity).apply {
+            val pad = AvatarStore.dp(activity, 20f)
+            setPadding(pad, pad, pad, 0)
+            addView(
+                preview,
+                FrameLayout.LayoutParams(
+                    AvatarStore.dp(activity, 96f),
+                    AvatarStore.dp(activity, 96f),
+                    Gravity.CENTER,
+                ),
+            )
+        }
+        val hasCustom = AvatarStore.hasCustomAvatar(activity)
+        val builder = AlertDialog.Builder(activity)
+            .setTitle("সহকারীর ছবি")
+            .setView(container)
+            .setMessage(
+                if (hasCustom) {
+                    "নতুন ছবি বেছে নিলে আগেরটি বদলে যাবে। ছবিটি শুধু এই ফোনেই থাকবে।"
+                } else {
+                    "গ্যালারি থেকে একটি ছবি বেছে নিন। ছবিটি শুধু এই ফোনেই থাকবে, " +
+                        "কোনো অনুমতি লাগবে না।"
+                },
+            )
+            .setPositiveButton("ছবি বেছে নিন") { _, _ -> onPickRequested() }
+            .setNegativeButton("বন্ধ করুন", null)
+        if (hasCustom) {
+            builder.setNeutralButton("ডিফল্ট ছবিতে ফিরুন") { _, _ ->
+                AvatarStore.clearAvatar(activity)
+                Toast.makeText(activity, "ডিফল্ট ছবি ফিরে এসেছে", Toast.LENGTH_SHORT).show()
+                onChanged()
+            }
+        }
+        builder.show()
+    }
+
+    /**
+     * Import a picked [uri] off the main thread; Bengali Toast on success /
+     * failure, [onChanged] after a successful save. A null [uri] (picker
+     * returned nothing) is reported, not crashed on.
+     */
+    fun importPicked(activity: Activity, uri: Uri?, onChanged: () -> Unit) {
+        if (uri == null) {
+            Toast.makeText(activity, "কোনো ছবি বেছে নেওয়া হয়নি।", Toast.LENGTH_SHORT).show()
+            return
+        }
+        AvatarStore.importFromUriAsync(activity, uri) { result ->
+            result.onSuccess {
+                Toast.makeText(activity, "সহকারীর ছবি সেভ হয়েছে", Toast.LENGTH_SHORT).show()
+                onChanged()
+            }.onFailure { error ->
+                val message = (error as? AvatarStore.AvatarImportException)?.message
+                    ?: "ছবিটি সেভ করা যায়নি — আবার চেষ্টা করুন।"
+                Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+}
+
+/**
+ * Owns the permission-free photo-picker launcher for one activity.
+ *
+ * Construct it as an activity field (or in `onCreate`, before STARTED) so
+ * `registerForActivityResult` runs in time:
+ * ```kotlin
+ * private val avatarPicker = AvatarPickerController(this) { refreshAvatars() }
+ * // header avatar click: avatarPicker.showDialog()
+ * ```
+ * Cancellation is silent (user backed out); an invalid image shows the
+ * Bengali reason from [AvatarStore] and keeps the previous avatar.
+ */
+class AvatarPickerController(
+    private val activity: ComponentActivity,
+    private val onChanged: () -> Unit,
+) {
+    private val launcher = activity.registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            AvatarUi.importPicked(activity, result.data?.data, onChanged)
+        }
+        // RESULT_CANCELED: user backed out of the picker — nothing to do.
+    }
+
+    /** Open the system photo picker (no permission needed). */
+    fun launchPicker() {
+        try {
+            launcher.launch(AvatarStore.createPickIntent())
+        } catch (_: ActivityNotFoundException) {
+            try {
+                launcher.launch(AvatarStore.createFallbackPickIntent())
+            } catch (_: ActivityNotFoundException) {
+                Toast.makeText(
+                    activity,
+                    "এই ফোনে ছবি বাছাইয়ের অ্যাপ পাওয়া যায়নি।",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+    }
+
+    /** Bengali dialog: preview + pick / reset-to-default / close. */
+    fun showDialog() = AvatarUi.showDialog(activity, ::launchPicker, onChanged)
+}

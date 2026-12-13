@@ -67,21 +67,22 @@ class LiveCallService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_END -> {
-                // Promote first if we were started as an FGS just to end:
-                // skipping startForeground here can crash the process.
-                if (liveCall == null) promoteToForeground()
-                endCall()
-            }
+            // END / TOGGLE are only sent via startService or a notification
+            // PendingIntent, never startForegroundService, so there is no
+            // promotion contract — promoting a no-call service first would
+            // flash a microphone FGS (and can be refused in background).
+            ACTION_END -> endCall()
             ACTION_TOGGLE_MUTE -> {
-                if (liveCall == null) {
-                    promoteToForeground()
-                    endCall()
-                } else {
-                    setMuted(!muted)
-                }
+                if (liveCall == null) endCall() else setMuted(!muted)
+            }
+            ACTION_TAP_TO_TALK -> {
+                // No call: stop, or startService leaves a zombie service
+                // that never promoted and never stops itself.
+                val call = liveCall
+                if (call == null) stopSelf(startId) else call.tapToTalk()
             }
             ACTION_START, null -> startCall(startId)
+            else -> if (liveCall == null) stopSelf(startId)
         }
         return START_NOT_STICKY
     }
@@ -112,7 +113,22 @@ class LiveCallService : Service() {
 
         startedAtWallMs = System.currentTimeMillis()
         muted = false
-        promoteToForeground()
+        if (!promoteToForeground()) {
+            // Promotion refused (background start / mic prerequisite lost):
+            // do not run a call with no FGS — the mic would be denied once
+            // backgrounded and the process is killable mid-call.
+            Notifications.notifySafe(
+                this, Notifications.doneId("live-call-permission"),
+                Notifications.agentDoneNotification(
+                    this, "live-call-permission", null,
+                    getString(R.string.call_failed),
+                    getString(R.string.mic_permission_needed)
+                )
+            )
+            _state.value = LiveCallUiState(inCall = false)
+            stopSelf(startId)
+            return
+        }
         acquireWakeLock()
         requestAudioFocus()
         registerNoisyReceiver()
@@ -139,7 +155,7 @@ class LiveCallService : Service() {
         muted = value
         liveCall?.setMuted(value)
         _state.value = _state.value.copy(muted = value)
-        Notifications.notifySafe(
+        Notifications.notifyForegroundSafe(
             this, Notifications.ID_LIVE_CALL, callNotification()
         )
     }
@@ -169,6 +185,7 @@ class LiveCallService : Service() {
     /** Transcript/phase events go to the UI listener and our own state. */
     private val forwardingListener = object : LiveCallListener {
         override fun onTranscript(text: String, isFinal: Boolean) {
+            if (liveCall != null) acquireWakeLock() // renew; never after hang-up
             LiveCallBridge.listener?.onTranscript(text, isFinal)
         }
 
@@ -177,6 +194,7 @@ class LiveCallService : Service() {
         }
 
         override fun onPhase(phase: LiveCallPhase) {
+            if (liveCall != null) acquireWakeLock() // past the cap must not nap
             _state.value = _state.value.copy(phase = phase)
             LiveCallBridge.listener?.onPhase(phase)
         }
@@ -201,31 +219,41 @@ class LiveCallService : Service() {
         endPendingIntent = servicePendingIntent(ACTION_END, 1302)
     )
 
-    private fun promoteToForeground(typeOverride: Int? = null) {
+    /** False when Android refuses promotion; caller must stop, not crash. */
+    private fun promoteToForeground(typeOverride: Int? = null): Boolean {
         Notifications.ensureChannels(this)
         val type = typeOverride ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         } else 0
-        try {
+        return try {
             ServiceCompat.startForeground(
                 this, Notifications.ID_LIVE_CALL, callNotification(), type
             )
+            true
         } catch (_: SecurityException) {
             // Mic prerequisite lost between check and promotion (revoked).
             // Retry typeless so we can stop cleanly instead of crashing.
             // On API 34+ a typeless startForeground falls back to the
             // manifest type (microphone), so the retry can throw the same
-            // SecurityException — swallow it; the caller stops the service.
-            if (type != 0) {
+            // SecurityException — report failure; the caller stops.
+            if (type == 0) {
+                false
+            } else {
                 try {
                     ServiceCompat.startForeground(
                         this, Notifications.ID_LIVE_CALL, callNotification(), 0
                     )
+                    true
                 } catch (_: SecurityException) {
-                    // Promotion impossible without the mic grant; stop path
-                    // in the caller is the only remaining move.
+                    false
+                } catch (_: IllegalStateException) {
+                    false
                 }
             }
+        } catch (_: IllegalStateException) {
+            // ForegroundServiceStartNotAllowedException (API 31+): the app
+            // was backgrounded before promotion (while-in-use rule).
+            false
         }
     }
 
@@ -260,10 +288,15 @@ class LiveCallService : Service() {
             .setAudioAttributes(attributes)
             .setOnAudioFocusChangeListener { change ->
                 when (change) {
-                    // Incoming GSM call etc.: stop listening, keep the call up.
+                    // Incoming GSM call etc.: stop listening AND speaking
+                    // (user-mute alone lets a reply finish, which would talk
+                    // over the phone call), keep the call up.
                     AudioManager.AUDIOFOCUS_LOSS,
-                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> liveCall?.setMuted(true)
-                    AudioManager.AUDIOFOCUS_GAIN -> if (!muted) liveCall?.setMuted(false)
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK ->
+                        liveCall?.suspendForAudioFocus()
+                    AudioManager.AUDIOFOCUS_GAIN ->
+                        liveCall?.resumeAfterAudioFocus(resumeListening = !muted)
                 }
             }
             .build()
@@ -342,6 +375,7 @@ class LiveCallService : Service() {
         const val ACTION_START = "com.farid.websitebuilder.bg.CALL_START"
         const val ACTION_END = "com.farid.websitebuilder.bg.CALL_END"
         const val ACTION_TOGGLE_MUTE = "com.farid.websitebuilder.bg.CALL_TOGGLE_MUTE"
+        const val ACTION_TAP_TO_TALK = "com.farid.websitebuilder.bg.CALL_TAP_TO_TALK"
         private const val WAKE_LOCK_TIMEOUT_MS = 60 * 60 * 1000L
 
         private val _state = MutableStateFlow(LiveCallUiState())
@@ -379,6 +413,15 @@ class LiveCallService : Service() {
         fun end(context: Context) = sendAction(context, ACTION_END)
 
         fun toggleMute(context: Context) = sendAction(context, ACTION_TOGGLE_MUTE)
+
+        /**
+         * Tap-to-talk toggle for the call screen: listening -> stop and
+         * send the utterance, speaking -> interrupt and listen, idle /
+         * error -> listen. No-op when no call is running. Unlike the
+         * press-and-hold PTT mute toggle, stopping this way keeps the
+         * final transcript (mute cancels the recognizer and drops it).
+         */
+        fun tapToTalk(context: Context) = sendAction(context, ACTION_TAP_TO_TALK)
 
         private fun sendAction(context: Context, action: String) {
             try {

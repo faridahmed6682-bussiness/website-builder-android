@@ -10,9 +10,11 @@ import android.webkit.CookieManager
 import android.webkit.SslErrorHandler
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
 import java.net.URLEncoder
 import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
@@ -74,19 +76,27 @@ class BrowserController(val webView: WebView) {
     var onPageFinished: ((String?) -> Unit)? = null
     var onError: ((String) -> Unit)? = null
 
-    private var generation = 0
-    private var snapshotGeneration = -1
-    private var lastMainFrameError: String? = null
+    @Volatile private var generation = 0
+    @Volatile private var snapshotGeneration = -1
+    @Volatile private var lastMainFrameError: String? = null
     private val loadWaiters = mutableListOf<(String?) -> Unit>()
 
     /** True only after the user themselves navigated to a LAN/local page. */
     @Volatile private var allowPrivateCurrent = false
 
+    @Volatile private var destroyed = false
+
+    private val budgetLock = Any()
     private var budgetUsed = 0
     private var budgetWindowStartMs = 0L
 
-    val actionsUsed: Int get() = budgetUsed
-    val actionsRemaining: Int get() = (MAX_ACTIONS - budgetUsed).coerceAtLeast(0)
+    val actionsUsed: Int get() = synchronized(budgetLock) { budgetUsed }
+    val actionsRemaining: Int
+        get() = synchronized(budgetLock) {
+            val expired = budgetWindowStartMs == 0L ||
+                System.currentTimeMillis() - budgetWindowStartMs > BUDGET_WINDOW_MS
+            if (expired) MAX_ACTIONS else (MAX_ACTIONS - budgetUsed).coerceAtLeast(0)
+        }
     val currentUrl: String? get() = webView.url
     val currentTitle: String? get() = webView.title
     val canGoBack: Boolean get() = webView.canGoBack()
@@ -113,6 +123,7 @@ class BrowserController(val webView: WebView) {
                 safeBrowsingEnabled = true
             }
             setSupportMultipleWindows(false)
+            javaScriptCanOpenWindowsAutomatically = false
         }
         CookieManager.getInstance().setAcceptCookie(true)
         // Third-party cookies off: first-party sign-in still works, but
@@ -127,38 +138,86 @@ class BrowserController(val webView: WebView) {
                 // an agent action can never silently launch another app; the UI
                 // layer may offer the user a confirmation for user taps.
                 if (scheme !in ALLOWED_SCHEMES) return true
-                if (request.isForMainFrame && scheme != "about") {
+                if (scheme == "about") return request.url.toString() != "about:blank"
+                if (request.isForMainFrame) {
                     // Redirects and in-page links must obey the same gate as
                     // agent navigation: a public page must not bounce the
                     // (signed-in) browser onto the LAN or down to cleartext.
                     // Only a page the user themselves opened on the LAN may
                     // keep navigating there (audit A5).
                     val host = request.url.host?.lowercase()
-                    if (host == null) return true
-                    if (!allowPrivateCurrent && isPrivateHost(host)) {
-                        onError?.invoke("Blocked navigation to a private/local address: $host")
+                    if (host == null || '%' in host) return true
+                    val needsPrivate = scheme == "http" || isPrivateHost(host)
+                    if (needsPrivate && !allowPrivateCurrent) {
+                        val msg = "Blocked navigation to a private/local or cleartext address: $host"
+                        lastMainFrameError = msg
+                        onError?.invoke(msg)
                         return true
                     }
-                    if (scheme == "http" && !allowPrivateCurrent) {
-                        onError?.invoke("Blocked cleartext http navigation to $host")
-                        return true
-                    }
+                    // Landing on a public https page ends any LAN allowance:
+                    // it must not stay sticky for whatever that page does next.
+                    if (!needsPrivate) allowPrivateCurrent = false
                 }
                 return false
             }
 
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest,
+            ): WebResourceResponse? {
+                // shouldOverrideUrlLoading is not called for POST form
+                // submissions, server redirects, or subresources, so the
+                // private/cleartext gate is enforced again here for every
+                // request the page makes. Returning null lets it proceed.
+                val scheme = request.url.scheme?.lowercase()
+                if (scheme == "data" || scheme == "blob" || scheme == "about") return null
+                if (scheme != "http" && scheme != "https") return blockedResponse()
+                val host = request.url.host?.lowercase()
+                if (host == null || '%' in host) return blockedResponse()
+                val needsPrivate = scheme == "http" || isPrivateHost(host)
+                if (!needsPrivate) return null
+                if (allowPrivateCurrent) return null
+                if (request.isForMainFrame) {
+                    val msg = "Blocked navigation to a private/local or cleartext address: $host"
+                    lastMainFrameError = msg
+                    view.post { onError?.invoke(msg) }
+                }
+                return blockedResponse()
+            }
+
+            private fun blockedResponse(): WebResourceResponse =
+                WebResourceResponse(
+                    "text/plain",
+                    "utf-8",
+                    403,
+                    "Blocked",
+                    emptyMap(),
+                    ByteArrayInputStream(ByteArray(0)),
+                )
+
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 generation++
-                lastMainFrameError = null
+                val uri = url?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                val host = uri?.host?.lowercase()
+                val scheme = uri?.scheme?.lowercase()
+                // Keep a just-recorded block error when the blocked (403)
+                // response itself starts loading; clearing it here would
+                // report the blocked LAN/cleartext URL as a success.
+                val blockedStart = host != null && !allowPrivateCurrent &&
+                    (scheme == "http" || isPrivateHost(host))
+                if (!blockedStart) lastMainFrameError = null
+                // A redirect chain that lands on public https must not keep
+                // a LAN allowance for its next hop.
+                if (scheme == "https" && host != null && !isPrivateHost(host)) {
+                    allowPrivateCurrent = false
+                }
                 onUrlChanged?.invoke(url)
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
                 onUrlChanged?.invoke(url)
                 onPageFinished?.invoke(url)
-                val waiters = loadWaiters.toList()
-                loadWaiters.clear()
-                waiters.forEach { it(url) }
+                resumeWaiters(url)
             }
 
             override fun onReceivedError(
@@ -170,6 +229,7 @@ class BrowserController(val webView: WebView) {
                     val msg = "Page failed to load (${error.errorCode}): ${error.description}"
                     lastMainFrameError = msg
                     onError?.invoke(msg)
+                    resumeWaiters(request.url.toString())
                 }
             }
 
@@ -179,8 +239,28 @@ class BrowserController(val webView: WebView) {
                 val msg = "SSL certificate error (${error.primaryError}) for ${error.url}; page not loaded."
                 lastMainFrameError = msg
                 onError?.invoke(msg)
+                resumeWaiters(error.url)
             }
         }
+    }
+
+    private fun resumeWaiters(url: String?) {
+        // Waiters are added on the main thread, removed by cancellation on
+        // the caller's thread, and resumed from WebView callbacks.
+        val waiters = synchronized(loadWaiters) {
+            val copy = loadWaiters.toList()
+            loadWaiters.clear()
+            copy
+        }
+        waiters.forEach { it(url) }
+    }
+
+    private fun addWaiter(waiter: (String?) -> Unit) {
+        synchronized(loadWaiters) { loadWaiters.add(waiter) }
+    }
+
+    private fun removeWaiter(waiter: (String?) -> Unit) {
+        synchronized(loadWaiters) { loadWaiters.remove(waiter) }
     }
 
     // ------------------------------------------------------------------ budget / pause
@@ -190,20 +270,25 @@ class BrowserController(val webView: WebView) {
     }
 
     fun resetBudget() {
-        budgetUsed = 0
-        budgetWindowStartMs = System.currentTimeMillis()
+        synchronized(budgetLock) {
+            budgetUsed = 0
+            budgetWindowStartMs = System.currentTimeMillis()
+        }
     }
 
     /** Returns a failure to propagate, or null after charging one action. */
     private fun chargeAction(): BrowserError? {
+        if (destroyed) return BrowserError.PageError("Browser tab is closed.")
         if (paused) return BrowserError.Paused()
-        val now = System.currentTimeMillis()
-        if (budgetWindowStartMs == 0L || now - budgetWindowStartMs > BUDGET_WINDOW_MS) {
-            budgetWindowStartMs = now
-            budgetUsed = 0
+        synchronized(budgetLock) {
+            val now = System.currentTimeMillis()
+            if (budgetWindowStartMs == 0L || now - budgetWindowStartMs > BUDGET_WINDOW_MS) {
+                budgetWindowStartMs = now
+                budgetUsed = 0
+            }
+            if (budgetUsed >= MAX_ACTIONS) return BrowserError.BudgetExhausted(budgetUsed)
+            budgetUsed++
         }
-        if (budgetUsed >= MAX_ACTIONS) return BrowserError.BudgetExhausted(budgetUsed)
-        budgetUsed++
         return null
     }
 
@@ -219,7 +304,7 @@ class BrowserController(val webView: WebView) {
         val url = normalizeUrl(rawUrl)
             ?: return Result.failure(BrowserError.NavigationBlocked(rawUrl, "empty or unusable address"))
         gate(url, allowPrivateNetwork)?.let { return Result.failure(it) }
-        allowPrivateCurrent = allowPrivateNetwork
+        allowPrivateCurrent = allowPrivateNetwork && needsPrivateAllowance(url)
         return loadAndWait(url)
     }
 
@@ -227,17 +312,33 @@ class BrowserController(val webView: WebView) {
     suspend fun navigateUser(rawUrl: String): Result<String?> {
         val url = normalizeUrl(rawUrl)
             ?: return Result.failure(BrowserError.NavigationBlocked(rawUrl, "empty or unusable address"))
+        if (destroyed) return Result.failure(BrowserError.PageError("Browser tab is closed."))
         gate(url, allowPrivateNetwork = true)?.let { return Result.failure(it) }
-        allowPrivateCurrent = true
+        // Only a user-opened LAN/cleartext page carries the allowance;
+        // typing a public address must not unlock the LAN for that page.
+        allowPrivateCurrent = needsPrivateAllowance(url)
         return loadAndWait(url)
     }
 
     private suspend fun loadAndWait(url: String): Result<String?> = withContext(Dispatchers.Main) {
+        if (destroyed) {
+            return@withContext Result.failure(BrowserError.PageError("Browser tab is closed."))
+        }
+        lastMainFrameError = null
+        // Same-document fragment navigation fires no onPageFinished;
+        // waiting for one would burn the full load timeout.
+        val current = webView.url
+        if (current != null && '#' in url &&
+            current.substringBefore('#') == url.substringBefore('#')
+        ) {
+            webView.loadUrl(url)
+            return@withContext Result.success(webView.url ?: url)
+        }
         val finished = withTimeoutOrNull(LOAD_TIMEOUT_MS) {
             suspendCancellableCoroutine<String?> { cont ->
                 val waiter: (String?) -> Unit = { if (cont.isActive) cont.resume(it) }
-                loadWaiters.add(waiter)
-                cont.invokeOnCancellation { loadWaiters.remove(waiter) }
+                addWaiter(waiter)
+                cont.invokeOnCancellation { removeWaiter(waiter) }
                 webView.loadUrl(url)
             }
         }
@@ -264,8 +365,13 @@ class BrowserController(val webView: WebView) {
         chargeAction()?.let { return Result.failure(it) }
         return withContext(Dispatchers.Main) {
             val url = webView.url
-            if (url == null) Result.failure(BrowserError.PageError("Nothing to reload yet."))
-            else loadAndWait(url)
+            when {
+                url == null -> Result.failure(BrowserError.PageError("Nothing to reload yet."))
+                // Reload is agent navigation too: it must not re-request a
+                // LAN/cleartext page the user happened to leave open.
+                else -> gate(url, allowPrivateNetwork = false)
+                    ?.let { Result.failure(it) } ?: loadAndWait(url)
+            }
         }
     }
 
@@ -283,6 +389,23 @@ class BrowserController(val webView: WebView) {
 
     private suspend fun historyMove(back: Boolean): Result<String?> = withContext(Dispatchers.Main) {
         val can = if (back) webView.canGoBack() else webView.canGoForward()
+        if (can) {
+            // History moves are agent navigation: refuse to land the agent
+            // on a LAN/cleartext page from the user's own history.
+            val list = webView.copyBackForwardList()
+            val targetIndex = list.currentIndex + if (back) -1 else 1
+            val targetUrl = if (targetIndex in 0 until list.size) {
+                list.getItemAtIndex(targetIndex)?.url
+            } else {
+                null
+            }
+            if (targetUrl != null) {
+                gate(targetUrl, allowPrivateNetwork = false)?.let {
+                    return@withContext Result.failure(it)
+                }
+            }
+            allowPrivateCurrent = false
+        }
         if (!can) {
             return@withContext Result.failure(
                 BrowserError.PageError(if (back) "No page to go back to." else "No page to go forward to.")
@@ -291,8 +414,8 @@ class BrowserController(val webView: WebView) {
         val finished = withTimeoutOrNull(LOAD_TIMEOUT_MS) {
             suspendCancellableCoroutine<String?> { cont ->
                 val waiter: (String?) -> Unit = { if (cont.isActive) cont.resume(it) }
-                loadWaiters.add(waiter)
-                cont.invokeOnCancellation { loadWaiters.remove(waiter) }
+                addWaiter(waiter)
+                cont.invokeOnCancellation { removeWaiter(waiter) }
                 if (back) webView.goBack() else webView.goForward()
             }
         }
@@ -304,15 +427,20 @@ class BrowserController(val webView: WebView) {
     /** Element snapshot with [ref=eN] markers; refs are valid until navigation. */
     suspend fun snapshot(): Result<Snapshot> {
         chargeAction()?.let { return Result.failure(it) }
+        // Capture the generation BEFORE evaluating: if the page navigates
+        // mid-evaluation the refs belong to the old page and must read as
+        // stale, not be re-stamped with the new page's generation.
+        val gen = generation
         val text = evalFixed(JS_SNAPSHOT)
             ?: return Result.failure(BrowserError.PageError("Snapshot failed (page not ready?)."))
-        snapshotGeneration = generation
+        snapshotGeneration = gen
+        val (url, title) = withContext(Dispatchers.Main) { webView.url to webView.title }
         return Result.success(
             Snapshot(
-                url = webView.url,
-                title = webView.title,
+                url = url,
+                title = title,
                 elements = text.take(MAX_SNAPSHOT_CHARS),
-                generation = generation,
+                generation = gen,
             )
         )
     }
@@ -339,7 +467,13 @@ class BrowserController(val webView: WebView) {
                     BrowserError.PageError("Browser is not laid out yet; cannot screenshot.")
                 )
             }
-            val full = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val full = try {
+                Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            } catch (e: OutOfMemoryError) {
+                return@withContext Result.failure(
+                    BrowserError.PageError("Screenshot ran out of memory.")
+                )
+            }
             webView.draw(Canvas(full))
             val scaled = if (w > SCREENSHOT_MAX_WIDTH) {
                 val scale = SCREENSHOT_MAX_WIDTH.toFloat() / w
@@ -408,7 +542,12 @@ class BrowserController(val webView: WebView) {
     fun onShown() = webView.onResume()
 
     fun destroy() {
-        loadWaiters.clear()
+        if (destroyed) return
+        destroyed = true
+        resumeWaiters(null)
+        onUrlChanged = null
+        onPageFinished = null
+        onError = null
         webView.stopLoading()
         webView.webViewClient = WebViewClient()
         webView.destroy()
@@ -463,21 +602,58 @@ class BrowserController(val webView: WebView) {
                     "https://" + input.substring("http://".length)
                 }
             }
+            // Bare host:port (example.com:8080, localhost:3000) is an
+            // address, not a scheme named "example.com"/"localhost".
+            val hostPort = Regex("^([^/\\s?#]+):(\\d+)([/?#].*)?$").matchEntire(input)
+            if (hostPort != null) {
+                val host = hostPort.groupValues[1].trim('[', ']')
+                if (host.contains('.') || host.equals("localhost", ignoreCase = true) ||
+                    host.contains(':')
+                ) {
+                    val scheme = if (isPrivateHost(host)) "http" else "https"
+                    return "$scheme://$input"
+                }
+            }
             // Any other explicit scheme is left as-is so the gate can refuse it by name.
             if (Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:").containsMatchIn(input)) return input
             val hostPart = input.substringBefore('/').substringBefore('?').substringBefore('#')
-            val looksLikeHost = hostPart.contains('.') && !input.contains(' ') &&
-                hostPart.none { it.isWhitespace() }
+            val bareHost = hostPart.trim('[', ']')
+            val localName = bareHost.equals("localhost", ignoreCase = true) ||
+                bareHost.lowercase().let {
+                    it.endsWith(".local") || it.endsWith(".lan") || it.endsWith(".home.arpa")
+                }
+            val looksLikeHost = !input.contains(' ') && hostPart.none { it.isWhitespace() } &&
+                (hostPart.contains('.') || localName || parseIpv4(bareHost) != null ||
+                    (hostPart.startsWith("[") && hostPart.contains(':')))
             return if (looksLikeHost) {
-                "https://$input"
+                // Bare LAN/local addresses are plain http dev servers far
+                // more often than https; the gate still refuses them for
+                // the agent without the user's confirmation.
+                val scheme = if (isPrivateHost(bareHost)) "http" else "https"
+                "$scheme://$input"
             } else {
                 "https://duckduckgo.com/?q=" + URLEncoder.encode(input, "UTF-8")
             }
         }
 
+        /** True when [url] may only load under a LAN/cleartext allowance. */
+        fun needsPrivateAllowance(url: String): Boolean {
+            val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+            val scheme = uri.scheme?.lowercase()
+            val host = uri.host?.lowercase() ?: return false
+            return scheme == "http" || isPrivateHost(host)
+        }
+
         /** Null = allowed; otherwise the refusal to report. */
         fun gate(url: String, allowPrivateNetwork: Boolean): BrowserError.NavigationBlocked? {
             if (url == "about:blank") return null
+            // Android's Uri and Chromium's URL parser disagree on
+            // whitespace/control/backslash (Chromium strips tabs/newlines
+            // and treats '\' as '/'), so a string the gate reads as a
+            // public host could load as a private one. Refuse them all.
+            if (url.any { it <= ' ' || it == '\\' || it.code == 0x7F }) {
+                return BrowserError.NavigationBlocked(url, "malformed address")
+            }
             val uri = try {
                 Uri.parse(url)
             } catch (e: Exception) {
@@ -487,8 +663,21 @@ class BrowserController(val webView: WebView) {
             if (scheme != "http" && scheme != "https") {
                 return BrowserError.NavigationBlocked(url, "only http(s) pages can be opened")
             }
+            if (uri.userInfo != null) {
+                // Credentials in the URL would leak into the address bar,
+                // snapshots and history; sign in on the page instead.
+                return BrowserError.NavigationBlocked(
+                    url,
+                    "addresses with embedded credentials are not opened",
+                )
+            }
             val host = uri.host?.lowercase()
                 ?: return BrowserError.NavigationBlocked(url, "missing host")
+            if ('%' in host) {
+                // Chromium percent-decodes the host (%31%32%37.0.0.1 is
+                // 127.0.0.1 there); the gate must not read it as a name.
+                return BrowserError.NavigationBlocked(url, "encoded host names are not opened")
+            }
             if (scheme == "http" && !allowPrivateNetwork) {
                 return BrowserError.NavigationBlocked(
                     url,
@@ -507,10 +696,15 @@ class BrowserController(val webView: WebView) {
         fun isPrivateHost(host: String): Boolean {
             val h = host.lowercase().trim().trim('[', ']').trimEnd('.')
             if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") ||
-                h.endsWith(".internal") || h.endsWith(".home.arpa")
+                h.endsWith(".internal") || h.endsWith(".home.arpa") ||
+                h.endsWith(".lan") || h.endsWith(".home") || h.endsWith(".corp") ||
+                h.endsWith(".intranet")
             ) return true
             if (h.contains(':')) return isPrivateIpv6(h)
             parseIpv4(h)?.let { return isNonGlobalIpv4(it) }
+            // A single-label name (router, intranet) can only resolve via
+            // local search domains — never a public internet host.
+            if ('.' !in h) return true
             return false
         }
 
@@ -629,7 +823,7 @@ class BrowserController(val webView: WebView) {
                     '\r' -> sb.append("\\r")
                     '\t' -> sb.append("\\t")
                     '\b' -> sb.append("\\b")
-                    '' -> sb.append("\\f")
+                    '\u000C' -> sb.append("\\f")
                     '<' -> sb.append("\\u003c")
                     else -> if (c.code < 0x20 || c.code == 0x2028 || c.code == 0x2029) {
                         sb.append(String.format("\\u%04x", c.code))
@@ -662,7 +856,7 @@ class BrowserController(val webView: WebView) {
                     'r' -> { sb.append('\r'); i += 2 }
                     't' -> { sb.append('\t'); i += 2 }
                     'b' -> { sb.append('\b'); i += 2 }
-                    'f' -> { sb.append(''); i += 2 }
+                    'f' -> { sb.append('\u000C'); i += 2 }
                     'u' -> {
                         val hex = raw.substring(i + 2, minOf(i + 6, end))
                         val code = hex.toIntOrNull(16)
@@ -685,6 +879,11 @@ class BrowserController(val webView: WebView) {
 
         private val JS_SNAPSHOT = """
             (function(){
+              // Clear any pre-existing stamps: a page must not plant a
+              // duplicate data-wb-ref on a hidden element so a later click
+              // lands there instead of on the snapshotted element.
+              var stamped=document.querySelectorAll('[data-wb-ref]');
+              for(var k=0;k<stamped.length;k++)stamped[k].removeAttribute('data-wb-ref');
               var sel='a[href],button,input,select,textarea,label,[role],h1,h2,h3,h4,h5,h6,[tabindex],[contenteditable="true"]';
               var els=document.querySelectorAll(sel);
               var out=[];var n=0;var total=0;
@@ -694,8 +893,10 @@ class BrowserController(val webView: WebView) {
                 var s=window.getComputedStyle(el);
                 return s.display!=='none'&&s.visibility!=='hidden'&&s.opacity!=='0';
               }
+              function clean(v){return (v||'').replace(/[\r\n]+/g,' ').replace(/\s+/g,' ').trim();}
               function roleOf(el){
-                var r=el.getAttribute('role');if(r)return r;
+                var r=el.getAttribute('role');
+                if(r&&/^[a-z][a-z-]*$/.test(r))return r;
                 var t=el.tagName.toLowerCase();
                 if(t==='a')return 'link';
                 if(t==='button')return 'button';
@@ -724,8 +925,11 @@ class BrowserController(val webView: WebView) {
                   if(parts.length)return parts.join(' ');
                 }
                 if(el.id){
-                  var lab=document.querySelector('label[for="'+el.id.replace(/"/g,'')+'"]');
-                  if(lab&&(lab.innerText||'').trim())return lab.innerText.trim();
+                  try{
+                    var esc=window.CSS&&CSS.escape?CSS.escape(el.id):el.id.replace(/["\\]/g,'');
+                    var lab=document.querySelector('label[for="'+esc+'"]');
+                    if(lab&&(lab.innerText||'').trim())return lab.innerText.trim();
+                  }catch(e){}
                 }
                 v=el.getAttribute('placeholder')||el.getAttribute('title')||el.getAttribute('alt');
                 if(v&&v.trim())return v.trim();
@@ -739,16 +943,16 @@ class BrowserController(val webView: WebView) {
                 n++;
                 var ref='e'+n;
                 el.setAttribute('data-wb-ref',ref);
-                var name=nameOf(el);
+                var name=clean(nameOf(el));
                 if(name.length>80)name=name.substring(0,80)+'…';
                 var state='';
                 if(el.disabled)state+=' disabled';
                 if(el.checked)state+=' checked';
                 var exp=el.getAttribute('aria-expanded');
-                if(exp)state+=' expanded='+exp;
+                if(exp==='true'||exp==='false')state+=' expanded='+exp;
                 if(el.tagName==='INPUT'){
                   var ty=(el.getAttribute('type')||'text').toLowerCase();
-                  state+=' type='+ty;
+                  if(/^[a-z-]+$/.test(ty))state+=' type='+ty;
                 }
                 var line='- '+roleOf(el)+(name?' "'+name.replace(/"/g,"'")+'"':'')+' [ref='+ref+']'+state;
                 total+=line.length+1;
@@ -758,7 +962,7 @@ class BrowserController(val webView: WebView) {
               var frames=document.querySelectorAll('iframe');
               for(var j=0;j<frames.length;j++){
                 var src=frames[j].getAttribute('src');
-                if(src)out.push('- iframe "'+src.substring(0,120)+'" (contents not readable)');
+                if(src)out.push('- iframe "'+clean(src).replace(/"/g,"'").substring(0,120)+'" (contents not readable)');
               }
               return out.length?out.join('\n'):'(no interactive elements found)';
             })()
@@ -774,10 +978,16 @@ class BrowserController(val webView: WebView) {
         private val JS_CLICK = """
             (function(){
               var ref=__REF__;
-              var el=document.querySelector('[data-wb-ref="'+ref+'"]');
-              if(!el)return 'notfound';
+              var els=document.querySelectorAll('[data-wb-ref="'+ref+'"]');
+              if(!els.length)return 'notfound';
+              if(els.length>1)return 'err duplicate ref on page; take a new snapshot';
+              var el=els[0];
+              if(el.disabled)return 'err element is disabled';
               el.scrollIntoView({block:'center',inline:'center'});
               var r=el.getBoundingClientRect();
+              if(r.width<1||r.height<1)return 'err element is not visible';
+              var cs=window.getComputedStyle(el);
+              if(cs.display==='none'||cs.visibility==='hidden')return 'err element is not visible';
               var cx=r.left+r.width/2,cy=r.top+r.height/2;
               var hit=document.elementFromPoint(cx,cy);
               if(hit&&hit!==el&&!el.contains(hit)&&!hit.contains(el)){
@@ -798,17 +1008,31 @@ class BrowserController(val webView: WebView) {
         private val JS_TYPE = """
             (function(){
               var ref=__REF__;var text=__TEXT__;var submit=__SUBMIT__;
-              var el=ref?document.querySelector('[data-wb-ref="'+ref+'"]'):document.activeElement;
+              var el;
+              if(ref){
+                var els=document.querySelectorAll('[data-wb-ref="'+ref+'"]');
+                if(!els.length)return 'notfound';
+                if(els.length>1)return 'err duplicate ref on page; take a new snapshot';
+                el=els[0];
+              }else{
+                el=document.activeElement;
+              }
               if(!el||el===document.body)return 'notfound';
+              var tag=el.tagName;
+              var ac=(el.getAttribute&&el.getAttribute('autocomplete')||'').toLowerCase();
+              var itype=tag==='INPUT'?(el.getAttribute('type')||'text').toLowerCase():'';
+              if(itype==='password'||/(^|\s)(current-password|new-password|one-time-code|cc-[a-z-]+)(\s|$)/.test(ac)){
+                return 'err password/OTP/payment fields are never typed into by the agent; the user must enter it';
+              }
+              if(el.disabled||el.readOnly)return 'err field is disabled or read-only';
+              if(tag==='INPUT'&&['hidden','file','checkbox','radio','submit','button','reset','image','range','color'].indexOf(itype)>=0){
+                return 'err element is not a text field';
+              }
               el.scrollIntoView({block:'center'});
               if(el.focus)el.focus();
-              var tag=el.tagName;
               if(el.isContentEditable){
                 document.execCommand('selectAll',false,null);
                 document.execCommand('insertText',false,text);
-              }else if(tag==='INPUT'&&((el.getAttribute('type')||'').toLowerCase()==='password'||
-                  (el.getAttribute('autocomplete')||'').toLowerCase()==='one-time-code')){
-                return 'err password/OTP fields are never typed into by the agent; the user must enter it';
               }else if(tag==='INPUT'||tag==='TEXTAREA'){
                 var proto=tag==='INPUT'?window.HTMLInputElement.prototype:window.HTMLTextAreaElement.prototype;
                 var setter=Object.getOwnPropertyDescriptor(proto,'value');
@@ -817,6 +1041,7 @@ class BrowserController(val webView: WebView) {
                 el.dispatchEvent(new Event('change',{bubbles:true}));
               }else if(tag==='SELECT'){
                 el.value=text;
+                if(el.value!==text)return 'err no such option in this select';
                 el.dispatchEvent(new Event('input',{bubbles:true}));
                 el.dispatchEvent(new Event('change',{bubbles:true}));
               }else{

@@ -47,6 +47,10 @@ object AgentTools {
         "send_message",
         "read_secrets",
         "read_keys",
+        // The coordinator's other mutating file tools: a coder writes via
+        // staged `write_file` only, never edits/deletes in place.
+        "edit_file",
+        "delete_file",
     )
 }
 

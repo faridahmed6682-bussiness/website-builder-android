@@ -138,11 +138,11 @@ data class GhRelease(
 class GitHubWork(
     private val tokenProvider: () -> String?,
     private val http: OkHttpClient = Http.standard,
-    private val baseUrl: String = "https://api.github.com",
+    baseUrl: String = "https://api.github.com",
 ) {
-    init {
-        require(Http.isAllowedUrl(baseUrl)) { "GitHub base URL must be https" }
-    }
+    // Token goes only to api.github.com over https (loopback test double
+    // excepted); see requireGitHubBaseUrl.
+    private val baseUrl: String = requireGitHubBaseUrl(baseUrl)
 
     /** Read the stored GitHub credential (OAuth token or PAT) at call time. */
     constructor(store: ConnectorStore) : this(
@@ -176,7 +176,10 @@ class GitHubWork(
         private: Boolean = true,
         autoInit: Boolean = true,
     ): GitHubRepo {
-        require(name.isNotBlank() && REPO_NAME.matches(name) && name != "." && name != "..") {
+        require(
+            name.isNotBlank() && REPO_NAME.matches(name) &&
+                name.any { it != '.' } && !name.endsWith(".git", ignoreCase = true),
+        ) {
             "Repo name may only contain letters, digits, '.', '-' and '_'"
         }
         val body = mutableMapOf<String, Any?>(
@@ -202,21 +205,30 @@ class GitHubWork(
         path: String,
         ref: String? = null,
     ): GhFileContent {
+        val safePath = normalizeRepoPath(path)
         val query = if (ref.isNullOrBlank()) "" else "?ref=${ref.urlQuery()}"
-        val raw = request("GET", "${repoPath(owner, repo)}/contents/${path.urlPath()}$query")
+        val raw = request("GET", "${repoPath(owner, repo)}/contents/${safePath.urlPath()}$query")
         // A directory listing comes back as a JSON array, a file as an object.
         if (raw is List<*>) {
             throw GitHubException(0, "'$path' is a directory, not a file")
         }
         val json = raw.asObjectOrNull()
             ?: throw GitHubException(0, "Unexpected GitHub contents response for $path")
-        val encoded = json.str("content")?.replace("\n", "")?.trim().orEmpty()
-        val bytes = if (encoded.isEmpty()) null
-        else runCatching { Base64.getDecoder().decode(encoded) }.getOrNull()
+        val sizeBytes = json.long("size") ?: 0L
+        // encoding "none" = GitHub withheld the body (>1 MB); type other
+        // than "file" (symlink/submodule) has no file text to return.
+        val encoded = json.str("content")?.filterNot { it.isWhitespace() }.orEmpty()
+        val bytes = when {
+            json.str("type") != null && json.str("type") != "file" -> null
+            json.str("encoding") == "none" -> null
+            // An empty file is valid UTF-8 text (""), not "binary/oversized".
+            encoded.isEmpty() -> if (sizeBytes == 0L) ByteArray(0) else null
+            else -> runCatching { Base64.getDecoder().decode(encoded) }.getOrNull()
+        }
         return GhFileContent(
-            path = json.str("path") ?: path,
+            path = json.str("path") ?: safePath,
             sha = json.str("sha") ?: "",
-            sizeBytes = json.long("size") ?: 0L,
+            sizeBytes = sizeBytes,
             contentText = bytes?.let { decodeUtf8OrNull(it) },
             htmlUrl = json.str("html_url"),
             downloadUrl = json.str("download_url"),
@@ -247,10 +259,12 @@ class GitHubWork(
         message: String,
         branch: String? = null,
     ): GhFileWriteResult {
-        require(path.isNotBlank()) { "File path must not be blank" }
         require(message.isNotBlank()) { "Commit message must not be blank" }
+        // Same path rules as the tree push: no traversal, no .git internals,
+        // no backslash ambiguity. Normalized form is used everywhere below.
+        val safePath = normalizeRepoPath(path)
         val existingSha = try {
-            readFile(owner, repo, path, ref = branch).sha.takeIf { it.isNotBlank() }
+            readFile(owner, repo, safePath, ref = branch).sha.takeIf { it.isNotBlank() }
         } catch (e: GitHubException) {
             if (e.statusCode == 404) null else throw e
         }
@@ -262,12 +276,12 @@ class GitHubWork(
         if (existingSha != null) body["sha"] = existingSha
         val json = request(
             "PUT",
-            "${repoPath(owner, repo)}/contents/${path.urlPath()}",
+            "${repoPath(owner, repo)}/contents/${safePath.urlPath()}",
             body,
         ).asObjectOrNull() ?: throw GitHubException(0, "Unexpected GitHub write response")
         val contentJson = json.obj("content")
         return GhFileWriteResult(
-            path = contentJson?.str("path") ?: path,
+            path = contentJson?.str("path") ?: safePath,
             contentSha = contentJson?.str("sha"),
             commitSha = json.obj("commit")?.str("sha"),
             htmlUrl = contentJson?.str("html_url"),
@@ -287,14 +301,16 @@ class GitHubWork(
         page: Int = 1,
         perPage: Int = 50,
         includePullRequests: Boolean = false,
-    ): List<GhIssue> =
-        request(
+    ): List<GhIssue> {
+        require(state in VALID_STATES) { "Issue state must be open, closed or all" }
+        return request(
             "GET",
             "${repoPath(owner, repo)}/issues?state=${state.urlQuery()}" +
                 "&per_page=${perPage.coerceIn(1, 100)}&page=${page.coerceAtLeast(1)}",
         ).asArray()
             .mapNotNull { parseIssue(it.asObjectOrNull()) }
             .filter { includePullRequests || !it.isPullRequest }
+    }
 
     suspend fun createIssue(
         owner: String,
@@ -318,12 +334,14 @@ class GitHubWork(
         issueNumber: Int,
         page: Int = 1,
         perPage: Int = 50,
-    ): List<GhComment> =
-        request(
+    ): List<GhComment> {
+        require(issueNumber > 0) { "Issue number must be positive" }
+        return request(
             "GET",
             "${repoPath(owner, repo)}/issues/$issueNumber/comments" +
                 "?per_page=${perPage.coerceIn(1, 100)}&page=${page.coerceAtLeast(1)}",
         ).asArray().mapNotNull { parseComment(it.asObjectOrNull()) }
+    }
 
     /** Comment on an issue (or PR — same endpoint). */
     suspend fun commentOnIssue(
@@ -332,6 +350,7 @@ class GitHubWork(
         issueNumber: Int,
         body: String,
     ): GhComment {
+        require(issueNumber > 0) { "Issue number must be positive" }
         require(body.isNotBlank()) { "Comment body must not be blank" }
         return parseComment(
             request(
@@ -350,12 +369,14 @@ class GitHubWork(
         state: String = "open",
         page: Int = 1,
         perPage: Int = 50,
-    ): List<GhPullRequest> =
-        request(
+    ): List<GhPullRequest> {
+        require(state in VALID_STATES) { "PR state must be open, closed or all" }
+        return request(
             "GET",
             "${repoPath(owner, repo)}/pulls?state=${state.urlQuery()}" +
                 "&per_page=${perPage.coerceIn(1, 100)}&page=${page.coerceAtLeast(1)}",
         ).asArray().mapNotNull { parsePullRequest(it.asObjectOrNull()) }
+    }
 
     /** Open a DRAFT pull request [head] → [base] (never ready-for-review). */
     suspend fun createDraftPullRequest(
@@ -565,15 +586,13 @@ class GitHubWork(
             http.newCall(builder.build()).execute().use { response ->
                 val text = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    val apiMessage = runCatching {
-                        MiniJson.parse(text).asObjectOrNull()?.str("message")
-                    }.getOrNull()
                     throw GitHubException(
                         statusCode = response.code,
-                        message = apiMessage
+                        message = gitHubErrorDetail(text)
                             ?: "GitHub request failed (HTTP ${response.code})",
                         rateLimitResetEpochSec =
                             response.header("X-RateLimit-Reset")?.toLongOrNull(),
+                        retryAfterSec = response.header("Retry-After")?.toLongOrNull(),
                     )
                 }
                 if (text.isBlank()) null else MiniJson.parse(text)
@@ -589,6 +608,22 @@ class GitHubWork(
             .toString()
     } catch (e: Exception) {
         null
+    }
+
+    /**
+     * Normalize a repo-relative file path or throw: a leading '/' is
+     * tolerated (agent tools often produce it), but traversal segments,
+     * empty segments, backslashes and .git internals never are — the
+     * contents API must only ever address a plain file inside the repo.
+     */
+    private fun normalizeRepoPath(path: String): String {
+        val normalized = path.trim().trimStart('/')
+        val segments = normalized.split('/')
+        require(
+            normalized.isNotEmpty() && '\\' !in normalized &&
+                segments.none { it.isEmpty() || it == "." || it == ".." || it == ".git" },
+        ) { "Unsafe repo file path: $path" }
+        return normalized
     }
 
     /** Encode each path segment, keeping '/' separators. */
@@ -608,5 +643,6 @@ class GitHubWork(
         private val OWNER_OR_REPO = Regex("[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?")
         private val REPO = Regex("\\.?[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?")
         private val REPO_NAME = Regex("[A-Za-z0-9_.-]{1,100}")
+        private val VALID_STATES = setOf("open", "closed", "all")
     }
 }

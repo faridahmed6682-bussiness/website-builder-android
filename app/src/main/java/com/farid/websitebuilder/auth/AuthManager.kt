@@ -11,6 +11,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -101,17 +102,33 @@ class AuthManager(context: Context) {
     /** Observable sign-in state; starts at the persisted Firebase session. */
     val state: StateFlow<AuthState> = _state.asStateFlow()
 
+    @Volatile
     private var authListener: FirebaseAuth.AuthStateListener? = null
 
     init {
-        if (isConfigured) {
-            val listener = FirebaseAuth.AuthStateListener { auth ->
-                _state.value = auth.currentUser?.let { AuthState.SignedIn(it.toAuthUser()) }
-                    ?: AuthState.SignedOut
-            }
-            authListener = listener
-            runCatching { FirebaseAuth.getInstance().addAuthStateListener(listener) }
+        ensureAuthListener()
+    }
+
+    /**
+     * Register the auth-state listener once Firebase is configured.
+     * Called again from the public entry points: if Firebase auto-init
+     * had not happened yet at construction, [isConfigured] was false
+     * then and no listener exists, so sign-in/out would never reach
+     * [state] for the life of this instance.
+     */
+    private fun ensureAuthListener() = synchronized(this) {
+        if (authListener != null || !isConfigured) return@synchronized
+        val listener = FirebaseAuth.AuthStateListener { auth ->
+            _state.value = auth.currentUser?.let { AuthState.SignedIn(it.toAuthUser()) }
+                ?: AuthState.SignedOut
         }
+        // Publish before registering: addAuthStateListener fires the
+        // listener immediately, and a re-entrant call must not register
+        // a second one.
+        authListener = listener
+        runCatching { FirebaseAuth.getInstance().addAuthStateListener(listener) }
+            .onFailure { authListener = null }
+        Unit
     }
 
     private fun initialState(): AuthState = when {
@@ -134,6 +151,7 @@ class AuthManager(context: Context) {
      * launching anything.
      */
     fun signInIntent(): Intent? {
+        ensureAuthListener()
         val client = googleSignInClient() ?: return null
         return client.signInIntent
     }
@@ -151,15 +169,28 @@ class AuthManager(context: Context) {
         if (data == null) {
             return Result.failure(IllegalStateException("Sign-in was cancelled."))
         }
-        return runCatching {
+        ensureAuthListener()
+        return try {
             val account = try {
                 GoogleSignIn.getSignedInAccountFromIntent(data).awaitTask()
             } catch (e: ApiException) {
                 // 12501 = user cancelled the picker; keep the message plain.
-                if (e.statusCode == 12501) {
-                    throw IllegalStateException("Sign-in was cancelled.")
+                when (e.statusCode) {
+                    12501 -> throw IllegalStateException("Sign-in was cancelled.")
+                    // DEVELOPER_ERROR: the signing certificate's SHA-1 is
+                    // not registered for this package in the Firebase
+                    // console (or google-services.json predates it).
+                    10 -> throw IllegalStateException(
+                        "Google sign-in is not set up for this build " +
+                            "(code 10: register the signing SHA-1 in Firebase).",
+                    )
+                    7 -> throw IllegalStateException(
+                        "Google sign-in failed: no network connection (code 7).",
+                    )
+                    else -> throw IllegalStateException(
+                        "Google sign-in failed (code ${e.statusCode}).",
+                    )
                 }
-                throw IllegalStateException("Google sign-in failed (code ${e.statusCode}).")
             }
             val googleIdToken = account.idToken
                 ?: throw IllegalStateException(
@@ -169,7 +200,13 @@ class AuthManager(context: Context) {
             val result = FirebaseAuth.getInstance().signInWithCredential(credential).awaitTask()
             val user = result.user
                 ?: throw IllegalStateException("Firebase sign-in returned no user.")
-            user.toAuthUser().also { _state.value = AuthState.SignedIn(it) }
+            Result.success(
+                user.toAuthUser().also { _state.value = AuthState.SignedIn(it) },
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
@@ -182,17 +219,30 @@ class AuthManager(context: Context) {
         if (!isConfigured) return null
         val user = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
             ?: return null
-        return runCatching { user.getIdToken(forceRefresh).awaitTask().token }
-            .getOrNull()
-            ?.takeIf { it.isNotBlank() }
+        return try {
+            user.getIdToken(forceRefresh).awaitTask().token
+                ?.takeIf { it.isNotBlank() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
     }
 
     /** Sign out of Firebase and clear the Google account-picker session. */
     suspend fun signOut() {
         if (isConfigured) {
+            ensureAuthListener()
             runCatching { FirebaseAuth.getInstance().signOut() }
             googleSignInClient()?.let { client ->
-                runCatching { client.signOut().awaitTask() }
+                try {
+                    client.signOut().awaitTask()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // Firebase is already signed out; a stuck Google
+                    // picker session must not block sign-out.
+                }
             }
             _state.value = AuthState.SignedOut
         } else {
@@ -202,6 +252,7 @@ class AuthManager(context: Context) {
 
     /** Re-read the persisted session into [state] (e.g. after app resume). */
     fun refreshState() {
+        ensureAuthListener()
         _state.value = initialState()
     }
 

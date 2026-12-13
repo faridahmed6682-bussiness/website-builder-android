@@ -6,6 +6,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
@@ -85,7 +86,7 @@ class FirestoreSync(context: Context) {
         if (!isAvailable) {
             return Result.failure(IllegalStateException(NOT_CONFIGURED_REASON))
         }
-        return runCatching {
+        val result = runCatching {
             val snapshot = withTimeoutOrNull(TIMEOUT_MS) {
                 preferencesRef(cleanUid).get().awaitTask()
             } ?: throw IllegalStateException("Preferences sync timed out.")
@@ -110,6 +111,10 @@ class FirestoreSync(context: Context) {
                     .filterValues { it == null || it is String || it is Number || it is Boolean },
             )
         }
+        // runCatching also catches caller cancellation; that must
+        // propagate, not come back as a sync failure.
+        result.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+        return result
     }
 
     /**
@@ -128,8 +133,14 @@ class FirestoreSync(context: Context) {
         if (!isAvailable) {
             return Result.failure(IllegalStateException(NOT_CONFIGURED_REASON))
         }
-        val stamped = prefs.copy(updatedAtMs = System.currentTimeMillis())
-        return runCatching {
+        // Never stamp older than the copy being pushed: with a device
+        // clock behind the site's, stamping "now" could land below the
+        // cloud copy sync() just compared against, and the next sync
+        // would pull the cloud copy back over this push.
+        val stamped = prefs.copy(
+            updatedAtMs = maxOf(System.currentTimeMillis(), prefs.updatedAtMs),
+        )
+        val result = runCatching {
             // Firestore's set() takes Map<String, Object>: values must be
             // non-null Any, so null extras are skipped (merge keeps any
             // existing cloud value for those keys).
@@ -149,6 +160,8 @@ class FirestoreSync(context: Context) {
             } ?: throw IllegalStateException("Preferences sync timed out.")
             stamped
         }
+        result.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+        return result
     }
 
     /**

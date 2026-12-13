@@ -76,6 +76,17 @@
     <string name="call_use_ptt">চেপে ধরে বলুন</string>
     <string name="ptt_hint">চেপে ধরে বাংলায় বলুন</string>
     <string name="ptt_listening">শুনছি, বলতে থাকুন…</string>
+    <string name="call_speaker">স্পিকার</string>
+    <string name="call_speaker_on">স্পিকার চালু আছে — বন্ধ করতে ট্যাপ করুন</string>
+    <string name="call_speaker_off">স্পিকার বন্ধ আছে — চালু করতে ট্যাপ করুন</string>
+    <string name="call_muted_status">মিউট করা আছে</string>
+    <string name="call_tap_to_talk">ট্যাপ করে বলুন</string>
+    <string name="call_tap_done">বলা শেষ — ট্যাপ করুন</string>
+    <string name="call_tap_interrupt">থামিয়ে বলুন</string>
+    <string name="call_idle_status">কথা বলতে ট্যাপ করুন</string>
+    <string name="call_error_status">সমস্যা হয়েছে — ট্যাপ করে আবার বলুন</string>
+    <string name="call_minimize">ছোট করুন</string>
+    <string name="call_open_panel">লাইভ কল চলছে — কল স্ক্রিন খুলুন</string>
     <string name="mic_permission_needed">কথা বলতে মাইক্রোফোনের অনুমতি লাগবে।</string>
     <string name="mic_permission_denied">মাইক্রোফোনের অনুমতি দেওয়া হয়নি — সেটিংস থেকে অনুমতি দিন।</string>
 

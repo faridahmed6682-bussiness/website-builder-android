@@ -1,0 +1,1368 @@
+package com.farid.websitebuilder.ui
+
+import android.app.AlertDialog
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
+import android.text.Editable
+import android.text.InputType
+import android.text.TextUtils
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import com.farid.websitebuilder.chat.SessionStore
+import com.farid.websitebuilder.core.Json
+import com.farid.websitebuilder.core.Prefs
+import com.farid.websitebuilder.core.Session
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
+/**
+ * Rich drawer side menu (programmatic Views, no layout XML, no new
+ * dependency — same style as connectors/ConnectorsUi.kt).
+ *
+ * Layout, top to bottom:
+ *  - brand header (ওয়েবসাইট বিল্ডার) + search field. Search filters the
+ *    spaces list and the side-chat list live (title / preview / space
+ *    name / description, case-insensitive).
+ *  - Connectors row → [SideMenuCallbacks.onOpenConnectors] (the host
+ *    selects its connectors tab).
+ *  - স্পেস / প্রজেক্ট (Spaces/Projects): persisted locally by
+ *    [SpaceStore] (SharedPreferences + JSON via core/Json). Tap selects
+ *    a space (persisted) and filters the chat list to chats whose
+ *    `Session.projectId` equals the space id; "সব চ্যাট" clears the
+ *    filter. Long-press: open / rename / delete. "নতুন স্পেস তৈরি
+ *    করুন" opens a Bengali create dialog (name + optional description,
+ *    blank/duplicate names refused inline).
+ *  - চ্যানেল (Channels): a WhatsApp row showing the honest connection
+ *    state from [whatsAppStatusProvider] / [SideMenuView.setWhatsAppStatus].
+ *    Default is NOT_CONNECTED — there is no WhatsApp integration in the
+ *    app yet, so nothing here pretends otherwise. Tap →
+ *    [SideMenuCallbacks.onWhatsApp]; without a hook it explains the
+ *    not-connected state in a dialog.
+ *  - সাইড চ্যাট (Side chats): sessions from [SessionStore.listSessions]
+ *    (or [sessionsProvider] when the host merges its own UI cache),
+ *    newest first, running chats marked, current chat highlighted
+ *    ([currentSessionIdProvider], default `Prefs.activeSessionId`).
+ *    Long-press deletes only when the host supplies
+ *    [SideMenuCallbacks.onDeleteChat]. "নতুন চ্যাট শুরু করুন" row below.
+ *  - Bottom bar, always visible: settings gear (left) +
+ *    new-chat compose pill (right). New chat receives the selected
+ *    space (or null) so the host can create the session inside it.
+ *
+ * 360px-safe: designed for the existing 280dp drawer panel; every row
+ * is one ellipsised title + one ellipsised subtitle, touch targets
+ * ≥48dp, the middle sections scroll while search and the bottom bar
+ * stay pinned.
+ *
+ * Host wiring (coordinator — MainActivity is not edited by this file):
+ * ```
+ * private lateinit var sideMenu: SideMenuView
+ * // in onCreate, AFTER setupDrawer() (install replaces the panel's
+ * // old children: btnNewChat / rvSessions / tvDrawerEmpty / footer):
+ * sideMenu = SideMenu.installInto(
+ *     findViewById(R.id.drawerPanel),
+ *     SideMenuCallbacks(
+ *         onOpenConnectors = {
+ *             drawer.closeDrawer(Gravity.START)
+ *             tabLayout.getTabAt(TAB_CONNECTORS)?.select()
+ *         },
+ *         onOpenSpace = { space -> /* optional: toast / filter already done */ },
+ *         onSpaceCreated = { space -> /* optional */ },
+ *         onWhatsApp = { /* open channel setup when it exists */ },
+ *         onOpenChat = { session ->
+ *             selectSession(session.id, closeDrawer = true)
+ *             tabLayout.getTabAt(TAB_CHAT)?.select()
+ *         },
+ *         onNewChat = { space -> newSession() /* space?.id -> projectId */ },
+ *         onSettings = { tabLayout.getTabAt(TAB_KEYS)?.select() },
+ *         onDeleteChat = { session -> /* delete + return true */ },
+ *     ),
+ * )
+ * ```
+ * Required host adjustments when installing (old drawer ids are gone):
+ *  - `refreshDrawerEmpty()` must become a no-op (it lookups
+ *    R.id.tvDrawerEmpty, which no longer exists after install);
+ *    btnNewChat / rvSessions wiring in setupDrawer() is dead but
+ *    harmless as long as it runs before install.
+ *  - Empty chats created only in the host UI cache are not in
+ *    SessionStore yet, so pass `sessionsProvider` merging the host
+ *    list with SessionStore.listSessions() (distinctBy id) if those
+ *    must show immediately; otherwise they appear after the first turn.
+ *  - For a new chat inside a space, create the session with
+ *    `SessionStore.createSession(projectId = space?.id)` (or stamp
+ *    projectId on upsert) so the space filter/count can see it.
+ *
+ * Then call `sideMenu.refresh()` when sessions change (drawer open,
+ * sessions-changed broadcast, after new/delete) and
+ * `sideMenu.setCurrentSessionId(currentSessionId)` after selection
+ * changes made outside the menu. Pass an Activity context: the create /
+ * rename / confirm dialogs need one.
+ */
+
+/** One locally persisted space/project shown in the side menu. */
+data class SideMenuSpace(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val updatedAtMs: Long = System.currentTimeMillis(),
+)
+
+/** Honest WhatsApp channel state; the app has no integration yet. */
+enum class WhatsAppStatus {
+    NOT_CONNECTED,
+    CONNECTING,
+    CONNECTED,
+    UNAVAILABLE,
+}
+
+/**
+ * Host hooks. Every hook is nullable: an unwired row says so honestly
+ * (toast/dialog) instead of silently doing nothing or faking success.
+ */
+data class SideMenuCallbacks(
+    /** Open the connectors tab. */
+    val onOpenConnectors: (() -> Unit)? = null,
+    /** A space row was tapped (selection + chat filter already applied). */
+    val onOpenSpace: ((SideMenuSpace) -> Unit)? = null,
+    /** A space was just created via the dialog (already persisted+selected). */
+    val onSpaceCreated: ((SideMenuSpace) -> Unit)? = null,
+    /** A space was deleted (its chats are NOT deleted). */
+    val onSpaceDeleted: ((SideMenuSpace) -> Unit)? = null,
+    /** WhatsApp row tapped (open channel setup / status screen). */
+    val onWhatsApp: (() -> Unit)? = null,
+    /** A side-chat row was tapped. */
+    val onOpenChat: ((Session) -> Unit)? = null,
+    /** New chat requested; argument is the selected space, if any. */
+    val onNewChat: ((SideMenuSpace?) -> Unit)? = null,
+    /** Settings gear tapped. */
+    val onSettings: (() -> Unit)? = null,
+    /**
+     * Delete a chat (host owns SessionStore + its UI cache). Return
+     * true when deleted so the menu refreshes. Null = no delete
+     * affordance on long-press.
+     */
+    val onDeleteChat: ((Session) -> Boolean)? = null,
+)
+
+/**
+ * Spaces persistence: one JSON array + selected id in SharedPreferences
+ * (`side_menu` file), serialised with the pure core [Json] so the codec
+ * is JVM-testable. Holds names/descriptions only — never secrets.
+ * A corrupt value reads as an empty list; the menu must always open.
+ */
+class SpaceStore(context: Context) {
+
+    private val prefs = context.applicationContext
+        .getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
+    private val lock = Any()
+
+    /** All spaces, most recently updated first. */
+    fun listSpaces(): List<SideMenuSpace> = synchronized(lock) {
+        decodeSpaces(prefs.getString(KEY_SPACES, null))
+            .sortedByDescending { it.updatedAtMs }
+    }
+
+    fun getSpace(spaceId: String): SideMenuSpace? =
+        listSpaces().firstOrNull { it.id == spaceId }
+
+    /**
+     * Create + persist a space and select it. Returns null (nothing
+     * written) for a blank name or a case-insensitive duplicate name.
+     */
+    fun createSpace(name: String, description: String = ""): SideMenuSpace? =
+        synchronized(lock) {
+            val cleanName = name.trim().take(MAX_NAME_CHARS)
+            if (cleanName.isBlank()) return null
+            val existing = decodeSpaces(prefs.getString(KEY_SPACES, null))
+            if (existing.any { it.name.equals(cleanName, ignoreCase = true) }) {
+                return null
+            }
+            val now = System.currentTimeMillis()
+            val space = SideMenuSpace(
+                id = "space-" + UUID.randomUUID().toString(),
+                name = cleanName,
+                description = description.trim().take(MAX_DESCRIPTION_CHARS),
+                createdAtMs = now,
+                updatedAtMs = now,
+            )
+            writeSpaces(existing + space)
+            prefs.edit().putString(KEY_SELECTED_SPACE, space.id).apply()
+            space
+        }
+
+    /** Rename (and optionally re-describe). Null on blank/duplicate/missing. */
+    fun renameSpace(
+        spaceId: String,
+        name: String,
+        description: String? = null,
+    ): SideMenuSpace? = synchronized(lock) {
+        val cleanName = name.trim().take(MAX_NAME_CHARS)
+        if (cleanName.isBlank()) return null
+        val existing = decodeSpaces(prefs.getString(KEY_SPACES, null))
+        if (existing.any {
+                it.id != spaceId && it.name.equals(cleanName, ignoreCase = true)
+            }
+        ) {
+            return null
+        }
+        val current = existing.firstOrNull { it.id == spaceId } ?: return null
+        val updated = current.copy(
+            name = cleanName,
+            description = description?.trim()?.take(MAX_DESCRIPTION_CHARS)
+                ?: current.description,
+            updatedAtMs = System.currentTimeMillis(),
+        )
+        writeSpaces(existing.map { if (it.id == spaceId) updated else it })
+        updated
+    }
+
+    /** Delete the space row only; chats keep their projectId. */
+    fun deleteSpace(spaceId: String): Boolean = synchronized(lock) {
+        val existing = decodeSpaces(prefs.getString(KEY_SPACES, null))
+        if (existing.none { it.id == spaceId }) return false
+        writeSpaces(existing.filterNot { it.id == spaceId })
+        if (selectedSpaceId() == spaceId) {
+            prefs.edit().remove(KEY_SELECTED_SPACE).apply()
+        }
+        true
+    }
+
+    /** Selected space id, or null for "all chats". Stale ids read as null. */
+    fun selectedSpaceId(): String? {
+        val id = prefs.getString(KEY_SELECTED_SPACE, null)
+            ?.takeIf { it.isNotBlank() } ?: return null
+        return id.takeIf { candidate ->
+            decodeSpaces(prefs.getString(KEY_SPACES, null))
+                .any { it.id == candidate }
+        }
+    }
+
+    fun selectedSpace(): SideMenuSpace? =
+        selectedSpaceId()?.let { getSpace(it) }
+
+    /** Persist the selection; null clears it ("সব চ্যাট"). */
+    fun selectSpace(spaceId: String?) {
+        val editor = prefs.edit()
+        if (spaceId.isNullOrBlank()) {
+            editor.remove(KEY_SELECTED_SPACE)
+        } else {
+            editor.putString(KEY_SELECTED_SPACE, spaceId)
+        }
+        editor.apply()
+    }
+
+    private fun writeSpaces(spaces: List<SideMenuSpace>) {
+        prefs.edit().putString(KEY_SPACES, encodeSpaces(spaces)).apply()
+    }
+
+    companion object {
+        private const val PREFS_FILE = "side_menu"
+        private const val KEY_SPACES = "spaces_json"
+        private const val KEY_SELECTED_SPACE = "selected_space_id"
+        const val MAX_NAME_CHARS = 60
+        const val MAX_DESCRIPTION_CHARS = 140
+    }
+}
+
+/** Pure codec (core/Json only) so it runs in JVM unit tests. */
+internal fun encodeSpaces(spaces: List<SideMenuSpace>): String =
+    Json.stringify(
+        spaces.map { space ->
+            linkedMapOf<String, Any?>(
+                "id" to space.id,
+                "name" to space.name,
+                "description" to space.description,
+                "createdAtMs" to space.createdAtMs,
+                "updatedAtMs" to space.updatedAtMs,
+            )
+        }
+    )
+
+internal fun decodeSpaces(json: String?): List<SideMenuSpace> {
+    val array = Json.parseOrNull(json)?.asArray() ?: return emptyList()
+    return array.items.mapNotNull { item ->
+        val id = item.optString("id").takeIf { it.isNotBlank() }
+            ?: return@mapNotNull null
+        val name = item.optString("name").takeIf { it.isNotBlank() }
+            ?: return@mapNotNull null
+        SideMenuSpace(
+            id = id,
+            name = name,
+            description = item.optString("description"),
+            createdAtMs = item.optLong("createdAtMs"),
+            updatedAtMs = item.optLong("updatedAtMs"),
+        )
+    }.distinctBy { it.id }
+}
+
+/** Entry points for the host activity. */
+object SideMenu {
+
+    fun create(
+        context: Context,
+        callbacks: SideMenuCallbacks = SideMenuCallbacks(),
+        sessionStore: SessionStore = SessionStore(context),
+        spaceStore: SpaceStore = SpaceStore(context),
+        sessionsProvider: (() -> List<Session>)? = null,
+        currentSessionIdProvider: (() -> String?)? = null,
+        whatsAppStatusProvider: (() -> WhatsAppStatus)? = null,
+    ): SideMenuView = SideMenuView(
+        context = context,
+        callbacks = callbacks,
+        sessionStore = sessionStore,
+        spaceStore = spaceStore,
+        sessionsProvider = sessionsProvider,
+        currentSessionIdProvider = currentSessionIdProvider,
+        whatsAppStatusProvider = whatsAppStatusProvider,
+    )
+
+    /**
+     * Replace [drawerPanel]'s children with the side menu (the panel
+     * keeps its own width/gravity/background from the layout; its
+     * padding is zeroed because the menu pads itself). Call AFTER any
+     * host code that looks up the panel's old child ids.
+     */
+    fun installInto(
+        drawerPanel: ViewGroup,
+        callbacks: SideMenuCallbacks = SideMenuCallbacks(),
+        sessionStore: SessionStore = SessionStore(drawerPanel.context),
+        spaceStore: SpaceStore = SpaceStore(drawerPanel.context),
+        sessionsProvider: (() -> List<Session>)? = null,
+        currentSessionIdProvider: (() -> String?)? = null,
+        whatsAppStatusProvider: (() -> WhatsAppStatus)? = null,
+    ): SideMenuView {
+        val menu = create(
+            context = drawerPanel.context,
+            callbacks = callbacks,
+            sessionStore = sessionStore,
+            spaceStore = spaceStore,
+            sessionsProvider = sessionsProvider,
+            currentSessionIdProvider = currentSessionIdProvider,
+            whatsAppStatusProvider = whatsAppStatusProvider,
+        )
+        drawerPanel.removeAllViews()
+        drawerPanel.setPadding(0, 0, 0, 0)
+        drawerPanel.addView(
+            menu,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        return menu
+    }
+}
+
+/**
+ * The side-menu view itself. Construct via [SideMenu.create] /
+ * [SideMenu.installInto]. Call [refresh] whenever sessions, spaces or
+ * the WhatsApp state may have changed outside the menu.
+ */
+class SideMenuView(
+    context: Context,
+    private val callbacks: SideMenuCallbacks = SideMenuCallbacks(),
+    private val sessionStore: SessionStore = SessionStore(context),
+    private val spaceStore: SpaceStore = SpaceStore(context),
+    private val sessionsProvider: (() -> List<Session>)? = null,
+    private val currentSessionIdProvider: (() -> String?)? = null,
+    private val whatsAppStatusProvider: (() -> WhatsAppStatus)? = null,
+) : LinearLayout(context) {
+
+    private var query: String = ""
+    private var spaces: List<SideMenuSpace> = emptyList()
+    private var sessions: List<Session> = emptyList()
+    private var sessionsLoadFailed: Boolean = false
+    private var currentSessionIdOverride: String? = null
+    private var whatsAppStatusOverride: WhatsAppStatus? = null
+    private var whatsAppDetail: String = ""
+
+    private val searchInput: EditText
+    private val clearSearchButton: TextView
+    private val scrollContent: LinearLayout
+
+    init {
+        orientation = VERTICAL
+        setBackgroundColor(COLOR_SURFACE)
+
+        // ---- Brand header ---------------------------------------------
+        val header = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPaddingRelative(dp(14), dp(14), dp(14), dp(4))
+        }
+        header.addView(
+            tileView(
+                glyph = "</>",
+                glyphSizeSp = 13f,
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.TL_BR,
+                    intArrayOf(COLOR_PRIMARY_CONTAINER, COLOR_TERTIARY_CONTAINER),
+                ).apply { cornerRadius = dp(11).toFloat() },
+                glyphColor = COLOR_ON_PRIMARY_CONTAINER,
+                sizeDp = 40,
+            )
+        )
+        val brandText = LinearLayout(context).apply {
+            orientation = VERTICAL
+        }
+        brandText.addView(
+            label("ওয়েবসাইট বিল্ডার", 17f, COLOR_TEXT_PRIMARY, bold = true)
+        )
+        brandText.addView(
+            label(
+                "বাংলায় বলুন, সাইট তৈরি হয়ে যাবে",
+                11f,
+                COLOR_TEXT_SECONDARY,
+            )
+        )
+        header.addView(
+            brandText,
+            LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(dp(10), 0, 0, 0)
+            },
+        )
+        addView(header, matchWrap())
+
+        // ---- Search ----------------------------------------------------
+        val searchRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(COLOR_SURFACE_CONTAINER, radiusDp = 12)
+            setPaddingRelative(dp(12), 0, dp(4), 0)
+            minimumHeight = dp(46)
+        }
+        searchRow.addView(
+            label("⌕", 18f, COLOR_TEXT_HINT).apply {
+                contentDescription = null
+            }
+        )
+        searchInput = EditText(context).apply {
+            hint = "চ্যাট ও স্পেস খুঁজুন…"
+            setHintTextColor(COLOR_TEXT_HINT)
+            setTextColor(COLOR_TEXT_PRIMARY)
+            textSize = 14f
+            background = null
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setPaddingRelative(dp(8), dp(10), dp(4), dp(10))
+            contentDescription = "চ্যাট ও স্পেস খুঁজুন"
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(
+                    s: CharSequence?, start: Int, count: Int, after: Int,
+                ) = Unit
+
+                override fun onTextChanged(
+                    s: CharSequence?, start: Int, before: Int, count: Int,
+                ) = Unit
+
+                override fun afterTextChanged(s: Editable?) {
+                    query = s?.toString()?.trim()?.lowercase(Locale.ROOT)
+                        .orEmpty()
+                    clearSearchButton.visibility =
+                        if (query.isEmpty()) GONE else VISIBLE
+                    renderSections()
+                }
+            })
+        }
+        searchRow.addView(
+            searchInput,
+            LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
+        )
+        clearSearchButton = label("✕", 15f, COLOR_TEXT_SECONDARY).apply {
+            gravity = Gravity.CENTER
+            visibility = GONE
+            contentDescription = "খোঁজা মুছুন"
+            background = pressedBackground(radiusDp = 20)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { clearSearch() }
+        }
+        searchRow.addView(
+            clearSearchButton,
+            LayoutParams(dp(40), dp(40)),
+        )
+        addView(
+            searchRow,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+                .apply { setMargins(dp(12), dp(10), dp(12), dp(6)) },
+        )
+
+        // ---- Connectors row (pinned under search) ----------------------
+        addView(
+            actionRow(
+                glyph = "🔌",
+                glyphBackground = rounded(COLOR_PRIMARY_CONTAINER, 10),
+                title = "কানেক্টর",
+                subtitle = "GitHub, Gmail, Drive ও আরো সার্ভিস যুক্ত করুন",
+                trailing = "›",
+                selected = false,
+            ) {
+                val hook = callbacks.onOpenConnectors
+                if (hook != null) {
+                    hook()
+                } else {
+                    toast("কানেক্টর পেজ এখনো এই মেনুর সঙ্গে যুক্ত হয়নি।")
+                }
+            },
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+                .apply { setMargins(dp(8), dp(2), dp(8), dp(2)) },
+        )
+
+        // ---- Scrolling sections ----------------------------------------
+        scrollContent = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPaddingRelative(dp(8), dp(4), dp(8), dp(12))
+        }
+        val scroll = ScrollView(context).apply {
+            isFillViewport = true
+            addView(
+                scrollContent,
+                LayoutParams(
+                    LayoutParams.MATCH_PARENT,
+                    LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        addView(scroll, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // ---- Bottom bar: settings + compose ----------------------------
+        addView(
+            View(context).apply { setBackgroundColor(COLOR_DIVIDER) },
+            LayoutParams(LayoutParams.MATCH_PARENT, dp(1)),
+        )
+        val bottomBar = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPaddingRelative(dp(10), dp(8), dp(10), dp(10))
+        }
+        val settingsRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = pressedBackground(radiusDp = 12)
+            isClickable = true
+            isFocusable = true
+            contentDescription = "সেটিংস"
+            minimumHeight = dp(48)
+            setPaddingRelative(dp(10), 0, dp(10), 0)
+            setOnClickListener {
+                val hook = callbacks.onSettings
+                if (hook != null) {
+                    hook()
+                } else {
+                    toast("সেটিংস পেজ এখনো এই মেনুর সঙ্গে যুক্ত হয়নি।")
+                }
+            }
+        }
+        settingsRow.addView(label("⚙", 19f, COLOR_TEXT_SECONDARY))
+        settingsRow.addView(
+            label("সেটিংস", 14f, COLOR_TEXT_PRIMARY).apply {
+                setPaddingRelative(dp(8), 0, 0, 0)
+            }
+        )
+        bottomBar.addView(
+            settingsRow,
+            LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
+        )
+        val compose = label("✎  নতুন চ্যাট", 14f, COLOR_ON_PRIMARY, bold = true)
+            .apply {
+                gravity = Gravity.CENTER
+                background = StateListDrawable().apply {
+                    addState(
+                        intArrayOf(android.R.attr.state_pressed),
+                        rounded(COLOR_PRIMARY_PRESSED, radiusDp = 24),
+                    )
+                    addState(
+                        intArrayOf(),
+                        rounded(COLOR_PRIMARY, radiusDp = 24),
+                    )
+                }
+                isClickable = true
+                isFocusable = true
+                contentDescription = "নতুন চ্যাট শুরু করুন"
+                minimumHeight = dp(48)
+                setPaddingRelative(dp(16), 0, dp(16), 0)
+                setOnClickListener { requestNewChat() }
+            }
+        bottomBar.addView(
+            compose,
+            LayoutParams(LayoutParams.WRAP_CONTENT, dp(48)).apply {
+                setMargins(dp(8), 0, 0, 0)
+            },
+        )
+        addView(bottomBar, matchWrap())
+
+        refresh()
+    }
+
+    // ------------------------------------------------------------ public
+
+    /** Re-read spaces + sessions + WhatsApp state and re-render. */
+    fun refresh() {
+        spaces = runCatching { spaceStore.listSpaces() }
+            .getOrDefault(emptyList())
+        val loaded = runCatching {
+            (sessionsProvider?.invoke() ?: sessionStore.listSessions())
+                .sortedByDescending { it.updatedAtMs }
+        }
+        sessionsLoadFailed = loaded.isFailure
+        sessions = loaded.getOrDefault(emptyList())
+        renderSections()
+    }
+
+    /** Highlight a chat selected outside the menu (null = provider). */
+    fun setCurrentSessionId(sessionId: String?) {
+        currentSessionIdOverride = sessionId
+        renderSections()
+    }
+
+    /** Override the WhatsApp state (e.g. after a pairing attempt). */
+    fun setWhatsAppStatus(status: WhatsAppStatus, detail: String = "") {
+        whatsAppStatusOverride = status
+        whatsAppDetail = detail.trim()
+        renderSections()
+    }
+
+    /** Currently selected space, or null for "all chats". */
+    fun selectedSpace(): SideMenuSpace? =
+        spaces.firstOrNull { it.id == spaceStore.selectedSpaceId() }
+
+    fun clearSearch() {
+        if (searchInput.text.isNotEmpty()) searchInput.text.clear()
+        query = ""
+        clearSearchButton.visibility = GONE
+        renderSections()
+    }
+
+    /** Open the Bengali create-space dialog (also used by the row). */
+    fun showCreateSpaceDialog() {
+        showSpaceDialog(existing = null)
+    }
+
+    // ------------------------------------------------------------ render
+
+    private fun renderSections() {
+        scrollContent.removeAllViews()
+        val selectedSpaceId = spaceStore.selectedSpaceId()
+        val visibleSpaces = spaces.filter { space ->
+            query.isEmpty() ||
+                space.name.lowercase(Locale.ROOT).contains(query) ||
+                space.description.lowercase(Locale.ROOT).contains(query)
+        }
+        val spaceSessions = if (selectedSpaceId == null) {
+            sessions
+        } else {
+            sessions.filter { it.projectId == selectedSpaceId }
+        }
+        val visibleSessions = spaceSessions.filter { session ->
+            query.isEmpty() ||
+                session.title.lowercase(Locale.ROOT).contains(query) ||
+                session.lastMessagePreview.lowercase(Locale.ROOT)
+                    .contains(query)
+        }
+
+        renderSpaces(visibleSpaces, selectedSpaceId)
+        renderChannels()
+        renderChats(visibleSessions, selectedSpaceId)
+
+        if (query.isNotEmpty() && visibleSpaces.isEmpty() &&
+            visibleSessions.isEmpty()
+        ) {
+            scrollContent.addView(
+                hintLabel("“$query” দিয়ে কিছু পাওয়া যায়নি।"),
+                sectionParams(topDp = 10),
+            )
+        }
+    }
+
+    private fun renderSpaces(
+        visibleSpaces: List<SideMenuSpace>,
+        selectedSpaceId: String?,
+    ) {
+        scrollContent.addView(
+            sectionHeader(
+                title = "স্পেস / প্রজেক্ট",
+                trailing = if (spaces.isEmpty()) {
+                    null
+                } else {
+                    bnNumber(spaces.size) + "টি"
+                },
+            ),
+            sectionParams(topDp = 8),
+        )
+        if (visibleSpaces.isEmpty() && query.isEmpty()) {
+            scrollContent.addView(
+                hintLabel(
+                    "এখনো কোনো স্পেস নেই। কাজ অনুযায়ী চ্যাট গুছিয়ে রাখতে " +
+                        "একটি স্পেস তৈরি করুন।"
+                ),
+                sectionParams(topDp = 2),
+            )
+        }
+        for (space in visibleSpaces) {
+            val chatCount = sessions.count { it.projectId == space.id }
+            val subtitle = when {
+                space.description.isNotBlank() -> space.description
+                chatCount > 0 -> bnNumber(chatCount) + "টি চ্যাট"
+                else -> "এখনো কোনো চ্যাট নেই"
+            }
+            val row = actionRow(
+                glyph = spaceInitial(space.name),
+                glyphBackground = rounded(spaceColor(space.id), 10),
+                glyphColor = COLOR_ON_TILE,
+                title = space.name,
+                subtitle = subtitle,
+                trailing = if (space.id == selectedSpaceId) "✓" else null,
+                selected = space.id == selectedSpaceId,
+            ) {
+                spaceStore.selectSpace(space.id)
+                renderSections()
+                callbacks.onOpenSpace?.invoke(space)
+            }
+            row.setOnLongClickListener {
+                showSpaceOptions(space)
+                true
+            }
+            scrollContent.addView(row, rowParams())
+        }
+        if (query.isEmpty()) {
+            scrollContent.addView(
+                actionRow(
+                    glyph = "＋",
+                    glyphBackground = rounded(
+                        COLOR_SURFACE_CONTAINER_HIGH, 10,
+                    ),
+                    glyphColor = COLOR_PRIMARY,
+                    title = "নতুন স্পেস তৈরি করুন",
+                    subtitle = "প্রজেক্ট অনুযায়ী চ্যাট আলাদা রাখুন",
+                    trailing = null,
+                    selected = false,
+                    titleColor = COLOR_PRIMARY,
+                ) { showCreateSpaceDialog() },
+                rowParams(),
+            )
+        }
+    }
+
+    private fun renderChannels() {
+        if (query.isNotEmpty() &&
+            listOf("whatsapp", "চ্যানেল", "হোয়াটসঅ্যাপ")
+                .none { it.contains(query) }
+        ) {
+            return
+        }
+        scrollContent.addView(
+            sectionHeader(title = "চ্যানেল", trailing = null),
+            sectionParams(topDp = 16),
+        )
+        val status = whatsAppStatusOverride
+            ?: runCatching { whatsAppStatusProvider?.invoke() }.getOrNull()
+            ?: WhatsAppStatus.NOT_CONNECTED
+        val subtitle = when {
+            whatsAppDetail.isNotBlank() -> whatsAppDetail
+            status == WhatsAppStatus.CONNECTED ->
+                "সংযুক্ত আছে — WhatsApp থেকে বার্তা আসবে"
+            status == WhatsAppStatus.CONNECTING -> "সংযোগ হচ্ছে…"
+            status == WhatsAppStatus.UNAVAILABLE ->
+                "এখন ব্যবহার করা যাচ্ছে না"
+            else -> "সংযুক্ত নয় — ট্যাপ করে বিস্তারিত দেখুন"
+        }
+        val dotColor = when (status) {
+            WhatsAppStatus.CONNECTED -> COLOR_SUCCESS
+            WhatsAppStatus.CONNECTING -> COLOR_WARNING
+            WhatsAppStatus.UNAVAILABLE -> COLOR_ERROR
+            WhatsAppStatus.NOT_CONNECTED -> COLOR_TEXT_HINT
+        }
+        val row = actionRow(
+            glyph = "✆",
+            glyphBackground = rounded(COLOR_WHATSAPP_TILE, 10),
+            glyphColor = Color.WHITE,
+            title = "WhatsApp",
+            subtitle = subtitle,
+            trailing = "›",
+            selected = false,
+            statusDotColor = dotColor,
+        ) {
+            val hook = callbacks.onWhatsApp
+            if (hook != null) {
+                hook()
+            } else {
+                showWhatsAppNotConnectedDialog(status)
+            }
+        }
+        scrollContent.addView(row, rowParams())
+    }
+
+    private fun renderChats(
+        visibleSessions: List<Session>,
+        selectedSpaceId: String?,
+    ) {
+        val selectedSpace = spaces.firstOrNull { it.id == selectedSpaceId }
+        scrollContent.addView(
+            sectionHeader(
+                title = if (selectedSpace == null) {
+                    "সাইড চ্যাট"
+                } else {
+                    "সাইড চ্যাট · ${selectedSpace.name}"
+                },
+                trailing = if (selectedSpace == null) {
+                    null
+                } else {
+                    "সব চ্যাট"
+                },
+                onTrailingClick = if (selectedSpace == null) {
+                    null
+                } else {
+                    {
+                        spaceStore.selectSpace(null)
+                        renderSections()
+                    }
+                },
+            ),
+            sectionParams(topDp = 16),
+        )
+        when {
+            sessionsLoadFailed -> scrollContent.addView(
+                hintLabel("চ্যাটের তালিকা পড়া যায়নি। আবার মেনু খুলুন।"),
+                sectionParams(topDp = 2),
+            )
+            visibleSessions.isEmpty() && query.isEmpty() ->
+                scrollContent.addView(
+                    hintLabel(
+                        if (selectedSpace == null) {
+                            "এখনো কোনো চ্যাট নেই — নতুন চ্যাট শুরু করুন।"
+                        } else {
+                            "এই স্পেসে এখনো কোনো চ্যাট নেই — " +
+                                "নতুন চ্যাট শুরু করুন।"
+                        }
+                    ),
+                    sectionParams(topDp = 2),
+                )
+        }
+        val currentId = currentSessionIdOverride
+            ?: runCatching { currentSessionIdProvider?.invoke() }.getOrNull()
+            ?: runCatching { Prefs.get(context).activeSessionId }.getOrNull()
+        for (session in visibleSessions) {
+            val isCurrent = session.id == currentId
+            val subtitle = when {
+                session.isRunning -> "● কাজ চলছে…"
+                session.lastMessagePreview.isNotBlank() ->
+                    session.lastMessagePreview
+                isCurrent -> "এখন খোলা আছে"
+                session.messageCount > 0 ->
+                    bnNumber(session.messageCount) + "টি বার্তা"
+                else -> "খালি চ্যাট"
+            }
+            val row = actionRow(
+                glyph = "💬",
+                glyphBackground = rounded(COLOR_SURFACE_CONTAINER, 10),
+                title = session.title.ifBlank { "নতুন চ্যাট" },
+                subtitle = subtitle,
+                trailing = relativeTime(session.updatedAtMs),
+                trailingSizeSp = 10f,
+                selected = isCurrent,
+            ) {
+                currentSessionIdOverride = session.id
+                renderSections()
+                val hook = callbacks.onOpenChat
+                if (hook != null) {
+                    hook(session)
+                } else {
+                    toast("চ্যাট খোলার সংযোগ এখনো এই মেনুতে যুক্ত হয়নি।")
+                }
+            }
+            if (callbacks.onDeleteChat != null) {
+                row.setOnLongClickListener {
+                    confirmDeleteChat(session)
+                    true
+                }
+            }
+            scrollContent.addView(row, rowParams())
+        }
+        if (query.isEmpty()) {
+            scrollContent.addView(
+                actionRow(
+                    glyph = "＋",
+                    glyphBackground = rounded(
+                        COLOR_SURFACE_CONTAINER_HIGH, 10,
+                    ),
+                    glyphColor = COLOR_PRIMARY,
+                    title = "নতুন চ্যাট শুরু করুন",
+                    subtitle = if (selectedSpace == null) {
+                        "নতুন ওয়েবসাইট বা কাজ শুরু করুন"
+                    } else {
+                        "“${selectedSpace.name}” স্পেসে নতুন চ্যাট"
+                    },
+                    trailing = null,
+                    selected = false,
+                    titleColor = COLOR_PRIMARY,
+                ) { requestNewChat() },
+                rowParams(),
+            )
+        }
+    }
+
+    // ------------------------------------------------------------ actions
+
+    private fun requestNewChat() {
+        val hook = callbacks.onNewChat
+        if (hook != null) {
+            hook(selectedSpace())
+        } else {
+            toast("নতুন চ্যাটের সংযোগ এখনো এই মেনুতে যুক্ত হয়নি।")
+        }
+    }
+
+    private fun showWhatsAppNotConnectedDialog(status: WhatsAppStatus) {
+        val message = when (status) {
+            WhatsAppStatus.CONNECTED ->
+                "WhatsApp সংযুক্ত আছে।"
+            WhatsAppStatus.CONNECTING ->
+                "WhatsApp সংযোগের চেষ্টা চলছে। একটু অপেক্ষা করুন।"
+            WhatsAppStatus.UNAVAILABLE ->
+                "WhatsApp চ্যানেল এখন ব্যবহার করা যাচ্ছে না।"
+            WhatsAppStatus.NOT_CONNECTED ->
+                "WhatsApp এখনো এই অ্যাপের সঙ্গে সংযুক্ত নয়। " +
+                    "সংযোগের সুবিধা এলে এখান থেকেই যুক্ত করা যাবে — " +
+                    "ততদিন কোনো বার্তা WhatsApp দিয়ে আসবে না।"
+        }
+        AlertDialog.Builder(context)
+            .setTitle("WhatsApp চ্যানেল")
+            .setMessage(message)
+            .setPositiveButton("ঠিক আছে", null)
+            .show()
+    }
+
+    private fun showSpaceOptions(space: SideMenuSpace) {
+        val options = arrayOf("খুলুন", "নাম বদলান", "স্পেস মুছুন")
+        AlertDialog.Builder(context)
+            .setTitle(space.name)
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> {
+                        spaceStore.selectSpace(space.id)
+                        renderSections()
+                        callbacks.onOpenSpace?.invoke(space)
+                    }
+                    1 -> showSpaceDialog(existing = space)
+                    2 -> confirmDeleteSpace(space)
+                }
+            }
+            .show()
+    }
+
+    private fun confirmDeleteSpace(space: SideMenuSpace) {
+        AlertDialog.Builder(context)
+            .setTitle("স্পেস মুছবেন?")
+            .setMessage(
+                "“${space.name}” স্পেসটি মুছে যাবে। " +
+                    "এর চ্যাটগুলো মুছবে না — সেগুলো সব চ্যাটের তালিকায় থাকবে।"
+            )
+            .setNegativeButton("বাতিল", null)
+            .setPositiveButton("মুছুন") { _, _ ->
+                if (spaceStore.deleteSpace(space.id)) {
+                    toast("স্পেস মুছে ফেলা হয়েছে।")
+                    refresh()
+                    callbacks.onSpaceDeleted?.invoke(space)
+                } else {
+                    toast("স্পেস মোছা যায়নি।")
+                }
+            }
+            .show()
+    }
+
+    private fun confirmDeleteChat(session: Session) {
+        val title = session.title.ifBlank { "নতুন চ্যাট" }
+        AlertDialog.Builder(context)
+            .setTitle("চ্যাট মুছবেন?")
+            .setMessage("“$title” চ্যাটটি মুছে যাবে।")
+            .setNegativeButton("বাতিল", null)
+            .setPositiveButton("মুছুন") { _, _ ->
+                val deleted = runCatching {
+                    callbacks.onDeleteChat?.invoke(session) == true
+                }.getOrDefault(false)
+                if (deleted) {
+                    toast("চ্যাট মুছে ফেলা হয়েছে।")
+                    refresh()
+                } else {
+                    toast("চ্যাট মোছা যায়নি।")
+                }
+            }
+            .show()
+    }
+
+    /** Create (existing == null) or rename a space, Bengali dialog. */
+    private fun showSpaceDialog(existing: SideMenuSpace?) {
+        val form = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPaddingRelative(dp(20), dp(8), dp(20), dp(4))
+        }
+        val nameInput = EditText(context).apply {
+            hint = "স্পেসের নাম (যেমন: আমার দোকান)"
+            setText(existing?.name.orEmpty())
+            setSelection(text.length)
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        }
+        val descriptionInput = EditText(context).apply {
+            hint = "ছোট বিবরণ (ঐচ্ছিক)"
+            setText(existing?.description.orEmpty())
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        }
+        val errorLabel = label("", 12f, COLOR_ERROR).apply {
+            visibility = GONE
+            setPaddingRelative(0, dp(6), 0, 0)
+        }
+        form.addView(nameInput, matchWrap())
+        form.addView(
+            descriptionInput,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+                .apply { setMargins(0, dp(10), 0, 0) },
+        )
+        form.addView(errorLabel, matchWrap())
+
+        val dialog = AlertDialog.Builder(context)
+            .setTitle(
+                if (existing == null) {
+                    "নতুন স্পেস তৈরি করুন"
+                } else {
+                    "স্পেসের নাম বদলান"
+                }
+            )
+            .setMessage(
+                "স্পেস দিয়ে প্রজেক্ট অনুযায়ী চ্যাট গুছিয়ে রাখা যায়।"
+            )
+            .setView(form)
+            .setNegativeButton("বাতিল", null)
+            .setPositiveButton(
+                if (existing == null) "তৈরি করুন" else "সেভ করুন",
+                null,
+            )
+            .create()
+        dialog.setOnShowListener {
+            // Validate without dismissing on a blank/duplicate name.
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener {
+                    val name = nameInput.text.toString().trim()
+                    val description =
+                        descriptionInput.text.toString().trim()
+                    val duplicate = spaces.any {
+                        it.id != existing?.id &&
+                            it.name.equals(name, ignoreCase = true)
+                    }
+                    when {
+                        name.isBlank() -> {
+                            errorLabel.text = "স্পেসের একটা নাম দিন।"
+                            errorLabel.visibility = VISIBLE
+                        }
+                        duplicate -> {
+                            errorLabel.text =
+                                "এই নামে আগেই একটি স্পেস আছে। অন্য নাম দিন।"
+                            errorLabel.visibility = VISIBLE
+                        }
+                        existing == null -> {
+                            val created =
+                                spaceStore.createSpace(name, description)
+                            if (created == null) {
+                                errorLabel.text =
+                                    "স্পেস তৈরি করা যায়নি। আবার চেষ্টা করুন।"
+                                errorLabel.visibility = VISIBLE
+                            } else {
+                                dialog.dismiss()
+                                toast("“${created.name}” স্পেস তৈরি হয়েছে।")
+                                refresh()
+                                callbacks.onSpaceCreated?.invoke(created)
+                            }
+                        }
+                        else -> {
+                            val renamed = spaceStore.renameSpace(
+                                existing.id, name, description,
+                            )
+                            if (renamed == null) {
+                                errorLabel.text =
+                                    "নাম বদলানো যায়নি। আবার চেষ্টা করুন।"
+                                errorLabel.visibility = VISIBLE
+                            } else {
+                                dialog.dismiss()
+                                toast("স্পেসের নাম বদলানো হয়েছে।")
+                                refresh()
+                            }
+                        }
+                    }
+                }
+        }
+        dialog.show()
+    }
+
+    // ------------------------------------------------------------ builders
+
+    private fun actionRow(
+        glyph: String,
+        glyphBackground: GradientDrawable,
+        title: String,
+        subtitle: String,
+        trailing: String?,
+        selected: Boolean,
+        glyphColor: Int = COLOR_TEXT_PRIMARY,
+        titleColor: Int = COLOR_TEXT_PRIMARY,
+        trailingSizeSp: Float = 16f,
+        statusDotColor: Int? = null,
+        onClick: () -> Unit,
+    ): LinearLayout {
+        val row = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(56)
+            setPaddingRelative(dp(8), dp(6), dp(8), dp(6))
+            background = if (selected) {
+                rounded(COLOR_SURFACE_CONTAINER_HIGH, radiusDp = 12)
+            } else {
+                pressedBackground(radiusDp = 12)
+            }
+            isClickable = true
+            isFocusable = true
+            contentDescription = "$title। $subtitle"
+            setOnClickListener { onClick() }
+        }
+        row.addView(
+            tileView(glyph, 15f, glyphBackground, glyphColor, sizeDp = 38)
+        )
+        val texts = LinearLayout(context).apply { orientation = VERTICAL }
+        texts.addView(
+            label(title, 14f, titleColor, bold = selected)
+        )
+        texts.addView(label(subtitle, 11f, COLOR_TEXT_SECONDARY))
+        row.addView(
+            texts,
+            LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(dp(10), 0, dp(6), 0)
+            },
+        )
+        if (statusDotColor != null) {
+            row.addView(
+                View(context).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(statusDotColor)
+                    }
+                },
+                LayoutParams(dp(9), dp(9)).apply {
+                    setMargins(0, 0, dp(6), 0)
+                },
+            )
+        }
+        if (trailing != null) {
+            row.addView(
+                label(
+                    trailing,
+                    trailingSizeSp,
+                    if (selected) COLOR_PRIMARY else COLOR_TEXT_HINT,
+                    bold = selected,
+                )
+            )
+        }
+        return row
+    }
+
+    private fun sectionHeader(
+        title: String,
+        trailing: String?,
+        onTrailingClick: (() -> Unit)? = null,
+    ): LinearLayout {
+        val header = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPaddingRelative(dp(8), dp(4), dp(8), dp(4))
+        }
+        header.addView(
+            label(title, 12f, COLOR_TEXT_SECONDARY, bold = true),
+            LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
+        )
+        if (trailing != null) {
+            val trailingView = label(
+                trailing,
+                11f,
+                if (onTrailingClick != null) {
+                    COLOR_PRIMARY
+                } else {
+                    COLOR_TEXT_HINT
+                },
+                bold = onTrailingClick != null,
+            ).apply {
+                if (onTrailingClick != null) {
+                    background = pressedBackground(radiusDp = 10)
+                    isClickable = true
+                    isFocusable = true
+                    contentDescription = trailing
+                    setPaddingRelative(dp(8), dp(6), dp(8), dp(6))
+                    setOnClickListener { onTrailingClick() }
+                }
+            }
+            header.addView(trailingView, wrapWrap())
+        }
+        return header
+    }
+
+    private fun hintLabel(text: String): TextView =
+        label(text, 12f, COLOR_TEXT_HINT, singleLine = false).apply {
+            setPaddingRelative(dp(8), dp(2), dp(8), dp(6))
+            setLineSpacing(dp(3).toFloat(), 1f)
+        }
+
+    private fun tileView(
+        glyph: String,
+        glyphSizeSp: Float,
+        background: GradientDrawable,
+        glyphColor: Int,
+        sizeDp: Int,
+    ): TextView = label(glyph, glyphSizeSp, glyphColor, bold = true).apply {
+        gravity = Gravity.CENTER
+        this.background = background
+        includeFontPadding = false
+        layoutParams = LayoutParams(dp(sizeDp), dp(sizeDp))
+    }
+
+    private fun label(
+        text: String,
+        sizeSp: Float,
+        color: Int,
+        bold: Boolean = false,
+        singleLine: Boolean = true,
+    ): TextView = TextView(context).apply {
+        this.text = text
+        textSize = sizeSp
+        setTextColor(color)
+        if (bold) setTypeface(typeface, Typeface.BOLD)
+        if (singleLine) {
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+        }
+    }
+
+    private fun rounded(color: Int, radiusDp: Int): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(color)
+        }
+
+    private fun pressedBackground(radiusDp: Int): StateListDrawable =
+        StateListDrawable().apply {
+            addState(
+                intArrayOf(android.R.attr.state_pressed),
+                rounded(COLOR_SURFACE_CONTAINER, radiusDp),
+            )
+            addState(intArrayOf(), rounded(Color.TRANSPARENT, radiusDp))
+        }
+
+    private fun matchWrap(): LayoutParams =
+        LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+
+    private fun wrapWrap(): LayoutParams =
+        LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+
+    private fun rowParams(): LayoutParams = matchWrap().apply {
+        setMargins(0, dp(1), 0, dp(1))
+    }
+
+    private fun sectionParams(topDp: Int): LayoutParams = matchWrap().apply {
+        setMargins(0, dp(topDp), 0, dp(2))
+    }
+
+    private fun toast(message: String) {
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
+
+    // ------------------------------------------------------------ helpers
+
+    private fun spaceInitial(name: String): String {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return "স্পে"
+        // First grapheme-ish unit: first code point, so a Bengali
+        // conjunct is not split mid-character more than necessary.
+        val end = trimmed.offsetByCodePoints(0, 1)
+        return trimmed.substring(0, end).uppercase(Locale.ROOT)
+    }
+
+    private fun spaceColor(spaceId: String): Int {
+        val palette = intArrayOf(
+            COLOR_PRIMARY_CONTAINER,
+            COLOR_TERTIARY_CONTAINER,
+            COLOR_SPACE_TILE_BLUE,
+            COLOR_SPACE_TILE_AMBER,
+            COLOR_SPACE_TILE_ROSE,
+        )
+        val index = (spaceId.hashCode() and Int.MAX_VALUE) % palette.size
+        return palette[index]
+    }
+
+    private fun relativeTime(epochMs: Long): String {
+        if (epochMs <= 0L) return ""
+        val diffMs = System.currentTimeMillis() - epochMs
+        return when {
+            diffMs < 60_000L -> "এখনই"
+            diffMs < 3_600_000L ->
+                bnNumber((diffMs / 60_000L).toInt()) + " মি. আগে"
+            diffMs < 86_400_000L ->
+                bnNumber((diffMs / 3_600_000L).toInt()) + " ঘ. আগে"
+            diffMs < 172_800_000L -> "গতকাল"
+            diffMs < 604_800_000L ->
+                bnNumber((diffMs / 86_400_000L).toInt()) + " দিন আগে"
+            else -> SimpleDateFormat("d/M/yy", Locale("bn", "BD"))
+                .format(Date(epochMs))
+        }
+    }
+
+    private fun bnNumber(value: Int): String {
+        val digits = charArrayOf('০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯')
+        return value.toString().map { ch ->
+            if (ch in '0'..'9') digits[ch - '0'] else ch
+        }.joinToString("")
+    }
+
+    private companion object {
+        // Palette mirrors res/values/colors.xml (dark-first site theme);
+        // hard-coded so this file needs no R/layout resources.
+        val COLOR_PRIMARY: Int = Color.parseColor("#818CF8")
+        val COLOR_PRIMARY_PRESSED: Int = Color.parseColor("#6366F1")
+        val COLOR_ON_PRIMARY: Int = Color.parseColor("#1E1B4B")
+        val COLOR_PRIMARY_CONTAINER: Int = Color.parseColor("#312E81")
+        val COLOR_ON_PRIMARY_CONTAINER: Int = Color.parseColor("#E0E7FF")
+        val COLOR_TERTIARY_CONTAINER: Int = Color.parseColor("#064E3B")
+        val COLOR_SURFACE: Int = Color.parseColor("#0B1120")
+        val COLOR_SURFACE_CONTAINER: Int = Color.parseColor("#0F172A")
+        val COLOR_SURFACE_CONTAINER_HIGH: Int = Color.parseColor("#1E293B")
+        val COLOR_DIVIDER: Int = Color.parseColor("#1E293B")
+        val COLOR_TEXT_PRIMARY: Int = Color.parseColor("#E2E8F0")
+        val COLOR_TEXT_SECONDARY: Int = Color.parseColor("#94A3B8")
+        val COLOR_TEXT_HINT: Int = Color.parseColor("#64748B")
+        val COLOR_SUCCESS: Int = Color.parseColor("#34D399")
+        val COLOR_WARNING: Int = Color.parseColor("#FBBF24")
+        val COLOR_ERROR: Int = Color.parseColor("#FB7185")
+        val COLOR_ON_TILE: Int = Color.parseColor("#E0E7FF")
+        val COLOR_WHATSAPP_TILE: Int = Color.parseColor("#128C4B")
+        val COLOR_SPACE_TILE_BLUE: Int = Color.parseColor("#0C4A6E")
+        val COLOR_SPACE_TILE_AMBER: Int = Color.parseColor("#713F12")
+        val COLOR_SPACE_TILE_ROSE: Int = Color.parseColor("#881337")
+    }
+}

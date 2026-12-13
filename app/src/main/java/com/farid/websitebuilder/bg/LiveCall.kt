@@ -94,6 +94,10 @@ class LiveCall(
     @Volatile private var callActive = false
     private var consecutiveErrors = 0
     private var released = false
+    /** Audio focus lost (GSM call): mic + TTS held until focus returns. */
+    private var focusSuspended = false
+    private var utteranceSeq = 0
+    private var currentUtteranceId: String? = null
 
     private val bengali: Locale = Locale.forLanguageTag("bn-BD")
 
@@ -101,6 +105,11 @@ class LiveCall(
     fun start() {
         post {
             if (released) return@post
+            // Idempotent: a second start while the loop is mid-turn would
+            // double-start the recognizer and spin on ERROR_RECOGNIZER_BUSY.
+            if (callActive && phase != LiveCallPhase.IDLE &&
+                phase != LiveCallPhase.ERROR
+            ) return@post
             callActive = true
             consecutiveErrors = 0
             ensureTts()
@@ -171,10 +180,47 @@ class LiveCall(
         }
     }
 
+    /**
+     * Audio focus lost (incoming GSM call): stop mic AND speech. Unlike
+     * user mute, a reply must not finish talking over the phone call; a
+     * reply that arrives while suspended is held for [resumeAfterAudioFocus].
+     */
+    fun suspendForAudioFocus() {
+        post {
+            if (released) return@post
+            focusSuspended = true
+            recognizer?.cancel()
+            tts?.stop()
+            currentUtteranceId = null
+            if (phase == LiveCallPhase.LISTENING || phase == LiveCallPhase.SPEAKING) {
+                setPhase(LiveCallPhase.IDLE)
+            }
+        }
+    }
+
+    fun resumeAfterAudioFocus(resumeListening: Boolean) {
+        post {
+            if (released) return@post
+            focusSuspended = false
+            val held = pendingSpeech
+            pendingSpeech = null
+            when {
+                held != null -> speak(held)
+                resumeListening && callActive && !muted &&
+                    phase == LiveCallPhase.IDLE -> startListening()
+            }
+        }
+    }
+
     /** Speak [text] now (also used for the assistant reply). */
     fun speak(text: String) {
         post {
             if (released || text.isBlank()) return@post
+            if (focusSuspended) {
+                pendingSpeech = text
+                setPhase(LiveCallPhase.IDLE)
+                return@post
+            }
             ensureTts()
             if (!ttsReady) {
                 pendingSpeech = text
@@ -189,10 +235,12 @@ class LiveCall(
     fun stop() {
         post {
             callActive = false
+            focusSuspended = false
             replyJob?.cancel()
             recognizer?.cancel()
             tts?.stop()
             pendingSpeech = null
+            currentUtteranceId = null
             setPhase(LiveCallPhase.IDLE)
         }
     }
@@ -202,6 +250,7 @@ class LiveCall(
         post {
             released = true
             callActive = false
+            focusSuspended = false
             replyJob?.cancel()
             recognizer?.destroy()
             recognizer = null
@@ -235,7 +284,7 @@ class LiveCall(
     }
 
     private fun startListening() {
-        if (released || muted || !callActive) return
+        if (released || muted || !callActive || focusSuspended) return
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
@@ -267,6 +316,17 @@ class LiveCall(
             post {
                 if (status != TextToSpeech.SUCCESS) {
                     listener.onError("ভয়েসে উত্তর বলা যাচ্ছে না — উত্তর লেখা আকারে দেখুন।")
+                    // Do not stick in SPEAKING with a queued reply that can
+                    // never play, and drop the dead engine so the next
+                    // ensureTts() retries instead of reusing it forever.
+                    pendingSpeech = null
+                    tts?.shutdown()
+                    tts = null
+                    ttsReady = false
+                    if (phase == LiveCallPhase.SPEAKING) {
+                        setPhase(LiveCallPhase.IDLE)
+                        if (callActive && !muted) startListening()
+                    }
                     return@post
                 }
                 val engine = tts ?: return@post
@@ -288,9 +348,13 @@ class LiveCall(
                 engine.setSpeechRate(0.95f)
                 engine.setOnUtteranceProgressListener(utteranceListener)
                 ttsReady = true
-                pendingSpeech?.let {
-                    pendingSpeech = null
-                    speakNow(it)
+                // If focus was lost during init, keep the reply held for
+                // resumeAfterAudioFocus instead of speaking over the call.
+                if (!focusSuspended) {
+                    pendingSpeech?.let {
+                        pendingSpeech = null
+                        speakNow(it)
+                    }
                 }
             }
         }
@@ -299,15 +363,25 @@ class LiveCall(
     private fun speakNow(text: String) {
         val engine = tts ?: return
         setPhase(LiveCallPhase.SPEAKING)
+        // Unique id per utterance: QUEUE_FLUSH interrupts the previous
+        // utterance, whose late onError must not be mistaken for this one
+        // finishing (that restarted listening mid-reply).
+        val utteranceId = "$UTTERANCE_ID-${++utteranceSeq}"
+        currentUtteranceId = utteranceId
         val params = Bundle()
-        val result = engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, UTTERANCE_ID)
+        val result = engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
         if (result == TextToSpeech.ERROR) {
+            currentUtteranceId = null
             listener.onError("ভয়েসে উত্তর বলা যাচ্ছে না — উত্তর লেখা আকারে দেখুন।")
             afterSpeaking()
         }
     }
 
     private fun afterSpeaking() {
+        // Duplicate/late callbacks (both onError overloads, tap-to-talk
+        // interrupt) must not schedule a second startListening.
+        if (phase != LiveCallPhase.SPEAKING) return
+        currentUtteranceId = null
         if (!callActive || released) {
             setPhase(LiveCallPhase.IDLE)
             return
@@ -321,6 +395,8 @@ class LiveCall(
     }
 
     private fun handleFinalTranscript(text: String) {
+        // A result racing stop()/mute must not fire a reply after hang-up.
+        if (!callActive || released || muted || focusSuspended) return
         consecutiveErrors = 0
         listener.onTranscript(text, isFinal = true)
         setPhase(LiveCallPhase.THINKING)
@@ -359,7 +435,15 @@ class LiveCall(
             }
             SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
             SpeechRecognizer.ERROR_CLIENT -> {
-                mainHandler.postDelayed({ startListening() }, BUSY_RETRY_DELAY_MS)
+                // Bounded: a permanently busy/dead recognizer (another app
+                // holding the mic) must not retry every 800ms forever.
+                consecutiveErrors++
+                if (consecutiveErrors > MAX_CONSECUTIVE_ERRORS) {
+                    setPhase(LiveCallPhase.ERROR)
+                    listener.onError("ভয়েসে সমস্যা হচ্ছে — ট্যাপ করে আবার চেষ্টা করুন।")
+                } else {
+                    mainHandler.postDelayed({ startListening() }, BUSY_RETRY_DELAY_MS)
+                }
             }
             SpeechRecognizer.ERROR_NETWORK,
             SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
@@ -375,7 +459,9 @@ class LiveCall(
     }
 
     private val recognitionListener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) = Unit
+        override fun onReadyForSpeech(params: Bundle?) {
+            consecutiveErrors = 0 // recognizer healthy again
+        }
         override fun onBeginningOfSpeech() = Unit
         override fun onRmsChanged(rmsdB: Float) = listener.onRms(rmsdB)
         override fun onBufferReceived(buffer: ByteArray?) = Unit
@@ -408,16 +494,16 @@ class LiveCall(
         override fun onStart(utteranceId: String?) = Unit
 
         override fun onDone(utteranceId: String?) {
-            post { afterSpeaking() }
+            post { if (utteranceId == currentUtteranceId) afterSpeaking() }
         }
 
         @Deprecated("Deprecated in API 21; kept for older TTS engines")
         override fun onError(utteranceId: String?) {
-            post { afterSpeaking() }
+            post { if (utteranceId == currentUtteranceId) afterSpeaking() }
         }
 
         override fun onError(utteranceId: String?, errorCode: Int) {
-            post { afterSpeaking() }
+            post { if (utteranceId == currentUtteranceId) afterSpeaking() }
         }
     }
 

@@ -33,6 +33,14 @@ data class SearchMatch(
  * and symlink escapes (canonical path outside the root) are refused
  * before any IO. The root itself can never be deleted or overwritten.
  *
+ * Secret files (`.env*`, `*.key`/`*.pem` and friends, credentials
+ * files/folders, SSH/cloud credential dirs — see [isSecretSegments])
+ * are refused by [read] and hidden from [list]/[search], including
+ * when reached through an innocently-named symlink inside the project:
+ * a generated site may contain real keys, and file-tool results go
+ * straight back to the model. [resolve] itself stays permissive so
+ * write/edit/delete of such files (e.g. creating a `.env`) still work.
+ *
  * Caps keep a runaway model from filling the phone: writes ≤
  * [MAX_WRITE_BYTES], reads/search skip files over [MAX_READ_BYTES],
  * listings and searches are result-capped with an explicit truncation
@@ -100,6 +108,92 @@ class ProjectFiles(rootDir: File) {
         return if (rel.isEmpty()) "." else rel.replace(File.separatorChar, '/')
     }
 
+    // ------------------------------------------------------- secret files
+
+    /**
+     * Refuse [read]/[list]/[search] on a secret file or folder. Both the
+     * model-supplied [rawPath] and the canonical target are checked, so
+     * neither a secret name pointing at an innocent file nor an innocent
+     * symlink pointing at a secret file slips through. The message names
+     * only what the model already asked for, never file contents.
+     */
+    private fun throwIfSecret(rawPath: String, file: File) {
+        val rawSegments = rawPath.trim().replace('\\', '/')
+            .split('/').filter { it.isNotEmpty() && it != "." }
+        if (isSecretSegments(rawSegments) ||
+            isSecretSegments(relative(file).split('/'))
+        ) {
+            throw ProjectFileException(
+                "Access to secret files (.env, key and credentials files) " +
+                    "is not allowed: $rawPath",
+            )
+        }
+    }
+
+    /**
+     * True when a project-relative path names a secret file or passes
+     * through a secret folder. Matching is case-insensitive (`.ENV`,
+     * `PRIVATE.KEY`, `Credentials.JSON` are all refused) and ignores
+     * trailing dots/spaces in a segment. `.env.example` and friends are
+     * refused too: templates in real projects routinely contain copied
+     * live values, so this fails closed.
+     */
+    private fun isSecretSegments(segments: List<String>): Boolean {
+        val cleaned = segments
+            .map { it.trim().lowercase().trimEnd('.', ' ') }
+            .filter { it.isNotEmpty() && it != "." }
+        if (cleaned.isEmpty()) return false
+        // Any secret folder on the way down taints everything under it.
+        if (cleaned.dropLast(1).any { it in SECRET_DIRS || isEnvName(it) }) {
+            return true
+        }
+        var name = cleaned.last()
+        // A backup copy is just as secret as the original
+        // (`private.key.bak`, `.env~`, `credentials.json.old`).
+        var stripped = true
+        while (stripped) {
+            stripped = false
+            for (suffix in BACKUP_SUFFIXES) {
+                if (name.length > suffix.length && name.endsWith(suffix)) {
+                    name = name.removeSuffix(suffix).trimEnd('.', ' ')
+                    stripped = true
+                }
+            }
+        }
+        if (name in SECRET_DIRS || name in SECRET_BASENAMES || isEnvName(name)) {
+            return true
+        }
+        if (SECRET_EXTENSIONS.any { name.endsWith(it) }) return true
+        // Credentials/secrets data files: credentials.json,
+        // google-credentials.yaml, credentials-prod.txt, secrets.yml, …
+        // A code file such as Credentials.tsx is a page component, not a
+        // secret store, so only data/no extensions count here.
+        val extension = name.substringAfterLast('.', "")
+        val stem = if (extension.isEmpty()) name else name.removeSuffix(".$extension")
+        if ((extension.isEmpty() || extension in SECRET_DATA_EXTENSIONS) &&
+            SECRET_STEMS.any { word ->
+                stem == word || stem == ".$word" ||
+                    stem.endsWith("-$word") || stem.endsWith("_$word") ||
+                    stem.endsWith(".$word") ||
+                    stem.startsWith("$word-") || stem.startsWith("$word_") ||
+                    stem.startsWith("$word.")
+            }
+        ) {
+            return true
+        }
+        // Cloud service-account keys are JSON with innocuous names.
+        if (extension == "json" &&
+            (name.contains("service-account") || name.contains("service_account") ||
+                name == "serviceaccountkey.json")
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun isEnvName(name: String): Boolean =
+        name == ".env" || name.startsWith(".env.") || name == ".envrc"
+
     // ---------------------------------------------------------------- read
 
     /**
@@ -110,6 +204,9 @@ class ProjectFiles(rootDir: File) {
     fun read(path: String, offset: Int = 1, limit: Int = DEFAULT_READ_LINES): String =
         synchronized(lock) {
             val file = resolve(path)
+            // Before the exists check, so the refusal cannot be used as
+            // an existence oracle for secret files.
+            throwIfSecret(path, file)
             if (!file.exists()) throw ProjectFileException("No such file: $path")
             if (file.isDirectory) {
                 throw ProjectFileException("$path is a folder; use list_files.")
@@ -223,6 +320,7 @@ class ProjectFiles(rootDir: File) {
         maxEntries: Int = MAX_LIST_ENTRIES,
     ): List<ProjectFileInfo> = synchronized(lock) {
         val start = resolve(path, allowRoot = true)
+        throwIfSecret(path, start)
         if (!start.exists()) throw ProjectFileException("No such folder: $path")
         if (start.isFile) return listOf(infoOf(start))
         val out = ArrayList<ProjectFileInfo>()
@@ -231,12 +329,18 @@ class ProjectFiles(rootDir: File) {
         while (stack.isNotEmpty() && out.size < maxEntries) {
             val dir = stack.removeLast()
             // Skip symlinks escaping the root: listing must not even reveal
-            // names/sizes outside the project (audit A5).
+            // names/sizes outside the project (audit A5). Secret files and
+            // folders are likewise neither listed nor descended into;
+            // both the child's own name and its canonical (symlink-target)
+            // path are checked, so an innocently-named link to `.env`
+            // cannot reveal it either.
             val children = dir.listFiles()
                 ?.filter { child ->
                     val canonical = child.canonicalFile
-                    canonical.path == root.path ||
-                        canonical.path.startsWith(root.path + File.separator)
+                    (canonical.path == root.path ||
+                        canonical.path.startsWith(root.path + File.separator)) &&
+                        !isSecretSegments(listOf(child.name)) &&
+                        !isSecretSegments(relative(child).split('/'))
                 }
                 ?.sortedBy { it.name.lowercase() } ?: continue
             // Push reversed so traversal stays alphabetical.
@@ -272,6 +376,7 @@ class ProjectFiles(rootDir: File) {
             null
         }
         val start = resolve(path, allowRoot = true)
+        throwIfSecret(path, start)
         if (!start.exists()) throw ProjectFileException("No such folder: $path")
         val cap = maxResults.coerceIn(1, MAX_SEARCH_RESULTS)
         val matches = ArrayList<SearchMatch>()
@@ -280,11 +385,23 @@ class ProjectFiles(rootDir: File) {
             sequenceOf(start)
         } else {
             start.walkTopDown()
-                .onEnter { dir -> dir == start || dir.name !in SKIPPED_DIRS }
+                .onEnter { dir ->
+                    dir == start ||
+                        (dir.name !in SKIPPED_DIRS &&
+                            !isSecretSegments(listOf(dir.name)) &&
+                            !isSecretSegments(relative(dir).split('/')))
+                }
                 .filter { it.isFile }
         }
         for (file in candidates) {
             if (matches.size >= cap || filesScanned >= MAX_SEARCH_FILES) break
+            // Never scan secret files, whether named as such or reached
+            // through an innocently-named symlink (canonical check).
+            if (isSecretSegments(listOf(file.name)) ||
+                isSecretSegments(relative(file).split('/'))
+            ) {
+                continue
+            }
             if (file.length() > MAX_READ_BYTES) continue
             // A symlinked file could point outside; never read through it.
             val canonical = file.canonicalFile
@@ -409,6 +526,43 @@ class ProjectFiles(rootDir: File) {
 
         /** Never listed/searched: build output and VCS internals. */
         val SKIPPED_DIRS: Set<String> = setOf(".git", "node_modules", "dist", ".gradle")
+
+        /** Folders whose whole contents are credential material. */
+        private val SECRET_DIRS: Set<String> = setOf(
+            ".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker",
+            "credentials", ".credentials", "secrets",
+        )
+
+        /** Exact file names that hold secrets whatever their content. */
+        private val SECRET_BASENAMES: Set<String> = setOf(
+            "credentials", ".credentials", ".netrc", ".npmrc", ".pypirc",
+            ".git-credentials", ".dockercfg", "auth.json",
+            "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+            "id_ecdsa_sk", "id_ed25519_sk", "private_key", "private-key",
+        )
+
+        /**
+         * Private-key / keystore / env-file extensions (public certs
+         * stay readable). `.env` here also catches `prod.env`, not
+         * just the `.env` dotfile.
+         */
+        private val SECRET_EXTENSIONS: List<String> = listOf(
+            ".env", ".key", ".pem", ".p12", ".pfx", ".keystore", ".jks",
+            ".ppk", ".keytab", ".kdbx",
+        )
+
+        /** Name stems that mark a data file as a secret store. */
+        private val SECRET_STEMS: List<String> = listOf("credentials", "secrets")
+
+        /** Extensions for which a `credentials*` name is a secret store. */
+        private val SECRET_DATA_EXTENSIONS: Set<String> = setOf(
+            "json", "json5", "yaml", "yml", "toml", "ini", "cfg", "conf",
+            "config", "properties", "txt", "csv", "xml", "env", "plist",
+        )
+
+        private val BACKUP_SUFFIXES: List<String> = listOf(
+            ".bak", ".backup", ".old", ".orig", ".save", "~",
+        )
 
         private val DRIVE_PATTERN = Regex("^[A-Za-z]:")
 

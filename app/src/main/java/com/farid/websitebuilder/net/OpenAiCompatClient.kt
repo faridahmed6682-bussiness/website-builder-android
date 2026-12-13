@@ -177,31 +177,86 @@ class OpenAiCompatClient(
         val httpRequest = buildRequest(request, model, apiKey)
         val call = http.newCall(httpRequest)
         val handle = CallHandle(call)
+        // Exactly one terminal callback, and a terminal callback that
+        // itself throws must not escape onto OkHttp's dispatcher thread
+        // (or, via streamSuspend, leave the continuation unresumed).
+        val terminated = AtomicBoolean(false)
+        fun deliverCancelled() {
+            if (!terminated.compareAndSet(false, true)) return
+            try {
+                callback.onCancelled()
+            } catch (e: RuntimeException) {
+                // Nowhere left to report it: the stream is already over.
+            }
+        }
+        fun deliverError(error: ApiException) {
+            if (!terminated.compareAndSet(false, true)) return
+            try {
+                callback.onError(error)
+            } catch (e: RuntimeException) {
+                // As above: swallowing beats crashing the dispatcher.
+            }
+        }
+        fun deliverComplete(result: ChatResult) {
+            if (!terminated.compareAndSet(false, true)) return
+            try {
+                callback.onComplete(result)
+            } catch (e: RuntimeException) {
+                // Result was delivered; do not follow it with onError.
+            }
+        }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                if (handle.markCancelled()) callback.onCancelled()
-                else callback.onError(
-                    ApiException(provider.id, model, null, scrub(e.message ?: "network error", apiKey), cause = e),
-                )
+                try {
+                    if (handle.markCancelled()) deliverCancelled()
+                    else deliverError(
+                        ApiException(provider.id, model, null, scrub(e.message ?: "network error", apiKey), cause = e),
+                    )
+                } catch (failure: RuntimeException) {
+                    deliverError(
+                        ApiException(provider.id, model, null, "network error", cause = failure),
+                    )
+                }
             }
 
             override fun onResponse(call: Call, response: Response) {
                 response.use {
                     try {
                         if (!response.isSuccessful) {
-                            callback.onError(errorFrom(response, model, apiKey))
+                            deliverError(errorFrom(response, model, apiKey))
                             return
                         }
                         val body = response.body
                             ?: throw IOException("empty response body")
-                        callback.onComplete(readStream(body.source(), model, apiKey, callback, handle))
+                        deliverComplete(readStream(body.source(), model, apiKey, callback, handle))
                     } catch (e: ApiException) {
-                        if (handle.markCancelled()) callback.onCancelled() else callback.onError(e)
+                        if (handle.markCancelled()) deliverCancelled() else deliverError(e)
                     } catch (e: IOException) {
-                        if (handle.markCancelled()) callback.onCancelled()
-                        else callback.onError(
+                        if (handle.markCancelled()) deliverCancelled()
+                        else deliverError(
                             ApiException(provider.id, model, null, scrub(e.message ?: "stream error", apiKey), cause = e),
                         )
+                    } catch (e: RuntimeException) {
+                        // A delta/tool callback (or a malformed chunk shape
+                        // the parser did not anticipate) threw. Without
+                        // this, the exception escaped onResponse and no
+                        // terminal callback ever fired: streamSuspend
+                        // hung until its outer timeout. Abort the call
+                        // and terminate with onError instead.
+                        if (handle.markCancelled() || e is CancellationException) {
+                            deliverCancelled()
+                        } else {
+                            call.cancel()
+                            deliverError(
+                                ApiException(
+                                    provider.id,
+                                    model,
+                                    if (response.isSuccessful) null else response.code,
+                                    scrub("stream failed: ${e.message ?: e.javaClass.simpleName}", apiKey),
+                                    cause = e,
+                                ),
+                            )
+                        }
                     }
                 }
             }
@@ -334,6 +389,7 @@ class OpenAiCompatClient(
         val content = StringBuilder()
         val reasoning = StringBuilder()
         val tools = sortedMapOf<Int, ToolAccumulator>()
+        var lastToolIndex: Int? = null
         var finishReason: String? = null
         var usage: Usage? = null
         var responseModel: String? = null
@@ -346,10 +402,10 @@ class OpenAiCompatClient(
             } ?: return@readSseEvents true
 
             // Mid-stream error: HTTP 200 already sent (OpenRouter, R8 §3.1).
-            (chunk["error"] as? Map<*, *>)?.let { err ->
-                val code = (err["code"] as? Number)?.toInt()
-                val message = err["message"] as? String ?: "mid-stream error"
-                throw ApiException(provider.id, model, code ?: 502, scrub(message, apiKey))
+            chunk["error"]?.let { err ->
+                val isEmptyError = (err is String && err.isBlank()) ||
+                    (err is Map<*, *> && err.isEmpty())
+                if (!isEmptyError) throw midStreamError(err, model, apiKey)
             }
             (chunk["model"] as? String)?.let { responseModel = it }
             (chunk["usage"] as? Map<*, *>)?.let { u ->
@@ -377,19 +433,104 @@ class OpenAiCompatClient(
                 reasoning.append(it)
                 callback.onReasoningDelta(it)
             }
-            (delta["tool_calls"] as? List<*>)?.forEach { raw ->
-                val fragment = raw as? Map<*, *> ?: return@forEach
+            (delta["tool_calls"] as? List<*>)?.forEachIndexed { positionInChunk, raw ->
+                val fragment = raw as? Map<*, *> ?: return@forEachIndexed
+                val function = fragment["function"] as? Map<*, *>
+                val id = (fragment["id"] as? String)?.takeIf { it.isNotEmpty() }
+                    ?: (fragment["id"] as? Number)?.toString()
+                // Some lanes flatten name/arguments onto the fragment
+                // instead of nesting them under "function".
+                val name = (function?.get("name") as? String)
+                    ?: (fragment["name"] as? String)
+                val rawArgs = function?.get("arguments") ?: fragment["arguments"]
+                // Arguments are specified as a JSON *string*, but several
+                // lanes send the object itself. Stringify it back instead
+                // of discarding it (includeNulls: {"x":null} must survive).
+                val structuredArgs = rawArgs != null && rawArgs !is String
+                val args = when (rawArgs) {
+                    null -> ""
+                    is String -> rawArgs
+                    else -> MiniJson.stringify(rawArgs, includeNulls = true)
+                }
                 // Keyed by index, NOT id: id/name arrive in the first
                 // fragment only; arguments arrive in pieces (R8 §3.2).
-                val index = (fragment["index"] as? Number)?.toInt() ?: tools.size
+                // But some lanes omit "index" entirely — defaulting each
+                // such fragment to tools.size split one call's argument
+                // pieces across phantom calls. Route index-less
+                // fragments by id when known, else to the call already
+                // in progress, opening a new slot only on a new-call
+                // signal (fresh id, a different function name, another
+                // named entry in the same list, or the same name again
+                // after the previous arguments already form complete
+                // JSON, i.e. a second call to the same function).
+                val explicitIndex = when (val rawIndex = fragment["index"]) {
+                    is Number -> rawIndex.toInt()
+                    is String -> rawIndex.trim().toIntOrNull()
+                    else -> null
+                }?.takeIf { it >= 0 }
+                fun nextToolIndex(): Int = (tools.keys.maxOrNull() ?: -1) + 1
+                val indexById = id?.let { wanted ->
+                    tools.entries.firstOrNull { it.value.id == wanted }?.key
+                }
+                val lastAcc = lastToolIndex?.let { tools[it] }
+                val index = explicitIndex ?: indexById ?: when {
+                    tools.isEmpty() -> 0
+                    lastAcc == null || lastToolIndex == null -> nextToolIndex()
+                    // An id arriving late for the in-progress call (it had
+                    // none yet, name agrees, arguments still incomplete).
+                    !id.isNullOrEmpty() && lastAcc.id.isEmpty() &&
+                        (name.isNullOrEmpty() || name == lastAcc.name) &&
+                        !isCompleteJson(lastAcc.arguments) -> lastToolIndex!!
+                    !id.isNullOrEmpty() -> nextToolIndex()
+                    !name.isNullOrEmpty() && positionInChunk > 0 -> nextToolIndex()
+                    !name.isNullOrEmpty() && lastAcc.name.isEmpty() -> lastToolIndex!!
+                    !name.isNullOrEmpty() &&
+                        (name != lastAcc.name || isCompleteJson(lastAcc.arguments)) ->
+                        nextToolIndex()
+                    // Argument-only (or same-name) continuation fragment.
+                    else -> lastToolIndex!!
+                }
                 val acc = tools.getOrPut(index) { ToolAccumulator() }
-                val id = fragment["id"] as? String
-                val function = fragment["function"] as? Map<*, *>
-                val name = function?.get("name") as? String
-                val args = function?.get("arguments") as? String ?: ""
+                lastToolIndex = index
                 if (!id.isNullOrEmpty()) acc.id = id
-                if (!name.isNullOrEmpty()) acc.name = name
-                if (args.isNotEmpty()) acc.arguments.append(args)
+                if (!name.isNullOrEmpty()) {
+                    // Tolerate cumulative ("read_" then "read_file") and
+                    // piecewise ("read_" then "file") name fragments on
+                    // lanes that stream the name; a repeated whole name
+                    // is a no-op under the first branch.
+                    acc.name = when {
+                        acc.name.isEmpty() || name.startsWith(acc.name) -> name
+                        acc.name.startsWith(name) -> acc.name
+                        else -> acc.name + name
+                    }
+                }
+                if (args.isNotEmpty()) {
+                    if (!structuredArgs || acc.arguments.isEmpty()) {
+                        acc.arguments.append(args)
+                    } else {
+                        // A structured value is a whole/partial object,
+                        // not a text fragment: appending it to existing
+                        // JSON would corrupt both. Merge top-level keys
+                        // when both sides are objects (partial-object
+                        // fragments, cumulative snapshots); otherwise the
+                        // structured value replaces a partial string.
+                        val existing = try {
+                            MiniJson.parse(acc.arguments.toString())
+                        } catch (e: IllegalArgumentException) {
+                            null
+                        }
+                        val merged = if (existing is Map<*, *> && rawArgs is Map<*, *>) {
+                            val combined = LinkedHashMap<Any?, Any?>()
+                            combined.putAll(existing)
+                            combined.putAll(rawArgs)
+                            MiniJson.stringify(combined, includeNulls = true)
+                        } else {
+                            args
+                        }
+                        acc.arguments.setLength(0)
+                        acc.arguments.append(merged)
+                    }
+                }
                 callback.onToolCallDelta(index, id, name, args)
             }
             true
@@ -414,16 +555,104 @@ class OpenAiCompatClient(
         )
     }
 
+    /** True when [text] already parses as one complete JSON value. */
+    private fun isCompleteJson(text: CharSequence): Boolean {
+        if (text.isBlank()) return false
+        return try {
+            MiniJson.parse(text.toString())
+            true
+        } catch (e: IllegalArgumentException) {
+            false
+        }
+    }
+
+    /**
+     * Build an [ApiException] from a mid-stream `error` value. The code
+     * is not always a number: lanes send `"429"`, `"429 Too Many
+     * Requests"`, or a status word (`RESOURCE_EXHAUSTED`,
+     * `rate_limit_exceeded`) instead — reading only Number silently
+     * downgraded a 429 to 502, so no rate-limit cooldown was recorded.
+     */
+    private fun midStreamError(err: Any, model: String, apiKey: String?): ApiException {
+        val errMap = err as? Map<*, *>
+        val metadata = errMap?.get("metadata") as? Map<*, *>
+        fun codeFrom(value: Any?): Int? = when (value) {
+            is Number -> value.toInt().takeIf { it in 100..599 }
+            is String -> {
+                val text = value.trim()
+                text.toIntOrNull()?.takeIf { it in 100..599 }
+                    ?: Regex("""\b([1-5]\d\d)\b""").find(text)
+                        ?.groupValues?.get(1)?.toInt()
+                    ?: STATUS_CODE_WORDS[
+                        text.uppercase().replace('-', '_').replace(' ', '_')
+                    ]
+            }
+            else -> null
+        }
+        val code = listOf(
+            errMap?.get("code"),
+            errMap?.get("status_code"),
+            errMap?.get("http_status"),
+            errMap?.get("status"),
+            errMap?.get("type"),
+            errMap?.get("error_type"),
+            metadata?.get("code"),
+            metadata?.get("status_code"),
+            metadata?.get("status"),
+        ).firstNotNullOfOrNull { codeFrom(it) }
+        val message = errorMessage(err) ?: "mid-stream error"
+        fun retryAfterFrom(value: Any?): Long? = when (value) {
+            is Number -> value.toLong()
+            is String -> value.trim().toLongOrNull()
+            else -> null
+        }?.takeIf { it >= 0 }
+        val retryAfter = listOf(
+            errMap?.get("retry_after_seconds"),
+            errMap?.get("retry_after"),
+            errMap?.get("retryAfter"),
+            metadata?.get("retry_after_seconds"),
+            metadata?.get("retry_after"),
+        ).firstNotNullOfOrNull { retryAfterFrom(it) }
+        return ApiException(
+            providerId = provider.id,
+            model = model,
+            httpStatus = code ?: 502,
+            body = scrub(message, apiKey).take(500),
+            retryAfterSeconds = retryAfter,
+        )
+    }
+
+    /** Human message from an `error` value of any shape, or null. */
+    private fun errorMessage(err: Any?): String? = when (err) {
+        null -> null
+        is String -> err.takeIf { it.isNotBlank() }
+        is Map<*, *> -> {
+            val nested = listOf("message", "detail", "description", "error_message")
+                .firstNotNullOfOrNull { key ->
+                    when (val value = err[key]) {
+                        is String -> value.takeIf { it.isNotBlank() }
+                        is Map<*, *>, is List<*> ->
+                            MiniJson.stringify(value, includeNulls = true)
+                        else -> null
+                    }
+                }
+            nested ?: MiniJson.stringify(err, includeNulls = true)
+                .takeIf { it != "{}" }
+        }
+        else -> err.toString()
+    }
+
     private fun errorFrom(response: Response, model: String, apiKey: String?): ApiException {
         val raw = try {
             response.body?.string().orEmpty()
         } catch (e: IOException) {
             ""
         }
-        // Prefer the provider's error.message over the raw envelope.
+        // Prefer the provider's error message over the raw envelope
+        // (error may be a bare string, not always an object).
         val message = try {
             val root = MiniJson.parse(raw) as? Map<*, *>
-            ((root?.get("error") as? Map<*, *>)?.get("message") as? String) ?: raw
+            errorMessage(root?.get("error")) ?: raw
         } catch (e: IllegalArgumentException) {
             raw
         }
@@ -446,6 +675,38 @@ class OpenAiCompatClient(
     }
 
     private companion object {
+        /** Mid-stream error status words → HTTP status (see midStreamError). */
+        val STATUS_CODE_WORDS = mapOf(
+            "RESOURCE_EXHAUSTED" to 429,
+            "RATE_LIMIT" to 429,
+            "RATE_LIMITED" to 429,
+            "RATE_LIMIT_EXCEEDED" to 429,
+            "RATE_LIMIT_ERROR" to 429,
+            "TOO_MANY_REQUESTS" to 429,
+            "UNAUTHENTICATED" to 401,
+            "AUTHENTICATION_ERROR" to 401,
+            "INVALID_API_KEY" to 401,
+            "PERMISSION_DENIED" to 403,
+            "FORBIDDEN" to 403,
+            "INVALID_ARGUMENT" to 400,
+            "INVALID_REQUEST" to 400,
+            "INVALID_REQUEST_ERROR" to 400,
+            "BAD_REQUEST" to 400,
+            "NOT_FOUND" to 404,
+            "MODEL_NOT_FOUND" to 404,
+            "CONFLICT" to 409,
+            "PAYLOAD_TOO_LARGE" to 413,
+            "UNAVAILABLE" to 503,
+            "SERVICE_UNAVAILABLE" to 503,
+            "OVERLOADED" to 503,
+            "OVERLOADED_ERROR" to 503,
+            "DEADLINE_EXCEEDED" to 504,
+            "TIMEOUT" to 504,
+            "INTERNAL" to 500,
+            "INTERNAL_ERROR" to 500,
+            "SERVER_ERROR" to 500,
+            "API_ERROR" to 500,
+        )
         val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
         val BEARER_REGEX = Regex("""Bearer\s+[A-Za-z0-9._\-]{8,}""")
         val KEY_SHAPE_REGEX = Regex(
@@ -461,9 +722,19 @@ class OpenAiCompatClient(
 /**
  * Minimal pure-Kotlin JSON parse/write. Values: Map<String,Any?>,
  * List<Any?>, String, Long, Double, Boolean, null. Null map entries are
- * omitted on write (providers reject some explicit nulls).
+ * omitted on write by default (providers reject some explicit nulls);
+ * pass includeNulls when re-serializing a value that must round-trip
+ * faithfully, such as tool-call arguments sent as a JSON object.
+ *
+ * Nesting is capped at [MAX_DEPTH] in both directions: provider text is
+ * untrusted, and unbounded recursion on `[[[[…` died with
+ * StackOverflowError — an Error no caller catches — instead of a clean
+ * IllegalArgumentException. The cap also stops cyclic maps/lists on
+ * write.
  */
 internal object MiniJson {
+
+    private const val MAX_DEPTH = 512
 
     /** Pre-validated JSON embedded verbatim on write. */
     class Raw(val json: String)
@@ -476,9 +747,11 @@ internal object MiniJson {
         return value
     }
 
-    fun stringify(value: Any?): String = StringBuilder().also { write(it, value) }.toString()
+    fun stringify(value: Any?, includeNulls: Boolean = false): String =
+        StringBuilder().also { write(it, value, depth = 0, includeNulls = includeNulls) }.toString()
 
-    private fun write(out: StringBuilder, value: Any?) {
+    private fun write(out: StringBuilder, value: Any?, depth: Int, includeNulls: Boolean) {
+        require(depth <= MAX_DEPTH) { "JSON nesting deeper than $MAX_DEPTH" }
         when (value) {
             null -> out.append("null")
             is Raw -> out.append(value.json)
@@ -488,12 +761,12 @@ internal object MiniJson {
                 out.append('{')
                 var first = true
                 for ((k, v) in value) {
-                    if (v == null) continue
+                    if (v == null && !includeNulls) continue
                     if (!first) out.append(',')
                     first = false
                     writeString(out, k.toString())
                     out.append(':')
-                    write(out, v)
+                    write(out, v, depth + 1, includeNulls)
                 }
                 out.append('}')
             }
@@ -503,7 +776,7 @@ internal object MiniJson {
                 for (item in value) {
                     if (!first) out.append(',')
                     first = false
-                    write(out, item)
+                    write(out, item, depth + 1, includeNulls)
                 }
                 out.append(']')
             }
@@ -537,12 +810,13 @@ internal object MiniJson {
             while (pos < text.length && text[pos] in " \t\n\r") pos++
         }
 
-        fun value(): Any? {
+        fun value(depth: Int = 0): Any? {
+            require(depth <= MAX_DEPTH) { "JSON nesting deeper than $MAX_DEPTH" }
             skipWs()
             require(pos < text.length) { "unexpected end of JSON" }
             return when (text[pos]) {
-                '{' -> obj()
-                '[' -> arr()
+                '{' -> obj(depth)
+                '[' -> arr(depth)
                 '"' -> string()
                 't' -> literal("true", true)
                 'f' -> literal("false", false)
@@ -557,7 +831,7 @@ internal object MiniJson {
             return result
         }
 
-        private fun obj(): Map<String, Any?> {
+        private fun obj(depth: Int): Map<String, Any?> {
             pos++ // {
             val map = LinkedHashMap<String, Any?>()
             skipWs()
@@ -571,7 +845,7 @@ internal object MiniJson {
                 skipWs()
                 require(pos < text.length && text[pos] == ':') { "expected ':' at $pos" }
                 pos++
-                map[key] = value()
+                map[key] = value(depth + 1)
                 skipWs()
                 require(pos < text.length) { "unterminated object" }
                 when (text[pos]) {
@@ -585,7 +859,7 @@ internal object MiniJson {
             }
         }
 
-        private fun arr(): List<Any?> {
+        private fun arr(depth: Int): List<Any?> {
             pos++ // [
             val list = mutableListOf<Any?>()
             skipWs()
@@ -594,7 +868,7 @@ internal object MiniJson {
                 return list
             }
             while (true) {
-                list.add(value())
+                list.add(value(depth + 1))
                 skipWs()
                 require(pos < text.length) { "unterminated array" }
                 when (text[pos]) {

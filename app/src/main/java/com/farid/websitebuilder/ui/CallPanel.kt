@@ -1,0 +1,666 @@
+package com.farid.websitebuilder.ui
+
+import android.animation.ValueAnimator
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.lifecycleScope
+import com.farid.websitebuilder.R
+import com.farid.websitebuilder.bg.LiveCallPhase
+import com.farid.websitebuilder.bg.LiveCallService
+import com.farid.websitebuilder.bg.LiveCallUiState
+import kotlinx.coroutines.launch
+import java.util.Locale
+
+/**
+ * আধুনিক কল স্ক্রিন (full-screen-ish overlay) + চ্যাট হেডারে কল বোতাম।
+ *
+ * MainActivity-তে মাত্র দুই লাইন hook লাগে (onCreate-এ, setupLiveCallPanel()
+ * এর পরে):
+ *
+ *     private var callPanel: CallPanel? = null
+ *     callPanel = CallPanel.install(this) { startCall() }
+ *
+ * তারপর সব এখানেই হয়:
+ *  - হেডারে (tvStatus-এর আগে) 📞 বোতাম বসে; কল না চললে ট্যাপে
+ *    [onStartCall] (MainActivity.startCall — অনুমতি + সেশন সেখানেই),
+ *    কল চললে ট্যাপে কল স্ক্রিন আবার খোলে।
+ *  - [LiveCallService.state] inCall হলেই কল স্ক্রিন নিজে খোলে (মিনি-বার
+ *    থেকেও শুরু হোক); "ছোট করুন"/Back-এ ছোট হয়, কল চলতে থাকে,
+ *    নোটিফিকেশন ও পিন করা মিনি-বার তখন ভরসা। নতুন কলে আবার খোলে।
+ *  - অবস্থা (শুনছি/ভাবছে/বলছি/মিউট), টাইমার, ট্রান্সক্রিপ্ট
+ *    (ACTION_CALL_STATE broadcast), মিউট, স্পিকার, ট্যাপ-টু-টক, কল শেষ।
+ *  - কল শুরুতে স্পিকার নিজে চালু হয় (সহকারী-কলের স্বাভাবিক রুট;
+ *    MODE_IN_COMMUNICATION-এর ডিফল্ট ইয়ারপিসে TTS প্রায় শোনাই যায় না),
+ *    কল শেষে আগের রুটে ফিরে যায়। স্পিকার বোতামে যেকোনো সময় বদলানো যায়।
+ *
+ * কোনো নতুন permission লাগে না: স্পিকার রুট বদলাতে MODIFY_AUDIO_SETTINGS
+ * manifest-এ আগেই আছে। কল নিজে চালায় bg/LiveCallService (mic FGS +
+ * CallStyle নোটিফিকেশন) — এই ক্লাস শুধু তার মুখ।
+ */
+class CallPanel private constructor(
+    private val activity: AppCompatActivity,
+    private val onStartCall: () -> Unit,
+) {
+    private val audioManager: AudioManager? =
+        activity.getSystemService(AudioManager::class.java)
+
+    private var headerButton: Button? = null
+    private lateinit var overlay: LinearLayout
+    private lateinit var ring: View
+    private lateinit var statusText: TextView
+    private lateinit var timerText: TextView
+    private lateinit var transcriptText: TextView
+    private lateinit var tapButton: Button
+    private lateinit var muteButton: Button
+    private lateinit var muteLabel: TextView
+    private lateinit var speakerButton: Button
+    private lateinit var speakerLabel: TextView
+
+    private var lastState = LiveCallUiState()
+    /** startedAtWallMs of the call the user minimized; 0 = not minimized. */
+    private var minimizedForStartedAt = 0L
+    /** startedAtWallMs we already auto-enabled the speaker for. */
+    private var speakerAutoForStartedAt = 0L
+    /** We changed the audio route, so we restore it when the call ends. */
+    private var speakerTouched = false
+    private var pulseAnimator: ValueAnimator? = null
+    private var pulseBucket: String? = null
+
+    private val timerHandler = Handler(Looper.getMainLooper())
+    private val timerTick = object : Runnable {
+        override fun run() {
+            if (!lastState.inCall) return
+            timerText.text = formatElapsed(lastState.startedAtWallMs)
+            timerHandler.postDelayed(this, 500L)
+        }
+    }
+
+    private val backCallback = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() = minimize()
+    }
+
+    private val transcriptReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val line = intent
+                ?.getStringExtra(MainActivity.EXTRA_TRANSCRIPT)
+                ?.takeIf { it.isNotBlank() } ?: return
+            transcriptText.text = line
+            transcriptText.visibility = View.VISIBLE
+        }
+    }
+
+    val isShowing: Boolean get() = ::overlay.isInitialized && overlay.visibility == View.VISIBLE
+
+    /** কল স্ক্রিন খোলা (কল না চললেও খোলা যায় — অবস্থা সত্যিটাই বলবে)। */
+    fun show() {
+        minimizedForStartedAt = 0L
+        overlay.visibility = View.VISIBLE
+        backCallback.isEnabled = true
+        render(lastState)
+    }
+
+    /** ছোট করা: কল চলতে থাকে, মিনি-বার + নোটিফিকেশন থাকে। */
+    fun minimize() {
+        if (lastState.inCall) minimizedForStartedAt = lastState.startedAtWallMs
+        hideOverlay()
+    }
+
+    private fun hideOverlay() {
+        overlay.visibility = View.GONE
+        backCallback.isEnabled = false
+        stopPulse()
+        timerHandler.removeCallbacks(timerTick)
+    }
+
+    // ------------------------------------------------------------------ setup
+
+    private fun install() {
+        installHeaderButton()
+        overlay = buildOverlay()
+        overlay.visibility = View.GONE
+        val content = activity.findViewById<ViewGroup>(android.R.id.content)
+        content.addView(
+            overlay,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        activity.onBackPressedDispatcher.addCallback(activity, backCallback)
+        ContextCompat.registerReceiver(
+            activity, transcriptReceiver,
+            IntentFilter(MainActivity.ACTION_CALL_STATE),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        activity.lifecycle.addObserver(object : DefaultLifecycleObserver {
+            override fun onDestroy(owner: LifecycleOwner) {
+                timerHandler.removeCallbacks(timerTick)
+                stopPulse()
+                runCatching { activity.unregisterReceiver(transcriptReceiver) }
+                if (speakerTouched) setSpeaker(false)
+            }
+        })
+        activity.lifecycleScope.launch {
+            LiveCallService.state.collect { state -> onState(state) }
+        }
+        render(LiveCallService.state.value)
+    }
+
+    /**
+     * হেডারের ডানদিকে 📞 বোতাম: tvStatus-এর ঠিক আগে বসে, তাই
+     * activity_main.xml বদলাতে হয় না। হেডার না পেলে বোতাম ছাড়াই চলবে
+     * (মিনি-বার তো আছেই) — ক্র্যাশ নয়।
+     */
+    private fun installHeaderButton() {
+        val status = activity.findViewById<TextView>(R.id.tvStatus) ?: return
+        val header = status.parent as? LinearLayout ?: return
+        val button = Button(activity).apply {
+            text = "📞"
+            textSize = 18f
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(0, 0, 0, 0)
+            background = activity.getDrawable(
+                android.R.drawable.list_selector_background,
+            )
+            contentDescription = activity.getString(R.string.call_start)
+            setOnClickListener {
+                if (LiveCallService.state.value.inCall) show() else onStartCall()
+            }
+        }
+        header.addView(
+            button, header.indexOfChild(status),
+            LinearLayout.LayoutParams(dp(48), dp(48)),
+        )
+        headerButton = button
+    }
+
+    private fun buildOverlay(): LinearLayout {
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(24), dp(16), dp(24), dp(28))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(color(R.color.surface), color(R.color.primary_container)),
+            )
+            // নিচের চ্যাটে ট্যাপ যেন না পড়ে।
+            isClickable = true
+            isFocusable = true
+        }
+
+        // উপরের সারি: ছোট করুন | লাইভ কল | (ভারসাম্যের ফাঁকা জায়গা)
+        val topRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        topRow.addView(Button(activity).apply {
+            text = "⌄  ${activity.getString(R.string.call_minimize)}"
+            textSize = 13f
+            minWidth = 0
+            minimumWidth = 0
+            setTextColor(color(R.color.text_secondary))
+            background = activity.getDrawable(
+                android.R.drawable.list_selector_background,
+            )
+            contentDescription = activity.getString(R.string.call_minimize)
+            setOnClickListener { minimize() }
+        }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(48),
+        ))
+        topRow.addView(TextView(activity).apply {
+            text = "লাইভ কল"
+            textSize = 14f
+            setTextColor(color(R.color.text_secondary))
+            gravity = Gravity.CENTER
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        topRow.addView(View(activity), LinearLayout.LayoutParams(dp(96), dp(1)))
+        root.addView(topRow, matchWrap())
+
+        root.addView(View(activity), LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+        ))
+
+        // অ্যাভাটার + পালস রিং
+        val avatarFrame = FrameLayout(activity)
+        ring = View(activity).apply {
+            background = ringDrawable(color(R.color.tertiary))
+            alpha = 0f
+        }
+        avatarFrame.addView(ring, FrameLayout.LayoutParams(dp(148), dp(148)).apply {
+            gravity = Gravity.CENTER
+        })
+        avatarFrame.addView(TextView(activity).apply {
+            text = "স"
+            textSize = 46f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(color(R.color.on_primary_container))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(color(R.color.primary), color(R.color.primary_container)),
+            ).apply { shape = GradientDrawable.OVAL }
+            contentDescription = activity.getString(R.string.call_assistant)
+        }, FrameLayout.LayoutParams(dp(112), dp(112)).apply {
+            gravity = Gravity.CENTER
+        })
+        root.addView(avatarFrame, LinearLayout.LayoutParams(dp(160), dp(160)))
+
+        root.addView(TextView(activity).apply {
+            text = activity.getString(R.string.call_assistant)
+            textSize = 26f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(color(R.color.text_primary))
+        }, matchWrap(topMargin = 18))
+
+        statusText = TextView(activity).apply {
+            text = activity.getString(R.string.call_connecting)
+            textSize = 15f
+            gravity = Gravity.CENTER
+            setTextColor(color(R.color.text_secondary))
+        }
+        root.addView(statusText, matchWrap(topMargin = 6))
+
+        timerText = TextView(activity).apply {
+            text = "00:00"
+            textSize = 15f
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
+            setTextColor(color(R.color.tertiary))
+        }
+        root.addView(timerText, matchWrap(topMargin = 4))
+
+        transcriptText = TextView(activity).apply {
+            textSize = 13f
+            gravity = Gravity.CENTER
+            maxLines = 3
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setLineSpacing(0f, 1.25f)
+            setTextColor(color(R.color.text_secondary))
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            background = rounded(color(R.color.surface_container), 16)
+            visibility = View.GONE
+        }
+        root.addView(transcriptText, matchWrap(topMargin = 18))
+
+        root.addView(View(activity), LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+        ))
+
+        // ট্যাপ-টু-টক বড় বোতাম
+        tapButton = Button(activity).apply {
+            textSize = 15f
+            minWidth = 0
+            minimumWidth = 0
+            setTextColor(color(R.color.on_primary_container))
+            background = rounded(color(R.color.primary_container), 28)
+            setOnClickListener { onTapToTalk() }
+        }
+        root.addView(tapButton, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(56),
+        ).apply { bottomMargin = dp(22) })
+
+        // মিউট | স্পিকার | কল শেষ
+        val controls = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val mute = controlColumn("🎤", activity.getString(R.string.call_mute)) {
+            LiveCallService.toggleMute(activity)
+        }
+        muteButton = mute.first; muteLabel = mute.second
+        val speaker = controlColumn("🔊", activity.getString(R.string.call_speaker)) {
+            setSpeaker(!isSpeakerOn())
+            speakerTouched = true
+            render(lastState)
+        }
+        speakerButton = speaker.first; speakerLabel = speaker.second
+        val end = controlColumn("📞", activity.getString(R.string.call_end)) {
+            LiveCallService.end(activity)
+            hideOverlay()
+        }
+        end.first.apply {
+            rotation = 135f // হ্যান্ডসেট নামানো ভঙ্গি
+            background = oval(color(R.color.error))
+            contentDescription = activity.getString(R.string.call_end)
+        }
+        controls.addView(mute.third, LinearLayout.LayoutParams(0, wrap(), 1f))
+        controls.addView(speaker.third, LinearLayout.LayoutParams(0, wrap(), 1f))
+        controls.addView(end.third, LinearLayout.LayoutParams(0, wrap(), 1f))
+        root.addView(controls, matchWrap())
+        return root
+    }
+
+    /** গোল বোতাম + নিচে লেবেলের কলাম। */
+    private fun controlColumn(
+        glyph: String,
+        label: String,
+        onClick: () -> Unit,
+    ): Triple<Button, TextView, LinearLayout> {
+        val button = Button(activity).apply {
+            text = glyph
+            textSize = 24f
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(0, 0, 0, 0)
+            background = oval(color(R.color.surface_container_high))
+            contentDescription = label
+            setOnClickListener { onClick() }
+        }
+        val labelView = TextView(activity).apply {
+            text = label
+            textSize = 12f
+            gravity = Gravity.CENTER
+            maxLines = 1
+            setTextColor(color(R.color.text_secondary))
+        }
+        val column = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            addView(button, LinearLayout.LayoutParams(dp(64), dp(64)))
+            addView(labelView, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(6) })
+        }
+        return Triple(button, labelView, column)
+    }
+
+    // ------------------------------------------------------------------ state
+
+    private fun onState(state: LiveCallUiState) {
+        val wasInCall = lastState.inCall
+        lastState = state
+        if (state.inCall && !wasInCall) {
+            // নতুন কল: স্পিকার নিজে চালু (একবারই, তারপর ব্যবহারকারীর হাতে)
+            if (speakerAutoForStartedAt != state.startedAtWallMs) {
+                speakerAutoForStartedAt = state.startedAtWallMs
+                if (setSpeaker(true)) speakerTouched = true
+            }
+            transcriptText.text = ""
+            transcriptText.visibility = View.GONE
+        }
+        if (!state.inCall && wasInCall) {
+            minimizedForStartedAt = 0L
+            if (speakerTouched) {
+                setSpeaker(false)
+                speakerTouched = false
+            }
+            hideOverlay()
+        }
+        if (state.inCall &&
+            minimizedForStartedAt != state.startedAtWallMs &&
+            !isShowing
+        ) {
+            overlay.visibility = View.VISIBLE
+            backCallback.isEnabled = true
+        }
+        render(state)
+    }
+
+    private fun render(state: LiveCallUiState) {
+        headerButton?.apply {
+            contentDescription = activity.getString(
+                if (state.inCall) R.string.call_open_panel else R.string.call_start
+            )
+            setTextColor(
+                if (state.inCall) color(R.color.tertiary)
+                else color(R.color.text_primary)
+            )
+        }
+        tintStripDot(state)
+        if (!isShowing) return
+
+        statusText.text = when {
+            !state.inCall -> activity.getString(R.string.call_idle_status)
+            state.phase == LiveCallPhase.SPEAKING ->
+                activity.getString(R.string.call_speaking)
+            state.phase == LiveCallPhase.THINKING ->
+                activity.getString(R.string.agent_thinking)
+            state.muted -> activity.getString(R.string.call_muted_status)
+            state.phase == LiveCallPhase.LISTENING ->
+                activity.getString(R.string.call_listening)
+            state.phase == LiveCallPhase.ERROR ->
+                activity.getString(R.string.call_error_status)
+            else -> activity.getString(R.string.call_idle_status)
+        }
+        timerText.text = formatElapsed(state.startedAtWallMs)
+        if (state.inCall) {
+            timerHandler.removeCallbacks(timerTick)
+            timerHandler.post(timerTick)
+        }
+
+        muteButton.text = if (state.muted) "🔇" else "🎤"
+        muteButton.background = oval(
+            color(
+                if (state.muted) R.color.primary_container
+                else R.color.surface_container_high
+            )
+        )
+        muteLabel.text = activity.getString(
+            if (state.muted) R.string.call_unmute else R.string.call_mute
+        )
+        muteButton.contentDescription = muteLabel.text
+
+        val speakerOn = isSpeakerOn()
+        speakerButton.text = if (speakerOn) "🔊" else "🔈"
+        speakerButton.background = oval(
+            color(
+                if (speakerOn) R.color.primary_container
+                else R.color.surface_container_high
+            )
+        )
+        speakerButton.contentDescription = activity.getString(
+            if (speakerOn) R.string.call_speaker_on else R.string.call_speaker_off
+        )
+
+        tapButton.text = when {
+            state.phase == LiveCallPhase.THINKING ->
+                "⏳  ${activity.getString(R.string.agent_thinking)}"
+            state.phase == LiveCallPhase.LISTENING && !state.muted ->
+                "■  ${activity.getString(R.string.call_tap_done)}"
+            state.phase == LiveCallPhase.SPEAKING ->
+                "🎤  ${activity.getString(R.string.call_tap_interrupt)}"
+            else -> "🎤  ${activity.getString(R.string.call_tap_to_talk)}"
+        }
+        tapButton.alpha =
+            if (state.phase == LiveCallPhase.THINKING) 0.55f else 1f
+
+        updatePulse(state)
+    }
+
+    private fun onTapToTalk() {
+        val state = LiveCallService.state.value
+        if (!state.inCall) return
+        if (state.phase == LiveCallPhase.THINKING) return // উত্তর আসছে
+        // মিউট থাকলে আগে আনমিউট: শুধু tapToTalk দিলে LiveCall-এর
+        // muted গার্ডে শোনা শুরুই হতো না, ট্যাপটা হারিয়ে যেত।
+        if (state.muted) LiveCallService.toggleMute(activity)
+        LiveCallService.tapToTalk(activity)
+    }
+
+    /** মিনি-বারের অবস্থা-বিন্দু পর্যায় অনুযায়ী রঙিন করা। */
+    private fun tintStripDot(state: LiveCallUiState) {
+        val dot = activity.findViewById<View>(R.id.viewCallDot) ?: return
+        val tint = when {
+            !state.inCall -> R.color.text_hint
+            state.muted -> R.color.warning
+            state.phase == LiveCallPhase.LISTENING -> R.color.tertiary
+            state.phase == LiveCallPhase.SPEAKING -> R.color.primary
+            state.phase == LiveCallPhase.THINKING -> R.color.warning
+            state.phase == LiveCallPhase.ERROR -> R.color.error
+            else -> R.color.text_hint
+        }
+        (dot.background?.mutate() as? GradientDrawable)?.setColor(color(tint))
+    }
+
+    // ------------------------------------------------------------------ pulse
+
+    private fun updatePulse(state: LiveCallUiState) {
+        val bucket = when {
+            !state.inCall || state.muted -> null
+            state.phase == LiveCallPhase.LISTENING -> "listening"
+            state.phase == LiveCallPhase.SPEAKING -> "speaking"
+            state.phase == LiveCallPhase.THINKING -> "thinking"
+            else -> null
+        }
+        if (bucket == pulseBucket && (bucket == null || pulseAnimator != null)) {
+            return
+        }
+        pulseBucket = bucket
+        stopPulse()
+        if (bucket == null) return
+        val tint = when (bucket) {
+            "listening" -> R.color.tertiary
+            "speaking" -> R.color.primary
+            else -> R.color.warning
+        }
+        ring.background = ringDrawable(color(tint))
+        pulseAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = when (bucket) {
+                "speaking" -> 900L
+                "listening" -> 1400L
+                else -> 2000L
+            }
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                val f = anim.animatedValue as Float
+                val scale = 1f + 0.16f * f
+                ring.scaleX = scale
+                ring.scaleY = scale
+                ring.alpha = 0.55f * (1f - f)
+            }
+            start()
+        }
+    }
+
+    private fun stopPulse() {
+        pulseAnimator?.cancel()
+        pulseAnimator = null
+        if (::ring.isInitialized) {
+            ring.alpha = 0f
+            ring.scaleX = 1f
+            ring.scaleY = 1f
+        }
+    }
+
+    // ------------------------------------------------------------------ speaker
+
+    private fun isSpeakerOn(): Boolean {
+        val manager = audioManager ?: return false
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            manager.communicationDevice?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        } else {
+            @Suppress("DEPRECATION")
+            manager.isSpeakerphoneOn
+        }
+    }
+
+    /** True হলে রুট সত্যিই বদলেছে। */
+    private fun setSpeaker(on: Boolean): Boolean {
+        val manager = audioManager ?: return false
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (on) {
+                    val speaker = manager.availableCommunicationDevices
+                        .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                        ?: return false
+                    manager.setCommunicationDevice(speaker)
+                } else {
+                    manager.clearCommunicationDevice()
+                    true
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                manager.isSpeakerphoneOn = on
+                true
+            }
+        } catch (_: SecurityException) {
+            false // MODIFY_AUDIO_SETTINGS না থাকলে রুট ডিফল্টই থাকবে
+        }
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    private fun formatElapsed(startedAtWallMs: Long): String {
+        if (startedAtWallMs <= 0L) return "00:00"
+        val sec = ((System.currentTimeMillis() - startedAtWallMs) / 1000)
+            .coerceAtLeast(0L)
+        return if (sec >= 3600) {
+            String.format(
+                Locale.US, "%d:%02d:%02d", sec / 3600, (sec % 3600) / 60, sec % 60,
+            )
+        } else {
+            String.format(Locale.US, "%02d:%02d", sec / 60, sec % 60)
+        }
+    }
+
+    private fun dp(value: Int): Int =
+        (value * activity.resources.displayMetrics.density).toInt()
+
+    private fun wrap(): Int = ViewGroup.LayoutParams.WRAP_CONTENT
+
+    private fun matchWrap(topMargin: Int = 0): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { this.topMargin = dp(topMargin) }
+
+    private fun color(resId: Int): Int = ContextCompat.getColor(activity, resId)
+
+    private fun oval(fill: Int): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(fill)
+        }
+
+    private fun rounded(fill: Int, radiusDp: Int): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(fill)
+        }
+
+    private fun ringDrawable(stroke: Int): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(0x00000000)
+            setStroke(dp(3), stroke)
+        }
+
+    companion object {
+        /**
+         * হেডার কল বোতাম + কল স্ক্রিন বসানো। MainActivity.onCreate-এ
+         * setupLiveCallPanel()-এর পরে একবার ডাকলেই হবে; [onStartCall]
+         * হলো MainActivity-র নিজের startCall() (অনুমতি/সেশনসহ)।
+         */
+        fun install(
+            activity: AppCompatActivity,
+            onStartCall: () -> Unit,
+        ): CallPanel = CallPanel(activity, onStartCall).also { it.install() }
+    }
+}

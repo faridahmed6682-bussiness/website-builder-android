@@ -7,6 +7,7 @@ import androidx.security.crypto.MasterKey
 import com.farid.websitebuilder.net.Http
 import com.farid.websitebuilder.net.readSseEvents
 import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.channels.trySendBlocking

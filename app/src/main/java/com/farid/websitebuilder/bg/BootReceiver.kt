@@ -4,11 +4,10 @@ import android.app.Notification
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import androidx.work.Constraints
+import android.content.pm.ServiceInfo
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
-import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
@@ -50,12 +49,10 @@ class BootReceiver : BroadcastReceiver() {
 
         /** Also callable after an FGS timeout / process restart. */
         fun enqueueResumeCheck(context: Context) {
+            // No network constraint: the resume check only reads a local
+            // checkpoint and posts a notification, so requiring CONNECTED
+            // would strand the prompt indefinitely after an offline boot.
             val request = OneTimeWorkRequestBuilder<ResumeCheckWorker>()
-                .setConstraints(
-                    Constraints.Builder()
-                        .setRequiredNetworkType(NetworkType.CONNECTED)
-                        .build()
-                )
                 // Expedited with graceful demotion: never drop user-visible
                 // work when the expedited quota is exhausted (R5 §8).
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
@@ -107,6 +104,11 @@ class ResumeCheckWorker(
         val notification = Notifications.resumeNotification(
             applicationContext, checkpoint?.jobId, checkpoint?.chatId
         )
-        return ForegroundInfo(Notifications.ID_AGENT_WORK, notification)
+        // Explicit type matches WorkManager's SystemForegroundService
+        // manifest type; typeless promotion is invalid on Android 14+.
+        return ForegroundInfo(
+            Notifications.ID_AGENT_WORK, notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        )
     }
 }

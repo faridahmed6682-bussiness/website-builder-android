@@ -65,6 +65,10 @@ class PushService : FirebaseMessagingService() {
         // are added by openAppPendingIntent itself.
         val extras = data.entries.associate { (key, value) -> "push_$key" to value }
 
+        // Stable id per job (updates replace, not stack); messages without
+        // a job fall back to the FCM message id, then to title+body.
+        val idSeed = jobId ?: message.messageId ?: "$title|$body"
+
         Notifications.ensureChannels(this)
         val notification = NotificationCompat.Builder(this, Notifications.CHANNEL_AGENT_DONE)
             .setSmallIcon(
@@ -82,7 +86,9 @@ class PushService : FirebaseMessagingService() {
             .setPublicVersion(
                 NotificationCompat.Builder(this, Notifications.CHANNEL_AGENT_DONE)
                     .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                    .setContentTitle(title)
+                    // Generic title only: the payload title may quote the
+                    // user's request and must stay off the lock screen.
+                    .setContentTitle(getString(R.string.notif_agent_done_title))
                     .build()
             )
             .setCategory(
@@ -96,7 +102,11 @@ class PushService : FirebaseMessagingService() {
             .setContentIntent(
                 Notifications.openAppPendingIntent(
                     this,
-                    requestCode = REQUEST_CODE_PUSH,
+                    // Per-message request code (PendingIntent identity
+                    // ignores extras, so a fixed code would make every
+                    // push open whichever chat was pushed last); distinct
+                    // range from Notifications.doneId / resume codes.
+                    requestCode = 6000 + (idSeed.hashCode() and 0x3FF),
                     chatId = chatId,
                     jobId = jobId,
                     extras = extras,
@@ -104,13 +114,6 @@ class PushService : FirebaseMessagingService() {
             )
             .build()
 
-        // Stable id per job (updates replace, not stack); messages without
-        // a job fall back to the FCM message id, then to title+body.
-        val idSeed = jobId ?: message.messageId ?: "$title|$body"
         Notifications.notifySafe(this, Notifications.doneId(idSeed), notification)
-    }
-
-    private companion object {
-        const val REQUEST_CODE_PUSH = 1105
     }
 }

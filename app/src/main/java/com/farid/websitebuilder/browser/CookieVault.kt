@@ -78,7 +78,10 @@ class CookieVault(context: Context, private val uid: String) {
     private val vaultFile: File
         get() = File(appContext.filesDir, "cookie-vault-${uidHash()}.txt")
 
-    private val lock = Any()
+    // Shared across instances: a new fragment/view creates a new vault for
+    // the same uid and file, so a per-instance lock would not serialize
+    // load-modify-save (or the shared .tmp path) at all.
+    private val lock: Any get() = GLOBAL_LOCK
 
     // ------------------------------------------------------------------ import
 
@@ -95,8 +98,8 @@ class CookieVault(context: Context, private val uid: String) {
             val merged = loadLocked().associateBy { keyOf(it) }.toMutableMap()
             for (cookie in live) merged[keyOf(cookie)] = cookie
             saveLocked(merged.values.toList())
+            inject(live)
         }
-        inject(live)
         return ImportResult(
             imported = live.size,
             skipped = parsed.size - live.size,
@@ -108,14 +111,14 @@ class CookieVault(context: Context, private val uid: String) {
 
     /** Decrypt the vault into CookieManager (call before first navigation). */
     fun restore(): Int {
-        val cookies = synchronized(lock) { loadLocked() }
         val nowSec = System.currentTimeMillis() / 1000
-        val live = cookies.filter { it.expiresEpochSec == 0L || it.expiresEpochSec > nowSec }
-        if (live.size != cookies.size) {
-            synchronized(lock) { saveLocked(live) } // prune expired
+        synchronized(lock) {
+            val cookies = loadLocked()
+            val live = cookies.filter { it.expiresEpochSec == 0L || it.expiresEpochSec > nowSec }
+            if (live.size != cookies.size) saveLocked(live) // prune expired
+            inject(live)
+            return live.size
         }
-        inject(live)
-        return live.size
     }
 
     /** Inject cookies into the runtime jar with their attributes intact. */
@@ -132,8 +135,10 @@ class CookieVault(context: Context, private val uid: String) {
             val url = "https://$host${cookie.path.ifEmpty { "/" }}"
             val sb = StringBuilder()
             sb.append(cookie.name).append('=').append(cookie.value)
-            if (cookie.domain.startsWith(".") || cookie.includeSubdomains) {
-                sb.append("; Domain=").append(cookie.domain)
+            if (cookie.includeSubdomains) {
+                // The include-subdomains flag is authoritative: a leading
+                // dot with the flag off must not widen a host-only cookie.
+                sb.append("; Domain=").append(cookie.domain.removePrefix("."))
             }
             sb.append("; Path=").append(cookie.path.ifEmpty { "/" })
             if (cookie.expiresEpochSec > 0) {
@@ -173,16 +178,40 @@ class CookieVault(context: Context, private val uid: String) {
                     val name = trimmed.substring(0, eq).trim()
                     val value = trimmed.substring(eq + 1).trim()
                     if (name.isEmpty() || value.length > MAX_VALUE_CHARS) continue
-                    seen++
-                    val existing = merged.values.firstOrNull {
-                        // Proper domain match only: "evilgoogle.com" must not
-                        // match a "google.com" cookie, and a host-only cookie
-                        // must not be refreshed from a subdomain (audit A5).
-                        val bare = it.domain.removePrefix(".").lowercase()
-                        it.name == name && (host.lowercase() == bare ||
-                            ((it.domain.startsWith(".") || it.includeSubdomains) &&
-                                host.lowercase().endsWith(".$bare")))
+                    // Proper domain match only: "evilgoogle.com" must not
+                    // match a "google.com" cookie, and a host-only cookie
+                    // must not be refreshed from a subdomain (audit A5).
+                    // Among matches prefer the exact host, then the longest
+                    // domain, then the longest path that prefixes this URL:
+                    // same-name cookies at different paths/domains must not
+                    // have their values transplanted into each other.
+                    val urlPath = uri.path?.ifEmpty { "/" } ?: "/"
+                    val existing = merged.values
+                        .filter {
+                            val bare = it.domain.removePrefix(".").lowercase()
+                            it.name == name && (host.lowercase() == bare ||
+                                (it.includeSubdomains &&
+                                    host.lowercase().endsWith(".$bare")))
+                        }
+                        .maxWithOrNull(
+                            compareBy<VaultCookie>(
+                                { it.domain.removePrefix(".").equals(host, ignoreCase = true) },
+                                { it.domain.length },
+                                { if (urlPath.startsWith(it.path)) it.path.length else -1 },
+                            )
+                        )
+                    if (value.isEmpty()) {
+                        // An emptied cookie is the site deleting it (logout):
+                        // drop the vault copy instead of resurrecting the
+                        // old session value on the next restore.
+                        if (existing != null) {
+                            merged.remove(keyOf(existing))
+                            seen++
+                        }
+                        continue
                     }
+                    if (!isValidCookie(host, "/", name, value)) continue
+                    seen++
                     if (existing != null) {
                         if (existing.value != value) {
                             merged[keyOf(existing)] = VaultCookie(
@@ -198,12 +227,19 @@ class CookieVault(context: Context, private val uid: String) {
                             )
                         }
                     } else {
+                        // getCookie returns no attributes, so the original
+                        // scope is unknown. Keep the narrowest safe shape:
+                        // host-only, and HttpOnly+Secure so a harvested
+                        // session token is never downgraded to a
+                        // script-readable cookie on restore. (Trade-off: a
+                        // cookie the site's own JS reads, e.g. a CSRF token
+                        // cookie, will not be JS-visible after a restore.)
                         val fresh = VaultCookie(
                             domain = host,
                             includeSubdomains = false,
                             path = "/",
-                            secure = uri.scheme.equals("https", ignoreCase = true),
-                            httpOnly = false,
+                            secure = true,
+                            httpOnly = true,
                             expiresEpochSec = 0,
                             name = name,
                             value = value,
@@ -243,8 +279,8 @@ class CookieVault(context: Context, private val uid: String) {
                 // Key already gone / unavailable: the ciphertext file is deleted,
                 // which is what protects the values.
             }
+            clearRuntimeJar()
         }
-        clearRuntimeJar()
     }
 
     /** Sign the WebView out of everything without touching the vault. */
@@ -293,7 +329,24 @@ class CookieVault(context: Context, private val uid: String) {
      * no tabs/newlines at parse time.
      */
     private fun saveLocked(cookies: List<VaultCookie>) {
-        val key = secretKey()
+        val sb = try {
+            encryptAll(cookies, secretKey())
+        } catch (e: Exception) {
+            // A permanently invalidated Keystore key must not brick the
+            // vault forever: drop it, mint a fresh one, retry once. The
+            // old records were undecryptable either way.
+            deleteKeyAlias()
+            encryptAll(cookies, secretKey())
+        }
+        val tmp = File(vaultFile.parentFile, vaultFile.name + ".tmp")
+        tmp.writeText(sb.toString(), Charsets.UTF_8)
+        if (!tmp.renameTo(vaultFile)) {
+            vaultFile.writeText(sb.toString(), Charsets.UTF_8)
+            tmp.delete()
+        }
+    }
+
+    private fun encryptAll(cookies: List<VaultCookie>, key: SecretKey): StringBuilder {
         val sb = StringBuilder(FILE_HEADER).append('\n')
         for (cookie in cookies) {
             if (!isValidCookie(cookie.domain, cookie.path, cookie.name, cookie.value)) continue
@@ -309,15 +362,22 @@ class CookieVault(context: Context, private val uid: String) {
                 .append(if (cookie.httpOnly) "1" else "0").append('\t')
                 .append(cookie.expiresEpochSec).append('\t')
                 .append(cookie.name).append('\t')
-                .append(cookie.source).append('\t')
+                // Source is written raw into a tab-separated record; only
+                // the two known constants may ever reach the file.
+                .append(if (cookie.source == SOURCE_IMPORT) SOURCE_IMPORT else SOURCE_HARVEST)
+                .append('\t')
                 .append(encoder.encodeToString(cipher.iv)).append('\t')
                 .append(encoder.encodeToString(ciphertext)).append('\n')
         }
-        val tmp = File(vaultFile.parentFile, vaultFile.name + ".tmp")
-        tmp.writeText(sb.toString(), Charsets.UTF_8)
-        if (!tmp.renameTo(vaultFile)) {
-            vaultFile.writeText(sb.toString(), Charsets.UTF_8)
-            tmp.delete()
+        return sb
+    }
+
+    private fun deleteKeyAlias() {
+        try {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (keyStore.containsAlias(keyAlias())) keyStore.deleteEntry(keyAlias())
+        } catch (e: Exception) {
+            // Nothing more we can do; the retry will surface the failure.
         }
     }
 
@@ -372,6 +432,7 @@ class CookieVault(context: Context, private val uid: String) {
     }
 
     companion object {
+        private val GLOBAL_LOCK = Any()
         const val SOURCE_IMPORT = "import"
         const val SOURCE_HARVEST = "harvest"
         const val MAX_IMPORT_CHARS = 2_000_000
@@ -380,6 +441,7 @@ class CookieVault(context: Context, private val uid: String) {
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
         private const val FILE_HEADER = "WBCOOKIES1"
+        private const val MAX_EXPIRY_EPOCH_SEC = 253_402_300_799L // 9999-12-31
 
         private val DOMAIN_RE = Regex(
             "^\\.?[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$",
@@ -414,7 +476,9 @@ class CookieVault(context: Context, private val uid: String) {
         private fun formatExpiry(epochSec: Long): String {
             val format = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US)
             format.timeZone = TimeZone.getTimeZone("GMT")
-            return format.format(Date(epochSec * 1000))
+            // Cap before multiplying: an absurd imported expiry would
+            // overflow epochSec * 1000 and wrap into the past.
+            return format.format(Date(epochSec.coerceIn(0L, MAX_EXPIRY_EPOCH_SEC) * 1000))
         }
 
         /**

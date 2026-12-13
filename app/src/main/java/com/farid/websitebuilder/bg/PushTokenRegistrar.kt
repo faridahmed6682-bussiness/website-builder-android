@@ -71,6 +71,9 @@ object PushTokenRegistrar {
      * Firebase is not configured.
      */
     fun registerCurrentToken(context: Context) {
+        // The manifest's FCM default channel must exist before a
+        // backgrounded notification-payload push can be displayed.
+        Notifications.ensureChannels(context)
         if (!isFirebaseConfigured(context)) return
         val appContext = context.applicationContext
         runCatching {
@@ -164,19 +167,30 @@ object PushTokenRegistrar {
      * device — push then simply does not persist (FCM re-delivers the
      * token via onNewToken), it never falls back to plaintext storage.
      */
-    private fun prefs(context: Context): SharedPreferences? = runCatching {
-        val appContext = context.applicationContext
-        val masterKey = MasterKey.Builder(appContext)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        EncryptedSharedPreferences.create(
-            appContext,
-            PREFS_FILE,
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
-    }.getOrNull()
+    @Volatile
+    private var cachedPrefs: SharedPreferences? = null
+
+    private fun prefs(context: Context): SharedPreferences? {
+        // Cached: building a MasterKey + EncryptedSharedPreferences hits
+        // the keystore, and the token success listener runs on the main
+        // thread — recreating it on every store/check/upload janks the UI.
+        cachedPrefs?.let { return it }
+        return synchronized(this) {
+            cachedPrefs ?: runCatching {
+                val appContext = context.applicationContext
+                val masterKey = MasterKey.Builder(appContext)
+                    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                    .build()
+                EncryptedSharedPreferences.create(
+                    appContext,
+                    PREFS_FILE,
+                    masterKey,
+                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+                )
+            }.getOrNull()?.also { cachedPrefs = it }
+        }
+    }
 
     private fun appVersion(context: Context): String = runCatching {
         @Suppress("DEPRECATION")

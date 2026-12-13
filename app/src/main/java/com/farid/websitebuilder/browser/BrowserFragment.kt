@@ -16,6 +16,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
+import com.farid.websitebuilder.core.Wiring
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -295,6 +296,10 @@ class BrowserFragment : Fragment() {
 
     override fun onDestroyView() {
         harvestCurrentPage(controller?.currentUrl)
+        // The agent must not keep driving a destroyed WebView through the
+        // registry after this view is gone (identity-checked in Wiring,
+        // so a newer tab's controller is never unregistered by mistake).
+        controller?.let { Wiring.unregisterBrowser(it) }
         // Detach before destroy: WebView.destroy() on an attached view
         // leaves the parent holding a dead child.
         webView?.let { page -> (page.parent as? ViewGroup)?.removeView(page) }
@@ -307,6 +312,7 @@ class BrowserFragment : Fragment() {
         takeoverButton = null
         takeoverNote = null
         progressBar = null
+        vault = null
         super.onDestroyView()
     }
 

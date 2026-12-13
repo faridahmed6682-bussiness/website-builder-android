@@ -79,6 +79,8 @@ object NotificationPermission {
         launcher: ActivityResultLauncher<String>,
     ): Boolean {
         if (!needsPermission(activity)) return false
+        // Showing a dialog on a finishing activity crashes (BadToken).
+        if (activity.isFinishing || activity.isDestroyed) return false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ActivityCompat.shouldShowRequestPermissionRationale(
                 activity, Manifest.permission.POST_NOTIFICATIONS
@@ -111,7 +113,10 @@ object NotificationPermission {
         if (!needsPermission(activity)) return false
         val prefs = activity.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
         if (prefs.getBoolean(KEY_ASKED_ONCE, false)) return false
-        prefs.edit().putBoolean(KEY_ASKED_ONCE, true).apply()
+        // Deliberately NOT marked here: [launch] marks it when the system
+        // prompt actually shows. Marking now would spend the one automatic
+        // ask on a rationale-dialog "পরে" tap, which must record nothing
+        // so the next in-context moment can ask again.
         return requestInContext(activity, launcher)
     }
 
@@ -141,6 +146,9 @@ object NotificationPermission {
                 Uri.fromParts("package", context.packageName, null),
             )
         }
+        // Callers may pass an application/service context, which cannot
+        // start an activity without this flag (it would silently no-op).
+        if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         runCatching { context.startActivity(intent) }
     }
 

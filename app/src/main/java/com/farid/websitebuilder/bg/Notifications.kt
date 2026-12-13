@@ -101,6 +101,21 @@ object Notifications {
         }
     }
 
+    /**
+     * Update a foreground-service notification ([ID_AGENT_WORK] /
+     * [ID_LIVE_CALL]). FGS notifications are exempt from POST_NOTIFICATIONS
+     * (they surface in the task manager even when the permission is
+     * denied), so gating these on [canPost] would freeze the progress /
+     * mute label at whatever startForeground first posted.
+     */
+    fun notifyForegroundSafe(context: Context, id: Int, notification: Notification) {
+        try {
+            NotificationManagerCompat.from(context).notify(id, notification)
+        } catch (_: SecurityException) {
+            // Permission revoked between check and post; work still ran.
+        }
+    }
+
     fun cancel(context: Context, id: Int) {
         NotificationManagerCompat.from(context).cancel(id)
     }
@@ -214,8 +229,11 @@ object Notifications {
                 if (needsInput) NotificationCompat.PRIORITY_HIGH
                 else NotificationCompat.PRIORITY_DEFAULT
             )
+            // Per-job request code: PendingIntent identity ignores extras,
+            // so one fixed code would make every done notification open
+            // whichever chat/job was posted last.
             .setContentIntent(
-                openAppPendingIntent(context, 1102, chatId = chatId, jobId = jobId)
+                openAppPendingIntent(context, doneId(jobId), chatId = chatId, jobId = jobId)
             )
             .build()
     }
@@ -236,7 +254,10 @@ object Notifications {
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setContentIntent(
                 openAppPendingIntent(
-                    context, 1103, chatId = chatId, jobId = jobId, resumeJob = true
+                    // Distinct range from doneId() so a resume prompt and a
+                    // done alert for the same job never share a PendingIntent.
+                    context, 5000 + ((jobId?.hashCode() ?: 0) and 0x3FF),
+                    chatId = chatId, jobId = jobId, resumeJob = true
                 )
             )
             .build()
@@ -252,20 +273,30 @@ object Notifications {
         muted: Boolean,
         startedAtWallMs: Long,
         mutePendingIntent: PendingIntent,
-        endPendingIntent: PendingIntent
+        endPendingIntent: PendingIntent,
+        phase: LiveCallPhase = LiveCallPhase.LISTENING
     ): Notification {
         ensureChannels(context)
         val person = Person.Builder()
             .setName(context.getString(R.string.call_assistant))
             .setImportant(true)
             .build()
+        // Backgroundে কল স্ক্রিন দেখা যায় না — নোটিফিকেশনই অবস্থা বলবে:
+        // শুনছি/ভাবছে/বলছি/মিউট, কল স্ক্রিনের লেবেলের সঙ্গে মিলিয়ে।
+        val statusText = context.getString(
+            when {
+                phase == LiveCallPhase.SPEAKING -> R.string.call_speaking
+                phase == LiveCallPhase.THINKING -> R.string.agent_thinking
+                muted -> R.string.call_muted_status
+                phase == LiveCallPhase.LISTENING -> R.string.call_listening
+                phase == LiveCallPhase.ERROR -> R.string.call_error_status
+                else -> R.string.call_idle_status
+            }
+        )
         return NotificationCompat.Builder(context, CHANNEL_LIVE_CALL)
             .setSmallIcon(android.R.drawable.sym_call_outgoing)
             .setContentTitle(context.getString(R.string.notif_live_call_title))
-            .setContentText(
-                if (muted) context.getString(R.string.call_mute)
-                else context.getString(R.string.call_listening)
-            )
+            .setContentText(statusText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_CALL)
@@ -278,7 +309,7 @@ object Notifications {
             .setStyle(NotificationCompat.CallStyle.forOngoingCall(person, endPendingIntent))
             .addAction(
                 if (muted) android.R.drawable.stat_notify_call_mute
-                else android.R.drawable.stat_notify_call_mute,
+                else android.R.drawable.ic_btn_speak_now,
                 context.getString(if (muted) R.string.call_unmute else R.string.call_mute),
                 mutePendingIntent
             )

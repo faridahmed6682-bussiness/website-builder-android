@@ -23,6 +23,7 @@ import android.widget.ScrollView
 import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -36,6 +37,7 @@ import com.farid.websitebuilder.agents.SliceStatus
 import com.farid.websitebuilder.bg.AgentWorkService
 import com.farid.websitebuilder.bg.LiveCallService
 import com.farid.websitebuilder.browser.BrowserFragment
+import com.farid.websitebuilder.chat.ProjectFiles
 import com.farid.websitebuilder.chat.SessionStore
 import com.farid.websitebuilder.connectors.ConnectorConfig
 import com.farid.websitebuilder.connectors.ConnectorOAuth
@@ -135,6 +137,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val hostedTabs = mutableSetOf<Int>()
+    private var currentTab = TAB_CHAT
     private var previewFragment: PreviewFragment? = null
     private var browserFragment: BrowserFragment? = null
     private var activityFeed: ActivityFeedView? = null
@@ -148,7 +151,10 @@ class MainActivity : AppCompatActivity() {
                 ACTION_AGENT_EVENT -> onAgentEvent(intent)
                 ACTION_SESSIONS_CHANGED -> onSessionsChanged(intent)
                 ACTION_CALL_STATE -> onCallState(intent)
-                ACTION_PREVIEW_REFRESH -> previewFragment?.refresh()
+                ACTION_PREVIEW_REFRESH -> {
+                    previewFragment?.refresh()
+                    refreshFilesFragment()
+                }
             }
         }
     }
@@ -175,6 +181,8 @@ class MainActivity : AppCompatActivity() {
         setupLiveCallPanel()
         registerEventReceiver()
         observeServiceStates()
+        setupBackPress()
+        restoreHostedFragments()
         // Browser tab hosted eagerly (page stays hidden): the agent's
         // browse_* tools drive its WebView through Wiring, so the
         // controller must exist before the first turn, not only after
@@ -190,6 +198,15 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleLaunchIntent(intent, freshLaunch = true)
+    }
+
+    override fun onPause() {
+        // Unsent composer text survives process death (Prefs.unsentDraft
+        // existed for this but was never wired up).
+        if (::etComposer.isInitialized) {
+            Prefs.get(this).unsentDraft = etComposer.text.toString()
+        }
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -278,9 +295,39 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
             ),
         )
+        // Cap the feed at 38% of the *column* (not the display): with
+        // the keyboard open the column shrinks (adjustResize) but
+        // displayMetrics.heightPixels does not, so a display-based
+        // height would squeeze the chat to zero.
+        column.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
+            val target = ((bottom - top) * 0.38f).toInt()
+            val lp = feedScroll.layoutParams
+            if (target > 0 && lp.height != target) {
+                lp.height = target
+                feedScroll.layoutParams = lp
+            }
+        }
         var hideJob: kotlinx.coroutines.Job? = null
+        var tickerJob: kotlinx.coroutines.Job? = null
         lifecycleScope.launch {
             Wiring.sliceStates.collect { states ->
+                // Elapsed-time ticker only while a slice actually runs
+                // (was a perpetual 1s wakeup for the activity's life).
+                val anyRunning = states.any {
+                    it.status == SliceStatus.RUNNING ||
+                        it.status == SliceStatus.MERGING
+                }
+                if (anyRunning && tickerJob?.isActive != true) {
+                    tickerJob = launch {
+                        while (isActive) {
+                            delay(1000)
+                            feed.tick()
+                        }
+                    }
+                } else if (!anyRunning) {
+                    tickerJob?.cancel()
+                    tickerJob = null
+                }
                 hideJob?.cancel()
                 feedScroll.visibility =
                     if (states.isEmpty()) View.GONE else View.VISIBLE
@@ -294,20 +341,6 @@ class MainActivity : AppCompatActivity() {
                             feedScroll.visibility = View.GONE
                         }
                     }
-                }
-            }
-        }
-        // Elapsed-time ticker, only while a slice is actually running.
-        lifecycleScope.launch {
-            while (isActive) {
-                delay(1000)
-                val states = Wiring.sliceStates.value
-                if (states.any {
-                        it.status == SliceStatus.RUNNING ||
-                            it.status == SliceStatus.MERGING
-                    }
-                ) {
-                    feed.tick()
                 }
             }
         }
@@ -327,6 +360,13 @@ class MainActivity : AppCompatActivity() {
     private fun sendUserText(raw: String) {
         val text = raw.trim()
         if (text.isEmpty()) return
+        if (agentWorking) {
+            // Option buttons bypass the composer's Stop state; a second
+            // same-session send would overwrite the queued turn's stash
+            // in App.pendingTurns and lose a message.
+            toast("আগের কাজটি শেষ হলে আবার পাঠান।")
+            return
+        }
         appendItem(
             ChatItem.Message(
                 id = UUID.randomUUID().toString(),
@@ -382,7 +422,11 @@ class MainActivity : AppCompatActivity() {
         val sessionId = intent.getStringExtra(EXTRA_SESSION_ID)
         if (!sessionId.isNullOrBlank() && sessionId != currentSessionId) {
             // অন্য সেশনের ঘটনা: শুধু অবস্থা জানাই, বর্তমান চ্যাটে ঢোকাই না।
-            tvStatus.text = "অন্য চ্যাটে কাজ চলছে"
+            tvStatus.text = when (intent.getStringExtra(EXTRA_TYPE)) {
+                "done" -> getString(R.string.agent_done)
+                "error" -> ""
+                else -> "অন্য চ্যাটে কাজ চলছে"
+            }
             return
         }
         when (intent.getStringExtra(EXTRA_TYPE)) {
@@ -448,6 +492,7 @@ class MainActivity : AppCompatActivity() {
                 setAgentWorking(false)
                 tvStatus.text = getString(R.string.agent_done)
                 previewFragment?.refresh()
+                refreshFilesFragment()
             }
             "status" -> {
                 tvStatus.text = intent.getStringExtra(EXTRA_TEXT)
@@ -518,6 +563,12 @@ class MainActivity : AppCompatActivity() {
             return
         }
         currentSessionId = session.id
+        // Per-chat preview/files: both tabs must show THIS chat's
+        // project (the folder the agent writes via ProjectFiles),
+        // never the default/first project or the previous chat's.
+        val projectPath = currentProjectPath()
+        previewFragment?.setProjectDir(projectPath)
+        filesFragment()?.setProjectDir(projectPath)
         prefs.edit().putString(KEY_CURRENT_SESSION, currentSessionId).apply()
         // core/App-এর লাইভ-কল ব্রিজ এই session-এই উত্তর জমা রাখে।
         Prefs.get(this).activeSessionId = currentSessionId
@@ -535,6 +586,10 @@ class MainActivity : AppCompatActivity() {
             .setMessage("“${session.title}” চ্যাটটি মুছে যাবে।")
             .setNegativeButton(R.string.cancel, null)
             .setPositiveButton(R.string.delete) { _, _ ->
+                // SessionStore is merged back into the drawer on load /
+                // sessions-changed, so deleting only the UI cache would
+                // resurrect the chat.
+                runCatching { SessionStore(this).deleteSession(session.id) }
                 sessions.removeAll { it.id == session.id }
                 prefs.edit().remove(messagesKey(session.id)).apply()
                 saveSessions()
@@ -607,6 +662,8 @@ class MainActivity : AppCompatActivity() {
             val selected = session.id == currentSessionId
             holder.title.text = session.title
             holder.title.textSize = 14f
+            holder.title.maxLines = 1
+            holder.title.ellipsize = android.text.TextUtils.TruncateAt.END
             holder.title.setTextColor(
                 ContextCompat.getColor(
                     this@MainActivity,
@@ -649,12 +706,15 @@ class MainActivity : AppCompatActivity() {
         tabLayout.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
             override fun onTabSelected(tab: TabLayout.Tab) = showTab(tab.position)
             override fun onTabUnselected(tab: TabLayout.Tab) = Unit
-            override fun onTabReselected(tab: TabLayout.Tab) = Unit
+            // Reselecting the open tab refreshes it (preview/files
+            // re-read from disk via hostTabFragment).
+            override fun onTabReselected(tab: TabLayout.Tab) = showTab(tab.position)
         })
         showTab(TAB_CHAT)
     }
 
     private fun showTab(position: Int) {
+        currentTab = position
         val pages = mapOf(
             TAB_CHAT to R.id.pageChat,
             TAB_PREVIEW to R.id.containerPreview,
@@ -671,31 +731,53 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.modeScroll).visibility = chatOnly
         findViewById<View>(R.id.composerRow).visibility = chatOnly
         hostTabFragment(position)
+        // A hidden preview must not keep running generated JS.
+        previewFragment?.setPreviewVisible(position == TAB_PREVIEW)
     }
+
+    /**
+     * The current chat's project folder — the exact root Wiring gives
+     * the agent's file tools for this session, so preview/files and
+     * the agent always agree. Null only before a session exists.
+     */
+    private fun currentProjectPath(): String? {
+        if (currentSessionId.isBlank()) return null
+        return runCatching {
+            ProjectFiles.forProject(this, currentSessionId).root.absolutePath
+        }.getOrNull()
+    }
+
+    private fun filesFragment(): FilesFragment? =
+        supportFragmentManager.findFragmentById(R.id.containerFiles)
+            as? FilesFragment
 
     /** ট্যাবের ফ্র্যাগমেন্ট প্রথমবার খোলার সময় বসে (lazy)। */
     private fun hostTabFragment(position: Int) {
         if (position == TAB_CHAT || position in hostedTabs) {
             if (position == TAB_PREVIEW) previewFragment?.refresh()
+            if (position == TAB_FILES) refreshFilesFragment()
             return
         }
         hostedTabs.add(position)
         when (position) {
             TAB_PREVIEW -> {
-                val fragment = PreviewFragment.newInstance()
+                val fragment = PreviewFragment.newInstance(currentProjectPath())
                 previewFragment = fragment
                 supportFragmentManager.beginTransaction()
                     .replace(R.id.containerPreview, fragment)
                     .commitNowAllowingStateLoss()
             }
-            TAB_FILES -> hostReflective(
-                containerId = R.id.containerFiles,
-                placeholderId = R.id.tvFilesPlaceholder,
-                candidates = listOf(
-                    "com.farid.websitebuilder.ui.FilesFragment",
-                    "com.farid.websitebuilder.ui.ArtifactsFragment",
-                ),
-            )
+            TAB_FILES -> {
+                // Direct (not reflective): it needs this chat's project
+                // path, which a no-arg reflective instance cannot get —
+                // it fell back to the first project folder instead.
+                val fragment = FilesFragment.newInstance(currentProjectPath())
+                supportFragmentManager.beginTransaction()
+                    .replace(R.id.containerFiles, fragment)
+                    .commitNowAllowingStateLoss()
+                findViewById<View>(R.id.tvFilesPlaceholder).visibility =
+                    View.GONE
+            }
             TAB_BROWSER -> {
                 // Direct (not reflective): Wiring needs the fragment's
                 // BrowserController for the agent's browse_* tools.
@@ -725,6 +807,79 @@ class MainActivity : AppCompatActivity() {
                 ),
             )
         }
+    }
+
+    /**
+     * After recreation FragmentManager restores tab fragments into
+     * their containers, but [hostedTabs]/[previewFragment]/
+     * [browserFragment] start empty — without this, opening a tab
+     * would replace the restored fragment (losing its state) and
+     * preview-refresh broadcasts would go nowhere.
+     */
+    private fun restoreHostedFragments() {
+        val containers = mapOf(
+            TAB_PREVIEW to R.id.containerPreview,
+            TAB_FILES to R.id.containerFiles,
+            TAB_BROWSER to R.id.containerBrowser,
+            TAB_KEYS to R.id.containerKeys,
+            TAB_CONNECTORS to R.id.containerConnectors,
+        )
+        val placeholders = mapOf(
+            TAB_FILES to R.id.tvFilesPlaceholder,
+            TAB_BROWSER to R.id.tvBrowserPlaceholder,
+            TAB_KEYS to R.id.tvKeysPlaceholder,
+            TAB_CONNECTORS to R.id.tvConnectorsPlaceholder,
+        )
+        for ((tab, containerId) in containers) {
+            val fragment = supportFragmentManager.findFragmentById(containerId)
+                ?: continue
+            hostedTabs.add(tab)
+            // The placeholder sits above the container in the layout;
+            // a restored fragment must not stay covered by it.
+            placeholders[tab]?.let {
+                findViewById<View>(it).visibility = View.GONE
+            }
+            when (fragment) {
+                is PreviewFragment -> previewFragment = fragment
+                is BrowserFragment -> {
+                    browserFragment = fragment
+                    findViewById<View>(R.id.tvBrowserPlaceholder).visibility =
+                        View.GONE
+                    // Its view (and controller) may not exist yet during
+                    // onCreate; register once the container is laid out.
+                    findViewById<View>(containerId).post {
+                        fragment.controller?.let { Wiring.registerBrowser(it) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun setupBackPress() {
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    when {
+                        drawer.isDrawerOpen(Gravity.START) ->
+                            drawer.closeDrawer(Gravity.START)
+                        currentTab == TAB_BROWSER &&
+                            browserFragment?.handleBackPressed() == true -> Unit
+                        else -> {
+                            isEnabled = false
+                            onBackPressedDispatcher.onBackPressed()
+                            isEnabled = true
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    /** Files tab is hosted reflectively; refresh it by container lookup
+     *  so agent-written files appear without a manual refresh tap. */
+    private fun refreshFilesFragment() {
+        filesFragment()?.refresh()
     }
 
     private fun hostReflective(containerId: Int, placeholderId: Int, candidates: List<String>) {
@@ -785,6 +940,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupComposer() {
+        val draft = Prefs.get(this).unsentDraft
+        if (draft.isNotEmpty() && etComposer.text.isEmpty()) {
+            etComposer.setText(draft)
+            etComposer.setSelection(etComposer.text.length)
+        }
         btnSend.setOnClickListener {
             if (agentWorking) {
                 startAgentService(
@@ -884,16 +1044,17 @@ class MainActivity : AppCompatActivity() {
             LIVE_CALL_SERVICE_CLASS,
             Intent(ACTION_CALL_START).putExtra(EXTRA_SESSION_ID, currentSessionId),
         )
-        // সার্ভিস না থাকলেও প্যানেল কল-অবস্থা দেখায়; spoken turn টাইপ করা
-        // বার্তার একই পথে যাবে — সেটা bg/chat স্লাইসের দায়িত্ব।
+        if (!started) {
+            // Do not paint a fake in-call panel (timer/mute/PTT) when
+            // the service never started.
+            setCallStatus("কল সার্ভিস চালু করা গেল না")
+            return
+        }
         callActive = true
         callMuted = false
         callStartedAtMs = System.currentTimeMillis()
         paintCallPanel()
-        setCallStatus(
-            if (started) getString(R.string.call_connecting)
-            else "কল সার্ভিস এখনো চালু হয়নি"
-        )
+        setCallStatus(getString(R.string.call_connecting))
         timerHandler.removeCallbacks(timerTick)
         timerHandler.post(timerTick)
     }
@@ -910,6 +1071,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun paintCallPanel() {
+        findViewById<Button>(R.id.btnCallMute).text =
+            getString(if (callMuted) R.string.call_unmute else R.string.call_mute)
         findViewById<Button>(R.id.btnCallToggle).text =
             getString(if (callActive) R.string.call_end else R.string.call_start)
         findViewById<View>(R.id.btnCallMute).visibility =
@@ -1175,8 +1338,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun messagesKey(sessionId: String) = "messages_$sessionId"
 
-    private fun loadMessages(sessionId: String): List<ChatItem> {
-        val result = mutableListOf<ChatItem>()
+    /** Prefs-cache messages only (no SessionStore merge). */
+    private fun loadCachedMessages(sessionId: String): MutableList<ChatItem.Message> {
+        val result = mutableListOf<ChatItem.Message>()
         try {
             val array = JSONArray(prefs.getString(messagesKey(sessionId), "[]"))
             for (i in 0 until array.length()) {
@@ -1200,6 +1364,11 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
             // নষ্ট ক্যাশ হলে খালি চ্যাট — ক্র্যাশ নয়।
         }
+        return result
+    }
+
+    private fun loadMessages(sessionId: String): List<ChatItem> {
+        val result = loadCachedMessages(sessionId)
         // ব্যাকগ্রাউন্ড/লাইভ turn-এর broadcast মিস হলে prefs ক্যাশ পিছিয়ে
         // থাকে; SessionStore-এ বেশি বার্তা থাকলে সেটাই সত্য।
         val stored = runCatching {
@@ -1223,10 +1392,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun persistMessage(item: ChatItem.Message) {
-        val existing = loadMessages(currentSessionId)
-            .filterIsInstance<ChatItem.Message>()
-            .toMutableList()
-        existing.add(item)
+        // Cache-only load: loadMessages() merges SessionStore, which
+        // already contains this message by broadcast time, so appending
+        // to the merged list duplicated it in the cache (and the larger
+        // cache then won the next load, showing it twice).
+        val existing = loadCachedMessages(currentSessionId)
+        if (existing.none { it.id == item.id }) existing.add(item)
         val trimmed = existing.takeLast(MAX_CACHED_MESSAGES)
         val array = JSONArray()
         trimmed.forEach { message ->

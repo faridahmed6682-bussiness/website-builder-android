@@ -93,19 +93,33 @@ data class BulkAddResult(val results: List<AddKeyResult>) {
     val invalid: Int get() = results.count { it is AddKeyResult.Invalid }
 }
 
-/** Shared factory so every keys-slice store uses identical encryption. */
-internal fun encryptedPrefs(context: Context, fileName: String): SharedPreferences {
-    val masterKey = MasterKey.Builder(context.applicationContext)
-        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-        .build()
-    return EncryptedSharedPreferences.create(
-        context.applicationContext,
-        fileName,
-        masterKey,
-        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-    )
-}
+/**
+ * Shared factory so every keys-slice store uses identical encryption.
+ *
+ * Instances are cached per file for the process: several KeyStore /
+ * KeyPool instances exist at once (App, Keys screen, health checker),
+ * and creating EncryptedSharedPreferences for the same file
+ * concurrently races its keyset initialisation, besides hitting the
+ * keystore on every construction. The cache holds the application
+ * context only (through the prefs), never an Activity.
+ */
+private val encryptedPrefsCache = HashMap<String, SharedPreferences>()
+
+internal fun encryptedPrefs(context: Context, fileName: String): SharedPreferences =
+    synchronized(encryptedPrefsCache) {
+        encryptedPrefsCache.getOrPut(fileName) {
+            val masterKey = MasterKey.Builder(context.applicationContext)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            EncryptedSharedPreferences.create(
+                context.applicationContext,
+                fileName,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+            )
+        }
+    }
 
 /**
  * Pure parsing / codec helpers (no Android types) so they stay unit
@@ -227,7 +241,12 @@ internal object KeyCodec {
 class KeyStore(context: Context) {
 
     private val prefs: SharedPreferences = encryptedPrefs(context, PREFS_FILE)
-    private val lock = Any()
+
+    // Process-wide, not per-instance: App, the Keys screen and the
+    // health checker each hold their own KeyStore over the same file,
+    // so a per-instance lock would not exclude check-then-write races
+    // (duplicate add, lost disable) between them.
+    private val lock: Any get() = sharedLock
 
     /**
      * Adds one key. [provider] null means auto-detect from the prefix.
@@ -357,5 +376,6 @@ class KeyStore(context: Context) {
 
     private companion object {
         const val PREFS_FILE = "wba_keys_encrypted"
+        val sharedLock = Any()
     }
 }

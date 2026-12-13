@@ -1,5 +1,6 @@
 package com.farid.websitebuilder.connectors
 
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -23,7 +24,9 @@ import androidx.appcompat.widget.AppCompatButton
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.LifecycleCoroutineScope
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
@@ -69,10 +72,17 @@ class ConnectorsFragment : Fragment() {
      * (activity needs a matching intent-filter; see report).
      */
     fun handleOAuthCallback(uri: Uri) {
+        // May be called before onCreateView or after detach; never crash
+        // on requireContext()/lateinit for a redirect.
+        val ctx = context?.applicationContext ?: return
+        if (!::store.isInitialized) {
+            store = ConnectorStore(ctx)
+            config = ConnectorConfig(ctx)
+        }
         lifecycleScope.launch {
-            val result = ConnectorOAuth.handleCallback(requireContext(), store, config, uri)
+            val result = ConnectorOAuth.handleCallback(ctx, store, config, uri)
             Toast.makeText(
-                requireContext(),
+                ctx,
                 result.fold(
                     onSuccess = { "${it.name} সংযুক্ত হয়েছে ✓" },
                     onFailure = { "সংযোগ ব্যর্থ: ${it.message}" },
@@ -115,7 +125,21 @@ fun createConnectorsView(
     }
 
     render()
-    scope.launch { store.statuses.collect { render() } }
+    // Collect only while attached: createConnectorsView runs on every
+    // onCreateView, and an uncancelled collector per recreation would
+    // keep rendering detached view trees for the fragment's lifetime.
+    var collectJob: Job? = null
+    scroll.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) {
+            if (collectJob?.isActive == true) return
+            collectJob = scope.launch { store.statuses.collect { render() } }
+        }
+
+        override fun onViewDetachedFromWindow(v: View) {
+            collectJob?.cancel()
+            collectJob = null
+        }
+    })
     return scroll
 }
 
@@ -160,22 +184,37 @@ private fun connectorCard(
 
     val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
 
+    // An expired connection must offer reconnect (the status line says
+    // "আবার যুক্ত করুন"), not only disconnect.
+    fun connect() {
+        when {
+            needsConfig -> showClientIdDialog(context, def, config, rerender)
+            def.isOAuth -> ConnectorOAuth.launch(context, def, store, config)
+            else -> showPatDialog(context, def, store, scope)
+        }
+    }
     val mainButton = AppCompatButton(context).apply {
         text = when {
+            status.expired -> "আবার যুক্ত করুন"
             status.connected -> "বিচ্ছিন্ন করুন"
             needsConfig -> "কনফিগ করুন"
             else -> "যুক্ত করুন"
         }
         setOnClickListener {
-            when {
-                status.connected -> confirmDisconnect(context, def, store)
-                needsConfig -> showClientIdDialog(context, def, config, rerender)
-                def.isOAuth -> ConnectorOAuth.launch(context, def, store, config)
-                else -> showPatDialog(context, def, store, scope)
+            if (status.connected && !status.expired) {
+                confirmDisconnect(context, def, store)
+            } else {
+                connect()
             }
         }
     }
     row.addView(mainButton)
+    if (status.expired) {
+        row.addView(AppCompatButton(context).apply {
+            text = "বিচ্ছিন্ন করুন"
+            setOnClickListener { confirmDisconnect(context, def, store) }
+        })
+    }
 
     if (def.isOAuth && !status.connected && !needsConfig) {
         row.addView(AppCompatButton(context).apply {
@@ -221,7 +260,10 @@ private fun showPatDialog(
 ) {
     val input = EditText(context).apply {
         hint = "টোকেন পেস্ট করুন"
-        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or
+            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        // A token must never be offered to autofill/password managers.
+        importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
         setSingleLine(true)
     }
     val container = LinearLayout(context).apply {
@@ -246,6 +288,7 @@ private fun showPatDialog(
         .setView(container)
         .setPositiveButton("যুক্ত করুন") { _, _ ->
             val token = input.text?.toString()?.trim().orEmpty()
+            input.text?.clear()
             if (token.isEmpty()) {
                 Toast.makeText(context, "টোকেন খালি — কিছু পেস্ট করুন", Toast.LENGTH_SHORT).show()
                 return@setPositiveButton
@@ -261,6 +304,8 @@ private fun showPatDialog(
                         store.saveToken(def.id, token, verified = false)
                         toast(context, "${def.name} যুক্ত হয়েছে (টোকেন যাচাই হয়নি)")
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     toast(context, "যুক্ত করা যায়নি: ${e.message}")
                 }
@@ -319,7 +364,10 @@ private fun showClientIdDialog(
 
 private fun openUrl(context: Context, url: String) {
     try {
-        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
     } catch (e: ActivityNotFoundException) {
         Toast.makeText(context, "ব্রাউজার পাওয়া যায়নি", Toast.LENGTH_SHORT).show()
     }
@@ -351,7 +399,7 @@ object ConnectorOAuth {
     fun launch(context: Context, def: ConnectorDef, store: ConnectorStore, config: ConnectorConfig) {
         val clientId = config.clientId(def.id)
         val endpoint = def.authorizationEndpoint
-        if (clientId == null || endpoint == null) {
+        if (clientId == null || endpoint == null || !Http.isAllowedUrl(endpoint)) {
             // Honest state, never a dead button.
             Toast.makeText(context, "আগে Client ID কনফিগ করুন", Toast.LENGTH_LONG).show()
             return
@@ -380,6 +428,7 @@ object ConnectorOAuth {
         val intent = Intent(Intent.ACTION_VIEW, uri).apply {
             // Request a Custom Tab (see class doc); harmless if unsupported.
             putExtra("android.support.customtabs.extra.TITLE_VISIBILITY", 1)
+            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         try {
             context.startActivity(intent)
@@ -401,24 +450,34 @@ object ConnectorOAuth {
         config: ConnectorConfig,
         uri: Uri,
     ): Result<ConnectorDef> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val connectorId = uri.lastPathSegment
                 ?: throw IllegalArgumentException("Redirect URI-তে connector id নেই")
             val def = Connectors.byId(connectorId)
                 ?: throw IllegalArgumentException("অজানা connector: $connectorId")
+            // Consume the handshake FIRST, whatever this redirect carries:
+            // it is single-use, and leaving it pending after an error/cancel
+            // would keep the state+verifier valid for a later injected code.
+            val (expectedState, verifier) = store.consumeOAuthHandshake(def.id)
+                ?: throw IllegalStateException("চলমান সাইন-ইন পাওয়া যায়নি — আবার চেষ্টা করুন")
             uri.getQueryParameter("error")?.let {
                 throw IllegalStateException("সাইন-ইন বাতিল/ব্যর্থ: $it")
             }
             val code = uri.getQueryParameter("code")
                 ?: throw IllegalStateException("Redirect-এ authorization code নেই")
-            val (expectedState, verifier) = store.consumeOAuthHandshake(def.id)
-                ?: throw IllegalStateException("চলমান সাইন-ইন পাওয়া যায়নি — আবার চেষ্টা করুন")
-            require(uri.getQueryParameter("state") == expectedState) {
+            val givenState = uri.getQueryParameter("state").orEmpty()
+            require(
+                MessageDigest.isEqual(
+                    givenState.toByteArray(Charsets.UTF_8),
+                    expectedState.toByteArray(Charsets.UTF_8),
+                ),
+            ) {
                 "State মেলেনি — নিরাপত্তার জন্য বাতিল করা হলো"
             }
             val clientId = config.clientId(def.id)
                 ?: throw IllegalStateException("Client ID কনফিগ করা নেই")
             val tokenEndpoint = def.tokenEndpoint
+                ?.takeIf { Http.isAllowedUrl(it) }
                 ?: throw IllegalStateException("${def.name}-এর token endpoint নেই")
 
             val form = FormBody.Builder()
@@ -455,7 +514,13 @@ object ConnectorOAuth {
                     refreshToken = json.str("refresh_token"),
                 )
             }
-            def
+            Result.success(def)
+        } catch (e: CancellationException) {
+            // Never swallow cancellation (runCatching would): a cancelled
+            // exchange must not go on to save a token.
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 

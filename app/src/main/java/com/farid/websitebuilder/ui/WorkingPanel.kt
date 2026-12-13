@@ -1,0 +1,1753 @@
+package com.farid.websitebuilder.ui
+
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.PermissionInfo
+import android.content.res.ColorStateList
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import android.text.TextUtils
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import com.farid.websitebuilder.R
+import com.farid.websitebuilder.auth.AuthManager
+import com.farid.websitebuilder.auth.AuthState
+import com.farid.websitebuilder.bg.AgentWorkService
+import com.farid.websitebuilder.bg.LiveCallService
+import com.farid.websitebuilder.bg.NotificationPermission
+import com.farid.websitebuilder.browser.CookieVault
+import com.farid.websitebuilder.chat.SessionStore
+import com.farid.websitebuilder.core.AgentMode
+import com.farid.websitebuilder.core.Prefs
+import com.farid.websitebuilder.core.Session
+import com.farid.websitebuilder.core.ToolCall
+import com.farid.websitebuilder.core.ToolCallStatus
+import com.farid.websitebuilder.core.Wiring
+import com.google.android.material.bottomsheet.BottomSheetBehavior
+import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.tabs.TabLayout
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * "Is working" panel: a bottom sheet that answers, at a glance, what the
+ * assistant is doing right now and what it did today.
+ *
+ * Header: avatar (custom photo or generated default from [AvatarStore])
+ * with a working/idle status dot and an edit-avatar badge, assistant
+ * name, live status line, share + close buttons.
+ *
+ * Tabs (Bengali labels): কাজকর্ম (Activity) • 🛡 অনুমতি (Permissions) •
+ * 🖥 ব্রাউজার (Browser) • ইতিহাস (History) • পরিচয় (Identity).
+ *
+ * Everything shown is real app state, never placeholder data:
+ *  - Activity: subagent slices from [Wiring.sliceStates] (mapped through
+ *    the existing [ActivityStep.fromSlice]), persisted tool calls from
+ *    the current chat session ([SessionStore]), live chat tool steps
+ *    (via [WorkingPanelHooks.liveToolSteps]), the background agent job
+ *    ([AgentWorkService.state]) and the live call
+ *    ([LiveCallService.state]) — grouped আজ / গতকাল / আগের কাজ with a
+ *    spinner while running, green ✓ done, red ✕ failed.
+ *  - Permissions: the manifest's `android.permission.*` list checked
+ *    live against the system; tapping a row opens app settings.
+ *  - Browser: the browser tab's controller state (via
+ *    [WorkingPanelHooks.browserState], because `Wiring`'s controller is
+ *    private) plus cookie-vault counts/domains (values are never read).
+ *  - History: chat sessions from [SessionStore], newest first.
+ *  - Identity: assistant name/avatar plus Google sign-in state
+ *    ([AuthManager]) and the app version.
+ * Where a source has nothing yet, the tab says so honestly instead of
+ * inventing rows.
+ *
+ * ## Hook lines for MainActivity (coordinator wires; this file edits nothing else)
+ *
+ * ```kotlin
+ * // field (so the avatar picker launcher registers before STARTED):
+ * private var workingPanel: WorkingPanelHandle? = null
+ * private val avatarPicker = AvatarPickerController(this) {
+ *     workingPanel?.refreshAvatar()
+ * }
+ *
+ * // wherever the panel should open (header avatar tap / status tap):
+ * workingPanel = WorkingPanel.show(
+ *     this,
+ *     WorkingPanelHooks(
+ *         onEditAvatarClick = { avatarPicker.showDialog() },
+ *         currentSessionId = { currentSessionId },
+ *         liveToolSteps = {
+ *             chatAdapter.snapshot().filterIsInstance<ChatItem.ToolStep>()
+ *         },
+ *         browserState = {
+ *             browserFragment?.controller?.let { ctrl ->
+ *                 WorkingBrowserState(
+ *                     url = ctrl.currentUrl,
+ *                     title = ctrl.currentTitle,
+ *                     paused = ctrl.paused,
+ *                     canGoBack = ctrl.canGoBack,
+ *                     canGoForward = ctrl.canGoForward,
+ *                     actionsUsed = ctrl.actionsUsed,
+ *                     actionsRemaining = ctrl.actionsRemaining,
+ *                 )
+ *             }
+ *         },
+ *         onOpenBrowserTab = { tabLayout.getTabAt(TAB_BROWSER)?.select() },
+ *         onSessionClick = { sessionId ->
+ *             selectSession(sessionId, closeDrawer = true)
+ *             tabLayout.getTabAt(TAB_CHAT)?.select()
+ *         },
+ *     ),
+ * )
+ * ```
+ *
+ * All hooks are optional: with none supplied the panel still shows real
+ * slices/permissions/history/identity and honest empty states for the
+ * browser and avatar editing. Sign-in/out buttons appear only when
+ * [WorkingPanelHooks.onSignInClick] / [WorkingPanelHooks.onSignOutClick]
+ * are supplied, because the account-picker flow belongs to the activity.
+ */
+
+/** The panel's five tabs, in display order. */
+enum class WorkingTab(val labelBn: String) {
+    ACTIVITY("কাজকর্ম"),
+    PERMISSIONS("🛡 অনুমতি"),
+    BROWSER("🖥 ব্রাউজার"),
+    HISTORY("ইতিহাস"),
+    IDENTITY("পরিচয়"),
+}
+
+/**
+ * Snapshot of the browser tab, supplied by the coordinator from
+ * `BrowserFragment.controller` (see hook lines above). Counts only —
+ * never page content or cookie values.
+ */
+data class WorkingBrowserState(
+    val url: String?,
+    val title: String?,
+    /** True while the user has taken over and agent actions are paused. */
+    val paused: Boolean,
+    val canGoBack: Boolean,
+    val canGoForward: Boolean,
+    val actionsUsed: Int,
+    val actionsRemaining: Int,
+)
+
+/** Optional callbacks into the hosting activity. All default to absent. */
+class WorkingPanelHooks(
+    /** Edit-avatar badge / avatar tap. Null → honest "not wired yet" toast. */
+    val onEditAvatarClick: (() -> Unit)? = null,
+    /** Current chat session id, for its persisted tool calls + history badge. */
+    val currentSessionId: () -> String = { "" },
+    /** Live tool-step cards currently in the chat list. */
+    val liveToolSteps: () -> List<ChatItem.ToolStep> = { emptyList() },
+    /** Browser tab state, or null when the tab has not been hosted yet. */
+    val browserState: () -> WorkingBrowserState? = { null },
+    /** "ব্রাউজার ট্যাবে যান" button. Null → button hidden. */
+    val onOpenBrowserTab: (() -> Unit)? = null,
+    /** History row tap (panel dismisses itself first). Null → toast. */
+    val onSessionClick: ((String) -> Unit)? = null,
+    /** Identity tab sign-in button. Null → button hidden, note shown. */
+    val onSignInClick: (() -> Unit)? = null,
+    /** Identity tab sign-out button. Null → button hidden. */
+    val onSignOutClick: (() -> Unit)? = null,
+    /** Share button override. Null → built-in text share sheet. */
+    val onShareClick: (() -> Unit)? = null,
+    /**
+     * Cookie-vault uid. Must match the uid the browser tab was hosted
+     * with (`BrowserFragment.newInstance(uid = "local")` today).
+     */
+    val cookieVaultUid: String = "local",
+)
+
+/** Handle returned by [WorkingPanel.show] so the coordinator can refresh it. */
+class WorkingPanelHandle internal constructor(
+    val dialog: BottomSheetDialog,
+    private val panel: WorkingPanelView,
+) {
+    val isShowing: Boolean get() = dialog.isShowing
+
+    /** Re-read the avatar + name (call after the avatar picker imports). */
+    fun refreshAvatar() = panel.refreshAvatar()
+
+    /** Re-read every data source and re-render. */
+    fun refresh() = panel.refreshAll()
+
+    fun selectTab(tab: WorkingTab) = panel.selectTab(tab)
+
+    fun dismiss() {
+        if (dialog.isShowing) dialog.dismiss()
+    }
+}
+
+object WorkingPanel {
+
+    /**
+     * One shared [AuthManager]: constructing one registers a Firebase
+     * auth listener, so the panel must not create a new one per open.
+     */
+    @Volatile
+    private var authManager: AuthManager? = null
+
+    internal fun auth(context: Context): AuthManager =
+        authManager ?: synchronized(this) {
+            authManager ?: AuthManager(context.applicationContext)
+                .also { authManager = it }
+        }
+
+    /**
+     * Show the panel as a bottom sheet over [activity]. Live sources
+     * (slices, agent job, live call) keep it updated while it is open;
+     * collectors are cancelled on dismiss.
+     */
+    fun show(
+        activity: AppCompatActivity,
+        hooks: WorkingPanelHooks = WorkingPanelHooks(),
+        initialTab: WorkingTab = WorkingTab.ACTIVITY,
+    ): WorkingPanelHandle {
+        val panel = WorkingPanelView(activity, hooks, initialTab)
+        val dialog = BottomSheetDialog(activity)
+        panel.onCloseRequest = { dialog.dismiss() }
+        dialog.setContentView(panel.root)
+        dialog.setOnDismissListener { panel.onDismissed() }
+        dialog.behavior.apply {
+            state = BottomSheetBehavior.STATE_EXPANDED
+            skipCollapsed = true
+            isFitToContents = true
+        }
+        if (!activity.isFinishing && !activity.isDestroyed) {
+            dialog.show()
+            panel.onShown()
+        }
+        return WorkingPanelHandle(dialog, panel)
+    }
+}
+
+/**
+ * The sheet's view tree + state. Built entirely in code (no new layout
+ * resources), styled from the app palette in `res/values/colors.xml`.
+ */
+internal class WorkingPanelView(
+    private val activity: AppCompatActivity,
+    private val hooks: WorkingPanelHooks,
+    initialTab: WorkingTab,
+) {
+    private val context: Context get() = activity
+
+    val root: LinearLayout
+
+    private val avatarImage: ImageView
+    private val statusDot: View
+    private val nameView: TextView
+    private val statusView: TextView
+    private val subStatusView: TextView
+    private val tabLayout: TabLayout
+    private val scrollView: ScrollView
+    private val contentColumn: LinearLayout
+    private lateinit var closeButton: TextView
+
+    /** Dismiss the owning dialog (wired by [WorkingPanel.show]). */
+    var onCloseRequest: (() -> Unit)? = null
+
+    private var currentTab: WorkingTab = initialTab
+    private var tasks: List<WorkingTask> = emptyList()
+    private var persistedToolTasks: List<WorkingTask> = emptyList()
+    private var sessions: List<Session> = emptyList()
+    private var cookieStatus: CookieVault.Status? = null
+    private var dataLoaded = false
+    private val expandedIds = mutableSetOf<String>()
+    private val jobs = mutableListOf<Job>()
+    private var dismissed = false
+
+    init {
+        root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadii = floatArrayOf(
+                    dp(24).toFloat(), dp(24).toFloat(),
+                    dp(24).toFloat(), dp(24).toFloat(),
+                    0f, 0f, 0f, 0f,
+                )
+                setColor(color(R.color.surface))
+            }
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (context.resources.displayMetrics.heightPixels * 0.84f).toInt(),
+            )
+        }
+
+        // Drag handle.
+        root.addView(
+            View(context).apply {
+                background = rounded(color(R.color.surface_container_highest), 2)
+            },
+            LinearLayout.LayoutParams(dp(40), dp(4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(10)
+                bottomMargin = dp(4)
+            },
+        )
+
+        // ---------------------------------------------------------- header
+        val header = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(8), dp(12), dp(8))
+        }
+
+        val avatarFrame = FrameLayout(context)
+        avatarImage = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            contentDescription = "সহকারীর ছবি — বদলাতে ট্যাপ করুন"
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onEditAvatar() }
+        }
+        avatarFrame.addView(
+            avatarImage,
+            FrameLayout.LayoutParams(dp(60), dp(60), Gravity.TOP or Gravity.START),
+        )
+        statusDot = View(context).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(color(R.color.text_hint))
+                setStroke(dp(2), color(R.color.surface))
+            }
+        }
+        avatarFrame.addView(
+            statusDot,
+            FrameLayout.LayoutParams(dp(16), dp(16), Gravity.TOP or Gravity.END),
+        )
+        val editBadge = TextView(context).apply {
+            text = "✎"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(color(R.color.on_primary))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(color(R.color.primary))
+                setStroke(dp(2), color(R.color.surface))
+            }
+            contentDescription = "অ্যাভাটার বদলান"
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onEditAvatar() }
+        }
+        avatarFrame.addView(
+            editBadge,
+            FrameLayout.LayoutParams(dp(26), dp(26), Gravity.BOTTOM or Gravity.END),
+        )
+        header.addView(
+            avatarFrame,
+            LinearLayout.LayoutParams(dp(68), dp(68)),
+        )
+
+        val nameColumn = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, dp(8), 0)
+        }
+        nameView = TextView(context).apply {
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(color(R.color.text_primary))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        statusView = TextView(context).apply {
+            textSize = 13f
+            setTextColor(color(R.color.text_secondary))
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        subStatusView = TextView(context).apply {
+            textSize = 12f
+            setTextColor(color(R.color.text_hint))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        nameColumn.addView(nameView)
+        nameColumn.addView(statusView)
+        nameColumn.addView(subStatusView)
+        header.addView(
+            nameColumn,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+
+        val shareButton = MaterialButton(context).apply {
+            text = "শেয়ার"
+            textSize = 13f
+            isAllCaps = false
+            cornerRadius = dp(12)
+            backgroundTintList = ColorStateList.valueOf(color(R.color.surface_container_high))
+            setTextColor(color(R.color.text_primary))
+            contentDescription = "আজকের কাজ শেয়ার করুন"
+            setOnClickListener { onShare() }
+        }
+        header.addView(
+            shareButton,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40),
+            ).apply { marginEnd = dp(8) },
+        )
+
+        closeButton = TextView(context).apply {
+            text = "✕"
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setTextColor(color(R.color.text_secondary))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(color(R.color.surface_container_high))
+            }
+            contentDescription = "বন্ধ করুন"
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { dismissSheet() }
+        }
+        header.addView(closeButton, LinearLayout.LayoutParams(dp(40), dp(40)))
+        root.addView(header)
+
+        // ------------------------------------------------------------ tabs
+        tabLayout = TabLayout(context).apply {
+            tabMode = TabLayout.MODE_SCROLLABLE
+            setBackgroundColor(color(R.color.surface))
+            setTabTextColors(color(R.color.text_secondary), color(R.color.primary))
+            setSelectedTabIndicatorColor(color(R.color.primary))
+            isTabIndicatorFullWidth = false
+        }
+        for (tab in WorkingTab.entries) {
+            tabLayout.addTab(tabLayout.newTab().setText(tab.labelBn))
+        }
+        tabLayout.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
+            override fun onTabSelected(tab: TabLayout.Tab) {
+                currentTab = WorkingTab.entries[tab.position]
+                renderContent()
+            }
+
+            override fun onTabUnselected(tab: TabLayout.Tab) = Unit
+            override fun onTabReselected(tab: TabLayout.Tab) = Unit
+        })
+        root.addView(
+            tabLayout,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        root.addView(
+            View(context).apply { setBackgroundColor(color(R.color.divider)) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)),
+        )
+
+        // --------------------------------------------------------- content
+        contentColumn = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(24))
+        }
+        scrollView = ScrollView(context).apply {
+            isFillViewport = true
+            addView(
+                contentColumn,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        root.addView(
+            scrollView,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+            ),
+        )
+
+        refreshAvatar()
+        rebuildTasks()
+        renderHeader()
+        // Select the initial tab without firing a redundant render first.
+        tabLayout.getTabAt(initialTab.ordinal)?.select()
+        renderContent()
+    }
+
+    /** Called by [WorkingPanel.show] once the dialog is actually showing. */
+    fun onShown() {
+        refreshAll()
+        observeLiveSources()
+    }
+
+    fun onDismissed() {
+        dismissed = true
+        jobs.forEach { it.cancel() }
+        jobs.clear()
+    }
+
+    fun selectTab(tab: WorkingTab) {
+        tabLayout.getTabAt(tab.ordinal)?.select()
+    }
+
+    // ------------------------------------------------------------ lifecycle
+
+    /** Re-read disk-backed sources (sessions, tool calls, cookies). */
+    fun refreshAll() {
+        if (dismissed) return
+        runCatching { WorkingPanel.auth(context).refreshState() }
+        val sessionId = hooks.currentSessionId().ifBlank {
+            Prefs.get(context).activeSessionId
+        }
+        jobs += activity.lifecycleScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                val store = SessionStore(context)
+                val allSessions = runCatching { store.listSessions() }
+                    .getOrDefault(emptyList())
+                val toolTasks = if (sessionId.isBlank()) {
+                    emptyList()
+                } else {
+                    runCatching {
+                        store.messages(sessionId)
+                            .flatMap { message -> message.toolCalls }
+                            .takeLast(MAX_TOOL_TASKS)
+                            .map { it.toWorkingTask() }
+                    }.getOrDefault(emptyList())
+                }
+                val cookies = runCatching {
+                    CookieVault(context, hooks.cookieVaultUid).status()
+                }.getOrNull()
+                Triple(allSessions, toolTasks, cookies)
+            }
+            if (dismissed) return@launch
+            sessions = loaded.first
+            persistedToolTasks = loaded.second
+            cookieStatus = loaded.third
+            dataLoaded = true
+            rebuildTasks()
+            renderHeader()
+            renderContent()
+        }
+    }
+
+    /** Keep header + Activity live while the sheet is open. */
+    private fun observeLiveSources() {
+        jobs += activity.lifecycleScope.launch {
+            Wiring.sliceStates.collect {
+                if (dismissed) return@collect
+                rebuildTasks()
+                renderHeader()
+                if (currentTab == WorkingTab.ACTIVITY) renderContent()
+            }
+        }
+        jobs += activity.lifecycleScope.launch {
+            AgentWorkService.state.collect {
+                if (dismissed) return@collect
+                rebuildTasks()
+                renderHeader()
+                if (currentTab == WorkingTab.ACTIVITY) renderContent()
+            }
+        }
+        jobs += activity.lifecycleScope.launch {
+            LiveCallService.state.collect {
+                if (dismissed) return@collect
+                rebuildTasks()
+                renderHeader()
+                if (currentTab == WorkingTab.ACTIVITY) renderContent()
+            }
+        }
+        // 1s ticker so running rows' elapsed time advances.
+        jobs += activity.lifecycleScope.launch {
+            while (isActive && !dismissed) {
+                delay(1_000L)
+                if (tasks.any { it.status == WorkingTaskStatus.RUNNING }) {
+                    renderHeader()
+                    if (currentTab == WorkingTab.ACTIVITY) renderContent(keepScroll = true)
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- header
+
+    fun refreshAvatar() {
+        val name = AvatarStore.assistantDisplayName(context)
+        nameView.text = name
+        val cached = AvatarStore.peekCachedBitmap(context)
+        if (cached != null) {
+            avatarImage.setImageBitmap(cached)
+        } else {
+            // Generated default immediately; swap in the custom photo
+            // when the async load lands (never blocks the sheet opening).
+            avatarImage.setImageBitmap(AvatarStore.defaultBitmap(dp(60), name))
+            AvatarStore.loadCustomBitmapAsync(context) { bitmap ->
+                if (!dismissed && bitmap != null) avatarImage.setImageBitmap(bitmap)
+            }
+        }
+        if (currentTab == WorkingTab.IDENTITY) renderContent()
+    }
+
+    private fun renderHeader() {
+        val now = System.currentTimeMillis()
+        val agent = AgentWorkService.state.value
+        val call = LiveCallService.state.value
+        val working = WorkingPanelData.isWorking(tasks, agent.running)
+        statusDot.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(
+                color(
+                    when {
+                        call.inCall -> R.color.info
+                        working -> R.color.success
+                        else -> R.color.text_hint
+                    },
+                ),
+            )
+            setStroke(dp(2), color(R.color.surface))
+        }
+        val runningTask = tasks.firstOrNull { it.status == WorkingTaskStatus.RUNNING }
+        statusView.text = when {
+            call.inCall -> "● লাইভ কলে আছে" + if (call.muted) " (মিউট)" else ""
+            working -> {
+                val what = runningTask?.title?.takeIf { it.isNotBlank() }
+                    ?: agent.statusText.takeIf { it.isNotBlank() }
+                if (what != null) "● কাজ করছে — $what" else "● কাজ করছে"
+            }
+            else -> "○ এখন অবসরে আছে — নতুন কাজের অপেক্ষায়"
+        }
+        statusView.setTextColor(
+            color(
+                when {
+                    call.inCall -> R.color.info
+                    working -> R.color.success
+                    else -> R.color.text_secondary
+                },
+            ),
+        )
+        val today = WorkingPanelData.todayTasks(tasks, now)
+        val doneToday = today.count { it.status == WorkingTaskStatus.DONE }
+        val runningToday = today.count { it.status == WorkingTaskStatus.RUNNING }
+        subStatusView.text = when {
+            today.isEmpty() -> "আজ এখনো কোনো কাজ হয়নি"
+            runningToday > 0 ->
+                "আজ ${WorkingPanelData.bnNumber(doneToday)}টি কাজ শেষ, " +
+                    "${WorkingPanelData.bnNumber(runningToday)}টি চলছে"
+            else -> "আজ ${WorkingPanelData.bnNumber(doneToday)}টি কাজ শেষ"
+        }
+        // Running-count badge on the Activity tab.
+        val activityTab = tabLayout.getTabAt(WorkingTab.ACTIVITY.ordinal)
+        val runningCount = tasks.count { it.status == WorkingTaskStatus.RUNNING }
+        if (runningCount > 0) {
+            activityTab?.orCreateBadge?.number = runningCount
+        } else {
+            activityTab?.removeBadge()
+        }
+        root.contentDescription =
+            "${nameView.text}: ${statusView.text}. ${subStatusView.text}"
+    }
+
+    private fun onEditAvatar() {
+        val hook = hooks.onEditAvatarClick
+        if (hook != null) {
+            hook()
+        } else {
+            toast("অ্যাভাটার বদলানোর সুবিধা এখনো এই প্যানেলে যুক্ত হয়নি")
+        }
+    }
+
+    private fun onShare() {
+        val hook = hooks.onShareClick
+        if (hook != null) {
+            hook()
+            return
+        }
+        val name = AvatarStore.assistantDisplayName(context)
+        val text = WorkingPanelData.shareSummaryBn(
+            name, tasks, System.currentTimeMillis(),
+        )
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "$name — আজকের কাজ")
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        runCatching {
+            activity.startActivity(Intent.createChooser(send, "শেয়ার করুন"))
+        }.onFailure { toast("শেয়ার করার মতো কোনো অ্যাপ পাওয়া যায়নি") }
+    }
+
+    // ------------------------------------------------------------- task merge
+
+    /**
+     * Merge every real task source into one list. Order of preference on
+     * duplicate ids: slices, live steps, persisted tool calls, then the
+     * synthetic agent-job / live-call rows (only when nothing more
+     * specific already represents that work).
+     */
+    private fun rebuildTasks() {
+        val merged = LinkedHashMap<String, WorkingTask>()
+
+        for (slice in Wiring.sliceStates.value) {
+            val task = slice.toWorkingTask()
+            merged.putIfAbsent(task.id, task)
+        }
+
+        val liveSteps = runCatching { hooks.liveToolSteps() }
+            .getOrDefault(emptyList())
+        for (step in liveSteps) {
+            // Finished live cards duplicate the persisted tool calls once
+            // those are loaded; keep live rows only while they run (or
+            // when there is no persisted history to duplicate).
+            val isRunning = step.status == ChatItem.ToolStatus.RUNNING
+            if (!isRunning && persistedToolTasks.isNotEmpty()) continue
+            val task = step.toWorkingTask()
+            merged.putIfAbsent(task.id, task)
+        }
+
+        for (task in persistedToolTasks) {
+            merged.putIfAbsent(task.id, task)
+        }
+
+        val agent = AgentWorkService.state.value
+        val anyRunning = merged.values.any {
+            it.status == WorkingTaskStatus.RUNNING
+        }
+        if (agent.running && !anyRunning) {
+            val sessionTitle = sessions.firstOrNull { it.id == agent.chatId }
+                ?.title?.takeIf { it.isNotBlank() }
+            val task = WorkingTask(
+                id = "agent-job-${agent.jobId ?: "current"}",
+                title = agent.statusText.takeIf { it.isNotBlank() }
+                    ?: "কাজ চলছে",
+                subtitle = sessionTitle ?: "মূল এজেন্ট",
+                status = WorkingTaskStatus.RUNNING,
+            )
+            merged.putIfAbsent(task.id, task)
+        }
+
+        val call = LiveCallService.state.value
+        if (call.inCall) {
+            val task = WorkingTask(
+                id = "live-call",
+                title = "লাইভ কল",
+                subtitle = if (call.muted) "কল চলছে (মিউট)" else "কল চলছে",
+                status = WorkingTaskStatus.RUNNING,
+                startedAtMs = call.startedAtWallMs.takeIf { it > 0L },
+            )
+            merged.putIfAbsent(task.id, task)
+        }
+
+        tasks = merged.values
+            .sortedWith(
+                compareByDescending<WorkingTask> {
+                    it.status == WorkingTaskStatus.RUNNING
+                }.thenByDescending { it.sortTimeMs ?: Long.MAX_VALUE },
+            )
+            .take(MAX_TASKS)
+    }
+
+    private fun com.farid.websitebuilder.agents.SliceState.toWorkingTask(): WorkingTask {
+        // Reuse the ActivityFeed mapping so both surfaces agree.
+        val step = ActivityStep.fromSlice(this)
+        return WorkingTask(
+            id = "slice-${step.id}",
+            title = step.title,
+            subtitle = listOfNotNull(
+                step.agentLabel?.takeIf { it.isNotBlank() },
+                currentTool?.takeIf { it.isNotBlank() }
+                    ?.let { WorkingPanelData.toolLabelBn(it) },
+                detail.takeIf { it.isNotBlank() },
+            ).joinToString(" • "),
+            status = when (step.status) {
+                ActivityStepStatus.QUEUED -> WorkingTaskStatus.QUEUED
+                ActivityStepStatus.RUNNING -> WorkingTaskStatus.RUNNING
+                ActivityStepStatus.DONE -> WorkingTaskStatus.DONE
+                ActivityStepStatus.FAILED -> WorkingTaskStatus.FAILED
+                ActivityStepStatus.CANCELLED -> WorkingTaskStatus.CANCELLED
+            },
+            startedAtMs = step.startedAtMs,
+            finishedAtMs = step.finishedAtMs,
+            detail = listOfNotNull(
+                step.detail.takeIf { it.isNotBlank() },
+                step.error?.takeIf { it.isNotBlank() }?.let { "সমস্যা: $it" },
+            ).joinToString("\n"),
+        )
+    }
+
+    private fun ToolCall.toWorkingTask(): WorkingTask = WorkingTask(
+        id = "tool-$id",
+        title = WorkingPanelData.toolLabelBn(name),
+        subtitle = summary.takeIf { it.isNotBlank() }
+            ?: "টুল কল",
+        status = when (status) {
+            ToolCallStatus.PENDING -> WorkingTaskStatus.QUEUED
+            ToolCallStatus.RUNNING -> WorkingTaskStatus.RUNNING
+            ToolCallStatus.SUCCEEDED -> WorkingTaskStatus.DONE
+            ToolCallStatus.FAILED -> WorkingTaskStatus.FAILED
+            ToolCallStatus.CANCELLED -> WorkingTaskStatus.CANCELLED
+        },
+        startedAtMs = startedAtMs.takeIf { it > 0L },
+        finishedAtMs = finishedAtMs.takeIf { it > 0L },
+        // Raw arguments/results are deliberately not shown: they can
+        // contain whole file contents. The summary line is the detail.
+        detail = if (summary.length > DETAIL_MIN_CHARS) summary else "",
+    )
+
+    private fun ChatItem.ToolStep.toWorkingTask(): WorkingTask = WorkingTask(
+        id = "live-$id",
+        title = title,
+        subtitle = detail,
+        status = when (status) {
+            ChatItem.ToolStatus.RUNNING -> WorkingTaskStatus.RUNNING
+            ChatItem.ToolStatus.DONE -> WorkingTaskStatus.DONE
+            ChatItem.ToolStatus.FAILED -> WorkingTaskStatus.FAILED
+            ChatItem.ToolStatus.INFO -> WorkingTaskStatus.INFO
+        },
+        detail = if (detail.length > DETAIL_MIN_CHARS) detail else "",
+    )
+
+    // -------------------------------------------------------------- rendering
+
+    private fun renderContent(keepScroll: Boolean = false) {
+        val scrollY = if (keepScroll) scrollView.scrollY else 0
+        contentColumn.removeAllViews()
+        when (currentTab) {
+            WorkingTab.ACTIVITY -> renderActivity()
+            WorkingTab.PERMISSIONS -> renderPermissions()
+            WorkingTab.BROWSER -> renderBrowser()
+            WorkingTab.HISTORY -> renderHistory()
+            WorkingTab.IDENTITY -> renderIdentity()
+        }
+        if (keepScroll && scrollY > 0) {
+            scrollView.post { scrollView.scrollTo(0, scrollY) }
+        } else if (!keepScroll) {
+            scrollView.scrollTo(0, 0)
+        }
+    }
+
+    // ------------------------------------------------------------- Activity
+
+    private fun renderActivity() {
+        val now = System.currentTimeMillis()
+        if (tasks.isEmpty()) {
+            contentColumn.addView(
+                emptyState(
+                    icon = "○",
+                    title = "আজ এখনো কোনো কাজ হয়নি",
+                    body = if (dataLoaded) {
+                        "সহকারীকে কোনো কাজ দিলে এখানে ধাপে ধাপে দেখা যাবে — " +
+                            "কোনটা চলছে, কোনটা শেষ, কোনটা ব্যর্থ হলো।"
+                    } else {
+                        "কাজের তথ্য লোড হচ্ছে…"
+                    },
+                ),
+            )
+            return
+        }
+        for ((group, rows) in WorkingPanelData.groupTasks(tasks, now)) {
+            contentColumn.addView(
+                sectionHeader(
+                    "${group.labelBn} • ${WorkingPanelData.bnNumber(rows.size)}টি কাজ",
+                ),
+            )
+            for (task in rows) {
+                contentColumn.addView(taskRow(task, now))
+            }
+        }
+    }
+
+    private fun taskRow(task: WorkingTask, nowMs: Long): View {
+        val expanded = task.id in expandedIds
+        val row = cardRow()
+        row.addView(statusIcon(task.status))
+
+        val column = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        column.addView(
+            TextView(context).apply {
+                text = task.title
+                textSize = 14f
+                setTextColor(
+                    color(
+                        if (task.status == WorkingTaskStatus.QUEUED) {
+                            R.color.text_secondary
+                        } else {
+                            R.color.text_primary
+                        },
+                    ),
+                )
+                maxLines = if (expanded) 4 else 2
+                ellipsize = TextUtils.TruncateAt.END
+            },
+        )
+        val subtitle = buildString {
+            if (task.subtitle.isNotBlank()) append(task.subtitle)
+            if (task.status == WorkingTaskStatus.RUNNING) {
+                if (isNotEmpty()) append(" • ")
+                append("চলছে")
+                task.startedAtMs?.let { started ->
+                    append(" ")
+                    append(WorkingPanelData.formatElapsedBn(nowMs - started))
+                }
+            } else if (task.status == WorkingTaskStatus.FAILED) {
+                if (isNotEmpty()) append(" • ")
+                append("ব্যর্থ")
+            } else if (task.status == WorkingTaskStatus.QUEUED) {
+                if (isNotEmpty()) append(" • ")
+                append("অপেক্ষায়")
+            }
+        }
+        if (subtitle.isNotBlank()) {
+            column.addView(
+                TextView(context).apply {
+                    text = subtitle
+                    textSize = 12f
+                    setTextColor(color(R.color.text_secondary))
+                    maxLines = if (expanded) 6 else 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, dp(2), 0, 0)
+                },
+            )
+        }
+        if (expanded && task.detail.isNotBlank()) {
+            column.addView(
+                TextView(context).apply {
+                    text = task.detail
+                    textSize = 12f
+                    setTextColor(color(R.color.text_secondary))
+                    setPadding(0, dp(6), 0, 0)
+                },
+            )
+        }
+        row.addView(
+            column,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { marginStart = dp(12); marginEnd = dp(8) },
+        )
+
+        val timeText = when {
+            task.status == WorkingTaskStatus.RUNNING -> "এখন"
+            task.sortTimeMs != null ->
+                WorkingPanelData.formatClockBn(task.sortTimeMs!!)
+            else -> ""
+        }
+        if (timeText.isNotEmpty()) {
+            row.addView(
+                TextView(context).apply {
+                    text = timeText
+                    textSize = 11f
+                    setTextColor(color(R.color.text_hint))
+                },
+            )
+        }
+        if (task.detail.isNotBlank()) {
+            row.addView(
+                TextView(context).apply {
+                    text = if (expanded) "▾" else "▸"
+                    textSize = 14f
+                    setTextColor(color(R.color.text_hint))
+                    setPadding(dp(6), 0, 0, 0)
+                },
+            )
+            row.isClickable = true
+            row.isFocusable = true
+            row.setOnClickListener {
+                if (expanded) expandedIds.remove(task.id) else expandedIds.add(task.id)
+                renderContent(keepScroll = true)
+            }
+        }
+        row.contentDescription = buildString {
+            append(task.title).append(", ").append(task.status.labelBn)
+            if (task.subtitle.isNotBlank()) append(", ").append(task.subtitle)
+            if (timeText.isNotEmpty()) append(", ").append(timeText)
+        }
+        return row
+    }
+
+    /** Spinner while running, green ✓ done, red ✕ failed, ○ queued. */
+    private fun statusIcon(status: WorkingTaskStatus): View {
+        val statusColor = color(
+            when (status) {
+                WorkingTaskStatus.DONE -> R.color.success
+                WorkingTaskStatus.FAILED -> R.color.error
+                WorkingTaskStatus.RUNNING -> R.color.info
+                WorkingTaskStatus.CANCELLED -> R.color.warning
+                WorkingTaskStatus.INFO -> R.color.primary
+                WorkingTaskStatus.QUEUED -> R.color.text_hint
+            },
+        )
+        val frame = FrameLayout(context).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(withAlpha(statusColor, 0x26))
+                setStroke(dp(1), withAlpha(statusColor, 0x66))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+        }
+        if (status == WorkingTaskStatus.RUNNING) {
+            frame.addView(
+                ProgressBar(context).apply {
+                    isIndeterminate = true
+                    indeterminateTintList = ColorStateList.valueOf(statusColor)
+                },
+                FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER),
+            )
+        } else {
+            frame.addView(
+                TextView(context).apply {
+                    text = when (status) {
+                        WorkingTaskStatus.DONE -> "✓"
+                        WorkingTaskStatus.FAILED -> "✕"
+                        WorkingTaskStatus.CANCELLED -> "⊘"
+                        WorkingTaskStatus.INFO -> "i"
+                        else -> "○"
+                    }
+                    textSize = 16f
+                    gravity = Gravity.CENTER
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(statusColor)
+                },
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+        }
+        return frame
+    }
+
+    // ----------------------------------------------------------- Permissions
+
+    private data class PermissionRow(
+        val permission: String,
+        val granted: Boolean,
+        val runtime: Boolean,
+        val noteBn: String?,
+    )
+
+    private fun permissionRows(): List<PermissionRow> {
+        val pm = context.packageManager
+        val requested = runCatching {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(context.packageName, PackageManager.GET_PERMISSIONS)
+                .requestedPermissions?.toList().orEmpty()
+        }.getOrDefault(emptyList())
+        val notificationsEnabled = runCatching {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE)
+                as? NotificationManager
+            manager?.areNotificationsEnabled() ?: true
+        }.getOrDefault(true)
+
+        return requested
+            .filter { it.startsWith("android.permission.") }
+            .distinct()
+            .map { permission ->
+                val granted = ContextCompat.checkSelfPermission(context, permission) ==
+                    PackageManager.PERMISSION_GRANTED
+                val runtime = runCatching {
+                    val info = pm.getPermissionInfo(permission, 0)
+                    val base = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        info.protectionLevel and PermissionInfo.PROTECTION_MASK_BASE
+                    } else {
+                        @Suppress("DEPRECATION")
+                        info.protectionLevel
+                    }
+                    base == PermissionInfo.PROTECTION_DANGEROUS
+                }.getOrDefault(false)
+                val note = when {
+                    permission == "android.permission.POST_NOTIFICATIONS" &&
+                        granted && !notificationsEnabled ->
+                        "অনুমতি আছে, কিন্তু নোটিফিকেশন বন্ধ করা"
+                    permission == "android.permission.POST_NOTIFICATIONS" &&
+                        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ->
+                        "এই ফোনে আলাদা অনুমতি লাগে না"
+                    else -> null
+                }
+                PermissionRow(permission, granted, runtime, note)
+            }
+            .sortedWith(
+                compareByDescending<PermissionRow> { it.runtime }
+                    .thenBy { WorkingPanelData.permissionLabelBn(it.permission).titleBn },
+            )
+    }
+
+    private fun renderPermissions() {
+        val rows = permissionRows()
+        val grantedCount = rows.count { it.granted }
+        contentColumn.addView(
+            infoCard(
+                icon = "🛡",
+                title = "${WorkingPanelData.bnNumber(grantedCount)}/" +
+                    "${WorkingPanelData.bnNumber(rows.size)}টি অনুমতি দেওয়া আছে",
+                body = "যেসব অনুমতি আপনি নিজে দেন বা বন্ধ করতে পারেন, সেগুলো " +
+                    "আগে দেখানো হয়েছে। যেকোনো সারিতে ট্যাপ করলে অ্যাপ সেটিংস খুলবে।",
+            ),
+        )
+        if (rows.isEmpty()) {
+            contentColumn.addView(
+                emptyState(
+                    icon = "🛡",
+                    title = "কোনো অনুমতির তথ্য পাওয়া যায়নি",
+                    body = "অ্যাপের অনুমতির তালিকা পড়া যায়নি।",
+                ),
+            )
+            return
+        }
+        for (row in rows) {
+            val label = WorkingPanelData.permissionLabelBn(row.permission)
+            val view = cardRow()
+            view.addView(
+                statusIcon(
+                    if (row.granted) WorkingTaskStatus.DONE else WorkingTaskStatus.FAILED,
+                ),
+            )
+            val column = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            column.addView(
+                TextView(context).apply {
+                    text = label.titleBn
+                    textSize = 14f
+                    setTextColor(color(R.color.text_primary))
+                },
+            )
+            column.addView(
+                TextView(context).apply {
+                    text = row.noteBn ?: label.purposeBn
+                    textSize = 12f
+                    setTextColor(
+                        color(
+                            if (row.noteBn != null) R.color.warning
+                            else R.color.text_secondary
+                        ),
+                    )
+                    setPadding(0, dp(2), 0, 0)
+                },
+            )
+            view.addView(
+                column,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { marginStart = dp(12); marginEnd = dp(8) },
+            )
+            view.addView(
+                chip(
+                    text = when {
+                        row.granted && row.runtime -> "দেওয়া আছে"
+                        row.granted -> "ইনস্টলেই দেওয়া"
+                        else -> "দেওয়া হয়নি"
+                    },
+                    textColorRes = if (row.granted) R.color.success else R.color.error,
+                ),
+            )
+            view.isClickable = true
+            view.isFocusable = true
+            view.contentDescription =
+                "${label.titleBn}: ${if (row.granted) "দেওয়া আছে" else "দেওয়া হয়নি"}। " +
+                    "সেটিংস খুলতে ট্যাপ করুন"
+            view.setOnClickListener { openAppSettings() }
+            contentColumn.addView(view)
+        }
+        contentColumn.addView(
+            actionButton("অ্যাপ সেটিংস খুলুন", filled = false) { openAppSettings() },
+        )
+    }
+
+    private fun openAppSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", context.packageName, null),
+        )
+        runCatching { activity.startActivity(intent) }
+            .onFailure { toast("সেটিংস খোলা যায়নি") }
+    }
+
+    // --------------------------------------------------------------- Browser
+
+    private fun renderBrowser() {
+        val state = runCatching { hooks.browserState() }.getOrNull()
+        if (state == null) {
+            contentColumn.addView(
+                emptyState(
+                    icon = "🖥",
+                    title = "ব্রাউজার এখনো খোলা হয়নি",
+                    body = "ব্রাউজার ট্যাব খুললে এখানে দেখা যাবে কোন পেজ খোলা আছে, " +
+                        "কে চালাচ্ছে — আপনি নাকি সহকারী।",
+                ),
+            )
+        } else {
+            val url = state.url?.takeIf { it.isNotBlank() && it != "about:blank" }
+            contentColumn.addView(
+                infoCard(
+                    icon = "🖥",
+                    title = state.title?.takeIf { it.isNotBlank() }
+                        ?: if (url != null) "পেজ খোলা আছে" else "কোনো পেজ খোলা নেই",
+                    body = url ?: "এখনো কোনো ওয়েবসাইট খোলা হয়নি।",
+                ),
+            )
+            contentColumn.addView(
+                infoRow(
+                    "কে চালাচ্ছে",
+                    if (state.paused) {
+                        "আপনি — সহকারীর ব্রাউজার কাজ থামানো আছে"
+                    } else {
+                        "সহকারী চালাতে পারবে"
+                    },
+                ),
+            )
+            contentColumn.addView(
+                infoRow(
+                    "পিছনে / সামনে",
+                    "${if (state.canGoBack) "পিছনে যাওয়া যাবে" else "পিছনে যাওয়া যাবে না"} • " +
+                        if (state.canGoForward) "সামনে যাওয়া যাবে" else "সামনে যাওয়া যাবে না",
+                ),
+            )
+            contentColumn.addView(
+                infoRow(
+                    "ব্রাউজার অ্যাকশন",
+                    "ব্যবহৃত ${WorkingPanelData.bnNumber(state.actionsUsed)}টি, " +
+                        "বাকি ${WorkingPanelData.bnNumber(state.actionsRemaining)}টি",
+                ),
+            )
+        }
+
+        val cookies = cookieStatus
+        contentColumn.addView(sectionHeader("সেভ করা লগইন (কুকি)"))
+        when {
+            !dataLoaded -> contentColumn.addView(
+                infoRow("অবস্থা", "লোড হচ্ছে…"),
+            )
+            cookies == null || cookies.count == 0 -> contentColumn.addView(
+                infoRow(
+                    "অবস্থা",
+                    "কোনো লগইন সেভ করা নেই — ব্রাউজার ট্যাব থেকে কুকি ইমপোর্ট করা যাবে",
+                ),
+            )
+            else -> {
+                contentColumn.addView(
+                    infoRow(
+                        "সেভ করা কুকি",
+                        "${WorkingPanelData.bnNumber(cookies.count)}টি, " +
+                            "${WorkingPanelData.bnNumber(cookies.domains.size)}টি সাইটের",
+                    ),
+                )
+                if (cookies.domains.isNotEmpty()) {
+                    contentColumn.addView(
+                        infoRow(
+                            "সাইটগুলো",
+                            cookies.domains.take(MAX_COOKIE_DOMAINS)
+                                .joinToString(", ") +
+                                if (cookies.domains.size > MAX_COOKIE_DOMAINS) {
+                                    " …আরো " + WorkingPanelData.bnNumber(
+                                        cookies.domains.size - MAX_COOKIE_DOMAINS,
+                                    ) + "টি"
+                                } else {
+                                    ""
+                                },
+                        ),
+                    )
+                }
+                cookies.earliestExpiryEpochSec?.let { expirySec ->
+                    val nowMs = System.currentTimeMillis()
+                    val expiryMs = expirySec * 1_000L
+                    contentColumn.addView(
+                        infoRow(
+                            "সবচেয়ে আগে মেয়াদ শেষ",
+                            if (expiryMs > nowMs) {
+                                WorkingPanelData.formatDateBn(expiryMs, nowMs)
+                            } else {
+                                "মেয়াদ শেষ হয়ে গেছে"
+                            },
+                        ),
+                    )
+                }
+                contentColumn.addView(
+                    noteText("কুকির মান এখানে কখনো দেখানো হয় না — শুধু সংখ্যা আর সাইটের নাম।"),
+                )
+            }
+        }
+
+        hooks.onOpenBrowserTab?.let { open ->
+            contentColumn.addView(
+                actionButton("ব্রাউজার ট্যাবে যান", filled = true) {
+                    dismissSheet()
+                    open()
+                },
+            )
+        }
+    }
+
+    // --------------------------------------------------------------- History
+
+    private fun renderHistory() {
+        if (sessions.isEmpty()) {
+            contentColumn.addView(
+                emptyState(
+                    icon = "○",
+                    title = if (dataLoaded) "এখনো কোনো চ্যাট নেই" else "লোড হচ্ছে…",
+                    body = if (dataLoaded) {
+                        "নতুন চ্যাট শুরু করলে আগের সব চ্যাট এখানে পাওয়া যাবে।"
+                    } else {
+                        "চ্যাটের ইতিহাস লোড হচ্ছে…"
+                    },
+                ),
+            )
+            return
+        }
+        val now = System.currentTimeMillis()
+        val currentId = hooks.currentSessionId().ifBlank {
+            Prefs.get(context).activeSessionId
+        }
+        val grouped = sessions.groupBy {
+            WorkingPanelData.dayGroupOf(it.updatedAtMs, now)
+        }
+        for (group in WorkingDayGroup.entries) {
+            val rows = grouped[group] ?: continue
+            if (rows.isEmpty()) continue
+            contentColumn.addView(
+                sectionHeader(
+                    "${group.labelBn} • ${WorkingPanelData.bnNumber(rows.size)}টি চ্যাট",
+                ),
+            )
+            for (session in rows) {
+                contentColumn.addView(sessionRow(session, currentId, now))
+            }
+        }
+    }
+
+    private fun sessionRow(session: Session, currentId: String, nowMs: Long): View {
+        val row = cardRow()
+        row.addView(
+            statusIcon(
+                when {
+                    session.isRunning -> WorkingTaskStatus.RUNNING
+                    session.id == currentId -> WorkingTaskStatus.INFO
+                    else -> WorkingTaskStatus.QUEUED
+                },
+            ),
+        )
+        val column = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        column.addView(
+            TextView(context).apply {
+                text = session.title.takeIf { it.isNotBlank() } ?: "নতুন চ্যাট"
+                textSize = 14f
+                setTextColor(
+                    color(
+                        if (session.id == currentId) R.color.primary
+                        else R.color.text_primary
+                    ),
+                )
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            },
+        )
+        val subtitle = buildString {
+            append(modeLabelBn(session.mode))
+            if (session.messageCount > 0) {
+                append(" • ")
+                append(WorkingPanelData.bnNumber(session.messageCount))
+                append("টি বার্তা")
+            }
+            if (session.isRunning) append(" • কাজ চলছে")
+            else if (session.id == currentId) append(" • এখন খোলা আছে")
+            if (session.lastMessagePreview.isNotBlank()) {
+                append("\n")
+                append(session.lastMessagePreview)
+            }
+        }
+        column.addView(
+            TextView(context).apply {
+                text = subtitle
+                textSize = 12f
+                setTextColor(color(R.color.text_secondary))
+                maxLines = 3
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(2), 0, 0)
+            },
+        )
+        row.addView(
+            column,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { marginStart = dp(12); marginEnd = dp(8) },
+        )
+        row.addView(
+            TextView(context).apply {
+                text = WorkingPanelData.relativeBn(session.updatedAtMs, nowMs)
+                textSize = 11f
+                setTextColor(color(R.color.text_hint))
+            },
+        )
+        row.isClickable = true
+        row.isFocusable = true
+        row.contentDescription =
+            "${session.title.ifBlank { "নতুন চ্যাট" }}, " +
+                WorkingPanelData.relativeBn(session.updatedAtMs, nowMs)
+        row.setOnClickListener {
+            val hook = hooks.onSessionClick
+            if (hook != null) {
+                dismissSheet()
+                hook(session.id)
+            } else {
+                toast("চ্যাট খোলার সুবিধা এখনো এই প্যানেলে যুক্ত হয়নি")
+            }
+        }
+        return row
+    }
+
+    private fun modeLabelBn(mode: AgentMode): String = when (mode) {
+        AgentMode.CODER -> "ওয়েব বিল্ডার"
+        AgentMode.GENERAL -> "সাধারণ সহকারী"
+        AgentMode.IMAGE -> "ছবি বানানো"
+        AgentMode.SEARCH -> "ওয়েব সার্চ"
+    }
+
+    // -------------------------------------------------------------- Identity
+
+    private fun renderIdentity() {
+        val name = AvatarStore.assistantDisplayName(context)
+        val hasCustom = runCatching { AvatarStore.hasCustomAvatar(context) }
+            .getOrDefault(false)
+        contentColumn.addView(
+            infoCard(
+                icon = "◉",
+                title = name,
+                body = if (hasCustom) {
+                    val updated = AvatarStore.lastUpdatedAtMs(context)
+                    "নিজের বেছে নেওয়া ছবি ব্যবহার হচ্ছে" +
+                        if (updated > 0L) {
+                            " • বদলানো হয়েছে " + WorkingPanelData.relativeBn(
+                                updated, System.currentTimeMillis(),
+                            )
+                        } else {
+                            ""
+                        }
+                } else {
+                    "ডিফল্ট ছবি ব্যবহার হচ্ছে — নামের প্রথম অক্ষর দিয়ে তৈরি"
+                },
+            ),
+        )
+        contentColumn.addView(
+            actionButton("অ্যাভাটার বদলান", filled = false) { onEditAvatar() },
+        )
+
+        contentColumn.addView(sectionHeader("সাইন ইন"))
+        val authState = runCatching { WorkingPanel.auth(context).state.value }
+            .getOrNull()
+        val prefs = Prefs.get(context)
+        when (authState) {
+            is AuthState.SignedIn -> {
+                val user = authState.user
+                contentColumn.addView(
+                    infoRow(
+                        "অবস্থা",
+                        "সাইন ইন করা আছে" +
+                            (user.displayName?.takeIf { it.isNotBlank() }
+                                ?.let { " — $it" } ?: ""),
+                    ),
+                )
+                user.email?.takeIf { it.isNotBlank() }?.let { email ->
+                    contentColumn.addView(infoRow("ইমেইল", email))
+                }
+                hooks.onSignOutClick?.let { signOut ->
+                    contentColumn.addView(
+                        actionButton("সাইন আউট", filled = false) { signOut() },
+                    )
+                }
+            }
+            is AuthState.SignedOut -> {
+                contentColumn.addView(infoRow("অবস্থা", "সাইন ইন করা নেই"))
+                if (prefs.isSignedIn) {
+                    contentColumn.addView(
+                        infoRow(
+                            "সেভ করা অ্যাকাউন্ট",
+                            prefs.accountDisplayName.ifBlank { prefs.accountEmail },
+                        ),
+                    )
+                }
+                val signIn = hooks.onSignInClick
+                if (signIn != null) {
+                    contentColumn.addView(
+                        actionButton("সাইন ইন করুন", filled = true) { signIn() },
+                    )
+                } else {
+                    contentColumn.addView(
+                        noteText(
+                            "সাইন ইন এই প্যানেল থেকে এখনো যুক্ত হয়নি। সাইন ইন ছাড়াও " +
+                                "নিজের কী ও ফ্রি মডেল দিয়ে অ্যাপ চলবে।",
+                        ),
+                    )
+                }
+            }
+            is AuthState.NotConfigured -> {
+                contentColumn.addView(
+                    infoRow(
+                        "অবস্থা",
+                        "এই বিল্ডে Google সাইন ইন সেটআপ করা নেই",
+                    ),
+                )
+                contentColumn.addView(
+                    noteText(
+                        "সাইন ইন ছাড়াও অ্যাপ চলবে — নিজের কী ও ফ্রি মডেল ব্যবহার করা যাবে।",
+                    ),
+                )
+            }
+            null -> contentColumn.addView(
+                infoRow("অবস্থা", "সাইন ইন অবস্থা পড়া যায়নি"),
+            )
+        }
+
+        contentColumn.addView(sectionHeader("অ্যাপ"))
+        val version = runCatching {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull()
+        contentColumn.addView(
+            infoRow(
+                "সংস্করণ",
+                version?.let { WorkingPanelData.bnDigits(it) } ?: "জানা নেই",
+            ),
+        )
+        contentColumn.addView(
+            infoRow(
+                "নোটিফিকেশন অনুমতি",
+                if (NotificationPermission.isGranted(context)) {
+                    "দেওয়া আছে"
+                } else {
+                    "দেওয়া হয়নি"
+                },
+            ),
+        )
+    }
+
+    // ------------------------------------------------------------ row helpers
+
+    private fun cardRow(): LinearLayout = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        background = rounded(color(R.color.surface_container), 14)
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { bottomMargin = dp(8) }
+    }
+
+    private fun sectionHeader(text: String): TextView = TextView(context).apply {
+        this.text = text
+        textSize = 13f
+        setTypeface(typeface, Typeface.BOLD)
+        setTextColor(color(R.color.text_secondary))
+        setPadding(0, dp(10), 0, dp(8))
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+    }
+
+    private fun infoCard(icon: String, title: String, body: String): View {
+        val row = cardRow()
+        row.addView(
+            TextView(context).apply {
+                text = icon
+                textSize = 20f
+                gravity = Gravity.CENTER
+                setTextColor(color(R.color.primary))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(withAlpha(color(R.color.primary), 0x26))
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            },
+        )
+        val column = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        column.addView(
+            TextView(context).apply {
+                text = title
+                textSize = 15f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(color(R.color.text_primary))
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            },
+        )
+        column.addView(
+            TextView(context).apply {
+                text = body
+                textSize = 12f
+                setTextColor(color(R.color.text_secondary))
+                setPadding(0, dp(2), 0, 0)
+            },
+        )
+        row.addView(
+            column,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { marginStart = dp(12) },
+        )
+        return row
+    }
+
+    private fun infoRow(label: String, value: String): View {
+        val row = cardRow()
+        val column = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        column.addView(
+            TextView(context).apply {
+                text = label
+                textSize = 12f
+                setTextColor(color(R.color.text_hint))
+            },
+        )
+        column.addView(
+            TextView(context).apply {
+                text = value
+                textSize = 14f
+                setTextColor(color(R.color.text_primary))
+                setPadding(0, dp(2), 0, 0)
+            },
+        )
+        row.addView(
+            column,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        return row
+    }
+
+    private fun emptyState(icon: String, title: String, body: String): View {
+        val column = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(24), dp(36), dp(24), dp(24))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        column.addView(
+            TextView(context).apply {
+                text = icon
+                textSize = 34f
+                gravity = Gravity.CENTER
+                setTextColor(color(R.color.text_hint))
+            },
+        )
+        column.addView(
+            TextView(context).apply {
+                text = title
+                textSize = 15f
+                gravity = Gravity.CENTER
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(color(R.color.text_primary))
+                setPadding(0, dp(10), 0, 0)
+            },
+        )
+        column.addView(
+            TextView(context).apply {
+                text = body
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setTextColor(color(R.color.text_secondary))
+                setPadding(0, dp(6), 0, 0)
+            },
+        )
+        return column
+    }
+
+    private fun noteText(text: String): TextView = TextView(context).apply {
+        this.text = text
+        textSize = 12f
+        setTextColor(color(R.color.text_hint))
+        setPadding(dp(4), dp(2), dp(4), dp(10))
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+    }
+
+    private fun chip(text: String, textColorRes: Int): TextView =
+        TextView(context).apply {
+            this.text = text
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setTextColor(color(textColorRes))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(withAlpha(color(textColorRes), 0x26))
+            }
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }
+
+    private fun actionButton(
+        text: String,
+        filled: Boolean,
+        onClick: () -> Unit,
+    ): MaterialButton = MaterialButton(context).apply {
+        this.text = text
+        textSize = 14f
+        isAllCaps = false
+        cornerRadius = dp(12)
+        if (filled) {
+            backgroundTintList = ColorStateList.valueOf(color(R.color.primary))
+            setTextColor(color(R.color.on_primary))
+        } else {
+            backgroundTintList =
+                ColorStateList.valueOf(color(R.color.surface_container_high))
+            setTextColor(color(R.color.text_primary))
+        }
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(48),
+        ).apply { topMargin = dp(6); bottomMargin = dp(6) }
+        setOnClickListener { onClick() }
+    }
+
+    // ------------------------------------------------------------------ misc
+
+    private fun dismissSheet() {
+        onCloseRequest?.invoke()
+    }
+
+    private fun toast(message: String) {
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun color(resId: Int): Int = ContextCompat.getColor(context, resId)
+
+    private fun dp(value: Int): Int =
+        (value * context.resources.displayMetrics.density).toInt()
+
+    private fun rounded(fillColor: Int, radiusDp: Int): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(fillColor)
+        }
+
+    private fun withAlpha(color: Int, alpha: Int): Int =
+        (alpha shl 24) or (color and 0x00FFFFFF)
+
+    private companion object {
+        const val MAX_TASKS = 80
+        const val MAX_TOOL_TASKS = 50
+        const val MAX_COOKIE_DOMAINS = 8
+        const val DETAIL_MIN_CHARS = 90
+    }
+}

@@ -65,7 +65,9 @@ class ChatAdapter(
 
     /** একই id-র টুল ধাপ থাকলে সেটি আপডেট করে, না থাকলে নতুন যোগ করে। */
     fun upsertToolStep(step: ChatItem.ToolStep) {
-        val index = items.indexOfFirst { it.id == step.id }
+        // Only a ToolStep may be replaced: replacing a Message would
+        // change the view type under a recycled MessageHolder (cast crash).
+        val index = items.indexOfFirst { it is ChatItem.ToolStep && it.id == step.id }
         if (index >= 0) {
             items[index] = step
             notifyItemChanged(index)
@@ -150,7 +152,8 @@ class ChatAdapter(
                         text = option
                         textSize = 13f
                         isAllCaps = false
-                        minHeight = dp(ctx, 44)
+                        minHeight = dp(ctx, 48)
+                        maxWidth = (ctx.resources.displayMetrics.widthPixels * 0.78f).toInt()
                         setTextColor(ContextCompat.getColor(ctx, R.color.on_primary_container))
                         background = rounded(ctx, R.color.primary_container, radiusDp = 12f)
                         layoutParams = LinearLayout.LayoutParams(

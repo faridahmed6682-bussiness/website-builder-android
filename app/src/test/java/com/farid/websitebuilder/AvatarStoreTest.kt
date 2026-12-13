@@ -1,0 +1,49 @@
+package com.farid.websitebuilder
+
+import com.farid.websitebuilder.ui.AvatarStore
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Pure-logic tests for the generated default avatar (initial + gradient).
+ * The Android-touching parts of AvatarStore (picker, decode, storage) need
+ * a device/emulator; these cover the name handling every surface shares.
+ */
+class AvatarStoreTest {
+
+    @Test
+    fun `blank name falls back to the Bengali default initial`() {
+        assertEquals("স", AvatarStore.initialFor(null))
+        assertEquals("স", AvatarStore.initialFor(""))
+        assertEquals("স", AvatarStore.initialFor("   "))
+        assertEquals("স", AvatarStore.initialFor("সহকারী"))
+    }
+
+    @Test
+    fun `latin initial is upper-cased`() {
+        assertEquals("M", AvatarStore.initialFor("millie"))
+        assertEquals("N", AvatarStore.initialFor("  Nexus"))
+    }
+
+    @Test
+    fun `bengali initial keeps the whole grapheme cluster`() {
+        // "মিলি" must not be cut into a bare "ম" + dangling vowel sign;
+        // the first cluster is "মি".
+        assertEquals("মি", AvatarStore.initialFor("মিলি"))
+        assertTrue(AvatarStore.initialFor("ফরিদ").startsWith("ফ"))
+    }
+
+    @Test
+    fun `gradient is deterministic per name`() {
+        val first = AvatarStore.gradientColorsFor("মিলি")
+        val second = AvatarStore.gradientColorsFor("মিলি")
+        assertEquals(first.toList(), second.toList())
+        assertEquals(2, first.size)
+        // Blank and the default name agree, so header/notification match.
+        assertEquals(
+            AvatarStore.gradientColorsFor(null).toList(),
+            AvatarStore.gradientColorsFor("সহকারী").toList(),
+        )
+    }
+}

@@ -74,9 +74,42 @@ object Http {
     )
 
     fun isLoopbackHost(host: String): Boolean {
-        val h = host.lowercase().trim('[', ']')
+        var h = host.trim().lowercase()
+        // Strip one matching pair of brackets around an IPv6 literal
+        // only; a bracketed IPv4/name is not a valid host and must
+        // fail closed.
+        if (h.length >= 2 && h.first() == '[' && h.last() == ']' &&
+            h.substring(1, h.length - 1).contains(':')
+        ) {
+            h = h.substring(1, h.length - 1)
+        }
         return h == "localhost" || h.endsWith(".localhost") || h == "::1" ||
-            h.startsWith("127.")
+            isIpv4Loopback(h)
+    }
+
+    /**
+     * True only for a real dotted-quad IPv4 address in 127.0.0.0/8.
+     * A prefix check (`startsWith("127.")`) would also accept DNS names
+     * such as `127.0.0.1.evil.com`, letting cleartext (and credentials)
+     * go to a remote host. Shorthand/encoded forms (`127.1`, `0x7f.0.0.1`,
+     * leading-zero octets) are refused here; OkHttp canonicalises genuine
+     * IP hosts to dotted-quad before this is consulted on a request.
+     */
+    private fun isIpv4Loopback(host: String): Boolean {
+        val octets = host.split('.')
+        if (octets.size != 4) return false
+        val values = IntArray(4)
+        for ((index, octet) in octets.withIndex()) {
+            if (octet.isEmpty() || octet.length > 3) return false
+            if (!octet.all { it in '0'..'9' }) return false
+            // Reject leading zeros ("0127"): some resolvers read them as
+            // octal, so the address this names is ambiguous.
+            if (octet.length > 1 && octet.first() == '0') return false
+            val value = octet.toInt()
+            if (value > 255) return false
+            values[index] = value
+        }
+        return values[0] == 127
     }
 
     /** True for https anywhere, or http to loopback only. */

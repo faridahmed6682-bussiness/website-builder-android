@@ -76,13 +76,16 @@ class KeysDialogFragment : DialogFragment() {
 }
 
 /**
- * Live key test against the provider's models endpoint (findings R8):
- * Gemini `GET /v1beta/models` with the `x-goog-api-key` header (never
- * `?key=` in the URL), Groq/OpenRouter `GET …/models` with Bearer.
+ * Live key test against an authenticated provider endpoint (findings
+ * R8): Gemini `GET /v1beta/models` with the `x-goog-api-key` header
+ * (never `?key=` in the URL), Groq `GET …/models` with Bearer, and
+ * OpenRouter `GET /api/v1/auth/key` with Bearer — OpenRouter's
+ * `/models` list is public and returns 200 for any (or no) key, so
+ * testing there would "prove" a dead key valid and revive it.
  * Custom keys have no known endpoint, so they cannot be tested here.
- * Returns the HTTP status, or 0 on network failure. The key value is
- * used only as a header and is never logged.
+ * The key value is used only as a header and is never logged.
  */
+internal data class KeyTestResult(val code: Int, val retryAfterSec: Long? = null)
 internal object KeyTester {
     // Shared guarded client: no cleartext, no HTTPS->HTTP downgrade,
     // credential headers stripped on cross-host redirects (audit A5).
@@ -91,7 +94,7 @@ internal object KeyTester {
     /** True when this provider has a testable models endpoint. */
     fun canTest(provider: KeyProvider): Boolean = provider != KeyProvider.CUSTOM
 
-    suspend fun test(provider: KeyProvider, value: String): Int =
+    suspend fun test(provider: KeyProvider, value: String): KeyTestResult =
         withContext(Dispatchers.IO) {
             val request = when (provider) {
                 KeyProvider.GEMINI -> Request.Builder()
@@ -106,16 +109,25 @@ internal object KeyTester {
                     .header("Authorization", "Bearer $value")
                     .build()
                 KeyProvider.OPENROUTER -> Request.Builder()
-                    .url("https://openrouter.ai/api/v1/models")
+                    .url("https://openrouter.ai/api/v1/auth/key")
                     .header("Authorization", "Bearer $value")
                     .header("X-Title", "Website Builder")
                     .build()
-                KeyProvider.CUSTOM -> return@withContext -1
+                KeyProvider.CUSTOM -> return@withContext KeyTestResult(-1)
             }
             try {
-                client.newCall(request).execute().use { it.code }
+                client.newCall(request).execute().use { response ->
+                    KeyTestResult(
+                        code = response.code,
+                        // Kept so a 429 test parks for the provider's
+                        // own Retry-After (and daily-vs-minute
+                        // classification) instead of a blind 65 s.
+                        retryAfterSec = response.header("Retry-After")
+                            ?.trim()?.toLongOrNull(),
+                    )
+                }
             } catch (e: IOException) {
-                0
+                KeyTestResult(0)
             }
         }
 }
@@ -350,17 +362,22 @@ private class KeysPanel(
         button.isEnabled = false
         button.text = "টেস্ট হচ্ছে…"
         scope.launch {
-            val code = KeyTester.test(key.provider, value)
+            val result = KeyTester.test(key.provider, value)
+            val code = result.code
             when {
                 code in 200..299 -> {
                     pool.recordTestSuccess(key.id)
                     showStatus("✅ ${key.provider.displayName} ${key.masked} — কী ঠিক আছে।")
                 }
-                code == 401 -> {
-                    pool.recordFailure(key.id, code)
+                // Gemini reports a bad key as 400 API_KEY_INVALID, not
+                // 401 (the request shape here is fixed and valid, so a
+                // Gemini 400 from this test is the key). Same mapping
+                // the call path applies in core/Wiring.
+                code == 401 || (key.provider == KeyProvider.GEMINI && code == 400) -> {
+                    pool.recordFailure(key.id, 401)
                     showStatus(
                         "❌ ${key.provider.displayName} ${key.masked} — " +
-                            "কীটি গ্রহণ করা হয়নি (HTTP 401), বন্ধ করে দেওয়া হলো।"
+                            "কীটি গ্রহণ করা হয়নি (HTTP $code), বন্ধ করে দেওয়া হলো।"
                     )
                 }
                 code == 403 -> {
@@ -371,7 +388,7 @@ private class KeysPanel(
                     )
                 }
                 code == 429 -> {
-                    pool.recordFailure(key.id, code)
+                    pool.recordFailure(key.id, code, retryAfterSec = result.retryAfterSec)
                     showStatus(
                         "⚠️ ${key.provider.displayName} ${key.masked} — " +
                             "কী ঠিক থাকতে পারে, কিন্তু এখন লিমিটে আটকে আছে (HTTP 429)।"

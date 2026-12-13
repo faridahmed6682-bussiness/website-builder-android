@@ -6,6 +6,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.IOException
 import java.util.Base64
 import com.farid.websitebuilder.net.Http
@@ -61,21 +62,62 @@ class GitHubException(
     message: String,
     /** Epoch seconds when the rate limit resets, if GitHub reported one. */
     val rateLimitResetEpochSec: Long? = null,
+    /** Seconds to wait before retrying (secondary rate limit), if reported. */
+    val retryAfterSec: Long? = null,
 ) : IOException(message) {
-    val isAuthError: Boolean get() = statusCode == 401 || statusCode == 403
-    val isRateLimited: Boolean get() = statusCode == 403 || statusCode == 429
+    /**
+     * Only 401 means the credential itself is bad. A 403 is usually a
+     * permission/scope, SSO or rate-limit problem — treating it as an auth
+     * failure would make callers discard a still-valid token.
+     */
+    val isAuthError: Boolean get() = statusCode == 401
+
+    /** 429, or a 403 that actually carries rate-limit timing headers. */
+    val isRateLimited: Boolean
+        get() = statusCode == 429 ||
+            (statusCode == 403 && (rateLimitResetEpochSec != null || retryAfterSec != null))
+}
+
+/**
+ * Validate + normalize a GitHub API base URL. The stored token is sent to
+ * this host, so "any https URL" is NOT enough: only api.github.com (or a
+ * loopback test double) may receive it. Returns the URL without a trailing
+ * slash so `baseUrl + path` can never produce a double slash.
+ */
+internal fun requireGitHubBaseUrl(baseUrl: String): String {
+    val parsed = baseUrl.trim().toHttpUrlOrNull()
+    require(
+        parsed != null && Http.isAllowedUrl(baseUrl.trim()) &&
+            (parsed.host == "api.github.com" || Http.isLoopbackHost(parsed.host)) &&
+            parsed.username.isEmpty() && parsed.password.isEmpty() &&
+            parsed.query == null && parsed.fragment == null,
+    ) { "GitHub base URL must be https://api.github.com" }
+    return baseUrl.trim().trimEnd('/')
+}
+
+/** GitHub error body -> human detail, incl. the errors[] validation list. */
+internal fun gitHubErrorDetail(text: String): String? {
+    val json = runCatching { MiniJson.parse(text).asObjectOrNull() }.getOrNull()
+        ?: return null
+    val message = json.str("message")
+    val detail = json["errors"].asArray().firstNotNullOfOrNull { item ->
+        val obj = item.asObjectOrNull()
+        obj?.str("message") ?: obj?.str("code") ?: (item as? String)
+    }
+    return when {
+        message != null && detail != null && detail !in message -> "$message ($detail)"
+        else -> message ?: detail
+    }
 }
 
 class GitHubClient(
     private val tokenProvider: () -> String?,
     private val http: OkHttpClient = defaultHttp(),
-    private val baseUrl: String = "https://api.github.com",
+    baseUrl: String = "https://api.github.com",
 ) {
-    init {
-        // The token must only ever go to an https endpoint (loopback http
-        // is allowed for a local test double). Audit A5.
-        require(Http.isAllowedUrl(baseUrl)) { "GitHub base URL must be https" }
-    }
+    // The token must only ever go to api.github.com over https (loopback
+    // http is allowed for a local test double). Audit A5.
+    private val baseUrl: String = requireGitHubBaseUrl(baseUrl)
 
     /** Validated `/repos/{owner}/{repo}` — owner/repo can never be a path. */
     private fun repoPath(owner: String, repo: String): String {
@@ -145,10 +187,19 @@ class GitHubClient(
         branchSha(owner, repo, newBranch)?.let { return it }
         val fromSha = branchSha(owner, repo, fromBranch)
             ?: throw GitHubException(404, "Branch '$fromBranch' not found in $owner/$repo")
-        val json = request(
-            "POST", "${repoPath(owner, repo)}/git/refs",
-            body = mapOf("ref" to "refs/heads/$newBranch", "sha" to fromSha),
-        ).asObject()
+        val json = try {
+            request(
+                "POST", "${repoPath(owner, repo)}/git/refs",
+                body = mapOf("ref" to "refs/heads/$newBranch", "sha" to fromSha),
+            ).asObject()
+        } catch (e: GitHubException) {
+            // Created concurrently between the existence check and the POST:
+            // the documented contract is to return its sha, not fail.
+            if (e.statusCode == 422) {
+                return branchSha(owner, repo, newBranch) ?: throw e
+            }
+            throw e
+        }
         return json.obj("object")?.str("sha") ?: fromSha
     }
 
@@ -165,14 +216,19 @@ class GitHubClient(
         message: String,
     ): String {
         require(files.isNotEmpty()) { "No files to push" }
+        // Validate + normalize every path BEFORE creating any blob, so a
+        // bad path late in the list cannot leave a half-prepared push.
+        val normalizedPaths = files.map { normalizeTreePath(it.path) }
+        require(normalizedPaths.distinct().size == normalizedPaths.size) {
+            "Duplicate file paths in one push"
+        }
         val headSha = branchSha(owner, repo, branch)
             ?: throw GitHubException(404, "Branch '$branch' not found in $owner/$repo")
         val headCommit = request("GET", "${repoPath(owner, repo)}/git/commits/${headSha.requireSha()}").asObject()
         val baseTreeSha = headCommit.obj("tree")?.str("sha")
             ?: throw GitHubException(0, "Could not read base tree of $owner/$repo@$branch")
 
-        val treeEntries = files.map { file ->
-            requireSafeTreePath(file.path)
+        val treeEntries = files.mapIndexed { index, file ->
             val blob = request(
                 "POST", "${repoPath(owner, repo)}/git/blobs",
                 body = mapOf(
@@ -181,7 +237,7 @@ class GitHubClient(
                 ),
             ).asObject()
             mapOf(
-                "path" to file.path.trimStart('/'),
+                "path" to normalizedPaths[index],
                 "mode" to "100644",
                 "type" to "blob",
                 "sha" to (blob.str("sha") ?: throw GitHubException(0, "Blob creation failed for ${file.path}")),
@@ -255,12 +311,12 @@ class GitHubClient(
             http.newCall(builder.build()).execute().use { response ->
                 val text = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    val apiMessage = runCatching { MiniJson.parse(text).asObjectOrNull()?.str("message") }
-                        .getOrNull()
                     throw GitHubException(
                         statusCode = response.code,
-                        message = apiMessage ?: "GitHub request failed (HTTP ${response.code})",
+                        message = gitHubErrorDetail(text)
+                            ?: "GitHub request failed (HTTP ${response.code})",
                         rateLimitResetEpochSec = response.header("X-RateLimit-Reset")?.toLongOrNull(),
+                        retryAfterSec = response.header("Retry-After")?.toLongOrNull(),
                     )
                 }
                 if (text.isBlank()) null else MiniJson.parse(text)
@@ -284,13 +340,19 @@ class GitHubClient(
         return this
     }
 
-    private fun requireSafeTreePath(path: String) {
-        val segments = path.trim().replace('\\', '/').split('/')
+    /**
+     * Normalize a repo-relative path or throw. The normalized form is what
+     * goes into the tree — validating one form and pushing another (raw
+     * backslashes / surrounding spaces) would create wrongly named files.
+     */
+    private fun normalizeTreePath(path: String): String {
+        val normalized = path.trim().replace('\\', '/')
+        val segments = normalized.split('/')
         require(
-            path.isNotBlank() && !path.startsWith("/") &&
-                segments.none { it.isEmpty() || it == "." || it == ".." } &&
-                segments.firstOrNull() != ".git",
+            normalized.isNotEmpty() && !normalized.startsWith("/") &&
+                segments.none { it.isEmpty() || it == "." || it == ".." || it == ".git" },
         ) { "Unsafe repo file path: $path" }
+        return normalized
     }
 
     companion object {
@@ -340,7 +402,14 @@ internal object MiniJson {
         when (value) {
             null -> append("null")
             is String -> writeString(value)
-            is Boolean, is Number -> append(value.toString())
+            is Boolean -> append(value.toString())
+            is Number -> {
+                // NaN/Infinity have no JSON representation; emitting them
+                // would produce a body GitHub rejects with an opaque 400.
+                require(value !is Double || value.isFinite()) { "Non-finite number in JSON" }
+                require(value !is Float || value.isFinite()) { "Non-finite number in JSON" }
+                append(value.toString())
+            }
             is Map<*, *> -> {
                 append('{')
                 var first = true
@@ -384,6 +453,8 @@ internal object MiniJson {
         append('"')
     }
 
+    private const val MAX_DEPTH = 256
+
     private class Parser(private val text: String) {
         private var pos = 0
 
@@ -393,17 +464,26 @@ internal object MiniJson {
             while (pos < text.length && text[pos] in " \t\r\n") pos++
         }
 
+        private var depth = 0
+
         fun parseValue(): Any? {
             skipWhitespace()
             if (atEnd()) throw IllegalArgumentException("Unexpected end of JSON")
-            return when (text[pos]) {
-                '{' -> parseObject()
-                '[' -> parseArray()
-                '"' -> parseString()
-                't' -> literal("true", true)
-                'f' -> literal("false", false)
-                'n' -> literal("null", null)
-                else -> parseNumber()
+            // Bound recursion: a deeply nested body must fail as a parse
+            // error, not crash the process with StackOverflowError.
+            if (++depth > MAX_DEPTH) throw IllegalArgumentException("JSON nested too deeply")
+            try {
+                return when (text[pos]) {
+                    '{' -> parseObject()
+                    '[' -> parseArray()
+                    '"' -> parseString()
+                    't' -> literal("true", true)
+                    'f' -> literal("false", false)
+                    'n' -> literal("null", null)
+                    else -> parseNumber()
+                }
+            } finally {
+                depth--
             }
         }
 

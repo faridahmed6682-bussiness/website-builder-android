@@ -17,6 +17,9 @@ import android.widget.Toast
 import androidx.fragment.app.Fragment
 import com.farid.websitebuilder.R
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 
 /**
  * প্রজেক্টের ফাইল ট্রি: ফোল্ডার ট্যাপে খোলে/বন্ধ হয়, টেক্সট ফাইল ট্যাপে
@@ -24,6 +27,10 @@ import java.io.File
  *
  * Host usage:
  *   FilesFragment.newInstance(projectDir.absolutePath)
+ * Per-chat switching: call [setProjectDir] with the incoming chat's
+ * project folder; an unsaved editor draft is stashed per file (never
+ * silently dropped, never shown under another chat) and restored when
+ * that file is reopened.
  * [ARG_PROJECT_DIR] may be an absolute path under a `projects/` folder in
  * the app sandbox (filesDir / cacheDir / external files dir) or a bare
  * project id / relative path, resolved under filesDir/projects/. Anything
@@ -46,13 +53,30 @@ class FilesFragment : Fragment() {
     private var btnSave: Button? = null
 
     private var rootDir: File? = null
+    // Per-chat override set via setProjectDir(); wins over the argument.
+    private var projectDirOverride: String? = null
+    private var hasProjectDirOverride = false
+
+    private fun effectiveProjectArg(): String? =
+        if (hasProjectDirOverride) projectDirOverride
+        else arguments?.getString(ARG_PROJECT_DIR)
     private val expandedDirs = mutableSetOf<String>()
     private var rows: List<Row> = emptyList()
     private val adapter = TreeAdapter()
 
     private var editingFile: File? = null
     private var originalContent: String = ""
+    private var editorDraft: String? = null
     private var loadingEditor = false
+    // Bumped on every open/close/root switch so a slow background read
+    // can never overwrite a newer editor (or another chat's editor).
+    private var loadGeneration = 0
+    // Unsaved drafts stashed on chat switch, by canonical file path:
+    // path -> (content on disk when stashed, draft text).
+    private val draftStash = mutableMapOf<String, Pair<String, String>>()
+    // True when editingFile came from savedInstanceState (process
+    // death): originalContent is unknown and must be re-read.
+    private var restoredEditorPending = false
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -70,7 +94,21 @@ class FilesFragment : Fragment() {
         editor = view.findViewById(R.id.etEditor)
         btnSave = view.findViewById(R.id.btnSave)
 
-        rootDir = resolveProjectDir(arguments?.getString(ARG_PROJECT_DIR))
+        if (savedInstanceState != null &&
+            savedInstanceState.containsKey(STATE_PROJECT_DIR)
+        ) {
+            hasProjectDirOverride = true
+            projectDirOverride = savedInstanceState.getString(STATE_PROJECT_DIR)
+        }
+        if (savedInstanceState != null && editingFile == null) {
+            savedInstanceState.getString(STATE_EDITING_PATH)?.let { path ->
+                editingFile = File(path)
+                editorDraft = savedInstanceState.getString(STATE_EDITOR_DRAFT)
+                originalContent = ""
+                restoredEditorPending = true
+            }
+        }
+        rootDir = resolveProjectDir(effectiveProjectArg())
 
         listView?.adapter = adapter
         listView?.setOnItemClickListener { _, _, position, _ ->
@@ -94,9 +132,59 @@ class FilesFragment : Fragment() {
         })
 
         refresh()
+        // View recreation (font-scale change / process death) while
+        // editing: rebuildRows() hides the list because editingFile is
+        // set, but the fresh layout has editorPanel GONE — that left a
+        // blank tab. Restore the editor with its unsaved draft.
+        val pendingFile = editingFile
+        if (pendingFile != null && !isInsideRoot(pendingFile)) {
+            // Restored editor points outside this chat's project: drop it.
+            editingFile = null
+            editorDraft = null
+            restoredEditorPending = false
+            rebuildRows()
+        } else if (pendingFile != null && restoredEditorPending) {
+            // Process death: re-read from disk, then overlay the saved
+            // draft (capped in onSaveInstanceState) if there was one.
+            val draft = editorDraft
+            editingFile = null
+            editorDraft = null
+            restoredEditorPending = false
+            rebuildRows()
+            openInEditor(pendingFile, restoreDraft = draft)
+        } else editingFile?.let { file ->
+            editorTitle?.text = relativePath(file)
+            loadingEditor = true
+            editor?.setText(editorDraft ?: originalContent)
+            loadingEditor = false
+            editorPanel?.visibility = View.VISIBLE
+            listView?.visibility = View.GONE
+            emptyView?.visibility = View.GONE
+            updateSaveEnabled()
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (hasProjectDirOverride) {
+            outState.putString(STATE_PROJECT_DIR, projectDirOverride)
+        }
+        val file = editingFile ?: return
+        outState.putString(STATE_EDITING_PATH, file.canonicalPath)
+        // Only the unsaved draft, and only when small: saved state has
+        // a ~1 MB process-wide budget and originalContent (re-readable
+        // from disk) plus a 512 KB draft would risk
+        // TransactionTooLargeException on process death.
+        val draft = editor?.text?.toString() ?: editorDraft
+        if (draft != null && draft != originalContent &&
+            draft.length <= MAX_SAVED_DRAFT_CHARS
+        ) {
+            outState.putString(STATE_EDITOR_DRAFT, draft)
+        }
     }
 
     override fun onDestroyView() {
+        editorDraft = editor?.text?.toString()
         listView = null
         emptyView = null
         pathView = null
@@ -107,9 +195,41 @@ class FilesFragment : Fragment() {
         super.onDestroyView()
     }
 
+    /**
+     * Per-chat hook: point the file list at [path] (the incoming
+     * chat's project folder). An open editor's unsaved draft is
+     * stashed, not dropped and not carried into the other chat.
+     */
+    fun setProjectDir(path: String?) {
+        if (hasProjectDirOverride && projectDirOverride == path) {
+            refresh()
+            return
+        }
+        hasProjectDirOverride = true
+        projectDirOverride = path
+        if (context == null) {
+            // Applied on view creation; make sure no stale editor from
+            // the previous chat is restored under the new root.
+            stashDraftAndCloseEditor()
+            rootDir = null
+            return
+        }
+        refresh()
+    }
+
     /** Re-reads the tree from disk; call after the agent rewrites files. */
     fun refresh() {
-        rootDir = resolveProjectDir(arguments?.getString(ARG_PROJECT_DIR))
+        if (context == null) return // detached: keep state for re-attach
+        val newRoot = resolveProjectDir(effectiveProjectArg())
+        if (rootDir?.canonicalPath != newRoot?.canonicalPath &&
+            editingFile != null
+        ) {
+            // Root changed under an open editor (chat switch): stash
+            // the draft and close rather than saving into the wrong
+            // project or showing one chat's file in another.
+            stashDraftAndCloseEditor()
+        }
+        rootDir = newRoot
         pathView?.text = rootDir?.let { "প্রজেক্ট: ${it.name}" }
             ?: "প্রজেক্ট ফোল্ডার পাওয়া যায়নি"
         rebuildRows()
@@ -121,7 +241,7 @@ class FilesFragment : Fragment() {
         val root = rootDir
         rows = if (root != null && root.isDirectory) {
             val out = mutableListOf<Row>()
-            appendChildren(root, depth = 0, out)
+            appendChildren(root, depth = 0, out, ancestors = emptySet())
             out
         } else {
             emptyList()
@@ -132,10 +252,28 @@ class FilesFragment : Fragment() {
         listView?.visibility = if (editingFile != null) View.GONE else View.VISIBLE
     }
 
-    private fun appendChildren(dir: File, depth: Int, out: MutableList<Row>) {
-        if (out.size >= MAX_ROWS) return
+    private fun appendChildren(
+        dir: File,
+        depth: Int,
+        out: MutableList<Row>,
+        ancestors: Set<String>
+    ) {
+        // Depth cap + ancestor set: a symlinked dir pointing at an
+        // ancestor (still inside the root) would otherwise recurse
+        // exponentially until MAX_ROWS.
+        if (out.size >= MAX_ROWS || depth > MAX_DEPTH) return
+        val dirPath = dir.canonicalPath
+        if (dirPath in ancestors) return
         val children = dir.listFiles()
-            ?.filter { it.name != ".git" && isInsideRoot(it) }
+            ?.filter {
+                // Same heavy/VCS dirs the agent's list_files skips
+                // (node_modules alone would fill MAX_ROWS and hide the
+                // project's own files); dist/ stays visible so a built
+                // site can be inspected. Atomic-write temp files are
+                // not project files.
+                !(it.isDirectory && it.name in SKIPPED_UI_DIRS) &&
+                    !isTempFile(it.name) && isInsideRoot(it)
+            }
             ?.sortedWith(
                 compareByDescending<File> { it.isDirectory }
                     .thenBy { it.name.lowercase() }
@@ -145,7 +283,9 @@ class FilesFragment : Fragment() {
             if (out.size >= MAX_ROWS) return
             val expanded = child.isDirectory && child.canonicalPath in expandedDirs
             out.add(Row(child, depth, expanded))
-            if (expanded) appendChildren(child, depth + 1, out)
+            if (expanded) {
+                appendChildren(child, depth + 1, out, ancestors + dirPath)
+            }
         }
     }
 
@@ -167,7 +307,8 @@ class FilesFragment : Fragment() {
     private inner class TreeAdapter : BaseAdapter() {
         override fun getCount(): Int = rows.size
         override fun getItem(position: Int): Row = rows[position]
-        override fun getItemId(position: Int): Long = position.toLong()
+        override fun getItemId(position: Int): Long =
+            rows[position].file.canonicalPath.hashCode().toLong()
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
             val row = rows[position]
@@ -184,10 +325,14 @@ class FilesFragment : Fragment() {
                     drawable
                 }
             }
+            textView.maxLines = 1
+            textView.ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
             val density = textView.resources.displayMetrics.density
             val basePad = (12 * density).toInt()
+            // Cap indent so deep trees still fit a 360dp screen.
+            val indentDepth = row.depth.coerceAtMost(6)
             textView.setPadding(
-                basePad + (row.depth * 24 * density).toInt(),
+                basePad + (indentDepth * 24 * density).toInt(),
                 basePad, basePad, basePad
             )
             textView.text = if (row.file.isDirectory) {
@@ -207,7 +352,7 @@ class FilesFragment : Fragment() {
 
     // ---- Editor -------------------------------------------------------------
 
-    private fun openInEditor(file: File) {
+    private fun openInEditor(file: File, restoreDraft: String? = null) {
         if (!isInsideRoot(file) || !file.isFile) {
             toast("ফাইলটি খোলা গেল না।")
             return
@@ -220,21 +365,31 @@ class FilesFragment : Fragment() {
             toast("ফাইলটি অনেক বড়, এখানে সম্পাদনা করা যাবে না।")
             return
         }
+        val generation = ++loadGeneration
+        val rootAtStart = rootDir?.canonicalPath
         Thread {
-            val content = try {
-                val text = file.readText(Charsets.UTF_8)
-                if (text.contains('\u0000')) null else text
-            } catch (_: Exception) {
-                null
-            }
+            val content = readTextBounded(file)
             view?.post {
+                // A newer tap / close / chat switch supersedes this
+                // read; never let it overwrite the current editor.
+                if (generation != loadGeneration ||
+                    rootDir?.canonicalPath != rootAtStart
+                ) {
+                    return@post
+                }
                 if (content == null) {
-                    toast("ফাইলটি পড়া গেল না।")
+                    toast("ফাইলটি পড়া গেল না (UTF-8 টেক্সট নয় বা অনেক বড়)।")
                 } else {
+                    // A draft stashed on chat switch comes back; if the
+                    // file changed on disk meanwhile, the draft still
+                    // wins on screen and shows as unsaved vs new disk.
+                    val stashed = draftStash.remove(file.canonicalPath)
+                    val shown = restoreDraft ?: stashed?.second ?: content
                     editingFile = file
                     originalContent = content
+                    editorDraft = null
                     loadingEditor = true
-                    editor?.setText(content)
+                    editor?.setText(shown)
                     editor?.setSelection(0)
                     loadingEditor = false
                     editorTitle?.text = relativePath(file)
@@ -247,11 +402,45 @@ class FilesFragment : Fragment() {
         }.start()
     }
 
+    /**
+     * Bounded strict-UTF-8 read: the length check in [openInEditor]
+     * races a concurrent agent write, and lenient decoding would
+     * silently mangle non-UTF-8 bytes that a later save then destroys.
+     */
+    private fun readTextBounded(file: File): String? = try {
+        val bytes = file.inputStream().use { input ->
+            val buffer = ByteArray((MAX_EDIT_BYTES + 1).toInt())
+            var total = 0
+            while (total < buffer.size) {
+                val read = input.read(buffer, total, buffer.size - total)
+                if (read < 0) break
+                total += read
+            }
+            if (total > MAX_EDIT_BYTES) return null
+            buffer.copyOf(total)
+        }
+        if (bytes.contains(0.toByte())) {
+            null
+        } else {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+                .toString()
+        }
+    } catch (_: Exception) {
+        null
+    }
+
     private fun saveEditingFile() {
         val file = editingFile ?: return
         val content = editor?.text?.toString() ?: return
         if (!isInsideRoot(file)) {
             toast("প্রজেক্টের বাইরে সংরক্ষণ করা যাবে না।")
+            return
+        }
+        if (content.toByteArray(Charsets.UTF_8).size > MAX_SAVE_BYTES) {
+            toast("ফাইলটি অনেক বড় হয়ে গেছে, সংরক্ষণ করা যাবে না।")
             return
         }
         btnSave?.isEnabled = false
@@ -263,8 +452,14 @@ class FilesFragment : Fragment() {
                 false
             }
             view?.post {
+                // The editor may have been closed / switched to another
+                // file while saving; only the still-open same file gets
+                // its baseline updated.
+                val stillOpen =
+                    editingFile?.canonicalPath == file.canonicalPath
                 if (ok) {
-                    originalContent = content
+                    if (stillOpen) originalContent = content
+                    draftStash.remove(file.canonicalPath)
                     toast("সংরক্ষিত হয়েছে।")
                     rebuildRows()
                 } else {
@@ -280,9 +475,16 @@ class FilesFragment : Fragment() {
         val parent = file.canonicalFile.parentFile
             ?: throw IllegalStateException("no parent dir")
         if (!isInsideRoot(parent)) throw IllegalStateException("outside project")
-        val temp = File(parent, ".${file.name}.tmp-${System.currentTimeMillis()}")
+        // createTempFile is O_EXCL: a predictable name could be
+        // pre-planted as a symlink out of the project and writeText
+        // would follow it.
+        val temp = File.createTempFile(".${file.name}.tmp-", ".part", parent)
         try {
-            temp.writeText(content, Charsets.UTF_8)
+            FileOutputStream(temp).use { out ->
+                out.write(content.toByteArray(Charsets.UTF_8))
+                out.fd.sync()
+            }
+            if (file.canExecute()) temp.setExecutable(true, false)
             if (!temp.renameTo(file)) {
                 // Rename can fail on some filesystems; fall back to direct write.
                 file.writeText(content, Charsets.UTF_8)
@@ -294,9 +496,24 @@ class FilesFragment : Fragment() {
         }
     }
 
-    private fun closeEditor() {
+    /** Chat switch: keep the unsaved draft for this file, then close. */
+    private fun stashDraftAndCloseEditor() {
+        val file = editingFile
+        val draft = editor?.text?.toString() ?: editorDraft
+        if (file != null && draft != null && draft != originalContent) {
+            draftStash[file.canonicalPath] = originalContent to draft
+        }
+        closeEditor(removeStash = false)
+    }
+
+    private fun closeEditor(removeStash: Boolean = true) {
+        loadGeneration++ // cancel any pending open
+        if (removeStash) {
+            editingFile?.let { draftStash.remove(it.canonicalPath) }
+        }
         editingFile = null
         originalContent = ""
+        editorDraft = null
         loadingEditor = true
         editor?.setText("")
         loadingEditor = false
@@ -324,6 +541,9 @@ class FilesFragment : Fragment() {
             .setNegativeButton("বাতিল", null)
             .show()
     }
+
+    private fun isTempFile(name: String): Boolean =
+        name.startsWith(".") && ".tmp-" in name
 
     private fun isTextFile(file: File): Boolean {
         val ext = file.extension.lowercase()
@@ -405,8 +625,17 @@ class FilesFragment : Fragment() {
 
     companion object {
         const val ARG_PROJECT_DIR = "arg_project_dir"
+        private const val STATE_PROJECT_DIR = "state_project_dir"
+        private const val STATE_EDITING_PATH = "state_editing_path"
+        private const val STATE_EDITOR_DRAFT = "state_editor_draft"
         private const val MAX_ROWS = 2000
+        private const val MAX_DEPTH = 32
         private const val MAX_EDIT_BYTES = 512L * 1024L
+        // Matches ProjectFiles.MAX_WRITE_BYTES so the editor cannot
+        // save a file the agent's own tools would refuse to write.
+        private const val MAX_SAVE_BYTES = 2 * 1024 * 1024
+        private const val MAX_SAVED_DRAFT_CHARS = 100_000
+        private val SKIPPED_UI_DIRS = setOf(".git", "node_modules", ".gradle")
 
         private val TEXT_EXTENSIONS = setOf(
             "html", "htm", "css", "js", "mjs", "ts", "tsx", "jsx", "json",
