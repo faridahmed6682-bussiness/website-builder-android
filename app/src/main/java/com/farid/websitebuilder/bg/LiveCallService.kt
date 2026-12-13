@@ -196,6 +196,15 @@ class LiveCallService : Service() {
         override fun onPhase(phase: LiveCallPhase) {
             if (liveCall != null) acquireWakeLock() // past the cap must not nap
             _state.value = _state.value.copy(phase = phase)
+            // Backgroundে নোটিফিকেশনই কল স্ক্রিন: পর্যায় বদলালে তার
+            // লেখাও বদলাক (আগে সবসময় "শুনছি" দেখাত)। inCall গার্ড:
+            // কল শেষের IDLE যেন সরানো নোটিফিকেশন ফিরিয়ে না আনে।
+            if (liveCall != null && _state.value.inCall) {
+                Notifications.notifyForegroundSafe(
+                    this@LiveCallService, Notifications.ID_LIVE_CALL,
+                    callNotification()
+                )
+            }
             LiveCallBridge.listener?.onPhase(phase)
         }
 
@@ -216,7 +225,8 @@ class LiveCallService : Service() {
         startedAtWallMs = if (startedAtWallMs > 0) startedAtWallMs
         else System.currentTimeMillis(),
         mutePendingIntent = servicePendingIntent(ACTION_TOGGLE_MUTE, 1301),
-        endPendingIntent = servicePendingIntent(ACTION_END, 1302)
+        endPendingIntent = servicePendingIntent(ACTION_END, 1302),
+        phase = _state.value.phase
     )
 
     /** False when Android refuses promotion; caller must stop, not crash. */

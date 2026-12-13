@@ -36,8 +36,9 @@ import java.util.Locale
 /**
  * আধুনিক কল স্ক্রিন (full-screen-ish overlay) + চ্যাট হেডারে কল বোতাম।
  *
- * MainActivity-তে মাত্র দুই লাইন hook লাগে (onCreate-এ, setupLiveCallPanel()
- * এর পরে):
+ * MainActivity-তে মাত্র দুই লাইন hook লাগে (onCreate-এ, setupBackPress()
+ * এর পরে — Back callback LIFO, তাই কল স্ক্রিনের minimize-কে সবার শেষে
+ * register করতে হয়, নইলে MainActivity-র back handler আগে জিতে যায়):
  *
  *     private var callPanel: CallPanel? = null
  *     callPanel = CallPanel.install(this) { startCall() }

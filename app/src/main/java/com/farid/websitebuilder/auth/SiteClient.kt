@@ -160,18 +160,13 @@ class SiteClient(
         require(Http.isAllowedUrl(base)) { "Site base URL must be https" }
     }
 
-    private val pairingPrefs: SharedPreferences by lazy {
-        val masterKey = MasterKey.Builder(context.applicationContext)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        EncryptedSharedPreferences.create(
-            context.applicationContext,
-            PAIRING_PREFS_FILE,
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
-    }
+    private val appContext: Context = context.applicationContext
+
+    // Process-wide cached instance (see companion): several SiteClient
+    // instances creating EncryptedSharedPreferences for the same file
+    // concurrently races its keyset initialisation.
+    private val pairingPrefs: SharedPreferences
+        get() = pairingPrefs(appContext)
 
     @Volatile
     private var activeCall: Call? = null
@@ -343,9 +338,13 @@ class SiteClient(
             val request = requestBuilder("/api/gemini/cancel")
                 .post(SiteJson.stringify(payload).toRequestBody(JSON_MEDIA_TYPE))
                 .build()
-            runCatching {
+            try {
                 executeJson(request) { _, json -> json["success"] as? Boolean ?: true }
-            }.getOrDefault(false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                false
+            }
         }
 
     /**
@@ -489,6 +488,28 @@ class SiteClient(
         const val PAIRING_HEADER: String = "x-nexus-pairing"
 
         private const val PAIRING_PREFS_FILE = "site_pairing_store"
+
+        @Volatile
+        private var cachedPairingPrefs: SharedPreferences? = null
+
+        private fun pairingPrefs(context: Context): SharedPreferences {
+            cachedPairingPrefs?.let { return it }
+            return synchronized(this) {
+                cachedPairingPrefs ?: run {
+                    val masterKey = MasterKey.Builder(context)
+                        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                        .build()
+                    EncryptedSharedPreferences.create(
+                        context,
+                        PAIRING_PREFS_FILE,
+                        masterKey,
+                        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+                    )
+                }.also { cachedPairingPrefs = it }
+            }
+        }
+
         private const val KEY_PAIRING_ID = "pairing_id"
         private const val PAIRING_COOKIE = "nexus_pair_id"
 

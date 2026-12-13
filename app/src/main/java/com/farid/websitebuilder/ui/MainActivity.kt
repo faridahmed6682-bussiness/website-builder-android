@@ -36,6 +36,11 @@ import com.farid.websitebuilder.R
 import com.farid.websitebuilder.agents.SliceStatus
 import com.farid.websitebuilder.bg.AgentWorkService
 import com.farid.websitebuilder.bg.LiveCallService
+import com.farid.websitebuilder.bg.NotificationPermission
+import com.farid.websitebuilder.bg.PushTokenRegistrar
+import com.farid.websitebuilder.health.HealthScheduler
+import com.farid.websitebuilder.net.RenderWake
+import com.farid.websitebuilder.net.RenderWakeState
 import com.farid.websitebuilder.browser.BrowserFragment
 import com.farid.websitebuilder.chat.ProjectFiles
 import com.farid.websitebuilder.chat.SessionStore
@@ -144,6 +149,9 @@ class MainActivity : AppCompatActivity() {
 
     private val prefs by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
 
+    private val notificationPermissionLauncher =
+        NotificationPermission.register(this) { }
+
     private val eventReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             intent ?: return
@@ -181,6 +189,7 @@ class MainActivity : AppCompatActivity() {
         setupLiveCallPanel()
         registerEventReceiver()
         observeServiceStates()
+        setupStartupServices()
         setupBackPress()
         restoreHostedFragments()
         // Browser tab hosted eagerly (page stays hidden): the agent's
@@ -192,6 +201,43 @@ class MainActivity : AppCompatActivity() {
         // intent returns, but its code/state are already consumed.
         handleLaunchIntent(intent, freshLaunch = savedInstanceState == null)
         selectSession(currentSessionId, closeDrawer = false)
+    }
+
+    private fun setupStartupServices() {
+        // Wake Render in background; chat usable immediately.
+        RenderWake.start()
+        val wakeChip = TextView(this).apply {
+            visibility = View.GONE
+            textSize = 12f
+            setPadding(28, 12, 28, 12)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 40f
+                setColor(ContextCompat.getColor(this@MainActivity, R.color.surface))
+            }
+        }
+        (findViewById<View>(android.R.id.content) as ViewGroup).addView(
+            wakeChip,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+            ).apply { topMargin = (56 * resources.displayMetrics.density).toInt() },
+        )
+        lifecycleScope.launch {
+            RenderWake.state.collect { state ->
+                val text = state.chipTextBn
+                wakeChip.text = text ?: ""
+                wakeChip.visibility = if (text == null) View.GONE else View.VISIBLE
+                if (state is RenderWakeState.Ready) {
+                    delay(3_000)
+                    if (RenderWake.state.value == state) wakeChip.visibility = View.GONE
+                }
+            }
+        }
+        PushTokenRegistrar.registerCurrentToken(this)
+        HealthScheduler.schedule(this)
+        NotificationPermission.maybeRequestOnce(this, notificationPermissionLauncher)
     }
 
     override fun onNewIntent(intent: Intent) {
