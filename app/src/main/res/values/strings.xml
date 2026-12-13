@@ -188,7 +188,7 @@
 
     <!-- Layout text (moved out of layout XML so every visible string
          lives here; audit pass 2) -->
-    <string name="avatar_content_description">সহকারীর ছবি — কাজের অবস্থা দেখতে ট্যাপ করুন</string>
+    <string name="avatar_content_description">সহকারীর ছবি — কাজের অবস্থা দেখতে ট্যাপ করুন, ছবি বদলাতে চেপে ধরুন</string>
     <string name="attach_file">ছবি বা ফাইল যোগ করুন</string>
     <string name="voice_input">বলে লিখুন</string>
     <string name="new_chat_plus">＋ নতুন চ্যাট</string>

@@ -1,5 +1,6 @@
 package com.farid.websitebuilder.ui
 
+import android.app.AlertDialog
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
@@ -11,10 +12,12 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -156,6 +159,14 @@ data class WorkingBrowserState(
 class WorkingPanelHooks(
     /** Edit-avatar badge / avatar tap. Null → honest "not wired yet" toast. */
     val onEditAvatarClick: (() -> Unit)? = null,
+    /** Assistant name changed in the Identity tab; refresh other surfaces. */
+    val onIdentityChanged: (() -> Unit)? = null,
+    /**
+     * Extra sessions merged into History (e.g. the host's UI-only
+     * empty chats, which SessionStore does not know yet). Store rows
+     * win on duplicate ids.
+     */
+    val sessionsProvider: (() -> List<Session>)? = null,
     /** Current chat session id, for its persisted tool calls + history badge. */
     val currentSessionId: () -> String = { "" },
     /** Live tool-step cards currently in the chat list. */
@@ -275,6 +286,7 @@ internal class WorkingPanelView(
     private var cookieStatus: CookieVault.Status? = null
     private var dataLoaded = false
     private val expandedIds = mutableSetOf<String>()
+    private var lastBrowserSnapshot: String? = null
     private val jobs = mutableListOf<Job>()
     private var dismissed = false
 
@@ -355,7 +367,7 @@ internal class WorkingPanelView(
         }
         avatarFrame.addView(
             editBadge,
-            FrameLayout.LayoutParams(dp(26), dp(26), Gravity.BOTTOM or Gravity.END),
+            FrameLayout.LayoutParams(dp(32), dp(32), Gravity.BOTTOM or Gravity.END),
         )
         header.addView(
             avatarFrame,
@@ -406,8 +418,8 @@ internal class WorkingPanelView(
         header.addView(
             shareButton,
             LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40),
-            ).apply { marginEnd = dp(8) },
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48),
+            ).apply { marginEnd = dp(4) },
         )
 
         closeButton = TextView(context).apply {
@@ -424,7 +436,7 @@ internal class WorkingPanelView(
             isFocusable = true
             setOnClickListener { dismissSheet() }
         }
-        header.addView(closeButton, LinearLayout.LayoutParams(dp(40), dp(40)))
+        header.addView(closeButton, LinearLayout.LayoutParams(dp(48), dp(48)))
         root.addView(header)
 
         // ------------------------------------------------------------ tabs
@@ -517,8 +529,14 @@ internal class WorkingPanelView(
         jobs += activity.lifecycleScope.launch {
             val loaded = withContext(Dispatchers.IO) {
                 val store = SessionStore(context)
-                val allSessions = runCatching { store.listSessions() }
+                val stored = runCatching { store.listSessions() }
                     .getOrDefault(emptyList())
+                val extra = runCatching {
+                    hooks.sessionsProvider?.invoke().orEmpty()
+                }.getOrDefault(emptyList())
+                val allSessions = (stored + extra)
+                    .distinctBy { it.id }
+                    .sortedByDescending { it.updatedAtMs }
                 val toolTasks = if (sessionId.isBlank()) {
                     emptyList()
                 } else {
@@ -571,13 +589,24 @@ internal class WorkingPanelView(
                 if (currentTab == WorkingTab.ACTIVITY) renderContent()
             }
         }
-        // 1s ticker so running rows' elapsed time advances.
+        // 1s ticker so running rows' elapsed time advances, and so
+        // the Browser tab does not go stale while the sheet is open
+        // (re-render only when the snapshot actually changed, to
+        // avoid rebuilding the view tree every second).
         jobs += activity.lifecycleScope.launch {
             while (isActive && !dismissed) {
                 delay(1_000L)
                 if (tasks.any { it.status == WorkingTaskStatus.RUNNING }) {
                     renderHeader()
                     if (currentTab == WorkingTab.ACTIVITY) renderContent(keepScroll = true)
+                }
+                if (currentTab == WorkingTab.BROWSER) {
+                    val snapshot = runCatching { hooks.browserState() }
+                        .getOrNull()?.toString()
+                    if (snapshot != lastBrowserSnapshot) {
+                        lastBrowserSnapshot = snapshot
+                        renderContent(keepScroll = true)
+                    }
                 }
             }
         }
@@ -668,6 +697,48 @@ internal class WorkingPanelView(
         } else {
             toast("অ্যাভাটার বদলানোর সুবিধা এখনো এই প্যানেলে যুক্ত হয়নি")
         }
+    }
+
+    /**
+     * Rename the assistant (Prefs.assistantName). The name was shown
+     * in the header/identity tab and drives the default avatar's
+     * initial, but nothing in the app could change it. Blank resets
+     * to the default name.
+     */
+    private fun showRenameDialog() {
+        val prefs = Prefs.get(context)
+        val input = EditText(context).apply {
+            hint = AvatarStore.DEFAULT_NAME_BN
+            setText(prefs.assistantName)
+            setSelection(text.length)
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            contentDescription = "সহকারীর নাম"
+        }
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(input)
+        }
+        AlertDialog.Builder(context)
+            .setTitle("সহকারীর নাম")
+            .setMessage(
+                "খালি রাখলে ডিফল্ট নাম “${AvatarStore.DEFAULT_NAME_BN}” " +
+                    "ব্যবহার হবে। ডিফল্ট ছবির অক্ষরও নাম অনুযায়ী বদলাবে।"
+            )
+            .setView(container)
+            .setNegativeButton("বাতিল", null)
+            .setPositiveButton("সেভ করুন") { _, _ ->
+                prefs.assistantName =
+                    input.text.toString().trim().take(MAX_NAME_CHARS)
+                refreshAvatar()
+                renderHeader()
+                if (currentTab == WorkingTab.IDENTITY) renderContent()
+                hooks.onIdentityChanged?.invoke()
+                toast("সহকারীর নাম সেভ হয়েছে")
+            }
+            .show()
     }
 
     private fun onShare() {
@@ -1057,8 +1128,19 @@ internal class WorkingPanelView(
             .filter { it.startsWith("android.permission.") }
             .distinct()
             .map { permission ->
-                val granted = ContextCompat.checkSelfPermission(context, permission) ==
-                    PackageManager.PERMISSION_GRANTED
+                // POST_NOTIFICATIONS does not exist before API 33:
+                // checkSelfPermission reports DENIED there even though
+                // no runtime grant is needed, which painted the row
+                // red ("দেওয়া হয়নি") next to its own "লাগে না" note.
+                val granted = if (
+                    permission == "android.permission.POST_NOTIFICATIONS" &&
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+                ) {
+                    notificationsEnabled
+                } else {
+                    ContextCompat.checkSelfPermission(context, permission) ==
+                        PackageManager.PERMISSION_GRANTED
+                }
                 val runtime = runCatching {
                     val info = pm.getPermissionInfo(permission, 0)
                     val base = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -1445,6 +1527,11 @@ internal class WorkingPanelView(
         contentColumn.addView(
             actionButton("অ্যাভাটার বদলান", filled = false) { onEditAvatar() },
         )
+        contentColumn.addView(
+            actionButton("সহকারীর নাম বদলান", filled = false) {
+                showRenameDialog()
+            },
+        )
 
         contentColumn.addView(sectionHeader("সাইন ইন"))
         val authState = runCatching { WorkingPanel.auth(context).state.value }
@@ -1749,5 +1836,6 @@ internal class WorkingPanelView(
         const val MAX_TOOL_TASKS = 50
         const val MAX_COOKIE_DOMAINS = 8
         const val DETAIL_MIN_CHARS = 90
+        const val MAX_NAME_CHARS = 40
     }
 }

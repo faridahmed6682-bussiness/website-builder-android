@@ -8,7 +8,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.os.Handler
 import android.os.Looper
 import android.speech.RecognizerIntent
@@ -26,6 +29,7 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.drawerlayout.widget.DrawerLayout
@@ -90,7 +94,8 @@ import java.util.UUID
  *
  * bg/chat → UI (broadcast, প্যাকেজের ভিতরে):
  *  - [ACTION_AGENT_EVENT] extras: type, session_id, text, title, detail,
- *    status, step_id, options (StringArray)
+ *    status, step_id, options (StringArray),
+ *    trains_on_prompts (Boolean, assistant/error-এ ফ্রি লেনের লেবেল চিপ)
  *    type: "assistant" | "tool" | "status" | "error" | "done"
  *    status (tool/status-এর জন্য): "running"|"done"|"failed"|"info" বা মুক্ত লেখা
  *  - [ACTION_SESSIONS_CHANGED] extra: sessions_json
@@ -151,6 +156,9 @@ class MainActivity : AppCompatActivity() {
     /** Composer "+" ছবি/ফাইল সংযুক্তি (setupComposer-এ তৈরি)। */
     private var attachmentPicker: AttachmentPicker? = null
 
+    /** Night-mode mask at creation/last config change (theme flip). */
+    private var lastNightMode: Int = Configuration.UI_MODE_NIGHT_UNDEFINED
+
     private val sessions = mutableListOf<UiSession>()
     private var currentSessionId: String = ""
     private var currentMode: String = MODE_CODER
@@ -201,6 +209,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applySavedTheme()
+        lastNightMode = resources.configuration.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK
         setContentView(R.layout.activity_main)
 
         drawer = findViewById(R.id.drawerLayout)
@@ -215,6 +226,13 @@ class MainActivity : AppCompatActivity() {
         avatarHeader.showStatusDot = true
         avatarHeader.isWorking = agentWorking
         avatarHeader.setOnClickListener { showWorkingPanel() }
+        // Long-press jumps straight to avatar set/change; a plain tap
+        // keeps opening the working panel (badge/identity tab there
+        // offer the same picker for discoverability).
+        avatarHeader.setOnLongClickListener {
+            avatarPicker.showDialog()
+            true
+        }
         refreshAvatars()
 
         loadSessions()
@@ -295,6 +313,31 @@ class MainActivity : AppCompatActivity() {
         // Avatar/name may have changed elsewhere (panel, settings).
         if (::avatarHeader.isInitialized) refreshAvatars()
         sideMenu?.refresh()
+        // Returning from system app settings (permissions tab) or the
+        // photo picker: re-read panel state instead of showing stale
+        // permission/identity rows.
+        if (workingPanel?.isShowing == true) workingPanel?.refresh()
+    }
+
+    /**
+     * The manifest lists `uiMode` in configChanges, so flipping the
+     * system light/dark theme does not recreate this activity — but
+     * layouts and every programmatic colour (side menu, working
+     * panel, call screen) were resolved once at inflation/creation
+     * and would keep the old palette until process restart. Recreate
+     * on a night-mode flip so values/values-night both apply live.
+     * Session/composer state survives via prefs (onPause draft save).
+     */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val newNight = newConfig.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK
+        if (lastNightMode != Configuration.UI_MODE_NIGHT_UNDEFINED &&
+            lastNightMode != newNight
+        ) {
+            recreate()
+        }
+        lastNightMode = newNight
     }
 
     override fun onPause() {
@@ -557,7 +600,10 @@ class MainActivity : AppCompatActivity() {
             }
             "assistant" -> {
                 val text = intent.getStringExtra(EXTRA_TEXT).orEmpty()
-                if (text.isNotBlank()) {
+                val trains = intent.getBooleanExtra(EXTRA_TRAINS_ON_PROMPTS, false)
+                // Blank text still shows when the training-lane label
+                // must not be lost (chip-only bubble).
+                if (text.isNotBlank() || trains) {
                     appendItem(
                         ChatItem.Message(
                             id = UUID.randomUUID().toString(),
@@ -565,6 +611,7 @@ class MainActivity : AppCompatActivity() {
                             text = text,
                             options = intent.getStringArrayExtra(EXTRA_OPTIONS)?.toList()
                                 ?: emptyList(),
+                            trainsOnPrompts = trains,
                         )
                     )
                 }
@@ -597,6 +644,11 @@ class MainActivity : AppCompatActivity() {
                         role = ChatItem.Role.ERROR,
                         text = intent.getStringExtra(EXTRA_TEXT)
                             ?: getString(R.string.error_generic),
+                        // Prompt already went to that lane even though
+                        // the turn failed — label stays honest.
+                        trainsOnPrompts = intent.getBooleanExtra(
+                            EXTRA_TRAINS_ON_PROMPTS, false,
+                        ),
                     )
                 )
             }
@@ -668,7 +720,7 @@ class MainActivity : AppCompatActivity() {
                 onNewChat = { space -> newSession(space) },
                 onSettings = {
                     drawer.closeDrawer(Gravity.START)
-                    tabLayout.getTabAt(TAB_KEYS)?.select()
+                    showSettingsDialog()
                 },
                 onDeleteChat = { session -> deleteSession(session.id) },
             ),
@@ -714,12 +766,106 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Side-menu settings gear. There is no standalone settings screen,
+     * so the gear must not silently land on the Keys tab (it did):
+     * offer every real settings surface and route to it.
+     */
+    private fun showSettingsDialog() {
+        val entries = arrayOf(
+            "API কী",
+            "কানেক্টর",
+            "সহকারীর ছবি বদলান",
+            "সহকারীর নাম ও পরিচয়",
+            "অনুমতি",
+            "থিম (লাইট / ডার্ক)",
+            "অ্যাপ সেটিংস (ফোনের)",
+        )
+        AlertDialog.Builder(this)
+            .setTitle("সেটিংস")
+            .setItems(entries) { _, which ->
+                when (which) {
+                    0 -> tabLayout.getTabAt(TAB_KEYS)?.select()
+                    1 -> tabLayout.getTabAt(TAB_CONNECTORS)?.select()
+                    2 -> avatarPicker.showDialog()
+                    3 -> showWorkingPanel(WorkingTab.IDENTITY)
+                    4 -> showWorkingPanel(WorkingTab.PERMISSIONS)
+                    5 -> showThemeDialog()
+                    6 -> runCatching {
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.fromParts("package", packageName, null),
+                            )
+                        )
+                    }.onFailure { toast("সেটিংস খোলা যায়নি") }
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    /**
+     * Light/dark choice. Both palettes exist (values + values-night)
+     * but were only reachable through the system setting; the choice
+     * persists in a UI-owned prefs file and applies at startup.
+     * Default follows the system.
+     */
+    private fun showThemeDialog() {
+        val labels = arrayOf("ফোনের সেটিং অনুযায়ী", "লাইট", "ডার্ক")
+        val modes = intArrayOf(
+            AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM,
+            AppCompatDelegate.MODE_NIGHT_NO,
+            AppCompatDelegate.MODE_NIGHT_YES,
+        )
+        val current = getSharedPreferences(THEME_PREFS, Context.MODE_PRIVATE)
+            .getInt(KEY_THEME_MODE, AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
+        AlertDialog.Builder(this)
+            .setTitle("থিম")
+            .setSingleChoiceItems(labels, modes.indexOf(current)) { dialog, which ->
+                getSharedPreferences(THEME_PREFS, Context.MODE_PRIVATE)
+                    .edit().putInt(KEY_THEME_MODE, modes[which]).apply()
+                dialog.dismiss()
+                // Recreates the activity if the effective mode flips;
+                // onConfigurationChanged covers the uiMode configChange.
+                AppCompatDelegate.setDefaultNightMode(modes[which])
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun applySavedTheme() {
+        val mode = getSharedPreferences(THEME_PREFS, Context.MODE_PRIVATE)
+            .getInt(KEY_THEME_MODE, AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
+        if (AppCompatDelegate.getDefaultNightMode() != mode) {
+            AppCompatDelegate.setDefaultNightMode(mode)
+        }
+    }
+
     /** Header avatar tap: "is working" panel with avatar-edit hook. */
-    private fun showWorkingPanel() {
+    private fun showWorkingPanel(
+        initialTab: WorkingTab = WorkingTab.ACTIVITY,
+    ) {
         workingPanel = WorkingPanel.show(
             this,
             WorkingPanelHooks(
                 onEditAvatarClick = { avatarPicker.showDialog() },
+                onIdentityChanged = { refreshAvatars() },
+                sessionsProvider = {
+                    // Same merge as the side menu, so UI-only empty
+                    // chats also appear in the panel's History tab.
+                    val stored = runCatching {
+                        SessionStore(this).listSessions()
+                    }.getOrDefault(emptyList())
+                    val uiOnly = sessions.map { ui ->
+                        Session(
+                            id = ui.id,
+                            title = ui.title,
+                            updatedAtMs = ui.updatedAt,
+                        )
+                    }
+                    (stored + uiOnly).distinctBy { it.id }
+                },
                 onSignInClick = { startSignIn() },
                 onSignOutClick = { startSignOut() },
                 currentSessionId = { currentSessionId },
@@ -752,6 +898,7 @@ class MainActivity : AppCompatActivity() {
                     tabLayout.getTabAt(TAB_CHAT)?.select()
                 },
             ),
+            initialTab = initialTab,
         )
     }
 
@@ -829,6 +976,7 @@ class MainActivity : AppCompatActivity() {
         val name = Prefs.get(this).assistantName
         if (::avatarHeader.isInitialized) avatarHeader.refresh(name)
         workingPanel?.refreshAvatar()
+        callPanel?.refreshAvatar()
     }
 
     /** Save the composer's current text under the open chat's id. */
@@ -877,16 +1025,6 @@ class MainActivity : AppCompatActivity() {
             // restore the incoming chat's (or clear). Same-session
             // reselection must not clobber what is being typed.
             stashComposerDraft()
-            if (attachmentPicker?.hasPending == true) {
-                // AttachmentPicker.pending is private with no
-                // stash/restore API, so picked files cannot move with
-                // the chat yet — warn instead of silently carrying
-                // them into another chat's project folder on send.
-                toast(
-                    "সংযুক্ত ফাইল এই চ্যাট বদলালেও থেকে যাবে — " +
-                        "পাঠানোর আগে দেখে নিন।"
-                )
-            }
             currentSessionId = session.id
             if (::etComposer.isInitialized) {
                 val draft = composerDrafts[session.id].orEmpty()
@@ -894,6 +1032,10 @@ class MainActivity : AppCompatActivity() {
                 etComposer.setSelection(etComposer.text.length)
             }
         }
+        // Per-chat attachments: chips stash/restore with the chat,
+        // like the composer draft above. Unconditional (idempotent)
+        // so the first bind and same-chat reselection are covered too.
+        attachmentPicker?.switchChat(session.id)
         // Per-chat preview/files: both tabs must show THIS chat's
         // project (the folder the agent writes via ProjectFiles),
         // never the default/first project or the previous chat's.
@@ -938,6 +1080,7 @@ class MainActivity : AppCompatActivity() {
         runCatching { SessionStore(this).deleteSession(sessionId) }
         sessions.removeAll { it.id == sessionId }
         composerDrafts.remove(sessionId)
+        attachmentPicker?.discardChat(sessionId)
         prefs.edit().remove(messagesKey(sessionId)).apply()
         saveSessions()
         sessionAdapter.notifyDataSetChanged()
@@ -1264,6 +1407,15 @@ class MainActivity : AppCompatActivity() {
             buttons.forEach { button ->
                 val selected = button.tag == currentMode
                 button.alpha = if (selected) 1f else 0.55f
+                // Colour as well as alpha/bold, so the selected mode
+                // is unambiguous in both light and dark palettes.
+                button.setTextColor(
+                    ContextCompat.getColor(
+                        this@MainActivity,
+                        if (selected) R.color.primary
+                        else R.color.text_secondary,
+                    )
+                )
                 button.setTypeface(
                     null,
                     if (selected) android.graphics.Typeface.BOLD
@@ -1303,6 +1455,9 @@ class MainActivity : AppCompatActivity() {
             chipScroll = findViewById(R.id.attachmentScroll),
             onToast = { toast(it) },
         )
+        // Chips belong to a chat from the start; selectSession keeps
+        // the binding in step on every switch after this.
+        attachmentPicker?.switchChat(currentSessionId)
         findViewById<Button>(R.id.btnAttach).setOnClickListener {
             attachmentPicker?.showChooser()
         }
@@ -1316,7 +1471,11 @@ class MainActivity : AppCompatActivity() {
             } else {
                 val text = etComposer.text.toString()
                 val picker = attachmentPicker
-                if (picker == null || !picker.hasPending) {
+                if (picker?.isImportingCurrentChat == true) {
+                    // A pick is still landing; sending now would split
+                    // the file into the next turn by accident.
+                    toast("একটু অপেক্ষা করুন — ফাইল তৈরি হচ্ছে।")
+                } else if (picker == null || !picker.hasPending) {
                     if (text.isBlank()) return@setOnClickListener
                     etComposer.text.clear()
                     sendUserText(text)
@@ -1324,12 +1483,34 @@ class MainActivity : AppCompatActivity() {
                     // Copy attachments into this chat's project folder
                     // first (async); composer text/chips are only
                     // cleared once the copy succeeds, so a failure
-                    // loses nothing and the user can retry.
+                    // loses nothing and the user can retry. The picker
+                    // rolls the copy back itself if the chat is switched
+                    // mid-copy, so onReady always belongs to this chat.
+                    val sendSessionId = currentSessionId
                     picker.prepareForSend(
                         projectRoot = currentProjectPath()?.let { File(it) },
-                        onReady = { promptNote, displayNote, _ ->
-                            etComposer.text.clear()
-                            sendUserText(text, promptNote, displayNote)
+                        onReady = { promptNote, displayNote, attachments ->
+                            if (agentWorking) {
+                                // Another turn started during the copy
+                                // and sendUserText would refuse: give
+                                // the chips back, keep the text, lose
+                                // nothing.
+                                picker.restorePending(sendSessionId, attachments)
+                                toast("আগের কাজটি শেষ হলে আবার পাঠান।")
+                            } else {
+                                // Clear only what was sent; text typed
+                                // or dictated during the copy stays.
+                                val now = etComposer.text.toString()
+                                when {
+                                    now == text -> etComposer.text.clear()
+                                    text.isNotEmpty() && now.startsWith(text) -> {
+                                        val rest = now.removePrefix(text).trimStart()
+                                        etComposer.setText(rest)
+                                        etComposer.setSelection(rest.length)
+                                    }
+                                }
+                                sendUserText(text, promptNote, displayNote)
+                            }
                         },
                         onError = { toast(it) },
                     )
@@ -1609,15 +1790,42 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * True for a connector OAuth redirect this activity must forward to
+     * [ConnectorOAuth.handleCallback]:
+     *  - non-Google: `websitebuilder://oauth/<connectorId>?code&state`
+     *  - Google: `com.googleusercontent.apps.<client-id-prefix>:`
+     *    `/oauth2redirect/<connectorId>?code&state` (reversed-client-ID
+     *    scheme, single slash, no host — see Connectors.googleRedirectUri
+     *    and the manifest placeholder intent-filter). Android only
+     *    delivers the exact scheme declared in the manifest; the shape
+     *    checks here are defence in depth, and handleCallback still
+     *    verifies the state nonce + pending handshake before trusting
+     *    any code, so a crafted URI cannot connect anything by itself.
+     */
+    private fun isConnectorOAuthRedirect(data: Uri): Boolean {
+        if (data.scheme == "websitebuilder" && data.host == "oauth") return true
+        val scheme = data.scheme?.lowercase(Locale.ROOT) ?: return false
+        val prefix = scheme.removePrefix("com.googleusercontent.apps.")
+        if (prefix == scheme || prefix.isEmpty() ||
+            !prefix.all { it in 'a'..'z' || it in '0'..'9' || it == '-' }
+        ) {
+            return false
+        }
+        val segments = data.pathSegments
+        return segments.size == 2 &&
+            segments[0] == "oauth2redirect" &&
+            segments[1].isNotBlank()
+    }
+
     private fun handleLaunchIntent(intent: Intent?, freshLaunch: Boolean) {
         intent ?: return
-        // Connector OAuth redirect: websitebuilder://oauth/<id>?code&state
-        // (manifest intent-filter)। Fragment তৈরি থাকুক বা না থাকুক,
+        // Connector OAuth redirect: websitebuilder://oauth/<id>?code&state,
+        // or Google's com.googleusercontent.apps.<prefix>:/oauth2redirect/<id>
+        // (manifest intent-filters)। Fragment তৈরি থাকুক বা না থাকুক,
         // সরাসরি ConnectorOAuth-এ দিই — cold start-এও কাজ করে।
         val data = intent.data
-        if (freshLaunch && data != null &&
-            data.scheme == "websitebuilder" && data.host == "oauth"
-        ) {
+        if (freshLaunch && data != null && isConnectorOAuthRedirect(data)) {
             tabLayout.getTabAt(TAB_CONNECTORS)?.select()
             lifecycleScope.launch {
                 val result = ConnectorOAuth.handleCallback(
@@ -1746,6 +1954,7 @@ class MainActivity : AppCompatActivity() {
                         text = obj.optString("text"),
                         options = options,
                         timestampMs = obj.optLong("ts", System.currentTimeMillis()),
+                        trainsOnPrompts = obj.optBoolean("trains", false),
                     )
                 )
             }
@@ -1796,6 +2005,7 @@ class MainActivity : AppCompatActivity() {
                     .put("text", message.text)
                     .put("options", JSONArray(message.options))
                     .put("ts", message.timestampMs)
+                    .put("trains", message.trainsOnPrompts)
             )
         }
         prefs.edit().putString(messagesKey(currentSessionId), array.toString()).apply()
@@ -1859,6 +2069,9 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_STATUS = "status"
         const val EXTRA_STEP_ID = "step_id"
         const val EXTRA_OPTIONS = "options"
+        // Boolean: turn ran on a free lane that may train on prompts —
+        // the bubble shows the honest label chip.
+        const val EXTRA_TRAINS_ON_PROMPTS = "trains_on_prompts"
         const val EXTRA_SESSIONS_JSON = "sessions_json"
         const val EXTRA_STATE = "state"
         const val EXTRA_TRANSCRIPT = "transcript"
@@ -1867,6 +2080,8 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_OPEN_CALL = "open_call"
 
         private const val PREFS = "ui_main"
+        private const val THEME_PREFS = "ui_theme"
+        private const val KEY_THEME_MODE = "night_mode"
         private const val KEY_SESSIONS = "sessions"
         private const val KEY_CURRENT_SESSION = "current_session"
         private const val KEY_MODE = "mode"

@@ -1,22 +1,26 @@
 package com.farid.websitebuilder.core
 
+import android.app.Activity
 import android.app.Application
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Bundle
 import androidx.core.content.ContextCompat
 import com.farid.websitebuilder.R
+import com.farid.websitebuilder.bg.AgentCheckpoint
 import com.farid.websitebuilder.bg.AgentEngineBridge
 import com.farid.websitebuilder.bg.AgentJob
 import com.farid.websitebuilder.bg.AgentTurnOutcome
 import com.farid.websitebuilder.bg.AgentTurnRunner
+import com.farid.websitebuilder.bg.AgentWorkService
 import com.farid.websitebuilder.bg.LiveCallBridge
 import com.farid.websitebuilder.bg.LiveCallListener
 import com.farid.websitebuilder.bg.LiveCallPhase
 import com.farid.websitebuilder.bg.LiveCallService
+import com.farid.websitebuilder.bg.Notifications
+import com.farid.websitebuilder.bg.PendingTurnStore
 import com.farid.websitebuilder.chat.AgentEngine
 import com.farid.websitebuilder.chat.AgentEngineConfig
 import com.farid.websitebuilder.chat.ChatSync
@@ -64,8 +68,11 @@ import org.json.JSONObject
  *    assistant bubble: MainActivity appends one bubble per assistant
  *    event, so per-token broadcasts would shatter the reply.
  *
- * Channel ids are stable public constants: the foreground services in
- * `bg/` must post their notifications on exactly these channels.
+ * Notification channels are created ONLY by [Notifications.ensureChannels]
+ * (bg/): this class used to also create them, with live_call at DEFAULT
+ * importance while bg/ intended HIGH — whichever ran first locked the
+ * importance in, so the call channel silently stayed DEFAULT. One creator,
+ * one importance per channel.
  */
 class App : Application() {
 
@@ -89,9 +96,11 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
-        createNotificationChannels()
+        Notifications.ensureChannels(this)
         wireBridges()
         registerWiringReceiver()
+        registerResumeIntentHandler()
+        surfaceInterruptedCheckpoint()
         // Per-chat restore, once per process before any turn can start:
         // stale `running` checkpoints/activity land as interrupted and
         // stale Session.isRunning resets. Small local files only.
@@ -112,11 +121,19 @@ class App : Application() {
         AgentEngineBridge.runner = AgentTurnRunner { job, progress ->
             runAgentTurn(job, progress)
         }
-        LiveCallBridge.replyProvider = { spoken -> liveReply(spoken) }
+        LiveCallBridge.replyProvider = { spoken, progress ->
+            liveReply(spoken, progress)
+        }
         LiveCallBridge.listener = object : LiveCallListener {
             override fun onTranscript(text: String, isFinal: Boolean) {
+                // Call panel line only. Voice commands land here too and
+                // must not become chat bubbles; agent turns mirror via
+                // onUserTurn.
                 broadcastCallState(transcript = text)
-                if (isFinal && text.isNotBlank()) {
+            }
+
+            override fun onUserTurn(text: String) {
+                if (text.isNotBlank()) {
                     broadcastAgentEvent(
                         sessionId = callSessionId(), type = "user", text = text,
                     )
@@ -124,12 +141,17 @@ class App : Application() {
             }
 
             override fun onReply(text: String) {
-                broadcastCallState(state = "speaking", transcript = text)
+                // Full reply (markdown included) to chat, once. What was
+                // actually spoken is the summary in onSpokenReply.
                 if (text.isNotBlank()) {
                     broadcastAgentEvent(
                         sessionId = callSessionId(), type = "assistant", text = text,
                     )
                 }
+            }
+
+            override fun onSpokenReply(summary: String) {
+                broadcastCallState(state = "speaking", transcript = summary)
             }
 
             override fun onPhase(phase: LiveCallPhase) {
@@ -197,6 +219,128 @@ class App : Application() {
         )
     }
 
+    // ------------------------------------------------- resume after death
+
+    /** Resume taps already handled this process, by job id. */
+    private val handledResumeJobs = ConcurrentHashMap.newKeySet<String>()
+    /** FGS-refused resume attempts per job (created/started/resumed). */
+    private val resumeAttempts = ConcurrentHashMap<String, Int>()
+
+    /**
+     * Handle the resume notification's `bg_resume_job` extra. MainActivity
+     * only selects the chat for `bg_chat_id` and ignores the resume flag,
+     * so the tap used to open the app and do nothing. Lifecycle callbacks
+     * see the launch intent on cold start (created/started) and on warm
+     * re-delivery (resumed after onNewIntent) without touching ui/.
+     * The activity is foreground here, which is what legally lets
+     * AgentWorkService start its dataSync FGS again.
+     */
+    private fun registerResumeIntentHandler() {
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: Activity, state: Bundle?) =
+                handleResumeIntent(activity)
+            override fun onActivityStarted(activity: Activity) =
+                handleResumeIntent(activity)
+            override fun onActivityResumed(activity: Activity) =
+                handleResumeIntent(activity)
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+        })
+    }
+
+    private fun handleResumeIntent(activity: Activity) {
+        val intent = activity.intent ?: return
+        if (!intent.getBooleanExtra(Notifications.EXTRA_RESUME_JOB, false)) return
+        // Flag is consumed only on success / terminal surface below: at
+        // onActivityCreated the FGS start can still be refused, and
+        // started/resumed must be able to retry the same tap. The handled
+        // set stops created+started+resumed triple-firing meanwhile.
+        val checkpoint = AgentCheckpoint.load(this) ?: return
+        // Waiting on an answer is not resumable work; the chat (already
+        // selected via bg_chat_id) is where the user replies.
+        if (checkpoint.state == AgentCheckpoint.STATE_NEEDS_INPUT) return
+        val jobId = intent.getStringExtra(Notifications.EXTRA_JOB_ID)
+            ?.takeIf { it.isNotBlank() } ?: checkpoint.jobId
+        if (jobId != checkpoint.jobId) return // stale prompt for an old job
+        if (AgentWorkService.state.value.running) return // already running
+        if (!handledResumeJobs.add(jobId)) return
+        val chatId = checkpoint.chatId?.takeIf { it.isNotBlank() }
+        val stored = chatId?.let { PendingTurnStore.load(this, it) }
+        if (chatId == null || stored == null) {
+            // Surface it instead of silently doing nothing: the job is
+            // interrupted and its text is gone (pre-fix checkpoint or
+            // over-cap prompt), so the user must re-send.
+            handledResumeJobs.remove(jobId)
+            intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
+            AgentCheckpoint.clear(this)
+            val message = "আগের কাজটি মাঝপথে থেমে গেছে — বার্তাটি আবার পাঠান।"
+            chatId?.let {
+                broadcastAgentEvent(it, type = "error", text = message)
+                broadcastAgentEvent(it, type = "done")
+            }
+            Notifications.notifySafe(
+                this, Notifications.doneId(jobId),
+                Notifications.agentDoneNotification(
+                    this, jobId, chatId,
+                    getString(R.string.notif_agent_failed_title), message,
+                ),
+            )
+            return
+        }
+        // Re-stash in memory too; the runner falls back to the persisted
+        // copy either way, and clear-on-Done uses the same text.
+        stashPendingTurn(chatId, stored.text, stored.mode)
+        broadcastAgentEvent(chatId, type = "status", text = "আগের কাজ আবার শুরু হচ্ছে…")
+        val started = AgentWorkService.start(
+            this, AgentJob(jobId, chatId, checkpoint.label),
+        )
+        if (started) {
+            intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
+            resumeAttempts.remove(jobId)
+        } else {
+            // FGS refused: keep checkpoint + persisted turn (and the flag,
+            // so started/resumed can retry this same tap). Only surface
+            // the failure once created+started+resumed have all refused,
+            // instead of erroring and then succeeding a beat later.
+            handledResumeJobs.remove(jobId)
+            val attempts = resumeAttempts.merge(jobId, 1, Int::plus) ?: 1
+            if (attempts >= 3) {
+                resumeAttempts.remove(jobId)
+                intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
+                broadcastAgentEvent(
+                    chatId, type = "error",
+                    text = "কাজ আবার শুরু করা যায়নি — অ্যাপ খোলা রেখে আবার চেষ্টা করুন।",
+                )
+                broadcastAgentEvent(chatId, type = "done")
+            }
+        }
+    }
+
+    /**
+     * A checkpoint still saying `running` at process start means the
+     * process that owned the turn died mid-work. Surface it as
+     * interrupted with a resume prompt (same notification id the boot
+     * worker uses, so they replace rather than stack) instead of leaving
+     * the user with a chat that silently never finishes. Only the
+     * running -> interrupted transition notifies; an already-interrupted
+     * checkpoint was surfaced when it happened.
+     */
+    private fun surfaceInterruptedCheckpoint() {
+        val checkpoint = AgentCheckpoint.load(this) ?: return
+        if (checkpoint.state != AgentCheckpoint.STATE_RUNNING) return
+        AgentCheckpoint.save(
+            this,
+            AgentJob(checkpoint.jobId, checkpoint.chatId, checkpoint.label),
+            AgentCheckpoint.STATE_INTERRUPTED,
+        )
+        Notifications.notifySafe(
+            this, Notifications.doneId(checkpoint.jobId),
+            Notifications.resumeNotification(this, checkpoint.jobId, checkpoint.chatId),
+        )
+    }
+
     // ------------------------------------------------------------- agent turn
 
     private suspend fun runAgentTurn(
@@ -204,11 +348,16 @@ class App : Application() {
         progress: (String) -> Unit,
     ): AgentTurnOutcome {
         val sessionId = job.chatId?.takeIf { it.isNotBlank() }
-        val pending = sessionId?.let { pendingTurns.remove(it) }
+        // Memory stash first; after process death it is empty and the
+        // persisted text+mode (PendingTurnStore, written at send time)
+        // is what makes resume-after-death actually resume.
+        val pending = sessionId?.let { id ->
+            pendingTurns.remove(id)
+                ?: PendingTurnStore.load(this, id)?.let { PendingTurn(it.text, it.mode) }
+        }
         if (sessionId == null || pending == null) {
-            // Resume-after-death lands here: the job survived in the
-            // checkpoint but the message text (never persisted in the
-            // job) did not. Fail honestly instead of inventing a turn.
+            // No persisted turn either (pre-fix checkpoint, over-cap text,
+            // or user stopped it): fail honestly, invent nothing.
             val message = "বার্তাটি পাওয়া যায়নি — চ্যাট খুলে আবার পাঠান।"
             sessionId?.let {
                 broadcastAgentEvent(it, type = "error", text = message)
@@ -231,6 +380,9 @@ class App : Application() {
                 ),
             ) { event -> onEngineEvent(sessionId, event, progress) }
         } catch (e: CancellationException) {
+            // Timeout-cancel keeps the persisted turn; allow its resume
+            // tap to re-run it (user-stop clears the turn in the service).
+            handledResumeJobs.remove(job.jobId)
             broadcastAgentEvent(sessionId, type = "status", text = "থামানো হয়েছে")
             broadcastAgentEvent(sessionId, type = "done")
             // Partial turn is persisted locally; sync it too.
@@ -243,12 +395,14 @@ class App : Application() {
         // debounced Firestore sync (no-op signed-out).
         runCatching { chatSync.markDirty(sessionId) }
         broadcastSessionsChanged()
+        handledResumeJobs.remove(job.jobId)
         val question = result.pendingQuestion
         return when {
             question != null -> {
                 broadcastAgentEvent(
                     sessionId, type = "assistant", text = question,
                     options = result.pendingOptions,
+                    trainsOnPrompts = result.trainsOnPrompts,
                 )
                 broadcastAgentEvent(sessionId, type = "done")
                 AgentTurnOutcome.NeedsInput(question)
@@ -257,14 +411,23 @@ class App : Application() {
                 val message = result.text.ifBlank {
                     "কাজটি হয়নি — আবার চেষ্টা করুন।"
                 }
-                broadcastAgentEvent(sessionId, type = "error", text = message)
+                broadcastAgentEvent(
+                    sessionId, type = "error", text = message,
+                    trainsOnPrompts = result.trainsOnPrompts,
+                )
                 broadcastAgentEvent(sessionId, type = "done")
                 AgentTurnOutcome.Failed(message.take(300))
             }
             else -> {
-                if (result.text.isNotBlank()) {
+                // Done: the persisted turn has served its purpose. Failed
+                // and NeedsInput keep theirs (resume tap / next answer).
+                PendingTurnStore.clearIfMatches(this, sessionId, pending.text)
+                // Blank text still broadcasts when the training-lane
+                // label must show (chip-only bubble in MainActivity).
+                if (result.text.isNotBlank() || result.trainsOnPrompts) {
                     broadcastAgentEvent(
                         sessionId, type = "assistant", text = result.text,
+                        trainsOnPrompts = result.trainsOnPrompts,
                     )
                 }
                 broadcastAgentEvent(sessionId, type = "done")
@@ -317,7 +480,10 @@ class App : Application() {
 
     // -------------------------------------------------------------- live call
 
-    private suspend fun liveReply(spoken: String): String {
+    private suspend fun liveReply(
+        spoken: String,
+        progress: (String) -> Unit = {},
+    ): String {
         val sessionId = callSessionId()
         val mode = Prefs.get(this).agentMode
         val result = newEngine(sessionId, mode, spoken = true).runTurn(
@@ -329,6 +495,14 @@ class App : Application() {
                 persist = true,
             ),
         ) { event ->
+            // Progress feeds the bridge, so "কী হচ্ছে" by voice can say
+            // what the agent is actually doing right now.
+            if (event.text.isNotBlank() &&
+                (event.type == AgentEvent.Type.STATUS ||
+                    event.type == AgentEvent.Type.TOOL_STARTED)
+            ) {
+                progress(event.text)
+            }
             if (event.type == AgentEvent.Type.TOOL_STARTED && event.text.isNotBlank()) {
                 broadcastAgentEvent(
                     sessionId, type = "tool", text = event.text,
@@ -339,8 +513,8 @@ class App : Application() {
         }
         runCatching { chatSync.markDirty(sessionId) }
         broadcastSessionsChanged()
-        // The assistant bubble itself is broadcast from onReply, so the
-        // chat shows exactly what was spoken back, once.
+        // Full reply returns to the bridge: chat gets it whole via
+        // onReply, TTS speaks only the bridge's short summary of it.
         return result.pendingQuestion
             ?: result.text.ifBlank { "দুঃখিত, উত্তর পাওয়া যায়নি। আবার বলুন।" }
     }
@@ -410,6 +584,7 @@ class App : Application() {
         status: String? = null,
         stepId: String? = null,
         options: List<String> = emptyList(),
+        trainsOnPrompts: Boolean = false,
     ) {
         sendBroadcast(
             Intent(MainActivity.ACTION_AGENT_EVENT)
@@ -426,6 +601,9 @@ class App : Application() {
                             MainActivity.EXTRA_OPTIONS,
                             options.toTypedArray(),
                         )
+                    }
+                    if (trainsOnPrompts) {
+                        putExtra(MainActivity.EXTRA_TRAINS_ON_PROMPTS, true)
                     }
                 },
         )
@@ -465,60 +643,14 @@ class App : Application() {
         )
     }
 
-    // --------------------------------------------------------------- channels
-
-    private fun createNotificationChannels() {
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-
-        // Ongoing agent work: quiet, persistent progress while a turn runs.
-        manager.createNotificationChannel(
-            NotificationChannel(
-                CHANNEL_AGENT_WORK,
-                getString(R.string.channel_agent_work_name),
-                NotificationManager.IMPORTANCE_LOW,
-            ).apply {
-                description = getString(R.string.channel_agent_work_desc)
-                setShowBadge(false)
-            },
-        )
-
-        // Finished / failed jobs: the user may be away from the app.
-        manager.createNotificationChannel(
-            NotificationChannel(
-                CHANNEL_AGENT_DONE,
-                getString(R.string.channel_agent_done_name),
-                NotificationManager.IMPORTANCE_DEFAULT,
-            ).apply {
-                description = getString(R.string.channel_agent_done_desc)
-            },
-        )
-
-        // Live voice call: ongoing-call notification for the microphone
-        // foreground service. Default importance (no heads-up) so it does
-        // not interrupt the call itself.
-        manager.createNotificationChannel(
-            NotificationChannel(
-                CHANNEL_LIVE_CALL,
-                getString(R.string.channel_live_call_name),
-                NotificationManager.IMPORTANCE_DEFAULT,
-            ).apply {
-                description = getString(R.string.channel_live_call_desc)
-                setShowBadge(false)
-            },
-        )
-    }
-
     private data class PendingTurn(val text: String, val mode: String)
 
     companion object {
-        /** Ongoing agent-turn progress (foreground service). */
-        const val CHANNEL_AGENT_WORK = "agent_work"
-
-        /** Agent job finished / failed alerts. */
-        const val CHANNEL_AGENT_DONE = "agent_done"
-
-        /** Ongoing live voice call (microphone foreground service). */
-        const val CHANNEL_LIVE_CALL = "live_call"
+        /** Channel ids live in bg/Notifications (single creator); these
+         *  aliases keep existing references working. */
+        const val CHANNEL_AGENT_WORK = Notifications.CHANNEL_AGENT_WORK
+        const val CHANNEL_AGENT_DONE = Notifications.CHANNEL_AGENT_DONE
+        const val CHANNEL_LIVE_CALL = Notifications.CHANNEL_LIVE_CALL
 
         private const val DEFAULT_CALL_SESSION_ID = "live-call"
 
@@ -546,6 +678,10 @@ class App : Application() {
             // A new message answers any pending ask_question.
             Wiring.clearPendingQuestion(sessionId)
             pendingTurns[sessionId] = PendingTurn(text, mode)
+            // Persist text+mode synchronously: if the process dies before
+            // or during the turn, resume-after-death re-runs this exact
+            // turn instead of failing with "বার্তাটি পাওয়া যায়নি".
+            runCatching { PendingTurnStore.save(instance, sessionId, text, mode) }
         }
     }
 }

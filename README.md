@@ -53,7 +53,7 @@
 SHA-1 প্রতিবার বদলায়, ফলে Google সাইন-ইন ভাঙে এবং পুরোনো APK-র
 উপরে আপডেটও বসে না। স্থায়ী সাইনিংয়ের জন্য রিপোর
 **Settings → Secrets and variables → Actions**-এ এই ৪টি সিক্রেট দিন
-(সবগুলোই লাগবে; আংশিক দিলে বিল্ড ইচ্ছে করেই ফেল করবে):
+(৪টিই দিলে স্থায়ী সাইনিং চালু হবে; আংশিক বা একটাও না দিলে বিল্ড ফেল করবে না — সতর্কবার্তা দিয়ে অস্থায়ী debug কী দিয়ে সাইন হবে। তবে ৪টিই দিয়ে ভুল পাসওয়ার্ড/alias দিলে বিল্ড ফেল করবে, যাতে ভুল কী দিয়ে APK চুপচাপ প্রকাশ না হয়):
 
 | সিক্রেট | মান |
 |---|---|
@@ -77,6 +77,15 @@ keystore ফাইল ও পাসওয়ার্ড কখনো রিপ�
 3. সেখান থেকে `google-services.json` ডাউনলোড করে `app/` ফোল্ডারে
    রাখুন (ফাইলটি থাকলেই Firebase চালু হয়; না থাকলে অ্যাপ লোকাল
    মোডে চলে, সাইন-ইন থাকে না)।
+
+## পুশ নোটিফিকেশন (FCM)
+
+অ্যাপ FCM টোকেন নিবন্ধন করে Firestore-এর
+`nexus_users/{uid}/devices/{tokenHash}` ডকে (সাইন ইন থাকলেই আপলোড হয়;
+সাইন ইন পরে হলে তখনই আপলোড হয়)। পুশ পাঠানোর কাজ সার্ভারের: ওয়েবসাইট
+সার্ভার (firebase-admin) ওই ডকগুলো থেকে `token` পড়ে data payload পাঠাবে —
+বিস্তারিত নিচে English অংশে "Push notifications (FCM)"। সার্ভিস-অ্যাকাউন্ট
+কী কখনো অ্যাপে বা এই রিপোতে রাখবেন না; ওটা শুধু সার্ভারের env-তে থাকবে।
 
 ## নিজে বিল্ড
 
@@ -141,7 +150,8 @@ Bengali-first Android app: the mobile version of the website-builder agent.
 - Every push to `main` (or a manual run from the Actions tab) runs
   `.github/workflows/android-release.yml`: unit tests → debug + release
   APKs → signing-fingerprint verification → a GitHub Release tagged
-  `v1.0.<run number>` with both APKs and `SHA256SUMS.txt`.
+  `v1.0.<run number>` with both APKs, `SHA256SUMS.txt` and
+  `APK_SIZES.txt` (exact byte/MiB sizes, also in the run Summary).
 - If tests or the build fail, no release is published.
 
 ## Signing secrets (pinned key)
@@ -150,7 +160,7 @@ With no secrets, each CI run signs with an ephemeral debug key — the
 SHA-1 changes every run, which breaks Google sign-in and prevents
 installing updates over the previous APK. For pinned signing, add these
 four secrets under **Settings → Secrets and variables → Actions**
-(all four are required; a partial set fails the build on purpose):
+(all four together enable pinned signing; a partial or empty set does not fail the build — it warns and falls back to ephemeral debug signing. A complete set with a wrong password/alias does fail, so a wrongly-signed APK is never published silently):
 
 | Secret | Value |
 |---|---|
@@ -174,6 +184,47 @@ lost, updates can never be signed with the same key again.
 3. Download `google-services.json` from there into `app/` (Firebase is
    enabled only when the file is present; without it the app runs in
    local mode with no sign-in).
+
+## Push notifications (FCM)
+
+Client side (this repo, already wired):
+
+- `firebase-messaging-ktx` + `bg/PushService` (manifest
+  `MESSAGING_EVENT`, default channel `agent_done`) receive pushes and
+  token refreshes; inert when `google-services.json` is absent.
+- `bg/PushTokenRegistrar` stores the token in EncryptedSharedPreferences
+  (never logged) and uploads it to Firestore
+  `nexus_users/{uid}/devices/{sha256(token)}` with fields `token`,
+  `ownerUid`, `platform`, `deviceModel`, `androidSdk`, `appVersion`,
+  `updatedAtMs`. Upload happens on app start / token refresh while
+  signed in, or immediately when a sign-in completes; signed-out tokens
+  stay on-device until then. Re-registering the same device overwrites
+  the same doc.
+- Firestore rules must allow a signed-in user to write only their own
+  `nexus_users/{uid}/devices/*` docs (same owner rule as the rest of
+  `nexus_users/{uid}`); the server reads them with the Admin SDK, which
+  bypasses rules.
+
+Sender side (website server repo, not this app):
+
+1. Credentials: Firebase service account for the same project as the
+   website, supplied to the server only via its existing
+   `FIREBASE_SERVICE_ACCOUNT_JSON` env var (Render dashboard). Never put
+   the service-account key in this repo, the APK, or chat. No new secret
+   is needed if that env var is already set for durable memory.
+2. On a job event for user `uid`, read `nexus_users/{uid}/devices` with
+   firebase-admin Firestore, collect each doc's `token`.
+3. Send a **data** payload (not notification payload, so
+   `PushService.onMessageReceived` runs in every app state and the
+   deep-link extras are honoured) via `getMessaging().sendEach(...)` /
+   FCM HTTP v1, e.g. data: `title`, `body`, `type`
+   (`agent_done`/`agent_failed`/`needs_input`), `chat_id`, `job_id`,
+   `needs_input` (`"true"` raises priority). All values must be strings.
+4. Prune: delete device docs whose send result is
+   `messaging/registration-token-not-registered` or
+   `messaging/invalid-registration-token`; keep docs on transient
+   errors. The app re-uploads on next start/sign-in, but only when the
+   token or uid changed, so do not delete docs for other errors.
 
 ## Build locally
 

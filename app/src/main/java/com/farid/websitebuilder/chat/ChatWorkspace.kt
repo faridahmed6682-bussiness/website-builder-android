@@ -908,11 +908,13 @@ class ChatWorkspaceStore(
             .sortedBy { it.path }
             .forEach { file ->
                 if (out.size >= MAX_MANIFEST_FILES) return@forEach
+                val rel = file.path.removePrefix(project.path)
+                    .trimStart(File.separatorChar)
+                    .replace(File.separatorChar, '/')
+                if (ProjectFiles.isSecretPath(rel)) return@forEach
                 out.add(
                     WorkspaceFileEntry(
-                        path = file.path.removePrefix(project.path)
-                            .trimStart(File.separatorChar)
-                            .replace(File.separatorChar, '/'),
+                        path = rel,
                         sizeBytes = file.length(),
                         sha256 = runCatching { sha256Hex(file) }.getOrDefault(""),
                         modifiedAtMs = file.lastModified(),

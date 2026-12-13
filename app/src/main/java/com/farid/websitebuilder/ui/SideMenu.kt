@@ -442,6 +442,7 @@ class SideMenuView(
     private val searchInput: EditText
     private val clearSearchButton: TextView
     private val scrollContent: LinearLayout
+    private var connectorsRow: View? = null
 
     init {
         orientation = VERTICAL
@@ -492,7 +493,7 @@ class SideMenuView(
             gravity = Gravity.CENTER_VERTICAL
             background = rounded(COLOR_SURFACE_CONTAINER, radiusDp = 12)
             setPaddingRelative(dp(12), 0, dp(4), 0)
-            minimumHeight = dp(46)
+            minimumHeight = dp(48)
         }
         searchRow.addView(
             label("⌕", 18f, COLOR_TEXT_HINT).apply {
@@ -544,7 +545,7 @@ class SideMenuView(
         }
         searchRow.addView(
             clearSearchButton,
-            LayoutParams(dp(40), dp(40)),
+            LayoutParams(dp(48), dp(48)),
         )
         addView(
             searchRow,
@@ -553,22 +554,24 @@ class SideMenuView(
         )
 
         // ---- Connectors row (pinned under search) ----------------------
+        val connectors = actionRow(
+            glyph = "🔌",
+            glyphBackground = rounded(COLOR_PRIMARY_CONTAINER, 10),
+            title = "কানেক্টর",
+            subtitle = "GitHub, Gmail, Drive ও আরো সার্ভিস যুক্ত করুন",
+            trailing = "›",
+            selected = false,
+        ) {
+            val hook = callbacks.onOpenConnectors
+            if (hook != null) {
+                hook()
+            } else {
+                toast("কানেক্টর পেজ এখনো এই মেনুর সঙ্গে যুক্ত হয়নি।")
+            }
+        }
+        connectorsRow = connectors
         addView(
-            actionRow(
-                glyph = "🔌",
-                glyphBackground = rounded(COLOR_PRIMARY_CONTAINER, 10),
-                title = "কানেক্টর",
-                subtitle = "GitHub, Gmail, Drive ও আরো সার্ভিস যুক্ত করুন",
-                trailing = "›",
-                selected = false,
-            ) {
-                val hook = callbacks.onOpenConnectors
-                if (hook != null) {
-                    hook()
-                } else {
-                    toast("কানেক্টর পেজ এখনো এই মেনুর সঙ্গে যুক্ত হয়নি।")
-                }
-            },
+            connectors,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
                 .apply { setMargins(dp(8), dp(2), dp(8), dp(2)) },
         )
@@ -708,26 +711,51 @@ class SideMenuView(
     private fun renderSections() {
         scrollContent.removeAllViews()
         val selectedSpaceId = spaceStore.selectedSpaceId()
+        val searching = query.isNotEmpty()
+        // The pinned connectors row joins search like every other
+        // entry: hidden for unrelated queries, shown for its own
+        // keywords instead of always sitting above the results.
+        connectorsRow?.visibility = if (
+            !searching || listOf(
+                "কানেক্টর", "connector", "github", "gmail", "drive",
+            ).any { it.contains(query) || query.contains(it) }
+        ) {
+            VISIBLE
+        } else {
+            GONE
+        }
         val visibleSpaces = spaces.filter { space ->
-            query.isEmpty() ||
+            !searching ||
                 space.name.lowercase(Locale.ROOT).contains(query) ||
                 space.description.lowercase(Locale.ROOT).contains(query)
         }
-        val spaceSessions = if (selectedSpaceId == null) {
+        // Search looks across ALL chats, not only the selected
+        // space: filtering by space first made chats in other
+        // spaces unfindable while a space was selected. A chat also
+        // matches its space's name, as the header doc promises.
+        val spaceNameById = spaces.associate { it.id to it.name }
+        val spaceSessions = if (searching || selectedSpaceId == null) {
             sessions
         } else {
             sessions.filter { it.projectId == selectedSpaceId }
         }
         val visibleSessions = spaceSessions.filter { session ->
-            query.isEmpty() ||
+            !searching ||
                 session.title.lowercase(Locale.ROOT).contains(query) ||
                 session.lastMessagePreview.lowercase(Locale.ROOT)
-                    .contains(query)
+                    .contains(query) ||
+                session.projectId?.let { spaceNameById[it] }
+                    ?.lowercase(Locale.ROOT)?.contains(query) == true
         }
 
         renderSpaces(visibleSpaces, selectedSpaceId)
         renderChannels()
-        renderChats(visibleSessions, selectedSpaceId)
+        // While searching, the chats header must not claim the
+        // results belong to the selected space.
+        renderChats(
+            visibleSessions,
+            if (searching) null else selectedSpaceId,
+        )
 
         if (query.isNotEmpty() && visibleSpaces.isEmpty() &&
             visibleSessions.isEmpty()
@@ -779,9 +807,17 @@ class SideMenuView(
                 trailing = if (space.id == selectedSpaceId) "✓" else null,
                 selected = space.id == selectedSpaceId,
             ) {
-                spaceStore.selectSpace(space.id)
-                renderSections()
-                callbacks.onOpenSpace?.invoke(space)
+                // Tapping the selected space again clears the filter
+                // ("সব চ্যাট"); the only way back used to be the small
+                // trailing label in the chats header.
+                if (space.id == selectedSpaceId) {
+                    spaceStore.selectSpace(null)
+                    renderSections()
+                } else {
+                    spaceStore.selectSpace(space.id)
+                    renderSections()
+                    callbacks.onOpenSpace?.invoke(space)
+                }
             }
             row.setOnLongClickListener {
                 showSpaceOptions(space)
@@ -800,7 +836,7 @@ class SideMenuView(
                     title = "নতুন স্পেস তৈরি করুন",
                     subtitle = "প্রজেক্ট অনুযায়ী চ্যাট আলাদা রাখুন",
                     trailing = null,
-                    selected = false,
+                selected = false,
                     titleColor = COLOR_PRIMARY,
                 ) { showCreateSpaceDialog() },
                 rowParams(),
@@ -811,7 +847,7 @@ class SideMenuView(
     private fun renderChannels() {
         if (query.isNotEmpty() &&
             listOf("whatsapp", "চ্যানেল", "হোয়াটসঅ্যাপ")
-                .none { it.contains(query) }
+                .none { it.contains(query) || query.contains(it) }
         ) {
             return
         }
@@ -958,7 +994,7 @@ class SideMenuView(
                         "“${selectedSpace.name}” স্পেসে নতুন চ্যাট"
                     },
                     trailing = null,
-                    selected = false,
+                selected = false,
                     titleColor = COLOR_PRIMARY,
                 ) { requestNewChat() },
                 rowParams(),

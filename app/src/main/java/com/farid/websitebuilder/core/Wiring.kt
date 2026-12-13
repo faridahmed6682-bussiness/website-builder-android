@@ -25,6 +25,7 @@ import com.farid.websitebuilder.chat.QuestionHandler
 import com.farid.websitebuilder.chat.SessionStore
 import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.chat.WebSearchHandler
+import com.farid.websitebuilder.connectors.GitHubToolExecutor
 import com.farid.websitebuilder.keys.KeyPool
 import com.farid.websitebuilder.keys.KeyPoolRules
 import com.farid.websitebuilder.keys.KeyProvider
@@ -74,6 +75,9 @@ import com.farid.websitebuilder.net.ToolCall as WireToolCall
  *  - web: `web_fetch` is real (https, private hosts refused, HTML
  *    stripped); `web_search` has no on-device backend and says so
  *    honestly instead of inventing results;
+ *  - github: `github_*` tools -> connectors/GitHubToolExecutor over the
+ *    encrypted connector token (one-click device flow or PAT); offered
+ *    only while connected, never to subagent slices;
  *  - question: `ask_question` records the pending question and returns
  *    null, so the turn ends `question_pending` and App/AgentWorkService
  *    surface it as the needs-input bubble + notification (A6 path).
@@ -304,6 +308,10 @@ object Wiring {
         config = config,
         // Per-chat checkpoint mirror (chat/ChatWorkspace.kt).
         workspaceStore = ChatWorkspaceStore(context),
+        // GitHub connector tools: advertised only while connected
+        // (engine checks isAvailable per turn; executor re-checks and
+        // fences secret files/material at call time).
+        github = GitHubToolExecutor(context),
     )
 
     fun questionHandler(sessionId: String): QuestionHandler =
@@ -395,22 +403,32 @@ object Wiring {
     /**
      * Real fetch: https only, private/loopback hosts refused (the model
      * must not reach the LAN through the phone), body capped, HTML
-     * stripped to readable text. Hostname checks are string-based like
-     * BrowserController's gate; DNS rebinding to a private address is
-     * not detected here.
+     * stripped to readable text. Host checks reuse
+     * [BrowserController.isPrivateHost] — the one hardened gate (encoded
+     * IPv4 forms like 127.1 / 0x7f000001, CGNAT, .internal/.lan,
+     * single-label names, IPv4-mapped IPv6) — instead of a second,
+     * weaker copy here. Embedded credentials (userinfo) are refused:
+     * they would leak into errors/logs and can disguise the real host.
+     * DNS rebinding to a private address is not detected here.
+     * Error messages never echo the raw URL, which may carry a password.
      */
     private suspend fun webFetch(rawUrl: String): String {
         val url = rawUrl.trim()
         val uri = runCatching { URI(url) }.getOrNull()
-            ?: throw IllegalArgumentException("web_fetch needs a valid URL: $rawUrl")
+            ?: throw IllegalArgumentException("web_fetch needs a valid URL.")
         if (!uri.scheme.equals("https", ignoreCase = true)) {
             throw IllegalArgumentException(
                 "web_fetch only fetches https URLs (got ${uri.scheme ?: "no scheme"}).",
             )
         }
+        if (uri.rawUserInfo != null) {
+            throw IllegalArgumentException(
+                "web_fetch refuses URLs with embedded credentials.",
+            )
+        }
         val host = uri.host?.lowercase()
-            ?: throw IllegalArgumentException("web_fetch URL has no host: $rawUrl")
-        if (isPrivateHostName(host)) {
+            ?: throw IllegalArgumentException("web_fetch URL has no host.")
+        if (BrowserController.isPrivateHost(host)) {
             throw IllegalArgumentException(
                 "web_fetch refuses private/local addresses: $host",
             )
@@ -443,12 +461,20 @@ object Wiring {
                             "web_fetch $currentHost redirected too many times.",
                         )
                     }
-                    val next = URI(currentUrl).resolve(location)
-                    if (!next.scheme.equals("https", ignoreCase = true) ||
-                        next.host == null || isPrivateHostName(next.host)
+                    val next = runCatching {
+                        URI(currentUrl).resolve(location)
+                    }.getOrNull()
+                    if (next == null ||
+                        !next.scheme.equals("https", ignoreCase = true) ||
+                        next.rawUserInfo != null ||
+                        next.host == null ||
+                        BrowserController.isPrivateHost(next.host)
                     ) {
+                        // Host only, never the Location value itself:
+                        // it may embed credentials.
                         throw IOException(
-                            "web_fetch refuses redirect to ${next.host ?: location}.",
+                            "web_fetch refuses redirect" +
+                                (next?.host?.let { " to $it" } ?: "") + ".",
                         )
                     }
                     currentUrl = next.toString()
@@ -938,29 +964,6 @@ object Wiring {
     private const val FETCH_MAX_BYTES = 512 * 1024
     private const val FETCH_TEXT_CHARS = 12_000
     private const val SLICE_TOOL_RESULT_CHARS = 16_000
-}
-
-/** True for loopback/private/link-local hostnames and IP literals. */
-internal fun isPrivateHostName(host: String): Boolean {
-    val h = host.lowercase().trim('[', ']').trimEnd('.')
-    if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local")) {
-        return true
-    }
-    if (h == "::1" || h.startsWith("fe80:") || h.startsWith("fc") && ':' in h ||
-        h.startsWith("fd") && ':' in h
-    ) {
-        return true
-    }
-    val parts = h.split('.')
-    if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }) {
-        val a = parts[0].toInt()
-        val b = parts[1].toInt()
-        return a == 127 || a == 10 || a == 0 ||
-            (a == 172 && b in 16..31) ||
-            (a == 192 && b == 168) ||
-            (a == 169 && b == 254)
-    }
-    return false
 }
 
 /** HTML -> readable text: drop script/style, tags to space, decode entities. */

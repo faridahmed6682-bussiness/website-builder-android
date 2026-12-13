@@ -21,13 +21,19 @@ import java.security.MessageDigest
  * UI. Only its SHA-256 hash is used as the Firestore document id, so the
  * same device re-registering overwrites one doc instead of stacking docs.
  *
- * Upload target (per spec): Firestore `users/{uid}/devices/{tokenHash}`,
- * written only while a Firebase user is signed in. When nobody is signed
- * in the token stays on-device and [registerCurrentToken] re-uploads it
- * after the next sign-in. Note the rest of the app syncs under
- * `nexus_users/{uid}` (auth/FirestoreSync); if the server later reads
- * device tokens from there instead, change [DEVICES_COLLECTION] path in
- * [upload] only.
+ * Upload target: Firestore `nexus_users/{uid}/devices/{tokenHash}` (same
+ * root as the rest of the app's sync, auth/FirestoreSync), written only
+ * while a Firebase user is signed in. When nobody is signed in the token
+ * stays on-device; an auth-state listener installed by
+ * [registerCurrentToken] uploads it as soon as a sign-in completes in
+ * this process, and the next app start retries otherwise.
+ *
+ * Sender path (server side, not in this repo): the website server
+ * (firebase-admin, service account from its FIREBASE_SERVICE_ACCOUNT_JSON
+ * env var) reads `nexus_users/{uid}/devices`, takes each doc's `token`
+ * field, and sends a DATA payload via FCM HTTP v1 /
+ * `getMessaging().send(...)` — see README "Push notifications (FCM)".
+ * The service-account key must never ship in the app or this repo.
  *
  * Graceful when Firebase is not configured (no google-services.json in the
  * build): every entry point checks [isFirebaseConfigured] and no-ops
@@ -76,6 +82,7 @@ object PushTokenRegistrar {
         Notifications.ensureChannels(context)
         if (!isFirebaseConfigured(context)) return
         val appContext = context.applicationContext
+        ensureAuthListener(appContext)
         runCatching {
             FirebaseMessaging.getInstance().token
                 .addOnSuccessListener { token ->
@@ -110,6 +117,33 @@ object PushTokenRegistrar {
     fun hasStoredToken(context: Context): Boolean = storedToken(context) != null
 
     // ------------------------------------------------------------ internal
+
+    @Volatile
+    private var authListenerInstalled = false
+
+    /**
+     * One process-wide auth listener: a token minted while signed out is
+     * uploaded the moment sign-in completes, without waiting for the next
+     * app start or token refresh. Sign-out needs no action here — the
+     * device doc stays (tokens are per-install, not per-account) and the
+     * sender prunes tokens FCM reports as unregistered; a different
+     * account signing in re-uploads under its own uid.
+     */
+    private fun ensureAuthListener(appContext: Context) {
+        if (authListenerInstalled) return
+        synchronized(this) {
+            if (authListenerInstalled) return
+            val installed = runCatching {
+                FirebaseAuth.getInstance().addAuthStateListener { auth ->
+                    if (auth.currentUser != null) {
+                        storedToken(appContext)?.let { uploadIfSignedIn(appContext, it) }
+                            ?: registerCurrentToken(appContext)
+                    }
+                }
+            }.isSuccess
+            authListenerInstalled = installed
+        }
+    }
 
     private fun uploadIfSignedIn(context: Context, token: String) {
         if (!isFirebaseConfigured(context)) return

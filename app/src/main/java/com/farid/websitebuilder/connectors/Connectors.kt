@@ -42,8 +42,64 @@ data class ConnectorDef(
 ) {
     val isOAuth: Boolean get() = authType == ConnectorAuthType.OAUTH
 
-    /** Custom-scheme redirect the OAuth provider sends the user back to. */
+    /** Gmail / Calendar / Drive: Google installed-app OAuth rules apply. */
+    val isGoogle: Boolean get() = id in GOOGLE_IDS
+
+    /**
+     * Custom-scheme redirect for non-Google OAuth providers.
+     *
+     * NOT valid for Google: a Google custom scheme must contain a period
+     * (reverse-DNS), and for an Android-type OAuth client Google only
+     * accepts the reversed client ID as the scheme (see [redirectUriFor]).
+     * `websitebuilder://oauth/<id>` therefore always failed at Google with
+     * `redirect_uri_mismatch`. Kept for providers that accept any scheme
+     * the app registers in the manifest (e.g. Facebook).
+     */
     val redirectUri: String get() = "websitebuilder://oauth/$id"
+
+    /**
+     * The redirect URI to send in BOTH the authorization request and the
+     * code exchange (Google requires them to match exactly), or null when
+     * it cannot be derived yet (Google connector with a missing/malformed
+     * client id — the caller must surface "config needed", not guess).
+     *
+     * Google (Android-type client, package name + SHA-1 registered in
+     * Cloud Console; there is no redirect URI to register there):
+     * `com.googleusercontent.apps.<client-id-prefix>:/oauth2redirect/<id>`
+     * — the reversed client ID as scheme, single slash, connector id as
+     * the last path segment so the callback knows which connector
+     * finished. NOTE: Android can only deliver this redirect if the
+     * manifest declares an intent-filter for that exact scheme, which is
+     * only known once a client id exists — see GoogleOAuth doc.
+     */
+    fun redirectUriFor(clientId: String?): String? =
+        if (isGoogle) googleRedirectUri(clientId, id) else redirectUri
+
+    companion object {
+        val GOOGLE_IDS: Set<String> = setOf("gmail", "google_calendar", "google_drive")
+    }
+}
+
+/**
+ * Reversed-client-ID redirect for a Google Android/installed-app client.
+ * Pure (no Android types) so it is unit-testable. Returns null for any
+ * client id that is not a well-formed `*.apps.googleusercontent.com` id:
+ * sending a guessed redirect to Google only produces a mismatch error in
+ * the browser, far from the actual mistake (a wrong/pasted-truncated id).
+ */
+internal fun googleRedirectUri(clientId: String?, connectorId: String): String? {
+    val id = clientId?.trim()?.lowercase() ?: return null
+    val suffix = ".apps.googleusercontent.com"
+    if (!id.endsWith(suffix)) return null
+    val prefix = id.removeSuffix(suffix)
+    // Real prefixes look like "123456789012-abc123...": digits, a hyphen,
+    // then lowercase alphanumerics. Anything else (spaces, slashes, a
+    // second dot) would build a scheme Android/Google cannot match.
+    if (prefix.isEmpty() || !prefix.all { it in 'a'..'z' || it in '0'..'9' || it == '-' }) {
+        return null
+    }
+    if (connectorId.isBlank() || !connectorId.all { it in 'a'..'z' || it == '_' }) return null
+    return "com.googleusercontent.apps.$prefix:/oauth2redirect/$connectorId"
 }
 
 object Connectors {
@@ -51,15 +107,19 @@ object Connectors {
     val GITHUB = ConnectorDef(
         id = "github",
         name = "GitHub",
-        descriptionBn = "রিপোজিটরি দেখা, ব্রাঞ্চ তৈরি, ফাইল পুশ ও ড্রাফট PR খোলা",
+        descriptionBn = "রিপোজিটরি, ফাইল পুশ, ইস্যু, ড্রাফট PR ও Actions — এজেন্ট সরাসরি কাজ করতে পারবে",
+        // PAT here only means "no redirect OAuth": the primary path is
+        // the one-click device flow (GitHubOAuth), PAT is the fallback.
+        // Both store the same encrypted credential.
         authType = ConnectorAuthType.PAT,
-        // Fine-grained PAT: Contents + Pull requests (read/write),
-        // Metadata (read). Classic PAT equivalent: "repo".
-        scopes = listOf("repo", "read:user"),
+        // Device-flow / classic-PAT scopes. "workflow" is required to
+        // push .github/workflows files (CI/APK builds); without it
+        // GitHub rejects those pushes.
+        scopes = listOf("repo", "workflow", "read:user"),
         configNeededByDefault = false,
         tokenHelpUrl = "https://github.com/settings/tokens",
         tokenHelpBn = "GitHub → Settings → Developer settings → Personal access tokens থেকে টোকেন বানান। " +
-            "Fine-grained টোকেনে Contents ও Pull requests-এ Read and write দিন।",
+            "Fine-grained টোকেনে Contents, Pull requests ও Workflows-এ Read and write দিন।",
     )
 
     val GMAIL = ConnectorDef(
@@ -75,7 +135,10 @@ object Connectors {
         authorizationEndpoint = "https://accounts.google.com/o/oauth2/v2/auth",
         tokenEndpoint = "https://oauth2.googleapis.com/token",
         tokenHelpUrl = "https://console.cloud.google.com/apis/credentials",
-        tokenHelpBn = "Google Cloud Console-এ Android OAuth client বানিয়ে তার Client ID এখানে বসান।",
+        tokenHelpBn = "Google Cloud Console-এ Android ধরনের OAuth client বানান " +
+            "(package: com.farid.websitebuilder, অ্যাপের SHA-1 fingerprint দিয়ে), তার Client ID এখানে বসান। " +
+            "একই Client ID Gmail/Calendar/Drive তিনটিতেই চলবে। Redirect URI আলাদা করে বসাতে হয় না — " +
+            "তা Client ID থেকেই তৈরি হয়।",
     )
 
     val GOOGLE_CALENDAR = ConnectorDef(
@@ -91,7 +154,10 @@ object Connectors {
         authorizationEndpoint = "https://accounts.google.com/o/oauth2/v2/auth",
         tokenEndpoint = "https://oauth2.googleapis.com/token",
         tokenHelpUrl = "https://console.cloud.google.com/apis/credentials",
-        tokenHelpBn = "Google Cloud Console-এ Android OAuth client বানিয়ে তার Client ID এখানে বসান।",
+        tokenHelpBn = "Google Cloud Console-এ Android ধরনের OAuth client বানান " +
+            "(package: com.farid.websitebuilder, অ্যাপের SHA-1 fingerprint দিয়ে), তার Client ID এখানে বসান। " +
+            "একই Client ID Gmail/Calendar/Drive তিনটিতেই চলবে। Redirect URI আলাদা করে বসাতে হয় না — " +
+            "তা Client ID থেকেই তৈরি হয়।",
     )
 
     val GOOGLE_DRIVE = ConnectorDef(
@@ -108,7 +174,10 @@ object Connectors {
         authorizationEndpoint = "https://accounts.google.com/o/oauth2/v2/auth",
         tokenEndpoint = "https://oauth2.googleapis.com/token",
         tokenHelpUrl = "https://console.cloud.google.com/apis/credentials",
-        tokenHelpBn = "Google Cloud Console-এ Android OAuth client বানিয়ে তার Client ID এখানে বসান।",
+        tokenHelpBn = "Google Cloud Console-এ Android ধরনের OAuth client বানান " +
+            "(package: com.farid.websitebuilder, অ্যাপের SHA-1 fingerprint দিয়ে), তার Client ID এখানে বসান। " +
+            "একই Client ID Gmail/Calendar/Drive তিনটিতেই চলবে। Redirect URI আলাদা করে বসাতে হয় না — " +
+            "তা Client ID থেকেই তৈরি হয়।",
     )
 
     val FACEBOOK_PAGE = ConnectorDef(

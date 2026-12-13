@@ -74,6 +74,27 @@
                     android:host="oauth"
                     android:scheme="websitebuilder" />
             </intent-filter>
+            <!-- Google connector OAuth redirect:
+                 com.googleusercontent.apps.<client-id-prefix>:/oauth2redirect/<connectorId>
+                 (Connectors.googleRedirectUri). Google only accepts the
+                 reversed client ID as the scheme, so it cannot be the
+                 websitebuilder:// scheme above. The scheme is a manifest
+                 placeholder derived at build time from the public Android
+                 OAuth client ID (app/build.gradle.kts:
+                 GOOGLE_OAUTH_CLIENT_ID / -PgoogleOAuthClientId, with a
+                 non-matching placeholder default when unset) and must
+                 match the client ID entered in the app. Scheme only, no
+                 host/path: the redirect URI is single-slash with no host,
+                 and a path attribute without a host is ignored by intent
+                 matching anyway — MainActivity validates the
+                 /oauth2redirect/<connectorId> path before forwarding to
+                 ConnectorOAuth.handleCallback (which verifies state). -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="${googleOAuthRedirectScheme}" />
+            </intent-filter>
         </activity>
 
         <!-- After reboot/update: only enqueues the resume check (posts a

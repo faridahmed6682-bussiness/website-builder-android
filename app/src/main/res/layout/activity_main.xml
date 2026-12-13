@@ -38,13 +38,15 @@
                 android:textSize="20sp" />
 
             <!-- সহকারীর অ্যাভাটার: ট্যাপে "কাজ চলছে" প্যানেল (WorkingPanel)
-                 খোলে; প্যানেলের ব্যাজ থেকে ছবি বদলানো যায়। -->
+                 খোলে; চেপে ধরলে সরাসরি ছবি বদলানোর ডায়ালগ, প্যানেলের
+                 ব্যাজ থেকেও বদলানো যায়। 48dp টাচ টার্গেট, প্যাডিংয়ে
+                 দেখতে 40dp বৃত্ত। -->
             <com.farid.websitebuilder.ui.AvatarView
                 android:id="@+id/avatarHeader"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
-                android:layout_marginStart="2dp"
-                android:layout_marginEnd="8dp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:layout_marginEnd="4dp"
+                android:padding="4dp"
                 android:contentDescription="@string/avatar_content_description" />
 
             <TextView

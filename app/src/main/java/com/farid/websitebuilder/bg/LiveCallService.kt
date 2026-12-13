@@ -13,7 +13,9 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -28,8 +30,9 @@ import kotlinx.coroutines.flow.asStateFlow
  * in-app live panel. Core wires this at app start.
  */
 object LiveCallBridge {
+    /** Full reply for the spoken text; progress lines feed voice status. */
     @Volatile
-    var replyProvider: (suspend (String) -> String)? = null
+    var replyProvider: (suspend (String, (String) -> Unit) -> String)? = null
 
     @Volatile
     var listener: LiveCallListener? = null
@@ -62,6 +65,31 @@ class LiveCallService : Service() {
     private var focusRequest: AudioFocusRequest? = null
     private var previousAudioMode = AudioManager.MODE_NORMAL
     private var noisyReceiver: BroadcastReceiver? = null
+    /** Latest bridge status (activity/summary) for the call notification. */
+    private var callStatusText: String? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    /**
+     * Periodic wake-lock renewal: transcript/phase callbacks renew the
+     * timed lock, but a silent long call (or one long thinking turn) can
+     * go past [WAKE_LOCK_TIMEOUT_MS] with neither, and the CPU would nap
+     * mid-call. Renew on a timer at half the timeout while in call.
+     */
+    private val wakeRenewal = object : Runnable {
+        override fun run() {
+            if (liveCall == null) return
+            acquireWakeLock()
+            mainHandler.postDelayed(this, WAKE_LOCK_RENEW_MS)
+        }
+    }
+
+    private fun startWakeLockRenewal() {
+        mainHandler.removeCallbacks(wakeRenewal)
+        mainHandler.postDelayed(wakeRenewal, WAKE_LOCK_RENEW_MS)
+    }
+
+    private fun stopWakeLockRenewal() {
+        mainHandler.removeCallbacks(wakeRenewal)
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -130,13 +158,15 @@ class LiveCallService : Service() {
             return
         }
         acquireWakeLock()
+        startWakeLockRenewal()
         requestAudioFocus()
         registerNoisyReceiver()
 
+        callStatusText = null
         val provider = LiveCallBridge.replyProvider
         val call = LiveCall(
             context = this,
-            replyProvider = provider ?: {
+            replyProvider = provider ?: { _, _ ->
                 "সহকারী এখনো তৈরি হয়নি — অ্যাপ খুলে আবার চেষ্টা করুন।"
             },
             listener = forwardingListener
@@ -164,8 +194,10 @@ class LiveCallService : Service() {
         liveCall?.stop()
         liveCall?.release()
         liveCall = null
+        callStatusText = null
         unregisterNoisyReceiver()
         abandonAudioFocus()
+        stopWakeLockRenewal()
         releaseWakeLock()
         _state.value = LiveCallUiState(inCall = false)
         stopForegroundCompat()
@@ -175,8 +207,10 @@ class LiveCallService : Service() {
     override fun onDestroy() {
         liveCall?.release()
         liveCall = null
+        callStatusText = null
         unregisterNoisyReceiver()
         abandonAudioFocus()
+        stopWakeLockRenewal()
         releaseWakeLock()
         _state.value = LiveCallUiState(inCall = false)
         super.onDestroy()
@@ -189,8 +223,36 @@ class LiveCallService : Service() {
             LiveCallBridge.listener?.onTranscript(text, isFinal)
         }
 
+        override fun onUserTurn(text: String) {
+            LiveCallBridge.listener?.onUserTurn(text)
+        }
+
         override fun onReply(text: String) {
             LiveCallBridge.listener?.onReply(text)
+        }
+
+        override fun onSpokenReply(summary: String) {
+            LiveCallBridge.listener?.onSpokenReply(summary)
+        }
+
+        override fun onCallStatus(title: String, text: String) {
+            // Bridge detail (working on X / spoken summary) beats the
+            // generic phase label on the background call notification.
+            callStatusText = text.takeIf { it.isNotBlank() }
+            if (liveCall != null && _state.value.inCall) {
+                Notifications.notifyForegroundSafe(
+                    this@LiveCallService, Notifications.ID_LIVE_CALL,
+                    callNotification()
+                )
+            }
+            LiveCallBridge.listener?.onCallStatus(title, text)
+        }
+
+        override fun onEndCallRequested() {
+            // কল শেষ করো by voice. Post: this can arrive inside a
+            // recognizer callback, and endCall destroys the recognizer.
+            mainHandler.post { endCall() }
+            LiveCallBridge.listener?.onEndCallRequested()
         }
 
         override fun onPhase(phase: LiveCallPhase) {
@@ -226,7 +288,8 @@ class LiveCallService : Service() {
         else System.currentTimeMillis(),
         mutePendingIntent = servicePendingIntent(ACTION_TOGGLE_MUTE, 1301),
         endPendingIntent = servicePendingIntent(ACTION_END, 1302),
-        phase = _state.value.phase
+        phase = _state.value.phase,
+        statusTextOverride = callStatusText
     )
 
     /** False when Android refuses promotion; caller must stop, not crash. */
@@ -387,6 +450,8 @@ class LiveCallService : Service() {
         const val ACTION_TOGGLE_MUTE = "com.farid.websitebuilder.bg.CALL_TOGGLE_MUTE"
         const val ACTION_TAP_TO_TALK = "com.farid.websitebuilder.bg.CALL_TAP_TO_TALK"
         private const val WAKE_LOCK_TIMEOUT_MS = 60 * 60 * 1000L
+        /** Half the timeout: renewal lands well before the lock lapses. */
+        private const val WAKE_LOCK_RENEW_MS = WAKE_LOCK_TIMEOUT_MS / 2
 
         private val _state = MutableStateFlow(LiveCallUiState())
         val state: StateFlow<LiveCallUiState> = _state.asStateFlow()

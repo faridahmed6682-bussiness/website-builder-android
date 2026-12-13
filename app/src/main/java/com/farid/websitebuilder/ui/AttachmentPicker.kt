@@ -44,6 +44,19 @@ import kotlinx.coroutines.withContext
  * those project-relative paths, so the agent can `read_file` them or use
  * them as website assets.
  *
+ * Per-chat ownership: pending files are bucketed by chat id
+ * ([AttachmentBuckets]), exactly like the composer text drafts.
+ * [switchChat] stashes the outgoing chat's chips and restores the
+ * incoming chat's; a file picked in chat A can never show in, or be
+ * sent into, chat B. Async import/send work captures its chat id up
+ * front, so finishing after a switch still lands in the right bucket
+ * (send is the one exception: if the user switched away mid-copy the
+ * copy is rolled back and the chips stay in their chat for a resend,
+ * rather than firing a turn into a chat the user is no longer looking
+ * at). [discardChat] drops a deleted chat's pending files.
+ * In-memory only, like the text drafts: process death loses unsent
+ * chips (the cached copies are swept as orphans on next launch).
+ *
  * Vision honesty: the on-device wire ([com.farid.websitebuilder.net]
  * chat messages are text-only) has no image part yet, so an attached
  * photo reaches the model as a workspace file, NOT as pixels it can see.
@@ -75,12 +88,31 @@ class AttachmentPicker(
         val thumbnail: android.graphics.Bitmap? = null,
     )
 
-    private val pending = mutableListOf<Pending>()
-    private var chatVisible = true
-    private var preparing = false
-    private var importing = false
+    /** Pending files per chat; chips always show [AttachmentBuckets.currentChatId]. */
+    private val buckets = AttachmentBuckets<Pending>()
 
-    val hasPending: Boolean get() = pending.isNotEmpty()
+    /** Chats deleted this process: late async work must not resurrect them. */
+    private val discardedChatIds = mutableSetOf<String>()
+
+    private var chatVisible = true
+
+    /** Chat whose send-copy is running (one at a time), or null. */
+    private var preparingChatId: String? = null
+
+    /** Snapshot being copied, so [discardChat] does not delete files mid-copy. */
+    private var preparingItems: List<Pending> = emptyList()
+
+    /** Chats with a pick import running; other chats may still pick. */
+    private val importingChatIds = mutableSetOf<String>()
+
+    /** True when the *visible* chat has unsent attachments. */
+    val hasPending: Boolean get() = buckets.hasPending()
+
+    fun hasPendingFor(chatId: String): Boolean = buckets.hasPending(chatId)
+
+    /** True while a pick for the visible chat is still importing. */
+    val isImportingCurrentChat: Boolean
+        get() = buckets.currentChatId in importingChatIds
 
     private val photoLauncher = activity.registerForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(MAX_ATTACHMENTS),
@@ -106,11 +138,16 @@ class AttachmentPicker(
 
     /** Bengali chooser behind the composer "+" button. */
     fun showChooser() {
-        if (preparing || importing) {
+        val chatId = buckets.currentChatId
+        if (chatId.isBlank() || chatId in discardedChatIds) {
+            onToast("একটু অপেক্ষা করুন — চ্যাট তৈরি হচ্ছে।")
+            return
+        }
+        if (preparingChatId == chatId || chatId in importingChatIds) {
             onToast("একটু অপেক্ষা করুন — ফাইল তৈরি হচ্ছে।")
             return
         }
-        if (pending.size >= MAX_ATTACHMENTS) {
+        if (buckets.peek(chatId).size >= MAX_ATTACHMENTS) {
             onToast("একবারে সর্বোচ্চ ${MAX_ATTACHMENTS}টি ফাইল যোগ করা যায়।")
             return
         }
@@ -142,41 +179,172 @@ class AttachmentPicker(
     }
 
     /**
-     * Copy every pending file into `<projectRoot>/attachments/` and hand
-     * back the prompt/display notes plus the stored [Attachment]s.
-     * On failure nothing is consumed: chips and composer text stay, so
-     * the user can simply retry. With nothing pending this is a no-op
-     * success with empty notes.
+     * Bind the chips to [chatId]: the outgoing chat's pending files
+     * stay stashed under its id and come back when it is reopened,
+     * the incoming chat's (if any) show at once. Call on every chat
+     * selection, including the first bind and same-chat reselection
+     * (idempotent). Blank ids are ignored — there is no chat to own
+     * attachments yet.
+     */
+    fun switchChat(chatId: String) {
+        if (chatId.isBlank()) return
+        buckets.switchTo(chatId)
+        renderChips()
+    }
+
+    /**
+     * Drop [chatId]'s pending files (chat deleted): chips and cached
+     * copies go, and any import/send still running for that chat is
+     * told not to resurrect its bucket when it finishes. Files in a
+     * running send-copy are left for that copy's own cleanup.
+     */
+    fun discardChat(chatId: String) {
+        if (chatId.isBlank()) return
+        discardedChatIds.add(chatId)
+        val inFlight = if (preparingChatId == chatId) preparingItems else emptyList()
+        buckets.discard(chatId)
+            .filter { it !in inFlight }
+            .forEach { runCatching { it.file.delete() } }
+        if (buckets.currentChatId == chatId) renderChips()
+    }
+
+    /**
+     * Put already-copied attachments back as pending chips for
+     * [chatId] — the send was refused after [prepareForSend] consumed
+     * them (e.g. another turn started meanwhile), so the user keeps
+     * their files instead of losing them. The pending file is the
+     * project copy itself; re-sending detects that and does not
+     * truncate it (see copyIntoProject), removing the chip deletes it.
+     * Returns how many were restored.
+     */
+    fun restorePending(chatId: String, attachments: List<Attachment>): Int {
+        if (chatId.isBlank() || chatId in discardedChatIds) return 0
+        val bucket = buckets.forChat(chatId)
+        var restored = 0
+        for (attachment in attachments) {
+            if (bucket.size >= MAX_ATTACHMENTS) break
+            if (bucket.any { it.attachment.id == attachment.id }) continue
+            val file = File(attachment.uri)
+            if (!file.isFile) continue
+            val isImage = attachment.mimeType.startsWith("image/") ||
+                attachment.name.substringAfterLast('.', "").lowercase() in IMAGE_EXTENSIONS
+            bucket.add(
+                Pending(
+                    attachment = attachment,
+                    file = file,
+                    isImage = isImage,
+                    thumbnail = null,
+                )
+            )
+            restored++
+        }
+        if (restored > 0) {
+            renderChips()
+            // Thumbnails decode off the main thread, then chips repaint
+            // if this chat is still the visible one.
+            val items = bucket.toList()
+            activity.lifecycleScope.launch {
+                val thumbs = withContext(Dispatchers.IO) {
+                    items.filter { it.isImage && it.thumbnail == null }
+                        .associateWith { decodeThumbnail(it.file) }
+                }
+                if (thumbs.isEmpty()) return@launch
+                val live = buckets.forChat(chatId)
+                thumbs.forEach { (item, bitmap) ->
+                    val index = live.indexOf(item)
+                    if (index >= 0 && bitmap != null) {
+                        live[index] = item.copy(thumbnail = bitmap)
+                    }
+                }
+                if (buckets.currentChatId == chatId) renderChips()
+            }
+        }
+        return restored
+    }
+
+    /**
+     * Copy the visible chat's pending files into
+     * `<projectRoot>/attachments/` (verified byte-for-byte by size)
+     * and hand back the prompt/display notes plus the stored
+     * [Attachment]s. On failure nothing is consumed: chips and
+     * composer text stay, so the user can simply retry. The same
+     * holds if the user switches chat mid-copy — the project copies
+     * are rolled back and the chips stay in their own chat, instead
+     * of the turn firing into whichever chat is now open. With
+     * nothing pending this is a no-op success with empty notes.
      */
     fun prepareForSend(
         projectRoot: File?,
         onReady: (promptNote: String, displayNote: String, attachments: List<Attachment>) -> Unit,
         onError: (String) -> Unit,
     ) {
-        if (pending.isEmpty()) {
+        val chatId = buckets.currentChatId
+        val snapshot = buckets.peek(chatId).toList()
+        if (snapshot.isEmpty()) {
             onReady("", "", emptyList())
             return
         }
-        if (preparing) return
+        if (preparingChatId != null || chatId in importingChatIds) {
+            // Also covers send tapped while a pick is still importing:
+            // sending only the older chips would silently leave the
+            // new file behind for a turn the user did not plan.
+            onError("একটু অপেক্ষা করুন — ফাইল তৈরি হচ্ছে।")
+            return
+        }
         if (projectRoot == null) {
             onError("চ্যাটের ফোল্ডার পাওয়া যায়নি — আবার চেষ্টা করুন।")
             return
         }
-        preparing = true
-        val snapshot = pending.toList()
+        preparingChatId = chatId
+        preparingItems = snapshot
         activity.lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching { copyIntoProject(projectRoot, snapshot) }
             }
-            preparing = false
-            result.onSuccess { stored ->
-                // Consumed: drop the pending copies and chips.
-                snapshot.forEach { runCatching { it.file.delete() } }
-                pending.removeAll(snapshot.toSet())
-                renderChips()
-                onReady(promptNote(stored), displayNote(stored), stored.map { it.first })
-            }.onFailure {
-                onError("ফাইলটি চ্যাটে রাখা যায়নি — আবার চেষ্টা করুন।")
+            preparingChatId = null
+            preparingItems = emptyList()
+            val stored = result.getOrNull()
+            when {
+                stored == null -> {
+                    // Copy failed: pending stays for a retry, unless the
+                    // chat was deleted meanwhile — then clean up.
+                    if (chatId in discardedChatIds) {
+                        snapshot.forEach { runCatching { it.file.delete() } }
+                    }
+                    onError("ফাইলটি চ্যাটে রাখা যায়নি — আবার চেষ্টা করুন।")
+                }
+                chatId in discardedChatIds -> {
+                    withContext(Dispatchers.IO) {
+                        stored.forEach { runCatching { File(it.first.uri).delete() } }
+                        snapshot.forEach { runCatching { it.file.delete() } }
+                    }
+                    onError("চ্যাটটি মুছে গেছে — ফাইল পাঠানো হয়নি।")
+                }
+                buckets.currentChatId != chatId -> {
+                    // Switched away mid-copy: roll the project copies
+                    // back, keep the chips in their own chat. A restored
+                    // item's stored file is its pending file — keep it.
+                    val pendingPaths = snapshot.map { it.file.absolutePath }.toSet()
+                    withContext(Dispatchers.IO) {
+                        stored.filter { it.first.uri !in pendingPaths }
+                            .forEach { runCatching { File(it.first.uri).delete() } }
+                    }
+                    onError(
+                        "চ্যাট বদলে গেছে — ফাইলগুলো আগের চ্যাটেই আছে, " +
+                            "সেখানে ফিরে আবার পাঠান।"
+                    )
+                }
+                else -> {
+                    // Consumed: drop the pending copies and chips. A
+                    // restored item's file IS its project copy — never
+                    // delete the stored file out from under the turn.
+                    val storedPaths = stored.map { it.first.uri }.toSet()
+                    snapshot.filter { it.file.absolutePath !in storedPaths }
+                        .forEach { runCatching { it.file.delete() } }
+                    buckets.removeFrom(chatId, snapshot)
+                    renderChips()
+                    onReady(promptNote(stored), displayNote(stored), stored.map { it.first })
+                }
             }
         }
     }
@@ -185,15 +353,21 @@ class AttachmentPicker(
 
     private fun onPicked(uris: List<Uri>) {
         if (uris.isEmpty()) return // user backed out — silent
-        importing = true
+        // The chat that opened the picker owns the picks, even if the
+        // user switches chat while the import copy runs.
+        val chatId = buckets.currentChatId
+        if (chatId.isBlank() || chatId in discardedChatIds) return
+        importingChatIds.add(chatId)
         activity.lifecycleScope.launch {
             var firstError: String? = null
             var skipped = 0
             for (uri in uris) {
                 // Count/total snapshot on Main: importOne runs on IO and
-                // must never iterate `pending` while chips mutate it.
-                val countBefore = pending.size
-                val totalBefore = pending.sumOf { it.attachment.sizeBytes }
+                // must never iterate the bucket while chips mutate it.
+                // Caps are per chat — this chat's bucket only.
+                val bucketNow = buckets.peek(chatId)
+                val countBefore = bucketNow.size
+                val totalBefore = bucketNow.sumOf { it.attachment.sizeBytes }
                 val outcome = withContext(Dispatchers.IO) {
                     runCatching { importOne(uri, countBefore, totalBefore) }
                 }
@@ -204,8 +378,11 @@ class AttachmentPicker(
                             firstError = "একবারে সর্বোচ্চ ${MAX_ATTACHMENTS}টি ফাইল, " +
                                 "মোট ${formatSize(MAX_TOTAL_BYTES)} পর্যন্ত যোগ করা যায়।"
                         }
+                    } else if (chatId in discardedChatIds) {
+                        // Chat deleted mid-import: no bucket to land in.
+                        runCatching { item.file.delete() }
                     } else {
-                        pending.add(item)
+                        buckets.forChat(chatId).add(item)
                     }
                 }.onFailure { error ->
                     skipped++
@@ -215,7 +392,9 @@ class AttachmentPicker(
                     }
                 }
             }
-            importing = false
+            importingChatIds.remove(chatId)
+            // Renders the visible chat's chips; if the user switched
+            // away, the new chips wait in their own chat.
             renderChips()
             if (skipped > 0 && firstError != null) {
                 onToast(
@@ -324,7 +503,15 @@ class AttachmentPicker(
 
     // ------------------------------------------------------------ sending
 
-    /** Copy pending files into the project; returns (attachment, relative path, isImage). */
+    /**
+     * Copy pending files into the project; returns (attachment,
+     * relative path, isImage). Every copy is verified: the source
+     * must still hold exactly the bytes counted at pick time and the
+     * destination must end up the same size — a truncated copy must
+     * fail the send (chips stay for a retry), never reach the agent
+     * as a silently damaged file. Any failure rolls back the files
+     * written by this call.
+     */
     private fun copyIntoProject(
         projectRoot: File,
         items: List<Pending>,
@@ -339,15 +526,34 @@ class AttachmentPicker(
             for (item in items) {
                 val unique = item.attachment.id.take(8) + "-" + item.attachment.name
                 val dest = File(dir, unique).canonicalFile
-                // The name is already sanitised to one segment; this is
-                // the belt-and-braces check that it stays in the project.
-                if (!dest.path.startsWith(root.path + File.separator)) {
+                // The name is already sanitised to one segment; these
+                // are the belt-and-braces checks that it stays inside
+                // this chat's attachments folder (a symlinked
+                // attachments/ pointing out of the project fails the
+                // root check).
+                if (!dest.path.startsWith(root.path + File.separator) ||
+                    dest.parentFile != dir.canonicalFile
+                ) {
                     throw IOException("attachment escapes project folder")
                 }
-                item.file.inputStream().use { input ->
-                    dest.outputStream().use { output -> input.copyTo(output) }
+                if (!item.file.isFile ||
+                    item.file.length() != item.attachment.sizeBytes
+                ) {
+                    throw IOException("pending attachment changed size")
                 }
-                written.add(dest)
+                if (item.file.canonicalFile == dest) {
+                    // Restored after a refused send: the pending file
+                    // already IS the project copy. Copying it onto
+                    // itself would truncate it to zero.
+                } else {
+                    item.file.inputStream().use { input ->
+                        dest.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    written.add(dest)
+                    if (dest.length() != item.attachment.sizeBytes) {
+                        throw IOException("attachment copy truncated")
+                    }
+                }
                 stored.add(
                     Triple(
                         item.attachment.copy(uri = dest.absolutePath),
@@ -403,11 +609,13 @@ class AttachmentPicker(
 
     // ------------------------------------------------------------ chips UI
 
+    /** Chips for the visible chat only; other chats' files stay stashed. */
     private fun renderChips() {
+        val visible = buckets.peek(buckets.currentChatId)
         chipRow.removeAllViews()
         chipScroll.visibility =
-            if (chatVisible && pending.isNotEmpty()) View.VISIBLE else View.GONE
-        for (item in pending) {
+            if (chatVisible && visible.isNotEmpty()) View.VISIBLE else View.GONE
+        for (item in visible) {
             chipRow.addView(chipView(item))
         }
     }
@@ -472,8 +680,13 @@ class AttachmentPicker(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             )
             setOnClickListener {
-                if (preparing) return@setOnClickListener
-                pending.remove(item)
+                // Chips only render for the visible chat, so this
+                // removes from that chat's bucket — never another's.
+                if (preparingChatId == buckets.currentChatId) {
+                    onToast("একটু অপেক্ষা করুন — ফাইল তৈরি হচ্ছে।")
+                    return@setOnClickListener
+                }
+                buckets.removeFrom(buckets.currentChatId, listOf(item))
                 runCatching { item.file.delete() }
                 renderChips()
             }

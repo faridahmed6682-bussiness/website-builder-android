@@ -77,6 +77,17 @@ class ResumeCheckWorker(
         val checkpoint = AgentCheckpoint.load(applicationContext)
             ?: return Result.success() // nothing unfinished; stay silent
 
+        // Boot/update means the process that owned a `running` turn is
+        // gone: surface it as interrupted (persisted, so the resume tap
+        // and the next launch agree) instead of leaving a stale `running`.
+        if (checkpoint.state == AgentCheckpoint.STATE_RUNNING) {
+            AgentCheckpoint.save(
+                applicationContext,
+                AgentJob(checkpoint.jobId, checkpoint.chatId, checkpoint.label),
+                AgentCheckpoint.STATE_INTERRUPTED,
+            )
+        }
+
         val notification: Notification = when (checkpoint.state) {
             AgentCheckpoint.STATE_NEEDS_INPUT ->
                 Notifications.agentDoneNotification(

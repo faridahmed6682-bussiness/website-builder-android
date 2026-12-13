@@ -274,7 +274,9 @@ object Notifications {
         startedAtWallMs: Long,
         mutePendingIntent: PendingIntent,
         endPendingIntent: PendingIntent,
-        phase: LiveCallPhase = LiveCallPhase.LISTENING
+        phase: LiveCallPhase = LiveCallPhase.LISTENING,
+        /** Bridge detail (activity / spoken summary); wins over [phase] text. */
+        statusTextOverride: String? = null
     ): Notification {
         ensureChannels(context)
         val person = Person.Builder()
@@ -283,7 +285,8 @@ object Notifications {
             .build()
         // Backgroundে কল স্ক্রিন দেখা যায় না — নোটিফিকেশনই অবস্থা বলবে:
         // শুনছি/ভাবছে/বলছি/মিউট, কল স্ক্রিনের লেবেলের সঙ্গে মিলিয়ে।
-        val statusText = context.getString(
+        val statusText = statusTextOverride?.takeIf { it.isNotBlank() }
+            ?: context.getString(
             when {
                 phase == LiveCallPhase.SPEAKING -> R.string.call_speaking
                 phase == LiveCallPhase.THINKING -> R.string.agent_thinking

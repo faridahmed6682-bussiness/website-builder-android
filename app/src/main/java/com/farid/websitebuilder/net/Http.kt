@@ -1,6 +1,7 @@
 package com.farid.websitebuilder.net
 
 import java.io.IOException
+import java.net.ProtocolException
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.TimeUnit
@@ -16,14 +17,23 @@ import okhttp3.OkHttpClient
  * API keys and a BODY/HEADERS log would leak them into logcat/crash reports.
  * Never add one, even in debug builds that get shared as APKs.
  *
- * Transport guards (audit A5):
+ * Transport guards (audit A5 + redirect HIGH):
  * - cleartext http is refused except to loopback (local dev server), so a
- *   misconfigured base URL can never send a key/token in plain text;
+ *   misconfigured base URL can never send a key/token in plain text.
+ *   The check runs in a network interceptor, i.e. on EVERY hop: an
+ *   application interceptor only sees the original request, so a
+ *   same-scheme redirect (http loopback -> http LAN/remote) would
+ *   otherwise sail past it;
  * - HTTPS->HTTP redirect downgrades are not followed;
- * - on a cross-host redirect, credential headers are stripped. OkHttp
+ * - on a cross-origin redirect, credential headers are stripped. OkHttp
  *   already strips Authorization itself, but NOT custom headers such as
  *   x-goog-api-key / x-nexus-pairing, which would otherwise leak to the
- *   redirect target.
+ *   redirect target;
+ * - a cross-origin redirect that would resend a request BODY (307/308)
+ *   is refused outright: the body carries the prompt/tool results (and
+ *   on some calls a token), and header stripping does not protect it.
+ *   301/302/303 turn POST into a bodyless GET before this point, so
+ *   ordinary cross-host GET redirects still work.
  */
 object Http {
 
@@ -65,8 +75,8 @@ object Http {
             .build()
     }
 
-    /** First host seen per call, to spot cross-host redirect hops. */
-    private val firstHostByCall: MutableMap<Call, String> =
+    /** First origin (scheme://host:port) seen per call, to spot redirect hops. */
+    private val firstOriginByCall: MutableMap<Call, String> =
         Collections.synchronizedMap(WeakHashMap())
 
     private val SENSITIVE_HEADERS = listOf(
@@ -137,9 +147,37 @@ object Http {
             }
             .addNetworkInterceptor { chain ->
                 val request = chain.request()
+                // Cleartext recheck on every hop, not just the first
+                // request: redirects are built below the application
+                // interceptors, so only a network interceptor sees the
+                // redirect target before anything is sent to it.
+                // ProtocolException (not plain IOException) so OkHttp's
+                // retry logic treats the refusal as final instead of
+                // resending the original request and looping.
+                if (!request.url.isHttps && !isLoopbackHost(request.url.host)) {
+                    throw ProtocolException(
+                        "Refusing cleartext http request to " +
+                            "${request.url.host}; https is required.",
+                    )
+                }
                 val call = chain.call()
-                val firstHost = firstHostByCall.getOrPut(call) { request.url.host }
-                val guarded = if (firstHost != request.url.host) {
+                val origin = "${request.url.scheme}://${request.url.host}" +
+                    ":${request.url.port}"
+                // getOrPut on a synchronizedMap is not atomic; guard it
+                // so concurrent hops of one call cannot race the record.
+                val firstOrigin = synchronized(firstOriginByCall) {
+                    firstOriginByCall.getOrPut(call) { origin }
+                }
+                val guarded = if (firstOrigin != origin) {
+                    if (request.body != null) {
+                        // 307/308 would replay the body (prompt, tool
+                        // results, sometimes a token) to a different
+                        // origin. Refuse before sending anything there.
+                        throw ProtocolException(
+                            "Refusing cross-origin redirect with a " +
+                                "request body to ${request.url.host}.",
+                        )
+                    }
                     request.newBuilder().apply {
                         SENSITIVE_HEADERS.forEach { removeHeader(it) }
                     }.build()

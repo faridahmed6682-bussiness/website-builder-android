@@ -6,7 +6,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import androidx.annotation.Keep
 import androidx.core.app.ServiceCompat
@@ -22,6 +24,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 /** One agent turn handed to [AgentWorkService]. IDs only — never payloads. */
 data class AgentJob(
@@ -106,6 +109,78 @@ object AgentCheckpoint {
 }
 
 /**
+ * Persisted pending turn (text + mode) per chat, for resume-after-death.
+ *
+ * The in-memory stash in core/App dies with the process, and [AgentJob] /
+ * [AgentCheckpoint] deliberately carry ids only — so a killed turn could
+ * offer "resume" with nothing to resume. This store is the missing half:
+ * written synchronously (`commit`, not `apply`) when the user sends, read
+ * back by the runner when the memory stash is gone, and cleared only when
+ * the turn finishes Done or the user stops it on purpose. A Failed /
+ * timed-out / killed turn keeps its text so the resume tap can re-run it.
+ * One entry per chat (a newer send overwrites); text is capped so a huge
+ * attachment prompt cannot bloat SharedPreferences — over-cap turns stay
+ * memory-only and resume then fails honestly instead of truncating.
+ */
+object PendingTurnStore {
+    private const val PREFS = "pending_turns"
+    private const val KEY_MAP = "turns_json"
+    private const val MAX_TEXT_CHARS = 100_000
+
+    data class StoredTurn(val text: String, val mode: String)
+
+    @Synchronized
+    fun save(context: Context, sessionId: String, text: String, mode: String) {
+        if (sessionId.isBlank() || text.isBlank() || text.length > MAX_TEXT_CHARS) return
+        val map = loadMap(context)
+        map.put(
+            sessionId,
+            JSONObject().put("text", text).put("mode", mode),
+        )
+        writeMap(context, map)
+    }
+
+    @Synchronized
+    fun load(context: Context, sessionId: String): StoredTurn? {
+        val entry = loadMap(context).optJSONObject(sessionId) ?: return null
+        val text = entry.optString("text")
+        if (text.isBlank()) return null
+        return StoredTurn(text, entry.optString("mode", "coder"))
+    }
+
+    @Synchronized
+    fun clear(context: Context, sessionId: String?) {
+        if (sessionId.isNullOrBlank()) return
+        val map = loadMap(context)
+        if (map.has(sessionId)) {
+            map.remove(sessionId)
+            writeMap(context, map)
+        }
+    }
+
+    /** Clear only if the stored text is still [text] — a newer send for the
+     *  same chat (queued behind this turn) must survive this turn ending. */
+    @Synchronized
+    fun clearIfMatches(context: Context, sessionId: String, text: String) {
+        if (load(context, sessionId)?.text == text) clear(context, sessionId)
+    }
+
+    private fun loadMap(context: Context): JSONObject {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_MAP, null) ?: return JSONObject()
+        return runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+    }
+
+    private fun writeMap(context: Context, map: JSONObject) {
+        // commit(): apply() is async and a kill right after send would
+        // lose exactly the turn this store exists to save.
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_MAP, map.toString())
+            .commit()
+    }
+}
+
+/**
  * dataSync foreground service that runs one AgentEngine turn while the user
  * leaves the app / turns the screen off (R5 §4).
  *
@@ -139,6 +214,30 @@ class AgentWorkService : Service() {
      */
     private val stateLock = Any()
     private var lastNotifyAtMs = 0L
+    private val wakeHandler = Handler(Looper.getMainLooper())
+    /**
+     * Periodic wake-lock renewal. Progress callbacks renew the timed lock,
+     * but a long silent tool call (build verify, browser) emits none for
+     * longer than [WAKE_LOCK_TIMEOUT_MS] and the CPU would nap mid-turn.
+     * Renew on a timer at half the timeout while a turn is active instead
+     * of relying on progress arriving in time.
+     */
+    private val wakeRenewal = object : Runnable {
+        override fun run() {
+            if (turnJob?.isActive != true) return
+            acquireWakeLock()
+            wakeHandler.postDelayed(this, WAKE_LOCK_RENEW_MS)
+        }
+    }
+
+    private fun startWakeLockRenewal() {
+        wakeHandler.removeCallbacks(wakeRenewal)
+        wakeHandler.postDelayed(wakeRenewal, WAKE_LOCK_RENEW_MS)
+    }
+
+    private fun stopWakeLockRenewal() {
+        wakeHandler.removeCallbacks(wakeRenewal)
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -155,6 +254,18 @@ class AgentWorkService : Service() {
             ACTION_STOP -> stopTurn(userStopped = true)
             ACTION_START, null -> {
                 val job = intent?.let { jobFromIntent(it) } ?: currentJob
+                // Persist text+mode for resume-after-death before anything
+                // can kill us (promotion refusal checkpoints interrupted,
+                // and its resume tap needs the turn). No-op when the
+                // sender carried no payload (resume re-start).
+                val payloadText = intent?.getStringExtra(EXTRA_TEXT)
+                val payloadChat = job?.chatId
+                if (!payloadText.isNullOrBlank() && !payloadChat.isNullOrBlank()) {
+                    PendingTurnStore.save(
+                        this, payloadChat, payloadText,
+                        intent.getStringExtra(EXTRA_MODE) ?: "coder",
+                    )
+                }
                 // startForeground first: a service started with
                 // startForegroundService must promote within ~5s or the
                 // system kills it. While a turn runs, keep showing THAT
@@ -230,6 +341,7 @@ class AgentWorkService : Service() {
         AgentCheckpoint.save(this, job, AgentCheckpoint.STATE_RUNNING)
         _state.value = AgentWorkUiState(true, job.jobId, job.chatId, job.label)
         acquireWakeLock()
+        startWakeLockRenewal()
 
         turnJob = scope.launch {
             val outcome = try {
@@ -267,6 +379,7 @@ class AgentWorkService : Service() {
         // under the just-queued/just-started job.
         val startIdAtFinish = latestStartId
         val generationAtFinish = gen
+        stopWakeLockRenewal() // tail's runTurn(next) restarts it if queued
         releaseWakeLock()
         _state.value = AgentWorkUiState(running = false, jobId = job.jobId, chatId = job.chatId)
         when (outcome) {
@@ -352,11 +465,17 @@ class AgentWorkService : Service() {
         generation++ // a late outcome from the cancelled runner is ignored
         turnJob?.cancel()
         turnJob = null
-        synchronized(pendingJobs) { pendingJobs.clear() }
+        val queuedChats = synchronized(pendingJobs) {
+            pendingJobs.map { it.chatId }.also { pendingJobs.clear() }
+        }
+        stopWakeLockRenewal()
         releaseWakeLock()
-        currentJob?.let {
-            // User stopped it on purpose: no resume prompt afterwards.
-            if (userStopped) AgentCheckpoint.clear(this)
+        if (userStopped) {
+            // User stopped it on purpose: no resume prompt afterwards, and
+            // the persisted turn must not resurrect on a later resume tap.
+            AgentCheckpoint.clear(this)
+            PendingTurnStore.clear(this, currentJob?.chatId)
+            queuedChats.forEach { PendingTurnStore.clear(this, it) }
         }
         currentJob = null
         _state.value = AgentWorkUiState(running = false)
@@ -393,6 +512,7 @@ class AgentWorkService : Service() {
         turnJob?.cancel()
         turnJob = null
         synchronized(pendingJobs) { pendingJobs.clear() }
+        stopWakeLockRenewal()
         releaseWakeLock()
         if (job != null) {
             AgentCheckpoint.save(this, job, AgentCheckpoint.STATE_INTERRUPTED)
@@ -411,6 +531,7 @@ class AgentWorkService : Service() {
         synchronized(stateLock) {
             generation++ // a finish() tail still in flight must not stop/restart anything
             turnJob?.cancel()
+            stopWakeLockRenewal()
             releaseWakeLock()
             scope.cancel()
             _state.value = AgentWorkUiState(running = false)
@@ -488,6 +609,12 @@ class AgentWorkService : Service() {
         private const val EXTRA_LABEL = "label"
         private const val NOTIFY_THROTTLE_MS = 1_000L
         private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
+        /** Half the timeout: renewal lands well before the lock lapses. */
+        private const val WAKE_LOCK_RENEW_MS = WAKE_LOCK_TIMEOUT_MS / 2
+        // MainActivity already sends these on ACTION_START; persisting them
+        // here covers senders that bypass App.stashPendingTurn.
+        private const val EXTRA_TEXT = "text"
+        private const val EXTRA_MODE = "mode"
 
         private val _state = MutableStateFlow(AgentWorkUiState())
         val state: StateFlow<AgentWorkUiState> = _state.asStateFlow()

@@ -11,22 +11,103 @@ if (hasGoogleServices) {
     apply(plugin = "com.google.gms.google-services")
 }
 
-val pinnedKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
-val pinnedStorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
-val pinnedKeyAlias = System.getenv("ANDROID_KEY_ALIAS")?.takeIf { it.isNotBlank() }
-val pinnedKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
-val pinnedValues = listOf(pinnedKeystorePath, pinnedStorePassword, pinnedKeyAlias, pinnedKeyPassword)
-val hasPinnedSigning = pinnedValues.all { it != null }
-require(hasPinnedSigning || pinnedValues.all { it == null }) {
-    "Partial pinned-signing env: set all of ANDROID_KEYSTORE_PATH, " +
-        "ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD, or none."
+// Pinned (stable) signing, supplied only via environment — CI decodes the
+// ANDROID_KEYSTORE_BASE64 secret to a temp file and exports these; locally
+// the owner exports them by hand. Values are never read from the repo and
+// never logged (only the NAMES of missing vars are reported).
+//
+// Graceful fallback: anything short of a complete, usable set (no vars, a
+// partial set while secrets are still being added one by one, or a path
+// that does not exist) warns and falls back to the ephemeral debug key
+// instead of failing the build. A complete set with wrong passwords still
+// fails at signing time, on purpose: silently shipping an APK signed with
+// a different key would break updates and Google sign-in.
+val pinnedEnv = linkedMapOf(
+    "ANDROID_KEYSTORE_PATH" to System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() },
+    "ANDROID_KEYSTORE_PASSWORD" to System.getenv("ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() },
+    "ANDROID_KEY_ALIAS" to System.getenv("ANDROID_KEY_ALIAS")?.takeIf { it.isNotBlank() },
+    "ANDROID_KEY_PASSWORD" to System.getenv("ANDROID_KEY_PASSWORD")?.takeIf { it.isNotBlank() },
+)
+val pinnedKeystorePath = pinnedEnv["ANDROID_KEYSTORE_PATH"]
+val missingPinnedVars = pinnedEnv.filterValues { it == null }.keys
+val pinnedKeystoreFile = pinnedKeystorePath?.let { file(it) }
+val hasPinnedSigning = missingPinnedVars.isEmpty() && pinnedKeystoreFile?.isFile == true
+if (!hasPinnedSigning) {
+    val reason = when {
+        missingPinnedVars.size == pinnedEnv.size -> "pinned signing not configured"
+        missingPinnedVars.isNotEmpty() ->
+            "partial pinned-signing env (missing: ${missingPinnedVars.joinToString(", ")})"
+        else -> "ANDROID_KEYSTORE_PATH does not exist"
+    }
+    logger.warn(
+        "WARNING: $reason; falling back to ephemeral debug signing, " +
+            "SHA-1 changes between CI runs."
+    )
 }
-if (hasPinnedSigning) {
-    require(file(pinnedKeystorePath!!).isFile) { "ANDROID_KEYSTORE_PATH does not exist" }
-} else {
-    logger.warn("WARNING: pinned signing not configured; ephemeral debug signing, SHA-1 changes between CI runs.")
-}
+// CI detects the real format from the file magic (JKS = FE ED FE ED) and
+// exports ANDROID_KEYSTORE_TYPE; PKCS12 is the keytool default since JDK 9.
+// Note: for PKCS12 the key password must equal the store password or
+// signing fails with UnrecoverableKeyException (verified on JDK 21).
+val pinnedStoreType = System.getenv("ANDROID_KEYSTORE_TYPE")
+    ?.trim()?.uppercase()?.takeIf { it == "PKCS12" || it == "JKS" }
+    ?: "PKCS12"
 val chosenSigningConfig = if (hasPinnedSigning) "pinned" else "debug"
+
+// CI passes the run number so every release has a strictly increasing
+// versionCode matching its v1.0.<run> tag; local builds stay 1 / 1.0.0.
+val ciVersionCode = System.getenv("ANDROID_VERSION_CODE")?.trim()?.toIntOrNull()
+    ?.takeIf { it > 0 } ?: 1
+val ciVersionName = System.getenv("ANDROID_VERSION_NAME")?.trim()
+    ?.takeIf { it.isNotBlank() } ?: "1.0.0"
+
+// Google connector (Gmail/Calendar/Drive) OAuth redirect delivery.
+// Google only accepts the reversed client ID as the redirect scheme:
+//   com.googleusercontent.apps.<client-id-prefix>:/oauth2redirect/<id>
+// (see connectors/Connectors.kt googleRedirectUri). Android can only
+// deliver that redirect if the manifest declares an intent-filter for
+// the exact scheme, and a manifest cannot read the client ID the user
+// pastes into the app at runtime — so the scheme is a build-time
+// manifest placeholder derived from the (public, not secret) Android
+// OAuth client ID supplied via -PgoogleOAuthClientId=... or the
+// GOOGLE_OAUTH_CLIENT_ID environment variable (CI: a repo variable is
+// enough; it is not a secret and needs no masking). The client ID
+// entered in the app must be this same ID, or Google's redirect scheme
+// will not match the manifest and the browser round-trip cannot land.
+//
+// Unset: a clearly-non-matching placeholder scheme keeps the build
+// working (existing websitebuilder://oauth flow unaffected), but the
+// Google redirect will not reach the app until rebuilt with the ID.
+// Set but malformed: fail the build loudly rather than silently
+// shipping an APK whose Google sign-in can never return. The value
+// itself is never echoed in logs/errors.
+val googleOAuthClientId = (
+    (project.findProperty("googleOAuthClientId") as? String)
+        ?: System.getenv("GOOGLE_OAUTH_CLIENT_ID")
+    )?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+val googleOAuthRedirectScheme: String = googleOAuthClientId?.let { clientId ->
+    val suffix = ".apps.googleusercontent.com"
+    val prefix = clientId.removeSuffix(suffix)
+    // Mirror googleRedirectUri's validation exactly.
+    if (!clientId.endsWith(suffix) || prefix.isEmpty() ||
+        !prefix.all { it in 'a'..'z' || it in '0'..'9' || it == '-' }
+    ) {
+        error(
+            "GOOGLE_OAUTH_CLIENT_ID / -PgoogleOAuthClientId is not a " +
+                "well-formed Android OAuth client ID " +
+                "(expected <prefix>.apps.googleusercontent.com); " +
+                "refusing to build an APK whose Google OAuth redirect " +
+                "can never be delivered."
+        )
+    }
+    "com.googleusercontent.apps.$prefix"
+} ?: run {
+    logger.warn(
+        "WARNING: GOOGLE_OAUTH_CLIENT_ID not set; Google connector " +
+            "redirect scheme uses a placeholder, so the Google OAuth " +
+            "browser redirect will not reach the app in this build."
+    )
+    "com.googleusercontent.apps.replace-with-client-id-prefix"
+}
 
 android {
     namespace = "com.farid.websitebuilder"
@@ -36,22 +117,27 @@ android {
         applicationId = "com.farid.websitebuilder"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = ciVersionCode
+        versionName = ciVersionName
         // Bengali-first UI (default values/ strings are Bengali); library
         // strings are only needed in English/Bengali. Strips every other
         // AppCompat/Material/Play-services translation from resources.arsc.
         resourceConfigurations += listOf("en", "bn")
+        // Reversed-client-ID scheme for the Google connector OAuth
+        // redirect intent-filter in AndroidManifest.xml (derived
+        // above; placeholder default when no client ID is supplied).
+        manifestPlaceholders["googleOAuthRedirectScheme"] =
+            googleOAuthRedirectScheme
     }
 
     signingConfigs {
         if (hasPinnedSigning) {
             create("pinned") {
                 storeFile = file(pinnedKeystorePath!!)
-                storePassword = pinnedStorePassword
-                keyAlias = pinnedKeyAlias
-                keyPassword = pinnedKeyPassword
-                storeType = "PKCS12"
+                storePassword = pinnedEnv["ANDROID_KEYSTORE_PASSWORD"]
+                keyAlias = pinnedEnv["ANDROID_KEY_ALIAS"]
+                keyPassword = pinnedEnv["ANDROID_KEY_PASSWORD"]
+                storeType = pinnedStoreType
             }
         }
     }
@@ -76,8 +162,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Signed with the debug key so CI can release an installable APK
-            // with no secrets in the repo. Owner can swap in a release keystore later.
+            // Pinned key when the full env set is present, ephemeral debug
+            // key otherwise (see chosenSigningConfig above) — same config
+            // as debug so both APKs always share one certificate.
             signingConfig = signingConfigs.getByName(chosenSigningConfig)
         }
     }

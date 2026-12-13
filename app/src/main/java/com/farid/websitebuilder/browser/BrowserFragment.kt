@@ -1,5 +1,8 @@
 package com.farid.websitebuilder.browser
 
+import android.app.AlertDialog
+import android.content.Context
+import android.net.Uri
 import android.os.Bundle
 import android.view.Gravity
 import android.view.LayoutInflater
@@ -17,14 +20,18 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import com.farid.websitebuilder.core.Wiring
+import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
 /**
  * Browser tab UI: address bar, back/forward/reload, the real [WebView] (the
  * user touches the page directly — no screencast translation layer), a
- * takeover toggle, and cookies.txt import into the encrypted [CookieVault].
+ * takeover toggle (persisted across process death), confirmation dialogs
+ * for consequential agent actions / JS dialogs / downloads / uploads, a
+ * real file picker, and cookies.txt import into the encrypted [CookieVault].
  *
  * UI is built in code so this slice owns no layout resources. The agent drives
  * the page through [controller]; while the user has taken over, the controller
@@ -47,6 +54,16 @@ class BrowserFragment : Fragment() {
     private var takeoverNote: TextView? = null
     private var progressBar: ProgressBar? = null
     private var vault: CookieVault? = null
+    private var uid: String = "local"
+    private var activeDialog: AlertDialog? = null
+    private var pendingFilePick: ((Array<Uri>?) -> Unit)? = null
+
+    private val filePickerLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            val pending = pendingFilePick
+            pendingFilePick = null
+            pending?.invoke(uris.takeIf { it.isNotEmpty() }?.toTypedArray())
+        }
 
     private val importCookiesLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -95,7 +112,7 @@ class BrowserFragment : Fragment() {
         savedInstanceState: Bundle?,
     ): View {
         val context = requireContext()
-        val uid = arguments?.getString(ARG_UID)?.takeIf { it.isNotBlank() } ?: "local"
+        uid = arguments?.getString(ARG_UID)?.takeIf { it.isNotBlank() } ?: "local"
         vault = CookieVault(context, uid)
 
         val root = LinearLayout(context).apply {
@@ -155,7 +172,8 @@ class BrowserFragment : Fragment() {
         root.addView(toolbar)
 
         progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
-            isIndeterminate = true
+            isIndeterminate = false
+            max = 100
             visibility = View.GONE
         }
         root.addView(
@@ -217,6 +235,32 @@ class BrowserFragment : Fragment() {
             progressBar?.visibility = View.GONE
             toast(message)
         }
+        ctrl.onProgress = { progress ->
+            progressBar?.let { bar ->
+                bar.progress = progress
+                bar.visibility = if (progress in 1..99) View.VISIBLE else View.GONE
+            }
+        }
+        // Confirmation gate: submits / sensitive clicks / uploads /
+        // downloads ask the user here; no dialog possible = "no".
+        ctrl.confirmer = { request ->
+            showConfirmDialog(request.title, request.message, request.confirmLabel)
+        }
+        ctrl.jsDialogHandler = { request -> showJsDialog(request) }
+        ctrl.fileChooserHandler = { request -> pickFiles(request) }
+        ctrl.onWebViewReplaced = { _, newView ->
+            // Render process died and the controller swapped the view in
+            // its parent slot; keep our ref (and harvest/destroy) honest.
+            webView = newView
+            refreshNavButtons()
+        }
+        // Persist takeover so a process death / tab recreation cannot
+        // silently hand the page back to the agent mid sign-in/payment.
+        ctrl.onPausedChanged = { paused -> persistPaused(paused) }
+        if (restorePaused()) {
+            ctrl.setPaused(true)
+        }
+        syncTakeoverUi()
         root.addView(
             page,
             LinearLayout.LayoutParams(
@@ -251,10 +295,176 @@ class BrowserFragment : Fragment() {
 
     private fun toggleTakeover() {
         val ctrl = controller ?: return
-        val takingOver = !ctrl.paused
-        ctrl.setPaused(takingOver)
-        takeoverButton?.text = if (takingOver) "Give back" else "Take over"
-        takeoverNote?.text = if (takingOver) NOTE_USER_DRIVING else NOTE_AGENT_DRIVING
+        ctrl.setPaused(!ctrl.paused) // persistence via onPausedChanged
+        syncTakeoverUi()
+    }
+
+    private fun syncTakeoverUi() {
+        val paused = controller?.paused == true
+        takeoverButton?.text = if (paused) "Give back" else "Take over"
+        takeoverNote?.text = if (paused) NOTE_USER_DRIVING else NOTE_AGENT_DRIVING
+    }
+
+    private fun takeoverPrefs() =
+        requireContext().getSharedPreferences(PREFS_TAKEOVER, Context.MODE_PRIVATE)
+
+    private fun restorePaused(): Boolean =
+        runCatching { takeoverPrefs().getBoolean(KEY_PAUSED_PREFIX + uid, false) }
+            .getOrDefault(false)
+
+    private fun persistPaused(paused: Boolean) {
+        // commit(), not apply(): the whole point is surviving an
+        // immediate process kill right after tapping "Take over".
+        runCatching {
+            takeoverPrefs().edit().putBoolean(KEY_PAUSED_PREFIX + uid, paused).commit()
+        }
+    }
+
+    /**
+     * One modal question at a time on the activity window (visible even
+     * if the user is looking at the chat tab while the agent works).
+     * Detached/destroyed UI answers "no" — fail closed.
+     */
+    private suspend fun showConfirmDialog(
+        title: String,
+        message: String,
+        confirmLabel: String,
+    ): Boolean = withContext(Dispatchers.Main) {
+        val activity = activity ?: return@withContext false
+        if (!isAdded || activity.isFinishing || activity.isDestroyed) {
+            return@withContext false
+        }
+        suspendCancellableCoroutine { cont ->
+            val dialog = AlertDialog.Builder(activity)
+                .setTitle(title)
+                .setMessage(message)
+                .setPositiveButton(confirmLabel) { _, _ ->
+                    if (cont.isActive) cont.resume(true)
+                }
+                .setNegativeButton("Cancel") { _, _ ->
+                    if (cont.isActive) cont.resume(false)
+                }
+                .setOnCancelListener {
+                    if (cont.isActive) cont.resume(false)
+                }
+                .create()
+            activeDialog = dialog
+            cont.invokeOnCancellation {
+                if (activeDialog === dialog) activeDialog = null
+                runCatching { dialog.dismiss() }
+            }
+            dialog.setOnDismissListener {
+                if (activeDialog === dialog) activeDialog = null
+            }
+            runCatching { dialog.show() }.onFailure {
+                if (cont.isActive) cont.resume(false)
+            }
+        }
+    }
+
+    private suspend fun showJsDialog(
+        request: BrowserController.JsDialogRequest,
+    ): BrowserController.JsDialogResult = withContext(Dispatchers.Main) {
+        val activity = activity
+            ?: return@withContext BrowserController.JsDialogResult(confirmed = false)
+        if (!isAdded || activity.isFinishing || activity.isDestroyed) {
+            return@withContext BrowserController.JsDialogResult(confirmed = false)
+        }
+        val host = request.url?.let { runCatching { Uri.parse(it).host }.getOrNull() }
+        val title = when (request.kind) {
+            BrowserController.JsDialogKind.ALERT -> host ?: "Page message"
+            BrowserController.JsDialogKind.CONFIRM -> host ?: "Page asks"
+            BrowserController.JsDialogKind.PROMPT -> host ?: "Page asks for input"
+            BrowserController.JsDialogKind.BEFORE_UNLOAD -> "Leave this page?"
+        }
+        suspendCancellableCoroutine { cont ->
+            val builder = AlertDialog.Builder(activity)
+                .setTitle(title)
+                .setMessage(request.message.ifBlank { "(no message)" })
+            var input: EditText? = null
+            if (request.kind == BrowserController.JsDialogKind.PROMPT) {
+                input = EditText(activity).apply {
+                    setText(request.defaultValue ?: "")
+                    setSelection(text?.length ?: 0)
+                }
+                builder.setView(input)
+            }
+            val positive = when (request.kind) {
+                BrowserController.JsDialogKind.ALERT -> "OK"
+                BrowserController.JsDialogKind.BEFORE_UNLOAD -> "Leave"
+                else -> "OK"
+            }
+            builder.setPositiveButton(positive) { _, _ ->
+                if (cont.isActive) {
+                    cont.resume(
+                        BrowserController.JsDialogResult(
+                            confirmed = true,
+                            promptValue = input?.text?.toString(),
+                        )
+                    )
+                }
+            }
+            if (request.kind != BrowserController.JsDialogKind.ALERT) {
+                builder.setNegativeButton("Cancel") { _, _ ->
+                    if (cont.isActive) {
+                        cont.resume(BrowserController.JsDialogResult(confirmed = false))
+                    }
+                }
+            }
+            builder.setOnCancelListener {
+                if (cont.isActive) {
+                    cont.resume(
+                        BrowserController.JsDialogResult(
+                            confirmed = request.kind == BrowserController.JsDialogKind.ALERT,
+                        )
+                    )
+                }
+            }
+            val dialog = builder.create()
+            activeDialog = dialog
+            cont.invokeOnCancellation {
+                if (activeDialog === dialog) activeDialog = null
+                runCatching { dialog.dismiss() }
+            }
+            dialog.setOnDismissListener {
+                if (activeDialog === dialog) activeDialog = null
+            }
+            runCatching { dialog.show() }.onFailure {
+                if (cont.isActive) {
+                    cont.resume(BrowserController.JsDialogResult(confirmed = false))
+                }
+            }
+        }
+    }
+
+    /** Real document picker for <input type=file>; cancel answers null. */
+    private suspend fun pickFiles(
+        request: BrowserController.FileChooserRequest,
+    ): Array<Uri>? = withContext(Dispatchers.Main) {
+        if (!isAdded) return@withContext null
+        // Sanitise accept types to plain MIME patterns; extensions and
+        // junk fall back to */* rather than crashing the picker intent.
+        val mimeTypes = request.acceptTypes
+            .map { it.trim().lowercase() }
+            .filter { Regex("^[a-z0-9.+-]+/[a-z0-9.+-]+$").matches(it) }
+            .distinct()
+            .ifEmpty { listOf("*/*") }
+            .toTypedArray()
+        suspendCancellableCoroutine { cont ->
+            // A second chooser supersedes the first (answered cancelled).
+            pendingFilePick?.invoke(null)
+            val mine: (Array<Uri>?) -> Unit = { uris ->
+                if (cont.isActive) cont.resume(uris)
+            }
+            pendingFilePick = mine
+            cont.invokeOnCancellation {
+                if (pendingFilePick === mine) pendingFilePick = null
+            }
+            runCatching { filePickerLauncher.launch(mimeTypes) }.onFailure {
+                if (pendingFilePick === mine) pendingFilePick = null
+                if (cont.isActive) cont.resume(null)
+            }
+        }
     }
 
     private fun refreshNavButtons() {
@@ -295,6 +505,12 @@ class BrowserFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        // Pending dialogs/pickers answer "no"/null via cancellation in
+        // the controller scope; dismiss so no window leaks.
+        runCatching { activeDialog?.dismiss() }
+        activeDialog = null
+        pendingFilePick?.invoke(null)
+        pendingFilePick = null
         harvestCurrentPage(controller?.currentUrl)
         // The agent must not keep driving a destroyed WebView through the
         // registry after this view is gone (identity-checked in Wiring,
@@ -324,6 +540,9 @@ class BrowserFragment : Fragment() {
     companion object {
         const val ARG_UID = "uid"
         const val ARG_START_URL = "startUrl"
+
+        private const val PREFS_TAKEOVER = "browser_takeover"
+        private const val KEY_PAUSED_PREFIX = "paused_"
 
         private const val NOTE_AGENT_DRIVING =
             "Agent can drive this page. Tap “Take over” to drive it yourself " +

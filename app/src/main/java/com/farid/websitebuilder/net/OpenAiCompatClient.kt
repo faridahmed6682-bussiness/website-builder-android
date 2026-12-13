@@ -297,7 +297,21 @@ class OpenAiCompatClient(
         provider.extraHeaders.forEach { (k, v) -> builder.header(k, v) }
         discoveryHttp.newCall(builder.build()).execute().use { response ->
             if (!response.isSuccessful) throw errorFrom(response, "", apiKey)
-            val text = response.body?.string().orEmpty()
+            // Capped read: body.string() on a hostile/buggy lane buffers
+            // without bound. peekBody reads at most cap+1 bytes, so an
+            // oversized catalog is refused without ever holding it all.
+            val peeked = response.peekBody(MAX_MODELS_BODY_BYTES + 1L)
+            val bytes = peeked.bytes()
+            if (bytes.size > MAX_MODELS_BODY_BYTES) {
+                throw ApiException(
+                    provider.id, "", 502,
+                    "models list exceeded $MAX_MODELS_BODY_BYTES bytes",
+                )
+            }
+            val text = String(
+                bytes,
+                peeked.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8,
+            )
             // A 200 with a non-JSON body (HTML error/login page from a
             // lane or proxy) is a provider failure, not a caller bug:
             // surface ApiException like every other failure here, never
@@ -317,7 +331,11 @@ class OpenAiCompatClient(
                 )
             }
             val data = root["data"] as? List<*> ?: return emptyList()
-            return data.mapNotNull { (it as? Map<*, *>)?.get("id") as? String }
+            return data.asSequence()
+                .mapNotNull { (it as? Map<*, *>)?.get("id") as? String }
+                .filter { it.isNotBlank() && it.length <= MAX_MODEL_ID_CHARS }
+                .take(MAX_MODELS)
+                .toList()
         }
     }
 
@@ -330,7 +348,19 @@ class OpenAiCompatClient(
 
     private fun buildRequest(request: ChatRequest, model: String, apiKey: String?): Request {
         val sendTools = request.tools.isNotEmpty() && provider.supportsTools
-        val maxTokens = listOfNotNull(request.maxTokens, provider.maxTokensCap).minOrNull()
+        // Always send a finite max_tokens: omitting it lets a lane
+        // generate (and bill quota for) an unbounded reply, which the
+        // accumulator caps then have to kill mid-stream. An explicit
+        // caller value wins (clamped to a sane ceiling); the provider
+        // cap still applies on top of either.
+        val requestedMaxTokens = request.maxTokens
+            ?.takeIf { it > 0 }
+            ?.coerceAtMost(MAX_MAX_TOKENS)
+            ?: DEFAULT_MAX_TOKENS
+        val maxTokens = minOf(
+            requestedMaxTokens,
+            provider.maxTokensCap ?: requestedMaxTokens,
+        )
         val payload = linkedMapOf<String, Any?>(
             "model" to model,
             "messages" to request.messages.map { msg ->
@@ -406,10 +436,21 @@ class OpenAiCompatClient(
         val content = StringBuilder()
         val reasoning = StringBuilder()
         val tools = sortedMapOf<Int, ToolAccumulator>()
+        var totalToolArgumentChars = 0
         var lastToolIndex: Int? = null
         var finishReason: String? = null
         var usage: Usage? = null
         var responseModel: String? = null
+
+        // Accumulator caps (audit HIGH): SSE line/event caps bound one
+        // chunk, but a lane ignoring max_tokens could still drip
+        // deltas forever and grow these builders without bound. Fail
+        // the turn (502 -> Router fallback/park) rather than truncate:
+        // silently shortened content/tool arguments are corrupt.
+        fun capExceeded(what: String): ApiException = ApiException(
+            provider.id, model, 502,
+            "provider response exceeded the $what size cap",
+        )
 
         readSseEvents(source, isCancelled = { handle.markCancelled() }) { event ->
             val chunk = try {
@@ -424,7 +465,9 @@ class OpenAiCompatClient(
                     (err is Map<*, *> && err.isEmpty())
                 if (!isEmptyError) throw midStreamError(err, model, apiKey)
             }
-            (chunk["model"] as? String)?.let { responseModel = it }
+            (chunk["model"] as? String)
+                ?.takeIf { it.length <= MAX_MODEL_ID_CHARS }
+                ?.let { responseModel = it }
             (chunk["usage"] as? Map<*, *>)?.let { u ->
                 usage = Usage(
                     promptTokens = (u["prompt_tokens"] as? Number)?.toInt(),
@@ -434,19 +477,27 @@ class OpenAiCompatClient(
             }
             val choices = chunk["choices"] as? List<*> ?: return@readSseEvents true
             val choice = choices.firstOrNull() as? Map<*, *> ?: return@readSseEvents true
-            (choice["finish_reason"] as? String)?.let { finishReason = it }
+            (choice["finish_reason"] as? String)
+                ?.takeIf { it.length <= MAX_FINISH_REASON_CHARS }
+                ?.let { finishReason = it }
             // Streaming delta, or a whole message on non-streaming-shaped lanes.
             val delta = (choice["delta"] as? Map<*, *>)
                 ?: (choice["message"] as? Map<*, *>)
                 ?: return@readSseEvents true
 
             (delta["content"] as? String)?.takeIf { it.isNotEmpty() }?.let {
+                if (content.length + it.length > MAX_CONTENT_CHARS) {
+                    throw capExceeded("content")
+                }
                 content.append(it)
                 callback.onDelta(it)
             }
             val reasoningText = (delta["reasoning"] as? String)
                 ?: (delta["reasoning_content"] as? String)
             reasoningText?.takeIf { it.isNotEmpty() }?.let {
+                if (reasoning.length + it.length > MAX_REASONING_CHARS) {
+                    throw capExceeded("reasoning")
+                }
                 reasoning.append(it)
                 callback.onReasoningDelta(it)
             }
@@ -469,6 +520,11 @@ class OpenAiCompatClient(
                     is String -> rawArgs
                     else -> MiniJson.stringify(rawArgs, includeNulls = true)
                 }
+                if ((id?.length ?: 0) > MAX_TOOL_ID_CHARS ||
+                    (name?.length ?: 0) > MAX_TOOL_NAME_CHARS
+                ) {
+                    throw capExceeded("tool-call id/name")
+                }
                 // Keyed by index, NOT id: id/name arrive in the first
                 // fragment only; arguments arrive in pieces (R8 §3.2).
                 // But some lanes omit "index" entirely — defaulting each
@@ -480,11 +536,19 @@ class OpenAiCompatClient(
                 // named entry in the same list, or the same name again
                 // after the previous arguments already form complete
                 // JSON, i.e. a second call to the same function).
-                val explicitIndex = when (val rawIndex = fragment["index"]) {
+                val parsedIndex = when (val rawIndex = fragment["index"]) {
                     is Number -> rawIndex.toInt()
                     is String -> rawIndex.trim().toIntOrNull()
                     else -> null
-                }?.takeIf { it >= 0 }
+                }
+                // A numeric index outside any plausible parallel-call
+                // range is a hostile/buggy lane, not a call to
+                // accumulate under a phantom slot. (An unparseable
+                // index keeps the index-less routing below.)
+                if (parsedIndex != null && parsedIndex !in 0..MAX_TOOL_INDEX) {
+                    throw capExceeded("tool-call index")
+                }
+                val explicitIndex = parsedIndex
                 fun nextToolIndex(): Int = (tools.keys.maxOrNull() ?: -1) + 1
                 val indexById = id?.let { wanted ->
                     tools.entries.firstOrNull { it.value.id == wanted }?.key
@@ -507,6 +571,9 @@ class OpenAiCompatClient(
                     // Argument-only (or same-name) continuation fragment.
                     else -> lastToolIndex!!
                 }
+                if (index !in tools && tools.size >= MAX_TOOL_CALLS) {
+                    throw capExceeded("tool-call count")
+                }
                 val acc = tools.getOrPut(index) { ToolAccumulator() }
                 lastToolIndex = index
                 if (!id.isNullOrEmpty()) acc.id = id
@@ -515,15 +582,27 @@ class OpenAiCompatClient(
                     // piecewise ("read_" then "file") name fragments on
                     // lanes that stream the name; a repeated whole name
                     // is a no-op under the first branch.
-                    acc.name = when {
+                    val mergedName = when {
                         acc.name.isEmpty() || name.startsWith(acc.name) -> name
                         acc.name.startsWith(name) -> acc.name
                         else -> acc.name + name
                     }
+                    if (mergedName.length > MAX_TOOL_NAME_CHARS) {
+                        throw capExceeded("tool-call name")
+                    }
+                    acc.name = mergedName
                 }
                 if (args.isNotEmpty()) {
                     if (!structuredArgs || acc.arguments.isEmpty()) {
+                        if (acc.arguments.length + args.length >
+                            MAX_TOOL_ARGUMENT_CHARS ||
+                            totalToolArgumentChars + args.length >
+                            MAX_TOTAL_TOOL_ARGUMENT_CHARS
+                        ) {
+                            throw capExceeded("tool-call arguments")
+                        }
                         acc.arguments.append(args)
+                        totalToolArgumentChars += args.length
                     } else {
                         // A structured value is a whole/partial object,
                         // not a text fragment: appending it to existing
@@ -544,8 +623,16 @@ class OpenAiCompatClient(
                         } else {
                             args
                         }
+                        val newTotal = totalToolArgumentChars -
+                            acc.arguments.length + merged.length
+                        if (merged.length > MAX_TOOL_ARGUMENT_CHARS ||
+                            newTotal > MAX_TOTAL_TOOL_ARGUMENT_CHARS
+                        ) {
+                            throw capExceeded("tool-call arguments")
+                        }
                         acc.arguments.setLength(0)
                         acc.arguments.append(merged)
+                        totalToolArgumentChars = newTotal
                     }
                 }
                 callback.onToolCallDelta(index, id, name, args)
@@ -660,8 +747,11 @@ class OpenAiCompatClient(
     }
 
     private fun errorFrom(response: Response, model: String, apiKey: String?): ApiException {
+        // Capped peek, never body.string(): an error page can be
+        // arbitrarily large and only the first bytes are ever shown
+        // (message is truncated to 500 chars below).
         val raw = try {
-            response.body?.string().orEmpty()
+            response.peekBody(MAX_ERROR_BODY_BYTES).string()
         } catch (e: IOException) {
             ""
         }
@@ -692,6 +782,28 @@ class OpenAiCompatClient(
     }
 
     private companion object {
+        /*
+         * Size caps for untrusted provider output (audit HIGH). Sized
+         * far above the 8k-token default reply (~32k chars of text)
+         * so legitimate coding turns never trip them, while a lane
+         * ignoring max_tokens cannot grow memory without bound.
+         */
+        const val DEFAULT_MAX_TOKENS = 8_192
+        const val MAX_MAX_TOKENS = 131_072
+        const val MAX_CONTENT_CHARS = 1_048_576
+        const val MAX_REASONING_CHARS = 1_048_576
+        const val MAX_TOOL_CALLS = 64
+        const val MAX_TOOL_INDEX = 1_024
+        const val MAX_TOOL_ID_CHARS = 512
+        const val MAX_TOOL_NAME_CHARS = 256
+        const val MAX_TOOL_ARGUMENT_CHARS = 1_048_576
+        const val MAX_TOTAL_TOOL_ARGUMENT_CHARS = 2_097_152
+        const val MAX_MODEL_ID_CHARS = 256
+        const val MAX_FINISH_REASON_CHARS = 64
+        const val MAX_MODELS = 10_000
+        const val MAX_MODELS_BODY_BYTES = 2_097_152 // 2 MiB catalog
+        const val MAX_ERROR_BODY_BYTES = 65_536L // 64 KiB error peek
+
         /** Mid-stream error status words → HTTP status (see midStreamError). */
         val STATUS_CODE_WORDS = mapOf(
             "RESOURCE_EXHAUSTED" to 429,
@@ -747,11 +859,13 @@ class OpenAiCompatClient(
  * untrusted, and unbounded recursion on `[[[[…` died with
  * StackOverflowError — an Error no caller catches — instead of a clean
  * IllegalArgumentException. The cap also stops cyclic maps/lists on
- * write.
+ * write. 128 is far deeper than any provider chunk or tool schema
+ * (both <20) while keeping worst-case recursion to a few hundred
+ * frames on a dispatcher thread's stack.
  */
 internal object MiniJson {
 
-    private const val MAX_DEPTH = 512
+    private const val MAX_DEPTH = 128
 
     /** Pre-validated JSON embedded verbatim on write. */
     class Raw(val json: String)

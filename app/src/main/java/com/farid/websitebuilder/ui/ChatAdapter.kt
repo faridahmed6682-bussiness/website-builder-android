@@ -27,6 +27,9 @@ sealed class ChatItem {
         val text: String,
         val options: List<String> = emptyList(),
         val timestampMs: Long = System.currentTimeMillis(),
+        /** Turn ran on a free lane that may train on prompts: show the
+         *  honest label chip inside this bubble. */
+        val trainsOnPrompts: Boolean = false,
     ) : ChatItem()
 
     enum class ToolStatus { RUNNING, DONE, FAILED, INFO }
@@ -106,6 +109,7 @@ class ChatAdapter(
         private val tvRole: TextView = view.findViewById(R.id.tvRole)
         private val bubble: LinearLayout = view.findViewById(R.id.bubble)
         private val tvMessage: TextView = view.findViewById(R.id.tvMessage)
+        private val tvTrainLabel: TextView = view.findViewById(R.id.tvTrainLabel)
         private val optionsContainer: LinearLayout = view.findViewById(R.id.optionsContainer)
         private val tvTime: TextView = view.findViewById(R.id.tvTime)
 
@@ -125,6 +129,15 @@ class ChatAdapter(
                 ChatItem.Role.ERROR -> "সমস্যা"
             }
             tvMessage.text = item.text
+            // Chip-only bubble (blank reply text, training lane): no
+            // empty text line above the label.
+            tvMessage.visibility = if (item.text.isBlank()) View.GONE else View.VISIBLE
+            tvTrainLabel.visibility =
+                if (item.trainsOnPrompts) View.VISIBLE else View.GONE
+            if (item.trainsOnPrompts) {
+                tvTrainLabel.background =
+                    rounded(ctx, R.color.primary_container, radiusDp = 8f)
+            }
             tvTime.text = TIME_FORMAT.format(Date(item.timestampMs))
 
             val bubbleColor = when (item.role) {
@@ -141,6 +154,7 @@ class ChatAdapter(
             tvMessage.setTextColor(ContextCompat.getColor(ctx, textColor))
             // 360px স্ক্রিনে বাবল যেন পুরো প্রস্থ না নেয়।
             tvMessage.maxWidth = (ctx.resources.displayMetrics.widthPixels * 0.78f).toInt()
+            tvTrainLabel.maxWidth = tvMessage.maxWidth
 
             optionsContainer.removeAllViews()
             if (item.options.isEmpty()) {

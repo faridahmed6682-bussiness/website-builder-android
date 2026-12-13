@@ -51,6 +51,23 @@ object AgentTools {
         // staged `write_file` only, never edits/deletes in place.
         "edit_file",
         "delete_file",
+        // GitHub connector tools: only the coordinator talks to GitHub
+        // (subagents never push/deploy, and never see the connector
+        // token). Read tools are fenced too — a slice must not pull
+        // repo/issue content into its context unsupervised.
+        "github_list_repos",
+        "github_create_repo",
+        "github_read_file",
+        "github_write_file",
+        "github_create_branch",
+        "github_push_files",
+        "github_list_issues",
+        "github_create_issue",
+        "github_comment_issue",
+        "github_list_pull_requests",
+        "github_create_draft_pull_request",
+        "github_actions_runs",
+        "github_list_releases",
     )
 }
 

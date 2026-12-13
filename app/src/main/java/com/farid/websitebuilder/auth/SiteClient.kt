@@ -419,7 +419,7 @@ class SiteClient(
     }
 
     private fun parseChatEvent(data: String): SiteChatEvent {
-        val json = SiteJson.parseObject(data)
+        val json = runCatching { SiteJson.parseObject(data) }.getOrElse { return SiteChatEvent.Unknown(type = null, rawJson = data) }
         fun str(key: String): String? = json[key] as? String
         return when (val type = str("type")) {
             "turn_started" -> SiteChatEvent.TurnStarted(
@@ -534,8 +534,14 @@ class SiteClient(
  * Map<String, Any?> / List<Any?> / String / Double / Boolean / null;
  * malformed input parses to null instead of throwing, so a bad frame
  * degrades to [SiteChatEvent.Unknown] rather than killing the stream.
+ * Nesting is capped at [MAX_DEPTH] in both directions: server text is
+ * untrusted, and unbounded recursion on `[[[[…` (or a cyclic map/list
+ * on write) died with StackOverflowError — an Error no caller catches —
+ * instead of a clean IllegalArgumentException.
  */
 internal object SiteJson {
+
+    private const val MAX_DEPTH = 128
 
     fun parseObject(text: String): Map<String, Any?> {
         @Suppress("UNCHECKED_CAST")
@@ -555,7 +561,8 @@ internal object SiteJson {
         return out.toString()
     }
 
-    private fun writeValue(out: StringBuilder, value: Any?) {
+    private fun writeValue(out: StringBuilder, value: Any?, depth: Int = 0) {
+        require(depth <= MAX_DEPTH) { "JSON nesting deeper than $MAX_DEPTH" }
         when (value) {
             null -> out.append("null")
             is String -> writeString(out, value)
@@ -569,7 +576,7 @@ internal object SiteJson {
                     first = false
                     writeString(out, key.toString())
                     out.append(':')
-                    writeValue(out, entryValue)
+                    writeValue(out, entryValue, depth + 1)
                 }
                 out.append('}')
             }
@@ -579,7 +586,7 @@ internal object SiteJson {
                 for (item in value) {
                     if (!first) out.append(',')
                     first = false
-                    writeValue(out, item)
+                    writeValue(out, item, depth + 1)
                 }
                 out.append(']')
             }
@@ -620,12 +627,13 @@ internal object SiteJson {
             while (pos < text.length && text[pos] in " \t\n\r") pos++
         }
 
-        fun readValue(): Any? {
+        fun readValue(depth: Int = 0): Any? {
+            require(depth <= MAX_DEPTH) { "JSON nesting deeper than $MAX_DEPTH" }
             skipWhitespace()
             if (atEnd()) return null
             return when (text[pos]) {
-                '{' -> readObject()
-                '[' -> readArray()
+                '{' -> readObject(depth)
+                '[' -> readArray(depth)
                 '"' -> readString()
                 't' -> readLiteral("true", true)
                 'f' -> readLiteral("false", false)
@@ -634,7 +642,7 @@ internal object SiteJson {
             }
         }
 
-        private fun readObject(): Map<String, Any?>? {
+        private fun readObject(depth: Int): Map<String, Any?>? {
             pos++ // '{'
             val map = LinkedHashMap<String, Any?>()
             skipWhitespace()
@@ -651,7 +659,7 @@ internal object SiteJson {
                 pos++
                 // A JSON null value and a parse failure both read as null;
                 // the key is kept either way so presence checks still work.
-                map[key] = readValue()
+                map[key] = readValue(depth + 1)
                 skipWhitespace()
                 if (atEnd()) return null
                 when (text[pos]) {
@@ -665,7 +673,7 @@ internal object SiteJson {
             }
         }
 
-        private fun readArray(): List<Any?>? {
+        private fun readArray(depth: Int): List<Any?>? {
             pos++ // '['
             val list = mutableListOf<Any?>()
             skipWhitespace()
@@ -674,7 +682,7 @@ internal object SiteJson {
                 return list
             }
             while (true) {
-                list.add(readValue())
+                list.add(readValue(depth + 1))
                 skipWhitespace()
                 if (atEnd()) return null
                 when (text[pos]) {

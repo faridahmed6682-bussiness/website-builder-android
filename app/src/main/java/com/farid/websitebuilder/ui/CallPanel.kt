@@ -72,6 +72,9 @@ class CallPanel private constructor(
     private var headerButton: Button? = null
     private lateinit var overlay: LinearLayout
     private lateinit var ring: View
+    private lateinit var avatarView: AvatarView
+    private lateinit var nameText: TextView
+    private lateinit var endButton: Button
     private lateinit var statusText: TextView
     private lateinit var timerText: TextView
     private lateinit var transcriptText: TextView
@@ -121,7 +124,16 @@ class CallPanel private constructor(
         minimizedForStartedAt = 0L
         overlay.visibility = View.VISIBLE
         backCallback.isEnabled = true
+        refreshAvatar()
         render(lastState)
+    }
+
+    /** Re-read avatar photo + assistant name (after either changes). */
+    fun refreshAvatar() {
+        if (!::avatarView.isInitialized) return
+        val name = AvatarStore.assistantDisplayName(activity)
+        avatarView.refresh(name)
+        if (::nameText.isInitialized) nameText.text = name
     }
 
     /** ছোট করা: কল চলতে থাকে, 📞 আইকন + নোটিফিকেশন থাকে। */
@@ -265,29 +277,30 @@ class CallPanel private constructor(
         avatarFrame.addView(ring, FrameLayout.LayoutParams(dp(148), dp(148)).apply {
             gravity = Gravity.CENTER
         })
-        avatarFrame.addView(TextView(activity).apply {
-            text = "স"
-            textSize = 46f
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            setTextColor(color(R.color.on_primary_container))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(color(R.color.primary), color(R.color.primary_container)),
-            ).apply { shape = GradientDrawable.OVAL }
+        // The real avatar (user-chosen photo or generated default)
+        // and assistant name — this used to be a hardcoded "স" glyph
+        // on a gradient, ignoring avatar set/change entirely.
+        avatarView = AvatarView.create(activity, sizeDp = 112f).apply {
             contentDescription = activity.getString(R.string.call_assistant)
-        }, FrameLayout.LayoutParams(dp(112), dp(112)).apply {
-            gravity = Gravity.CENTER
-        })
+        }
+        avatarFrame.addView(
+            avatarView,
+            FrameLayout.LayoutParams(dp(112), dp(112)).apply {
+                gravity = Gravity.CENTER
+            },
+        )
         root.addView(avatarFrame, LinearLayout.LayoutParams(dp(160), dp(160)))
 
-        root.addView(TextView(activity).apply {
-            text = activity.getString(R.string.call_assistant)
+        nameText = TextView(activity).apply {
+            text = AvatarStore.assistantDisplayName(activity)
             textSize = 26f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(color(R.color.text_primary))
-        }, matchWrap(topMargin = 18))
+        }
+        root.addView(nameText, matchWrap(topMargin = 18))
 
         statusText = TextView(activity).apply {
             text = activity.getString(R.string.call_connecting)
@@ -355,6 +368,7 @@ class CallPanel private constructor(
             LiveCallService.end(activity)
             hideOverlay()
         }
+        endButton = end.first
         end.first.apply {
             rotation = 135f // হ্যান্ডসেট নামানো ভঙ্গি
             background = oval(color(R.color.error))
@@ -501,6 +515,19 @@ class CallPanel private constructor(
         }
         tapButton.alpha =
             if (state.phase == LiveCallPhase.THINKING) 0.55f else 1f
+
+        // No call running (overlay opened standalone): mute/speaker/
+        // end/tap-to-talk must not look tappable while doing nothing.
+        val controlsEnabled = state.inCall
+        tapButton.isEnabled = controlsEnabled
+        muteButton.isEnabled = controlsEnabled
+        speakerButton.isEnabled = controlsEnabled
+        if (::endButton.isInitialized) endButton.isEnabled = controlsEnabled
+        val controlAlpha = if (controlsEnabled) 1f else 0.45f
+        muteButton.alpha = controlAlpha
+        speakerButton.alpha = controlAlpha
+        if (::endButton.isInitialized) endButton.alpha = controlAlpha
+        if (!controlsEnabled) tapButton.alpha = 0.45f
 
         updatePulse(state)
     }

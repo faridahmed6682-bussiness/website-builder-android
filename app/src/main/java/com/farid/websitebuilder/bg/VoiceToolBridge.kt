@@ -261,6 +261,17 @@ class VoiceToolBridge(
     /** Notification "থামো" action / programmatic stop: same as saying stop. */
     fun cancelCurrent() = stopAll(lastLanguage)
 
+    /**
+     * Speak an announcement that is not a user turn (service notices).
+     * Goes through the same speech serialization as turn summaries, so it
+     * never talks over one, and becomes the repeatable last summary.
+     */
+    fun speakAnnouncement(text: String, language: VoiceLanguage = lastLanguage) {
+        val summary = VoiceCommands.spokenSummary(text, language, config.summaryMaxChars)
+        lastSummary = summary
+        speakNow(summary, language)
+    }
+
     /** Service is ending the call: cancel everything, speak nothing more. */
     fun close() {
         val jobs: List<Job>
@@ -387,6 +398,11 @@ class VoiceToolBridge(
             if (synchronized(lock) { gen == generation && !closed }) {
                 val line = VoiceCommands.line(VoiceLine.ERROR, item.language)
                 lastSummary = line
+                // Mirror the failure to chat too: a spoken-only error
+                // leaves the transcript showing a request with no reply.
+                listener.onAgentReply(
+                    VoiceTurnResult(replyText = line, success = false), line,
+                )
                 notifyUpdate(line)
                 speak(line, item.language)
             }

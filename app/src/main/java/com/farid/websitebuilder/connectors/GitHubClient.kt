@@ -385,6 +385,8 @@ internal fun Map<String, Any?>.obj(key: String): Map<String, Any?>? = this[key].
 /**
  * Minimal JSON parser/writer (objects, arrays, strings, numbers, booleans,
  * null). Pure Kotlin so it runs in JVM unit tests, unlike org.json.
+ * Nesting is capped at MAX_DEPTH in both directions (a cyclic map/list
+ * on write would otherwise recurse to StackOverflowError).
  */
 internal object MiniJson {
 
@@ -398,7 +400,8 @@ internal object MiniJson {
 
     fun stringify(value: Any?): String = buildString { write(value) }
 
-    private fun StringBuilder.write(value: Any?) {
+    private fun StringBuilder.write(value: Any?, depth: Int = 0) {
+        require(depth <= MAX_DEPTH) { "JSON nested too deeply" }
         when (value) {
             null -> append("null")
             is String -> writeString(value)
@@ -418,7 +421,7 @@ internal object MiniJson {
                     first = false
                     writeString(k.toString())
                     append(':')
-                    write(v)
+                    write(v, depth + 1)
                 }
                 append('}')
             }
@@ -428,7 +431,7 @@ internal object MiniJson {
                 for (item in value) {
                     if (!first) append(',')
                     first = false
-                    write(item)
+                    write(item, depth + 1)
                 }
                 append(']')
             }

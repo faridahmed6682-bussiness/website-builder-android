@@ -36,6 +36,22 @@
             android:textIsSelectable="true"
             android:textSize="14sp" />
 
+        <!-- ফ্রি লেন প্রশিক্ষণে লেখা ব্যবহার করতে পারে — সৎ লেবেল চিপ
+             (ChatAdapter trainsOnPrompts হলে দেখায়, নইলে gone)। -->
+        <TextView
+            android:id="@+id/tvTrainLabel"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
+            android:text="সতর্কতা: ফ্রি লেনে আপনার লেখা (prompt) প্রশিক্ষণে ব্যবহৃত হতে পারে"
+            android:textColor="@color/on_primary_container"
+            android:textSize="11sp"
+            android:visibility="gone" />
+
         <!-- প্রশ্নের অপশন বোতামগুলো এখানে যোগ হয় (ChatAdapter)। -->
         <LinearLayout
             android:id="@+id/optionsContainer"

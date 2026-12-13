@@ -4,6 +4,7 @@ import android.content.Context
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 
 /** Showable file-tool failure; the message goes back to the model verbatim. */
 class ProjectFileException(message: String) : Exception(message)
@@ -38,8 +39,13 @@ data class SearchMatch(
  * are refused by [read] and hidden from [list]/[search], including
  * when reached through an innocently-named symlink inside the project:
  * a generated site may contain real keys, and file-tool results go
- * straight back to the model. [resolve] itself stays permissive so
- * write/edit/delete of such files (e.g. creating a `.env`) still work.
+ * straight back to the model. They are likewise refused by [edit],
+ * [delete] and [write] over an existing file, so the model can neither
+ * destroy nor silently replace a secret it cannot read; only creating
+ * a brand-new secret file (e.g. writing a first `.env`) is allowed.
+ * `.git/` is blocked the same way (its config can embed credential
+ * URLs, and hooks must never be planted), including new files in it.
+ * Deleting a symlink unlinks the link itself, never its target.
  *
  * Caps keep a runaway model from filling the phone: writes ≤
  * [MAX_WRITE_BYTES], reads/search skip files over [MAX_READ_BYTES],
@@ -67,11 +73,10 @@ class ProjectFiles(rootDir: File) {
     // ------------------------------------------------------------- resolve
 
     /**
-     * Resolve a model-supplied path to a file guaranteed inside [root].
-     * [allowRoot] permits "." / "" (list/search the root); file-mutating
-     * operations pass false.
+     * Normalised segments of a model-supplied path: NUL bytes, absolute
+     * paths and `..` escapes are refused before any IO.
      */
-    fun resolve(rawPath: String, allowRoot: Boolean = false): File {
+    private fun segmentsOf(rawPath: String): List<String> {
         if (rawPath.contains('\u0000')) {
             throw ProjectFileException("Path contains a NUL byte.")
         }
@@ -87,6 +92,16 @@ class ProjectFiles(rootDir: File) {
         if (segments.any { it == ".." }) {
             throw ProjectFileException("Path escapes the project folder: $rawPath")
         }
+        return segments
+    }
+
+    /**
+     * Resolve a model-supplied path to a file guaranteed inside [root].
+     * [allowRoot] permits "." / "" (list/search the root); file-mutating
+     * operations pass false.
+     */
+    fun resolve(rawPath: String, allowRoot: Boolean = false): File {
+        val segments = segmentsOf(rawPath)
         if (segments.isEmpty()) {
             if (allowRoot) return root
             throw ProjectFileException("Path must name a file inside the project.")
@@ -131,68 +146,25 @@ class ProjectFiles(rootDir: File) {
     }
 
     /**
-     * True when a project-relative path names a secret file or passes
-     * through a secret folder. Matching is case-insensitive (`.ENV`,
-     * `PRIVATE.KEY`, `Credentials.JSON` are all refused) and ignores
-     * trailing dots/spaces in a segment. `.env.example` and friends are
-     * refused too: templates in real projects routinely contain copied
-     * live values, so this fails closed.
+     * Refuse any write inside `.git/` (raw or canonical/symlink-target
+     * path), even for a brand-new file: `.git/config` can embed
+     * credential URLs and a planted hook in `.git/hooks/` would run on the
+     * next git command. Reads/edits/deletes there are already refused
+     * via [throwIfSecret] (`.git` is a secret dir).
      */
-    private fun isSecretSegments(segments: List<String>): Boolean {
-        val cleaned = segments
-            .map { it.trim().lowercase().trimEnd('.', ' ') }
-            .filter { it.isNotEmpty() && it != "." }
-        if (cleaned.isEmpty()) return false
-        // Any secret folder on the way down taints everything under it.
-        if (cleaned.dropLast(1).any { it in SECRET_DIRS || isEnvName(it) }) {
-            return true
+    private fun throwIfGitPath(rawPath: String, file: File) {
+        val rawSegments = rawPath.trim().replace('\\', '/')
+            .split('/').filter { it.isNotEmpty() && it != "." }
+        fun hasGit(segments: List<String>): Boolean = segments.any {
+            it.trim().lowercase().trimEnd('.', ' ') == ".git"
         }
-        var name = cleaned.last()
-        // A backup copy is just as secret as the original
-        // (`private.key.bak`, `.env~`, `credentials.json.old`).
-        var stripped = true
-        while (stripped) {
-            stripped = false
-            for (suffix in BACKUP_SUFFIXES) {
-                if (name.length > suffix.length && name.endsWith(suffix)) {
-                    name = name.removeSuffix(suffix).trimEnd('.', ' ')
-                    stripped = true
-                }
-            }
+        if (hasGit(rawSegments) || hasGit(relative(file).split('/'))) {
+            throw ProjectFileException(
+                "Access to secret files (.env, key and credentials files) " +
+                    "is not allowed: $rawPath",
+            )
         }
-        if (name in SECRET_DIRS || name in SECRET_BASENAMES || isEnvName(name)) {
-            return true
-        }
-        if (SECRET_EXTENSIONS.any { name.endsWith(it) }) return true
-        // Credentials/secrets data files: credentials.json,
-        // google-credentials.yaml, credentials-prod.txt, secrets.yml, …
-        // A code file such as Credentials.tsx is a page component, not a
-        // secret store, so only data/no extensions count here.
-        val extension = name.substringAfterLast('.', "")
-        val stem = if (extension.isEmpty()) name else name.removeSuffix(".$extension")
-        if ((extension.isEmpty() || extension in SECRET_DATA_EXTENSIONS) &&
-            SECRET_STEMS.any { word ->
-                stem == word || stem == ".${word}" ||
-                    stem.endsWith("-${word}") || stem.endsWith("_${word}") ||
-                    stem.endsWith(".${word}") ||
-                    stem.startsWith("${word}-") || stem.startsWith(word + "_") ||
-                    stem.startsWith("${word}.")
-            }
-        ) {
-            return true
-        }
-        // Cloud service-account keys are JSON with innocuous names.
-        if (extension == "json" &&
-            (name.contains("service-account") || name.contains("service_account") ||
-                name == "serviceaccountkey.json")
-        ) {
-            return true
-        }
-        return false
     }
-
-    private fun isEnvName(name: String): Boolean =
-        name == ".env" || name.startsWith(".env.") || name == ".envrc"
 
     // ---------------------------------------------------------------- read
 
@@ -240,7 +212,13 @@ class ProjectFiles(rootDir: File) {
 
     // --------------------------------------------------------------- write
 
-    /** Create/overwrite [path] atomically (temp file + rename in place). */
+    /**
+     * Create [path], or overwrite it atomically (temp file + rename in
+     * place). Overwriting an existing secret file is refused (the model
+     * must not replace what it cannot read); creating a brand-new one
+     * is allowed. Writing anywhere inside `.git/` is always refused,
+     * new file or not, so hooks/config can never be planted.
+     */
     fun write(path: String, content: String): ProjectFileInfo = synchronized(lock) {
         val bytes = content.toByteArray(Charsets.UTF_8)
         if (bytes.size > MAX_WRITE_BYTES) {
@@ -249,6 +227,8 @@ class ProjectFiles(rootDir: File) {
             )
         }
         val file = resolve(path)
+        throwIfGitPath(path, file)
+        if (file.exists()) throwIfSecret(path, file)
         if (file.isDirectory) throw ProjectFileException("$path is a folder.")
         val parent = file.parentFile
             ?: throw ProjectFileException("Cannot write at the project root itself: $path")
@@ -256,8 +236,11 @@ class ProjectFiles(rootDir: File) {
             throw ProjectFileException("Could not create folder ${relative(parent)}")
         }
         // Re-check after mkdirs: a parent created through a symlink race
-        // must still land inside the root.
+        // must still land inside the root, and must not have turned the
+        // target into an existing secret / `.git` file meanwhile.
         val checked = resolve(path)
+        throwIfGitPath(path, checked)
+        if (checked.exists()) throwIfSecret(path, checked)
         val tmp = File(parent, ".${checked.name}.tmp-${System.nanoTime()}")
         try {
             tmp.writeBytes(bytes)
@@ -286,6 +269,11 @@ class ProjectFiles(rootDir: File) {
     ): ProjectFileInfo = synchronized(lock) {
         if (oldText.isEmpty()) throw ProjectFileException("old_text must not be empty.")
         val file = resolve(path)
+        // Before the exists check (no existence oracle), and before
+        // reading the contents to search for oldText: editing a secret
+        // would both leak it via match/no-match and let the model
+        // rewrite what it cannot read. Covers `.git/` too.
+        throwIfSecret(path, file)
         if (!file.isFile) throw ProjectFileException("No such file: $path")
         if (file.length() > MAX_READ_BYTES) {
             throw ProjectFileException("$path is too large to edit (${file.length()} bytes).")
@@ -437,26 +425,82 @@ class ProjectFiles(rootDir: File) {
 
     // -------------------------------------------------------------- delete
 
-    /** Delete a file, or a folder when [recursive]. Root is refused. */
+    /**
+     * Delete a file, or a folder when [recursive]. Root is refused.
+     * Secret files/folders (incl. `.git/`) are refused, as is a
+     * recursive delete whose tree contains one — deleting the parent
+     * must not be a way around the ban. A symlink is unlinked itself;
+     * its target is never deleted, even with [recursive] and even when
+     * the target lies outside the project (unlinking touches nothing
+     * at the target), so this works on the lexical path rather than
+     * [resolve]'s canonical one — but the parent folder must still
+     * canonically lie inside the root.
+     */
     fun delete(path: String, recursive: Boolean = false): String = synchronized(lock) {
-        val file = resolve(path)
-        if (file.path == root.path) {
+        val segments = segmentsOf(path)
+        if (segments.isEmpty()) {
             throw ProjectFileException("Refusing to delete the project root.")
         }
-        if (!file.exists()) throw ProjectFileException("No such path: $path")
-        val rel = relative(file)
-        val ok = if (file.isDirectory) {
-            if (!recursive) {
-                throw ProjectFileException(
-                    "$path is a folder; pass recursive=true to delete it and its contents.",
-                )
+        val file = File(root, segments.joinToString("/"))
+        val parent = file.parentFile?.canonicalFile
+            ?: throw ProjectFileException("Refusing to delete the project root.")
+        if (parent.path != root.path &&
+            !parent.path.startsWith(root.path + File.separator)
+        ) {
+            throw ProjectFileException("Path escapes the project folder: $path")
+        }
+        // Before the exists check (no existence oracle). The canonical
+        // target is checked too, so an innocent symlink to `.env`
+        // cannot be used to delete (or probe) the secret.
+        throwIfSecret(path, file)
+        // NOFOLLOW: a dangling symlink still exists as a link to unlink.
+        if (!Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            throw ProjectFileException("No such path: $path")
+        }
+        val rel = segments.joinToString("/")
+        val ok = when {
+            Files.isSymbolicLink(file.toPath()) -> file.delete()
+            file.isDirectory -> {
+                if (!recursive) {
+                    throw ProjectFileException(
+                        "$path is a folder; pass recursive=true to delete it and its contents.",
+                    )
+                }
+                if (treeContainsSecret(file)) {
+                    throw ProjectFileException(
+                        "Access to secret files (.env, key and credentials files) " +
+                            "is not allowed: $path",
+                    )
+                }
+                deleteTreeNoFollow(file)
             }
-            deleteTreeNoFollow(file)
-        } else {
-            file.delete()
+            else -> file.delete()
         }
         if (!ok) throw ProjectFileException("Delete failed for $path")
         rel
+    }
+
+    /**
+     * True when the tree under [dir] contains a secret file/folder
+     * (by name, or a symlink whose canonical target is one). Symlinks
+     * are never descended into. Fails closed: an unreadable folder
+     * counts as containing one.
+     */
+    private fun treeContainsSecret(dir: File): Boolean {
+        val children = dir.listFiles() ?: return true
+        for (child in children) {
+            if (isSecretSegments(listOf(child.name)) ||
+                isSecretSegments(relative(child).split('/'))
+            ) {
+                return true
+            }
+            if (child.isDirectory && !Files.isSymbolicLink(child.toPath()) &&
+                treeContainsSecret(child)
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     /**
@@ -527,16 +571,23 @@ class ProjectFiles(rootDir: File) {
         /** Never listed/searched: build output and VCS internals. */
         val SKIPPED_DIRS: Set<String> = setOf(".git", "node_modules", "dist", ".gradle")
 
-        /** Folders whose whole contents are credential material. */
+        /**
+         * Folders whose whole contents are credential material.
+         * `.git` is here too: `.git/config` can embed credential URLs,
+         * so no file-tool operation may read or modify anything in it.
+         */
         private val SECRET_DIRS: Set<String> = setOf(
             ".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker",
             "credentials", ".credentials", "secrets",
+            ".git", ".terraform", "terraform.tfstate.d",
         )
 
         /** Exact file names that hold secrets whatever their content. */
         private val SECRET_BASENAMES: Set<String> = setOf(
             "credentials", ".credentials", ".netrc", ".npmrc", ".pypirc",
             ".git-credentials", ".dockercfg", "auth.json",
+            // Yarn config can carry an npm auth token.
+            ".yarnrc", ".yarnrc.yml", ".yarnrc.yaml",
             "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
             "id_ecdsa_sk", "id_ed25519_sk", "private_key", "private-key",
         )
@@ -549,10 +600,23 @@ class ProjectFiles(rootDir: File) {
         private val SECRET_EXTENSIONS: List<String> = listOf(
             ".env", ".key", ".pem", ".p12", ".pfx", ".keystore", ".jks",
             ".ppk", ".keytab", ".kdbx",
+            // `*.properties` routinely holds passwords/API keys
+            // (application.properties, gradle.properties, local.properties);
+            // Terraform vars/state embed plaintext secrets and outputs.
+            ".properties", ".tfvars", ".tfstate",
         )
 
-        /** Name stems that mark a data file as a secret store. */
-        private val SECRET_STEMS: List<String> = listOf("credentials", "secrets")
+        /**
+         * Name stems that mark a data file as a secret store:
+         * `token.json`, `my-password.txt`, `auth.yaml`,
+         * `access-token.json`, `api-key.toml`, … (data/no extension
+         * only, so `Token.tsx` / `author.json` stay readable).
+         */
+        private val SECRET_STEMS: List<String> = listOf(
+            "credentials", "credential", "secrets", "secret",
+            "token", "tokens", "password", "passwords", "passwd",
+            "auth", "apikey", "api-key", "api_key", "tfstate",
+        )
 
         /** Extensions for which a `credentials*` name is a secret store. */
         private val SECRET_DATA_EXTENSIONS: Set<String> = setOf(
@@ -565,6 +629,92 @@ class ProjectFiles(rootDir: File) {
         )
 
         private val DRIVE_PATTERN = Regex("^[A-Za-z]:")
+
+        /**
+         * True when a project-relative path names a secret file or passes
+         * through a secret folder. Matching is case-insensitive (`.ENV`,
+         * `PRIVATE.KEY`, `Credentials.JSON` are all refused) and ignores
+         * trailing dots/spaces in a segment. `.env.example` and friends are
+         * refused too: templates in real projects routinely contain copied
+         * live values, so this fails closed.
+         */
+        private fun isSecretSegments(segments: List<String>): Boolean {
+            val cleaned = segments
+                .map { it.trim().lowercase().trimEnd('.', ' ') }
+                .filter { it.isNotEmpty() && it != "." }
+            if (cleaned.isEmpty()) return false
+            // Any secret folder on the way down taints everything under it.
+            if (cleaned.dropLast(1).any { it in SECRET_DIRS || isEnvName(it) }) {
+                return true
+            }
+            var name = cleaned.last()
+            // A backup copy is just as secret as the original
+            // (`private.key.bak`, `.env~`, `credentials.json.old`).
+            var stripped = true
+            while (stripped) {
+                stripped = false
+                for (suffix in BACKUP_SUFFIXES) {
+                    if (name.length > suffix.length && name.endsWith(suffix)) {
+                        name = name.removeSuffix(suffix).trimEnd('.', ' ')
+                        stripped = true
+                    }
+                }
+            }
+            if (name in SECRET_DIRS || name in SECRET_BASENAMES || isEnvName(name)) {
+                return true
+            }
+            if (SECRET_EXTENSIONS.any { name.endsWith(it) }) return true
+            // Terraform variable files in JSON form (`prod.tfvars.json`);
+            // plain `*.tfvars` / `*.tfstate` are in SECRET_EXTENSIONS.
+            if (name.contains(".tfvars.") || name.contains(".tfstate.")) return true
+            // Firebase Admin SDK service-account keys:
+            // `firebase-adminsdk-<id>.json` (and the bare name).
+            if (name.startsWith("firebase-adminsdk") &&
+                name.substringAfterLast('.', "") == "json"
+            ) {
+                return true
+            }
+            // Credentials/secrets data files: credentials.json,
+            // google-credentials.yaml, credentials-prod.txt, secrets.yml, …
+            // A code file such as Credentials.tsx is a page component, not a
+            // secret store, so only data/no extensions count here.
+            val extension = name.substringAfterLast('.', "")
+            val stem = if (extension.isEmpty()) name else name.removeSuffix(".$extension")
+            if ((extension.isEmpty() || extension in SECRET_DATA_EXTENSIONS) &&
+                SECRET_STEMS.any { word ->
+                    stem == word || stem == ".${word}" ||
+                        stem.endsWith("-${word}") || stem.endsWith("_${word}") ||
+                        stem.endsWith(".${word}") ||
+                        stem.startsWith("${word}-") || stem.startsWith(word + "_") ||
+                        stem.startsWith("${word}.")
+                }
+            ) {
+                return true
+            }
+            // Cloud service-account keys are JSON with innocuous names.
+            if (extension == "json" &&
+                (name.contains("service-account") || name.contains("service_account") ||
+                    name == "serviceaccountkey.json")
+            ) {
+                return true
+            }
+            return false
+        }
+
+        private fun isEnvName(name: String): Boolean =
+            name == ".env" || name.startsWith(".env.") || name == ".envrc"
+
+        /**
+         * True when a project-relative [path] names a secret file or
+         * passes through a secret folder (incl. `.git/`), by name only.
+         * For callers that enumerate the project themselves — e.g. the
+         * ChatWorkspace file manifest — so secret files can be excluded
+         * with exactly the same rules the file tools enforce.
+         */
+        fun isSecretPath(path: String): Boolean = isSecretSegments(
+            path.trim().replace('\\', '/')
+                .split('/').filter { it.isNotEmpty() && it != "." },
+        )
 
         /**
          * The project folder for one chat, via its [ChatWorkspace]:

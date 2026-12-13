@@ -32,10 +32,24 @@ data class ConnectorStatus(
     val verified: Boolean = false,
     /** OAuth access-token expiry; 0 = unknown / PAT (no expiry known). */
     val expiresAtEpochMs: Long = 0L,
+    /** A refresh token is stored (never its value): expiry is recoverable. */
+    val hasRefreshToken: Boolean = false,
 ) {
     val expired: Boolean
         get() = connected && expiresAtEpochMs in 1 until System.currentTimeMillis()
+
+    /** Expired access token, but a refresh token can mint a new one. */
+    val expiredButRefreshable: Boolean get() = expired && hasRefreshToken
 }
+
+/** Pending OAuth handshake. [redirectUri] pins the exact value sent to the
+ *  provider, so the code exchange repeats it byte-for-byte even if the
+ *  configured client id changes while the browser is open. */
+data class OAuthHandshake(
+    val state: String,
+    val codeVerifier: String,
+    val redirectUri: String?,
+)
 
 class ConnectorStore(context: Context) {
 
@@ -88,6 +102,7 @@ class ConnectorStore(context: Context) {
                 remove(key(connectorId, SUFFIX_OAUTH_STATE))
                 remove(key(connectorId, SUFFIX_OAUTH_VERIFIER))
                 remove(key(connectorId, SUFFIX_OAUTH_AT))
+                remove(key(connectorId, SUFFIX_OAUTH_REDIRECT))
             }
         // commit(), not apply(): the process may be killed right after an
         // OAuth redirect returns, and an async write could lose the token.
@@ -104,6 +119,38 @@ class ConnectorStore(context: Context) {
                 if (accountLabel != null) putString(key(connectorId, SUFFIX_LABEL), accountLabel)
             }
             .apply()
+        refresh()
+    }
+
+    /**
+     * Replace ONLY the access token after a refresh-token grant.
+     *
+     * Deliberately separate from [saveToken]: Google's refresh response
+     * normally contains NO new refresh_token, and [saveToken] treats a
+     * null refresh token as "erase it" (correct for a fresh connect,
+     * fatal here — the first refresh would destroy the credential that
+     * made it possible). This keeps the stored refresh token, account
+     * label, verified flag and connected-at unless the provider rotated
+     * the refresh token ([rotatedRefreshToken] non-blank).
+     */
+    fun updateOAuthAccessToken(
+        connectorId: String,
+        accessToken: String,
+        expiresAtEpochMs: Long,
+        rotatedRefreshToken: String? = null,
+    ) {
+        require(accessToken.isNotBlank()) { "Access token must not be blank" }
+        check(tokenFor(connectorId) != null || refreshTokenFor(connectorId) != null) {
+            "No stored credential to refresh for $connectorId"
+        }
+        val editor = prefs.edit()
+            .putString(key(connectorId, SUFFIX_TOKEN), accessToken.trim())
+            .putLong(key(connectorId, SUFFIX_EXPIRES_AT), expiresAtEpochMs)
+            .putBoolean(key(connectorId, SUFFIX_VERIFIED), true)
+        if (!rotatedRefreshToken.isNullOrBlank()) {
+            editor.putString(key(connectorId, SUFFIX_REFRESH), rotatedRefreshToken)
+        }
+        check(editor.commit()) { "Could not save refreshed token to encrypted storage" }
         refresh()
     }
 
@@ -131,7 +178,12 @@ class ConnectorStore(context: Context) {
     // --- Transient OAuth handshake state (state nonce + PKCE verifier) ---
     // Stored encrypted alongside tokens; cleared as soon as it is consumed.
 
-    fun saveOAuthHandshake(connectorId: String, state: String, codeVerifier: String) {
+    fun saveOAuthHandshake(
+        connectorId: String,
+        state: String,
+        codeVerifier: String,
+        redirectUri: String? = null,
+    ) {
         // commit(): the user now leaves for the browser and Android may kill
         // this process; the verifier must already be on disk when the
         // redirect comes back, or the sign-in can never complete.
@@ -139,13 +191,21 @@ class ConnectorStore(context: Context) {
             .putString(key(connectorId, SUFFIX_OAUTH_STATE), state)
             .putString(key(connectorId, SUFFIX_OAUTH_VERIFIER), codeVerifier)
             .putLong(key(connectorId, SUFFIX_OAUTH_AT), System.currentTimeMillis())
+            .apply {
+                if (redirectUri.isNullOrBlank()) {
+                    remove(key(connectorId, SUFFIX_OAUTH_REDIRECT))
+                } else {
+                    putString(key(connectorId, SUFFIX_OAUTH_REDIRECT), redirectUri)
+                }
+            }
             .commit()
     }
 
-    /** Returns (state, codeVerifier) and clears them, or null if none pending. */
-    fun consumeOAuthHandshake(connectorId: String): Pair<String, String>? {
+    /** Returns the pending handshake and clears it, or null if none pending. */
+    fun consumeOAuthHandshake(connectorId: String): OAuthHandshake? {
         val state = prefs.getString(key(connectorId, SUFFIX_OAUTH_STATE), null)
         val verifier = prefs.getString(key(connectorId, SUFFIX_OAUTH_VERIFIER), null)
+        val redirectUri = prefs.getString(key(connectorId, SUFFIX_OAUTH_REDIRECT), null)
         val startedAt = prefs.getLong(key(connectorId, SUFFIX_OAUTH_AT), 0L)
         // Single-use: clear (durably) whatever the outcome, so a captured
         // redirect can never be replayed after a crash or a failed check.
@@ -153,6 +213,7 @@ class ConnectorStore(context: Context) {
             .remove(key(connectorId, SUFFIX_OAUTH_STATE))
             .remove(key(connectorId, SUFFIX_OAUTH_VERIFIER))
             .remove(key(connectorId, SUFFIX_OAUTH_AT))
+            .remove(key(connectorId, SUFFIX_OAUTH_REDIRECT))
             .commit()
         // An abandoned handshake must not stay valid forever: without an
         // expiry, anyone who later obtains a code for this client could
@@ -162,7 +223,7 @@ class ConnectorStore(context: Context) {
         return if (!fresh || state.isNullOrBlank() || verifier.isNullOrBlank()) {
             null
         } else {
-            state to verifier
+            OAuthHandshake(state, verifier, redirectUri?.takeIf { it.isNotBlank() })
         }
     }
 
@@ -176,6 +237,8 @@ class ConnectorStore(context: Context) {
                 connectedAtEpochMs = if (connected) prefs.getLong(key(def.id, SUFFIX_CONNECTED_AT), 0L) else 0L,
                 verified = connected && prefs.getBoolean(key(def.id, SUFFIX_VERIFIED), false),
                 expiresAtEpochMs = if (connected) prefs.getLong(key(def.id, SUFFIX_EXPIRES_AT), 0L) else 0L,
+                hasRefreshToken = connected &&
+                    prefs.getString(key(def.id, SUFFIX_REFRESH), null)?.isNotBlank() == true,
             )
         }
     }
@@ -199,10 +262,11 @@ class ConnectorStore(context: Context) {
         private const val SUFFIX_OAUTH_STATE = "oauth_state"
         private const val SUFFIX_OAUTH_VERIFIER = "oauth_verifier"
         private const val SUFFIX_OAUTH_AT = "oauth_started_at"
+        private const val SUFFIX_OAUTH_REDIRECT = "oauth_redirect_uri"
         private val ALL_SUFFIXES = listOf(
             SUFFIX_TOKEN, SUFFIX_REFRESH, SUFFIX_LABEL, SUFFIX_CONNECTED_AT,
             SUFFIX_VERIFIED, SUFFIX_EXPIRES_AT, SUFFIX_OAUTH_STATE, SUFFIX_OAUTH_VERIFIER,
-            SUFFIX_OAUTH_AT,
+            SUFFIX_OAUTH_AT, SUFFIX_OAUTH_REDIRECT,
         )
 
         private fun openEncryptedPrefs(context: Context): SharedPreferences =

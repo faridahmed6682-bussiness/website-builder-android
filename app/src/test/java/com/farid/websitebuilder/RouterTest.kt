@@ -868,16 +868,29 @@ class RouterFallbackTest {
     }
 
     @Test
-    fun `request-fault 400 is thrown at once, no fallback`() {
+    fun `request-fault 400 skips candidate other keys and tries next candidate`() {
         val first = geminiKey(1)
         val harness = Harness(
             mapOf(Providers.GEMINI.id to listOf(first, geminiKey(2))),
         )
         harness.transport.enqueue(400, errorJson("messages must not be empty"))
+        harness.transport.enqueue(200, sseReply("next model answer"))
 
-        val e = assertThrows(ApiException::class.java) { harness.chat() }
-        assertEquals(400, e.httpStatus)
-        assertEquals(1, harness.transport.requests.size)
+        val result = harness.chat()
+
+        // A non-model 400 is often lane/model-shaped, so the router does
+        // not abort the chain: it skips this candidate's other keys (the
+        // same model would reject identically) and tries the next model.
+        assertEquals("next model answer", result.result.content)
+        assertEquals("gemini-3.1-flash-lite", result.model)
+        assertEquals(2, result.attempts)
+        assertEquals(2, harness.transport.requests.size)
+        assertTrue(
+            harness.transport.requests[0].body.contains("gemini-3.5-flash-lite"),
+        )
+        assertTrue(
+            harness.transport.requests[1].body.contains("gemini-3.1-flash-lite"),
+        )
         assertEquals(
             NOW + MINUTE,
             harness.cooldowns.entry(first.id).cooldownUntilMs,
@@ -906,18 +919,34 @@ class RouterFallbackTest {
     }
 
     @Test
-    fun `second tool-shaped 400 gives up instead of retrying forever`() {
+    fun `second tool-shaped 400 gives up bare retry and tries next candidate`() {
         val harness = Harness(
             mapOf(Providers.GEMINI.id to listOf(geminiKey(1), geminiKey(2))),
         )
         harness.transport.enqueue(400, errorJson("tools are not supported here"))
         harness.transport.enqueue(400, errorJson("tools are still not supported"))
+        harness.transport.enqueue(200, sseReply("next model answer"))
 
-        val e = assertThrows(ApiException::class.java) {
-            harness.chat(tools = listOf(ToolDef("write_file", "write")))
-        }
-        assertEquals(400, e.httpStatus)
-        assertEquals(2, harness.transport.requests.size)
+        val result = harness.chat(tools = listOf(ToolDef("write_file", "write")))
+
+        // Exactly one bare retry on the first candidate, then the chain
+        // moves on (with tools again) instead of retrying bare forever.
+        assertEquals("next model answer", result.result.content)
+        assertEquals("gemini-3.1-flash-lite", result.model)
+        assertEquals(2, result.attempts)
+        assertEquals(3, harness.transport.requests.size)
+        assertTrue(
+            harness.transport.requests[0].body.contains("gemini-3.5-flash-lite"),
+        )
+        assertTrue(harness.transport.requests[0].body.contains("\"tools\""))
+        assertTrue(
+            harness.transport.requests[1].body.contains("gemini-3.5-flash-lite"),
+        )
+        assertFalse(harness.transport.requests[1].body.contains("\"tools\""))
+        assertTrue(
+            harness.transport.requests[2].body.contains("gemini-3.1-flash-lite"),
+        )
+        assertTrue(harness.transport.requests[2].body.contains("\"tools\""))
     }
 
     @Test
