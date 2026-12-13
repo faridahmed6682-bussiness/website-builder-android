@@ -11,6 +11,23 @@ if (hasGoogleServices) {
     apply(plugin = "com.google.gms.google-services")
 }
 
+val pinnedKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+val pinnedStorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+val pinnedKeyAlias = System.getenv("ANDROID_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+val pinnedKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+val pinnedValues = listOf(pinnedKeystorePath, pinnedStorePassword, pinnedKeyAlias, pinnedKeyPassword)
+val hasPinnedSigning = pinnedValues.all { it != null }
+require(hasPinnedSigning || pinnedValues.all { it == null }) {
+    "Partial pinned-signing env: set all of ANDROID_KEYSTORE_PATH, " +
+        "ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD, or none."
+}
+if (hasPinnedSigning) {
+    require(file(pinnedKeystorePath!!).isFile) { "ANDROID_KEYSTORE_PATH does not exist" }
+} else {
+    logger.warn("WARNING: pinned signing not configured; ephemeral debug signing, SHA-1 changes between CI runs.")
+}
+val chosenSigningConfig = if (hasPinnedSigning) "pinned" else "debug"
+
 android {
     namespace = "com.farid.websitebuilder"
     compileSdk = 34
@@ -21,19 +38,47 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "1.0.0"
+        // Bengali-first UI (default values/ strings are Bengali); library
+        // strings are only needed in English/Bengali. Strips every other
+        // AppCompat/Material/Play-services translation from resources.arsc.
+        resourceConfigurations += listOf("en", "bn")
+    }
+
+    signingConfigs {
+        if (hasPinnedSigning) {
+            create("pinned") {
+                storeFile = file(pinnedKeystorePath!!)
+                storePassword = pinnedStorePassword
+                keyAlias = pinnedKeyAlias
+                keyPassword = pinnedKeyPassword
+                storeType = "PKCS12"
+            }
+        }
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName(chosenSigningConfig)
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            // Release APK targets the owner's Galaxy A07 (arm64-v8a). This
+            // drops the armeabi-v7a/x86/x86_64 copies of native libs pulled
+            // in transitively (Conscrypt via Firestore's gRPC), which are
+            // stored uncompressed in the APK. Debug builds stay universal,
+            // so emulators still work; delete this block for a universal
+            // release APK.
+            ndk {
+                abiFilters += "arm64-v8a"
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
             // Signed with the debug key so CI can release an installable APK
             // with no secrets in the repo. Owner can swap in a release keystore later.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(chosenSigningConfig)
         }
     }
 
@@ -43,6 +88,19 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { viewBinding = true }
+
+    packaging {
+        resources {
+            // Build-time/debug metadata only; nothing at runtime reads these
+            // (no kotlin-reflect in the app, so .kotlin_module is unused).
+            excludes += setOf(
+                "/META-INF/*.version",
+                "/META-INF/*.kotlin_module",
+                "DebugProbesKt.bin",
+                "kotlin-tooling-metadata.json",
+            )
+        }
+    }
 }
 
 dependencies {
@@ -53,10 +111,12 @@ dependencies {
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("androidx.drawerlayout:drawerlayout:1.2.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
-    implementation("androidx.lifecycle:lifecycle-service:2.8.6")
+    // lifecycle-service and androidx.webkit removed: no LifecycleService and
+    // no androidx.webkit usage anywhere (WebView/CookieManager are framework
+    // android.webkit). R8 stripped them from release anyway; this also
+    // shrinks debug APKs and the dependency graph.
     implementation("androidx.work:work-runtime-ktx:2.9.1")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
-    implementation("androidx.webkit:webkit:1.12.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 

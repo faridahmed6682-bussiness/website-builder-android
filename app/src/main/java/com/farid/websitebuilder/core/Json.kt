@@ -21,13 +21,17 @@ sealed class JsonValue {
         fun contains(key: String): Boolean = entries.containsKey(key)
         val keys: Set<String> get() = entries.keys
         val size: Int get() = entries.size
+        override fun toString(): String = Json.stringify(this)
     }
 
     data class Arr(val items: List<JsonValue> = emptyList()) : JsonValue() {
         val size: Int get() = items.size
+        override fun toString(): String = Json.stringify(this)
     }
 
-    data class Str(val value: String) : JsonValue()
+    data class Str(val value: String) : JsonValue() {
+        override fun toString(): String = Json.stringify(this)
+    }
 
     /** [raw] is the exact source text, e.g. "1e3" or a 19-digit id. */
     data class Num(val raw: String) : JsonValue() {
@@ -35,9 +39,12 @@ sealed class JsonValue {
         val longValue: Long
             get() = raw.toLongOrNull() ?: doubleValue.toLong()
         val intValue: Int get() = longValue.toInt()
+        override fun toString(): String = Json.stringify(this)
     }
 
-    data class Bool(val value: Boolean) : JsonValue()
+    data class Bool(val value: Boolean) : JsonValue() {
+        override fun toString(): String = Json.stringify(this)
+    }
 
     object Null : JsonValue()
 

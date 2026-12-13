@@ -354,7 +354,7 @@ class GitHubOAuth(
         else -> "GitHub থেকে কোড পাওয়া যায়নি। আবার চেষ্টা করুন।"
     }
 
-    /** Form POST to github.com/login/* with a JSON response. Never logs the body. */
+    /** Form POST to the github.com/login endpoints, JSON response. Never logs the body. */
     private suspend fun postForm(url: String, fields: Map<String, String>): Map<String, Any?> =
         withContext(Dispatchers.IO) {
             val body = FormBody.Builder().apply {
