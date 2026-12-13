@@ -172,11 +172,11 @@ class ProjectFiles(rootDir: File) {
         val stem = if (extension.isEmpty()) name else name.removeSuffix(".$extension")
         if ((extension.isEmpty() || extension in SECRET_DATA_EXTENSIONS) &&
             SECRET_STEMS.any { word ->
-                stem == word || stem == ".$word" ||
-                    stem.endsWith("-$word") || stem.endsWith("_$word") ||
-                    stem.endsWith(".$word") ||
-                    stem.startsWith("$word-") || stem.startsWith("$word_") ||
-                    stem.startsWith("$word.")
+                stem == word || stem == ".${word}" ||
+                    stem.endsWith("-${word}") || stem.endsWith("_${word}") ||
+                    stem.endsWith(".${word}") ||
+                    stem.startsWith("${word}-") || stem.startsWith(word + "_") ||
+                    stem.startsWith("${word}.")
             }
         ) {
             return true
