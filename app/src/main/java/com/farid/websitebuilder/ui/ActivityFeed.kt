@@ -195,7 +195,7 @@ class ActivityFeedView @JvmOverloads constructor(
         progressLabel.text = when {
             steps.isEmpty() -> ""
             running -> "$done/${steps.size} শেষ — চলছে…"
-            failed > 0 -> "$done/${steps.size} শেষ, $failedটি ব্যর্থ"
+            failed > 0 -> "$done/${steps.size} শেষ, ${failed}টি ব্যর্থ"
             else -> "$done/${steps.size} শেষ"
         }
         progressBar.progress =
@@ -225,9 +225,14 @@ class ActivityFeedAdapter :
     fun submit(newSteps: List<ActivityStep>) {
         nowMs = System.currentTimeMillis()
         val old = steps
-        // Failed rows open themselves so the error is never hidden.
-        newSteps.filter { it.status == ActivityStepStatus.FAILED }
-            .forEach { expandedIds.add(it.id) }
+        // Failed rows open themselves so the error is never hidden —
+        // only on the transition, else a user-collapsed failed row
+        // would re-open on every subsequent submit.
+        val oldById = old.associateBy { it.id }
+        newSteps.filter {
+            it.status == ActivityStepStatus.FAILED &&
+                oldById[it.id]?.status != ActivityStepStatus.FAILED
+        }.forEach { expandedIds.add(it.id) }
         val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
             override fun getOldListSize(): Int = old.size
             override fun getNewListSize(): Int = newSteps.size
@@ -346,7 +351,12 @@ class ActivityFeedAdapter :
             itemView.isFocusable = itemView.isClickable
             itemView.setOnClickListener {
                 if (step.hasExpandable) {
-                    if (expanded) expandedIds.remove(step.id) else expandedIds.add(step.id)
+                    // Read live state, not the bind-time capture.
+                    if (step.id in expandedIds) {
+                        expandedIds.remove(step.id)
+                    } else {
+                        expandedIds.add(step.id)
+                    }
                     val pos = bindingAdapterPosition
                     if (pos != RecyclerView.NO_POSITION) notifyItemChanged(pos)
                 }
