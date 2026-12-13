@@ -124,7 +124,7 @@ object AvatarStore {
     private const val MIN_SIDE_PX = 48
 
     /** Flatten colour for transparent PNGs: the app surface (#0B1120). */
-    private val FLATTEN_COLOR = Color.rgb(0x0B, 0x11, 0x20)
+    private const val FLATTEN_COLOR = 0xFF0B1120.toInt()
 
     /** Import failure with a Bengali, user-showable message. */
     class AvatarImportException(messageBn: String) : Exception(messageBn)

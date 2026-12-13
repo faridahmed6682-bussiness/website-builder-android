@@ -60,6 +60,7 @@ jobs:
           code=$?
           tail -100 /tmp/gradle.log
           grep -E '^e: |error:|FAILED|What went wrong' /tmp/gradle.log | head -80 | while IFS= read -r line; do echo "::error::$line"; done
+          for f in app/build/test-results/testDebugUnitTest/*.xml; do [ -f "$f" ] && grep -o '<failure message="[^"]*"' "$f" | head -20 | while IFS= read -r line; do echo "::error::$line"; done; done
           exit $code
       - name: Build APKs
         env:
