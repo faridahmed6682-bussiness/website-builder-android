@@ -134,21 +134,49 @@ class BrowserFilesTest {
     }
 
     @Test
-    fun `value may contain equals signs tabs and spaces verbatim`() {
-        // split(limit = 7): everything after the 6th tab is the value.
-        val value = "tok=abc==\twith-tab and spaces "
-        val cookies = CookieVault.parseCookiesTxt(cookieLine(value = value))
-        assertEquals(value, cookies.single().value)
+    fun `value may contain equals signs verbatim but whitespace and semicolons are rejected`() {
+        // split(limit = 7): everything after the 6th tab is the value, and
+        // '=' inside it (common in real session tokens) is preserved.
+        val value = "tok=abc=="
+        assertEquals(value, CookieVault.parseCookiesTxt(cookieLine(value = value)).single().value)
+
+        // Whitespace / ';' / control chars in the value are refused, not
+        // preserved (audit A5): inject() concatenates name=value into a
+        // Set-Cookie string, so a value like "x; Domain=.evil.com" could
+        // smuggle its own attributes and plant a cookie on another site.
+        // Real cookies.txt exports never carry raw whitespace or ';' in a
+        // value (RFC 6265 cookie-value excludes both), so rejecting the
+        // line loses nothing legitimate and fails closed.
+        for (bad in listOf(
+            "with space",
+            "with\ttab",
+            "x;Domain=.evil.com",
+            "x; Domain=.evil.com",
+            "trailing-space ",
+            " leading-space",
+            "control\u0001char",
+        )) {
+            assertTrue(
+                "value '$bad' must be rejected",
+                CookieVault.parseCookiesTxt(cookieLine(value = bad)).isEmpty(),
+            )
+        }
     }
 
     @Test
-    fun `value is not trimmed but domain path and name are`() {
-        val line = "  .example.com  \tTRUE\t  /app  \tFALSE\t0\t  sid  \t  padded-value  "
+    fun `domain path and name are trimmed but a padded value is rejected not trimmed`() {
+        val line = "  .example.com  \tTRUE\t  /app  \tFALSE\t0\t  sid  \tpadded-value"
         val c = CookieVault.parseCookiesTxt(line).single()
         assertEquals(".example.com", c.domain)
         assertEquals("/app", c.path)
         assertEquals("sid", c.name)
-        assertEquals("  padded-value  ", c.value)
+        assertEquals("padded-value", c.value)
+
+        // The value field is never trimmed into validity: surrounding
+        // whitespace makes the whole line invalid (see A5 note above),
+        // rather than silently storing a different value than exported.
+        val padded = "  .example.com  \tTRUE\t  /app  \tFALSE\t0\t  sid  \t  padded-value  "
+        assertTrue(CookieVault.parseCookiesTxt(padded).isEmpty())
     }
 
     @Test
