@@ -399,10 +399,23 @@ object AvatarStore {
     fun initialFor(name: String?): String {
         val trimmed = name?.trim().orEmpty()
         if (trimmed.isEmpty()) return initialFor(DEFAULT_NAME_BN)
-        val iterator = BreakIterator.getCharacterInstance(Locale.forLanguageTag("bn-BD"))
-        iterator.setText(trimmed)
-        val end = iterator.next()
-        val cluster = if (end > 0) trimmed.substring(0, end) else trimmed.take(1)
+        // Manual grapheme: base code point + combining marks / ZWJ chain.
+        // BreakIterator splits Bengali vowel signs on some JDKs (CI).
+        var end = Character.charCount(trimmed.codePointAt(0))
+        while (end < trimmed.length) {
+            val cp = trimmed.codePointAt(end)
+            val type = Character.getType(cp)
+            if (type == Character.NON_SPACING_MARK.toInt() ||
+                type == Character.COMBINING_SPACING_MARK.toInt() ||
+                type == Character.ENCLOSING_MARK.toInt() || cp == 0x200D
+            ) {
+                end += Character.charCount(cp)
+                if (cp == 0x200D && end < trimmed.length) {
+                    end += Character.charCount(trimmed.codePointAt(end))
+                }
+            } else break
+        }
+        val cluster = trimmed.substring(0, end)
         return cluster.uppercase(Locale.ROOT)
     }
 
