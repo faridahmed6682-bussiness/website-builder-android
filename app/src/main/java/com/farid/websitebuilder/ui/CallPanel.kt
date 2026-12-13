@@ -44,12 +44,14 @@ import java.util.Locale
  *     callPanel = CallPanel.install(this) { startCall() }
  *
  * তারপর সব এখানেই হয়:
- *  - হেডারে (tvStatus-এর আগে) 📞 বোতাম বসে; কল না চললে ট্যাপে
- *    [onStartCall] (MainActivity.startCall — অনুমতি + সেশন সেখানেই),
- *    কল চললে ট্যাপে কল স্ক্রিন আবার খোলে।
- *  - [LiveCallService.state] inCall হলেই কল স্ক্রিন নিজে খোলে (মিনি-বার
- *    থেকেও শুরু হোক); "ছোট করুন"/Back-এ ছোট হয়, কল চলতে থাকে,
- *    নোটিফিকেশন ও পিন করা মিনি-বার তখন ভরসা। নতুন কলে আবার খোলে।
+ *  - হেডারে শুধু 📞 আইকন (activity_main.xml-এর btnCallTop; বড়
+ *    পিন-প্যানেল লুকানো থাকে); কল না চললে ট্যাপে [onStartCall]
+ *    (MainActivity.startCall — অনুমতি + সেশন সেখানেই), কল চললে
+ *    ট্যাপে কল স্ক্রিন আবার খোলে।
+ *  - [LiveCallService.state] inCall হলেই কল স্ক্রিন নিজে খোলে;
+ *    "ছোট করুন"/Back-এ ছোট হয়, কল চলতে থাকে, নোটিফিকেশন ও
+ *    📞 আইকন তখন ভরসা। কল শেষে স্ক্রিন বন্ধ হয়ে আইকনেই ফেরে।
+ *    নতুন কলে আবার খোলে।
  *  - অবস্থা (শুনছি/ভাবছে/বলছি/মিউট), টাইমার, ট্রান্সক্রিপ্ট
  *    (ACTION_CALL_STATE broadcast), মিউট, স্পিকার, ট্যাপ-টু-টক, কল শেষ।
  *  - কল শুরুতে স্পিকার নিজে চালু হয় (সহকারী-কলের স্বাভাবিক রুট;
@@ -122,7 +124,7 @@ class CallPanel private constructor(
         render(lastState)
     }
 
-    /** ছোট করা: কল চলতে থাকে, মিনি-বার + নোটিফিকেশন থাকে। */
+    /** ছোট করা: কল চলতে থাকে, 📞 আইকন + নোটিফিকেশন থাকে। */
     fun minimize() {
         if (lastState.inCall) minimizedForStartedAt = lastState.startedAtWallMs
         hideOverlay()
@@ -170,11 +172,21 @@ class CallPanel private constructor(
     }
 
     /**
-     * হেডারের ডানদিকে 📞 বোতাম: tvStatus-এর ঠিক আগে বসে, তাই
-     * activity_main.xml বদলাতে হয় না। হেডার না পেলে বোতাম ছাড়াই চলবে
-     * (মিনি-বার তো আছেই) — ক্র্যাশ নয়।
+     * হেডারের ডানদিকে 📞 আইকন: activity_main.xml-এর btnCallTop থাকলে
+     * সেটাই ব্যবহার হয় (দ্বিতীয় আইকন বসে না); না থাকলে tvStatus-এর
+     * ঠিক আগে নিজে বসিয়ে নেয়। হেডার না পেলে বোতাম ছাড়াই চলবে —
+     * ক্র্যাশ নয়। বড় পিন-প্যানেল লুকানো থাকে, এই আইকনই একমাত্র প্রবেশ।
      */
     private fun installHeaderButton() {
+        activity.findViewById<Button>(R.id.btnCallTop)?.let { existing ->
+            existing.contentDescription =
+                activity.getString(R.string.call_start)
+            existing.setOnClickListener {
+                if (LiveCallService.state.value.inCall) show() else onStartCall()
+            }
+            headerButton = existing
+            return
+        }
         val status = activity.findViewById<TextView>(R.id.tvStatus) ?: return
         val header = status.parent as? LinearLayout ?: return
         val button = Button(activity).apply {

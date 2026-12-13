@@ -1,15 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- লাইভ কল মিনি-বার: ট্যাবের উপরে পিন করা থাকে, স্ক্রলে হারায় না।
-     কল চললে ui/CallPanel-এর ফুল-স্ক্রিন কল স্ক্রিন খোলে; এই বারটি
-     ছোট করে রাখলে (minimize) কল চলার অবস্থা এখানেই দেখা যায়।
-     ID ও টাইপ (Button/TextView) MainActivity-র findViewById চুক্তি —
-     বদলানো যাবে না। 360px স্ক্রিনে মানানসই। -->
+<!-- লাইভ কল প্যানেল: ডিফল্টে লুকানো (gone) — স্ক্রিনে কোনো জায়গা নেয় না।
+     কলের একমাত্র প্রবেশ উপরের বারের 📞 আইকন (btnCallTop); ট্যাপে
+     ui/CallPanel-এর ফুল-স্ক্রিন কল স্ক্রিন খোলে, কল শেষে/ছোট করলে
+     আবার শুধু আইকনটাই থাকে (ব্যাকগ্রাউন্ড সার্ভিস + নোটিফিকেশন চলতে থাকে)।
+     এই ভিউ-ট্রি রাখা শুধু MainActivity/CallPanel-এর status/timer/
+     transcript/dot ওয়্যারিংয়ের জন্য। ID ও টাইপ (Button/TextView)
+     MainActivity-র findViewById চুক্তি — বদলানো যাবে না। -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/panelLiveCall"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:background="@color/surface_container"
     android:orientation="vertical"
+    android:visibility="gone"
     android:paddingStart="12dp"
     android:paddingEnd="12dp"
     android:paddingTop="8dp"

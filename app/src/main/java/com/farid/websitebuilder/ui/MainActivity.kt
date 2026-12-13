@@ -57,12 +57,13 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.Locale
 import java.util.UUID
 
 /**
  * মূল স্ক্রিন (S9): ড্রয়ারে সেশন, ট্যাব চ্যাট/প্রিভিউ/ফাইল/ব্রাউজার/কী/কানেক্টর,
- * ট্যাবের উপরে পিন করা লাইভ কল প্যানেল, মোড বাছাই, মাইক+পাঠান কম্পোজার।
+ * উপরের বারে শুধু 📞 কল আইকন (বড় কল প্যানেল লুকানো), মোড বাছাই, কম্পোজার।
  * বাংলা-প্রথম, 360px, ডার্ক থিম (res/values-এর থিম/রং/স্ট্রিং ব্যবহার করে)।
  *
  * ## আলগা সংযোগ (loose wiring) — অন্য স্লাইসের সঙ্গে চুক্তি
@@ -121,12 +122,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var chatAdapter: ChatAdapter
     private lateinit var sessionAdapter: SessionAdapter
 
+    /** Composer "+" ছবি/ফাইল সংযুক্তি (setupComposer-এ তৈরি)। */
+    private var attachmentPicker: AttachmentPicker? = null
+
     private val sessions = mutableListOf<UiSession>()
     private var currentSessionId: String = ""
     private var currentMode: String = MODE_CODER
     private var agentWorking = false
 
-    // লাইভ কল অবস্থা
+    // লাইভ কল অবস্থা। কল UI: উপরের বারে শুধু 📞 আইকন (btnCallTop);
+    // ট্যাপে ফুল-স্ক্রিন CallPanel খোলে, বড় পিন-প্যানেল ডিফল্টে লুকানো।
+    private var callPanel: CallPanel? = null
     private var callActive = false
     private var callMuted = false
     private var callStartedAtMs = 0L
@@ -191,6 +197,12 @@ class MainActivity : AppCompatActivity() {
         observeServiceStates()
         setupStartupServices()
         setupBackPress()
+        // 📞 আইকন (btnCallTop) + ফুল-স্ক্রিন কল স্ক্রিন। setupBackPress()-এর
+        // পরে বসাতে হয় (Back callback LIFO — কল স্ক্রিনের minimize আগে
+        // জিততে হবে)। আইকন ট্যাপে: কল না চললে startCall(), চললে কল
+        // স্ক্রিন আবার খোলে; কল শেষে স্ক্রিন বন্ধ হয়ে শুধু আইকন থাকে।
+        // ব্যাকগ্রাউন্ড সার্ভিস/নোটিফিকেশন আগের মতোই (LiveCallService)।
+        callPanel = CallPanel.install(this) { startCall() }
         restoreHostedFragments()
         // Browser tab hosted eagerly (page stays hidden): the agent's
         // browse_* tools drive its WebView through Wiring, so the
@@ -403,9 +415,20 @@ class MainActivity : AppCompatActivity() {
         emptyChat.visibility = if (chatAdapter.isEmpty) View.VISIBLE else View.GONE
     }
 
-    private fun sendUserText(raw: String) {
+    /**
+     * Send one user turn. With attachments, [attachmentPromptNote] is
+     * appended to the text the agent receives (project-relative paths
+     * of the copied files) while [attachmentDisplayNote] is the short
+     * form shown in the user's bubble. Attachment-only sends (no typed
+     * text) get a default Bengali line so the turn is never blank.
+     */
+    private fun sendUserText(
+        raw: String,
+        attachmentPromptNote: String = "",
+        attachmentDisplayNote: String = "",
+    ) {
         val text = raw.trim()
-        if (text.isEmpty()) return
+        if (text.isEmpty() && attachmentPromptNote.isEmpty()) return
         if (agentWorking) {
             // Option buttons bypass the composer's Stop state; a second
             // same-session send would overwrite the queued turn's stash
@@ -413,17 +436,20 @@ class MainActivity : AppCompatActivity() {
             toast("আগের কাজটি শেষ হলে আবার পাঠান।")
             return
         }
+        val baseText = text.ifEmpty { "এই সংযুক্ত ফাইলটা দেখুন।" }
+        val displayText = baseText + attachmentDisplayNote
+        val promptText = baseText + attachmentPromptNote
         appendItem(
             ChatItem.Message(
                 id = UUID.randomUUID().toString(),
                 role = ChatItem.Role.USER,
-                text = text,
+                text = displayText,
             )
         )
         // প্রথম বার্তা দিয়ে সেশনের নাম হয়।
         sessions.firstOrNull { it.id == currentSessionId }?.let { session ->
             if (session.title == DEFAULT_SESSION_TITLE) {
-                session.title = text.take(40)
+                session.title = baseText.take(40)
             }
             session.updatedAt = System.currentTimeMillis()
             saveSessions()
@@ -434,21 +460,21 @@ class MainActivity : AppCompatActivity() {
         // AgentWorkService শুধু job_id/chat_id নেয়, payload নেয় না — তাই
         // লেখাটা আগে core/App-এর ব্রিজে জমা রাখি (broadcast-এর delivery
         // সার্ভিস শুরুর সঙ্গে race করতে পারে, সরাসরি stash পারে না)।
-        App.stashPendingTurn(currentSessionId, text, currentMode)
+        App.stashPendingTurn(currentSessionId, promptText, currentMode)
         sendBroadcast(
             Intent(ACTION_SEND_MESSAGE)
                 .setPackage(packageName)
                 .putExtra(EXTRA_SESSION_ID, currentSessionId)
-                .putExtra(EXTRA_TEXT, text)
+                .putExtra(EXTRA_TEXT, promptText)
                 .putExtra(EXTRA_MODE, currentMode)
         )
         val sent = startAgentService(
             Intent(ACTION_AGENT_START)
                 .putExtra(EXTRA_JOB_ID, UUID.randomUUID().toString())
                 .putExtra(EXTRA_CHAT_ID, currentSessionId)
-                .putExtra(EXTRA_LABEL, text.take(60))
+                .putExtra(EXTRA_LABEL, displayText.take(60))
                 .putExtra(EXTRA_SESSION_ID, currentSessionId)
-                .putExtra(EXTRA_TEXT, text)
+                .putExtra(EXTRA_TEXT, promptText)
                 .putExtra(EXTRA_MODE, currentMode)
         )
         if (!sent) {
@@ -776,6 +802,9 @@ class MainActivity : AppCompatActivity() {
         val chatOnly = if (position == TAB_CHAT) View.VISIBLE else View.GONE
         findViewById<View>(R.id.modeScroll).visibility = chatOnly
         findViewById<View>(R.id.composerRow).visibility = chatOnly
+        // Attachment chips belong to the composer: chat tab only, and
+        // only while something is actually attached (picker decides).
+        attachmentPicker?.setChatVisible(position == TAB_CHAT)
         hostTabFragment(position)
         // A hidden preview must not keep running generated JS.
         previewFragment?.setPreviewVisible(position == TAB_PREVIEW)
@@ -991,6 +1020,18 @@ class MainActivity : AppCompatActivity() {
             etComposer.setText(draft)
             etComposer.setSelection(etComposer.text.length)
         }
+        // "+" ছবি/ফাইল: permission-free system pickers, chips above the
+        // composer (AttachmentPicker owns picking, guards and copying
+        // into this chat's project folder on send).
+        attachmentPicker = AttachmentPicker(
+            activity = this,
+            chipRow = findViewById(R.id.attachmentRow),
+            chipScroll = findViewById(R.id.attachmentScroll),
+            onToast = { toast(it) },
+        )
+        findViewById<Button>(R.id.btnAttach).setOnClickListener {
+            attachmentPicker?.showChooser()
+        }
         btnSend.setOnClickListener {
             if (agentWorking) {
                 startAgentService(
@@ -1000,9 +1041,25 @@ class MainActivity : AppCompatActivity() {
                 tvStatus.text = "থামানো হয়েছে"
             } else {
                 val text = etComposer.text.toString()
-                if (text.isBlank()) return@setOnClickListener
-                etComposer.text.clear()
-                sendUserText(text)
+                val picker = attachmentPicker
+                if (picker == null || !picker.hasPending) {
+                    if (text.isBlank()) return@setOnClickListener
+                    etComposer.text.clear()
+                    sendUserText(text)
+                } else {
+                    // Copy attachments into this chat's project folder
+                    // first (async); composer text/chips are only
+                    // cleared once the copy succeeds, so a failure
+                    // loses nothing and the user can retry.
+                    picker.prepareForSend(
+                        projectRoot = currentProjectPath()?.let { File(it) },
+                        onReady = { promptNote, displayNote, _ ->
+                            etComposer.text.clear()
+                            sendUserText(text, promptNote, displayNote)
+                        },
+                        onError = { toast(it) },
+                    )
+                }
             }
         }
         findViewById<Button>(R.id.btnMic).setOnClickListener { startVoiceInput() }
@@ -1092,8 +1149,10 @@ class MainActivity : AppCompatActivity() {
         )
         if (!started) {
             // Do not paint a fake in-call panel (timer/mute/PTT) when
-            // the service never started.
+            // the service never started. প্যানেল লুকানো থাকে বলে
+            // ব্যর্থতাটা toast-এ জানাতে হয়, নইলে আইকন ট্যাপে নীরব থাকে।
             setCallStatus("কল সার্ভিস চালু করা গেল না")
+            toast("কল সার্ভিস চালু করা গেল না")
             return
         }
         callActive = true
@@ -1148,6 +1207,8 @@ class MainActivity : AppCompatActivity() {
                 timerHandler.removeCallbacks(timerTick)
                 paintCallPanel()
                 setCallStatus(getString(R.string.call_failed))
+                // প্যানেল লুকানো — ব্যর্থতা toast-এ না জানালে দেখাই যাবে না।
+                toast(getString(R.string.call_failed))
             }
             "ended" -> {
                 callActive = false

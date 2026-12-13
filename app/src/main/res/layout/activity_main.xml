@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- মূল স্ক্রিন (360px, ডার্ক, বাংলা-প্রথম):
-     উপরে বার → পিন করা লাইভ কল প্যানেল → ট্যাব (চ্যাট/প্রিভিউ/ফাইল/ব্রাউজার/কী/কানেক্টর)
+     উপরে বার (ডানদিকে শুধু 📞 কল আইকন; ট্যাপে ফুল-স্ক্রিন কল স্ক্রিন
+     ui/CallPanel খোলে) → ট্যাব (চ্যাট/প্রিভিউ/ফাইল/ব্রাউজার/কী/কানেক্টর)
      → পেজ → মোড বাছাই → কম্পোজার (মাইক + লেখা + পাঠান)।
+     বড় লাইভ কল প্যানেল ডিফল্টে লুকানো (gone) — জায়গা নেয় না।
      বামে ড্রয়ারে সেশন তালিকা। -->
 <androidx.drawerlayout.widget.DrawerLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
@@ -56,12 +58,33 @@
                 android:maxLines="1"
                 android:textColor="@color/text_secondary"
                 android:textSize="11sp" />
+
+            <!-- লাইভ কলের একমাত্র প্রবেশ: শুধু আইকন, কোনো বড় বোতাম/প্যানেল নয়।
+                 ট্যাপে কল শুরু + কল স্ক্রিন (ui/CallPanel) খোলে; কল চললে
+                 ট্যাপে চলমান কল স্ক্রিন আবার খোলে। কল চলার সময়
+                 contentDescription বদলে call_open_panel হয় (CallPanel)। -->
+            <Button
+                android:id="@+id/btnCallTop"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:background="?android:attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/call_start"
+                android:minWidth="0dp"
+                android:text="📞"
+                android:textColor="@color/text_primary"
+                android:textSize="18sp" />
         </LinearLayout>
 
-        <!-- লাইভ কল: ট্যাবের উপরে পিন করা, সব ট্যাবেই দেখা যায় -->
+        <!-- লাইভ কল প্যানেল: ডিফল্টে লুকানো, স্ক্রিনে জায়গা নেয় না।
+             ভিউ-ট্রি রাখা আছে শুধু MainActivity/CallPanel-এর
+             status/timer/transcript/dot ওয়্যারিংয়ের জন্য; কল UI হলো
+             উপরের 📞 আইকন → ফুল-স্ক্রিন CallPanel। -->
         <include
             android:id="@+id/liveCallPanel"
-            layout="@layout/panel_live_call" />
+            layout="@layout/panel_live_call"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:visibility="gone" />
 
         <com.google.android.material.tabs.TabLayout
             android:id="@+id/tabLayout"
@@ -279,7 +302,25 @@
             </LinearLayout>
         </HorizontalScrollView>
 
-        <!-- কম্পোজার: মাইক + লেখা + পাঠান (শুধু চ্যাট ট্যাবে) -->
+        <!-- সংযুক্ত ছবি/ফাইলের চিপ (কম্পোজারের উপরে, শুধু কিছু যোগ করলে) -->
+        <HorizontalScrollView
+            android:id="@+id/attachmentScroll"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:paddingTop="6dp"
+            android:scrollbars="none"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:id="@+id/attachmentRow"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal" />
+        </HorizontalScrollView>
+
+        <!-- কম্পোজার: + (ছবি/ফাইল) + মাইক + লেখা + পাঠান (শুধু চ্যাট ট্যাবে) -->
         <LinearLayout
             android:id="@+id/composerRow"
             android:layout_width="match_parent"
@@ -292,9 +333,19 @@
             android:paddingBottom="10dp">
 
             <Button
-                android:id="@+id/btnMic"
-                android:layout_width="52dp"
+                android:id="@+id/btnAttach"
+                android:layout_width="48dp"
                 android:layout_height="52dp"
+                android:contentDescription="ছবি বা ফাইল যোগ করুন"
+                android:minWidth="0dp"
+                android:text="＋"
+                android:textSize="20sp" />
+
+            <Button
+                android:id="@+id/btnMic"
+                android:layout_width="48dp"
+                android:layout_height="52dp"
+                android:layout_marginStart="4dp"
                 android:contentDescription="বলে লিখুন"
                 android:minWidth="0dp"
                 android:text="🎤"

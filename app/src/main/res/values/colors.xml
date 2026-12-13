@@ -1,66 +1,94 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Dark-first palette, matching the website: near-black navy background,
-     slate text, indigo accent, emerald = live/ok, rose = error/listening,
-     amber = waking/waiting. -->
+<!-- Light palette (default). Dark twin lives in values-night/colors.xml with
+     the exact same names. Brand: indigo + teal on indigo-tinted neutrals.
+     Every text/background pairing used by layouts meets WCAG AA (>= 4.5:1);
+     outline meets >= 3:1 for UI boundaries. -->
 <resources>
 
-    <!-- Brand / accent -->
-    <color name="primary">#818CF8</color>
-    <color name="on_primary">#1E1B4B</color>
-    <color name="primary_container">#312E81</color>
-    <color name="on_primary_container">#E0E7FF</color>
-    <color name="secondary">#94A3B8</color>
-    <color name="on_secondary">#0F172A</color>
-    <color name="secondary_container">#1E293B</color>
-    <color name="on_secondary_container">#E2E8F0</color>
-    <color name="tertiary">#34D399</color>
-    <color name="on_tertiary">#022C22</color>
-    <color name="tertiary_container">#064E3B</color>
-    <color name="on_tertiary_container">#D1FAE5</color>
-
-    <!-- Surfaces -->
-    <color name="background">#020617</color>
-    <color name="on_background">#E2E8F0</color>
-    <color name="surface">#0B1120</color>
-    <color name="on_surface">#E2E8F0</color>
-    <color name="surface_variant">#1E293B</color>
-    <color name="on_surface_variant">#94A3B8</color>
-    <color name="surface_container">#0F172A</color>
-    <color name="surface_container_high">#1E293B</color>
-    <color name="surface_container_highest">#334155</color>
-    <color name="outline">#475569</color>
-    <color name="outline_variant">#334155</color>
-
-    <!-- Status -->
-    <color name="error">#FB7185</color>
-    <color name="on_error">#4C0519</color>
-    <color name="error_container">#881337</color>
-    <color name="on_error_container">#FFE4E6</color>
-    <color name="success">#34D399</color>
-    <color name="warning">#FBBF24</color>
-    <color name="info">#38BDF8</color>
-
-    <!-- Chat bubbles -->
-    <color name="bubble_user">#312E81</color>
-    <color name="bubble_user_text">#EEF2FF</color>
-    <color name="bubble_assistant">#0F172A</color>
-    <color name="bubble_assistant_text">#E2E8F0</color>
-    <color name="bubble_error">#4C0519</color>
-    <color name="bubble_error_text">#FFE4E6</color>
-
-    <!-- Launcher icon -->
-    <color name="ic_launcher_background">#020617</color>
-    <color name="ic_launcher_foreground">#E0E7FF</color>
-    <color name="ic_launcher_accent">#818CF8</color>
-
-    <!-- Misc -->
+    <!-- Brand: indigo primary, teal secondary, emerald tertiary (live/ok) -->
+    <color name="primary">#4338CA</color>
+    <color name="on_primary">#FFFFFF</color>
+    <color name="primary_container">#E0E7FF</color>
+    <color name="on_primary_container">#312E81</color>
+    <color name="primary_fixed">#E0E7FF</color>
+    <color name="primary_fixed_dim">#C7D2FE</color>
+    <color name="on_primary_fixed">#1E1B4B</color>
+    <color name="on_primary_fixed_variant">#3730A3</color>
+    <color name="secondary">#0C6B62</color>
+    <color name="on_secondary">#FFFFFF</color>
+    <color name="secondary_container">#CCFBF1</color>
+    <color name="on_secondary_container">#134E4A</color>
+    <color name="secondary_fixed">#CCFBF1</color>
+    <color name="secondary_fixed_dim">#99F6E4</color>
+    <color name="on_secondary_fixed">#042F2E</color>
+    <color name="on_secondary_fixed_variant">#115E59</color>
+    <color name="tertiary">#046C4E</color>
+    <color name="on_tertiary">#FFFFFF</color>
+    <color name="tertiary_container">#D1FAE5</color>
+    <color name="on_tertiary_container">#064E3B</color>
+    <color name="tertiary_fixed">#D1FAE5</color>
+    <color name="tertiary_fixed_dim">#A7F3D0</color>
+    <color name="on_tertiary_fixed">#022C22</color>
+    <color name="on_tertiary_fixed_variant">#065F46</color>
+    <!-- Surfaces: indigo-tinted neutrals, one step per container level -->
+    <color name="background">#F7F8FC</color>
+    <color name="on_background">#0F172A</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="on_surface">#0F172A</color>
+    <color name="surface_dim">#E8EBF4</color>
+    <color name="surface_bright">#FFFFFF</color>
+    <color name="surface_container_lowest">#FFFFFF</color>
+    <color name="surface_container_low">#F2F4FA</color>
+    <color name="surface_container">#ECEFF7</color>
+    <color name="surface_container_high">#E2E7F2</color>
+    <color name="surface_container_highest">#D8DEEC</color>
+    <color name="surface_variant">#E2E7F2</color>
+    <color name="on_surface_variant">#475569</color>
+    <color name="surface_tint">#4338CA</color>
+    <color name="inverse_surface">#1B2942</color>
+    <color name="inverse_on_surface">#EEF2FF</color>
+    <color name="inverse_primary">#A5B4FC</color>
+    <color name="outline">#64748B</color>
+    <color name="outline_variant">#C3CADB</color>
+    <!-- Status: text-safe in both modes (warning darkened in light for AA on cards) -->
+    <color name="error">#BE123C</color>
+    <color name="on_error">#FFFFFF</color>
+    <color name="error_container">#FFE4E6</color>
+    <color name="on_error_container">#881337</color>
+    <color name="success">#046C4E</color>
+    <color name="on_success">#FFFFFF</color>
+    <color name="success_container">#D1FAE5</color>
+    <color name="on_success_container">#064E3B</color>
+    <color name="warning">#92400E</color>
+    <color name="on_warning">#FFFFFF</color>
+    <color name="warning_container">#FEF3C7</color>
+    <color name="on_warning_container">#78350F</color>
+    <color name="info">#0369A1</color>
+    <color name="on_info">#FFFFFF</color>
+    <color name="info_container">#E0F2FE</color>
+    <color name="on_info_container">#0C4A6E</color>
+    <!-- Chat bubbles + call panel (panel itself uses surface_container) -->
+    <color name="bubble_user">#4338CA</color>
+    <color name="bubble_user_text">#FFFFFF</color>
+    <color name="bubble_assistant">#FFFFFF</color>
+    <color name="bubble_assistant_text">#0F172A</color>
+    <color name="bubble_error">#FFE4E6</color>
+    <color name="bubble_error_text">#881337</color>
+    <color name="call_panel">#ECEFF7</color>
+    <color name="on_call_panel">#0F172A</color>
+    <!-- Text + misc -->
+    <color name="text_primary">#0F172A</color>
+    <color name="text_secondary">#475569</color>
+    <color name="text_hint">#52637A</color>
+    <color name="divider">#DDE3EF</color>
+    <color name="scrim">#660F172A</color>
+    <color name="ripple">#1F4338CA</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
     <color name="transparent">#00000000</color>
-    <color name="scrim">#B3020617</color>
-    <color name="divider">#1E293B</color>
-    <color name="text_primary">#E2E8F0</color>
-    <color name="text_secondary">#94A3B8</color>
-    <color name="text_hint">#64748B</color>
+    <!-- Launcher icon: identical in both modes (icon must not flip at night) -->
+    <color name="ic_launcher_background">#0B1120</color>
+    <color name="ic_launcher_foreground">#E0E7FF</color>
+    <color name="ic_launcher_accent">#818CF8</color>
 
 </resources>
