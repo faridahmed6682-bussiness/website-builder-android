@@ -22,7 +22,13 @@ jobs:
         with:
           gradle-version: '8.11.1'
       - name: Unit tests
-        run: gradle :app:testDebugUnitTest --stacktrace
+        run: |
+          set +e
+          gradle :app:testDebugUnitTest --stacktrace > /tmp/gradle.log 2>&1
+          code=$?
+          tail -100 /tmp/gradle.log
+          grep -E '^e: |error:|FAILED|What went wrong' -A3 /tmp/gradle.log | head -60 | while IFS= read -r line; do echo "::error::$line"; done
+          exit $code
       - name: Build APKs
         run: gradle :app:assembleDebug :app:assembleRelease --stacktrace
       - name: Collect APKs
