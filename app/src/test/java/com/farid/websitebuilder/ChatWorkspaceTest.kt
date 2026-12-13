@@ -78,8 +78,18 @@ class ChatWorkspaceTest {
         // Fresh instance over the same folders = app/process restart.
         val reopened = store()
         assertEquals(b, reopened.activeSessionId())
-        assertEquals("<h1>A</h1>", reopened.ensureWorkspace(a).files.read("index.html")
-            .lineSequence().drop(1).first())
+        // ProjectFiles.read returns a header line, then "<n>\t<text>"
+        // per line (model-facing paging format) — not the raw file.
+        assertEquals(
+            "1\t<h1>A</h1>",
+            reopened.ensureWorkspace(a).files.read("index.html")
+                .lineSequence().drop(1).first(),
+        )
+        assertEquals(
+            "1\t<h1>B</h1>",
+            reopened.ensureWorkspace(b).files.read("index.html")
+                .lineSequence().drop(1).first(),
+        )
         assertEquals("draft A", reopened.uiState(a).draft)
         assertEquals(AgentMode.IMAGE, reopened.uiState(a).mode)
         assertEquals(7, reopened.uiState(a).scrollIndex)

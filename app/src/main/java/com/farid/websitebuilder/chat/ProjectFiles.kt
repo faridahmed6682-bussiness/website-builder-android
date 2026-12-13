@@ -566,11 +566,20 @@ class ProjectFiles(rootDir: File) {
 
         private val DRIVE_PATTERN = Regex("^[A-Za-z]:")
 
-        /** `filesDir/projects/<projectId>/`; id is sanitised to one segment. */
-        fun forProject(context: Context, projectId: String): ProjectFiles {
-            val safe = projectId.replace(Regex("[^A-Za-z0-9._-]"), "_")
-                .trim('.', '_').ifEmpty { "default" }
-            return ProjectFiles(File(context.filesDir, "projects/$safe"))
-        }
+        /**
+         * The project folder for one chat, via its [ChatWorkspace]:
+         * `filesDir/projects/<stem>/` where the stem is
+         * [ChatWorkspaceStore.stemFor] (verbatim for UUID /
+         * `local-<uuid>` ids, hashed otherwise). The old lossy
+         * sanitisation mapped distinct ids (`a/b`, `a_b`) onto ONE
+         * folder, so two chats could share/overwrite a project;
+         * routing through ensureWorkspace also adopts a pre-workspace
+         * folder at the old sanitised path (claimed once) and refuses
+         * a folder whose marker names another chat.
+         */
+        fun forProject(context: Context, projectId: String): ProjectFiles =
+            ChatWorkspaceStore(context)
+                .ensureWorkspace(projectId.ifBlank { "default" })
+                .files
     }
 }

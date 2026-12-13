@@ -531,8 +531,9 @@ object Wiring {
                 }
             }
         }
-        val safeSession = sessionId.replace(Regex("[^A-Za-z0-9._-]"), "_")
-            .trim('.', '_').ifEmpty { "default" }
+        // Collision-free stem (a/b vs a_b must not share staging).
+        val safeSession =
+            ChatWorkspaceStore.stemFor(sessionId.ifBlank { "default" })
         val stagingRoot = File(
             context.filesDir,
             "staging/$safeSession/${UUID.randomUUID()}",

@@ -30,6 +30,9 @@ import com.farid.websitebuilder.net.TaskClass
 import com.farid.websitebuilder.ui.MainActivity
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -67,6 +70,12 @@ import org.json.JSONObject
 class App : Application() {
 
     private val sessionStore by lazy { SessionStore(this) }
+
+    /** Per-chat workspace state (draft/checkpoint/activity/memory). */
+    private val workspaceStore by lazy { ChatWorkspaceStore(this) }
+
+    /** Per-chat Firestore sync; no-ops signed-out / unconfigured. */
+    private val chatSync by lazy { ChatSync(this, sessionStore) }
     private val keyStore by lazy { KeyStore(this) }
     private val keyPool by lazy { KeyPool(this, keyStore) }
 
@@ -83,6 +92,18 @@ class App : Application() {
         createNotificationChannels()
         wireBridges()
         registerWiringReceiver()
+        // Per-chat restore, once per process before any turn can start:
+        // stale `running` checkpoints/activity land as interrupted and
+        // stale Session.isRunning resets. Small local files only.
+        runCatching { workspaceStore.restoreOnLaunch(sessionStore) }
+        // Cloud restore for an already-signed-in user (new device /
+        // reinstall); signed-out this returns Unavailable at once.
+        // A fresh sign-in later still needs a restoreAll() call from
+        // the sign-in path (MainActivity/auth) — markDirty after turns
+        // covers pushes either way.
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching { chatSync.restoreAll() }
+        }
     }
 
     // ---------------------------------------------------------------- wiring
@@ -212,10 +233,15 @@ class App : Application() {
         } catch (e: CancellationException) {
             broadcastAgentEvent(sessionId, type = "status", text = "থামানো হয়েছে")
             broadcastAgentEvent(sessionId, type = "done")
+            // Partial turn is persisted locally; sync it too.
+            runCatching { chatSync.markDirty(sessionId) }
             broadcastSessionsChanged()
             throw e
         }
 
+        // Turn persisted into SessionStore: schedule this chat's
+        // debounced Firestore sync (no-op signed-out).
+        runCatching { chatSync.markDirty(sessionId) }
         broadcastSessionsChanged()
         val question = result.pendingQuestion
         return when {
@@ -311,6 +337,7 @@ class App : Application() {
                 )
             }
         }
+        runCatching { chatSync.markDirty(sessionId) }
         broadcastSessionsChanged()
         // The assistant bubble itself is broadcast from onReply, so the
         // chat shows exactly what was spoken back, once.
