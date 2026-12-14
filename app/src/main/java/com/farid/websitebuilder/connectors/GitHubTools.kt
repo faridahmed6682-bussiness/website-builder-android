@@ -21,16 +21,34 @@ import kotlinx.coroutines.delay
  * The token itself is read by the clients at call time and never
  * appears in results, errors or logs.
  *
- * Confirmation flags (pass-2 audit H1/H2): writes to a repo's default
- * branch, executable CI config writes, and issue/comment/PR creation on
- * repos not owned by the connected login are refused unless the tool
- * args carry `confirm_default_branch` / `confirm_executable_config` /
- * `confirm_non_owned_repo` = true. IMPORTANT for the chat layer that
- * owns the confirmation gate: these flags must be injected by the app
- * AFTER the user confirms in the UI, and any model-supplied value must
- * be stripped before dispatch — a flag the model can set itself is not
- * a confirmation. The schemas in chat/ToolDefs.kt deliberately do not
- * advertise them.
+ * Confirmation flags (pass-2 audit H1/H2, pass-3 H1): writes to a
+ * repo's default branch, code-execution config writes, and
+ * issue/comment/PR creation on repos not owned by the connected login
+ * are refused unless the tool args carry the matching flag
+ * ([GitHubConfirmationFlags.DEFAULT_BRANCH] /
+ * [GitHubConfirmationFlags.EXECUTABLE_CONFIG] /
+ * [GitHubConfirmationFlags.NON_OWNED_REPO]) = true. The three flags
+ * are INDEPENDENT by design — this executor checks each risk
+ * separately, so the chat layer can grant exactly one.
+ *
+ * CONTRACT for the chat layer that owns the confirmation gate
+ * (pass-3 H1; the card/detail rendering lives there, not here):
+ *  - Strip every model-supplied `confirm_*` value before dispatch; a
+ *    flag the model can set itself is not a confirmation. The schemas
+ *    in chat/ToolDefs.kt deliberately do not advertise them.
+ *  - Inject ONLY the flag(s) for the risk(s) the card actually named
+ *    to the user. One generic approval must NOT grant all three: a
+ *    default-branch approval does not confirm executable config or a
+ *    non-owned repo, and vice versa.
+ *  - Build the card from the actual payload per tool, in Bengali:
+ *    push → every file path (flag the [executableConfigPathsIn] ones,
+ *    with content size/preview), write → path + branch resolved
+ *    explicitly ("default branch" when `branch` is omitted) + content
+ *    preview, issue/comment/PR → body preview + target number/base,
+ *    create-branch → new/from names, create-repo → name/description.
+ *    A card that does not disclose which risk applies is a blind
+ *    confirmation, however the flags are injected.
+ *  - No confirmer / background / timeout / dismissal = deny.
  *
  * [isAvailable] gates advertising: the engine only offers github_* tools
  * while GitHub is connected and unexpired (or expired-but-refreshable,
@@ -55,12 +73,10 @@ class GitHubToolExecutor(
             status.connected && (!status.expired || status.expiredButRefreshable)
         }.getOrDefault(false)
 
-    // Client-side dedupe for create-style calls (M7): an ambiguous
-    // failure retried by the model within the TTL returns the first
-    // result instead of creating a duplicate issue/comment/repo/PR.
-    private val recentCreates = mutableMapOf<String, Pair<Long, String>>()
-    private var lastMutationAtMs = 0L
-    private var cachedLogin: String? = null
+    // Dedupe/pacing/login state is process-wide (see companion +
+    // GitHubCreateDedupe below): a new executor is built per turn, so
+    // per-instance state died exactly when the cross-turn retry it
+    // exists for arrived (pass-3 M7).
 
     override suspend fun execute(toolName: String, args: JsonValue.Obj): String {
         if (!isAvailable) {
@@ -92,64 +108,112 @@ class GitHubToolExecutor(
         }
         // Scan EVERY model-supplied string that could reach GitHub —
         // repo name/description, branch/head/base/ref, labels, paths —
-        // not just bodies (H4).
-        for (value in collectStrings(args)) {
-            requireNoSecretMaterial(value, "a tool argument")
+        // not just bodies (H4). Redact the refusal like any other
+        // fence message (pass-3 L5).
+        try {
+            for (value in collectStrings(args)) {
+                requireNoSecretMaterial(value, "a tool argument")
+            }
+        } catch (e: IllegalArgumentException) {
+            throw IllegalArgumentException(
+                redactSecrets(e.message ?: "Invalid GitHub tool argument"),
+            )
         }
 
+        if (toolName in MUTATING_TOOLS) paceMutations()
+
+        // Dedupe key includes the connected account: the same create
+        // under a different login is a different create (pass-3 M7).
         val dedupeKey = if (toolName in DEDUPED_TOOLS) {
-            toolName + "|" + collectStrings(args).joinToString("|")
+            val account = store.status(Connectors.GITHUB.id).accountLabel
+                ?: "unknown-account"
+            account + "|" + toolName + "|" +
+                collectStrings(args)
+                    .joinToString("|") { "${it.length}:${it}" }
         } else {
             null
         }
         if (dedupeKey != null) {
-            synchronized(recentCreates) {
-                val hit = recentCreates[dedupeKey]
-                if (hit != null &&
-                    System.currentTimeMillis() - hit.first < DEDUPE_TTL_MS
-                ) {
-                    return hit.second +
-                        "\n[identical create already done moments ago; " +
-                        "not repeated]"
-                }
+            when (val claim = GitHubCreateDedupe.claim(
+                dedupeKey,
+                System.currentTimeMillis(),
+            )) {
+                is GitHubCreateDedupe.Claim.Cached -> return claim.text
+                GitHubCreateDedupe.Claim.InFlight -> return
+                    "[identical create is already in progress; " +
+                        "not repeated. Check the result of the first " +
+                        "call before retrying.]"
+                GitHubCreateDedupe.Claim.Started -> Unit
             }
         }
-        if (toolName in MUTATING_TOOLS) paceMutations()
 
         val result = try {
             dispatch(toolName, args)
         } catch (e: CancellationException) {
+            // The create may have landed before cancellation: mark it
+            // ambiguous so a retry verifies instead of duplicating.
+            dedupeKey?.let {
+                GitHubCreateDedupe.finishAmbiguous(
+                    it,
+                    System.currentTimeMillis(),
+                )
+            }
             throw e
         } catch (e: GitHubException) {
+            if (dedupeKey != null) {
+                // Network/5xx: the create may have succeeded
+                // server-side. Cache the ambiguity, not a success
+                // claim, so the retry verifies first (pass-3 M7).
+                if (e.statusCode == 0 || e.statusCode >= 500) {
+                    GitHubCreateDedupe.finishAmbiguous(
+                        dedupeKey,
+                        System.currentTimeMillis(),
+                    )
+                } else {
+                    GitHubCreateDedupe.abandon(dedupeKey)
+                }
+            }
             throw IllegalStateException(mapGitHubError(e))
         } catch (e: IllegalArgumentException) {
+            dedupeKey?.let { GitHubCreateDedupe.abandon(it) }
             // Fence/validation messages echo model-supplied paths/names;
             // redact before they reach history (M8).
             throw IllegalArgumentException(
                 redactSecrets(e.message ?: "Invalid GitHub tool argument"),
             )
+        } catch (e: Exception) {
+            // Never propagate a raw exception (its message may echo
+            // model/server text) into history (pass-3 L5).
+            dedupeKey?.let {
+                GitHubCreateDedupe.finishAmbiguous(
+                    it,
+                    System.currentTimeMillis(),
+                )
+            }
+            throw IllegalStateException(
+                "GitHub tool failed: " +
+                    redactSecrets(e.message ?: e.javaClass.simpleName)
+                        .take(300),
+            )
         }
         val redacted = redactSecrets(result)
         if (dedupeKey != null) {
-            synchronized(recentCreates) {
-                recentCreates[dedupeKey] =
-                    System.currentTimeMillis() to redacted
-                // Keep the cache tiny.
-                if (recentCreates.size > 32) {
-                    val oldest = recentCreates.minByOrNull { it.value.first }?.key
-                    if (oldest != null) recentCreates.remove(oldest)
-                }
-            }
+            GitHubCreateDedupe.finish(
+                dedupeKey,
+                redacted,
+                System.currentTimeMillis(),
+            )
         }
         return redacted
     }
 
     /** Space mutating calls out against secondary rate limits (M7). */
     private suspend fun paceMutations() {
-        val now = System.currentTimeMillis()
-        val wait = lastMutationAtMs + MUTATION_SPACING_MS - now
+        val wait = GitHubMutationPacing.reserve(
+            System.currentTimeMillis(),
+            MUTATION_SPACING_MS,
+        )
         if (wait > 0) delay(wait)
-        lastMutationAtMs = System.currentTimeMillis()
     }
 
     /** Actionable, redacted error text per status class (M7/M8). */
@@ -205,11 +269,20 @@ class GitHubToolExecutor(
         args: JsonValue.Obj,
         what: String,
     ) {
-        if (args.optBoolean("confirm_non_owned_repo")) return
-        val login = cachedLogin
-            ?: store.status(Connectors.GITHUB.id).accountLabel
+        if (args.optBoolean(GitHubConfirmationFlags.NON_OWNED_REPO)) return
+        val accountLabel = store.status(Connectors.GITHUB.id).accountLabel
+        // Process-wide cache, keyed by account label so a reconnect
+        // as a different login never reuses the old one (pass-3 M7).
+        val login = synchronized(loginCacheLock) {
+            cachedLogin?.takeIf { cachedLoginAccount == accountLabel }
+        } ?: accountLabel
             ?: runCatching { client.me().login }.getOrNull()
-        cachedLogin = login
+        if (login != null) {
+            synchronized(loginCacheLock) {
+                cachedLogin = login
+                cachedLoginAccount = accountLabel
+            }
+        }
         require(login != null && login.equals(owner, ignoreCase = true)) {
             "Refused: $what on $owner's repo needs explicit user " +
                 "confirmation (confirm_non_owned_repo), because the " +
@@ -218,8 +291,16 @@ class GitHubToolExecutor(
         }
     }
 
-    private fun moreNote(hasNext: Boolean, page: Int): String =
-        if (hasNext) "\n[more available: request page ${page + 1}]" else ""
+    private fun moreNote(
+        hasNext: Boolean,
+        page: Int,
+        nextPage: Int? = null,
+    ): String =
+        if (hasNext) {
+            "\n[more available: request page ${nextPage ?: page + 1}]"
+        } else {
+            ""
+        }
 
     private suspend fun dispatch(toolName: String, args: JsonValue.Obj): String =
         when (toolName) {
@@ -230,7 +311,8 @@ class GitHubToolExecutor(
                     perPage = args.optInt("per_page", 50),
                 )
                 if (result.items.isEmpty()) {
-                    "No repositories accessible to the connected GitHub account."
+                    "No repositories accessible to the connected GitHub account." +
+                        moreNote(result.hasNext, page, result.nextPage)
                 } else {
                     // Descriptions are attacker-controlled text (M5).
                     fenceUntrusted(
@@ -248,7 +330,7 @@ class GitHubToolExecutor(
                                 repo.htmlUrl?.let { append(" ").append(it) }
                             }
                         },
-                    ) + moreNote(result.hasNext, page)
+                    ) + moreNote(result.hasNext, page, result.nextPage)
                 }
             }
 
@@ -261,9 +343,11 @@ class GitHubToolExecutor(
                     description = description,
                     autoInit = true,
                 )
-                "Created private repo ${repo.fullName} " +
-                    "(default branch ${repo.defaultBranch})" +
-                    (repo.htmlUrl?.let { " $it" } ?: "") +
+                // Server echoes are untrusted text (pass-3 M6):
+                // one-line/redact them outside any fence.
+                "Created private repo ${oneLineGitHubText(repo.fullName, 120)} " +
+                    "(default branch ${oneLineGitHubText(repo.defaultBranch, 100)})" +
+                    (repo.htmlUrl?.let { " ${oneLineGitHubText(it, 300)}" } ?: "") +
                     ". It stays private until the user makes it public on GitHub."
             }
 
@@ -276,13 +360,22 @@ class GitHubToolExecutor(
                     owner, repo, path, ref = args.optStringOrNull("ref"),
                 )
                 val text = file.contentText
+                // The header path is server-supplied and git allows
+                // newlines in filenames: one-line it so it cannot
+                // inject lines above the fence (pass-3 M6).
+                val safeHeader = oneLineGitHubText(
+                    "$owner/$repo/${file.path}",
+                    300,
+                )
                 if (text == null) {
-                    "File ${file.path} (${file.sizeBytes} bytes) is " +
+                    "File $safeHeader (${file.sizeBytes} bytes) is " +
                         "binary or too large to return as text." +
-                        (file.htmlUrl?.let { " View: $it" } ?: "")
+                        (file.htmlUrl?.let {
+                            " View: ${oneLineGitHubText(it, 300)}"
+                        } ?: "")
                 } else {
-                    "# $owner/$repo/${file.path} (${file.sizeBytes} bytes)\n" +
-                        fenceUntrusted("$owner/$repo/${file.path}", text)
+                    "# $safeHeader (${file.sizeBytes} bytes)\n" +
+                        fenceUntrusted(safeHeader, text)
                 }
             }
 
@@ -309,15 +402,18 @@ class GitHubToolExecutor(
                     message = args.requireString("message"),
                     branch = branch,
                     confirmDefaultBranch =
-                        args.optBoolean("confirm_default_branch"),
+                        args.optBoolean(GitHubConfirmationFlags.DEFAULT_BRANCH),
                     confirmExecutableConfig =
-                        args.optBoolean("confirm_executable_config"),
+                        args.optBoolean(GitHubConfirmationFlags.EXECUTABLE_CONFIG),
                 )
-                "Wrote ${written.path} in $owner/$repo" +
-                    (branch?.let { " on branch $it" }
+                "Wrote ${oneLineGitHubText(written.path, 300)} " +
+                    "in ${oneLineGitHubText("$owner/$repo", 200)}" +
+                    (branch?.let { " on branch ${oneLineGitHubText(it, 200)}" }
                         ?: " on the default branch (user-confirmed)") +
                     (written.commitSha?.let { " (commit ${it.take(12)})" } ?: "") +
-                    (written.htmlUrl?.let { " $it" } ?: "")
+                    (written.htmlUrl?.let {
+                        " ${oneLineGitHubText(it, 300)}"
+                    } ?: "")
             }
 
             ToolDefs.GITHUB_CREATE_BRANCH -> {
@@ -376,9 +472,9 @@ class GitHubToolExecutor(
                     files = files,
                     message = message,
                     confirmDefaultBranch =
-                        args.optBoolean("confirm_default_branch"),
+                        args.optBoolean(GitHubConfirmationFlags.DEFAULT_BRANCH),
                     confirmExecutableConfig =
-                        args.optBoolean("confirm_executable_config"),
+                        args.optBoolean(GitHubConfirmationFlags.EXECUTABLE_CONFIG),
                 )
                 "Pushed ${files.size} file(s) to $owner/$repo@$branch " +
                     "as commit ${sha.take(12)}: " +
@@ -398,7 +494,7 @@ class GitHubToolExecutor(
                 )
                 if (result.items.isEmpty()) {
                     "No issues in $owner/$repo for that state." +
-                        moreNote(result.hasNext, page)
+                        moreNote(result.hasNext, page, result.nextPage)
                 } else {
                     fenceUntrusted(
                         "issues in $owner/$repo",
@@ -419,7 +515,7 @@ class GitHubToolExecutor(
                                 }
                             }
                         },
-                    ) + moreNote(result.hasNext, page)
+                    ) + moreNote(result.hasNext, page, result.nextPage)
                 }
             }
 
@@ -439,9 +535,29 @@ class GitHubToolExecutor(
                 }
                 requireOwnedOrConfirmed(owner, args, "creating an issue")
                 val issue = work.createIssue(owner, repo, title, body, labels)
-                "Created issue #${issue.number} in $owner/$repo: " +
-                    oneLineGitHubText(issue.title) +
-                    (issue.htmlUrl?.let { " $it" } ?: "")
+                // GitHub silently drops labels that do not exist or
+                // are not permitted: say so instead of implying they
+                // were applied (pass-3 L5).
+                val droppedLabels = labels.filter { requested ->
+                    issue.labels.none { it.equals(requested, ignoreCase = true) }
+                }
+                "Created issue #${issue.number} in " +
+                    oneLineGitHubText("$owner/$repo", 200) +
+                    (issue.htmlUrl?.let {
+                        " ${oneLineGitHubText(it, 300)}"
+                    } ?: "") +
+                    (if (droppedLabels.isEmpty()) {
+                        ""
+                    } else {
+                        ". Note: label(s) " +
+                            droppedLabels.joinToString(", ") {
+                                oneLineGitHubText(it, 50)
+                            } +
+                            " were not applied (they may not exist in " +
+                            "this repo)"
+                    }) + "\n" +
+                    // Echoed title is server text: fence it (M6).
+                    fenceUntrusted("created issue title", issue.title, 500)
             }
 
             ToolDefs.GITHUB_COMMENT_ISSUE -> {
@@ -472,7 +588,7 @@ class GitHubToolExecutor(
                 )
                 if (result.items.isEmpty()) {
                     "No pull requests in $owner/$repo for that state." +
-                        moreNote(result.hasNext, page)
+                        moreNote(result.hasNext, page, result.nextPage)
                 } else {
                     fenceUntrusted(
                         "pull requests in $owner/$repo",
@@ -491,7 +607,7 @@ class GitHubToolExecutor(
                                 pr.htmlUrl?.let { append(' ').append(it) }
                             }
                         },
-                    ) + moreNote(result.hasNext, page)
+                    ) + moreNote(result.hasNext, page, result.nextPage)
                 }
             }
 
@@ -516,12 +632,18 @@ class GitHubToolExecutor(
                     base = base,
                     body = body,
                     confirmExecutableConfig =
-                        args.optBoolean("confirm_executable_config"),
+                        args.optBoolean(GitHubConfirmationFlags.EXECUTABLE_CONFIG),
                 )
-                "Opened DRAFT pull request #${pr.number} in $owner/$repo " +
-                    "($head → $base): ${oneLineGitHubText(pr.title)}" +
-                    (pr.htmlUrl?.let { " $it" } ?: "") +
-                    ". The user reviews and merges it; the agent never merges."
+                "Opened DRAFT pull request #${pr.number} in " +
+                    oneLineGitHubText("$owner/$repo", 200) +
+                    " (${oneLineGitHubText(head, 200)} → " +
+                    "${oneLineGitHubText(base, 200)})" +
+                    (pr.htmlUrl?.let {
+                        " ${oneLineGitHubText(it, 300)}"
+                    } ?: "") +
+                    ". The user reviews and merges it; the agent never " +
+                    "merges.\n" +
+                    fenceUntrusted("created PR title", pr.title, 500)
             }
 
             ToolDefs.GITHUB_ACTIONS_RUNS -> {
@@ -537,7 +659,8 @@ class GitHubToolExecutor(
                     perPage = args.optInt("per_page", 20),
                 )
                 if (result.items.isEmpty()) {
-                    "No GitHub Actions runs found in $owner/$repo."
+                    "No GitHub Actions runs found in $owner/$repo." +
+                        moreNote(result.hasNext, page, result.nextPage)
                 } else {
                     // Run titles/branch names are untrusted text (M5).
                     fenceUntrusted(
@@ -559,7 +682,7 @@ class GitHubToolExecutor(
                                 run.htmlUrl?.let { append(' ').append(it) }
                             }
                         },
-                    ) + moreNote(result.hasNext, page) +
+                    ) + moreNote(result.hasNext, page, result.nextPage) +
                         (result.totalCount?.let { "\n[total runs: $it]" } ?: "")
                 }
             }
@@ -573,7 +696,8 @@ class GitHubToolExecutor(
                     perPage = args.optInt("per_page", 10),
                 )
                 if (result.items.isEmpty()) {
-                    "No releases in $owner/$repo."
+                    "No releases in $owner/$repo." +
+                        moreNote(result.hasNext, page, result.nextPage)
                 } else {
                     // Release/asset names are untrusted text (M5).
                     fenceUntrusted(
@@ -603,7 +727,7 @@ class GitHubToolExecutor(
                                 release.htmlUrl?.let { append("\n  ").append(it) }
                             }
                         },
-                    ) + moreNote(result.hasNext, page)
+                    ) + moreNote(result.hasNext, page, result.nextPage)
                 }
             }
 
@@ -622,8 +746,12 @@ class GitHubToolExecutor(
         const val MAX_PUSH_CHARS = 512_000
         const val MAX_WRITE_CHARS = 512_000
         const val MAX_BODY_CHARS = 65_536
-        const val DEDUPE_TTL_MS = 10 * 60 * 1_000L
         const val MUTATION_SPACING_MS = 800L
+
+        // Process-wide login cache (pass-3 M7), keyed by account label.
+        val loginCacheLock = Any()
+        var cachedLogin: String? = null
+        var cachedLoginAccount: String? = null
 
         val MUTATING_TOOLS: Set<String> = setOf(
             ToolDefs.GITHUB_CREATE_REPO,
@@ -635,11 +763,116 @@ class GitHubToolExecutor(
             ToolDefs.GITHUB_CREATE_DRAFT_PR,
         )
 
+        // Comments are deliberately NOT deduped (pass-3 M7): a
+        // legitimate identical comment the user just confirmed must
+        // actually post. Repo/issue/PR creates keep dedupe — an
+        // identical repeat there is a retry, not a new intent.
         val DEDUPED_TOOLS: Set<String> = setOf(
             ToolDefs.GITHUB_CREATE_REPO,
             ToolDefs.GITHUB_CREATE_ISSUE,
-            ToolDefs.GITHUB_COMMENT_ISSUE,
             ToolDefs.GITHUB_CREATE_DRAFT_PR,
         )
+    }
+}
+
+/**
+ * Process-wide create dedupe (pass-3 M7). A new executor is built per
+ * turn, so this state must outlive it: the retry it protects against
+ * arrives in a later turn. Keys include the connected account.
+ * Ambiguous failures (network/5xx/cancellation — the create may have
+ * landed server-side) are cached as a verify-first warning, never as
+ * a success claim. All operations are synchronised; an in-flight
+ * identical create is refused rather than duplicated in parallel.
+ */
+internal object GitHubCreateDedupe {
+
+    sealed class Claim {
+        object Started : Claim()
+        object InFlight : Claim()
+        data class Cached(val text: String) : Claim()
+    }
+
+    private const val TTL_MS = 10 * 60 * 1_000L
+    private const val MAX_ENTRIES = 32
+
+    private val entries = mutableMapOf<String, Pair<Long, String>>()
+    private val inFlight = mutableSetOf<String>()
+
+    @Synchronized
+    fun claim(key: String, nowMs: Long): Claim {
+        val hit = entries[key]
+        if (hit != null) {
+            if (nowMs - hit.first < TTL_MS) return Claim.Cached(hit.second)
+            entries.remove(key)
+        }
+        if (!inFlight.add(key)) return Claim.InFlight
+        return Claim.Started
+    }
+
+    @Synchronized
+    fun finish(key: String, result: String, nowMs: Long) {
+        inFlight.remove(key)
+        put(
+            key,
+            result + "\n[identical create already done moments ago; " +
+                "not repeated]",
+            nowMs,
+        )
+    }
+
+    @Synchronized
+    fun finishAmbiguous(key: String, nowMs: Long) {
+        inFlight.remove(key)
+        put(
+            key,
+            "[identical create was already attempted moments ago and " +
+                "its outcome is unknown — it may have succeeded on " +
+                "GitHub despite the error. Verify first (list " +
+                "repos/issues/pull requests) instead of creating a " +
+                "duplicate; do not retry this exact create blindly.]",
+            nowMs,
+        )
+    }
+
+    @Synchronized
+    fun abandon(key: String) {
+        inFlight.remove(key)
+    }
+
+    private fun put(key: String, text: String, nowMs: Long) {
+        entries[key] = nowMs to text
+        while (entries.size > MAX_ENTRIES) {
+            val oldest = entries.minByOrNull { it.value.first }?.key ?: break
+            entries.remove(oldest)
+        }
+    }
+
+    /** Test-only reset. */
+    @Synchronized
+    fun clearForTest() {
+        entries.clear()
+        inFlight.clear()
+    }
+}
+
+/**
+ * Process-wide mutation pacing (pass-3 M7): reserve the next slot
+ * atomically so parallel tool calls queue instead of racing the
+ * spacing check. Returns how long the caller must wait.
+ */
+internal object GitHubMutationPacing {
+    private var nextSlotMs = 0L
+
+    @Synchronized
+    fun reserve(nowMs: Long, spacingMs: Long): Long {
+        val start = maxOf(nowMs, nextSlotMs)
+        nextSlotMs = start + spacingMs
+        return start - nowMs
+    }
+
+    /** Test-only reset. */
+    @Synchronized
+    fun clearForTest() {
+        nextSlotMs = 0L
     }
 }

@@ -16,6 +16,7 @@ import androidx.core.content.ContextCompat
 import com.farid.websitebuilder.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -96,13 +97,17 @@ object AgentCheckpoint {
     )
 
     fun save(context: Context, job: AgentJob, state: String) {
+        // P3-BG-11: commit(), not apply() — this checkpoint exists for
+        // process death, and an async write lost to a kill right after
+        // save(STATE_RUNNING) loses exactly the job resume needs. The
+        // payload is a few strings, so the synchronous write is cheap.
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString("jobId", job.jobId)
             .putString("chatId", job.chatId)
             .putString("label", job.label)
             .putString("state", state)
             .putLong("updatedAtMs", System.currentTimeMillis())
-            .apply()
+            .commit()
     }
 
     fun load(context: Context): Checkpoint? {
@@ -126,13 +131,16 @@ object AgentCheckpoint {
 
     /** Clears only the single checkpoint slot, never the persisted queue. */
     fun clear(context: Context) {
+        // P3-BG-11: commit() so a kill right after a Done / dismiss /
+        // user-stop cannot resurrect the cleared checkpoint as a
+        // stale resume prompt on the next boot.
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .remove("jobId")
             .remove("chatId")
             .remove("label")
             .remove("state")
             .remove("updatedAtMs")
-            .apply()
+            .commit()
     }
 
     /**
@@ -160,9 +168,11 @@ object AgentCheckpoint {
                     .put("updatedAtMs", entry.updatedAtMs)
             )
         }
+        // P3-BG-11: commit() — see save(). Queue entries are the only
+        // record of jobs waiting behind the running turn.
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(KEY_QUEUE, array.toString())
-            .apply()
+            .commit()
     }
 
     @Synchronized
@@ -205,9 +215,10 @@ object AgentCheckpoint {
 
     @Synchronized
     fun clearQueue(context: Context) {
+        // P3-BG-11: commit() — see clear().
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .remove(KEY_QUEUE)
-            .apply()
+            .commit()
     }
 }
 
@@ -293,6 +304,32 @@ object PendingTurnStore {
     fun clear(context: Context, sessionId: String?) {
         if (sessionId.isNullOrBlank()) return
         awaitPendingSave()
+        clearInternal(context, sessionId)
+    }
+
+    /**
+     * P3-BG-08: [clear] awaits the pending save (up to 5s) and then
+     * commit()s the full map — on the main thread (notification Stop,
+     * prompt dismiss) inside the service's stateLock that is a hang /
+     * ANR risk. [clearAsync] routes the clear through the same
+     * single-thread executor as [saveAsync], so it stays ordered
+     * after earlier saves and before later ones, and [load] still
+     * awaits it via [pendingSave]. The only loss window is process
+     * death before the executor runs, which leaves an orphaned turn
+     * text with no checkpoint to resume it (evicted by the caps) —
+     * acceptable where the caller has already cleared the checkpoint
+     * synchronously. Keep synchronous [clear] where deletion itself
+     * is the point (e.g. chat deletion).
+     */
+    fun clearAsync(context: Context, sessionId: String?) {
+        if (sessionId.isNullOrBlank()) return
+        val appContext = context.applicationContext
+        pendingSave = runCatching {
+            saveExecutor.submit { clearInternal(appContext, sessionId) }
+        }.getOrNull()
+    }
+
+    private fun clearInternal(context: Context, sessionId: String) {
         synchronized(this) {
             val map = loadMap(context)
             if (map.has(sessionId)) {
@@ -385,6 +422,15 @@ class AgentWorkService : Service() {
     /** Most recent startId; stopSelf must use it or the FGS never stops. */
     @Volatile private var latestStartId = 0
     /**
+     * P3-BG-04: true while the live foreground promotion is the
+     * primary dataSync type. A re-start while a turn runs must never
+     * re-promote through the fallback chain: a fallback success would
+     * downgrade the running turn to specialUse/shortService for the
+     * rest of the turn. Guarded by [stateLock] (all promotion and
+     * stopForeground paths hold it).
+     */
+    private var foregroundPrimary = false
+    /**
      * Serialises start/stop/timeout decisions (main thread) against the
      * finish() tail (IO thread): without it a start command landing while
      * finish() is between "no queued job" and stopSelf() could be queued
@@ -474,16 +520,20 @@ class AgentWorkService : Service() {
             }
         }
         if (!queued) {
+            val deferredAtMs = System.currentTimeMillis()
             deferredJobs.addLast(
                 AgentCheckpoint.QueuedJob(
                     job,
                     AgentCheckpoint.STATE_INTERRUPTED,
-                    System.currentTimeMillis()
+                    deferredAtMs
                 )
             )
             Notifications.notifySafe(
                 this, Notifications.doneId(job.jobId),
-                Notifications.resumeNotification(this, job.jobId, job.chatId)
+                Notifications.resumeNotification(
+                    this, job.jobId, job.chatId,
+                    checkpointUpdatedAtMs = deferredAtMs
+                )
             )
         }
         persistQueueLocked()
@@ -530,18 +580,40 @@ class AgentWorkService : Service() {
                 // system kills it. While a turn runs, keep showing THAT
                 // job, not the newly queued one.
                 val shown = currentJob ?: job
+                if (turnJob?.isActive == true) {
+                    // P3-BG-04: a turn is already running under the
+                    // primary promotion. Refresh with the primary type
+                    // ONLY — running the fallback chain here could
+                    // succeed as specialUse/shortService and silently
+                    // downgrade the live turn to a type declared only
+                    // for checkpoint-and-stop. If the primary refresh
+                    // throws, the existing primary promotion still
+                    // stands (a failed startForeground does not change
+                    // the current foreground state); queue and go. The
+                    // residual risk is the P3-BG-05 double-refusal tail
+                    // for this start's contract, which is preferable to
+                    // running real work on the fallback type.
+                    // A second message while a turn runs must queue,
+                    // not overwrite currentJob and vanish.
+                    val mayContinue = refreshRunningPromotionLocked(
+                        shown, shown?.label ?: getString(R.string.agent_working)
+                    )
+                    if (job != null) enqueueJobLocked(job)
+                    if (!mayContinue) {
+                        // Running turn is not on the primary type and
+                        // primary re-promotion was refused: never run
+                        // work on the fallback type — checkpoint the
+                        // current + queued jobs and stop (the fallback
+                        // promotion above honoured this start's
+                        // contract, unless every type was refused).
+                        handleTimeoutLocked()
+                    }
+                    return START_NOT_STICKY
+                }
                 val promote = promoteToForeground(
                     shown, shown?.label ?: getString(R.string.agent_working)
                 )
                 if (promote != PromoteResult.PRIMARY) {
-                    if (turnJob?.isActive == true) {
-                        // Already foreground with a running turn: a failed
-                        // notification refresh must not kill it. Queue and
-                        // go. A FALLBACK promotion still honoured this
-                        // start's FGS contract (BG-01).
-                        if (job != null) enqueueJobLocked(job)
-                        return START_NOT_STICKY
-                    }
                     // BG-01: primary promotion refused (e.g. Android 15
                     // dataSync budget exhausted). The fallback type (if
                     // it succeeded) honoured the startForegroundService
@@ -549,11 +621,18 @@ class AgentWorkService : Service() {
                     // system would kill the process with
                     // ForegroundServiceDidNotStartInTimeException.
                     // Checkpoint + resume prompt, then stop cleanly.
+                    // P3-BG-05: if every type was refused (FAILED) the
+                    // contract is NOT honoured and the process can
+                    // still be killed; the checkpoint + prompt above
+                    // are what survive that.
                     job?.let {
                         AgentCheckpoint.save(this, it, AgentCheckpoint.STATE_INTERRUPTED)
                         Notifications.notifySafe(
                             this, Notifications.doneId(it.jobId),
-                            Notifications.resumeNotification(this, it.jobId, it.chatId)
+                            Notifications.resumeNotification(
+                                this, it.jobId, it.chatId,
+                                checkpointUpdatedAtMs = System.currentTimeMillis()
+                            )
                         )
                     }
                     if (promote == PromoteResult.FALLBACK) stopForegroundCompat()
@@ -562,23 +641,37 @@ class AgentWorkService : Service() {
                 }
                 when {
                     job == null -> {
-                        // Null intent / no job: nothing legal to resume here.
+                        // Null intent / no job, and (per the guard
+                        // above) no turn running: nothing legal to
+                        // resume here. P3-BG-06: never reach this stop
+                        // while a turn is active.
                         stopForegroundCompat()
                         stopSelf(startId)
-                    }
-                    turnJob?.isActive == true -> {
-                        // A second message while a turn runs must queue, not
-                        // overwrite currentJob and vanish — previously the
-                        // first turn's stopSelf(oldStartId) then never
-                        // stopped the service, leaving a stuck FGS.
-                        enqueueJobLocked(job)
                     }
                     else -> runTurn(job)
                 }
             }
             else -> {
-                // Unknown action: never sit in the foreground doing nothing.
-                if (turnJob?.isActive != true) stopSelf(startId)
+                // P3-BG-06: unknown action. With a turn running, keep
+                // it: refresh the primary promotion (this start may
+                // have re-armed the FGS contract) and return. With no
+                // turn, promote before stopping so a future
+                // startForegroundService sender's contract is honoured
+                // instead of stopping unpromoted.
+                if (turnJob?.isActive == true) {
+                    val mayContinue = refreshRunningPromotionLocked(
+                        currentJob,
+                        currentJob?.label ?: getString(R.string.agent_working)
+                    )
+                    if (!mayContinue) handleTimeoutLocked()
+                } else {
+                    val promote = promoteToForeground(
+                        currentJob,
+                        currentJob?.label ?: getString(R.string.agent_working)
+                    )
+                    if (promote != PromoteResult.FAILED) stopForegroundCompat()
+                    stopSelf(startId)
+                }
             }
         }
         return START_NOT_STICKY
@@ -588,39 +681,45 @@ class AgentWorkService : Service() {
         currentJob = job
         val gen = ++generation
         val runner = AgentEngineBridge.runner
-        if (runner == null) {
-            // BG-18: finish() off the caller's thread — synchronously it
-            // recursed finish -> runTurn(next) -> finish once per queued
-            // job, all on the main thread with notification IPC.
-            scope.launch {
-                finish(
-                    job, gen,
-                    AgentTurnOutcome.Failed(
-                        "সহকারী এখনো তৈরি হয়নি — অ্যাপ খুলে আবার চেষ্টা করুন।"
-                    )
-                )
-            }
-            return
-        }
+        // P3-BG-03: the null-runner path takes the exact same prologue
+        // as a real turn — running checkpoint, running state, wake
+        // lock, watchdog, and crucially turnJob assignment. Previously
+        // it launched finish() without setting turnJob, so a second
+        // send during that finish ran immediately instead of queueing,
+        // bumped the generation, and the first job's failure was
+        // silently dropped at finish's generation guard.
         AgentCheckpoint.save(this, job, AgentCheckpoint.STATE_RUNNING)
         _state.value = AgentWorkUiState(true, job.jobId, job.chatId, job.label)
         acquireWakeLock()
         startWakeLockRenewal()
         startTurnWatchdog(gen)
 
-        turnJob = scope.launch {
-            val outcome = try {
-                runner.runTurn(job) { status -> onProgress(job, gen, status) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
+        // LAZY + assign + start: an instantly-returning runner could
+        // otherwise run finish() (which nulls turnJob and may start
+        // the next queued job) before the assignment below lands, and
+        // the late assignment would overwrite the next job's turnJob
+        // with this completed one.
+        val launched = scope.launch(start = CoroutineStart.LAZY) {
+            val outcome = if (runner == null) {
                 AgentTurnOutcome.Failed(
-                    e.message?.takeIf { it.isNotBlank() }
-                        ?: getString(R.string.error_generic)
+                    "সহকারী এখনো তৈরি হয়নি — অ্যাপ খুলে আবার চেষ্টা করুন।"
                 )
+            } else {
+                try {
+                    runner.runTurn(job) { status -> onProgress(job, gen, status) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    AgentTurnOutcome.Failed(
+                        e.message?.takeIf { it.isNotBlank() }
+                            ?: getString(R.string.error_generic)
+                    )
+                }
             }
             finish(job, gen, outcome)
         }
+        turnJob = launched
+        launched.start()
     }
 
     private fun onProgress(job: AgentJob, gen: Int, status: String) {
@@ -696,7 +795,8 @@ class AgentWorkService : Service() {
                     Notifications.agentDoneNotification(
                         this, job.jobId, job.chatId,
                         getString(R.string.ask_question_title), outcome.question,
-                        needsInput = true
+                        needsInput = true,
+                        checkpointUpdatedAtMs = System.currentTimeMillis()
                     )
                 )
             }
@@ -717,7 +817,8 @@ class AgentWorkService : Service() {
                     Notifications.agentDoneNotification(
                         this, job.jobId, job.chatId,
                         getString(R.string.notif_agent_failed_title), outcome.message,
-                        clearCheckpointOnDismiss = true
+                        clearCheckpointOnDismiss = true,
+                        checkpointUpdatedAtMs = System.currentTimeMillis()
                     )
                 )
             }
@@ -741,17 +842,21 @@ class AgentWorkService : Service() {
             // BG-01/BG-05: promotion refused for that job — defer it
             // as interrupted (persisted) with a resume prompt instead
             // of overwriting the checkpoint, then try the next one.
+            val deferredAtMs = System.currentTimeMillis()
             deferredJobs.addLast(
                 AgentCheckpoint.QueuedJob(
                     next,
                     AgentCheckpoint.STATE_INTERRUPTED,
-                    System.currentTimeMillis()
+                    deferredAtMs
                 )
             )
             persistQueueLocked()
             Notifications.notifySafe(
                 this, Notifications.doneId(next.jobId),
-                Notifications.resumeNotification(this, next.jobId, next.chatId)
+                Notifications.resumeNotification(
+                    this, next.jobId, next.chatId,
+                    checkpointUpdatedAtMs = deferredAtMs
+                )
             )
         }
         // Queue drained: the oldest deferred outcome becomes the
@@ -794,8 +899,12 @@ class AgentWorkService : Service() {
             AgentCheckpoint.clear(this)
             AgentCheckpoint.clearQueue(this)
             deferredJobs.clear()
-            PendingTurnStore.clear(this, currentJob?.chatId)
-            queuedJobs.forEach { PendingTurnStore.clear(this, it.chatId) }
+            // P3-BG-08: async clears — the checkpoint/queue are already
+            // cleared synchronously above, so no resume prompt can
+            // resurrect these turns even if the process dies before
+            // the executor runs; only orphaned text would remain.
+            PendingTurnStore.clearAsync(this, currentJob?.chatId)
+            queuedJobs.forEach { PendingTurnStore.clearAsync(this, it.chatId) }
         } else {
             // Not a user stop: queued/deferred jobs stay persisted so
             // the boot/resume path can still offer them (BG-05).
@@ -894,54 +1003,108 @@ class AgentWorkService : Service() {
 
     /**
      * Promote to foreground. PRIMARY = dataSync (the working type).
-     * FALLBACK = specialUse, which needs no runtime prerequisite and
-     * exists only to honour the startForegroundService contract when
-     * dataSync is refused — stopSelf() does NOT cancel that debt, and
-     * an unpromoted stop crashes the process with
+     * FALLBACK = specialUse, then shortService (P3-BG-05, API 34+,
+     * ~3 min, no permission) — neither needs a runtime prerequisite,
+     * and both exist only to honour the startForegroundService
+     * contract when dataSync is refused: stopSelf() does NOT cancel
+     * that debt, and an unpromoted stop can crash the process with
      * ForegroundServiceDidNotStartInTimeException (BG-01). Callers
      * must not run work on FALLBACK; they checkpoint, notify, and
-     * stop. FAILED = even the fallback was refused.
+     * stop. FAILED = every type was refused (on API <34 there is no
+     * fallback type at all: specialUse/shortService do not exist
+     * there, though dataSync refusal pre-34 is rare — no budget, no
+     * runtime prerequisite). On FAILED the contract is NOT honoured;
+     * callers checkpoint first so the work survives the kill.
      *
      * Requires the manifest to declare
-     * foregroundServiceType="dataSync|specialUse" plus
+     * foregroundServiceType="dataSync|specialUse|shortService" plus
      * FOREGROUND_SERVICE_SPECIAL_USE and the special-use subtype
-     * property; until then the fallback attempt throws and is
-     * reported as FAILED, exactly as before this fix.
+     * property; until shortService is declared there, that attempt
+     * throws and is reported as FAILED, exactly as before.
      */
     private fun promoteToForeground(job: AgentJob?, status: String): PromoteResult {
         Notifications.ensureFgsChannels(this)
         val notification = Notifications.agentWorkNotification(
             this, status, job?.chatId, stopPendingIntent()
         )
-        val primaryType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (tryPromote(notification, primaryType())) {
+            foregroundPrimary = true
+            return PromoteResult.PRIMARY
+        }
+        if (Build.VERSION.SDK_INT < 34) {
+            foregroundPrimary = false
+            return PromoteResult.FAILED
+        }
+        val fallback = tryPromote(
+            notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        ) || tryPromote(
+            notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE
+        )
+        foregroundPrimary = false
+        return if (fallback) PromoteResult.FALLBACK else PromoteResult.FAILED
+    }
+
+    /**
+     * P3-BG-04: refresh an already-running turn's promotion with the
+     * primary type only. Never falls back — a fallback success would
+     * downgrade the live turn (see [foregroundPrimary]). Returns
+     * false when the refresh was refused; the previous primary
+     * promotion remains in force either way.
+     */
+    private fun promotePrimaryOnly(job: AgentJob?, status: String): Boolean {
+        Notifications.ensureFgsChannels(this)
+        val notification = Notifications.agentWorkNotification(
+            this, status, job?.chatId, stopPendingIntent()
+        )
+        val promoted = tryPromote(notification, primaryType())
+        if (promoted) foregroundPrimary = true
+        return promoted
+    }
+
+    /**
+     * P3-BG-04: may the running turn continue after this re-start?
+     * On the primary type, yes — refresh primary-only and keep the
+     * existing promotion even if the refresh throws. Not on the
+     * primary type (unreachable in normal flow: runTurn only starts
+     * after a PRIMARY promotion), only if primary re-promotion now
+     * succeeds; the full chain runs so a fallback success at least
+     * honours this start's contract before the caller checkpoints
+     * and stops.
+     */
+    private fun refreshRunningPromotionLocked(
+        job: AgentJob?,
+        status: String
+    ): Boolean {
+        if (foregroundPrimary) {
+            promotePrimaryOnly(job, status)
+            return true
+        }
+        return promoteToForeground(job, status) == PromoteResult.PRIMARY
+    }
+
+    private fun primaryType(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         } else 0
-        try {
-            ServiceCompat.startForeground(
-                this, Notifications.ID_AGENT_WORK, notification, primaryType
-            )
-            return PromoteResult.PRIMARY
-        } catch (_: SecurityException) {
-            // Fall through to the fallback type.
-        } catch (_: IllegalStateException) {
-            // Includes ForegroundServiceStartNotAllowedException (API 31+),
-            // e.g. the Android 15 dataSync budget is exhausted.
-        }
-        if (Build.VERSION.SDK_INT < 34) return PromoteResult.FAILED
-        return try {
-            ServiceCompat.startForeground(
-                this, Notifications.ID_AGENT_WORK, notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
-            PromoteResult.FALLBACK
-        } catch (_: SecurityException) {
-            PromoteResult.FAILED
-        } catch (_: IllegalStateException) {
-            PromoteResult.FAILED
-        }
+
+    private fun tryPromote(
+        notification: android.app.Notification,
+        type: Int
+    ): Boolean = try {
+        ServiceCompat.startForeground(
+            this, Notifications.ID_AGENT_WORK, notification, type
+        )
+        true
+    } catch (_: SecurityException) {
+        false
+    } catch (_: IllegalStateException) {
+        // Includes ForegroundServiceStartNotAllowedException (API 31+),
+        // e.g. the Android 15 dataSync budget is exhausted.
+        false
     }
 
     private fun stopForegroundCompat() {
+        foregroundPrimary = false
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
     }
 

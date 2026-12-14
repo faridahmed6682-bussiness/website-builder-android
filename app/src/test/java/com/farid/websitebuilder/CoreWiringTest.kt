@@ -11,12 +11,13 @@ import com.farid.websitebuilder.core.Wiring
 import com.farid.websitebuilder.core.capBroadcastText
 import com.farid.websitebuilder.core.decodeEntities
 import com.farid.websitebuilder.core.freeLanePolicy
+import com.farid.websitebuilder.core.htmlAttribute
 import com.farid.websitebuilder.core.parseRetryAfterSec
 import com.farid.websitebuilder.core.parseSearchResults
-import com.farid.websitebuilder.core.pruneStaging
 import com.farid.websitebuilder.core.stripHtml
-import java.io.File
-import java.nio.file.Files
+import com.farid.websitebuilder.keys.KeyProvider
+import com.farid.websitebuilder.net.ChatMessage as WireMessage
+import com.farid.websitebuilder.net.ToolCall as WireToolCall
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -26,7 +27,7 @@ import org.junit.Test
 
 /**
  * Pure-JVM tests for the core wiring helpers (stripHtml, search-result
- * parsing, Retry-After, staging prune, delegate validation), the App
+ * parsing, Retry-After, delegate validation, key-lookup cache), the App
  * pending-turn queue / free-lane policy, and Prefs over a fake
  * SharedPreferences. None of these touch Android runtime behaviour.
  */
@@ -135,31 +136,6 @@ class CoreWiringTest {
         val epochMs = 1_445_412_480_000L
         assertEquals(60L, parseRetryAfterSec(date, nowMs = epochMs - 60_000L))
         assertEquals(0L, parseRetryAfterSec(date, nowMs = epochMs + 60_000L))
-    }
-
-    // -- staging prune ------------------------------------------------------
-
-    @Test
-    fun pruneStagingRemovesOnlyOldBatches() {
-        val root = Files.createTempDirectory("staging-test").toFile()
-        try {
-            val now = System.currentTimeMillis()
-            val oldBatch = File(root, "session-a/old").apply { mkdirs() }
-            File(oldBatch, "f.txt").writeText("x")
-            oldBatch.setLastModified(now - 8L * 24 * 60 * 60 * 1000)
-            val newBatch = File(root, "session-a/new").apply { mkdirs() }
-            File(newBatch, "f.txt").writeText("x")
-            val emptySession = File(root, "session-b").apply { mkdirs() }
-
-            val removed = pruneStaging(root, nowMs = now)
-            assertEquals(1, removed)
-            assertFalse(oldBatch.exists())
-            assertTrue(newBatch.exists())
-            assertFalse(emptySession.exists())
-            assertEquals(0, pruneStaging(File(root, "missing"), nowMs = now))
-        } finally {
-            root.deleteRecursively()
-        }
     }
 
     // -- delegate request validation ---------------------------------------
@@ -339,5 +315,225 @@ class CoreWiringTest {
         // Device-level choices survive sign-out.
         assertTrue(prefs.freeLanesEnabled)
         assertEquals(AgentMode.SEARCH, prefs.agentMode)
+    }
+
+    // -- pass-3 regressions -------------------------------------------------
+
+    @Test
+    fun decodeEntitiesAmpDensePageIsLinear() {
+        // Audit M2 payload: '&' everywhere, no ';' at all. The old
+        // unbounded indexOf rescanned the remainder per ampersand.
+        val payload = "&a".repeat(200_000)
+        val started = System.nanoTime()
+        val decoded = decodeEntities(payload)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertEquals(payload, decoded)
+        assertTrue("decodeEntities took ${elapsedMs}ms", elapsedMs < 1_000)
+        // Real entities still decode; over-long bodies stay literal.
+        assertEquals("<x>", decodeEntities("&lt;x&gt;"))
+        assertEquals("&abcdefghijk;", decodeEntities("&abcdefghijk;"))
+    }
+
+    @Test
+    fun parseSearchResultsHonoursLimitWithoutSnippets() {
+        val html = (1..5).joinToString("") { i ->
+            """<a class="result__a" href="https://r$i.example/">R$i</a>"""
+        }
+        assertEquals(1, parseSearchResults(html, limit = 1).size)
+        assertEquals(3, parseSearchResults(html, limit = 3).size)
+        assertTrue(parseSearchResults(html, limit = 0).isEmpty())
+        // The last in-limit result still gets its snippet.
+        val withSnippet = """
+            <a class="result__a" href="https://one.example/">One</a>
+            <a class="result__snippet" href="https://one.example/">snip</a>
+            <a class="result__a" href="https://two.example/">Two</a>
+        """.trimIndent()
+        val limited = parseSearchResults(withSnippet, limit = 1)
+        assertEquals(1, limited.size)
+        assertEquals("snip", limited[0].snippet)
+    }
+
+    @Test
+    fun parseSearchResultsDropsNonHttpsUrls() {
+        val html = """
+            <a class="result__a" href="http://plain.example/">Plain</a>
+            <a class="result__a" href="javascript:alert(1)">Script</a>
+            <a class="result__a" href="https://ok.example/">Ok</a>
+        """.trimIndent()
+        val results = parseSearchResults(html, limit = 5)
+        assertEquals(listOf("https://ok.example/"), results.map { it.url })
+    }
+
+    @Test
+    fun htmlAttributeMatchesWholeNamesOutsideQuotes() {
+        val tag = """<a data-class="result__a" title="href=fake" """ +
+            """class="real" href="https://x.example/">"""
+        assertEquals("real", htmlAttribute(tag, "class"))
+        assertEquals("https://x.example/", htmlAttribute(tag, "href"))
+        assertNull(htmlAttribute("""<a data-href="https://y.example/">""", "href"))
+        assertEquals(
+            "https://z.example/",
+            htmlAttribute("<a href=https://z.example/>", "href"),
+        )
+    }
+
+    @Test
+    fun parseDelegateRequestRejectsDuplicateIdsAndCaps() {
+        val dupIds = Json.parse(
+            """{"goal":"g","slices":[
+              {"id":"s1","role":"coder","title":"A","files":["a.kt"],"prompt":"p"},
+              {"id":"s1","role":"coder","title":"B","files":["b.kt"],"prompt":"p"}
+            ]}""",
+        ) as JsonValue.Obj
+        try {
+            Wiring.parseDelegateRequest(dupIds)
+            fail("expected duplicate-id rejection")
+        } catch (expected: IllegalArgumentException) {
+            // expected
+        }
+        // Duplicate files within a slice dedupe instead of failing.
+        val dupFiles = Json.parse(
+            """{"goal":"g","slices":[
+              {"id":"s1","role":"coder","title":"A","files":["a.kt","A.kt"],"prompt":"p"},
+              {"id":"s2","role":"coder","title":"B","files":["b.kt"],"prompt":"p"}
+            ]}""",
+        ) as JsonValue.Obj
+        assertEquals(
+            listOf("a.kt"),
+            Wiring.parseDelegateRequest(dupFiles).slices[0].files,
+        )
+        val longPrompt = "x".repeat(4_001)
+        val capped = Json.parse(
+            """{"goal":"g","slices":[
+              {"id":"s1","role":"coder","title":"A","files":["a.kt"],"prompt":"$longPrompt"},
+              {"id":"s2","role":"coder","title":"B","files":["b.kt"],"prompt":"p"}
+            ]}""",
+        ) as JsonValue.Obj
+        try {
+            Wiring.parseDelegateRequest(capped)
+            fail("expected prompt-cap rejection")
+        } catch (expected: IllegalArgumentException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun pendingTurnQueueLegitRepeatSurvivesTwinWindow() {
+        var now = 1_000L
+        val queue = PendingTurnQueue(nowMs = { now })
+        assertTrue(queue.enqueue("s", PendingTurn("yes", "coder")))
+        // Broadcast twin inside the window dedupes...
+        now += 100
+        assertFalse(queue.enqueue("s", PendingTurn("yes", "coder")))
+        assertEquals("yes", queue.poll("s")?.text)
+        // ...a twin arriving after the poll still dedupes...
+        now += 100
+        assertFalse(queue.enqueue("s", PendingTurn("yes", "coder")))
+        // ...but a genuine re-send after the window queues.
+        now += PendingTurnQueue.TWIN_WINDOW_MS + 1
+        assertTrue(queue.enqueue("s", PendingTurn("yes", "coder")))
+        assertEquals("yes", queue.poll("s")?.text)
+        assertNull(queue.poll("s"))
+    }
+
+    @Test
+    fun pendingTurnQueueDedupesBySendIdAndCapsDepth() {
+        val queue = PendingTurnQueue()
+        assertTrue(queue.enqueue("s", PendingTurn("hi", "coder", "send-1")))
+        assertFalse(queue.enqueue("s", PendingTurn("hi", "coder", "send-1")))
+        assertTrue(queue.enqueue("s", PendingTurn("hi", "coder", "send-2")))
+        assertEquals(2, queue.size("s"))
+        repeat(PendingTurnQueue.MAX_DEPTH + 5) { i ->
+            queue.enqueue("cap", PendingTurn("m$i", "coder", "id-$i"))
+        }
+        assertEquals(PendingTurnQueue.MAX_DEPTH, queue.size("cap"))
+        // Oldest dropped, newest kept.
+        var last: String? = null
+        while (true) {
+            last = queue.poll("cap")?.text ?: break
+        }
+        assertEquals("m${PendingTurnQueue.MAX_DEPTH + 4}", last)
+    }
+
+    @Test
+    fun pendingTurnQueueConcurrentEnqueuePollLosesNothingSilently() {
+        val queue = PendingTurnQueue()
+        val consumed = java.util.Collections.synchronizedSet(HashSet<String>())
+        val producers = (0 until 4).map { t ->
+            Thread {
+                repeat(250) { i ->
+                    queue.enqueue(
+                        "s$t", PendingTurn("m-$t-$i", "coder", "id-$t-$i"),
+                    )
+                }
+            }
+        }
+        producers.forEach { it.start() }
+        producers.forEach { it.join() }
+        for (t in 0 until 4) {
+            // Depth cap keeps the newest MAX_DEPTH per session.
+            assertEquals(PendingTurnQueue.MAX_DEPTH, queue.size("s$t"))
+            while (true) {
+                val turn = queue.poll("s$t") ?: break
+                assertTrue(consumed.add(turn.sendId!!))
+            }
+        }
+        assertEquals(4 * PendingTurnQueue.MAX_DEPTH, consumed.size)
+    }
+
+    @Test
+    fun keyLookupCacheTtlsAndIdentity() {
+        var now = 0L
+        val cache = Wiring.KeyLookupCache(nowMs = { now })
+        val hash = Wiring.secretHash("sk-test-value")
+        assertEquals(hash, Wiring.secretHash("sk-test-value"))
+        assertFalse(hash.contains("sk-test"))
+        assertNull(cache.identity(hash))
+        assertFalse(cache.isNegative(hash))
+        cache.rememberNegative(hash)
+        assertTrue(cache.isNegative(hash))
+        now += Wiring.KeyLookupCache.NEGATIVE_TTL_MS + 1
+        assertFalse(cache.isNegative(hash))
+        cache.rememberIdentity(
+            hash, Wiring.KeyLookupCache.Identity("key-1", KeyProvider.GEMINI),
+        )
+        assertEquals("key-1", cache.identity(hash)?.id)
+        cache.forgetIdentity(hash)
+        assertNull(cache.identity(hash))
+        cache.rememberSiblings(KeyProvider.GEMINI, setOf("a", "b"))
+        assertEquals(setOf("a", "b"), cache.siblingIds(KeyProvider.GEMINI))
+        now += Wiring.KeyLookupCache.SIBLING_TTL_MS + 1
+        assertNull(cache.siblingIds(KeyProvider.GEMINI))
+        cache.rememberSiblings(KeyProvider.GEMINI, setOf("a"))
+        cache.invalidateProvider(KeyProvider.GEMINI)
+        assertNull(cache.siblingIds(KeyProvider.GEMINI))
+        assertNull(cache.snapshot(KeyProvider.GEMINI))
+        assertNull(cache.hasKeys(KeyProvider.GEMINI))
+    }
+
+    @Test
+    fun compactWireCountsAndStubsToolCallArguments() {
+        val bigArgs = """{"path":"a.kt","content":"${"x".repeat(5_000)}"}"""
+        val wire = mutableListOf(
+            WireMessage.system("sys"),
+            WireMessage.user("go"),
+            WireMessage.assistant(
+                null,
+                listOf(WireToolCall("c1", "write_file", bigArgs)),
+            ),
+            WireMessage.toolResult("c1", "wrote"),
+            WireMessage.assistant(
+                null,
+                listOf(WireToolCall("c2", "write_file", bigArgs)),
+            ),
+        )
+        Wiring.compactWire(wire, maxChars = 1_000)
+        // Oldest arguments stubbed to valid JSON; newest untouched.
+        assertEquals("{}", wire[2].toolCalls[0].argumentsJson)
+        assertEquals(bigArgs, wire[4].toolCalls[0].argumentsJson)
+        // Under the cap: no-op.
+        val small = mutableListOf(WireMessage.user("hi"))
+        Wiring.compactWire(small, maxChars = 1_000)
+        assertEquals("hi", small[0].content)
     }
 }

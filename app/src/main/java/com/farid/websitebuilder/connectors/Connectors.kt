@@ -128,6 +128,10 @@ internal fun googleRedirectScheme(clientId: String?): String? {
     if (prefix.isEmpty() || !prefix.all { it in 'a'..'z' || it in '0'..'9' || it == '-' }) {
         return null
     }
+    // Pass-3 L8: the build-time placeholder must never pass as a real
+    // client id (it previously passed validation + the resolve check
+    // and launched to Google with a bogus client).
+    if (prefix == "replace-with-client-id-prefix") return null
     return "com.googleusercontent.apps.$prefix"
 }
 
@@ -199,16 +203,47 @@ internal fun missingGrantedScopes(requested: List<String>, granted: String?): Li
 }
 
 /**
+ * Granted scopes beyond what [def] currently requests (pass-3 L6):
+ * pre-narrowing legacy tokens (gmail send, calendar events,
+ * drive.readonly, …) still sitting in the store. Short-form echoes of
+ * a requested scope are not excess. Pure; unit-tested.
+ */
+internal fun excessGrantedScopes(def: ConnectorDef, granted: List<String>): List<String> {
+    val requested = def.scopes.toSet()
+    val requestedShort = requested.map {
+        it.removePrefix("https://www.googleapis.com/auth/")
+    }.toSet()
+    return granted.filter { scope ->
+        scope !in requested &&
+            scope.removePrefix("https://www.googleapis.com/auth/") !in requestedShort
+    }
+}
+
+/**
  * wa.me share URL for the WhatsApp stopgap, or null for an unusable
  * number. [phone] may be blank (WhatsApp then asks whom to send to);
- * otherwise digits only after stripping +, spaces and dashes, 7–15
- * digits (ITU E.164 bounds). Message is percent-encoded. Pure.
+ * otherwise a country-code number: a leading 00 is stripped, a
+ * leading 0 (local format, no country code) and any letters are
+ * rejected, 7–15 digits (ITU E.164 bounds). At least one of number /
+ * message must be non-empty. Message is percent-encoded. Pure.
  */
 internal fun whatsAppShareUrl(phone: String?, message: String): String? {
-    val digits = phone.orEmpty().filter { it in '0'..'9' }
+    val rawPhone = phone.orEmpty().trim()
+    // Pass-3 L2: letters must not be silently dropped into a different
+    // number; only digits and ordinary phone punctuation are accepted.
+    if (rawPhone.any { it !in '0'..'9' && it !in "+ -()." }) return null
+    var digits = rawPhone.filter { it in '0'..'9' }
+    // International call prefix: 00880… is +880…; wa.me wants the bare
+    // country code with no leading 00.
+    if (digits.startsWith("00")) digits = digits.removePrefix("00")
+    // A remaining leading 0 is a local-format number with no country
+    // code (01…), which wa.me rejects — refuse instead of dead-ending.
+    if (digits.startsWith("0")) return null
     if (digits.isNotEmpty() && digits.length !in 7..15) return null
-    val base = if (digits.isEmpty()) "https://wa.me/" else "https://wa.me/$digits"
     val text = message.trim()
+    // Bare https://wa.me/ with neither number nor message goes nowhere.
+    if (digits.isEmpty() && text.isEmpty()) return null
+    val base = if (digits.isEmpty()) "https://wa.me/" else "https://wa.me/$digits"
     return if (text.isEmpty()) base else base + "?text=" + percentEncode(text)
 }
 
@@ -228,6 +263,17 @@ private fun percentEncode(value: String): String {
     return out.toString()
 }
 
+/**
+ * Pass-3 M4: the material privacy fact of connecting Google — content
+ * the agent reads leaves the phone to whichever AI model provider
+ * (including free third-party lanes) runs the turn. Shown on every
+ * Google card and in the connect dialog; tokens staying on-phone is
+ * only half the story.
+ */
+internal const val GOOGLE_CONTENT_DISCLOSURE_BN: String =
+    "গোপনীয়তা: এজেন্ট ইমেইল/ক্যালেন্ডার/Drive পড়লে সেই লেখা AI মডেলের " +
+        "সার্ভারে যাবে (বিনামূল্যের তৃতীয়-পক্ষ মডেলও হতে পারে)। টোকেন ফোনেই থাকে।"
+
 /** Numbered Google setup checklist (pass-2 M4), shared by the three cards. */
 private fun googleHelpBn(apiName: String): String =
     "ধাপে ধাপে করুন:\n" +
@@ -241,7 +287,13 @@ private fun googleHelpBn(apiName: String): String =
         "৪) সেই Client ID এখানে বসান। একই Client ID Gmail/Calendar/Drive তিনটিতেই " +
         "চলবে, আর তা অ্যাপ বানানোর সময় দেওয়া GOOGLE_OAUTH_CLIENT_ID-এর সঙ্গে " +
         "হুবহু মিলতে হবে — না মিললে সাইন-ইন শেষে অ্যাপে ফিরতে পারবে না।\n" +
-        "Redirect URI আলাদা করে বসাতে হয় না — তা Client ID থেকেই তৈরি হয়।"
+        "৫) সাইন-ইনের সময় Google ‘unverified app’ সতর্কতা দেখাতে পারে " +
+        "(Advanced → Go to … (unsafe)) — নিজের Test user হিসেবে শুধু নিজের " +
+        "অ্যাকাউন্টেই এগিয়ে যান। Gmail পড়ার অনুমতি (gmail.readonly) restricted " +
+        "scope: সবার জন্য প্রকাশ করতে Google-এর যাচাই (verification) ও নিরাপত্তা " +
+        "মূল্যায়ন লাগবে; Testing অবস্থায় শুধু যোগ করা Test user-রাই যুক্ত হতে পারবে।\n" +
+        "Redirect URI আলাদা করে বসাতে হয় না — তা Client ID থেকেই তৈরি হয়।\n" +
+        GOOGLE_CONTENT_DISCLOSURE_BN
 
 object Connectors {
 

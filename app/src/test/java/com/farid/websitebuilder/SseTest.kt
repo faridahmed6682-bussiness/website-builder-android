@@ -5,6 +5,7 @@ import com.farid.websitebuilder.net.SseParser
 import com.farid.websitebuilder.net.parseSse
 import com.farid.websitebuilder.net.readSseEvents
 import okio.Buffer
+import okio.buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -332,5 +333,51 @@ class SsePass2Test {
             threw = true
         }
         assertTrue(threw)
+    }
+}
+
+class SsePass3Test {
+
+    @Test
+    fun `cr-only event dispatches without waiting for next chunk`() {
+        val pipe = okio.Pipe(8_192)
+        val seen = java.util.concurrent.CopyOnWriteArrayList<SseEvent>()
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val reader = Thread {
+            readSseEvents(pipe.source.buffer()) { event ->
+                seen.add(event)
+                latch.countDown()
+                true
+            }
+        }
+        reader.isDaemon = true
+        reader.start()
+        val sink = okio.Buffer()
+        sink.writeUtf8("data: a\r\r")
+        pipe.sink.write(sink, sink.size)
+        pipe.sink.flush()
+        // The blank CR line must dispatch even though no further
+        // byte has arrived (pass-3 M12).
+        assertTrue(latch.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        assertEquals(listOf(SseEvent("a")), seen.toList())
+        val done = okio.Buffer()
+        done.writeUtf8("data: [DONE]\r\r")
+        pipe.sink.write(done, done.size)
+        pipe.sink.flush()
+        pipe.sink.close()
+        reader.join(5_000)
+        assertFalse(reader.isAlive)
+    }
+
+    @Test
+    fun `activity callback fires for keepalive lines`() {
+        var activity = 0
+        val seen = mutableListOf<SseEvent>()
+        readSseEvents(
+            Buffer().writeUtf8(": PROCESSING\n\ndata: a\n\ndata: [DONE]\n\n"),
+            onActivity = { activity++ },
+        ) { seen.add(it); true }
+        assertEquals(listOf(SseEvent("a")), seen)
+        assertTrue("activity=$activity", activity >= 3)
     }
 }

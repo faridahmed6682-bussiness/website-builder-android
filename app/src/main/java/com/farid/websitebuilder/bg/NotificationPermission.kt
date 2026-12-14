@@ -147,7 +147,13 @@ object NotificationPermission {
         activity: Activity,
         launcher: ActivityResultLauncher<String>,
     ): Boolean {
-        if (!needsPermission(activity)) return false
+        if (!needsPermission(activity)) {
+            // P3-BG-09: permission is granted but the user may have
+            // deleted the alert channels in system settings; this
+            // explicit settings tap is the way back.
+            Notifications.ensureAlertChannels(activity)
+            return false
+        }
         if (isPermanentlyDenied(activity)) {
             openNotificationSettings(activity)
             return true

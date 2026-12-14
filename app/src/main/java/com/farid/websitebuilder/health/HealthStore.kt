@@ -35,16 +35,6 @@ class HealthStore(context: Context) {
         }
     }
 
-    fun clear() {
-        synchronized(LOCK) {
-            prefs.edit().remove(KEY_SNAPSHOT).apply()
-            HealthGate.update(HealthSnapshot(), force = true)
-        }
-    }
-
-    /** 0 when no check has ever completed. */
-    fun lastCheckedAtMs(): Long = load().checkedAtMs
-
     companion object {
         // Process-wide: every checker/worker/UI builds its own store
         // instance, so a per-instance lock serialised nothing.
@@ -81,9 +71,7 @@ class HealthStore(context: Context) {
  *         if (HealthGate.isLaneSkipped(provider.id, clock())) continue
  *     Own keys need no extra hook: a DEAD verdict disables the key in
  *     KeyPool, a 429/403 parks it there, so KeyPoolKeySource already
- *     withholds them. [skippedKeyIds] exists for any future KeySource
- *     that does not go through KeyPool; key skip windows now mirror
- *     those pool parks exactly.
+ *     withholds them; key skip windows mirror those pool parks exactly.
  *
  * REQUIRED Router contract (net slice): the gate is advisory, never a
  * hard block. A models-endpoint verdict does not prove chat is dead,
@@ -100,16 +88,13 @@ object HealthGate {
      * holds: a stale [HealthStore.load] (or a losing race between two
      * runs) must not regress lane skips. Partial runs keep the previous
      * `checkedAtMs`, so equal timestamps still update entry verdicts.
-     * [force] is for an explicit clear only.
      */
     @Synchronized
-    fun update(next: HealthSnapshot, force: Boolean = false) {
-        if (force || next.checkedAtMs >= snapshot.checkedAtMs) {
+    fun update(next: HealthSnapshot) {
+        if (next.checkedAtMs >= snapshot.checkedAtMs) {
             snapshot = next
         }
     }
-
-    fun current(): HealthSnapshot = snapshot
 
     /** True while [providerId]'s keyless lane is health-skipped. */
     fun isLaneSkipped(
@@ -117,10 +102,4 @@ object HealthGate {
         nowMs: Long = System.currentTimeMillis(),
     ): Boolean = snapshot.entry(HealthEntry.laneId(providerId))
         ?.isSkipped(nowMs) == true
-
-    fun skippedLaneIds(nowMs: Long = System.currentTimeMillis()): Set<String> =
-        snapshot.skippedLaneIds(nowMs)
-
-    fun skippedKeyIds(nowMs: Long = System.currentTimeMillis()): Set<String> =
-        snapshot.skippedKeyIds(nowMs)
 }

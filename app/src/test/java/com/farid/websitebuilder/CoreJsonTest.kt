@@ -801,4 +801,18 @@ class CoreJsonTest {
         )
         assertEquals(1, message.toolCalls.count { it.isFinished })
     }
+
+    @Test
+    fun parseItselfCapsOversizedInput() {
+        // The cap is in parse(), not only parseOrNull: a stored-file
+        // caller cannot reopen the OOM by choosing parse().
+        val oversized = "\"" + "x".repeat(4 * 1024 * 1024) + "\""
+        try {
+            Json.parse(oversized)
+            fail("expected JsonParseException for oversized input")
+        } catch (expected: JsonParseException) {
+            // expected
+        }
+        assertNull(Json.parseOrNull(oversized))
+    }
 }

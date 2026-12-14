@@ -46,8 +46,12 @@ import kotlinx.coroutines.withTimeout
  *    round-cap / loop / error outcome is FAILED, its partial staging is
  *    kept for inspection, and it never counts towards `allDone`.
  *  - One batch token budget ([DEFAULT_BATCH_TOKEN_BUDGET], in+out, retries
- *    included) caps delegate spend; slices that would start over budget
- *    fail without running instead of draining the key pool.
+ *    included) caps delegate spend; a slice reserves worst-case output
+ *    PLUS an estimated input allowance per round before starting (input
+ *    re-sent every round is the larger term), reconciles to reported
+ *    actuals at settle, and a provider that reports no usage is charged
+ *    an estimated floor instead of zero. Slices that would start over
+ *    budget fail without running instead of draining the key pool.
  *  - Cancelling the calling coroutine cancels every slice, including ones
  *    still queued on the semaphore. [stopSlice] cancels one slice only.
  *
@@ -93,8 +97,10 @@ enum class SliceStatus {
 }
 
 enum class StopReason {
-    COMPLETED, MAX_ROUNDS, LOOP_DETECTED, TIMEOUT, CANCELLED, ERROR,
-    DEPENDENCY_FAILED, MERGE_ERROR, VALIDATION_REJECTED, BUDGET_EXCEEDED,
+    COMPLETED, MAX_ROUNDS, TIMEOUT, CANCELLED, ERROR,
+    DEPENDENCY_FAILED, MERGE_ERROR, BUDGET_EXCEEDED,
+    /** Coder reported completion but wrote none of its assigned files. */
+    NO_FILES_WRITTEN,
 }
 
 /** Immutable UI/persistence snapshot of one slice; keyed by stable [id]. */
@@ -141,7 +147,18 @@ data class SliceResult(
     val attempts: Int = 1,
     /** Any call for this slice hit a trains-on-prompts lane. */
     val trainsOnPrompts: Boolean = false,
-)
+) {
+    /**
+     * Fully successful: DONE/COMPLETED with nothing held back at merge.
+     * A held-back slice keeps status DONE (part of it merged) but is NOT
+     * complete — dependents must not run against the stale workspace
+     * copy of a held-back file, and the batch is not all-done.
+     */
+    val isComplete: Boolean
+        get() = status == SliceStatus.DONE &&
+            stopReason == StopReason.COMPLETED &&
+            filesHeldBack.isEmpty()
+}
 
 data class DelegateResult(
     /** One entry per requested slice, in request order. Empty when rejected. */
@@ -151,9 +168,7 @@ data class DelegateResult(
 ) {
     val rejected: Boolean get() = validationErrors.isNotEmpty()
     val allDone: Boolean
-        get() = !rejected && slices.isNotEmpty() && slices.all {
-            it.status == SliceStatus.DONE && it.stopReason == StopReason.COMPLETED
-        }
+        get() = !rejected && slices.isNotEmpty() && slices.all { it.isComplete }
     val anyDone: Boolean get() = slices.any { it.status == SliceStatus.DONE }
 
     /** True when any slice call hit a trains-on-prompts lane: label the turn. */
@@ -260,6 +275,7 @@ class SliceContext internal constructor(
 data class SliceOutcome(
     val summary: String,
     val filesWritten: List<String> = emptyList(),
+    /** Reported usage; 0+0 means "provider reported none" (floored). */
     val tokensIn: Int = 0,
     val tokensOut: Int = 0,
     val stopReason: StopReason = StopReason.COMPLETED,
@@ -328,13 +344,60 @@ private val SLICE_ID = Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 const val DEFAULT_MAX_CONCURRENT = 2
 
 /**
- * Default per-batch token budget (in+out). Six coder slices reserve
- * 6 x 8 rounds x 8k output = 384k worst case; the budget admits one
- * full batch of reservations, then reconciled actual input+output
- * spend decides whether later-wave slices may still start. A retry
- * reuses its slice's reservation instead of doubling the batch.
+ * Default per-batch token budget (in+out). A coder slice reserves
+ * 8 rounds x (8k output + [ESTIMATED_INPUT_TOKENS_PER_ROUND] input)
+ * = 160k, so the budget admits two full coder reservations in
+ * parallel; reconciled actual input+output spend then decides
+ * whether later-wave slices may still start. A retry reuses its
+ * slice's reservation instead of doubling the batch.
  */
 const val DEFAULT_BATCH_TOKEN_BUDGET = 400_000L
+
+/**
+ * Estimated input tokens charged per round in a slice's reservation.
+ * The slice wire (system prompt + slice prompt + tool results) is
+ * re-sent every round and grows as tool results accumulate, so
+ * reserving output alone understated a coder's spend several-fold.
+ * 12k/round is a mid-wire estimate (the coordinator caps the wire
+ * well above this; a slice that actually spends more is reconciled
+ * to its reported actuals at settle and blocks later waves/retries).
+ */
+const val ESTIMATED_INPUT_TOKENS_PER_ROUND = 12_000
+
+/**
+ * Floor charged (as input) when a finished attempt reports zero
+ * usage: some providers/lanes return no usage object, and counting
+ * that as zero fully released the reservation, letting later waves
+ * start uncharged. One round's estimated input is the minimum a
+ * completed attempt can plausibly have spent.
+ */
+const val UNKNOWN_USAGE_FLOOR_TOKENS = ESTIMATED_INPUT_TOKENS_PER_ROUND
+
+/** Worst-case reservation for one slice: output + estimated input. */
+internal fun sliceTokenReservation(role: AgentRole): Long =
+    role.maxRounds.toLong() *
+        (role.maxOutputTokens.toLong() + ESTIMATED_INPUT_TOKENS_PER_ROUND)
+
+/**
+ * Pre-retry budget check against reconciled actuals, not the raw
+ * reservation ledger (which by construction never exceeds the
+ * budget while the slice runs, so it could never fire). [ledger]
+ * holds settled actuals + active reservations including this
+ * slice's own [reservation]; the retry may spend the unspent part
+ * of that reservation, so it is refused only when the first
+ * attempt's actual [actualSpent] already pushed the batch over.
+ */
+internal fun retryExceedsBudget(
+    ledger: Long,
+    reservation: Long,
+    actualSpent: Long,
+    budget: Long,
+): Boolean {
+    if (budget <= 0L) return false
+    val projected = ledger - reservation + actualSpent +
+        (reservation - actualSpent).coerceAtLeast(0L)
+    return projected > budget
+}
 
 /** Base delay before the single transient retry (+ up to 1 s jitter). */
 const val DEFAULT_RETRY_BACKOFF_MS = 2_000L
@@ -510,11 +573,11 @@ class SubagentEngine(
     private val clock: () -> Long = System::currentTimeMillis,
     /**
      * Aggregate in+out token budget for ONE delegate batch, retries
-     * included. A slice reserves its worst-case output
-     * (maxRounds x maxOutputTokens) before starting and reconciles to
-     * actual spend when it settles; a slice that cannot reserve inside
-     * the budget fails without running. 0 or negative disables the cap
-     * (not recommended on free-tier keys).
+     * included. A slice reserves worst-case output plus estimated
+     * input ([sliceTokenReservation]) before starting and reconciles
+     * to actual spend when it settles; a slice that cannot reserve
+     * inside the budget fails without running. 0 or negative disables
+     * the cap (not recommended on free-tier keys).
      */
     private val batchTokenBudget: Long = DEFAULT_BATCH_TOKEN_BUDGET,
     /** Delay before the single transient retry; jitter is added on top. */
@@ -535,8 +598,6 @@ class SubagentEngine(
 
     @Volatile
     private var runJob: Job? = null
-
-    val isRunning: Boolean get() = runJob?.isActive == true
 
     /**
      * Stop one slice; siblings and the coordinator continue (R6 §6.2).
@@ -597,18 +658,28 @@ class SubagentEngine(
                         results[slice.id] = cancelledResult(slice)
                         false
                     } else {
+                        // isComplete, not just DONE: a dependency whose
+                        // merge held files back left the workspace copy
+                        // stale, so dependents must not build on it.
                         val failedDep = slice.dependsOn.firstOrNull { dep ->
-                            results[dep]?.status != SliceStatus.DONE
+                            results[dep]?.isComplete != true
                         }
                         if (failedDep == null) {
                             true
                         } else {
+                            val heldBack = results[failedDep]
+                                ?.filesHeldBack.orEmpty()
                             val result = SliceResult(
                                 id = slice.id,
                                 role = slice.role,
                                 status = SliceStatus.FAILED,
                                 stopReason = StopReason.DEPENDENCY_FAILED,
-                                error = "dependency '$failedDep' did not finish",
+                                error = if (heldBack.isEmpty()) {
+                                    "dependency '$failedDep' did not finish"
+                                } else {
+                                    "dependency '$failedDep' merge held " +
+                                        "back $heldBack; workspace copy is stale"
+                                },
                             )
                             results[slice.id] = result
                             updateState(slice.id) {
@@ -740,11 +811,12 @@ class SubagentEngine(
         // Stopped while queued on the semaphore / in a later wave.
         if (slice.id in individuallyStopped) return cancelledResult(slice)
 
-        // Batch token budget: reserve worst-case output up front so
-        // parallel slices cannot each pass a check-then-spend race, then
-        // reconcile to actual in+out spend in the finally below.
+        // Batch token budget: reserve worst-case output PLUS estimated
+        // input up front so parallel slices cannot each pass a
+        // check-then-spend race, then reconcile to actual in+out spend
+        // in the finally below.
         val reservation = if (batchTokenBudget > 0L) {
-            slice.role.maxRounds.toLong() * slice.role.maxOutputTokens.toLong()
+            sliceTokenReservation(slice.role)
         } else {
             0L
         }
@@ -831,13 +903,41 @@ class SubagentEngine(
                             ),
                         )
                     }
-                    tokensInTotal += outcome.tokensIn.coerceAtLeast(0)
-                    tokensOutTotal += outcome.tokensOut.coerceAtLeast(0)
+                    val reportedIn = outcome.tokensIn.coerceAtLeast(0)
+                    val reportedOut = outcome.tokensOut.coerceAtLeast(0)
+                    tokensInTotal += reportedIn
+                    tokensOutTotal += reportedOut
+                    if (reportedIn + reportedOut == 0 && reservation > 0L) {
+                        // Provider reported no usage: charge the floor
+                        // instead of releasing the whole reservation.
+                        tokensInTotal += UNKNOWN_USAGE_FLOOR_TOKENS
+                    }
                     trainsOnPrompts = trainsOnPrompts || outcome.trainsOnPrompts
                     val written = outcome.filesWritten
                         .mapNotNull { canonicalisePath(it) }
                         .distinctBy { it.lowercase() }
                     val summary = outcome.summary.take(MAX_SUMMARY_CHARS)
+                    if (outcome.stopReason == StopReason.COMPLETED &&
+                        slice.role.writesAllowed && written.isEmpty()
+                    ) {
+                        // A coder that only replied with summary text
+                        // did none of its assigned work: FAILED, never
+                        // DONE, so dependents do not build on files
+                        // that were never written.
+                        return settleFailed(
+                            slice, startedAt, attempt,
+                            status = SliceStatus.FAILED,
+                            stopReason = StopReason.NO_FILES_WRITTEN,
+                            error = "coder slice completed without " +
+                                "writing any assigned file " +
+                                slice.files.toString(),
+                            tokensIn = tokensInTotal,
+                            tokensOut = tokensOutTotal,
+                            trainsOnPrompts = trainsOnPrompts,
+                            summary = summary,
+                            filesWritten = written,
+                        )
+                    }
                     if (outcome.stopReason != StopReason.COMPLETED) {
                         // Round cap / loop / runner-reported error: partial
                         // work is reported, kept in staging, never merged,
@@ -922,8 +1022,16 @@ class SubagentEngine(
                     }
                     throw e // whole-run cancel: propagate, never swallow
                 } catch (e: TransientSliceException) {
-                    tokensInTotal += e.tokensIn.coerceAtLeast(0)
-                    tokensOutTotal += e.tokensOut.coerceAtLeast(0)
+                    val transientIn = e.tokensIn.coerceAtLeast(0)
+                    val transientOut = e.tokensOut.coerceAtLeast(0)
+                    tokensInTotal += transientIn
+                    tokensOutTotal += transientOut
+                    if (transientIn + transientOut == 0 && reservation > 0L) {
+                        // Same unknown-usage floor as a finished
+                        // attempt: a retried slice's first attempt is
+                        // never charged as zero.
+                        tokensInTotal += UNKNOWN_USAGE_FLOOR_TOKENS
+                    }
                     trainsOnPrompts = trainsOnPrompts || e.trainsOnPrompts
                     if (attempt >= 2) {
                         return settleFailed(
@@ -936,8 +1044,13 @@ class SubagentEngine(
                             trainsOnPrompts = trainsOnPrompts,
                         )
                     }
-                    if (batchTokenBudget > 0L &&
-                        batchTokensUsed.get() > batchTokenBudget
+                    if (retryExceedsBudget(
+                            ledger = batchTokensUsed.get(),
+                            reservation = reservation,
+                            actualSpent = tokensInTotal.toLong() +
+                                tokensOutTotal.toLong(),
+                            budget = batchTokenBudget,
+                        )
                     ) {
                         return settleFailed(
                             slice, startedAt, attempt,
@@ -1080,43 +1193,4 @@ class SubagentEngine(
         }
     }
 
-    companion object {
-        /**
-         * JSON schema for registering `delegate_slices` with the coordinator
-         * model (depth 0 only — never offered to subagents).
-         */
-        const val DELEGATE_SLICES_TOOL_NAME = "delegate_slices"
-
-        val DELEGATE_SLICES_TOOL_SCHEMA: String = """
-            {
-              "name": "delegate_slices",
-              "description": "Delegate 2-6 independent slices to background subagents running in parallel waves (max 2 at once). Coder slices must own disjoint file sets. Returns after all slices settle, with per-slice status, merged files and summary. Use only when the work splits cleanly; otherwise do it yourself.",
-              "parameters": {
-                "type": "object",
-                "properties": {
-                  "goal": {"type": "string"},
-                  "architecture": {"type": "string", "description": "Shared contracts every slice must follow, max 2000 chars."},
-                  "slices": {
-                    "type": "array", "minItems": 2, "maxItems": 6,
-                    "items": {
-                      "type": "object",
-                      "properties": {
-                        "id": {"type": "string"},
-                        "role": {"type": "string", "enum": ["research", "planner", "coder", "reviewer"]},
-                        "title": {"type": "string", "maxLength": 120},
-                        "files": {"type": "array", "maxItems": 20, "items": {"type": "string"}},
-                        "depends_on": {"type": "array", "items": {"type": "string"}},
-                        "prompt": {"type": "string", "maxLength": 4000},
-                        "acceptance": {"type": "string", "maxLength": 1000},
-                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 180000}
-                      },
-                      "required": ["id", "role", "title", "prompt"]
-                    }
-                  }
-                },
-                "required": ["goal", "slices"]
-              }
-            }
-        """.trimIndent()
-    }
 }

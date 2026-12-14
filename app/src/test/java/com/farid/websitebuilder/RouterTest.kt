@@ -172,10 +172,12 @@ private class Harness(
         preferFree: Boolean = false,
         allowKeyless: Boolean = false,
         maxAttempts: Int = 24,
-        deadlineMs: Long = 180_000L,
+        deadlineMs: Long? = 180_000L,
+        idleDeadlineMs: Long = 180_000L,
+        totalDeadlineMs: Long? = null,
         reasoningEffort: String? = null,
         onDelta: (String) -> Unit = {},
-        onReasoningDelta: (String) -> Unit = {},
+        onReasoningDelta: ((String) -> Unit)? = null,
     ): RoutedResult = runBlocking {
         router.chat(
             task = task,
@@ -186,6 +188,8 @@ private class Harness(
             allowKeyless = allowKeyless,
             maxAttempts = maxAttempts,
             deadlineMs = deadlineMs,
+            idleDeadlineMs = idleDeadlineMs,
+            totalDeadlineMs = totalDeadlineMs,
             reasoningEffort = reasoningEffort,
             onDelta = onDelta,
             onReasoningDelta = onReasoningDelta,
@@ -268,7 +272,10 @@ class RouterCooldownStoreTest {
         }
         val snapshot = store.snapshot()
         assertEquals(
-            setOf("disabled", "cooldownUntilMs", "usesToday", "dayBucket", "lastUsedMs"),
+            setOf(
+                "disabled", "cooldownUntilMs", "usesToday", "dayBucket",
+                "lastUsedMs", "cooldownSetMs", "recentUsesMs",
+            ),
             snapshot.getValue("k").keys,
         )
 
@@ -673,36 +680,35 @@ class RouterFallbackTest {
     }
 
     @Test
-    fun `server error falls to the next key on the same model`() {
+    fun `server error skips other keys and falls to the next model`() {
         val first = geminiKey(1, projectId = "proj-a")
         val second = geminiKey(2, projectId = "proj-a")
         val harness = Harness(
             mapOf(Providers.GEMINI.id to listOf(first, second)),
         )
         harness.transport.enqueue(500, errorJson("boom"))
-        harness.transport.enqueue(200, sseReply("second key"))
+        harness.transport.enqueue(200, sseReply("next model"))
 
         val result = harness.chat()
 
-        assertEquals("second key", result.result.content)
-        assertEquals(second.id, result.keyId)
+        assertEquals("next model", result.result.content)
+        assertEquals("gemini-3.1-flash-lite", result.model)
         assertEquals(2, result.attempts)
-        // Same model both times: key rotation before model drop.
-        assertEquals(
-            listOf("Bearer fake-gemini-key-1", "Bearer fake-gemini-key-2"),
-            harness.transport.requests.map { it.authorization },
+        // Pass-3 H1: a 5xx is model/provider-shaped; the candidate's
+        // other keys are NOT walked on the doomed model.
+        assertTrue(
+            harness.transport.requests[0].body
+                .contains("gemini-3.5-flash-lite"),
         )
         assertTrue(
-            harness.transport.requests.all {
-                it.body.contains("gemini-3.5-flash-lite")
-            },
+            harness.transport.requests[1].body
+                .contains("gemini-3.1-flash-lite"),
         )
-        // M1: a 5xx does not park the key; the model is parked 30 s
-        // (then cleared by the same-model success). The HTTP failure
-        // still counts against the shared daily budget (2 total).
+        // M1: a 5xx does not park the key; the model is parked 30 s.
+        // The HTTP failure still counts against the daily budget.
         assertFalse(harness.cooldowns.isParked(first.id, NOW))
         assertEquals(
-            0L,
+            NOW + 30_000L,
             harness.cooldowns
                 .entry("model:gemini:gemini-3.5-flash-lite").cooldownUntilMs,
         )
@@ -712,23 +718,28 @@ class RouterFallbackTest {
     @Test
     fun `transport failure falls back but does not count against the budget`() {
         val first = geminiKey(1, projectId = "proj-a")
-        val second = geminiKey(2, projectId = "proj-a")
+        val groq = key(Providers.GROQ.id, "fake-groq-key-1")
         val harness = Harness(
-            mapOf(Providers.GEMINI.id to listOf(first, second)),
+            mapOf(
+                Providers.GEMINI.id to listOf(first, geminiKey(2)),
+                Providers.GROQ.id to listOf(groq),
+            ),
         )
         harness.transport.enqueueFailure(IOException("socket closed"))
         harness.transport.enqueue(200, sseReply("recovered"))
 
         val result = harness.chat()
 
-        assertEquals(second.id, result.keyId)
+        // Pass-3 M4: one transport failure skips the whole provider
+        // this turn (no key walk); the next provider serves.
+        assertEquals(Providers.GROQ.id, result.providerId)
         assertEquals(2, result.attempts)
         // M1: transport failure parks neither key nor model.
         assertFalse(harness.cooldowns.isParked(first.id, NOW))
         // L12: per-key use refunded too, not just the shared budget.
         assertEquals(0, harness.cooldowns.entry(first.id).usesToday)
-        // Only the successful HTTP response counted.
-        assertEquals(1, harness.cooldowns.entry("budget:gemini:proj-a").usesToday)
+        // The transport reservation was refunded in full.
+        assertEquals(0, harness.cooldowns.entry("budget:gemini:proj-a").usesToday)
     }
 
     @Test
@@ -736,18 +747,17 @@ class RouterFallbackTest {
         val harness = Harness(
             mapOf(Providers.GEMINI.id to listOf(geminiKey(1), geminiKey(2))),
         )
-        // M1: 5xx parks the model, not the keys, so the chain walks
-        // all four Gemini models with both keys (8 sends), then stops:
-        // no keyless lane is called behind the caller's back.
-        repeat(8) { harness.transport.enqueue(503, errorJson("still boom")) }
+        // Pass-3 H1: 5xx parks the model and skips its other keys,
+        // so four Gemini models cost 4 sends, not 2 keys x 4 models.
+        repeat(4) { harness.transport.enqueue(503, errorJson("still boom")) }
 
         val e = assertThrows(NoProviderAvailableException::class.java) {
             harness.chat(allowKeyless = false)
         }
-        assertEquals(8, e.attempts)
+        assertEquals(4, e.attempts)
         assertEquals(503, e.lastError?.httpStatus)
         assertTrue(e.message!!.contains("HTTP 503"))
-        assertEquals(8, harness.transport.requests.size)
+        assertEquals(4, harness.transport.requests.size)
         assertTrue(
             harness.transport.requests.all {
                 it.url.contains("generativelanguage.googleapis.com")
@@ -897,7 +907,7 @@ class RouterFallbackTest {
     }
 
     @Test
-    fun `empty reply is a failure and falls to the next key`() {
+    fun `empty reply is a failure and falls to the next model`() {
         val first = geminiKey(1)
         val harness = Harness(
             mapOf(Providers.GEMINI.id to listOf(first, geminiKey(2))),
@@ -911,8 +921,10 @@ class RouterFallbackTest {
 
         val result = harness.chat()
         assertEquals("real answer", result.result.content)
+        assertEquals("gemini-3.1-flash-lite", result.model)
         assertEquals(2, result.attempts)
-        // Synthetic 502 is model-shaped (M1): key stays usable.
+        // Synthetic 502 is model-shaped (H1): key stays usable,
+        // other keys on the empty model are skipped.
         assertFalse(harness.cooldowns.isParked(first.id, NOW))
     }
 
@@ -960,10 +972,8 @@ class RouterFallbackTest {
         assertTrue(
             harness.transport.requests[1].body.contains("gemini-3.1-flash-lite"),
         )
-        assertEquals(
-            NOW + MINUTE,
-            harness.cooldowns.entry(first.id).cooldownUntilMs,
-        )
+        // Pass-3 M11: generic 400 parks nothing; the key is innocent.
+        assertEquals(0L, harness.cooldowns.entry(first.id).cooldownUntilMs)
     }
 
     @Test
@@ -1104,7 +1114,9 @@ class RouterFallbackTest {
             usesToday = 1
             dayBucket = Router.pacificDay(NOW)
         }
-        repeat(4) { harness.transport.enqueue(500, errorJson("boom")) }
+        // 401 is key-shaped: next key, same model, so the recorded
+        // order is exactly the key ordering under test.
+        repeat(4) { harness.transport.enqueue(401, errorJson("bad key")) }
 
         val e = assertThrows(NoProviderAvailableException::class.java) {
             harness.chat(maxAttempts = 4)
@@ -1419,7 +1431,8 @@ class RouterKeylessTest {
         val explicit = ModelRef(Providers.UNCLOSEAI.id, "", supportsTools = false)
         harness.transport.enqueue(500, errorJson("no catalog"))
         harness.transport.enqueue(200, sseReply("kilo fallback"))
-        harness.transport.enqueue(200, sseReply("kilo again"))
+        harness.transport.enqueue(200, """{"data":[{"id":"hermes-x"}]}""")
+        harness.transport.enqueue(200, sseReply("unclose again"))
 
         val result = harness.chat(explicit = explicit, allowKeyless = true)
         assertEquals(Providers.KILO.id, result.providerId)
@@ -1430,13 +1443,14 @@ class RouterKeylessTest {
             harness.cooldowns.entry("lane:uncloseai").cooldownUntilMs,
         )
 
-        // The failure is cached for five minutes: even after the 30 s
-        // lane park expires, no new discovery request is made yet.
+        // Pass-3 M8: a transient 5xx discovery failure is cached
+        // only for the 30 s park, so at +1 min discovery retries
+        // and the lane serves again.
         harness.now = NOW + MINUTE
         val second = harness.chat(explicit = explicit, allowKeyless = true)
-        assertEquals(Providers.KILO.id, second.providerId)
+        assertEquals(Providers.UNCLOSEAI.id, second.providerId)
         assertEquals(
-            1,
+            2,
             harness.transport.requests.count { it.method == "GET" },
         )
     }
@@ -1976,7 +1990,7 @@ class RouterPass2ClientTest {
         assertTrue(
             Http.streaming.connectionPool === Http.standard.connectionPool,
         )
-        assertEquals(150_000, Http.streaming.readTimeoutMillis)
+        assertEquals(200_000, Http.streaming.readTimeoutMillis)
     }
 
     @Test
@@ -2022,5 +2036,339 @@ class RouterPass2ClientTest {
         assertTrue(snapshot.containsKey("recent"))
         assertTrue(snapshot.containsKey("disabled-old"))
         assertTrue(snapshot.containsKey("preset-budget"))
+    }
+}
+
+// ------------------------------------------------------- pass-3 audit fixes
+
+class RouterPass3Test {
+
+    @Test
+    fun `reasoning-only reply falls back when reasoning is not shown`() {
+        val harness = Harness(
+            mapOf(Providers.GEMINI.id to listOf(geminiKey(1), geminiKey(2))),
+        )
+        harness.transport.enqueue(
+            200,
+            """data: {"choices":[{"delta":{"reasoning_content":"thinking only"},"finish_reason":"length"}]}""" +
+                "\n\ndata: [DONE]\n\n",
+        )
+        harness.transport.enqueue(200, sseReply("real answer"))
+        // No onReasoningDelta: reasoning is invisible (H2).
+        val result = harness.chat()
+        assertEquals("real answer", result.result.content)
+        assertEquals("gemini-3.1-flash-lite", result.model)
+        assertEquals(2, result.attempts)
+    }
+
+    @Test
+    fun `reasoning then mid-stream error falls back when not shown`() {
+        val harness = Harness(
+            mapOf(Providers.GEMINI.id to listOf(geminiKey(1))),
+        )
+        harness.transport.enqueue(
+            200,
+            """data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}""" +
+                "\n\n" +
+                """data: {"error":{"code":500,"message":"boom"}}""" +
+                "\n\ndata: [DONE]\n\n",
+        )
+        harness.transport.enqueue(200, sseReply("recovered"))
+        assertEquals("recovered", harness.chat().result.content)
+        assertEquals(2, harness.transport.requests.size)
+    }
+
+    @Test
+    fun `groq per-minute 429 and 403 park the provider not keys`() {
+        for (status in listOf(429, 403)) {
+            val groq = key(Providers.GROQ.id, "fake-groq-key-1")
+            val harness = Harness(
+                mapOf(
+                    Providers.GEMINI.id to listOf(geminiKey(1)),
+                    Providers.GROQ.id to listOf(groq, key(Providers.GROQ.id, "fake-groq-key-2")),
+                ),
+            )
+            harness.transport.enqueue(status, errorJson("slow down"))
+            harness.transport.enqueue(200, sseReply("gemini answer"))
+            val result = harness.chat(
+                explicit = ModelRef(Providers.GROQ.id, "openai/gpt-oss-20b"),
+            )
+            assertEquals("status $status", Providers.GEMINI.id, result.providerId)
+            assertEquals("status $status", 2, harness.transport.requests.size)
+            assertTrue(
+                "status $status",
+                harness.cooldowns.isParked("provider:groq", NOW),
+            )
+            assertFalse(
+                "status $status",
+                harness.cooldowns.isParked(groq.id, NOW),
+            )
+        }
+    }
+
+    @Test
+    fun `kilo hourly cap paces the lane out`() {
+        val harness = Harness()
+        val lane = harness.cooldowns.entry("lane:kilo")
+        repeat(200) { lane.recentUsesMs.addLast(NOW - it * 1_000L) }
+        val e = assertThrows(NoProviderAvailableException::class.java) {
+            harness.chat(
+                tools = listOf(ToolDef("write_file", "write")),
+                allowKeyless = true,
+            )
+        }
+        assertEquals(0, e.attempts)
+        assertTrue(harness.transport.requests.isEmpty())
+    }
+
+    @Test
+    fun `keyless bare retry counts against lane pacing`() {
+        val harness = Harness()
+        harness.transport.enqueue(400, errorJson("tools are not supported here"))
+        harness.transport.enqueue(200, sseReply("bare kilo"))
+        val result = harness.chat(
+            tools = listOf(ToolDef("write_file", "write")),
+            allowKeyless = true,
+        )
+        assertTrue(result.toolsDropped)
+        assertEquals(2, harness.cooldowns.entry("lane:kilo").usesToday)
+        assertEquals(2, harness.cooldowns.entry("lane:kilo").recentUsesMs.size)
+    }
+
+    @Test
+    fun `local request build failure aborts and parks nothing`() {
+        val only = geminiKey(1)
+        val harness = Harness(
+            mapOf(Providers.GEMINI.id to listOf(only, geminiKey(2))),
+        )
+        val e = assertThrows(ApiException::class.java) {
+            harness.chat(
+                tools = listOf(ToolDef("bad", "bad", parametersJson = "{not json")),
+            )
+        }
+        assertTrue(e.isLocalRequest)
+        assertTrue(harness.transport.requests.isEmpty())
+        assertFalse(harness.cooldowns.isParked(only.id, NOW))
+        assertEquals(0, harness.cooldowns.entry(only.id).usesToday)
+    }
+
+    @Test
+    fun `discovery embedding-only catalog falls back`() {
+        val harness = Harness()
+        harness.transport.enqueue(
+            200,
+            """{"data":[{"id":"text-embedding-3-small"}]}""",
+        )
+        harness.transport.enqueue(200, sseReply("kilo fallback"))
+        val result = harness.chat(
+            explicit = ModelRef(Providers.UNCLOSEAI.id, "", supportsTools = false),
+            allowKeyless = true,
+        )
+        assertEquals(Providers.KILO.id, result.providerId)
+    }
+
+    @Test
+    fun `free model gate rejects groq paid and gemini image ids`() {
+        assertFalse(Providers.isFreeModel(Providers.GROQ.id, "openai/gpt-5"))
+        assertTrue(Providers.isFreeModel(Providers.GROQ.id, "openai/gpt-oss-20b"))
+        assertFalse(
+            Providers.isFreeModel(Providers.GEMINI.id, "gemini-2.5-flash-image"),
+        )
+        assertFalse(
+            Providers.isFreeModel(Providers.GEMINI.id, "gemini-embedding-001"),
+        )
+        assertTrue(
+            Providers.isFreeModel(Providers.GEMINI.id, "gemini-3.5-flash-lite"),
+        )
+    }
+
+    @Test
+    fun `quota markers and basic auth echoes are scrubbed`() {
+        val harness = Harness(
+            mapOf(Providers.GEMINI.id to listOf(geminiKey(1))),
+        )
+        harness.transport.enqueue(
+            429,
+            """{"error":{"message":"authorization: Basic dXNlcjpwYXNzd29yZA== quota","details":[{"violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]},{"violations":[{"quotaId":"Bearer sekritvalue123456"}]}]}}""",
+        )
+        val e = assertThrows(NoProviderAvailableException::class.java) {
+            harness.chat(maxAttempts = 1)
+        }
+        assertFalse(e.message!!.contains("dXNlcjpwYXNzd29yZA"))
+        assertFalse(e.message!!.contains("sekritvalue123456"))
+        assertTrue(e.lastError!!.body.contains("PerDay"))
+        assertTrue(e.lastError!!.body.length <= 500)
+        assertTrue(e.lastError!!.isDailyQuota)
+    }
+
+    @Test
+    fun `error metadata without message is not stringified into body`() {
+        val harness = Harness(
+            mapOf(Providers.GEMINI.id to listOf(geminiKey(1))),
+        )
+        harness.transport.enqueue(
+            500,
+            """{"error":{"metadata":{"upstream":"sekritvalue123456"}}}""",
+        )
+        val e = assertThrows(NoProviderAvailableException::class.java) {
+            harness.chat(maxAttempts = 1)
+        }
+        assertFalse(e.message!!.contains("sekritvalue123456"))
+    }
+
+    @Test
+    fun `infinite retry delay does not saturate`() {
+        val harness = Harness(
+            mapOf(Providers.GEMINI.id to listOf(geminiKey(1))),
+        )
+        harness.transport.enqueue(
+            429,
+            """{"error":{"message":"slow down","details":[{"retryDelay":"Infinitys"}]}}""",
+        )
+        val e = assertThrows(NoProviderAvailableException::class.java) {
+            harness.chat(maxAttempts = 1)
+        }
+        val retryAfter = e.lastError!!.retryAfterSeconds
+        assertTrue(retryAfter == null || retryAfter <= 7L * 24 * 60 * 60)
+    }
+
+    @Test
+    fun `ndjson and leading whitespace bare bodies are parsed`() {
+        val ndjson = Harness(
+            mapOf(Providers.GEMINI.id to listOf(geminiKey(1))),
+        )
+        ndjson.transport.enqueue(
+            200,
+            """{"choices":[{"delta":{"content":"a"}}]}""" + "\n" +
+                """{"choices":[{"delta":{"content":"b"},"finish_reason":"stop"}]}""" + "\n",
+        )
+        assertEquals("ab", ndjson.chat().result.content)
+
+        val padded = Harness(
+            mapOf(Providers.GEMINI.id to listOf(geminiKey(1))),
+        )
+        padded.transport.enqueue(
+            200,
+            " ".repeat(2_000) +
+                """{"choices":[{"message":{"content":"padded"},"finish_reason":"stop"}]}""",
+        )
+        assertEquals("padded", padded.chat().result.content)
+    }
+
+    @Test
+    fun `structured arg cap counts many small fragments`() {
+        val harness = Harness(
+            mapOf(Providers.GEMINI.id to listOf(geminiKey(1))),
+        )
+        val fragments = buildString {
+            repeat(2_000) { i ->
+                append("""data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"write_file","arguments":{"k""")
+                append(i)
+                append("""":"""")
+                append("x".repeat(600))
+                append("""}}}]}}]}""")
+                append("\n\n")
+            }
+            append("data: [DONE]\n\n")
+        }
+        harness.transport.enqueue(200, fragments)
+        harness.transport.enqueue(200, sseReply("fallback"))
+        assertEquals("fallback", harness.chat().result.content)
+        assertEquals(2, harness.transport.requests.size)
+    }
+
+    @Test
+    fun `caller total deadline is not floored for coding`() {
+        lateinit var harness: Harness
+        harness = Harness(
+            mapOf(Providers.GEMINI.id to listOf(geminiKey(1))),
+        )
+        harness.transport.enqueue(200, sseReply("too late")) {
+            harness.now = NOW + 2_000L
+            Thread.sleep(1_200)
+        }
+        val e = assertThrows(NoProviderAvailableException::class.java) {
+            harness.chat(
+                task = TaskClass.CODING,
+                deadlineMs = null,
+                idleDeadlineMs = 180_000L,
+                totalDeadlineMs = 1_000L,
+            )
+        }
+        assertEquals(1, e.attempts)
+        assertTrue(e.lastError!!.isLocalDeadline)
+    }
+
+    @Test
+    fun `transport abort needs three distinct providers`() {
+        val harness = Harness(
+            mapOf(
+                Providers.GEMINI.id to listOf(geminiKey(1), geminiKey(2), geminiKey(3)),
+                Providers.GROQ.id to listOf(key(Providers.GROQ.id, "fake-groq-key-1")),
+                Providers.OPENROUTER.id to
+                    listOf(key(Providers.OPENROUTER.id, "fake-openrouter-key-1")),
+            ),
+        )
+        repeat(3) { harness.transport.enqueueFailure(IOException("offline")) }
+        val e = assertThrows(NoProviderAvailableException::class.java) {
+            harness.chat(allowKeyless = true)
+        }
+        // One send per provider; keyless lanes are not reached after
+        // three distinct transport failures.
+        assertEquals(3, e.attempts)
+        assertTrue(
+            harness.transport.requests.none { it.url.contains("kilo.ai") },
+        )
+    }
+
+    @Test
+    fun `cooldown prune evicts bare entries and snapshot keeps recent uses`() {
+        val store = CooldownStore()
+        store.entry("bare")
+        store.entry("preset").usesToday = 5
+        val realNow = System.currentTimeMillis()
+        store.entry("used").apply {
+            lastUsedMs = realNow
+            recentUsesMs.addLast(realNow)
+            cooldownSetMs = realNow
+        }
+        store.prune(NOW)
+        val snapshot = store.snapshot()
+        assertFalse(snapshot.containsKey("bare"))
+        assertTrue(snapshot.containsKey("preset"))
+        val restored = CooldownStore()
+        restored.restore(snapshot)
+        assertEquals(1, restored.entry("used").recentUsesMs.size)
+    }
+
+    @Test
+    fun `tool and keepalive activity reach streamSuspend callbacks`() {
+        val transport = FakeTransport()
+        transport.enqueue(
+            200,
+            ": OPENROUTER PROCESSING\n\n" +
+                """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"write_file","arguments":"{}"}}]}}]}""" +
+                "\n\ndata: [DONE]\n\n",
+        )
+        val client = OpenAiCompatClient(
+            Providers.GEMINI,
+            transport.client,
+            transport.client,
+        )
+        var activity = 0
+        var toolDeltas = 0
+        runBlocking {
+            client.streamSuspend(
+                ChatRequest(
+                    model = "gemini-3.5-flash-lite",
+                    messages = listOf(ChatMessage.user("hi")),
+                ),
+                apiKey = "fake-gemini-key-1",
+                onToolCallDelta = { _, _, _, _ -> toolDeltas++ },
+                onActivity = { activity++ },
+            )
+        }
+        assertEquals(1, toolDeltas)
+        assertTrue("activity=$activity", activity >= 2)
     }
 }

@@ -32,6 +32,26 @@ val pinnedKeystorePath = pinnedEnv["ANDROID_KEYSTORE_PATH"]
 val missingPinnedVars = pinnedEnv.filterValues { it == null }.keys
 val pinnedKeystoreFile = pinnedKeystorePath?.let { file(it) }
 val hasPinnedSigning = missingPinnedVars.isEmpty() && pinnedKeystoreFile?.isFile == true
+// CI sets ANDROID_REQUIRE_PINNED_SIGNING=true only for the release
+// build step of a pinned run (all 4 signing secrets present). In
+// that mode the graceful fallback below is disabled: an incomplete
+// or unusable pinned env must fail the build, never silently ship
+// an ephemeral-signed APK as the production release. Local builds
+// and ephemeral CI runs leave it unset/false and keep the fallback.
+val requirePinnedSigning =
+    System.getenv("ANDROID_REQUIRE_PINNED_SIGNING")?.trim()?.lowercase() == "true"
+if (requirePinnedSigning && !hasPinnedSigning) {
+    val reason = when {
+        missingPinnedVars.isNotEmpty() ->
+            "missing: ${missingPinnedVars.joinToString(", ")}"
+        else -> "ANDROID_KEYSTORE_PATH does not exist"
+    }
+    error(
+        "ANDROID_REQUIRE_PINNED_SIGNING=true but pinned signing is " +
+            "not usable ($reason); refusing to fall back to ephemeral " +
+            "debug signing for a pinned release."
+    )
+}
 if (!hasPinnedSigning) {
     val reason = when {
         missingPinnedVars.size == pinnedEnv.size -> "pinned signing not configured"
@@ -109,6 +129,39 @@ val googleOAuthRedirectScheme: String = googleOAuthClientId?.let { clientId ->
             "browser redirect will not reach the app in this build."
     )
     "com.googleusercontent.apps.replace-with-client-id-prefix"
+}
+
+// Pinned CI release (see requirePinnedSigning above): Firebase and
+// Google OAuth config are mandatory, not graceful-degradation
+// options. A missing/wrong-package google-services.json or an unset
+// client ID must fail here rather than ship a degraded production
+// APK. Local/ephemeral builds keep the fallbacks above. Only
+// presence/package are checked; no config values are logged.
+if (requirePinnedSigning) {
+    if (!hasGoogleServices) {
+        error(
+            "ANDROID_REQUIRE_PINNED_SIGNING=true but " +
+                "app/google-services.json is missing; refusing to " +
+                "build a pinned release with Firebase inert."
+        )
+    }
+    if (!file("google-services.json").readText()
+            .contains("com.farid.websitebuilder")
+    ) {
+        error(
+            "app/google-services.json does not mention package " +
+                "com.farid.websitebuilder; refusing to build a " +
+                "pinned release with mismatched Firebase config."
+        )
+    }
+    if (googleOAuthClientId == null) {
+        error(
+            "ANDROID_REQUIRE_PINNED_SIGNING=true but " +
+                "GOOGLE_OAUTH_CLIENT_ID is not set; refusing to " +
+                "build a pinned release whose Google OAuth redirect " +
+                "can never be delivered."
+        )
+    }
 }
 
 android {

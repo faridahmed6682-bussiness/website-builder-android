@@ -17,6 +17,12 @@ package com.farid.websitebuilder.core
  */
 sealed class JsonValue {
 
+    /**
+     * Object node. Treat [entries] as immutable after construction:
+     * mutating it into a cycle makes data-class equals/hashCode
+     * overflow the stack (stringify/toPlain are depth/cycle-capped,
+     * equality is not).
+     */
     data class Obj(val entries: LinkedHashMap<String, JsonValue> = linkedMapOf()) : JsonValue() {
         fun contains(key: String): Boolean = entries.containsKey(key)
         val keys: Set<String> get() = entries.keys
@@ -171,8 +177,23 @@ object Json {
     /** [parseOrNull] refuses inputs longer than this (OOM guard). */
     internal const val MAX_PARSE_CHARS = 4 * 1024 * 1024
 
-    /** Parses [text] into a [JsonValue] tree. Throws [JsonParseException]. */
-    fun parse(text: String): JsonValue = Parser(text).parseDocument()
+    /**
+     * Parses [text] into a [JsonValue] tree. Throws
+     * [JsonParseException] on malformed input and on inputs over
+     * [MAX_PARSE_CHARS] — the cap lives here, not only in
+     * [parseOrNull], so a future caller feeding [parse] a stored
+     * file cannot reopen the OOM the cap exists to prevent.
+     */
+    fun parse(text: String): JsonValue {
+        if (text.length > MAX_PARSE_CHARS) {
+            throw JsonParseException(
+                "JSON input too large (${text.length} chars, " +
+                    "max $MAX_PARSE_CHARS)",
+                MAX_PARSE_CHARS,
+            )
+        }
+        return Parser(text).parseDocument()
+    }
 
     /**
      * Like [parse] but returns null instead of throwing. Inputs over

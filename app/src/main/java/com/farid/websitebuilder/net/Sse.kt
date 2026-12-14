@@ -137,42 +137,59 @@ fun parseSse(text: String): List<SseEvent> {
 }
 
 /**
- * Read one line (without terminator) from [source], or null at clean
- * EOF. Unlike `readUtf8Line()`, a line longer than [MAX_SSE_LINE_BYTES]
- * throws instead of buffering without bound until the process dies.
- * A final line with no trailing newline (Gemini-native EOF shape) is
- * still returned, provided it fits the cap.
+ * Stateful capped line reader (pass-3 M12). A CR terminator returns
+ * the line immediately and remembers a possible pending LF to
+ * swallow on the next read — it never blocks waiting for the byte
+ * after CR, so a CR-only stream flushed per event (`data: {...}\r\r`)
+ * dispatches on the blank line instead of stalling until the next
+ * chunk. Lines longer than [MAX_SSE_LINE_BYTES] throw instead of
+ * buffering without bound; a final unterminated line at EOF
+ * (Gemini-native shape) is still returned if it fits the cap.
  */
-private fun readCappedLine(source: BufferedSource): String? {
-    // Search only the first cap+1 bytes for the newline: finding it at
-    // index <= cap means the line fits; not finding it means either a
-    // short unterminated tail at EOF or an overlong line.
-    // CR-only endings are legal SSE (L4): split on the earliest of
-    // LF / CR, consuming CRLF as one terminator.
-    val lfAt = source.indexOf('\n'.code.toByte(), 0, MAX_SSE_LINE_BYTES + 1L)
-    val crAt = source.indexOf('\r'.code.toByte(), 0, MAX_SSE_LINE_BYTES + 1L)
-    val termAt = listOf(lfAt, crAt).filter { it >= 0 }.minOrNull()
-    if (termAt != null) {
-        val line = source.readUtf8(termAt)
-        // Buffer now starts at the terminator. Consume it, plus the LF
-        // of a CRLF pair (request() first: the LF may not have arrived
-        // in the same network chunk as the CR).
-        val isCrLf = crAt == termAt && source.request(2) &&
-            source.buffer[1] == '\n'.code.toByte()
-        source.skip(if (isCrLf) 2 else 1)
-        return line
+private class CappedLineReader(private val source: BufferedSource) {
+    private var pendingLf = false
+
+    /** Next line without terminator, or null at clean EOF. */
+    fun readLine(): String? {
+        if (pendingLf) {
+            pendingLf = false
+            // Swallow the LF of a CRLF pair. Blocking here is fine:
+            // the previous line (possibly the dispatching blank
+            // line) has already been returned to the caller.
+            if (!source.request(1)) return null // EOF right after CR
+            if (source.buffer[0] == '\n'.code.toByte()) source.skip(1)
+        }
+        // Scan byte-by-byte over the buffered source: searching for
+        // LF and CR separately with indexOf() blocks on the first
+        // search when only the other terminator has arrived (the
+        // live CR-only stall). request(1) returns immediately while
+        // bytes are buffered, so this is not a syscall per byte.
+        val line = okio.Buffer()
+        while (true) {
+            if (!source.request(1)) {
+                // EOF: a final unterminated line, or clean end.
+                return if (line.size == 0L) null else line.readUtf8()
+            }
+            val b = source.buffer[0]
+            source.skip(1)
+            when (b) {
+                '\n'.code.toByte() -> return line.readUtf8()
+                '\r'.code.toByte() -> {
+                    pendingLf = true
+                    return line.readUtf8()
+                }
+                else -> {
+                    line.writeByte(b.toInt())
+                    if (line.size > MAX_SSE_LINE_BYTES) {
+                        throw IOException(
+                            "SSE line exceeds $MAX_SSE_LINE_BYTES bytes; " +
+                                "refusing stream.",
+                        )
+                    }
+                }
+            }
+        }
     }
-    if (!source.request(MAX_SSE_LINE_BYTES + 1L)) {
-        // EOF before cap+1 bytes: everything left is the final line.
-        val remaining = source.buffer.size
-        if (remaining == 0L) return null
-        // remaining <= cap here (request() just proved fewer than
-        // cap+1 bytes exist), so this read is bounded.
-        return source.readUtf8(remaining).removeSuffix("\r") // trailing CR at EOF
-    }
-    throw IOException(
-        "SSE line exceeds $MAX_SSE_LINE_BYTES bytes; refusing stream.",
-    )
 }
 
 /**
@@ -191,6 +208,7 @@ private fun readCappedLine(source: BufferedSource): String? {
 fun readSseEvents(
     source: BufferedSource,
     isCancelled: () -> Boolean = { false },
+    onActivity: () -> Unit = {},
     onEvent: (SseEvent) -> Boolean,
 ): Boolean {
     val parser = SseParser()
@@ -212,8 +230,12 @@ fun readSseEvents(
         }
     }
 
+    val reader = CappedLineReader(source)
     while (!isCancelled()) {
-        val line = readCappedLine(source) ?: break // EOF: Gemini-native terminator
+        val line = reader.readLine() ?: break // EOF: Gemini-native terminator
+        // Any wire line (incl. keepalive comments) is stream
+        // activity for idle-deadline purposes (pass-3 M3).
+        onActivity()
         if (++lines > MAX_SSE_LINES) {
             throw IOException(
                 "SSE stream exceeds $MAX_SSE_LINES lines; refusing stream.",

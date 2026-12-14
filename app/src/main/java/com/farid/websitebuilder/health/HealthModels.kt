@@ -102,18 +102,6 @@ data class HealthSnapshot(
 ) {
     fun entry(id: String): HealthEntry? = entries.firstOrNull { it.id == id }
 
-    /** Keyless lanes the Router should skip right now. */
-    fun skippedLaneIds(nowMs: Long): Set<String> = entries
-        .filter { it.kind == HealthKind.LANE && it.isSkipped(nowMs) }
-        .map { it.providerId }
-        .toSet()
-
-    /** Own keys the Router/KeySource should skip right now. */
-    fun skippedKeyIds(nowMs: Long): Set<String> = entries
-        .filter { it.kind == HealthKind.KEY && it.isSkipped(nowMs) }
-        .map { it.id }
-        .toSet()
-
     val okCount: Int get() = entries.count { it.status == HealthStatus.OK }
     val quotaCount: Int get() = entries.count { it.status == HealthStatus.QUOTA_429 }
     val deadCount: Int get() = entries.count { it.status == HealthStatus.DEAD_401 }

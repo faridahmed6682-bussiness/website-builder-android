@@ -3,6 +3,7 @@ package com.farid.websitebuilder
 import com.farid.websitebuilder.auth.FirestoreSyncRules
 import com.farid.websitebuilder.auth.SiteClient
 import com.farid.websitebuilder.auth.SiteJson
+import com.farid.websitebuilder.keys.AccountScopeResult
 import com.farid.websitebuilder.keys.AddKeyResult
 import com.farid.websitebuilder.keys.BulkAddResult
 import com.farid.websitebuilder.keys.KeyCodec
@@ -272,17 +273,28 @@ class KeyPoolFailureClassificationTest {
     }
 
     @Test
-    fun `daily wording in error text means daily`() {
+    fun `daily metric names mean daily, bare daily wording does not`() {
         assertTrue(KeyPoolRules.isDailyLimit(null, "Quota exceeded for requests per day"))
-        assertTrue(KeyPoolRules.isDailyLimit(null, "Daily limit reached"))
-        assertTrue(KeyPoolRules.isDailyLimit(null, "RPD limit exceeded"))
-        // Matching is case-insensitive.
-        assertTrue(KeyPoolRules.isDailyLimit(null, "DAILY LIMIT"))
         assertTrue(
             KeyPoolRules.isDailyLimit(
                 null,
                 "Rate limit exceeded: free-models-per-day",
             ),
+        )
+        // Audit L4: bare "daily"/"rpd" substrings false-positive on
+        // per-minute bodies; metric names only.
+        assertFalse(KeyPoolRules.isDailyLimit(null, "Daily limit reached"))
+        assertFalse(KeyPoolRules.isDailyLimit(null, "RPD limit exceeded"))
+        assertFalse(
+            KeyPoolRules.isDailyLimit(
+                null,
+                "daily limit resets in a minute",
+            ),
+        )
+        // A strict caller's explicit verdict wins both ways (M7).
+        assertTrue(KeyPoolRules.isDailyLimit(null, "per minute", explicitDaily = true))
+        assertFalse(
+            KeyPoolRules.isDailyLimit(86_400, "per day", explicitDaily = false),
         )
     }
 
@@ -318,8 +330,13 @@ class KeyPoolFailureClassificationTest {
     }
 
     @Test
-    fun `daily wording wins even if minute is also mentioned`() {
-        assertTrue(KeyPoolRules.isDailyLimit(null, "daily quota exhausted, retry next minute"))
+    fun `daily metric wins even if minute is also mentioned`() {
+        assertTrue(
+            KeyPoolRules.isDailyLimit(
+                null,
+                "GenerateRequestsPerDay exhausted, retry next minute",
+            ),
+        )
     }
 
     @Test
@@ -750,5 +767,148 @@ class AuthSliceRulesTest {
         )
         assertTrue(cleaned != null && cleaned.length <= 200)
         assertFalse(cleaned!!.contains('\u0007'))
+    }
+}
+
+class KeysPass3FixesTest {
+
+    private fun stored(
+        id: String,
+        value: String,
+        provider: KeyProvider = KeyProvider.GEMINI,
+        group: String = "",
+        ownerUidHash: String = "",
+    ) = StoredKey(
+        id = id,
+        provider = provider,
+        value = value,
+        group = group,
+        label = "",
+        addedAtMs = 1L,
+        disabled = false,
+        ownerUidHash = ownerUidHash,
+    )
+
+    @Test
+    fun `lookup by value finds uuid-id keys fingerprint lookup misses`() {
+        // Audit H1 regression: a key added since UUID ids must be
+        // resolvable by the recording interceptor's value scan.
+        val key = stored(KeyCodec.newId(), GEMINI_1)
+        val keys = listOf(stored(KeyCodec.newId(), GEMINI_2), key)
+        assertEquals(key, KeyCodec.findByValue(keys, GEMINI_1))
+        assertEquals(
+            key,
+            KeyCodec.findByValue(keys, GEMINI_1, KeyProvider.GEMINI),
+        )
+        assertNull(KeyCodec.findByValue(keys, GEMINI_1, KeyProvider.GROQ))
+        assertNull(KeyCodec.findByValue(keys, GROQ_1))
+        // The old fingerprint-id path cannot find this row at all.
+        assertTrue(keys.none { it.id == KeyCodec.idFor(GEMINI_1) })
+    }
+
+    @Test
+    fun `quarantine prefix is per-account and uid is hashed`() {
+        val a = KeyCodec.quarantinePrefix("uid-a")
+        val b = KeyCodec.quarantinePrefix("uid-b")
+        assertTrue(a.startsWith("q:"))
+        assertTrue(a != b)
+        assertFalse(a.contains("uid-a"))
+        assertEquals(a, KeyCodec.quarantinePrefix(" uid-a "))
+        assertEquals(32, KeyCodec.uidHash("uid-a").length)
+    }
+
+    @Test
+    fun `scope result notice covers quarantine restore claim failure`() {
+        assertNull(
+            AccountScopeResult(AccountScopeResult.Outcome.BOUND).noticeBn(),
+        )
+        val moved = AccountScopeResult(
+            AccountScopeResult.Outcome.BOUND,
+            quarantined = 3,
+            restored = 2,
+            claimedUnbound = 1,
+        ).noticeBn()
+        assertTrue(moved!!.contains("3"))
+        assertTrue(moved.contains("2"))
+        assertTrue(moved.contains("1"))
+        assertTrue(
+            AccountScopeResult(AccountScopeResult.Outcome.FAILED)
+                .noticeBn()!!.isNotBlank(),
+        )
+    }
+
+    @Test
+    fun `encode v2 round trips owner hash and group case, v1 is unbound`() {
+        val key = stored(
+            "key-x", GEMINI_1,
+            group = "Gmail1",
+            ownerUidHash = KeyCodec.uidHash("uid-a"),
+        )
+        assertEquals(key, KeyCodec.decode("key-x", KeyCodec.encode(key)))
+        // Legacy v1 line (no owner field) decodes as unbound.
+        val v1 = KeyCodec.encode(key).replaceFirst("v2|", "v1|")
+            .substringBeforeLast("|")
+        val decoded = KeyCodec.decode("key-x", v1)
+        assertEquals("", decoded!!.ownerUidHash)
+        assertEquals("Gmail1", decoded.group)
+    }
+
+    @Test
+    fun `test success preserves unexpired rpd park only`() {
+        val now = 1_000_000L
+        assertEquals(
+            KeyLimitKind.RPD to now + 60_000L,
+            KeyPoolRules.parkAfterTestSuccess(
+                KeyLimitKind.RPD, now + 60_000L, now,
+            ),
+        )
+        assertEquals(
+            KeyLimitKind.NONE to 0L,
+            KeyPoolRules.parkAfterTestSuccess(
+                KeyLimitKind.RPD, now - 1L, now,
+            ),
+        )
+        assertEquals(
+            KeyLimitKind.NONE to 0L,
+            KeyPoolRules.parkAfterTestSuccess(
+                KeyLimitKind.RPM, now + 60_000L, now,
+            ),
+        )
+        assertEquals(
+            KeyLimitKind.NONE to 0L,
+            KeyPoolRules.parkAfterTestSuccess(
+                KeyLimitKind.DISABLED, 0L, now,
+            ),
+        )
+    }
+
+    @Test
+    fun `huge retry-after cannot overflow the rpm park`() {
+        val now = 1_000_000L
+        val d = KeyPoolRules.failureDecision(
+            429, Long.MAX_VALUE, null, now, explicitDaily = false,
+        )
+        assertEquals(KeyLimitKind.RPM, d.limitKind)
+        assertEquals(now + 86_400_000L, d.cooldownUntilMs)
+    }
+
+    @Test
+    fun `bulk parse caps input chars before splitting`() {
+        val huge = GEMINI_1 + "\n" + "x".repeat(KeyCodec.MAX_BULK_CHARS)
+        val tokens = KeyCodec.parseBulk(huge)
+        assertEquals(GEMINI_1, tokens.first())
+        assertTrue(tokens.all { it.length <= KeyCodec.MAX_BULK_CHARS })
+    }
+
+    @Test
+    fun `clipboard match tolerates wrappers but not other text`() {
+        assertTrue(KeyCodec.clipboardMatches(GEMINI_1, GEMINI_1))
+        assertTrue(KeyCodec.clipboardMatches("$GEMINI_1\n", GEMINI_1))
+        assertTrue(
+            KeyCodec.clipboardMatches("keys:\n$GEMINI_1\n", GEMINI_1),
+        )
+        assertFalse(KeyCodec.clipboardMatches(GROQ_1, GEMINI_1))
+        assertFalse(KeyCodec.clipboardMatches(null, GEMINI_1))
+        assertFalse(KeyCodec.clipboardMatches(GEMINI_1, ""))
     }
 }

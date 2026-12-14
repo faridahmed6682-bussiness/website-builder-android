@@ -35,6 +35,12 @@ data class ConnectorStatus(
     val hasRefreshToken: Boolean = false,
     /** Scopes the provider actually granted (pass-2 M2); empty = unknown. */
     val grantedScopes: List<String> = emptyList(),
+    /**
+     * Why the last verification failed / must be re-run (pass-3 M5/L5),
+     * Bengali, token-free. Shown on the card; null when verified or
+     * never attempted. Tools are not advertised while unverified.
+     */
+    val verifyErrorBn: String? = null,
 ) {
     val expired: Boolean
         get() = connected && expiresAtEpochMs in 1 until System.currentTimeMillis()
@@ -98,6 +104,7 @@ class ConnectorStore(context: Context) {
             .putBoolean(key(connectorId, SUFFIX_VERIFIED), verified)
             .putLong(key(connectorId, SUFFIX_EXPIRES_AT), expiresAtEpochMs)
             .putString(key(connectorId, SUFFIX_GRANTED_SCOPES), grantedScopes.joinToString(" "))
+            .remove(key(connectorId, SUFFIX_VERIFY_ERROR))
             .apply {
                 if (!refreshToken.isNullOrBlank()) {
                     putString(key(connectorId, SUFFIX_REFRESH), refreshToken)
@@ -123,10 +130,29 @@ class ConnectorStore(context: Context) {
         if (tokenFor(connectorId) == null) return false
         val editor = prefs.edit()
             .putBoolean(key(connectorId, SUFFIX_VERIFIED), true)
+            .remove(key(connectorId, SUFFIX_VERIFY_ERROR))
         if (accountLabel != null) {
             editor.putString(key(connectorId, SUFFIX_LABEL), accountLabel)
         }
         val ok = editor.commit()
+        if (ok) refresh()
+        return ok
+    }
+
+    /**
+     * Mark a stored credential unverified with the reason (pass-3
+     * M5/L5): verify failed after connect, or a sibling Google revoke
+     * may have killed this grant too. The credential is kept (it may
+     * still work / re-verify), but tools stop being advertised and
+     * the card shows [reasonBn] with a re-verify action. Returns the
+     * commit result; false when nothing is stored.
+     */
+    fun markUnverified(connectorId: String, reasonBn: String): Boolean {
+        if (tokenFor(connectorId) == null) return false
+        val ok = prefs.edit()
+            .putBoolean(key(connectorId, SUFFIX_VERIFIED), false)
+            .putString(key(connectorId, SUFFIX_VERIFY_ERROR), reasonBn)
+            .commit()
         if (ok) refresh()
         return ok
     }
@@ -158,6 +184,7 @@ class ConnectorStore(context: Context) {
             .putString(key(connectorId, SUFFIX_TOKEN), accessToken.trim())
             .putLong(key(connectorId, SUFFIX_EXPIRES_AT), expiresAtEpochMs)
             .putBoolean(key(connectorId, SUFFIX_VERIFIED), true)
+            .remove(key(connectorId, SUFFIX_VERIFY_ERROR))
         if (!rotatedRefreshToken.isNullOrBlank()) {
             editor.putString(key(connectorId, SUFFIX_REFRESH), rotatedRefreshToken)
         }
@@ -212,6 +239,16 @@ class ConnectorStore(context: Context) {
         codeVerifier: String,
         redirectUri: String? = null,
         clientId: String? = null,
+    ): Boolean = synchronized(handshakeLock) { saveOAuthHandshakeLocked(
+        connectorId, state, codeVerifier, redirectUri, clientId,
+    ) }
+
+    private fun saveOAuthHandshakeLocked(
+        connectorId: String,
+        state: String,
+        codeVerifier: String,
+        redirectUri: String? = null,
+        clientId: String? = null,
     ): Boolean {
         // commit(): the user now leaves for the browser and Android may kill
         // this process; the verifier must already be on disk when the
@@ -239,7 +276,10 @@ class ConnectorStore(context: Context) {
      * the state matches, so a bogus redirect fired by another app
      * cannot kill a legitimate in-progress sign-in (pass-2 L1).
      */
-    fun peekOAuthHandshake(connectorId: String): OAuthHandshake? {
+    fun peekOAuthHandshake(connectorId: String): OAuthHandshake? =
+        synchronized(handshakeLock) { peekOAuthHandshakeLocked(connectorId) }
+
+    private fun peekOAuthHandshakeLocked(connectorId: String): OAuthHandshake? {
         val state = prefs.getString(key(connectorId, SUFFIX_OAUTH_STATE), null)
         val verifier = prefs.getString(key(connectorId, SUFFIX_OAUTH_VERIFIER), null)
         val redirectUri = prefs.getString(key(connectorId, SUFFIX_OAUTH_REDIRECT), null)
@@ -266,16 +306,36 @@ class ConnectorStore(context: Context) {
      * Returns the pending handshake and clears it, or null if none
      * pending. If the clear cannot be persisted, returns null rather
      * than handing out a replayable verifier.
+     *
+     * Atomic (pass-3 L3): peek + compare + clear run under one
+     * process lock, so two concurrent deliveries of the same redirect
+     * cannot both obtain the verifier (the second gets null). When
+     * [expectedState] is given, a handshake saved by a NEWER launch
+     * (different state) is neither returned nor cleared.
      */
-    fun consumeOAuthHandshake(connectorId: String): OAuthHandshake? {
-        val handshake = peekOAuthHandshake(connectorId)
+    fun consumeOAuthHandshake(
+        connectorId: String,
+        expectedState: String? = null,
+    ): OAuthHandshake? = synchronized(handshakeLock) {
+        val handshake = peekOAuthHandshakeLocked(connectorId) ?: return@synchronized null
+        if (expectedState != null && handshake.state != expectedState) {
+            return@synchronized null
+        }
         // Single-use: clear (durably) whatever the outcome, so a captured
         // redirect can never be replayed after a crash or a failed check.
         val editor = prefs.edit()
         for (suffix in OAUTH_SUFFIXES) editor.remove(key(connectorId, suffix))
-        if (!editor.commit()) return null
-        return handshake
+        if (!editor.commit()) return@synchronized null
+        handshake
     }
+
+    /** Drop a pending handshake (e.g. browser launch failed, pass-3 L3). */
+    fun clearOAuthHandshake(connectorId: String): Boolean =
+        synchronized(handshakeLock) {
+            val editor = prefs.edit()
+            for (suffix in OAUTH_SUFFIXES) editor.remove(key(connectorId, suffix))
+            editor.commit()
+        }
 
     private fun refresh() {
         sharedStatuses.value = Connectors.ALL.associate { def ->
@@ -295,6 +355,12 @@ class ConnectorStore(context: Context) {
                 } else {
                     emptyList()
                 },
+                verifyErrorBn = if (connected) {
+                    prefs.getString(key(def.id, SUFFIX_VERIFY_ERROR), null)
+                        ?.takeIf { it.isNotBlank() }
+                } else {
+                    null
+                },
             )
         }
     }
@@ -304,6 +370,10 @@ class ConnectorStore(context: Context) {
     companion object {
         private val sharedStatuses =
             MutableStateFlow<Map<String, ConnectorStatus>>(emptyMap())
+
+        // Serialises handshake save/peek/consume/clear across every
+        // ConnectorStore instance in the process (pass-3 L3).
+        private val handshakeLock = Any()
 
         /** Pending OAuth handshakes older than this are treated as absent. */
         private const val OAUTH_HANDSHAKE_MAX_AGE_MS = 10 * 60 * 1000L
@@ -316,6 +386,7 @@ class ConnectorStore(context: Context) {
         private const val SUFFIX_VERIFIED = "verified"
         private const val SUFFIX_EXPIRES_AT = "expires_at"
         private const val SUFFIX_GRANTED_SCOPES = "granted_scopes"
+        private const val SUFFIX_VERIFY_ERROR = "verify_error"
         private const val SUFFIX_OAUTH_STATE = "oauth_state"
         private const val SUFFIX_OAUTH_VERIFIER = "oauth_verifier"
         private const val SUFFIX_OAUTH_AT = "oauth_started_at"
@@ -328,20 +399,45 @@ class ConnectorStore(context: Context) {
         private val ALL_SUFFIXES = listOf(
             SUFFIX_TOKEN, SUFFIX_REFRESH, SUFFIX_LABEL, SUFFIX_CONNECTED_AT,
             SUFFIX_VERIFIED, SUFFIX_EXPIRES_AT, SUFFIX_GRANTED_SCOPES,
+            SUFFIX_VERIFY_ERROR,
         ) + OAUTH_SUFFIXES
 
         @Volatile
         private var wipeNoticePending = false
 
+        private const val NOTICE_PREFS_NAME = "connector_store_notices"
+        private const val KEY_WIPE_NOTICE = "wipe_notice_pending"
+
         /**
          * True once after a corrupted-keyset wipe destroyed stored
          * tokens, so the UI can explain why everything disconnected
-         * instead of silently showing it (pass-2 M6). Consuming clears it.
+         * instead of silently showing it (pass-2 M6). Consuming clears
+         * it. The flag is persisted in plain prefs (pass-3 L7 — it is
+         * a boolean, not a secret) so process death between the wipe
+         * and opening Connectors no longer loses the explanation; the
+         * in-memory flag is only a fallback if that write failed.
          */
-        fun consumeWipeNotice(): Boolean {
-            val pending = wipeNoticePending
+        fun consumeWipeNotice(context: Context): Boolean {
+            val prefs = runCatching {
+                context.applicationContext
+                    .getSharedPreferences(NOTICE_PREFS_NAME, Context.MODE_PRIVATE)
+            }.getOrNull()
+            val persisted = prefs?.getBoolean(KEY_WIPE_NOTICE, false) == true
+            if (persisted) {
+                runCatching { prefs?.edit()?.remove(KEY_WIPE_NOTICE)?.commit() }
+            }
+            val pending = wipeNoticePending || persisted
             wipeNoticePending = false
             return pending
+        }
+
+        private fun recordWipeNotice(context: Context) {
+            wipeNoticePending = true
+            runCatching {
+                context.applicationContext
+                    .getSharedPreferences(NOTICE_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit().putBoolean(KEY_WIPE_NOTICE, true).commit()
+            }
         }
 
         private fun openEncryptedPrefs(context: Context): SharedPreferences {
@@ -375,7 +471,7 @@ class ConnectorStore(context: Context) {
                 // it and would be orphaned permanently.
                 runCatching { context.deleteSharedPreferences(PREFS_NAME) }
                 val prefs = createEncryptedPrefs(context)
-                wipeNoticePending = true
+                recordWipeNotice(context)
                 return prefs
             }
         }
@@ -461,6 +557,22 @@ class ConnectorConfig(context: Context) {
     }
 
     /**
+     * Pass-3 L6: legacy per-connector Google client ids disagree with
+     * each other and no shared id is saved yet, so [clientId] silently
+     * picks the first and tokens bound to another legacy id fail
+     * forever while showing connected. The card warns and asks the
+     * user to save one shared id (which clears the legacy keys).
+     */
+    fun hasConflictingLegacyGoogleClientIds(): Boolean {
+        if (prefs.getString(KEY_GOOGLE_CLIENT_ID, null) != null) return false
+        val legacy = ConnectorDef.GOOGLE_IDS.mapNotNull { legacyId ->
+            prefs.getString("client_id.$legacyId", null)
+                ?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        }
+        return legacyGoogleClientIdConflict(legacy)
+    }
+
+    /**
      * Honest "config needed" check: an available OAuth connector with no
      * client id configured cannot start a sign-in yet. PAT/share and
      * unavailable connectors never need app config.
@@ -473,3 +585,7 @@ class ConnectorConfig(context: Context) {
         private const val KEY_GOOGLE_CLIENT_ID = "client_id.google_shared"
     }
 }
+
+/** True when legacy Google client-id values contain >1 distinct id. Pure. */
+internal fun legacyGoogleClientIdConflict(values: List<String>): Boolean =
+    values.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct().size > 1

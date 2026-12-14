@@ -2,9 +2,11 @@ package com.farid.websitebuilder.auth
 
 import android.content.Context
 import android.content.Intent
+import com.farid.websitebuilder.bg.PushTokenRegistrar
 import com.farid.websitebuilder.keys.AccountScopeResult
 import com.farid.websitebuilder.keys.KeyPool
 import com.farid.websitebuilder.keys.KeyStore
+import com.farid.websitebuilder.keys.markKeyScopePending
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInClient
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
@@ -14,11 +16,17 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -108,6 +116,23 @@ class AuthManager(context: Context) {
     @Volatile
     private var authListener: FirebaseAuth.AuthStateListener? = null
 
+    /**
+     * Bengali notice from the latest account scoping (quarantine /
+     * restore / claim / failure), or null. WIRING (ui/MainActivity):
+     * collect this and toast non-null values, and replace the
+     * `auth.idToken()` + `SiteClient.signIn(token)` handoff with
+     * `auth.signInToSite()` so expectedUid + forced-refresh retry
+     * actually run (audit M2/H2). KeysUi already shows the notice.
+     */
+    private val _scopeNoticeBn = MutableStateFlow<String?>(null)
+    val scopeNoticeBn: StateFlow<String?> = _scopeNoticeBn.asStateFlow()
+
+    // Scoping decrypts every key row + commits: never on the main
+    // thread (audit M6). Generation guard drops stale completions.
+    private val scopeExecutor =
+        CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeGeneration = AtomicInteger(0)
+
     init {
         ensureAuthListener()
     }
@@ -124,14 +149,39 @@ class AuthManager(context: Context) {
         val listener = FirebaseAuth.AuthStateListener { auth ->
             val user = auth.currentUser
             if (user != null) {
-                // Account scoping (audit M2) on sign-in AND on app
-                // start with a persisted session: a different
-                // account must never inherit the previous account's
-                // pairing or on-device keys.
-                scopeAccount(user.uid)
-                _state.value = AuthState.SignedIn(user.toAuthUser())
+                // Account scoping (audit M2/H2) on sign-in AND on app
+                // start with a persisted session, on IO (M6): a
+                // different account never inherits the previous
+                // account's pairing/keys, and nothing is deleted —
+                // keys quarantine and restore on the owner's return.
+                // State publishes after scoping so UI never renders
+                // SignedIn over an unscoped pool.
+                markKeyScopePending(user.uid)
+                val generation = scopeGeneration.incrementAndGet()
+                val authUser = user.toAuthUser()
+                scopeExecutor.launch {
+                    scopeAccountNow(user.uid)
+                    if (scopeGeneration.get() == generation &&
+                        currentUser()?.uid == user.uid
+                    ) {
+                        _state.value = AuthState.SignedIn(authUser)
+                    }
+                }
             } else {
+                scopeGeneration.incrementAndGet()
                 _state.value = AuthState.SignedOut
+                // External revocation (not explicit signOut): forget
+                // an owned pairing + mark keys unbound-from-now, so
+                // the device cannot keep acting as that account
+                // (audit M2). Pairing presentation is already gated
+                // on a signed-in uid in SiteClient.
+                scopeExecutor.launch {
+                    runCatching {
+                        val site = SiteClient(appContext)
+                        if (site.pairingOwnerUid() != null) site.clearPairing()
+                        KeyStore(appContext).noteSignedOut()
+                    }
+                }
             }
         }
         // Publish before registering: addAuthStateListener fires the
@@ -212,10 +262,20 @@ class AuthManager(context: Context) {
             val result = FirebaseAuth.getInstance().signInWithCredential(credential).awaitTask()
             val user = result.user
                 ?: throw IllegalStateException("Firebase sign-in returned no user.")
-            scopeAccount(user.uid)
-            Result.success(
-                user.toAuthUser().also { _state.value = AuthState.SignedIn(it) },
-            )
+            // Await scoping off-main and surface failure (M1/M6):
+            // Firebase sign-in stands, but the caller is told keys
+            // could not be scoped (key use stays blocked meanwhile).
+            val scope = withContext(Dispatchers.IO) { scopeAccountNow(user.uid) }
+            _state.value = AuthState.SignedIn(user.toAuthUser())
+            if (!scope.isBound) {
+                return Result.failure(
+                    IllegalStateException(
+                        scope.noticeBn()
+                            ?: "কীগুলো এই অ্যাকাউন্টের সঙ্গে যুক্ত করা যায়নি।",
+                    ),
+                )
+            }
+            Result.success(user.toAuthUser())
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -243,23 +303,47 @@ class AuthManager(context: Context) {
     }
 
     /**
-     * Bind pairing + on-device keys to [uid] (audit M2). Best-effort:
-     * a storage failure must not break sign-in state, but the
-     * sign-in caller should still surface [AccountScopeResult] via
-     * [scopeAccountNow] when it can. Returns the key-pool outcome.
+     * Bind pairing + on-device keys to [uid] (audits M1/M2/H2).
+     * The uid is validated against FirebaseAuth — an arbitrary uid
+     * from a future caller can no longer quarantine the pool.
+     * Failures are returned (never swallowed) and published to
+     * [scopeNoticeBn]; a failed key scope blocks key use in-process
+     * (KeyStore) until a scope succeeds. Blocking IO: call off-main.
      */
-    fun scopeAccountNow(uid: String): AccountScopeResult? = runCatching {
-        SiteClient(appContext).clearPairingIfOwnerMismatch(uid)
+    fun scopeAccountNow(uid: String): AccountScopeResult {
+        val current = currentUser()?.uid
+        if (current == null || current != uid) {
+            val failed =
+                AccountScopeResult(AccountScopeResult.Outcome.FAILED)
+            _scopeNoticeBn.value = failed.noticeBn()
+            return failed
+        }
+        val pairing = runCatching {
+            SiteClient(appContext).clearPairingIfOwnerMismatch(uid)
+        }.getOrNull()
         val store = KeyStore(appContext)
-        val result = store.scopeToAccount(uid)
-        if (result == AccountScopeResult.CLEARED_PREVIOUS) {
+        val result = runCatching { store.scopeToAccount(uid) }
+            .getOrElse {
+                AccountScopeResult(AccountScopeResult.Outcome.FAILED)
+            }
+        if (result.isBound && result.quarantined > 0) {
+            // Prune only true orphans; quarantined state survives.
             runCatching { KeyPool(appContext, store).prune() }
         }
-        result
-    }.getOrNull()
-
-    private fun scopeAccount(uid: String) {
-        scopeAccountNow(uid)
+        val pairingNote = when {
+            pairing == PairingScopeResult.FAILED ->
+                "সাইটের সংযোগ এই অ্যাকাউন্টের সঙ্গে যুক্ত করা যায়নি।"
+            SiteClient(appContext).pairingStorageWasReset ->
+                "সাইটের সংরক্ষিত সংযোগ পড়া যায়নি, আবার সাইন ইন করুন।"
+            else -> null
+        }
+        _scopeNoticeBn.value = listOfNotNull(result.noticeBn(), pairingNote)
+            .joinToString(" ").ifBlank { null }
+        return if (pairing == PairingScopeResult.FAILED) {
+            AccountScopeResult(AccountScopeResult.Outcome.FAILED)
+        } else {
+            result
+        }
     }
 
     /**
@@ -299,40 +383,80 @@ class AuthManager(context: Context) {
      * Sign out of Firebase, clear the Google account-picker session,
      * and forget the site pairing HERE (audit M2) — not in one
      * Activity caller, so every sign-out path is safe. On-device
-     * keys stay bound to this account; they are cleared only if a
-     * DIFFERENT account signs in (see [scopeAccountNow]).
+     * keys stay bound to this account; a different account's
+     * sign-in quarantines (never deletes) them (see
+     * [scopeAccountNow]).
      */
     suspend fun signOut() {
-        // Pairing first, committed: even if the rest is interrupted,
-        // the next account cannot present this pairing.
-        runCatching { SiteClient(appContext).clearPairing() }
-        if (isConfigured) {
-            ensureAuthListener()
-            runCatching { FirebaseAuth.getInstance().signOut() }
-            googleSignInClient()?.let { client ->
-                try {
-                    client.signOut().awaitTask()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    // Firebase is already signed out; a stuck Google
-                    // picker session must not block sign-out.
+        // Push device doc out FIRST, while Firestore rules still
+        // see the user (bg BG-02): every sign-out path is safe,
+        // not only the MainActivity caller.
+        runCatching { PushTokenRegistrar.unregisterForSignOut(appContext) }
+        val signingOutUid = currentUser()?.uid
+        try {
+            // Pairing first, committed: even if the rest is
+            // interrupted, the next account cannot present it.
+            // Keys added after sign-out are unbound (claimed by the
+            // next account), not the previous account's (H2).
+            withContext(Dispatchers.IO) {
+                runCatching { SiteClient(appContext).clearPairing() }
+                runCatching { KeyStore(appContext).noteSignedOut() }
+            }
+            if (isConfigured) {
+                ensureAuthListener()
+                runCatching { FirebaseAuth.getInstance().signOut() }
+                // Skip Google sign-out if a DIFFERENT account signed
+                // in meanwhile (audit L1): never clear its picker
+                // session.
+                val nowUid = currentUser()?.uid
+                if (nowUid == null || nowUid == signingOutUid) {
+                    googleSignInClient()?.let { client ->
+                        try {
+                            client.signOut().awaitTask()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            // Firebase is already signed out; a stuck
+                            // Google picker session must not block it.
+                        }
+                    }
                 }
             }
-            // Only claim SignedOut if nobody signed in meanwhile (L3):
-            // a sign-in completing during the Google sign-out await
-            // must not be overwritten in UI state.
-            _state.value = currentUser()?.let { AuthState.SignedIn(it) }
-                ?: AuthState.SignedOut
-        } else {
-            _state.value = AuthState.NotConfigured(NOT_CONFIGURED_REASON)
+        } finally {
+            // State always reflects reality, even on cancellation
+            // (audit L1): pairing cleared + Firebase out must not
+            // leave the UI SignedIn.
+            _state.value = when {
+                !isConfigured -> AuthState.NotConfigured(NOT_CONFIGURED_REASON)
+                else -> currentUser()?.let { AuthState.SignedIn(it) }
+                    ?: AuthState.SignedOut
+            }
         }
     }
 
-    /** Re-read the persisted session into [state] (e.g. after app resume). */
+    /**
+     * Re-read the persisted session into [state] (e.g. after app
+     * resume). Scopes on IO first when signed in (audit L2): if
+     * listener registration had failed, keys must not stay bound to
+     * the previous account.
+     */
     fun refreshState() {
         ensureAuthListener()
-        _state.value = initialState()
+        val user = currentUser()
+        if (user == null) {
+            _state.value = initialState()
+            return
+        }
+        markKeyScopePending(user.uid)
+        val generation = scopeGeneration.incrementAndGet()
+        scopeExecutor.launch {
+            scopeAccountNow(user.uid)
+            if (scopeGeneration.get() == generation &&
+                currentUser()?.uid == user.uid
+            ) {
+                _state.value = AuthState.SignedIn(user)
+            }
+        }
     }
 
     private fun googleSignInClient(): GoogleSignInClient? {

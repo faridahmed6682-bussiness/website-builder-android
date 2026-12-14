@@ -27,6 +27,9 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import com.farid.websitebuilder.auth.AuthManager
+import com.farid.websitebuilder.auth.AuthState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -55,21 +58,58 @@ object KeysUi {
 }
 
 class KeysFragment : Fragment() {
+    private var panelRoot: View? = null
+    private var resumed = false
+
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
         savedInstanceState: Bundle?,
-    ): View = KeysPanel(requireContext(), lifecycleScope).root
+    ): View {
+        val root = KeysPanel(requireContext(), lifecycleScope).root
+        panelRoot = root
+        // Tab hosts toggle container visibility (GONE/VISIBLE)
+        // without pausing/hiding this fragment, so resume/pause
+        // alone left FLAG_SECURE stuck app-wide (audit M5). Drive
+        // the flag from whether the panel is actually shown.
+        root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            updateSecureFlag()
+        }
+        return root
+    }
 
     override fun onResume() {
         super.onResume()
-        // Keys on screen: no screenshots / screen recording (M6).
-        activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        resumed = true
+        updateSecureFlag()
     }
 
     override fun onPause() {
-        activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        resumed = false
+        updateSecureFlag()
         super.onPause()
+    }
+
+    override fun onHiddenChanged(hidden: Boolean) {
+        super.onHiddenChanged(hidden)
+        updateSecureFlag()
+    }
+
+    override fun onDestroyView() {
+        panelRoot = null
+        activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        super.onDestroyView()
+    }
+
+    private fun updateSecureFlag() {
+        val window = activity?.window ?: return
+        val shown = resumed && !isHidden && panelRoot?.isShown == true
+        if (shown) {
+            // Keys on screen: no screenshots / recording (M6).
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
     }
 }
 
@@ -171,8 +211,14 @@ private class KeysPanel(
     private val scope: CoroutineScope,
 ) {
     private val appContext: Context = context.applicationContext
-    private val store = KeyStore(appContext)
-    private val pool = KeyPool(appContext, store)
+
+    // Built on IO in init (audit M6): ESP creation + pool prune hit
+    // the keystore/decrypt and must not run on the main thread in
+    // onCreateView. Add stays disabled until ready.
+    private lateinit var store: KeyStore
+    private lateinit var pool: KeyPool
+    @Volatile
+    private var ready = false
 
     private val statusText: TextView
     private val listContainer: LinearLayout
@@ -181,8 +227,8 @@ private class KeysPanel(
     private val providerSpinner: Spinner
     private lateinit var addButton: Button
 
-    /** Key ids with a test in flight (audit L9: no double probes). */
-    private val testingIds = mutableSetOf<String>()
+    /** Shared across panels (tab + dialog): no double probes (L10). */
+    private val testingIds: MutableSet<String> get() = sharedTestingIds
     private var refreshGeneration = 0
 
     val root: View
@@ -199,7 +245,7 @@ private class KeysPanel(
             text(
                 context,
                 "কীগুলো শুধু এই ফোনেই এনক্রিপ্ট করে রাখা হয়। " +
-                    "পুরো কী কখনো দেখানো হয় না — শুধু প্রথম ৪ অক্ষর দেখা যায়।",
+                    "পুরো কী কখনো দেখানো হয় না — শুধু provider-এর prefix দেখা যায়।",
                 14f,
             )
         )
@@ -254,7 +300,9 @@ private class KeysPanel(
                 context,
                 "খেয়াল রাখুন: Groq আর OpenRouter-এ বেশি কী মানেই বেশি quota নয় — " +
                     "ওদের দৈনিক লিমিট সব কী মিলিয়ে একটাই। Gemini-তে আলাদা " +
-                    "project/Gmail-এর কী আলাদা quota পায়, তাই গ্রুপের নাম দিলে ভালো।",
+                    "project/Gmail-এর কী আলাদা quota পায়, তাই গ্রুপের নাম দিলে ভালো। " +
+                    "যোগ করার পর clipboard পরিষ্কার করা হয়, তবে keyboard-এর " +
+                    "clipboard history-তে কী থেকে যেতে পারে।",
                 12f,
             ),
             matchWrap(topMargin = dp(8)),
@@ -273,16 +321,79 @@ private class KeysPanel(
         column.addView(listContainer, matchWrap())
 
         root = ScrollView(context).apply { addView(column) }
-        if (store.storageWasReset) {
-            showStatus(
-                "সংরক্ষিত কী পড়া যায়নি বলে নতুন করে শুরু করা হয়েছে — " +
-                    "কীগুলো আবার যোগ করুন।",
-            )
+        addButton.isEnabled = false
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    store = KeyStore(appContext)
+                    pool = KeyPool(appContext, store)
+                }
+                ready = true
+                addButton.isEnabled = true
+                // Surface reset/memory warnings for BOTH files (M3).
+                when {
+                    store.storageIsMemoryOnly || pool.storageIsMemoryOnly ->
+                        showStatus(
+                            "এনক্রিপ্ট করা সংরক্ষণ কাজ করছে না — এখন কী " +
+                                "যোগ করলে অ্যাপ বন্ধ হলেই হারিয়ে যাবে। " +
+                                "অ্যাপ আবার চালু করে চেষ্টা করুন।",
+                        )
+                    store.storageWasReset || pool.storageWasReset ->
+                        showStatus(
+                            "সংরক্ষিত কী পড়া যায়নি বলে নতুন করে শুরু " +
+                                "করা হয়েছে — কীগুলো আবার যোগ করুন।",
+                        )
+                }
+                refresh()
+                observeAuth()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showStatus("কী সংরক্ষণ খোলা যায়নি। অ্যাপ আবার চালু করুন।")
+            }
         }
-        refresh()
+    }
+
+    /**
+     * Refresh + show the scoping notice when the account changes
+     * under an open panel (audits H2/L10): quarantined/restored
+     * keys must never leave stale rows or a silent move.
+     */
+    private fun observeAuth() {
+        val auth = AuthManager(appContext)
+        var lastUid: String? = null
+        var first = true
+        scope.launch {
+            auth.state.collect { state ->
+                val uid = (state as? AuthState.SignedIn)?.user?.uid
+                if (!first && uid != lastUid) refresh()
+                first = false
+                lastUid = uid
+            }
+        }
+        scope.launch {
+            auth.scopeNoticeBn.collect { notice ->
+                if (!notice.isNullOrBlank()) {
+                    showStatus(notice)
+                    refresh()
+                }
+            }
+        }
     }
 
     private fun onAddClicked() {
+        if (!ready) {
+            showStatus("একটু অপেক্ষা করুন, কী সংরক্ষণ খুলছে।")
+            return
+        }
+        if (store.storageIsMemoryOnly) {
+            // Refuse before touching box/clipboard (audit M3/M4).
+            showStatus(
+                "এনক্রিপ্ট করা সংরক্ষণ কাজ করছে না বলে কী যোগ করা " +
+                    "যাচ্ছে না — যোগ করলে হারিয়ে যেত। অ্যাপ আবার চালু করুন।",
+            )
+            return
+        }
         val pasted = bulkInput.text.toString()
         if (pasted.isBlank()) {
             showStatus("আগে কী পেস্ট করুন।")
@@ -301,36 +412,56 @@ private class KeysPanel(
         bulkInput.text.clear()
         addButton.isEnabled = false
         scope.launch {
-            // Decrypt + commit off the main thread (audit M5).
-            val result = withContext(Dispatchers.IO) {
-                store.addBulk(
-                    text = pasted,
-                    defaultProvider = defaultProvider,
-                    group = group,
+            try {
+                // Decrypt + commit off the main thread (audit M5).
+                val result = withContext(Dispatchers.IO) {
+                    store.addBulk(
+                        text = pasted,
+                        defaultProvider = defaultProvider,
+                        group = group,
+                    )
+                }
+                // Clipboard cleared only when something was actually
+                // stored (audit M4): all-invalid pastes stay
+                // re-pasteable after fixing the provider choice.
+                if (result.added + result.exists > 0) {
+                    clearClipboardIfHolds(pasted)
+                }
+                val parts = mutableListOf<String>()
+                if (result.added > 0) parts += "যোগ হয়েছে ${result.added}টি"
+                if (result.exists > 0) parts += "আগে থেকেই ছিল ${result.exists}টি"
+                if (result.unrecognized > 0) {
+                    parts += "চেনা যায়নি ${result.unrecognized}টি " +
+                        "(provider বেছে দিয়ে আবার চেষ্টা করুন)"
+                }
+                if (result.invalid > 0) parts += "ভুল/অসম্পূর্ণ ${result.invalid}টি"
+                if (result.truncated > 0) {
+                    parts += "একবারে সর্বোচ্চ ${KeyCodec.MAX_BULK_TOKENS}টি — " +
+                        "${result.truncated}টি নেওয়া হয়নি, আবার পেস্ট করুন"
+                }
+                if (result.inputTruncated) {
+                    parts += "পেস্ট অনেক বড় ছিল, শেষের অংশ নেওয়া হয়নি"
+                }
+                if (result.prefixOverrides > 0 && defaultProvider != null) {
+                    parts += "${result.prefixOverrides}টি কী prefix দেখে " +
+                        "${defaultProvider.displayName} নয়, নিজের provider-এ রাখা হয়েছে"
+                }
+                showStatus(
+                    if (parts.isEmpty()) "কিছু যোগ হয়নি।"
+                    else parts.joinToString(" • ")
                 )
+                refresh()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Never crash on a storage throw (audit M4): restore
+                // the paste (masked box) so the user can retry, and
+                // leave the clipboard untouched.
+                bulkInput.setText(pasted)
+                showStatus("কী যোগ করা যায়নি। আবার চেষ্টা করুন।")
+            } finally {
+                addButton.isEnabled = ready
             }
-            clearClipboardIfHolds(pasted)
-            addButton.isEnabled = true
-            val parts = mutableListOf<String>()
-            if (result.added > 0) parts += "যোগ হয়েছে ${result.added}টি"
-            if (result.exists > 0) parts += "আগে থেকেই ছিল ${result.exists}টি"
-            if (result.unrecognized > 0) {
-                parts += "চেনা যায়নি ${result.unrecognized}টি " +
-                    "(provider বেছে দিয়ে আবার চেষ্টা করুন)"
-            }
-            if (result.invalid > 0) parts += "ভুল/অসম্পূর্ণ ${result.invalid}টি"
-            if (result.truncated > 0) {
-                parts += "একবারে সর্বোচ্চ ${KeyCodec.MAX_BULK_TOKENS}টি — " +
-                    "${result.truncated}টি নেওয়া হয়নি, আবার পেস্ট করুন"
-            }
-            if (result.prefixOverrides > 0 && defaultProvider != null) {
-                parts += "${result.prefixOverrides}টি কী prefix দেখে " +
-                    "${defaultProvider.displayName} নয়, নিজের provider-এ রাখা হয়েছে"
-            }
-            showStatus(
-                if (parts.isEmpty()) "কিছু যোগ হয়নি।" else parts.joinToString(" • ")
-            )
-            refresh()
         }
     }
 
@@ -345,21 +476,29 @@ private class KeysPanel(
                 ?.getItemAt(0)
                 ?.coerceToText(appContext)
                 ?.toString()
-            if (!clipText.isNullOrEmpty() &&
-                (clipText == pasted || clipText.trim() == pasted.trim())
-            ) {
+            if (KeyCodec.clipboardMatches(clipText, pasted)) {
                 clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
             }
         }
     }
 
     private fun refresh() {
+        if (!ready) return
         // statuses() decrypts every key: off the main thread (M5).
         // Generation guard: a stale refresh must not overwrite a
         // newer one.
         val generation = ++refreshGeneration
         scope.launch {
-            val statuses = withContext(Dispatchers.IO) { pool.statuses() }
+            val statuses = try {
+                withContext(Dispatchers.IO) { pool.statuses() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (generation == refreshGeneration) {
+                    showStatus("কী তালিকা পড়া যায়নি। আবার খুলুন।")
+                }
+                return@launch
+            }
             if (generation != refreshGeneration) return@launch
             val context = listContainer.context
             listContainer.removeAllViews()
@@ -414,11 +553,25 @@ private class KeysPanel(
                 isEnabled = !testing
                 setOnClickListener {
                     scope.launch {
-                        withContext(Dispatchers.IO) { pool.reEnable(key.id) }
-                        showStatus(
-                            "${key.provider.displayName} ${key.masked} " +
-                                "আবার চালু করা হলো।",
-                        )
+                        try {
+                            withContext(Dispatchers.IO) { pool.reEnable(key.id) }
+                            val stillDisabled = withContext(Dispatchers.IO) {
+                                store.listMasked()
+                                    .firstOrNull { it.id == key.id }?.disabled
+                            }
+                            showStatus(
+                                if (stillDisabled == false) {
+                                    "${key.provider.displayName} ${key.masked} " +
+                                        "আবার চালু করা হলো।"
+                                } else {
+                                    "চালু করা যায়নি। আবার চেষ্টা করুন।"
+                                },
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            showStatus("চালু করা যায়নি। আবার চেষ্টা করুন।")
+                        }
                         refresh()
                     }
                 }
@@ -561,6 +714,10 @@ private class KeysPanel(
                         )
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showStatus("টেস্ট করা যায়নি। আবার চেষ্টা করুন।")
             } finally {
                 testingIds.remove(key.id)
                 refresh()
@@ -578,13 +735,25 @@ private class KeysPanel(
             )
             .setPositiveButton("মুছুন") { _, _ ->
                 scope.launch {
-                    withContext(Dispatchers.IO) {
-                        store.delete(key.id)
-                        pool.forget(key.id)
+                    try {
+                        val deleted = withContext(Dispatchers.IO) {
+                            val ok = store.delete(key.id)
+                            if (ok) pool.forget(key.id)
+                            ok
+                        }
+                        showStatus(
+                            if (deleted) {
+                                "${key.provider.displayName} ${key.masked} " +
+                                    "মুছে ফেলা হলো।"
+                            } else {
+                                "মুছা যায়নি। আবার চেষ্টা করুন।"
+                            },
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        showStatus("মুছা যায়নি। আবার চেষ্টা করুন।")
                     }
-                    showStatus(
-                        "${key.provider.displayName} ${key.masked} মুছে ফেলা হলো।",
-                    )
                     refresh()
                 }
             }
@@ -622,4 +791,9 @@ private class KeysPanel(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
         )
+
+    private companion object {
+        val sharedTestingIds: MutableSet<String> =
+            java.util.Collections.synchronizedSet(mutableSetOf())
+    }
 }

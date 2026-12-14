@@ -2,6 +2,7 @@ package com.farid.websitebuilder.chat
 
 import android.content.Context
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
@@ -61,17 +62,42 @@ data class SearchMatch(
  * writes to the same project. Pure `java.io` (plus a [Context]
  * factory) so it is JVM-unit-testable.
  */
-class ProjectFiles(rootDir: File) {
+class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
 
-    /** Canonical project root; created on first use. */
+    /** Canonical project root; created on first use unless read-only. */
     val root: File = rootDir.canonicalFile
 
     private val lock: Any = lockFor(root)
 
     init {
-        if (!root.exists()) root.mkdirs()
-        if (!root.isDirectory) {
+        // A symlinked root would silently operate on the TARGET
+        // folder — for a per-chat project that is another chat's
+        // files (pass 3 H5). Refuse; the workspace layer unlinks
+        // a symlinked stem and recreates a real folder.
+        if (Files.isSymbolicLink(rootDir.toPath())) {
+            throw ProjectFileException(
+                "Project root is a symlink; refusing to follow it: ${rootDir.path}",
+            )
+        }
+        if (!root.exists() && createRoot) root.mkdirs()
+        if (root.exists() && !root.isDirectory) {
             throw ProjectFileException("Project root is not a folder: ${root.path}")
+        }
+        if (!root.exists() && createRoot) {
+            throw ProjectFileException("Project root is not a folder: ${root.path}")
+        }
+    }
+
+    /**
+     * Refuse a mutation when the root was deleted after this
+     * instance was created: a retained reference must not recreate
+     * a deleted chat's project folder and write into it (M9).
+     */
+    private fun requireLiveRoot() {
+        if (!root.isDirectory) {
+            throw ProjectFileException(
+                "Project folder no longer exists (chat deleted?).",
+            )
         }
     }
 
@@ -230,7 +256,7 @@ class ProjectFiles(rootDir: File) {
             if (bytes.contains(0.toByte())) {
                 throw ProjectFileException("$path looks binary; only text files can be read.")
             }
-            val lines = String(bytes, Charsets.UTF_8).split('\n')
+            val lines = decodeUtf8Strict(bytes, path).split('\n')
             val from = (offset - 1).coerceIn(0, lines.size)
             val to = (from + limit.coerceIn(1, MAX_READ_LINES)).coerceAtMost(lines.size)
             buildString {
@@ -247,6 +273,19 @@ class ProjectFiles(rootDir: File) {
             }
         }
 
+    /** Strict UTF-8: refuse instead of mangling (pass 3 L5). */
+    private fun decodeUtf8Strict(bytes: ByteArray, path: String): String =
+        try {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes)).toString()
+        } catch (e: Exception) {
+            throw ProjectFileException(
+                "$path is not valid UTF-8 text; refusing to read it.",
+            )
+        }
+
     // --------------------------------------------------------------- write
 
     /**
@@ -257,6 +296,7 @@ class ProjectFiles(rootDir: File) {
      * new file or not, so hooks/config can never be planted.
      */
     fun write(path: String, content: String): ProjectFileInfo = synchronized(lock) {
+        requireLiveRoot()
         val bytes = content.toByteArray(Charsets.UTF_8)
         if (bytes.size > MAX_WRITE_BYTES) {
             throw ProjectFileException(
@@ -292,9 +332,26 @@ class ProjectFiles(rootDir: File) {
         ) {
             throwIfSecret(path, checked)
         }
+        // Total-project quota (M9): unbounded 2 MB files must not
+        // fill the phone. Replacing a file only pays the growth.
+        val existingBytes = if (checked.isFile) checked.length() else 0L
+        if (totalBytesLocked() - existingBytes + bytes.size >
+            MAX_PROJECT_BYTES
+        ) {
+            throw ProjectFileException(
+                "Project folder is full (limit $MAX_PROJECT_BYTES bytes); " +
+                    "delete files before writing more.",
+            )
+        }
         val tmp = File(parent, ".${checked.name}.tmp-${System.nanoTime()}")
         try {
-            tmp.writeBytes(bytes)
+            // fsync file + folder, same durability discipline as the
+            // stores: rename alone can lose/tear on power loss (M9).
+            FileOutputStream(tmp).use { out ->
+                out.write(bytes)
+                out.flush()
+                out.channel.force(true)
+            }
             if (!tmp.renameTo(checked)) {
                 // Rename-over refused: move-replace, never truncate
                 // the live file in place (a crash would tear it).
@@ -303,6 +360,7 @@ class ProjectFiles(rootDir: File) {
                     StandardCopyOption.REPLACE_EXISTING,
                 )
             }
+            fsyncDir(parent)
         } catch (e: IOException) {
             tmp.delete()
             throw ProjectFileException("Write failed for $path: ${e.message}")
@@ -321,6 +379,7 @@ class ProjectFiles(rootDir: File) {
         newText: String,
         replaceAll: Boolean = false,
     ): ProjectFileInfo = synchronized(lock) {
+        requireLiveRoot()
         if (oldText.isEmpty()) throw ProjectFileException("old_text must not be empty.")
         val file = resolve(path)
         // Before the exists check (no existence oracle), and before
@@ -379,8 +438,14 @@ class ProjectFiles(rootDir: File) {
         val out = ArrayList<ProjectFileInfo>()
         val stack = ArrayDeque<File>()
         val visitedDirs = HashSet<String>()
+        var childrenScanned = 0
         stack.addLast(start)
-        while (stack.isNotEmpty() && out.size < maxEntries) {
+        // Visited-dir + scanned-children caps (pass 3 H9): a huge
+        // cloned tree must not hang the turn holding the stripe lock.
+        while (stack.isNotEmpty() && out.size < maxEntries &&
+            visitedDirs.size < MAX_LIST_DIRS &&
+            childrenScanned < MAX_LIST_CHILDREN
+        ) {
             val dir = stack.removeLast()
             // A symlinked dir to an ancestor must not loop the walk
             // (or duplicate the subtree): each canonical folder is
@@ -393,7 +458,9 @@ class ProjectFiles(rootDir: File) {
             // both the child's own name and its canonical (symlink-target)
             // path are checked, so an innocently-named link to `.env`
             // cannot reveal it either.
-            val children = dir.listFiles()
+            val rawChildren = dir.listFiles()
+            childrenScanned += rawChildren?.size ?: 0
+            val children = rawChildren
                 ?.filter { child ->
                     val canonical = child.canonicalFile
                     (canonical.path == root.path ||
@@ -429,6 +496,11 @@ class ProjectFiles(rootDir: File) {
         maxResults: Int = DEFAULT_SEARCH_RESULTS,
     ): List<SearchMatch> = synchronized(lock) {
         if (query.isBlank()) throw ProjectFileException("query must not be empty.")
+        if (isRegex && query.length > MAX_REGEX_CHARS) {
+            throw ProjectFileException(
+                "Regex is too long (limit $MAX_REGEX_CHARS characters).",
+            )
+        }
         val pattern = if (isRegex) {
             try {
                 Regex(query)
@@ -438,6 +510,11 @@ class ProjectFiles(rootDir: File) {
         } else {
             null
         }
+        // Hard deadline for the whole search (pass 3 H9): a crafted
+        // regex (catastrophic backtracking) is interrupted via the
+        // deadline-checking CharSequence below instead of hanging
+        // the turn and every project sharing this lock stripe.
+        val deadlineNs = System.nanoTime() + SEARCH_DEADLINE_MS * 1_000_000L
         val start = resolve(path, allowRoot = true)
         throwIfSecret(path, start)
         if (!start.exists()) throw ProjectFileException("No such folder: $path")
@@ -500,10 +577,27 @@ class ProjectFiles(rootDir: File) {
                 continue
             }
             if (bytes.contains(0.toByte())) continue
-            val lines = String(bytes, Charsets.UTF_8).split('\n')
-            for ((index, line) in lines.withIndex()) {
+            if (System.nanoTime() > deadlineNs) {
+                throw ProjectFileException(
+                    "Search timed out; narrow the path or simplify the query.",
+                )
+            }
+            // Non-UTF-8 files are skipped, never lossily mangled (L5).
+            val text = runCatching { decodeUtf8Strict(bytes, relative(file)) }
+                .getOrNull() ?: continue
+            val lines = text.split('\n')
+            for ((index, rawLine) in lines.withIndex()) {
+                val line = rawLine.take(MAX_SEARCH_LINE_CHARS)
                 val hit = if (pattern != null) {
-                    pattern.containsMatchIn(line)
+                    try {
+                        pattern.containsMatchIn(
+                            DeadlineCharSequence(line, deadlineNs),
+                        )
+                    } catch (e: SearchTimeoutException) {
+                        throw ProjectFileException(
+                            "Search timed out; simplify the regex.",
+                        )
+                    }
                 } else {
                     line.contains(query, ignoreCase = true)
                 }
@@ -536,6 +630,7 @@ class ProjectFiles(rootDir: File) {
      * canonically lie inside the root.
      */
     fun delete(path: String, recursive: Boolean = false): String = synchronized(lock) {
+        requireLiveRoot()
         val segments = segmentsOf(path)
         if (segments.isEmpty()) {
             throw ProjectFileException("Refusing to delete the project root.")
@@ -586,17 +681,26 @@ class ProjectFiles(rootDir: File) {
      * counts as containing one.
      */
     private fun treeContainsSecret(dir: File): Boolean {
-        val children = dir.listFiles() ?: return true
-        for (child in children) {
-            if (isSecretSegments(listOf(child.name)) ||
-                isSecretSegments(relative(child).split('/'))
-            ) {
-                return true
-            }
-            if (child.isDirectory && !Files.isSymbolicLink(child.toPath()) &&
-                treeContainsSecret(child)
-            ) {
-                return true
+        // Iterative (pass 3 H9): a very deep tree must not overflow
+        // the stack; past the node cap fail closed.
+        val stack = ArrayDeque<File>()
+        stack.addLast(dir)
+        var visited = 0
+        while (stack.isNotEmpty()) {
+            val current = stack.removeLast()
+            val children = current.listFiles() ?: return true
+            for (child in children) {
+                if (++visited > MAX_TREE_NODES) return true
+                if (isSecretSegments(listOf(child.name)) ||
+                    isSecretSegments(relative(child).split('/'))
+                ) {
+                    return true
+                }
+                if (child.isDirectory &&
+                    !Files.isSymbolicLink(child.toPath())
+                ) {
+                    stack.addLast(child)
+                }
             }
         }
         return false
@@ -608,14 +712,29 @@ class ProjectFiles(rootDir: File) {
      * never touched (File.deleteRecursively follows them — audit A5).
      */
     private fun deleteTreeNoFollow(file: File): Boolean {
+        // Iterative post-order (H9): deep trees cannot overflow.
         if (Files.isSymbolicLink(file.toPath()) || !file.isDirectory) {
             return file.delete()
         }
         var ok = true
-        file.listFiles()?.forEach { child ->
-            if (!deleteTreeNoFollow(child)) ok = false
+        val stack = ArrayDeque<Pair<File, Boolean>>()
+        stack.addLast(file to false)
+        while (stack.isNotEmpty()) {
+            val (current, expanded) = stack.removeLast()
+            if (Files.isSymbolicLink(current.toPath()) ||
+                !current.isDirectory
+            ) {
+                if (!current.delete()) ok = false
+                continue
+            }
+            if (!expanded) {
+                stack.addLast(current to true)
+                current.listFiles()?.forEach { stack.addLast(it to false) }
+            } else if (!current.delete()) {
+                ok = false
+            }
         }
-        return file.delete() && ok
+        return ok
     }
 
     /** False for secret paths too: existence itself must not leak. */
@@ -648,14 +767,36 @@ class ProjectFiles(rootDir: File) {
     }
 
     /** Total bytes under the project (skipped dirs excluded). */
-    fun totalBytes(): Long = synchronized(lock) {
-        root.walkTopDown()
-            .onEnter { dir ->
-                (dir == root || dir.name !in SKIPPED_DIRS) &&
-                    !Files.isSymbolicLink(dir.toPath())
+    fun totalBytes(): Long = synchronized(lock) { totalBytesLocked() }
+
+    private fun totalBytesLocked(): Long {
+        if (!root.isDirectory) return 0L
+        var total = 0L
+        var visited = 0
+        val stack = ArrayDeque<File>()
+        stack.addLast(root)
+        while (stack.isNotEmpty()) {
+            val dir = stack.removeLast()
+            val children = dir.listFiles() ?: continue
+            for (child in children) {
+                if (++visited > MAX_TREE_NODES) return total
+                if (Files.isSymbolicLink(child.toPath())) continue
+                if (child.isDirectory) {
+                    if (child.name !in SKIPPED_DIRS) stack.addLast(child)
+                } else if (child.isFile) {
+                    total += child.length()
+                }
             }
-            .filter { it.isFile && !Files.isSymbolicLink(it.toPath()) }
-            .sumOf { it.length() }
+        }
+        return total
+    }
+
+    private fun fsyncDir(dir: File) {
+        runCatching {
+            java.nio.channels.FileChannel.open(
+                dir.toPath(), java.nio.file.StandardOpenOption.READ,
+            ).use { it.force(true) }
+        }
     }
 
     private fun infoOf(file: File): ProjectFileInfo = ProjectFileInfo(
@@ -691,6 +832,13 @@ class ProjectFiles(rootDir: File) {
         const val MAX_SEARCH_RESULTS = 200
         const val MAX_SEARCH_FILES = 1_000
         const val MAX_MATCH_LINE_CHARS = 240
+        const val MAX_PROJECT_BYTES = 200L * 1024 * 1024
+        const val MAX_REGEX_CHARS = 200
+        const val MAX_SEARCH_LINE_CHARS = 10_000
+        const val SEARCH_DEADLINE_MS = 2_000L
+        const val MAX_LIST_DIRS = 2_000
+        const val MAX_LIST_CHILDREN = 20_000
+        const val MAX_TREE_NODES = 100_000
 
         /** Never listed/searched: build output and VCS internals. */
         val SKIPPED_DIRS: Set<String> = setOf(".git", "node_modules", "dist", ".gradle")
@@ -863,4 +1011,43 @@ class ProjectFiles(rootDir: File) {
                 .ensureWorkspace(projectId.ifBlank { "default" })
                 .files
     }
+}
+
+/** Thrown by [DeadlineCharSequence] when a regex search overruns. */
+private class SearchTimeoutException : RuntimeException()
+
+/**
+ * CharSequence that throws [SearchTimeoutException] once [deadlineNs]
+ * passes. The regex engine reads input through charAt/length, so a
+ * catastrophic-backtracking pattern is interrupted instead of
+ * hanging the turn (pass 3 H9).
+ */
+private class DeadlineCharSequence(
+    private val text: String,
+    private val deadlineNs: Long,
+) : CharSequence {
+    private var checks = 0
+
+    private fun checkDeadline() {
+        // Check periodically, not on every char (hot loop).
+        if (++checks % 1024 == 0 && System.nanoTime() > deadlineNs) {
+            throw SearchTimeoutException()
+        }
+    }
+
+    override val length: Int
+        get() {
+            checkDeadline()
+            return text.length
+        }
+
+    override fun get(index: Int): Char {
+        checkDeadline()
+        return text[index]
+    }
+
+    override fun subSequence(startIndex: Int, endIndex: Int): CharSequence =
+        DeadlineCharSequence(text.subSequence(startIndex, endIndex).toString(), deadlineNs)
+
+    override fun toString(): String = text
 }

@@ -3,7 +3,9 @@ package com.farid.websitebuilder.core
 import android.content.Context
 import com.farid.websitebuilder.agents.AgentRole
 import com.farid.websitebuilder.agents.DelegateRequest
+import com.farid.websitebuilder.agents.MAX_FILES_PER_SLICE
 import com.farid.websitebuilder.agents.MAX_SLICES
+import com.farid.websitebuilder.agents.MAX_SLICE_PROMPT_CHARS
 import com.farid.websitebuilder.agents.MAX_TIMEOUT_MS
 import com.farid.websitebuilder.agents.MIN_SLICES
 import com.farid.websitebuilder.agents.MergeOutcome
@@ -40,6 +42,7 @@ import com.farid.websitebuilder.keys.KeyPool
 import com.farid.websitebuilder.keys.KeyPoolRules
 import com.farid.websitebuilder.keys.KeyProvider
 import com.farid.websitebuilder.keys.KeyStore
+import com.farid.websitebuilder.keys.StoredKey
 import com.farid.websitebuilder.net.Http
 import com.farid.websitebuilder.net.KeyEntry
 import com.farid.websitebuilder.net.KeySource
@@ -172,6 +175,116 @@ object Wiring {
     // --------------------------------------------------------------- keys
 
     /**
+     * Short-TTL caches that keep the per-call key paths from
+     * decrypting every stored key on every HTTP call (audit M1).
+     * KeyStore has a by-value lookup but no ids-only listing, and
+     * `listMasked`/`allStored`/`statuses` each decrypt the whole
+     * pool (200-300 AES-GCM entries on the A07, multiplied by
+     * parallel slices), so core caches what it can verify cheaply:
+     *
+     *  - identity: SHA-256(secret) -> (id, provider). The secret
+     *    itself is never stored here. Every hit is still verified
+     *    against `store.stored(id)` (one decrypt), so a deleted,
+     *    re-added or account-scoped-away key evicts and rescans
+     *    instead of being attributed from stale cache.
+     *  - negative: hashes known not to be stored keys (keyless-lane
+     *    tokens), so those lanes do not rescan the pool per call.
+     *    TTL-bounded: a key added moments later is picked up within
+     *    [NEGATIVE_TTL_MS].
+     *  - sibling ids per provider for the interceptor's
+     *    exclude-everyone-else lease; invalidated on a lease
+     *    mismatch or recorded failure.
+     *  - keysFor/hasKeys snapshots for candidate building. A key
+     *    parked/disabled inside the TTL can still be offered, but
+     *    the interceptor's lease refusal stops it being sent
+     *    uncounted, and a recorded failure invalidates the snapshot.
+     *
+     * The remaining decrypt-all passes live inside keys/
+     * (`KeyPool.acquire`, `statuses`) and need a keys-side
+     * ids-only/by-value API to remove; this cache removes core's
+     * own extra passes.
+     */
+    internal class KeyLookupCache(
+        private val nowMs: () -> Long = System::currentTimeMillis,
+    ) {
+        internal data class Identity(val id: String, val provider: KeyProvider)
+
+        private val identities = ConcurrentHashMap<String, Identity>()
+        private val negatives = ConcurrentHashMap<String, Long>()
+        private val siblings =
+            ConcurrentHashMap<KeyProvider, Pair<Set<String>, Long>>()
+        private val snapshots =
+            ConcurrentHashMap<KeyProvider, Pair<List<KeyEntry>, Long>>()
+        private val hasKeysCache =
+            ConcurrentHashMap<KeyProvider, Pair<Boolean, Long>>()
+
+        fun identity(hash: String): Identity? = identities[hash]
+
+        fun rememberIdentity(hash: String, identity: Identity) {
+            if (identities.size >= MAX_IDENTITIES) identities.clear()
+            identities[hash] = identity
+            negatives.remove(hash)
+        }
+
+        fun forgetIdentity(hash: String) {
+            identities.remove(hash)
+        }
+
+        fun isNegative(hash: String): Boolean {
+            val expiry = negatives[hash] ?: return false
+            if (nowMs() < expiry) return true
+            negatives.remove(hash, expiry)
+            return false
+        }
+
+        fun rememberNegative(hash: String) {
+            if (negatives.size >= MAX_IDENTITIES) negatives.clear()
+            negatives[hash] = nowMs() + NEGATIVE_TTL_MS
+        }
+
+        fun siblingIds(provider: KeyProvider): Set<String>? =
+            siblings[provider]?.takeIf { nowMs() < it.second }?.first
+
+        fun rememberSiblings(provider: KeyProvider, ids: Set<String>) {
+            siblings[provider] = ids to nowMs() + SIBLING_TTL_MS
+        }
+
+        fun snapshot(provider: KeyProvider): List<KeyEntry>? =
+            snapshots[provider]?.takeIf { nowMs() < it.second }?.first
+
+        fun rememberSnapshot(provider: KeyProvider, entries: List<KeyEntry>) {
+            snapshots[provider] = entries to nowMs() + SNAPSHOT_TTL_MS
+        }
+
+        fun hasKeys(provider: KeyProvider): Boolean? =
+            hasKeysCache[provider]?.takeIf { nowMs() < it.second }?.first
+
+        fun rememberHasKeys(provider: KeyProvider, value: Boolean) {
+            hasKeysCache[provider] = value to nowMs() + SNAPSHOT_TTL_MS
+        }
+
+        /** Drop provider-scoped entries after a recorded failure. */
+        fun invalidateProvider(provider: KeyProvider) {
+            siblings.remove(provider)
+            snapshots.remove(provider)
+            hasKeysCache.remove(provider)
+        }
+
+        companion object {
+            const val NEGATIVE_TTL_MS = 30_000L
+            const val SIBLING_TTL_MS = 5_000L
+            const val SNAPSHOT_TTL_MS = 2_000L
+            const val MAX_IDENTITIES = 1_024
+        }
+    }
+
+    /** SHA-256 hex of a secret, for cache keys (never the secret). */
+    internal fun secretHash(secret: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(secret.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    /**
      * [KeySource] over [KeyPool]: only keys usable right now (not
      * disabled, not parked, inside the daily budget), ordered
      * least-used-first interleaved across Gmail groups. This is a
@@ -184,6 +297,7 @@ object Wiring {
     class KeyPoolKeySource(
         private val store: KeyStore,
         private val pool: KeyPool,
+        private val cache: KeyLookupCache = KeyLookupCache(),
     ) : KeySource {
         /**
          * Existence check without decrypting key values into
@@ -194,13 +308,17 @@ object Wiring {
          */
         override fun hasKeys(providerId: String): Boolean {
             val provider = KeyProvider.fromId(providerId) ?: return false
-            return runCatching {
+            cache.hasKeys(provider)?.let { return it }
+            val result = runCatching {
                 store.listMasked(provider).any { !it.disabled }
             }.getOrDefault(false)
+            cache.rememberHasKeys(provider, result)
+            return result
         }
 
         override fun keysFor(providerId: String): List<KeyEntry> {
             val provider = KeyProvider.fromId(providerId) ?: return emptyList()
+            cache.snapshot(provider)?.let { return it }
             val now = System.currentTimeMillis()
             val statuses = pool.statuses(provider)
             // Shared daily budgets (Groq/OpenRouter): rotation does not
@@ -211,6 +329,7 @@ object Wiring {
                 else -> null
             }
             if (sharedCap != null && statuses.sumOf { it.usesToday } >= sharedCap) {
+                cache.rememberSnapshot(provider, emptyList())
                 return emptyList()
             }
             // Gemini budget is per Gmail/project group.
@@ -226,7 +345,10 @@ object Wiring {
                         (groupUses[status.key.group.ifBlank { status.key.id }] ?: 0) <
                         KeyPoolRules.GEMINI_DAILY_BUDGET_PER_GROUP)
             }
-            if (usable.isEmpty()) return emptyList()
+            if (usable.isEmpty()) {
+                cache.rememberSnapshot(provider, emptyList())
+                return emptyList()
+            }
             val orderedIds = KeyPoolRules.orderCandidates(
                 usable.map { status ->
                     KeyPoolRules.Candidate(
@@ -243,7 +365,7 @@ object Wiring {
             // paid one provider pass for the state rows).
             val valuesById = store.allStored(provider)
                 .associate { it.id to it.value }
-            return orderedIds.mapNotNull { id ->
+            val entries = orderedIds.mapNotNull { id ->
                 val status = byId[id] ?: return@mapNotNull null
                 val secret = valuesById[id] ?: return@mapNotNull null
                 KeyEntry(
@@ -256,7 +378,53 @@ object Wiring {
                     id = id,
                 )
             }
+            cache.rememberSnapshot(provider, entries)
+            return entries
         }
+    }
+
+    /**
+     * Resolves the Authorization secret to its stored row, or null
+     * for a keyless-lane token. Order: negative cache, verified
+     * identity cache, legacy fingerprint id, then the keys-side
+     * by-value scan (detected provider first, then all).
+     */
+    internal fun resolveSentKey(
+        store: KeyStore,
+        cache: KeyLookupCache,
+        secret: String,
+    ): StoredKey? {
+        val hash = secretHash(secret)
+        if (cache.isNegative(hash)) return null
+        cache.identity(hash)?.let { identity ->
+            val row = store.stored(identity.id)
+            if (row != null && row.value == secret) return row
+            // Deleted / re-added / scoped away since caching.
+            cache.forgetIdentity(hash)
+        }
+        store.stored(KeyCodec.idFor(secret))
+            ?.takeIf { it.value == secret }
+            ?.let { row ->
+                cache.rememberIdentity(
+                    hash, KeyLookupCache.Identity(row.id, row.provider),
+                )
+                return row
+            }
+        // Keys-side by-value lookup (audit H1): UUID-id keys are
+        // only findable by scanning values. Narrow by the detected
+        // provider first; a provider-corrected key falls through to
+        // the full scan. Misses are negative-cached below.
+        val detected = KeyCodec.detectProvider(secret)
+        val row = (detected?.let { store.storedByValue(secret, it) }
+            ?: store.storedByValue(secret))
+        if (row != null) {
+            cache.rememberIdentity(
+                hash, KeyLookupCache.Identity(row.id, row.provider),
+            )
+            return row
+        }
+        cache.rememberNegative(hash)
+        return null
     }
 
     /**
@@ -271,33 +439,49 @@ object Wiring {
      * do user-cancelled calls. Nothing here logs; the secret is only
      * compared in memory and scrubbed out of the error text.
      *
-     * The sent key is found by id, not by scanning values: KeyStore ids
-     * are a deterministic hash of the value (KeyCodec.idFor), so one
-     * entry is decrypted instead of every stored key on every call,
-     * and the same value can never be attributed to the wrong provider.
+     * Finding the sent key: keys added before the UUID-id change have
+     * deterministic fingerprint ids (KeyCodec.idFor) and resolve with
+     * one decrypt; newer keys have random `key-<uuid>` ids that cannot
+     * be derived from the value, so the first call with such a key
+     * scans stored values (narrowed by the detected provider) and
+     * caches hash -> id in [KeyLookupCache] for later calls, each
+     * verified against the stored row. Keyless-lane tokens are
+     * negative-cached so they do not rescan per call. (Audit H1: the
+     * fingerprint-only lookup silently sent every UUID-id key
+     * uncounted — no budget, park or disable recording.)
      * If the pool refuses the lease (parked/over-budget between
      * selection and send) the call is refused with an IOException so
      * the Router re-picks another key/lane — it never proceeds
      * uncounted, which is how parallel slices overshot daily budgets.
      */
-    fun recordingInterceptor(store: KeyStore, pool: KeyPool): Interceptor =
+    fun recordingInterceptor(
+        store: KeyStore,
+        pool: KeyPool,
+        cache: KeyLookupCache = KeyLookupCache(),
+    ): Interceptor =
         Interceptor { chain ->
             val request = chain.request()
             val secret = request.header("Authorization")
-                ?.removePrefix("Bearer ")?.takeIf { it.isNotBlank() }
-            val stored = secret?.let { value ->
-                store.stored(KeyCodec.idFor(value))
-                    ?.takeIf { it.value == value }
-            } ?: return@Interceptor chain.proceed(request)
+                ?.removePrefix("Bearer ")?.trim()?.takeIf { it.isNotBlank() }
+            val stored = secret?.let { resolveSentKey(store, cache, it) }
+                ?: return@Interceptor chain.proceed(request)
 
             // Count the use now (acquire semantics, every sibling
             // excluded so exactly the sent key is leased). Refusal =
             // parked/over-budget since selection: fail the call so the
             // Router re-picks, instead of sending uncounted.
-            val siblings = store.listMasked(stored.provider)
-                .map { it.id }.filter { it != stored.id }.toSet()
+            val siblings = cache.siblingIds(stored.provider)
+                ?.filter { it != stored.id }?.toSet()
+                ?: store.listMasked(stored.provider)
+                    .map { it.id }.toSet()
+                    .also { cache.rememberSiblings(stored.provider, it) }
+                    .filter { it != stored.id }.toSet()
             val lease = pool.acquire(stored.provider, excludeIds = siblings)
             if (lease == null || lease.id != stored.id) {
+                // Parked/over-budget, or the sibling set was stale:
+                // drop cached provider state so the Router's re-pick
+                // rebuilds candidates from fresh rows.
+                cache.invalidateProvider(stored.provider)
                 throw IOException(
                     "API key is parked or over its daily budget; " +
                         "retrying with another key or lane.",
@@ -309,6 +493,7 @@ object Wiring {
             } catch (e: IOException) {
                 if (!chain.call().isCanceled()) {
                     pool.recordFailure(stored.id, httpCode = 0)
+                    cache.invalidateProvider(stored.provider)
                 }
                 throw e
             }
@@ -334,16 +519,22 @@ object Wiring {
                         errorText.contains(it, ignoreCase = true)
                     }
                 when {
-                    invalidKey400 -> pool.recordFailure(
-                        stored.id, httpCode = 401, errorText = errorText,
-                    )
+                    invalidKey400 -> {
+                        pool.recordFailure(
+                            stored.id, httpCode = 401, errorText = errorText,
+                        )
+                        cache.invalidateProvider(stored.provider)
+                    }
                     code == 400 || code == 404 -> Unit
-                    else -> pool.recordFailure(
-                        stored.id,
-                        httpCode = code,
-                        retryAfterSec = retryAfterSec,
-                        errorText = errorText,
-                    )
+                    else -> {
+                        pool.recordFailure(
+                            stored.id,
+                            httpCode = code,
+                            retryAfterSec = retryAfterSec,
+                            errorText = errorText,
+                        )
+                        cache.invalidateProvider(stored.provider)
+                    }
                 }
             }
             response
@@ -351,12 +542,16 @@ object Wiring {
 
     /** Router whose own-key calls lease/record through [KeyPool]. */
     fun router(store: KeyStore, pool: KeyPool): Router {
-        val interceptor = recordingInterceptor(store, pool)
+        // One cache shared by candidate building and the recording
+        // interceptor, so a recorded failure invalidates the
+        // candidate snapshot that offered the key.
+        val cache = KeyLookupCache()
+        val interceptor = recordingInterceptor(store, pool, cache)
         val recordingHttp = Http.streaming.newBuilder()
             .addInterceptor(interceptor)
             .build()
         return Router(
-            keySource = KeyPoolKeySource(store, pool),
+            keySource = KeyPoolKeySource(store, pool, cache),
             clientFor = { provider ->
                 OpenAiCompatClient(provider, http = recordingHttp)
             },
@@ -728,6 +923,14 @@ object Wiring {
         activeEngines.forEach { it.stopAll() }
     }
 
+    /** Staging runs of live batches: prune must never delete them. */
+    private val activeStagingRuns: MutableSet<File> =
+        ConcurrentHashMap.newKeySet()
+
+    /** Kept-for-inspection runs: exempt from the per-session cap. */
+    private val heldBackStagingRuns: MutableSet<File> =
+        ConcurrentHashMap.newKeySet()
+
     fun delegateHandler(
         context: Context,
         router: Router,
@@ -756,8 +959,13 @@ object Wiring {
         // those full file copies accumulate forever. Prune old batches
         // (any session) before starting a new one.
         withContext(Dispatchers.IO) {
-            // Age + per-session run cap, symlink-safe (agents slice).
-            StagingCleanup.prune(File(context.filesDir, "staging"))
+            // Age + per-session run cap, symlink-safe; live and
+            // held-back runs registered below are exempt.
+            StagingCleanup.prune(
+                File(context.filesDir, "staging"),
+                activeRunDirs = activeStagingRuns.toSet(),
+                heldBackRunDirs = heldBackStagingRuns.toSet(),
+            )
         }
         // Collision-free stem (a/b vs a_b must not share staging).
         val safeSession =
@@ -774,6 +982,7 @@ object Wiring {
             stagingRoot = stagingRoot,
         )
         activeEngines.add(engine)
+        activeStagingRuns.add(stagingRoot)
         val result = try {
             coroutineScope {
                 val collectJob = launch {
@@ -792,13 +1001,18 @@ object Wiring {
             }
         } finally {
             activeEngines.remove(engine)
+            activeStagingRuns.remove(stagingRoot)
         }
         val heldBack = result.slices.flatMap { it.filesHeldBack }
         if (result.allDone && heldBack.isEmpty()) {
             // Merged cleanly: staging has served its purpose.
+            heldBackStagingRuns.remove(stagingRoot)
             runCatching { stagingRoot.deleteRecursively() }
             result.toCoordinatorText()
         } else {
+            // Kept for inspection: register so prune's cap cannot
+            // delete it under newer batches (age TTL still applies).
+            heldBackStagingRuns.add(stagingRoot)
             result.toCoordinatorText() +
                 "\nStaging kept for inspection/held-back files: ${stagingRoot.path}"
         }
@@ -806,6 +1020,9 @@ object Wiring {
 
     internal fun parseDelegateRequest(args: JsonValue.Obj): DelegateRequest {
         val goal = args.requireString("goal")
+        require(goal.length <= MAX_GOAL_CHARS) {
+            "delegate_slices goal is ${goal.length} chars (max $MAX_GOAL_CHARS)."
+        }
         val sliceItems = args["slices"]?.asArray()?.items
             ?: throw IllegalArgumentException(
                 "delegate_slices needs a slices array (2-6 slices).",
@@ -825,18 +1042,34 @@ object Wiring {
                     "Unknown slice role \"$roleId\". Valid roles: " +
                         "research, planner, coder, reviewer.",
                 )
+            val prompt = obj.requireString("prompt")
+            require(prompt.length <= MAX_SLICE_PROMPT_CHARS) {
+                "slice prompt is ${prompt.length} chars " +
+                    "(max $MAX_SLICE_PROMPT_CHARS)."
+            }
+            val files = obj.stringList("files")
+                .distinctBy { it.lowercase() }
+            require(files.size <= MAX_FILES_PER_SLICE) {
+                "slice lists ${files.size} files (max $MAX_FILES_PER_SLICE)."
+            }
             SliceSpec(
                 id = obj.requireString("id"),
                 role = role,
                 title = obj.requireString("title"),
-                files = obj.stringList("files"),
-                dependsOn = obj.stringList("depends_on"),
-                prompt = obj.requireString("prompt"),
+                files = files,
+                dependsOn = obj.stringList("depends_on").distinct(),
+                prompt = prompt,
                 acceptance = obj.optString("acceptance").takeIf { it.isNotBlank() },
                 timeoutMs = obj.optLong("timeout_ms", 0L)
                     .takeIf { it > 0 }
                     ?.coerceAtMost(MAX_TIMEOUT_MS),
             )
+        }
+        val duplicateIds = slices.groupBy { it.id.trim() }
+            .filterValues { it.size > 1 }.keys
+        require(duplicateIds.isEmpty()) {
+            "delegate_slices slice ids must be unique; duplicated: " +
+                duplicateIds.joinToString(", ")
         }
         return DelegateRequest(
             goal = goal,
@@ -887,6 +1120,7 @@ object Wiring {
         val written = LinkedHashSet<String>()
         var tokensIn = 0
         var tokensOut = 0
+        var trainsOnPrompts = false
         var lastText = ""
         val task = when (context.role) {
             AgentRole.CODER, AgentRole.REVIEWER -> TaskClass.CODING
@@ -907,25 +1141,43 @@ object Wiring {
                     maxTokens = context.role.maxOutputTokens,
                     preferFree = preferFree,
                     allowKeyless = allowKeyless,
+                    // Explicit idle bound (net M2); total keeps the
+                    // Router task-class default for slices.
+                    idleDeadlineMs = SLICE_IDLE_DEADLINE_MS,
                 )
             } catch (e: NoProviderAvailableException) {
                 val status = e.lastError?.httpStatus
                 if (status == 429 || (status != null && status >= 500)) {
+                    // Carry spend + lane label so the retry is charged
+                    // for this attempt and the turn stays labelled.
                     throw TransientSliceException(
                         "provider unavailable (HTTP $status)", e,
+                        tokensIn = tokensIn,
+                        tokensOut = tokensOut,
+                        trainsOnPrompts = trainsOnPrompts,
                     )
                 }
                 throw e
             }
             tokensIn += routed.result.usage?.promptTokens ?: 0
             tokensOut += routed.result.usage?.completionTokens ?: 0
+            trainsOnPrompts = trainsOnPrompts || routed.trainsOnPrompts
             lastText = routed.result.content
+            if (routed.toolsDropped && !lastRound &&
+                routed.result.toolCalls.isEmpty()
+            ) {
+                // Bare retry (net M7): slice did no tool work; the
+                // summary must not read as completed work.
+                lastText += "\n(tools were dropped by the lane; " +
+                    "no tool work was done in this slice)"
+            }
             if (routed.result.toolCalls.isEmpty()) {
                 return SliceOutcome(
                     summary = lastText.ifBlank { "(slice returned no summary)" },
                     filesWritten = written.toList(),
                     tokensIn = tokensIn,
                     tokensOut = tokensOut,
+                    trainsOnPrompts = trainsOnPrompts,
                 )
             }
             if (lastRound) {
@@ -941,6 +1193,7 @@ object Wiring {
                     tokensIn = tokensIn,
                     tokensOut = tokensOut,
                     stopReason = StopReason.MAX_ROUNDS,
+                    trainsOnPrompts = trainsOnPrompts,
                 )
             }
             // Normalize tool-call ids BEFORE echoing: some lanes send
@@ -1000,6 +1253,7 @@ object Wiring {
             tokensIn = tokensIn,
             tokensOut = tokensOut,
             stopReason = StopReason.MAX_ROUNDS,
+            trainsOnPrompts = trainsOnPrompts,
         )
     }
 
@@ -1023,12 +1277,17 @@ object Wiring {
             ToolDefs.READ_FILE -> {
                 val path = args.requireString("path")
                 // A coder re-reading its own file sees the staged copy.
-                val canonical = canonicalisePath(path)
-                if (staging != null && canonical != null &&
-                    canonical in written
-                ) {
+                // Resolve the assigned spelling first: the model may
+                // re-read with different case than it wrote, and an
+                // exact-match test would silently serve the stale
+                // workspace copy instead of the staged edit.
+                val readable = context.allowedReadPath(path)
+                val stagedPath = readable?.let { assigned ->
+                    written.firstOrNull { it.equals(assigned, ignoreCase = true) }
+                }
+                if (staging != null && stagedPath != null) {
                     staging.read(
-                        canonical,
+                        stagedPath,
                         offset = args.optInt("offset", 1),
                         limit = args.optInt(
                             "limit", ProjectFiles.DEFAULT_READ_LINES,
@@ -1038,14 +1297,14 @@ object Wiring {
                     // Read scope (agents SliceContext): coder/reviewer
                     // only their assigned files, planner nothing,
                     // research any project path.
-                    val readable = context.allowedReadPath(path)
+                    val readablePath = readable
                         ?: throw IllegalArgumentException(
                             "read_file path \"$path\" is outside this " +
                                 "slice's read scope " +
                                 "(${context.slice.files}).",
                         )
                     project.read(
-                        readable,
+                        readablePath,
                         offset = args.optInt("offset", 1),
                         limit = args.optInt(
                             "limit", ProjectFiles.DEFAULT_READ_LINES,
@@ -1232,7 +1491,14 @@ object Wiring {
                 hashFile(project.resolve(canonical))
             }.getOrNull()
             val baseHash = baseHashes[canonical]
-            val stagedHash = hashFile(stagedFile)
+            // Unreadable staged file: hold it back, never throw out
+            // of the merger and lose the other slices' merges.
+            val stagedHash = runCatching { hashFile(stagedFile) }
+                .getOrNull()
+            if (stagedHash == null) {
+                heldBack.add(canonical)
+                continue
+            }
             when {
                 // Workspace moved under the slice: hold back unless
                 // both sides converged on identical content.
@@ -1240,13 +1506,25 @@ object Wiring {
                     heldBack.add(canonical)
                 currentHash == stagedHash -> applied.add(canonical)
                 else -> {
-                    val content = withContext(Dispatchers.IO) {
-                        stagedFile.readText(Charsets.UTF_8)
+                    // Staged coder output is text by construction
+                    // (write_file carries a String); a read/write
+                    // failure holds this file back instead of
+                    // aborting the whole merge.
+                    val merged = try {
+                        val content = withContext(Dispatchers.IO) {
+                            stagedFile.readText(Charsets.UTF_8)
+                        }
+                        withContext(Dispatchers.IO) {
+                            project.write(canonical, content)
+                        }
+                        true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        false
                     }
-                    withContext(Dispatchers.IO) {
-                        project.write(canonical, content)
-                    }
-                    applied.add(canonical)
+                    if (merged) applied.add(canonical)
+                    else heldBack.add(canonical)
                 }
             }
         }
@@ -1255,20 +1533,51 @@ object Wiring {
 
     /**
      * Bounds slice wire growth: oldest tool results are stubbed once
-     * the transcript passes the cap (system/user/assistant text and
-     * the newest results stay intact).
+     * the transcript passes the cap, then oldest tool-call arguments
+     * (content alone undercounted write_file bodies). System/user/
+     * assistant text and the newest message stay intact.
      */
-    private fun compactWire(wire: MutableList<WireMessage>) {
-        var total = wire.sumOf { it.content?.length ?: 0 }
-        if (total <= SLICE_WIRE_MAX_CHARS) return
+    internal fun compactWire(
+        wire: MutableList<WireMessage>,
+        maxChars: Int = SLICE_WIRE_MAX_CHARS,
+    ) {
+        fun messageChars(message: WireMessage): Int =
+            (message.content?.length ?: 0) +
+                message.toolCalls.sumOf {
+                    it.id.length + it.name.length + it.argumentsJson.length
+                }
+        var total = wire.sumOf(::messageChars)
+        if (total <= maxChars) return
+        // Oldest tool results first: they are the bulkiest and the
+        // least needed once later rounds have summarised them.
         for (i in wire.indices) {
-            if (total <= SLICE_WIRE_MAX_CHARS) break
+            if (total <= maxChars) break
             val message = wire[i]
             val content = message.content ?: continue
             if (message.role != "tool" || content.length <= 200) continue
             val stub = content.take(200) + "\n[older tool result trimmed]"
             total -= content.length - stub.length
             wire[i] = message.copy(content = stub)
+        }
+        // Still over: stub oldest assistant tool-call arguments
+        // (write_file bodies) to a valid empty JSON object. The
+        // newest message is never touched, so the current round's
+        // calls/results stay verbatim.
+        for (i in 0 until wire.size - 1) {
+            if (total <= maxChars) break
+            val message = wire[i]
+            if (message.toolCalls.none { it.argumentsJson.length > 2 }) continue
+            val stubbed = message.copy(
+                toolCalls = message.toolCalls.map { call ->
+                    if (call.argumentsJson.length > 2) {
+                        call.copy(argumentsJson = "{}")
+                    } else {
+                        call
+                    }
+                },
+            )
+            total -= messageChars(message) - messageChars(stubbed)
+            wire[i] = stubbed
         }
     }
 
@@ -1308,7 +1617,9 @@ object Wiring {
     private const val FETCH_TEXT_CHARS = 12_000
     private const val SLICE_TOOL_RESULT_CHARS = 16_000
     private const val SLICE_STATE_LINGER_MS = 60_000L
+    private const val SLICE_IDLE_DEADLINE_MS = 180_000L
     private const val SLICE_WIRE_MAX_CHARS = 160_000
+    private const val MAX_GOAL_CHARS = 4_000
 }
 
 /**
@@ -1468,9 +1779,19 @@ internal fun decodeEntities(text: String): String {
             break
         }
         out.append(text, i, amp)
-        // Entities are short; only look a little way for the ';'.
-        val semi = text.indexOf(';', amp + 1)
-        if (semi < 0 || semi - amp > 12) {
+        // Entities are short (<=12 chars incl. '&' and ';'): scan
+        // only that bounded window for the ';'. An unbounded
+        // indexOf rescans the whole remainder per '&', which is
+        // quadratic on '&'-dense pages with no ';' (audit M2).
+        var semi = -1
+        val windowEnd = minOf(n, amp + 13)
+        for (j in amp + 1 until windowEnd) {
+            if (text[j] == ';') {
+                semi = j
+                break
+            }
+        }
+        if (semi < 0) {
             out.append('&')
             i = amp + 1
             continue
@@ -1514,13 +1835,26 @@ internal data class SearchResult(
  * `uddg` parameter). Linear anchor scan, no regex over the page.
  */
 internal fun parseSearchResults(html: String, limit: Int): List<SearchResult> {
+    if (limit <= 0) return emptyList()
     val results = ArrayList<SearchResult>()
     var i = 0
     val n = html.length
-    while (i < n && (results.size < limit ||
-            results.lastOrNull()?.snippet?.isEmpty() == true)) {
+    // Once the limit is reached, only a bounded tail is scanned for
+    // the last result's snippet — never the whole page, and never
+    // more results (snippet-less pages used to return every result
+    // regardless of limit, audit M3).
+    var snippetDeadline = Int.MAX_VALUE
+    while (i < n) {
+        val atLimit = results.size >= limit
+        if (atLimit &&
+            (results.lastOrNull()?.snippet?.isNotEmpty() != false ||
+                i >= snippetDeadline)
+        ) {
+            break
+        }
         val anchorAt = indexOfIgnoreCase(html, "<a", i)
         if (anchorAt < 0) break
+        if (atLimit && anchorAt >= snippetDeadline) break
         val tagEnd = html.indexOf('>', anchorAt)
         if (tagEnd < 0) break
         val tag = html.substring(anchorAt, tagEnd)
@@ -1531,12 +1865,22 @@ internal fun parseSearchResults(html: String, limit: Int): List<SearchResult> {
         val cssClass = htmlAttribute(tag, "class").orEmpty()
         when {
             "result__a" in cssClass || "result-link" in cssClass -> {
+                // At limit, the next result link ends the snippet hunt:
+                // a snippet for the previous result precedes it.
+                if (atLimit) break
                 val href = htmlAttribute(tag, "href")?.let(::decodeEntities)
                 val url = href?.let(::unwrapSearchRedirect)
+                // https only: web_fetch refuses anything else, and
+                // javascript:/credential-bearing URLs must never reach
+                // the model as citable sources (audit L5).
                 if (!url.isNullOrBlank() && inner.isNotBlank() &&
+                    url.startsWith("https://", ignoreCase = true) &&
                     "duckduckgo.com/y.js" !in url
                 ) {
                     results.add(SearchResult(title = inner, url = url))
+                    if (results.size >= limit) {
+                        snippetDeadline = i + SNIPPET_SCAN_CHARS
+                    }
                 }
             }
             "result__snippet" in cssClass -> {
@@ -1550,27 +1894,63 @@ internal fun parseSearchResults(html: String, limit: Int): List<SearchResult> {
     return results
 }
 
-/** Reads one attribute value from a tag's text; null when absent. */
-private fun htmlAttribute(tag: String, name: String): String? {
-    var i = indexOfIgnoreCase(tag, name, 0)
-    while (i >= 0) {
-        var j = i + name.length
-        while (j < tag.length && tag[j].isWhitespace()) j++
-        if (j < tag.length && tag[j] == '=') {
-            j++
-            while (j < tag.length && tag[j].isWhitespace()) j++
-            if (j >= tag.length) return null
-            val quote = tag[j]
-            return if (quote == '"' || quote == '\'') {
-                val end = tag.indexOf(quote, j + 1)
-                if (end < 0) null else tag.substring(j + 1, end)
-            } else {
-                var end = j
-                while (end < tag.length && !tag[end].isWhitespace()) end++
-                tag.substring(j, end)
-            }
+/** Tail scanned for the final result's snippet once at limit. */
+private const val SNIPPET_SCAN_CHARS = 16_384
+
+/**
+ * Reads one attribute value from a tag's text; null when absent.
+ * The name must stand alone (preceded by whitespace, followed by
+ * whitespace or '=') and outside any quoted value, so searching for
+ * `class`/`href` cannot match `data-class`, `data-href`, or the
+ * word inside an earlier attribute's value (audit L4).
+ */
+internal fun htmlAttribute(tag: String, name: String): String? {
+    var quote: Char? = null
+    var i = 0
+    while (i < tag.length) {
+        val c = tag[i]
+        if (quote != null) {
+            if (c == quote) quote = null
+            i++
+            continue
         }
-        i = indexOfIgnoreCase(tag, name, i + name.length)
+        if (c == '"' || c == '\'') {
+            quote = c
+            i++
+            continue
+        }
+        val nameAt = i > 0 && tag[i - 1].isWhitespace() &&
+            tag.regionMatches(i, name, 0, name.length, ignoreCase = true)
+        if (!nameAt) {
+            i++
+            continue
+        }
+        var j = i + name.length
+        if (j < tag.length && !tag[j].isWhitespace() && tag[j] != '=') {
+            i++
+            continue
+        }
+        while (j < tag.length && tag[j].isWhitespace()) j++
+        if (j >= tag.length || tag[j] != '=') {
+            i++
+            continue
+        }
+        j++
+        while (j < tag.length && tag[j].isWhitespace()) j++
+        if (j >= tag.length) return null
+        val valueQuote = tag[j]
+        return if (valueQuote == '"' || valueQuote == '\'') {
+            val end = tag.indexOf(valueQuote, j + 1)
+            if (end < 0) null else tag.substring(j + 1, end)
+        } else {
+            var end = j
+            while (end < tag.length && !tag[end].isWhitespace() &&
+                tag[end] != '>'
+            ) {
+                end++
+            }
+            tag.substring(j, end)
+        }
     }
     return null
 }
@@ -1604,30 +1984,4 @@ internal fun parseRetryAfterSec(value: String?, nowMs: Long): Long? {
             .toInstant().toEpochMilli()
     }.getOrNull() ?: return null
     return ((dateMs - nowMs) / 1000L).coerceAtLeast(0L)
-}
-
-/**
- * Deletes delegate staging batches (`<root>/<session>/<batch>`) older
- * than [maxAgeMs], plus session dirs left empty. Returns how many
- * batches were removed. Missing root is a no-op.
- */
-internal fun pruneStaging(
-    root: File,
-    nowMs: Long = System.currentTimeMillis(),
-    maxAgeMs: Long = 7L * 24 * 60 * 60 * 1000,
-): Int {
-    val sessions = root.listFiles()?.filter { it.isDirectory } ?: return 0
-    var removed = 0
-    for (session in sessions) {
-        val batches = session.listFiles()?.filter { it.isDirectory }.orEmpty()
-        for (batch in batches) {
-            if (nowMs - batch.lastModified() > maxAgeMs &&
-                batch.deleteRecursively()
-            ) {
-                removed++
-            }
-        }
-        if (session.listFiles().isNullOrEmpty()) session.delete()
-    }
-    return removed
 }

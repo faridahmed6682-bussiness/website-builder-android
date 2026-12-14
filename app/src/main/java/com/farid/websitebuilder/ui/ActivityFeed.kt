@@ -100,8 +100,9 @@ data class ActivityStep(
 
 /**
  * Header ("কাজের অগ্রগতি" + "x/y শেষ" + progress bar) over the checklist.
- * Safe to embed inside a scrolling chat column: the inner list does not
- * scroll on its own.
+ * Safe to embed inside a scrolling chat column: the inner list is
+ * capped at 360dp and scrolls on its own past that (nested
+ * scrolling), so a 50-agent feed never binds every row at once.
  */
 class ActivityFeedView @JvmOverloads constructor(
     context: Context,
@@ -171,13 +172,21 @@ class ActivityFeedView @JvmOverloads constructor(
 
         // Cap height + own scrolling: WRAP_CONTENT inside the chat
         // ScrollView bound every row (50-agent mode = 50 holders).
+        // The cap must go INTO super.onMeasure as an AT_MOST spec
+        // (pass-3 M6): clamping the measured height afterwards still
+        // measured/bound every row under the UNSPECIFIED spec the
+        // outer ScrollView passes.
         listView = object : RecyclerView(context) {
             override fun onMeasure(widthSpec: Int, heightSpec: Int) {
-                super.onMeasure(widthSpec, heightSpec)
                 val cap = this@ActivityFeedView.dp(360)
-                if (measuredHeight > cap) {
-                    setMeasuredDimension(measuredWidth, cap)
+                val mode = MeasureSpec.getMode(heightSpec)
+                val size = MeasureSpec.getSize(heightSpec)
+                val cappedSpec = when {
+                    mode == MeasureSpec.EXACTLY && size <= cap -> heightSpec
+                    mode == MeasureSpec.AT_MOST && size <= cap -> heightSpec
+                    else -> MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST)
                 }
+                super.onMeasure(widthSpec, cappedSpec)
             }
         }.apply {
             layoutManager = LinearLayoutManager(context)

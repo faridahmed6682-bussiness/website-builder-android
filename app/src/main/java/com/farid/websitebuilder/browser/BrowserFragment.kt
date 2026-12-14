@@ -22,8 +22,12 @@ import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import com.farid.websitebuilder.core.Wiring
 import kotlin.coroutines.resume
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
@@ -58,6 +62,33 @@ class BrowserFragment : Fragment() {
     private var rootLayout: LinearLayout? = null
     private var uid: String = "local"
     private var activeDialog: AlertDialog? = null
+
+    // ---- cookie-jar session sequencing (audit H1/H2)
+    // This fragment claims a jar generation at view creation; restore
+    // must complete for that generation before any navigation/harvest,
+    // and a superseded fragment's harvest/clear is dropped by the vault.
+    private var sessionGeneration: Long = -1L
+
+    @Volatile private var restoreState: RestoreState = RestoreState.PENDING
+    @Volatile private var harvestSuppressed: Boolean = false
+    @Volatile private var clearBlankSeen: Boolean = false
+    @Volatile private var switchPrepared: Boolean = false
+    private val dialogMutex = Mutex()
+
+    private enum class RestoreState { PENDING, READY, FAILED, CLOSED }
+
+    /** True once this account's sign-ins are restored and browsing may start. */
+    val isSessionReady: Boolean get() = restoreState == RestoreState.READY
+
+    /** Notified when restore completes/fails; host may register the
+     *  agent controller only once ready (it is gated until then anyway). */
+    var onSessionReadyChanged: ((Boolean) -> Unit)? = null
+
+    private fun setRestoreState(state: RestoreState) {
+        restoreState = state
+        controller?.setSessionReady(state == RestoreState.READY)
+        onSessionReadyChanged?.invoke(state == RestoreState.READY)
+    }
     private var pendingFilePick: ((Array<Uri>?) -> Unit)? = null
 
     private val filePickerLauncher =
@@ -78,6 +109,11 @@ class BrowserFragment : Fragment() {
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri == null || view == null) return@registerForActivityResult
             val currentVault = vault ?: return@registerForActivityResult
+            if (restoreState != RestoreState.READY) {
+                toast("Saved sign-ins are not restored yet; try the import again in a moment.")
+                return@registerForActivityResult
+            }
+            val generation = sessionGeneration
             val resolver = requireContext().contentResolver
             viewLifecycleOwner.lifecycleScope.launch {
                 val textResult = withContext(Dispatchers.IO) {
@@ -125,10 +161,17 @@ class BrowserFragment : Fragment() {
                 } else {
                     ""
                 }
+                val evictionNote = if (preview.evictionCount > 0) {
+                    " ${preview.evictionCount} existing saved sign-in(s) for: " +
+                        "${cappedDomainList(preview.evictionDomains)} will be " +
+                        "removed to make room (vault limit)."
+                } else {
+                    ""
+                }
                 val approved = showConfirmDialog(
                     title = "Import cookies?",
                     message = "Import ${preview.imported} cookie(s) for: $domainNote." +
-                        overwriteNote +
+                        overwriteNote + evictionNote +
                         " Only import a cookies file you exported yourself — " +
                         "someone else's file can sign you in as them.",
                     confirmLabel = "Import",
@@ -138,16 +181,28 @@ class BrowserFragment : Fragment() {
                     return@launch
                 }
                 val result = withContext(Dispatchers.IO) {
-                    runCatching { currentVault.importCookiesTxt(text) }
+                    runCatching {
+                        currentVault.importCookiesTxt(
+                            text,
+                            generation = generation,
+                            expectedOverwrites = preview.overwriteCount,
+                        )
+                    }
                 }
                 result.onSuccess { imported ->
                     // Counts + domains only; cookie values are never shown.
                     toast(
                         "Imported ${imported.imported} cookies" +
-                            if (imported.domains.isEmpty()) {
+                            (if (imported.domains.isEmpty()) {
                                 "."
                             } else {
                                 " for: ${cappedDomainList(imported.domains)}"
+                            }) +
+                            if (imported.evictedCount > 0) {
+                                " ${imported.evictedCount} older saved sign-in(s) " +
+                                    "were removed to make room."
+                            } else {
+                                ""
                             }
                     )
                     controller?.reloadUser()
@@ -164,40 +219,126 @@ class BrowserFragment : Fragment() {
     }
 
     /**
-     * Sign the WebView out of everything (runtime jar + persistent
-     * storage) without touching the saved vault. The host activity must
-     * call this on app sign-out / account switch, before creating a
-     * fragment for another uid; [CookieVault.restore] also clears the
-     * jar before injecting, as a second line of defence.
+     * Sequenced account switch / sign-out, awaited by the host BEFORE it
+     * replaces this fragment or creates one for another uid:
+     * harvest this account's jar into its vault -> stop+blank the page
+     * and clear persistent WebView storage (localStorage/IndexedDB/
+     * cache/history; profile-global, also wipes preview storage) ->
+     * clear the runtime jar (confirmed) -> end this jar generation.
+     * Only then may the next fragment claim a generation and restore.
+     * Returns false when the jar clear could not be confirmed; the next
+     * restore still clears first and fails closed, so isolation holds
+     * either way. Safe to call when the view is already destroyed.
      */
-    fun clearRuntimeSession(onDone: (() -> Unit)? = null) {
-        // WebView storage clearing must run on the main thread.
-        controller?.let { ctrl -> ctrl.webView.post { ctrl.clearBrowsingData() } }
+    suspend fun prepareForAccountSwitch(): Boolean {
+        if (switchPrepared) return true
+        switchPrepared = true
         val currentVault = vault
-        if (currentVault == null) {
-            onDone?.invoke()
-            return
+        val generation = sessionGeneration
+        val wasReady = restoreState == RestoreState.READY
+        // Capture jar headers synchronously while this generation still
+        // owns the jar; the merge below is generation/version-checked.
+        val capture = if (wasReady && !harvestSuppressed && currentVault != null) {
+            controller?.currentUrl
+                ?.takeIf { it.isNotBlank() && it != "about:blank" }
+                ?.let { url -> currentVault.captureHarvest(listOf(url), generation) }
+        } else {
+            null
         }
-        lifecycleScope.launch(Dispatchers.IO) {
-            runCatching { currentVault.clearRuntimeJarBlocking() }
-            withContext(Dispatchers.Main) { onDone?.invoke() }
+        setRestoreState(RestoreState.CLOSED)
+        // Main thread: stop the live page and wipe persistent storage
+        // before the jar clear, so page timers cannot re-set either.
+        withContext(Dispatchers.Main) {
+            val ctrl = controller
+            if (ctrl != null) {
+                ctrl.clearBrowsingData()
+            } else if (currentVault == null || generation < 0 ||
+                currentVault.isCurrentSession(generation)
+            ) {
+                // No live WebView (tab never opened / view destroyed):
+                // persistent storage still exists in the shared profile.
+                // Guarded by generation: a superseded fragment must not
+                // wipe the next account's storage.
+                context?.let { clearProfileStorage(it) }
+            }
+        }
+        val cleared = withContext(Dispatchers.IO) {
+            if (capture != null && currentVault != null) {
+                runCatching { currentVault.harvestCapture(capture) }
+            }
+            val jarCleared = if (currentVault != null && generation >= 0) {
+                runCatching { currentVault.clearRuntimeJarIfCurrent(generation) }
+                    .getOrDefault(false)
+            } else {
+                runCatching {
+                    CookieVault.clearRuntimeJarBlockingStandalone()
+                }.getOrDefault(false)
+            }
+            if (currentVault != null && generation >= 0) {
+                currentVault.endSession(generation)
+            } else {
+                CookieVault.invalidateJarSession()
+            }
+            jarCleared
+        }
+        return cleared
+    }
+
+    /**
+     * Sign the WebView out of everything (runtime jar + persistent
+     * storage) without touching the saved vault. Callback form of
+     * [prepareForAccountSwitch] for hosts that cannot suspend; the host
+     * must wait for [onDone] before hosting another account's fragment.
+     */
+    fun clearRuntimeSession(onDone: ((Boolean) -> Unit)? = null) {
+        // Process scope: activity/fragment death mid-switch must not
+        // cancel the harvest/clear sequence halfway.
+        PROCESS_SCOPE.launch {
+            val cleared = runCatching { prepareForAccountSwitch() }
+                .getOrDefault(false)
+            withContext(Dispatchers.Main) { onDone?.invoke(cleared) }
         }
     }
 
     /**
      * Delete saved sign-ins entirely: vault file, Keystore key, runtime
-     * jar, and persistent WebView storage.
+     * jar, and persistent WebView storage. The live page is stopped and
+     * blanked first and harvest is suppressed until the user/agent
+     * navigates again, so the still-open page cannot re-create the
+     * cleared sign-ins.
      */
     fun clearSavedSignIns(onDone: (() -> Unit)? = null) {
-        controller?.let { ctrl -> ctrl.webView.post { ctrl.clearBrowsingData() } }
         val currentVault = vault
+        val generation = sessionGeneration
+        harvestSuppressed = true
+        clearBlankSeen = false
+        val ctrl = controller
+        if (ctrl != null) {
+            ctrl.clearBrowsingData()
+        } else if (currentVault == null || generation < 0 ||
+            currentVault.isCurrentSession(generation)
+        ) {
+            context?.let { clearProfileStorage(it) }
+        }
         if (currentVault == null) {
+            setRestoreState(RestoreState.READY)
             onDone?.invoke()
             return
         }
-        lifecycleScope.launch(Dispatchers.IO) {
-            runCatching { currentVault.clear() }
+        PROCESS_SCOPE.launch(Dispatchers.IO) {
+            val cleared = runCatching { currentVault.clear() }.isSuccess
             withContext(Dispatchers.Main) {
+                // Jar is confirmed empty by clear(); browsing may resume
+                // (harvest stays suppressed until the next navigation).
+                // If clearing failed, stay closed rather than browse
+                // with sign-ins the user asked to delete.
+                if (generation == sessionGeneration &&
+                    restoreState != RestoreState.CLOSED
+                ) {
+                    setRestoreState(
+                        if (cleared) RestoreState.READY else RestoreState.FAILED
+                    )
+                }
                 toast("Saved sign-ins cleared.")
                 onDone?.invoke()
             }
@@ -212,6 +353,14 @@ class BrowserFragment : Fragment() {
         val context = requireContext()
         uid = arguments?.getString(ARG_UID)?.takeIf { it.isNotBlank() } ?: "local"
         vault = CookieVault(context, uid)
+        // Claim jar ownership before anything can navigate/harvest.
+        // A previous fragment for another account is superseded here:
+        // its pending harvest/clear will be dropped by the vault.
+        sessionGeneration = vault!!.beginSession()
+        switchPrepared = false
+        harvestSuppressed = false
+        clearBlankSeen = false
+        restoreState = RestoreState.PENDING
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -309,6 +458,16 @@ class BrowserFragment : Fragment() {
         takeoverRow.addView(takeoverButton)
         takeoverRow.addView(cookiesButton)
         root.addView(takeoverRow)
+        // Honest residual (audit M12): WebSocket/WebRTC traffic does not
+        // pass the request gate, so a public page may still attempt
+        // local-network connections the browser cannot see or block.
+        root.addView(
+            TextView(context).apply {
+                text = "Note: websites may still try local-network connections " +
+                    "(WebSocket) that this browser cannot see or block."
+                textSize = 11f
+            }
+        )
 
         // ---- the page itself
         val page = WebView(context)
@@ -328,6 +487,16 @@ class BrowserFragment : Fragment() {
                 addressBar?.setText(url)
             }
             refreshNavButtons()
+            if (url == "about:blank") {
+                clearBlankSeen = true
+            } else if (harvestSuppressed && clearBlankSeen &&
+                !url.isNullOrBlank()
+            ) {
+                // First real navigation after a clear: harvest resumes
+                // for pages the user/agent opens from here on.
+                harvestSuppressed = false
+                clearBlankSeen = false
+            }
             harvestCurrentPage(url)
         }
         ctrl.onError = { message ->
@@ -384,18 +553,28 @@ class BrowserFragment : Fragment() {
 
         refreshNavButtons()
 
-        // Restore saved sign-ins into the runtime jar before the first page.
+        // Restore saved sign-ins into the runtime jar before the first
+        // page. Navigation and harvest stay gated (controller
+        // sessionReady + restoreState) until restore completes for this
+        // generation; a failed restore (jar clear unconfirmed) must
+        // never navigate with the previous account's cookies in the jar.
+        ctrl.setSessionReady(false)
         val startUrl = arguments?.getString(ARG_START_URL)
+        val generation = sessionGeneration
         viewLifecycleOwner.lifecycleScope.launch {
             val restored = withContext(Dispatchers.IO) {
-                runCatching { vault?.restore() }.getOrNull()
+                runCatching { vault?.restore(generation) }.getOrNull()
             }
-            if (restored == -1) {
+            if (generation != sessionGeneration) return@launch
+            if (restored == null || restored < 0) {
+                setRestoreState(RestoreState.FAILED)
                 toast(
-                    "Saved sign-ins could not be restored safely; " +
-                        "you may need to sign in again."
+                    "Saved sign-ins could not be restored safely, so the " +
+                        "browser is paused. Tap Go to retry."
                 )
+                return@launch
             }
+            setRestoreState(RestoreState.READY)
             if (startUrl != null) {
                 ctrl.navigateUser(startUrl)
             }
@@ -407,7 +586,8 @@ class BrowserFragment : Fragment() {
     private fun showCookiesMenu() {
         val activity = activity ?: return
         if (!isAdded || activity.isFinishing || activity.isDestroyed) return
-        AlertDialog.Builder(activity)
+        if (activeDialog != null) return // one modal at a time
+        val dialog = AlertDialog.Builder(activity)
             .setTitle("Saved sign-ins")
             .setItems(
                 arrayOf("Import cookies.txt", "Clear saved sign-ins"),
@@ -427,7 +607,12 @@ class BrowserFragment : Fragment() {
                 }
             }
             .setNegativeButton("Cancel", null)
-            .show()
+            .create()
+        activeDialog = dialog
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) activeDialog = null
+        }
+        dialog.show()
     }
 
     private fun goToAddress() {
@@ -435,6 +620,18 @@ class BrowserFragment : Fragment() {
         val ctrl = controller ?: return
         addressBar?.clearFocus()
         viewLifecycleOwner.lifecycleScope.launch {
+            if (restoreState == RestoreState.FAILED) {
+                // Retry restore first; never navigate on a failed clear.
+                val generation = sessionGeneration
+                val restored = withContext(Dispatchers.IO) {
+                    runCatching { vault?.restore(generation) }.getOrNull()
+                }
+                if (restored == null || restored < 0) {
+                    toast("Saved sign-ins still cannot be restored safely.")
+                    return@launch
+                }
+                setRestoreState(RestoreState.READY)
+            }
             ctrl.navigateUser(input).onFailure { e -> toast(e.message ?: "Could not open that address.") }
         }
     }
@@ -475,6 +672,14 @@ class BrowserFragment : Fragment() {
         title: String,
         message: String,
         confirmLabel: String,
+    ): Boolean = dialogMutex.withLock {
+        showConfirmDialogLocked(title, message, confirmLabel)
+    }
+
+    private suspend fun showConfirmDialogLocked(
+        title: String,
+        message: String,
+        confirmLabel: String,
     ): Boolean = withContext(Dispatchers.Main) {
         val activity = activity ?: return@withContext false
         if (!isAdded || activity.isFinishing || activity.isDestroyed) {
@@ -510,6 +715,12 @@ class BrowserFragment : Fragment() {
 
     private suspend fun showJsDialog(
         request: BrowserController.JsDialogRequest,
+    ): BrowserController.JsDialogResult = dialogMutex.withLock {
+        showJsDialogLocked(request)
+    }
+
+    private suspend fun showJsDialogLocked(
+        request: BrowserController.JsDialogRequest,
     ): BrowserController.JsDialogResult = withContext(Dispatchers.Main) {
         val activity = activity
             ?: return@withContext BrowserController.JsDialogResult(confirmed = false)
@@ -524,14 +735,25 @@ class BrowserFragment : Fragment() {
                 val uri = Uri.parse(it)
                 val scheme = uri.scheme?.lowercase()
                 val host = uri.host
-                if (scheme != null && host != null) "$scheme://$host" else null
+                if (scheme != null && host != null) {
+                    val shownHost = if (':' in host) "[$host]" else host
+                    val defaultPort = if (scheme == "https") 443 else 80
+                    if (uri.port >= 0 && uri.port != defaultPort) {
+                        "$scheme://$shownHost:${uri.port}"
+                    } else {
+                        "$scheme://$shownHost"
+                    }
+                } else {
+                    null
+                }
             }.getOrNull()
         }
         val title = when (request.kind) {
             BrowserController.JsDialogKind.ALERT -> origin ?: "Page message"
             BrowserController.JsDialogKind.CONFIRM -> origin ?: "Page asks"
             BrowserController.JsDialogKind.PROMPT -> origin ?: "Page asks for input"
-            BrowserController.JsDialogKind.BEFORE_UNLOAD -> "Leave this page?"
+            BrowserController.JsDialogKind.BEFORE_UNLOAD ->
+                if (origin != null) "Leave $origin?" else "Leave this page?"
         }
         val body = buildString {
             append(request.message.ifBlank { "(no message)" })
@@ -551,6 +773,9 @@ class BrowserFragment : Fragment() {
                 input = EditText(activity).apply {
                     setText(request.defaultValue ?: "")
                     setSelection(text?.length ?: 0)
+                    importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+                    inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                        android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 }
                 builder.setView(input)
             }
@@ -614,7 +839,7 @@ class BrowserFragment : Fragment() {
             .map { it.trim().lowercase() }
             .mapNotNull { type ->
                 when {
-                    Regex("^[a-z0-9.+-]+/[a-z0-9.+-]+$").matches(type) -> type
+                    Regex("^[a-z0-9.+-]+/([a-z0-9.+-]+|\\*)$").matches(type) -> type
                     type.startsWith(".") && type.length > 1 ->
                         MimeTypeMap.getSingleton()
                             .getMimeTypeFromExtension(type.substring(1))
@@ -655,28 +880,17 @@ class BrowserFragment : Fragment() {
     }
 
     /** Keep sign-ins done directly in the WebView across restarts. */
-    private fun harvestCurrentPage(url: String?, clearJarAfter: Boolean = false) {
+    private fun harvestCurrentPage(url: String?) {
         val currentVault = vault ?: return
-        if (url.isNullOrBlank() || url == "about:blank") {
-            if (clearJarAfter) {
-                lifecycleScope.launch(Dispatchers.IO) {
-                    runCatching { currentVault.clearRuntimeJarBlocking() }
-                }
-            }
-            return
-        }
-        // Fragment scope, not viewLifecycleOwner: onDestroyView calls this,
-        // and the view scope is cancelled immediately after, which would
-        // kill the IO harvest before it writes the vault.
-        lifecycleScope.launch(Dispatchers.IO) {
-            runCatching { currentVault.harvest(listOf(url)) }
-            // On view destroy the live jar must not outlive this account's
-            // tab: harvest into the vault, then clear the jar so the next
-            // account (or a preview) cannot use these session cookies.
-            // Restore re-injects from the vault on the next tab creation.
-            if (clearJarAfter) {
-                runCatching { currentVault.clearRuntimeJarBlocking() }
-            }
+        if (restoreState != RestoreState.READY || harvestSuppressed) return
+        if (url.isNullOrBlank() || url == "about:blank") return
+        val generation = sessionGeneration
+        // Capture synchronously while this generation owns the jar; the
+        // merge runs on the process scope and is dropped if the account
+        // switched or the vault changed in between.
+        val capture = currentVault.captureHarvest(listOf(url), generation) ?: return
+        PROCESS_SCOPE.launch(Dispatchers.IO) {
+            runCatching { currentVault.harvestCapture(capture) }
         }
     }
 
@@ -707,7 +921,37 @@ class BrowserFragment : Fragment() {
         activeDialog = null
         pendingFilePick?.invoke(null)
         pendingFilePick = null
-        harvestCurrentPage(controller?.currentUrl, clearJarAfter = true)
+        if (!switchPrepared) {
+            // Capture this account's jar synchronously, then clear the
+            // jar immediately if this generation still owns it, so the
+            // next tab/preview cannot use these session cookies. The
+            // vault merge runs on the process scope (fragment scope
+            // would be cancelled) and is dropped if superseded/cleared.
+            val currentVault = vault
+            val generation = sessionGeneration
+            val capture = if (currentVault != null &&
+                restoreState == RestoreState.READY && !harvestSuppressed
+            ) {
+                controller?.currentUrl
+                    ?.takeIf { it.isNotBlank() && it != "about:blank" }
+                    ?.let { url -> currentVault.captureHarvest(listOf(url), generation) }
+            } else {
+                null
+            }
+            if (currentVault != null && generation >= 0 &&
+                currentVault.isCurrentSession(generation)
+            ) {
+                // Initiate the clear now (callback confirms async); the
+                // next restore also clears first and fails closed.
+                currentVault.clearRuntimeJar()
+            }
+            if (capture != null && currentVault != null) {
+                PROCESS_SCOPE.launch(Dispatchers.IO) {
+                    runCatching { currentVault.harvestCapture(capture) }
+                }
+            }
+        }
+        setRestoreState(RestoreState.CLOSED)
         // The agent must not keep driving a destroyed WebView through the
         // registry after this view is gone (identity-checked in Wiring,
         // so a newer tab's controller is never unregistered by mistake).
@@ -725,7 +969,8 @@ class BrowserFragment : Fragment() {
         takeoverButton = null
         takeoverNote = null
         progressBar = null
-        vault = null
+        // vault/sessionGeneration intentionally kept: the host may still
+        // call prepareForAccountSwitch() after view destruction.
         super.onDestroyView()
     }
 
@@ -735,6 +980,45 @@ class BrowserFragment : Fragment() {
     }
 
     companion object {
+        /** Survives fragment/activity death for switch sequencing. */
+        private val PROCESS_SCOPE =
+            CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        /**
+         * Clear persistent WebView storage without a live tab (sign-out
+         * when the browser fragment was never hosted). Profile-global:
+         * also wipes preview-tab storage. Main thread.
+         */
+        fun clearProfileStorage(context: Context) {
+            runCatching {
+                val temp = WebView(context)
+                temp.clearCache(true)
+                temp.clearHistory()
+                temp.clearFormData()
+                temp.destroy()
+            }
+            runCatching {
+                android.webkit.WebStorage.getInstance().deleteAllData()
+            }
+        }
+
+        /**
+         * Full no-fragment account-switch clear for the host: persistent
+         * storage + runtime jar (confirmed) + jar-session invalidation.
+         * Call (and await) on sign-out/rehost when there is no hosted
+         * [BrowserFragment] to prepare; with a fragment, call its
+         * [prepareForAccountSwitch] instead.
+         */
+        suspend fun clearProfileStorageAndJar(context: Context): Boolean {
+            withContext(Dispatchers.Main) { clearProfileStorage(context) }
+            val cleared = withContext(Dispatchers.IO) {
+                runCatching { CookieVault.clearRuntimeJarBlockingStandalone() }
+                    .getOrDefault(false)
+            }
+            CookieVault.invalidateJarSession()
+            return cleared
+        }
+
         const val ARG_UID = "uid"
         const val ARG_START_URL = "startUrl"
 

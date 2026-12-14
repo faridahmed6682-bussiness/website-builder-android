@@ -800,8 +800,20 @@ class BrowserFilesTest {
                 )
             )
         )
+        // A JS-action "Continue" button is gated anywhere (it can
+        // charge/delete via fetch); a plain same-origin "Next" link is
+        // navigation and is not.
+        assertTrue(
+            reason(mapOf("tag" to "button", "type" to "button", "visible" to "Continue")) != null
+        )
         assertNull(
-            reason(mapOf("tag" to "button", "type" to "button", "visible" to "Continue"))
+            reason(
+                mapOf(
+                    "tag" to "a", "visible" to "Next",
+                    "href" to "https://example.com/page/2",
+                    "pageOrigin" to "https://example.com",
+                )
+            )
         )
     }
 
@@ -822,4 +834,302 @@ class BrowserFilesTest {
         assertFalse(CookieVault.isValidCookie("example.com", "/", "bad name", "abc"))
     }
 
+
+    @Test
+    fun `click gate covers tabindex unlabelled cross-origin userinfo and toggles`() {
+        fun reason(fields: Map<String, String>): String? =
+            BrowserController.clickConfirmationReason(probe(fields))
+
+        // tabindex div with a generic label: JS action, gated.
+        assertTrue(
+            reason(mapOf("tag" to "div", "tabindex" to "0", "visible" to "Continue")) != null
+        )
+        // Icon-only unlabelled button.
+        assertTrue(reason(mapOf("tag" to "button", "type" to "button")) != null)
+        // Checkbox toggle.
+        assertTrue(
+            reason(
+                mapOf(
+                    "tag" to "input", "type" to "checkbox", "visible" to "Remember me",
+                )
+            ) != null
+        )
+        // Cross-origin link whose label does not name the destination.
+        assertTrue(
+            reason(
+                mapOf(
+                    "tag" to "a", "visible" to "Settings",
+                    "href" to "https://evil.example/settings",
+                    "pageOrigin" to "https://example.com",
+                )
+            ) != null
+        )
+        // Label naming the destination host is allowed.
+        assertNull(
+            reason(
+                mapOf(
+                    "tag" to "a", "visible" to "Visit evil.example",
+                    "href" to "https://evil.example/settings",
+                    "pageOrigin" to "https://example.com",
+                )
+            )
+        )
+        // Userinfo href always gated; real host is evil.example.
+        assertTrue(
+            reason(
+                mapOf(
+                    "tag" to "a", "visible" to "Settings",
+                    "href" to "https://bank.example@evil.example/",
+                    "pageOrigin" to "https://bank.example",
+                )
+            ) != null
+        )
+        assertTrue(BrowserController.hasUserinfo("https://bank.example@evil.example/"))
+        assertFalse(BrowserController.hasUserinfo("https://evil.example/@bank"))
+    }
+
+    @Test
+    fun `state changing links decode percent and cover money verbs`() {
+        for (url in listOf(
+            "https://example.com/billing/charge",
+            "https://example.com/wallet/send",
+            "https://example.com/account/upgrade",
+            "https://example.com/order/123/complete",
+            "https://example.com/account/deletion",
+            "https://example.com/account/%64elete",
+            "https://example.com/account/%2564elete",
+        )) {
+            assertTrue(url, BrowserController.looksStateChanging(url))
+        }
+    }
+
+    @Test
+    fun `sensitive fields cover digit suffixes totp pass expiry and bare code`() {
+        fun sensitive(fields: Map<String, String>): Boolean =
+            BrowserController.sensitiveFieldReason(probe(fields)) != null
+
+        for (name in listOf(
+            "otp1", "pin1", "pwd1", "secret1", "totp", "2fa", "mfa",
+            "pass", "expiry", "expDate",
+        )) {
+            assertTrue(
+                name,
+                sensitive(mapOf("tag" to "input", "type" to "text", "name" to name)),
+            )
+        }
+        // Bare code label, no maxlength / text inputmode.
+        assertTrue(
+            sensitive(
+                mapOf(
+                    "tag" to "input", "type" to "text",
+                    "labelText" to "Enter the 6-digit code",
+                )
+            )
+        )
+        // Promo code stays typeable.
+        assertFalse(
+            sensitive(
+                mapOf(
+                    "tag" to "input", "type" to "text",
+                    "labelText" to "Promo code",
+                )
+            )
+        )
+        // Shown-password field in the form (type=text name=password)
+        // makes numeric fields beside it sensitive.
+        val formFields = listOf(
+            listOf("text", "password", "", "", "", "", "", "", ""),
+            listOf("text", "amount", "", "", "", "numeric", "", "", ""),
+        ).joinToString("\u0002") { it.joinToString("\u0003") }
+        assertTrue(
+            sensitive(
+                mapOf(
+                    "tag" to "input", "type" to "text", "name" to "amount",
+                    "inputmode" to "numeric", "form" to "1",
+                    "formFields" to formFields,
+                )
+            )
+        )
+        // Payment field labelled only by placeholder/wrapping label.
+        val payFields = listOf(
+            listOf("text", "field1", "", "", "", "", "Card number", "", ""),
+        ).joinToString("\u0002") { it.joinToString("\u0003") }
+        assertTrue(
+            probe(
+                mapOf(
+                    "tag" to "button", "type" to "button", "visible" to "Go",
+                    "form" to "1", "formFields" to payFields,
+                )
+            ).formHasPayment
+        )
+    }
+
+    @Test
+    fun `url redaction covers normalised and encoded token names`() {
+        assertEquals(
+            "https://example.com/cb?auth_token=***&accessToken=***&sessionid=***" +
+                "&jwt=***&oauth_token=***&code_verifier=***&%63ode=***&next=/home",
+            BrowserController.redactUrlForAgent(
+                "https://example.com/cb?auth_token=a&accessToken=b&sessionid=c" +
+                    "&jwt=d&oauth_token=e&code_verifier=f&%63ode=g&next=/home"
+            ),
+        )
+    }
+
+    @Test
+    fun `download url safety and final hop reconfirm`() {
+        assertTrue(BrowserController.isSafeDownloadUrl("https://example.com/file.pdf"))
+        assertFalse(
+            BrowserController.isSafeDownloadUrl("https://user@example.com/file.pdf")
+        )
+        assertFalse(
+            BrowserController.isSafeDownloadUrl("https://example.com\\@evil.example/f")
+        )
+        assertFalse(BrowserController.isSafeDownloadUrl("https://example.com/a b.pdf"))
+        assertFalse(BrowserController.isSafeDownloadUrl("file:///etc/passwd"))
+
+        // Same host/type/name: no re-confirm.
+        assertFalse(
+            BrowserController.downloadNeedsReconfirm(
+                "example.com", "application/pdf", "report.pdf",
+                "example.com", "application/pdf", "report.pdf",
+            )
+        )
+        // Redirect to another host serving an APK under a benign name.
+        assertTrue(
+            BrowserController.downloadNeedsReconfirm(
+                "example.com", "application/pdf", "report.pdf",
+                "evil.example", "application/vnd.android.package-archive",
+                "report.pdf",
+            )
+        )
+        assertTrue(
+            BrowserController.downloadNeedsReconfirm(
+                "example.com", null, "report.pdf",
+                "example.com", null, "report.apk",
+            )
+        )
+    }
+
+    private fun vaultCookie(
+        domain: String = "example.com",
+        includeSubdomains: Boolean = false,
+        path: String = "/",
+        name: String = "session",
+        value: String = "old",
+        expires: Long = 2_000_000_000L,
+        source: String = CookieVault.SOURCE_HARVEST,
+    ): CookieVault.VaultCookie = CookieVault.VaultCookie(
+        domain = domain,
+        includeSubdomains = includeSubdomains,
+        path = path,
+        secure = true,
+        httpOnly = true,
+        expiresEpochSec = expires,
+        name = name,
+        value = value,
+        source = source,
+    )
+
+    @Test
+    fun `harvest merge refuses path transplant and cleartext refresh`() {
+        val now = 1_700_000_000L
+        // /-path jar cookie must not transplant into the /admin row; it
+        // becomes its own host-only / row and the /admin row survives.
+        val admin = vaultCookie(path = "/admin", value = "admin-old")
+        val (merged, _) = CookieVault.mergeHarvest(
+            listOf(admin), "https://example.com/", "session=jar-value", now,
+        )
+        assertEquals(
+            "admin-old",
+            merged.single { it.path == "/admin" }.value,
+        )
+        assertEquals(
+            "jar-value",
+            merged.single { it.path == "/" }.value,
+        )
+        // Cleartext harvest neither refreshes nor creates nor deletes.
+        val (httpMerged, httpSeen) = CookieVault.mergeHarvest(
+            listOf(vaultCookie(value = "keep")), "http://example.com/",
+            "session=tossed", now,
+        )
+        assertEquals(0, httpSeen)
+        assertEquals("keep", httpMerged.single().value)
+        val (httpFresh, _) = CookieVault.mergeHarvest(
+            emptyList(), "http://example.com/", "session=new", now,
+        )
+        assertTrue(httpFresh.isEmpty())
+        // Subdomain cannot refresh a host-only parent row; it can refresh
+        // a domain-scoped row over https.
+        val hostOnly = vaultCookie(includeSubdomains = false, value = "keep")
+        val (subMerged, _) = CookieVault.mergeHarvest(
+            listOf(hostOnly), "https://sub.example.com/", "session=tossed", now,
+        )
+        assertEquals(
+            "keep",
+            subMerged.single { it.domain == "example.com" }.value,
+        )
+        val domainScoped = vaultCookie(includeSubdomains = true, value = "old")
+        val (domMerged, _) = CookieVault.mergeHarvest(
+            listOf(domainScoped), "https://sub.example.com/", "session=new", now,
+        )
+        assertEquals("new", domMerged.single().value)
+        // Authoritative deletion still works in scope.
+        val (deleted, _) = CookieVault.mergeHarvest(
+            listOf(vaultCookie()), "https://example.com/", null, now,
+        )
+        assertTrue(deleted.isEmpty())
+    }
+
+    @Test
+    fun `harvest session expiry slides only under half ttl`() {
+        val now = 1_700_000_000L
+        val fresh = vaultCookie(
+            value = "same",
+            expires = now + CookieVault.SESSION_TTL_SEC - 60,
+        )
+        val (unchanged, _) = CookieVault.mergeHarvest(
+            listOf(fresh), "https://example.com/", "session=same", now,
+        )
+        // No slide: unchanged harvest compares equal, vault not rewritten.
+        assertEquals(fresh.expiresEpochSec, unchanged.single().expiresEpochSec)
+        assertTrue(CookieVault.sameCookieSets(listOf(fresh), unchanged))
+
+        val stale = vaultCookie(
+            value = "same",
+            expires = now + CookieVault.SESSION_TTL_SEC / 4,
+        )
+        val (slid, _) = CookieVault.mergeHarvest(
+            listOf(stale), "https://example.com/", "session=same", now,
+        )
+        assertEquals(
+            now + CookieVault.SESSION_TTL_SEC,
+            slid.single().expiresEpochSec,
+        )
+    }
+
+    @Test
+    fun `cookie cap keeps imports and aad fields cannot shift`() {
+        val now = 1_700_000_000L
+        val many = (0 until CookieVault.MAX_COOKIES + 5).map { i ->
+            vaultCookie(
+                name = "c$i",
+                expires = now + 1000 + i,
+                source = if (i < 5) {
+                    CookieVault.SOURCE_IMPORT
+                } else {
+                    CookieVault.SOURCE_HARVEST
+                },
+            )
+        }
+        val capped = CookieVault.capCookies(many, now)
+        assertEquals(CookieVault.MAX_COOKIES, capped.size)
+        // Imported rows survive ahead of harvested ones.
+        assertTrue(capped.map { it.name }.containsAll((0 until 5).map { "c$it" }))
+
+        // Length-prefixed AAD: ("a|b","c") and ("a","b|c") differ.
+        val a = CookieVault.aadBytes(listOf("a|b", "c"))
+        val b = CookieVault.aadBytes(listOf("a", "b|c"))
+        assertFalse(a.contentEquals(b))
+    }
 }

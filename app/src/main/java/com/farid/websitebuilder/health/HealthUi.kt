@@ -11,7 +11,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.fragment.app.DialogFragment
-import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentManager
 import androidx.lifecycle.lifecycleScope
 import java.text.SimpleDateFormat
@@ -31,26 +30,16 @@ import kotlinx.coroutines.launch
  * hints are ever shown — the full key never reaches this file.
  *
  * COORDINATOR HOOK: open it next to the Keys screen, e.g.
- * `HealthUi.showDialog(supportFragmentManager)` from a drawer/button, or
- * host [HealthUi.newFragment] in a tab. Opening it also arms the
+ * `HealthUi.showDialog(supportFragmentManager)` from a drawer/button.
+ * Opening it also arms the
  * periodic worker, but App.onCreate should still call
  * `HealthScheduler.schedule(context)` so checks run even if the user
  * never opens this screen.
  */
 object HealthUi {
-    fun newFragment(): Fragment = HealthFragment()
-
     fun showDialog(fragmentManager: FragmentManager) {
         HealthDialogFragment().show(fragmentManager, "wba_health")
     }
-}
-
-class HealthFragment : Fragment() {
-    override fun onCreateView(
-        inflater: LayoutInflater,
-        container: ViewGroup?,
-        savedInstanceState: Bundle?,
-    ): View = HealthPanel(requireContext(), lifecycleScope).root
 }
 
 class HealthDialogFragment : DialogFragment() {

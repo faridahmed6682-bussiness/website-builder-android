@@ -11,6 +11,7 @@ import com.farid.websitebuilder.chat.WorkspaceSubagent
 import com.farid.websitebuilder.chat.WorkspaceTurnState
 import com.farid.websitebuilder.core.AgentMode
 import java.io.File
+import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -359,6 +360,145 @@ class ChatWorkspaceTest {
         assertTrue(store().uiState("chat-marker").draftTruncated)
         val cleared = store.patchUiState("chat-marker", draft = "short")
         assertFalse(cleared.draftTruncated)
+    }
+
+    @Test
+    fun `symlinked stem never touches sibling chat`() {
+        val store = store()
+        val b = store.ensureWorkspace("chat-sym-b")
+        b.files.write("index.html", "B")
+        b.patchUiState(draft = "b draft")
+        // chat-sym-a stems are symlinks to B's folders.
+        val projects = File(tmp.root, "projects")
+        val metas = File(tmp.root, "chat-workspaces")
+        Files.createSymbolicLink(
+            File(projects, "chat-sym-a").toPath(), b.projectDir.toPath(),
+        )
+        Files.createSymbolicLink(
+            File(metas, "chat-sym-a").toPath(), b.metaDir.toPath(),
+        )
+        // Delete A: only the links go, B is untouched.
+        assertTrue(store.deleteWorkspace("chat-sym-a"))
+        assertTrue(b.files.exists("index.html"))
+        assertEquals("b draft", store.uiState("chat-sym-b").draft)
+        // Ensure A after revive: fresh real folders, not B's.
+        val a = store.ensureWorkspace("chat-sym-a", reviveDeleted = true)
+        assertFalse(Files.isSymbolicLink(a.projectDir.toPath()))
+        assertFalse(a.files.exists("index.html"))
+        assertTrue(b.files.exists("index.html"))
+    }
+
+    @Test
+    fun `deleted and foreign workspace reads are empty`() {
+        val store = store()
+        val ws = store.ensureWorkspace("chat-reads")
+        ws.patchUiState(draft = "secret draft")
+        store.addMemoryNote("chat-reads", "note")
+        store.stampOwner("chat-reads", "hash-a")
+        // Foreign account reads nothing.
+        assertEquals("", store.uiState("chat-reads", "hash-b").draft)
+        assertTrue(store.memoryNotes("chat-reads", "hash-b").isEmpty())
+        assertEquals(
+            "secret draft", store.uiState("chat-reads", "hash-a").draft,
+        )
+        store.saveActiveSessionId("chat-reads")
+        assertTrue(store.deleteWorkspace("chat-reads", deletedAtMs = 777L))
+        // Retry never re-stamps; reads stay empty; not reopen target.
+        store.deleteWorkspace("chat-reads")
+        assertEquals(777L, store.deletedAtMs("chat-reads"))
+        assertEquals("", store.uiState("chat-reads").draft)
+        assertTrue(store.memoryNotes("chat-reads").isEmpty())
+        assertNull(store.checkpoint("chat-reads"))
+        assertNull(store.activeSessionId())
+        store.saveActiveSessionId("chat-reads")
+        assertNull(store.activeSessionId())
+        assertEquals(
+            "", store.patchUiState("chat-reads", draft = "x").draft,
+        )
+    }
+
+    @Test
+    fun `corrupt deleted-workspaces restores from backup`() {
+        val store = store()
+        store.ensureWorkspace("chat-corrupt-del")
+        store.deleteWorkspace("chat-corrupt-del", deletedAtMs = 4242L)
+        File(tmp.root, "chat-workspaces/deleted-workspaces.json")
+            .writeText("{torn")
+        assertEquals(4242L, store().deletedAtMs("chat-corrupt-del"))
+        assertTrue(store().isDeleted("chat-corrupt-del"))
+    }
+
+    @Test
+    fun `draft is capped by utf8 bytes`() {
+        val store = store()
+        store.ensureWorkspace("chat-draft-bytes")
+        // Bengali: 3 bytes/char; 50k chars would be 150 KB.
+        val ui = store.patchUiState(
+            "chat-draft-bytes", draft = "ক".repeat(50_000),
+        )
+        assertTrue(ui.draftTruncated)
+        assertTrue(
+            ui.draft.toByteArray(Charsets.UTF_8).size <=
+                ChatWorkspaceStore.MAX_DRAFT_BYTES,
+        )
+    }
+
+    @Test
+    fun `snapshot apply preserves stamp and refuses equal or zero`() {
+        val store = store()
+        val ws = store.ensureWorkspace("chat-snap-stamp")
+        ws.patchUiState(draft = "local")
+        val local = ws.snapshot(includeFileManifest = false)
+        // Equal stamp, different content: local wins.
+        store.applySnapshot(
+            local.copy(ui = ChatUiState(draft = "other")),
+        )
+        assertEquals("local", store.uiState("chat-snap-stamp").draft)
+        // Stamp-0 legacy over non-empty local: refused.
+        store.applySnapshot(
+            local.copy(
+                updatedAtMs = 0L, ui = ChatUiState(draft = "legacy"),
+            ),
+        )
+        assertEquals("local", store.uiState("chat-snap-stamp").draft)
+        // Newer snapshot applies at ITS stamp, not now.
+        val newer = local.copy(
+            updatedAtMs = local.updatedAtMs + 10_000L,
+            ui = ChatUiState(
+                draft = "cloud",
+                updatedAtMs = local.updatedAtMs + 10_000L,
+            ),
+        )
+        val applied = store.applySnapshot(newer)
+        assertEquals("cloud", store.uiState("chat-snap-stamp").draft)
+        assertEquals(newer.updatedAtMs, applied.updatedAtMs)
+    }
+
+    @Test
+    fun `legacy adoption refuses another chats project and secrets`() {
+        val store = store()
+        // Chat a_b exists with a project; chat a/b must not adopt it.
+        val other = store.ensureWorkspace("a_b")
+        other.files.write("index.html", "other")
+        File(other.projectDir, ".env").writeText("KEY=secret")
+        val mine = store.ensureWorkspace("a/b")
+        assertFalse(mine.files.exists("index.html"))
+        assertFalse(File(mine.projectDir, ".env").exists())
+        assertTrue(other.files.exists("index.html"))
+    }
+
+    @Test
+    fun `clearDraftsForOwner only clears that account`() {
+        val store = store()
+        val a = store.ensureWorkspace("chat-draft-a")
+        val b = store.ensureWorkspace("chat-draft-b")
+        a.patchUiState(draft = "a draft")
+        b.patchUiState(draft = "b draft")
+        store.stampOwner("chat-draft-a", "hash-a")
+        store.stampOwner("chat-draft-b", "hash-b")
+        store.clearDraftsForOwner("hash-a")
+        assertEquals("", store.uiState("chat-draft-a").draft)
+        assertEquals("b draft", store.uiState("chat-draft-b").draft)
     }
 
     @Test

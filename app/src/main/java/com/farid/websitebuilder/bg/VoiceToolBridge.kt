@@ -81,6 +81,11 @@ data class VoiceTurnResult(
      * this from the engine's pending-question state.
      */
     val questionPending: Boolean = false,
+    /**
+     * Choices for the pending question (pass-3 M1), spoken after it.
+     * Empty when the question is free-form or none is pending.
+     */
+    val pendingOptions: List<String> = emptyList(),
 )
 
 sealed interface VoiceAgentEvent {
@@ -493,11 +498,37 @@ class VoiceToolBridge(
             ) { event -> onEngineEvent(event, gen) }
             if (synchronized(lock) { gen != generation || closed }) return // stopped meanwhile
             questionPending = result.questionPending
-            val summary = VoiceCommands.spokenSummary(
+            // Speak the pending question's options too (pass-3 M1):
+            // reserve room for them inside the summary budget so the
+            // truncation marker cannot eat the choices. Options-line
+            // language follows the reply/question text, not the
+            // user's last utterance.
+            val optionsLine = if (result.questionPending) {
+                VoiceCommands.pendingOptionsLine(
+                    result.pendingOptions,
+                    VoiceCommands.detectLanguage(result.replyText),
+                )
+            } else {
+                null
+            }
+            val baseBudget = if (optionsLine != null) {
+                (config.summaryMaxChars - optionsLine.length - 1)
+                    .coerceAtLeast(80)
+            } else {
+                config.summaryMaxChars
+            }
+            val baseSummary = VoiceCommands.spokenSummary(
                 result.spokenSummary?.takeIf { it.isNotBlank() } ?: result.replyText,
                 item.language,
-                config.summaryMaxChars,
+                baseBudget,
             )
+            val summary = if (optionsLine != null &&
+                !baseSummary.contains(optionsLine)
+            ) {
+                "$baseSummary $optionsLine"
+            } else {
+                baseSummary
+            }
             lastSummary = summary
             listener.onAgentReply(result, summary)
             setState(VoiceBridgeState.SPEAKING)

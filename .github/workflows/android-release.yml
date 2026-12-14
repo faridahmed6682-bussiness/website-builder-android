@@ -2,20 +2,31 @@ name: Android APK Release
 on:
   push:
     branches: [main]
+  # PRs get tests + release build + signing verification only:
+  # never decoded pinned keystore, never published (see below).
+  pull_request:
   workflow_dispatch:
 permissions:
   contents: write
 concurrency:
-  group: android-release
+  group: android-release-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       # Actions are pinned by major tag for now; SHA pinning is
       # deferred (needs per-action SHA lookup/rotation process).
+      # persist-credentials: false so the write token is not left in
+      # .git/config for test/build code to read; publish uses
+      # GH_TOKEN from the environment instead.
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -24,7 +35,21 @@ jobs:
         with:
           gradle-version: '8.11.1'
 
-      - name: Decode pinned signing keystore (if secrets present)
+      # Decide the signing mode by counting secrets (names only in
+      # messages, never values) WITHOUT decoding anything yet: the
+      # keystore is decoded later, immediately before the release
+      # build, so unit-test code never runs with it on disk.
+      #   0 of 4 secrets: ephemeral signing, published only as a
+      #     clearly-labelled prerelease (see Publish step).
+      #   1-3 of 4: FAIL. A partial set means someone intended
+      #     pinned signing; silently shipping an ephemeral APK
+      #     would break updates/Google sign-in unnoticed.
+      #   4 of 4: pinned. A complete but invalid set (bad
+      #     base64, wrong password, unknown alias) also fails,
+      #     at decode time below.
+      # Pull requests are always ephemeral: PR code must never run
+      # alongside the production keystore, and PRs never publish.
+      - name: Determine signing mode and version
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -32,14 +57,18 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          # Names only in messages, never values.
-          #   0 of 4 secrets: ephemeral signing, published only as a
-          #     clearly-labelled prerelease (see Publish step).
-          #   1-3 of 4: FAIL. A partial set means someone intended
-          #     pinned signing; silently shipping an ephemeral APK
-          #     would break updates/Google sign-in unnoticed.
-          #   4 of 4: pinned. A complete but invalid set (bad
-          #     base64, wrong password, unknown alias) also fails.
+          # versionCode includes run_attempt so a re-run never ships
+          # different bytes under an identical versionCode; the tag
+          # and versionName stay v1.0.<run_number>.
+          echo "ANDROID_VERSION_CODE=$((GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))" >> "$GITHUB_ENV"
+          echo "ANDROID_VERSION_NAME=1.0.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=v1.0.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+          echo "RELEASE_TITLE=Website Builder v1.0.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            echo "ANDROID_SIGNING_MODE=ephemeral" >> "$GITHUB_ENV"
+            echo "::notice title=Pull request::Ephemeral signing; this run builds and verifies only, nothing is published."
+            exit 0
+          fi
           present=0; missing=""
           for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
             if [ -n "${!name}" ]; then present=$((present + 1)); else missing="$missing $name"; fi
@@ -54,6 +83,61 @@ jobs:
             echo "::error title=Pinned signing::Partial signing secrets ($present of 4 set; missing:$missing). Refusing to publish: finish adding all 4 secrets, or remove them all for an ephemeral prerelease."
             exit 1
           fi
+          echo "ANDROID_SIGNING_MODE=pinned" >> "$GITHUB_ENV"
+
+      # A pinned (production) release must not silently ship with
+      # Firebase inert or Google sign-in unable to return: both are
+      # hard failures in pinned mode, warnings in ephemeral mode.
+      # The certificate pin variable is enforced later, after decode
+      # prints the keystore SHA-256 the owner copies into it.
+      - name: Check pinned-release configuration
+        env:
+          GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
+        run: |
+          set -euo pipefail
+          if [ "${ANDROID_SIGNING_MODE:-}" = "pinned" ]; then
+            if [ ! -f app/google-services.json ]; then
+              echo "::error title=Firebase::app/google-services.json is missing; refusing to publish a pinned release with Firebase inert."
+              exit 1
+            fi
+            if [ -z "${GOOGLE_OAUTH_CLIENT_ID:-}" ]; then
+              echo "::error title=Google OAuth::vars.GOOGLE_OAUTH_CLIENT_ID is empty; refusing to publish a pinned release whose Google connector sign-in cannot return to the app."
+              exit 1
+            fi
+          elif [ -z "${GOOGLE_OAUTH_CLIENT_ID:-}" ]; then
+            echo "::warning title=Google OAuth::vars.GOOGLE_OAUTH_CLIENT_ID is empty; the APK builds with a placeholder redirect scheme, so Google connector sign-in cannot return to the app in this build. Set the repo variable to fix."
+          fi
+
+      - name: Unit tests (debug and release variants)
+        env:
+          GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
+        run: |
+          set +e
+          gradle :app:testDebugUnitTest :app:testReleaseUnitTest --stacktrace > /tmp/gradle.log 2>&1
+          code=$?
+          tail -100 /tmp/gradle.log
+          grep -E '^e: |error:|FAILED|What went wrong|AAPT|attribute|not found' /tmp/gradle.log | head -80 | while IFS= read -r line; do echo "::error::$line"; done
+          for f in app/build/test-results/testDebugUnitTest/*.xml app/build/test-results/testReleaseUnitTest/*.xml; do [ -f "$f" ] && grep -o '<failure message="[^"]*"' "$f" | head -20 | while IFS= read -r line; do echo "::error::$line"; done; done
+          exit $code
+
+      # Decoded only now, after unit tests, immediately before the
+      # release build that needs it. Exports the keystore
+      # certificate fingerprints so the verify step can ALWAYS
+      # require the APK certificate to equal the decoded keystore
+      # certificate in pinned mode (catches any Gradle fallback to
+      # ephemeral signing with no owner action).
+      - name: Decode pinned signing keystore (if pinned)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ "${ANDROID_SIGNING_MODE:-}" != "pinned" ]; then
+            echo "Ephemeral signing; no keystore to decode."
+            exit 0
+          fi
           umask 077
           mkdir -p "$RUNNER_TEMP/signing"
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/signing/pinned.keystore"
@@ -64,46 +148,44 @@ jobs:
           magic=$(head -c 4 "$RUNNER_TEMP/signing/pinned.keystore" | od -An -tx1 | tr -d ' \n')
           if [ "$magic" = "feedfeed" ]; then store_type=JKS; else store_type=PKCS12; fi
           keytool -list -v -storetype "$store_type" -keystore "$RUNNER_TEMP/signing/pinned.keystore" -alias "$ANDROID_KEY_ALIAS" -storepass:env ANDROID_KEYSTORE_PASSWORD > "$RUNNER_TEMP/signing/cert.txt"
-          sha1=$(sed -n 's/.*SHA1:[[:space:]]*//p' "$RUNNER_TEMP/signing/cert.txt" | head -n1 | tr -d '[:space:]')
-          sha256=$(sed -n 's/.*SHA256:[[:space:]]*//p' "$RUNNER_TEMP/signing/cert.txt" | head -n1 | tr -d '[:space:]')
+          sha1=$(sed -n 's/.*SHA1:[[:space:]]*//p' "$RUNNER_TEMP/signing/cert.txt" | head -n1 | tr -d '[:space:]' | tr 'a-f' 'A-F')
+          sha256=$(sed -n 's/.*SHA256:[[:space:]]*//p' "$RUNNER_TEMP/signing/cert.txt" | head -n1 | tr -d '[:space:]' | tr 'a-f' 'A-F')
+          # Fingerprints are what the owner copies into Firebase and
+          # vars.ANDROID_SIGNING_CERT_SHA256: never let an empty or
+          # malformed extraction pass silently.
+          printf '%s' "$sha1" | grep -Eq '^([0-9A-F]{2}:){19}[0-9A-F]{2}$' || { echo "::error title=Pinned signing::Could not extract a valid keystore SHA-1 fingerprint."; exit 1; }
+          printf '%s' "$sha256" | grep -Eq '^([0-9A-F]{2}:){31}[0-9A-F]{2}$' || { echo "::error title=Pinned signing::Could not extract a valid keystore SHA-256 fingerprint."; exit 1; }
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/signing/pinned.keystore" >> "$GITHUB_ENV"
           echo "ANDROID_KEYSTORE_TYPE=$store_type" >> "$GITHUB_ENV"
-          echo "ANDROID_SIGNING_MODE=pinned" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_CERT_SHA1=$sha1" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_CERT_SHA256=$sha256" >> "$GITHUB_ENV"
           echo "::notice title=Android signing SHA-1::$sha1"
           echo "::notice title=Android signing SHA-256::$sha256"
           { echo "## Signing (pinned, $store_type)"; echo "SHA-1: $sha1"; echo "SHA-256: $sha256"; } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Warn if Google OAuth client id is unset
-        env:
-          GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
-        run: |
-          if [ -z "$GOOGLE_OAUTH_CLIENT_ID" ]; then
-            echo "::warning title=Google OAuth::vars.GOOGLE_OAUTH_CLIENT_ID is empty; the APK builds with a placeholder redirect scheme, so Google connector sign-in cannot return to the app in this build. Set the repo variable to fix."
-          fi
-
-      - name: Unit tests
-        run: |
-          set +e
-          gradle :app:testDebugUnitTest --stacktrace > /tmp/gradle.log 2>&1
-          code=$?
-          tail -100 /tmp/gradle.log
-          grep -E '^e: |error:|FAILED|What went wrong|AAPT|attribute|not found' /tmp/gradle.log | head -80 | while IFS= read -r line; do echo "::error::$line"; done
-          for f in app/build/test-results/testDebugUnitTest/*.xml; do [ -f "$f" ] && grep -o '<failure message="[^"]*"' "$f" | head -20 | while IFS= read -r line; do echo "::error::$line"; done; done
-          exit $code
-
       # Release only: a debug APK is never published (debuggable,
-      # debug-signed). Unit tests above still run on the debug
-      # variant, as before.
+      # debug-signed). Unit tests above still run on both variants.
+      # ANDROID_VERSION_CODE/NAME come from $GITHUB_ENV (Determine
+      # step). ANDROID_REQUIRE_PINNED_SIGNING is exported in-shell
+      # below for this Gradle invocation only; when true,
+      # app/build.gradle.kts fails instead of falling back to
+      # ephemeral signing or placeholder Firebase/OAuth config.
       - name: Build release APK
         env:
-          ANDROID_VERSION_CODE: ${{ github.run_number }}
-          ANDROID_VERSION_NAME: 1.0.${{ github.run_number }}
           GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set +e
+          # Scoped to this step only: earlier Gradle runs (unit
+          # tests) execute before the keystore is decoded and must
+          # not see the pinned requirement.
+          if [ "${ANDROID_SIGNING_MODE:-}" = "pinned" ]; then
+            export ANDROID_REQUIRE_PINNED_SIGNING=true
+          else
+            export ANDROID_REQUIRE_PINNED_SIGNING=false
+          fi
           gradle :app:assembleRelease --stacktrace > /tmp/gradle-build.log 2>&1
           code=$?
           tail -60 /tmp/gradle-build.log
@@ -117,53 +199,124 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk dist/website-builder-release.apk
           cd dist && sha256sum website-builder-release.apk > SHA256SUMS.txt && ls -la
           {
-            echo "## APK sizes (signing: ${ANDROID_SIGNING_MODE:-unknown}, version 1.0.${{ github.run_number }})"
+            echo "## APK sizes (signing: ${ANDROID_SIGNING_MODE:-unknown}, version ${ANDROID_VERSION_NAME:-unknown}, versionCode ${ANDROID_VERSION_CODE:-unknown})"
             echo "| APK | Bytes | MiB |"
             echo "|---|---:|---:|"
             bytes=$(stat -c %s website-builder-release.apk)
             mib=$(awk -v b="$bytes" 'BEGIN { printf "%.2f", b / 1048576 }')
             echo "| website-builder-release.apk | $bytes | $mib |"
+            echo ""
+            echo "ABI: arm64-v8a (64-bit ARM) only."
+            echo "Commit: $GITHUB_SHA"
           } | tee APK_SIZES.txt >> "$GITHUB_STEP_SUMMARY"
           cat APK_SIZES.txt
 
+      # Fail-closed verification: every tool's exit status is
+      # checked and its output asserted before it is grepped, so a
+      # tool error can never read as "not debuggable" / "no signer".
       - name: Verify release APK signing and non-debuggable
         env:
           EXPECTED_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
         run: |
           set -euo pipefail
           sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-          apksigner=$(ls "$sdk"/build-tools/*/apksigner | sort -V | tail -n1)
-          aapt2=$(ls "$sdk"/build-tools/*/aapt2 | sort -V | tail -n1)
-          digest() { "$apksigner" verify --print-certs "$1" | sed -n "s/.*certificate $2 digest:[[:space:]]*//p" | head -n1 | tr 'a-f' 'A-F' | sed 's/../&:/g; s/:$//'; }
-          r_sha1=$(digest dist/website-builder-release.apk 'SHA-1')
-          r_sha256=$(digest dist/website-builder-release.apk 'SHA-256')
-          [ -n "$r_sha256" ] || { echo "::error title=Signing::Could not read release certificate SHA-256."; exit 1; }
+          if [ -z "$sdk" ] || [ ! -d "$sdk" ]; then
+            echo "::error title=Signing::Android SDK directory not found (ANDROID_HOME/ANDROID_SDK_ROOT unset or missing); cannot verify the APK."
+            exit 1
+          fi
+          # Prefer the build-tools matching compileSdk 34; fall back
+          # to the newest installed, but always assert the binary.
+          pick_tool() {
+            if [ -x "$sdk/build-tools/34.0.0/$1" ]; then
+              printf '%s' "$sdk/build-tools/34.0.0/$1"
+            else
+              ls "$sdk"/build-tools/*/"$1" 2>/dev/null | sort -V | tail -n1
+            fi
+          }
+          apksigner=$(pick_tool apksigner)
+          aapt2=$(pick_tool aapt2)
+          if [ -z "$apksigner" ] || [ ! -x "$apksigner" ]; then
+            echo "::error title=Signing::apksigner not found under $sdk/build-tools; cannot verify the APK."
+            exit 1
+          fi
+          if [ -z "$aapt2" ] || [ ! -x "$aapt2" ]; then
+            echo "::error title=Signing::aapt2 not found under $sdk/build-tools; cannot verify the APK."
+            exit 1
+          fi
+          if ! "$apksigner" verify --verbose --print-certs dist/website-builder-release.apk > /tmp/apksigner.txt 2>&1; then
+            cat /tmp/apksigner.txt
+            echo "::error title=Signing::apksigner verify failed for the release APK. Refusing to publish."
+            exit 1
+          fi
+          signers=$(grep -c 'certificate SHA-256 digest:' /tmp/apksigner.txt || true)
+          if [ "$signers" != "1" ]; then
+            echo "::error title=Signing::Expected exactly one APK signer, found $signers. Refusing to publish."
+            exit 1
+          fi
+          digest() { sed -n "s/.*certificate $1 digest:[[:space:]]*//p" /tmp/apksigner.txt | head -n1 | tr 'a-f' 'A-F' | sed 's/../&:/g; s/:$//'; }
+          r_sha1=$(digest 'SHA-1')
+          r_sha256=$(digest 'SHA-256')
+          printf '%s' "$r_sha1" | grep -Eq '^([0-9A-F]{2}:){19}[0-9A-F]{2}$' || { echo "::error title=Signing::Could not read a valid release certificate SHA-1."; exit 1; }
+          printf '%s' "$r_sha256" | grep -Eq '^([0-9A-F]{2}:){31}[0-9A-F]{2}$' || { echo "::error title=Signing::Could not read a valid release certificate SHA-256."; exit 1; }
           echo "RELEASE_CERT_SHA1=$r_sha1" >> "$GITHUB_ENV"
           echo "RELEASE_CERT_SHA256=$r_sha256" >> "$GITHUB_ENV"
           echo "::notice title=APK signing SHA-1::$r_sha1"
           echo "::notice title=APK signing SHA-256::$r_sha256"
           { echo "APK SHA-1: $r_sha1"; echo "APK SHA-256: $r_sha256"; } >> "$GITHUB_STEP_SUMMARY"
-          # Pinned certificate pin: when vars.ANDROID_SIGNING_CERT_SHA256
-          # is set, the APK cert must match it exactly (colons/case
-          # ignored), or a swapped keystore would ship unnoticed.
-          if [ "${ANDROID_SIGNING_MODE:-}" = "pinned" ] && [ -n "${EXPECTED_CERT_SHA256:-}" ]; then
-            normalize() { printf '%s' "$1" | sed 's/[^0-9A-Fa-f]//g' | tr 'a-f' 'A-F'; }
+          normalize() { printf '%s' "$1" | sed 's/[^0-9A-Fa-f]//g' | tr 'a-f' 'A-F'; }
+          if [ "${ANDROID_SIGNING_MODE:-}" = "pinned" ]; then
+            # Always: the APK certificate must equal the decoded
+            # keystore certificate. A mismatch means Gradle fell
+            # back to ephemeral signing despite complete secrets.
+            if [ -z "${ANDROID_KEYSTORE_CERT_SHA256:-}" ]; then
+              echo "::error title=Signing::Pinned mode but no decoded keystore certificate was exported. Refusing to publish."
+              exit 1
+            fi
+            if [ "$(normalize "$r_sha256")" != "$(normalize "$ANDROID_KEYSTORE_CERT_SHA256")" ]; then
+              echo "::error title=Signing::Release APK certificate SHA-256 does not match the decoded pinned keystore certificate. Refusing to publish."
+              exit 1
+            fi
+            echo "::notice title=Signing::Release APK certificate matches the decoded pinned keystore."
+            # And the pin variable is mandatory in pinned mode, so a
+            # swapped/rotated secret set cannot ship unnoticed. The
+            # SHA-256 to set it to is printed above and in the
+            # decode step summary.
+            if [ -z "${EXPECTED_CERT_SHA256:-}" ]; then
+              echo "::error title=Signing::vars.ANDROID_SIGNING_CERT_SHA256 is not set; it is mandatory for a pinned release. Set it to the signing SHA-256 above, then re-run. Refusing to publish."
+              exit 1
+            fi
             if [ "$(normalize "$r_sha256")" != "$(normalize "$EXPECTED_CERT_SHA256")" ]; then
               echo "::error title=Signing::Release certificate SHA-256 does not match vars.ANDROID_SIGNING_CERT_SHA256. Refusing to publish."
               exit 1
             fi
             echo "::notice title=Signing::Release certificate matches vars.ANDROID_SIGNING_CERT_SHA256."
-          elif [ "${ANDROID_SIGNING_MODE:-}" = "pinned" ]; then
-            echo "::warning title=Signing::vars.ANDROID_SIGNING_CERT_SHA256 is not set; pinned certificate is not verified against a pin. Set it to the SHA-256 above to lock signing identity."
           elif [ -n "${EXPECTED_CERT_SHA256:-}" ]; then
             echo "::warning title=Signing::Ephemeral signing but vars.ANDROID_SIGNING_CERT_SHA256 is set; pin not enforced for this prerelease."
           fi
-          # A published release must never be debuggable.
-          if "$aapt2" dump badging dist/website-builder-release.apk | grep -q 'application-debuggable'; then
+          # A published release must never be debuggable. Dump to a
+          # file with the exit status checked first (fail closed).
+          if ! "$aapt2" dump badging dist/website-builder-release.apk > /tmp/badging.txt 2>&1; then
+            cat /tmp/badging.txt
+            echo "::error title=Debuggable::aapt2 dump badging failed; cannot prove the APK is not debuggable. Refusing to publish."
+            exit 1
+          fi
+          grep -q "^package: name='com.farid.websitebuilder'" /tmp/badging.txt || { echo "::error title=Debuggable::Unexpected package in APK badging. Refusing to publish."; exit 1; }
+          grep -q '^application:' /tmp/badging.txt || { echo "::error title=Debuggable::No application line in APK badging. Refusing to publish."; exit 1; }
+          grep -q "versionCode='${ANDROID_VERSION_CODE:-}'" /tmp/badging.txt || { echo "::error title=Version::APK versionCode does not match ${ANDROID_VERSION_CODE:-unset}. Refusing to publish."; exit 1; }
+          if grep -q 'application-debuggable' /tmp/badging.txt; then
             echo "::error title=Debuggable::Release APK is debuggable (application-debuggable present). Refusing to publish."
             exit 1
           fi
           echo "::notice title=Debuggable::Release APK is not debuggable."
+          # Pinned releases must carry the Firebase config resource;
+          # its absence means google-services was not applied.
+          if [ "${ANDROID_SIGNING_MODE:-}" = "pinned" ]; then
+            if ! "$aapt2" dump resources dist/website-builder-release.apk > /tmp/resources.txt 2>&1; then
+              echo "::error title=Firebase::aapt2 dump resources failed; cannot prove Firebase config is in the APK. Refusing to publish."
+              exit 1
+            fi
+            grep -q 'string/google_app_id' /tmp/resources.txt || { echo "::error title=Firebase::google_app_id resource missing from the pinned release APK. Refusing to publish."; exit 1; }
+          fi
 
       # Keystore is gone before anything is published; the final
       # always() step below is only a backstop for early failures.
@@ -171,18 +324,28 @@ jobs:
         if: always()
         run: rm -rf "$RUNNER_TEMP/signing"
 
+      # Existing-release guard: a tag that already exists is only
+      # ever re-used for a re-run of the SAME commit in the SAME
+      # signing mode. A different target (workflow recreated,
+      # run_number collision) or a mode flip (secrets added/removed
+      # between runs) fails instead of clobbering the published
+      # assets or demoting/promoting the release. New releases are
+      # created as drafts, assets uploaded, then published, so a
+      # failed publish never leaves a half-visible release.
       - name: Publish release
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: v1.0.${{ github.run_number }}
-          RELEASE_TITLE: Website Builder v1.0.${{ github.run_number }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           if [ "${ANDROID_SIGNING_MODE:-}" = "pinned" ]; then
             prerelease=false
             {
-              echo "Website Builder v1.0.${{ github.run_number }} (release APK, pinned signing)."
+              echo "Website Builder ${ANDROID_VERSION_NAME:-} (release APK, pinned signing)."
               echo ""
+              echo "Commit: $GITHUB_SHA"
+              echo "ABI: arm64-v8a (64-bit ARM) only."
               echo "Signing certificate SHA-256: ${RELEASE_CERT_SHA256:-unknown}"
               echo "Signing certificate SHA-1: ${RELEASE_CERT_SHA1:-unknown}"
               echo ""
@@ -191,24 +354,76 @@ jobs:
           else
             prerelease=true
             {
-              echo "Website Builder v1.0.${{ github.run_number }} (release APK, EPHEMERAL signing — prerelease)."
+              echo "Website Builder ${ANDROID_VERSION_NAME:-} (release APK, EPHEMERAL signing — prerelease)."
               echo ""
               echo "WARNING: no pinned signing secrets were configured, so this APK is signed with a throwaway debug key that changes every run. It may not install as an update over a previous build (uninstall first if Android refuses), and Google sign-in fingerprints are not stable. Do not treat this as a production release."
               echo ""
+              echo "Commit: $GITHUB_SHA"
+              echo "ABI: arm64-v8a (64-bit ARM) only."
               echo "Signing certificate SHA-256: ${RELEASE_CERT_SHA256:-unknown}"
               echo ""
               echo "Verify the download against SHA256SUMS.txt. Sizes in APK_SIZES.txt."
             } > dist/RELEASE_NOTES.md
           fi
           assets=(dist/website-builder-release.apk dist/SHA256SUMS.txt dist/APK_SIZES.txt)
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
-            gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE" --notes-file dist/RELEASE_NOTES.md --prerelease="$prerelease"
+          latest_args=()
+          if [ "$prerelease" = "false" ]; then latest_args+=(--latest=true); fi
+          # Distinguish "no such release" (404) from API/auth errors:
+          # only a 404 may fall through to create.
+          exists=false
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" >/dev/null 2>/tmp/gh-release.err; then
+            exists=true
+          elif grep -q 'HTTP 404' /tmp/gh-release.err; then
+            exists=false
           else
+            cat /tmp/gh-release.err
+            echo "::error title=Publish::Could not check for an existing $RELEASE_TAG release. Refusing to publish."
+            exit 1
+          fi
+          if [ "$exists" = "true" ]; then
+            IFS=$'\t' read -r existing_target existing_prerelease existing_draft <<< "$(gh release view "$RELEASE_TAG" --json targetCommitish,isPrerelease,isDraft --jq '[.targetCommitish, .isPrerelease, .isDraft] | @tsv')"
+            if [ "$existing_target" != "$GITHUB_SHA" ] || [ "$existing_prerelease" != "$prerelease" ]; then
+              echo "::error title=Publish::$RELEASE_TAG already exists for target $existing_target (prerelease=$existing_prerelease); this run is $GITHUB_SHA (prerelease=$prerelease). Refusing to overwrite an existing release with a different commit or signing mode."
+              exit 1
+            fi
+            echo "::notice title=Publish::$RELEASE_TAG already exists for this commit and signing mode (re-run); replacing its assets."
+            gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE" --notes-file dist/RELEASE_NOTES.md --prerelease="$prerelease" --draft=true
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+            gh release edit "$RELEASE_TAG" --draft=false "${latest_args[@]}"
+          else
+            # A bare tag without a release must point at this commit,
+            # or create would silently attach to the old target.
+            if tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq .object.sha 2>/tmp/gh-tag.err); then
+              if [ "$tag_sha" != "$GITHUB_SHA" ]; then
+                echo "::error title=Publish::Tag $RELEASE_TAG already exists pointing at $tag_sha, not $GITHUB_SHA. Refusing to publish onto an existing tag."
+                exit 1
+              fi
+            elif grep -q 'HTTP 404' /tmp/gh-tag.err; then
+              :
+            else
+              cat /tmp/gh-tag.err
+              echo "::error title=Publish::Could not check for an existing $RELEASE_TAG tag. Refusing to publish."
+              exit 1
+            fi
             extra=()
             if [ "$prerelease" = "true" ]; then extra+=(--prerelease); fi
-            gh release create "$RELEASE_TAG" "${assets[@]}" --title "$RELEASE_TITLE" --notes-file dist/RELEASE_NOTES.md --target "$GITHUB_SHA" "${extra[@]}"
+            gh release create "$RELEASE_TAG" "${assets[@]}" --title "$RELEASE_TITLE" --notes-file dist/RELEASE_NOTES.md --target "$GITHUB_SHA" --draft "${extra[@]}"
+            gh release edit "$RELEASE_TAG" --draft=false "${latest_args[@]}"
           fi
+          # Verify the final published state before going green.
+          IFS=$'\t' read -r final_draft final_prerelease <<< "$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease --jq '[.isDraft, .isPrerelease] | @tsv')"
+          if [ "$final_draft" != "false" ] || [ "$final_prerelease" != "$prerelease" ]; then
+            echo "::error title=Publish::$RELEASE_TAG final state is draft=$final_draft prerelease=$final_prerelease, expected draft=false prerelease=$prerelease."
+            exit 1
+          fi
+          asset_names=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')
+          for asset in website-builder-release.apk SHA256SUMS.txt APK_SIZES.txt; do
+            if ! printf '%s\n' "$asset_names" | grep -qx "$asset"; then
+              echo "::error title=Publish::$RELEASE_TAG is missing asset $asset after publish."
+              exit 1
+            fi
+          done
+          echo "::notice title=Publish::$RELEASE_TAG published (prerelease=$prerelease)."
 
       - name: Upload build logs on failure
         if: failure()
@@ -219,7 +434,24 @@ jobs:
             /tmp/gradle.log
             /tmp/gradle-build.log
             app/build/test-results/testDebugUnitTest/*.xml
+            app/build/test-results/testReleaseUnitTest/*.xml
           if-no-files-found: ignore
+
+      # Private artifact only (never a release asset): R8 mapping
+      # for deobfuscating release crash traces, and the merged
+      # manifest so library-contributed components/permissions can
+      # be inspected. Runs after keystore removal above.
+      - name: Upload mapping and merged manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-mapping-and-manifest
+          path: |
+            app/build/outputs/mapping/release/mapping.txt
+            app/build/intermediates/merged_manifest/release/**/AndroidManifest.xml
+            app/build/intermediates/merged_manifests/release/**/AndroidManifest.xml
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Remove decoded keystore
         if: always()

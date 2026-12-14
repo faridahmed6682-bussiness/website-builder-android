@@ -44,6 +44,8 @@ data class ProviderConfig(
     val minIntervalMs: Long = 0L,
     /** Keyless pacing: max concurrent sends on this lane (M12). */
     val maxConcurrent: Int = 2,
+    /** Keyless pacing: max sends per rolling hour, if capped (M10). */
+    val maxPerHour: Int? = null,
 ) {
     val chatUrl: String get() = baseUrl.trimEnd('/') + chatPath
     val modelsUrl: String get() = baseUrl.trimEnd('/') + "/models"
@@ -99,6 +101,7 @@ object Providers {
         baseUrl = "https://ai-gateway.kilo.ai/api/v1",
         keyless = true,
         trainsOnPrompts = true, // label it; never send private code unlabelled
+        maxPerHour = 200, // 200 req/hour/IP (pass-3 M10)
         priority = 60,
         notes = "200 req/hour/IP. Native tool calling. May train on prompts.",
     )
@@ -247,16 +250,36 @@ object Providers {
     fun isFreeModel(providerId: String, model: String): Boolean {
         if (model.isBlank()) return true
         val m = model.lowercase()
+        // Non-chat models are never a free chat pick on any lane
+        // (pass-3 L1): image/embedding/tts/live ids must not slip
+        // through an explicit pick or a discovery catalog.
+        if (NON_CHAT_MARKERS.any { m.contains(it) }) return false
         return when (providerId) {
             OPENROUTER.id, KILO.id ->
                 isFreeOpenRouterModel(m) || m == "kilo-auto/free"
             GEMINI.id -> PAID_GEMINI_MARKERS.none { m.contains(it) }
-            else -> true // groq free tier + keyless lanes: no paid ids
+            // Groq keys can be on a paid tier (pass-3 L1): only
+            // known free-tier model families pass an explicit pick.
+            GROQ.id -> GROQ_FREE_MARKERS.any { m.contains(it) }
+            // Remaining keyless lanes carry no credential, so they
+            // cannot bill a paid model.
+            else -> true
         }
     }
 
     private val PAID_GEMINI_MARKERS = listOf(
         "-pro", "argon", "neon", "carbon", "nano-banana", "imagen",
         "veo", "lyria", "deep-research",
+    )
+
+    private val NON_CHAT_MARKERS = listOf(
+        "embed", "-image", "image-generation", "imagen", "nano-banana",
+        "-tts", "text-to-speech", "whisper", "veo", "lyria",
+    )
+
+    private val GROQ_FREE_MARKERS = listOf(
+        "gpt-oss-20b", "gpt-oss-120b", "llama-3.3-70b", "llama-3.1-8b",
+        "llama-4-scout", "llama-4-maverick", "qwen3-32b", "kimi-k2",
+        "compound", "gemma2-9b",
     )
 }

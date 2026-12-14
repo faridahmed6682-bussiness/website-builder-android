@@ -11,6 +11,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
@@ -61,6 +63,16 @@ class GitHubDeviceCode internal constructor(
     /** Connect generation at issue time; a later disconnect/start
      *  increments it and this code may no longer save a token (M2). */
     internal val generation: Long = 0L,
+    /**
+     * Stored-credential snapshot at issue time (pass-3 M3). The UI
+     * disconnect/client-id paths erase the store/config directly and
+     * do not bump [generation]; a changed snapshot (disconnect,
+     * reconnect as someone else) or a changed configured client id
+     * therefore also supersedes this code, so it cannot resurrect a
+     * token after disconnect.
+     */
+    internal val snapshotConnected: Boolean = false,
+    internal val snapshotConnectedAtMs: Long = 0L,
 ) {
     val isExpired: Boolean get() = System.currentTimeMillis() >= expiresAtMs
 
@@ -146,6 +158,12 @@ class GitHubOAuth(
      * Authoritative (M2): bumping the generation first means an
      * in-flight poll/PAT connect — possibly on another GitHubOAuth
      * instance — can no longer save a token afterwards.
+     *
+     * NOTE for the UI slice (pass-3 M3): disconnect and client-id
+     * edits MUST route through [disconnect]/[setClientId] here, not
+     * ConnectorStore/ConnectorConfig directly. Direct store/config
+     * writes are mitigated by snapshot checks in the poll/PAT/refresh
+     * paths, but only this route also cancels state immediately.
      */
     fun disconnect() {
         bumpGeneration()
@@ -186,18 +204,28 @@ class GitHubOAuth(
         // requested scopes are intersected with the allowlist so no
         // caller can widen the grant (L3).
         val generation = bumpGeneration()
+        val snapshot = store.status(Connectors.GITHUB.id)
         val safeScopes = sanitizeGitHubScopes(scopes)
         val json = postForm(
             DEVICE_CODE_URL,
             mapOf("client_id" to clientId, "scope" to safeScopes.joinToString(" ")),
+            generation = generation,
         )
         json.str("error")?.let { error ->
-            throw fail(error, deviceCodeErrorBn(error, json.str("error_description")))
+            throw fail(
+                error,
+                deviceCodeErrorBn(error, json.str("error_description")),
+                generation,
+            )
         }
         val deviceCode = json.str("device_code")
         val userCode = json.str("user_code")
         if (deviceCode.isNullOrBlank() || userCode.isNullOrBlank()) {
-            throw fail("bad_response", "GitHub থেকে কোড পাওয়া যায়নি। আবার চেষ্টা করুন।")
+            throw fail(
+                "bad_response",
+                "GitHub থেকে কোড পাওয়া যায়নি। আবার চেষ্টা করুন।",
+                generation,
+            )
         }
         val expiresInSec = (json.long("expires_in") ?: DEFAULT_EXPIRES_IN_SEC)
             .coerceIn(60L, 1_800L)
@@ -216,7 +244,10 @@ class GitHubOAuth(
             clientId = clientId,
             scopes = safeScopes,
             generation = generation,
+            snapshotConnected = snapshot.connected,
+            snapshotConnectedAtMs = snapshot.connectedAtEpochMs,
         )
+        requireGenerationCurrent(generation)
         _state.value = GitHubAuthState.WaitingForUser(
             userCode = device.userCode,
             verificationUri = device.verificationUri,
@@ -241,11 +272,13 @@ class GitHubOAuth(
             while (true) {
                 currentCoroutineContext().ensureActive()
                 requireGenerationCurrent(device.generation)
+                requireDeviceSnapshotCurrent(device)
                 val remainingMs = device.expiresAtMs - System.currentTimeMillis()
                 if (remainingMs <= 0) {
                     throw fail(
                         "expired_token",
                         "কোডটির মেয়াদ শেষ হয়ে গেছে। নতুন কোড নিয়ে আবার চেষ্টা করুন।",
+                        device.generation,
                     )
                 }
                 // Never sleep past the code's expiry (L3).
@@ -259,6 +292,7 @@ class GitHubOAuth(
                             "grant_type" to DEVICE_GRANT_TYPE,
                         ),
                         reportFailure = false,
+                        generation = device.generation,
                     )
                 } catch (e: GitHubOAuthException) {
                     // Transient network/5xx during polling must not kill
@@ -277,14 +311,18 @@ class GitHubOAuth(
                         throw fail(
                             "bad_response",
                             "GitHub অপ্রত্যাশিত টোকেন দিয়েছে। আবার চেষ্টা করুন।",
+                            device.generation,
                         )
                     }
                     // Granted scopes may be narrower than requested if
-                    // the user unchecked boxes on GitHub (M1).
-                    json.str("scope")?.takeIf { it.isNotBlank() }?.let { scope ->
+                    // the user unchecked boxes on GitHub (M1). A scope
+                    // field present but blank means NO scopes granted.
+                    if (json.containsKey("scope")) {
                         requireRepoWriteScope(
-                            scope.split(' ', ',').map { it.trim() }
+                            (json.str("scope") ?: "")
+                                .split(' ', ',').map { it.trim() }
                                 .filter { it.isNotEmpty() },
+                            device.generation,
                         )
                     }
                     return saveAndVerify(
@@ -292,6 +330,7 @@ class GitHubOAuth(
                         refreshToken = json.str("refresh_token"),
                         expiresInSec = json.long("expires_in"),
                         generation = device.generation,
+                        device = device,
                     )
                 }
                 when (val error = json.str("error")) {
@@ -308,20 +347,27 @@ class GitHubOAuth(
                     "expired_token" -> throw fail(
                         error,
                         "কোডটির মেয়াদ শেষ হয়ে গেছে। নতুন কোড নিয়ে আবার চেষ্টা করুন।",
+                        device.generation,
                     )
                     "access_denied" -> throw fail(
                         error,
                         "GitHub-এ অনুমতি দেওয়া হয়নি, তাই যুক্ত হওয়া যায়নি।",
+                        device.generation,
                     )
                     else -> throw fail(
                         error ?: "bad_response",
                         "GitHub যুক্ত হতে পারেনি। আবার চেষ্টা করুন।" +
                             errorDescriptionSuffix(json.str("error_description")),
+                        device.generation,
                     )
                 }
             }
         } catch (e: CancellationException) {
-            _state.value = GitHubAuthState.Cancelled
+            // A superseded attempt must not overwrite the state of
+            // whoever superseded it (pass-3 M3).
+            if (connectGeneration.get() == device.generation) {
+                _state.value = GitHubAuthState.Cancelled
+            }
             throw e
         }
     }
@@ -349,9 +395,14 @@ class GitHubOAuth(
      */
     suspend fun connectWithPat(personalAccessToken: String): ConnectorStatus {
         val generation = bumpGeneration()
+        val snapshot = store.status(Connectors.GITHUB.id)
         val token = personalAccessToken.trim()
         if (token.isBlank()) {
-            throw fail("empty_token", "টোকেন খালি — GitHub থেকে বানানো টোকেনটি বসান।")
+            throw fail(
+                "empty_token",
+                "টোকেন খালি — GitHub থেকে বানানো টোকেনটি বসান।",
+                generation,
+            )
         }
         val user = try {
             GitHubClient(tokenProvider = { token }, http = http).me()
@@ -365,19 +416,22 @@ class GitHubOAuth(
                 } else {
                     "টোকেন যাচাই করা যায়নি (ইন্টারনেট বা GitHub-এর সমস্যা হতে পারে)। আবার চেষ্টা করুন।"
                 },
+                generation,
             )
         } catch (e: IOException) {
             throw fail(
                 "network",
                 "ইন্টারনেট সংযোগ পাওয়া যাচ্ছে না। সংযোগ ঠিক করে আবার চেষ্টা করুন।",
+                generation,
             )
         }
         // A classic PAT without repo scope connects but every write
         // would fail 403: refuse it up front with the reason (M1).
         // Fine-grained PATs send no scope header (null = unknown) and
         // are accepted; their per-repo permissions surface on first use.
-        requireRepoWriteScope(user.oauthScopes)
+        requireRepoWriteScope(user.oauthScopes, generation)
         requireGenerationCurrent(generation)
+        requireSnapshotCurrent(snapshot.connected, snapshot.connectedAtEpochMs)
         store.saveToken(
             connectorId = Connectors.GITHUB.id,
             token = token,
@@ -397,15 +451,39 @@ class GitHubOAuth(
      * the user is told to reconnect.
      */
     suspend fun refreshAccessToken(): ConnectorStatus {
+        // Single-flight (pass-3 M8): two concurrent executes on an
+        // expired-but-refreshable connection must not both spend the
+        // same refresh token — with rotation the second would get
+        // invalid_grant and erase the credential the first saved.
+        val expiredAtEntry = store.status(Connectors.GITHUB.id)
+            .expiredButRefreshable
+        return refreshMutex.withLock {
+            if (expiredAtEntry &&
+                !store.status(Connectors.GITHUB.id).expiredButRefreshable &&
+                store.status(Connectors.GITHUB.id).connected
+            ) {
+                // A concurrent refresh already renewed it while we
+                // waited for the lock.
+                val status = store.status(Connectors.GITHUB.id)
+                _state.value = GitHubAuthState.Connected(status.accountLabel)
+                return@withLock status
+            }
+            refreshAccessTokenLocked()
+        }
+    }
+
+    private suspend fun refreshAccessTokenLocked(): ConnectorStatus {
         val generation = connectGeneration.get()
         val clientId = clientId() ?: throw fail(
             "no_client_id",
             "GitHub OAuth Client ID সেট করা নেই। আবার যুক্ত হোন।",
+            generation,
         )
         val refreshToken = store.refreshTokenFor(Connectors.GITHUB.id)
             ?: throw fail(
                 "no_refresh_token",
                 "GitHub সংযোগের মেয়াদ শেষ। আবার যুক্ত হোন।",
+                generation,
             )
         val json = postForm(
             TOKEN_URL,
@@ -414,35 +492,79 @@ class GitHubOAuth(
                 "grant_type" to "refresh_token",
                 "refresh_token" to refreshToken,
             ),
+            generation = generation,
         )
         json.str("error")?.let { error ->
             if (error == "invalid_grant") {
-                disconnect()
+                // Erase ONLY the credential this refresh spent
+                // (pass-3 M3): if the user disconnected and
+                // reconnected meanwhile — possibly via UI paths that
+                // do not bump the generation — the stored refresh
+                // token differs and the new credential must survive.
+                if (connectGeneration.get() == generation &&
+                    store.refreshTokenFor(Connectors.GITHUB.id) == refreshToken
+                ) {
+                    disconnect()
+                }
                 throw fail(
                     error,
                     "GitHub সংযোগের মেয়াদ শেষ হয়ে গেছে। আবার যুক্ত হোন।",
+                    generation,
                 )
             }
             throw fail(
                 error,
                 "GitHub সংযোগ নবায়ন করা যায়নি। আবার যুক্ত হোন।" +
                     errorDescriptionSuffix(json.str("error_description")),
+                generation,
             )
         }
         val accessToken = json.str("access_token")?.takeIf { it.isNotBlank() }
             ?: throw fail(
                 "bad_response",
                 "GitHub সংযোগ নবায়ন করা যায়নি। আবার যুক্ত হোন।",
+                generation,
             )
+        // Re-verify token_type/scope exactly as in the poll path: a
+        // narrowed grant must not be stored silently (pass-3 M8).
+        val tokenType = json.str("token_type")
+        if (!tokenType.isNullOrBlank() &&
+            !tokenType.equals("bearer", ignoreCase = true)
+        ) {
+            throw fail(
+                "bad_response",
+                "GitHub অপ্রত্যাশিত টোকেন দিয়েছে। আবার যুক্ত হোন।",
+                generation,
+            )
+        }
+        val grantedScopes = if (json.containsKey("scope")) {
+            (json.str("scope") ?: "")
+                .split(' ', ',').map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .also { requireRepoWriteScope(it, generation) }
+        } else {
+            null
+        }
         requireGenerationCurrent(generation)
+        // The credential we refreshed must still be the stored one;
+        // a reconnect during the request wins (pass-3 M3).
+        if (store.refreshTokenFor(Connectors.GITHUB.id) != refreshToken ||
+            clientId() != clientId
+        ) {
+            throw GitHubOAuthException(
+                "superseded",
+                "যুক্ত হওয়ার চেষ্টাটি বাতিল করা হয়েছে।",
+            )
+        }
         store.updateOAuthAccessToken(
             connectorId = Connectors.GITHUB.id,
             accessToken = accessToken,
-            expiresAtEpochMs = json.long("expires_in")
-                ?.takeIf { it > 0 }
-                ?.let { System.currentTimeMillis() + it * 1_000L }
-                ?: 0L,
+            expiresAtEpochMs = gitHubTokenExpiryEpochMs(
+                json.long("expires_in"),
+                System.currentTimeMillis(),
+            ),
             rotatedRefreshToken = json.str("refresh_token"),
+            grantedScopes = grantedScopes,
         )
         val status = store.status(Connectors.GITHUB.id)
         _state.value = GitHubAuthState.Connected(status.accountLabel)
@@ -462,6 +584,7 @@ class GitHubOAuth(
         refreshToken: String?,
         expiresInSec: Long?,
         generation: Long,
+        device: GitHubDeviceCode? = null,
     ): ConnectorStatus {
         val user = try {
             GitHubClient(tokenProvider = { accessToken }, http = http).me()
@@ -475,25 +598,29 @@ class GitHubOAuth(
                 throw fail(
                     "token_rejected",
                     "GitHub টোকেনটি গ্রহণ করেনি। আবার যুক্ত হওয়ার চেষ্টা করুন।",
+                    generation,
                 )
             }
             null
         } catch (e: Exception) {
             null
         }
-        if (user != null) requireRepoWriteScope(user.oauthScopes)
+        if (user != null) requireRepoWriteScope(user.oauthScopes, generation)
         val login = user?.login
-        // Disconnect/new flow during verification wins (M2).
+        // Disconnect/new flow during verification wins (M2), incl.
+        // UI disconnect/client-id paths that bypass the generation
+        // counter (pass-3 M3 snapshot check).
         requireGenerationCurrent(generation)
+        if (device != null) requireDeviceSnapshotCurrent(device)
         store.saveToken(
             connectorId = Connectors.GITHUB.id,
             token = accessToken,
             accountLabel = login,
             verified = login != null,
-            expiresAtEpochMs = expiresInSec
-                ?.takeIf { it > 0 }
-                ?.let { System.currentTimeMillis() + it * 1_000L }
-                ?: 0L,
+            expiresAtEpochMs = gitHubTokenExpiryEpochMs(
+                expiresInSec,
+                System.currentTimeMillis(),
+            ),
             refreshToken = refreshToken,
         )
         _state.value = GitHubAuthState.Connected(login)
@@ -516,28 +643,64 @@ class GitHubOAuth(
         }
     }
 
-    /** Block a credential GitHub says has no repo write scope (M1). */
-    private fun requireRepoWriteScope(scopes: List<String>?) {
-        if (gitHubScopesAllowRepoWrite(scopes) == false) {
-            throw fail(
-                "insufficient_scope",
-                "এই টোকেনে রিপোজিটরিতে লেখার অনুমতি (repo scope) নেই। " +
-                    "repo অনুমতিসহ নতুন টোকেন বানিয়ে আবার চেষ্টা করুন।",
+    /**
+     * Refuse when the stored credential changed since [device] was
+     * issued, or the configured client id no longer matches the one
+     * that issued it (pass-3 M3). This covers UI disconnect/client-id
+     * paths that erase the store/config directly without bumping the
+     * generation: a disconnect flips the snapshot, a reconnect
+     * changes connected-at, a client-id edit mismatches.
+     */
+    private fun requireDeviceSnapshotCurrent(device: GitHubDeviceCode) {
+        if (device.clientId.isNotBlank() && clientId() != device.clientId) {
+            throw GitHubOAuthException(
+                "superseded",
+                "যুক্ত হওয়ার চেষ্টাটি বাতিল করা হয়েছে।",
+            )
+        }
+        requireSnapshotCurrent(
+            device.snapshotConnected,
+            device.snapshotConnectedAtMs,
+        )
+    }
+
+    private fun requireSnapshotCurrent(
+        connected: Boolean,
+        connectedAtMs: Long,
+    ) {
+        val now = store.status(Connectors.GITHUB.id)
+        if (now.connected != connected ||
+            now.connectedAtEpochMs != connectedAtMs
+        ) {
+            throw GitHubOAuthException(
+                "superseded",
+                "যুক্ত হওয়ার চেষ্টাটি বাতিল করা হয়েছে।",
             )
         }
     }
 
-    /** Only https://github.com URIs may be handed to the UI to open (L1). */
-    private fun validGitHubUri(uri: String?): String? {
-        if (uri.isNullOrBlank()) return null
-        val parsed = runCatching { java.net.URI(uri.trim()) }.getOrNull()
-            ?: return null
-        return uri.trim().takeIf {
-            parsed.scheme.equals("https", ignoreCase = true) &&
-                parsed.host.equals("github.com", ignoreCase = true) &&
-                parsed.userInfo == null
+    /** Block a credential GitHub says has no repo write scope (M1). */
+    private fun requireRepoWriteScope(
+        scopes: List<String>?,
+        generation: Long? = null,
+    ) {
+        if (gitHubScopesAllowRepoWrite(scopes) == false) {
+            throw fail(
+                "insufficient_scope",
+                "এই টোকেনে রিপোজিটরিতে লেখার অনুমতি (repo scope) নেই। " +
+                    "শুধু public_repo থাকলে প্রাইভেট রিপোতে কাজ হবে না; " +
+                    "repo অনুমতিসহ নতুন টোকেন বানিয়ে আবার চেষ্টা করুন।",
+                generation,
+            )
         }
     }
+
+    /**
+     * Only https://github.com/login/device on the standard port may
+     * be handed to the UI to auto-open (pass-3 L1).
+     */
+    private fun validGitHubUri(uri: String?): String? =
+        uri?.trim()?.takeIf { isValidGitHubVerificationUri(it) }
 
     /** Redacted, capped server error_description suffix (M8). */
     private fun errorDescriptionSuffix(description: String?): String {
@@ -546,8 +709,19 @@ class GitHubOAuth(
         return " (" + clean.take(200) + ")"
     }
 
-    private fun fail(code: String, messageBn: String): GitHubOAuthException {
-        _state.value = GitHubAuthState.Failed(messageBn)
+    /**
+     * Build a failure exception, writing [state] only when this
+     * attempt is still current: a superseded attempt must not flip
+     * the state of whoever superseded it to Failed (pass-3 M3).
+     */
+    private fun fail(
+        code: String,
+        messageBn: String,
+        generation: Long? = null,
+    ): GitHubOAuthException {
+        if (generation == null || connectGeneration.get() == generation) {
+            _state.value = GitHubAuthState.Failed(messageBn)
+        }
         return GitHubOAuthException(code, messageBn)
     }
 
@@ -572,6 +746,7 @@ class GitHubOAuth(
         url: String,
         fields: Map<String, String>,
         reportFailure: Boolean = true,
+        generation: Long? = null,
     ): Map<String, Any?> = withContext(Dispatchers.IO) {
         val body = FormBody.Builder().apply {
             fields.forEach { (name, value) -> add(name, value) }
@@ -607,7 +782,10 @@ class GitHubOAuth(
                 }
             }
         } catch (e: GitHubOAuthException) {
-            if (reportFailure) {
+            if (reportFailure &&
+                (generation == null ||
+                    connectGeneration.get() == generation)
+            ) {
                 _state.value =
                     GitHubAuthState.Failed(e.message ?: "GitHub যুক্ত হতে পারেনি।")
             }
@@ -620,7 +798,10 @@ class GitHubOAuth(
                 "network",
                 "ইন্টারনেট সংযোগ পাওয়া যাচ্ছে না। সংযোগ ঠিক করে আবার চেষ্টা করুন।",
             )
-            if (reportFailure) {
+            if (reportFailure &&
+                (generation == null ||
+                    connectGeneration.get() == generation)
+            ) {
                 _state.value = GitHubAuthState.Failed(wrapped.message!!)
             }
             throw wrapped
@@ -646,7 +827,9 @@ class GitHubOAuth(
          * an explicit opt-in via startDeviceFlow(scopes = ... + "workflow")
          * only when the user actually wants workflow pushes.
          * NOTE: Connectors.GITHUB.scopes still lists workflow for the
-         * PAT help text; that file is outside this slice.
+         * PAT help text; that file is outside this slice and must be
+         * aligned with this default, with workflow as an explicit
+         * user opt-in on both paths (pass-3 H4/M4).
          */
         val DEFAULT_SCOPES: List<String> = listOf("repo", "read:user")
 
@@ -656,6 +839,9 @@ class GitHubOAuth(
          * instance must invalidate a poll running on another.
          */
         private val connectGeneration = AtomicLong(0L)
+
+        /** Process-wide refresh single-flight lock (pass-3 M8). */
+        private val refreshMutex = Mutex()
 
         /** Where the user creates a PAT for the fallback path. */
         val PAT_HELP_URL: String = Connectors.GITHUB.tokenHelpUrl

@@ -17,6 +17,7 @@ import com.farid.websitebuilder.bg.AgentTurnRunner
 import com.farid.websitebuilder.bg.AgentWorkService
 import com.farid.websitebuilder.bg.LiveCallBridge
 import com.farid.websitebuilder.bg.LiveCallListener
+import com.farid.websitebuilder.bg.LiveCallReply
 import com.farid.websitebuilder.bg.LiveCallPhase
 import com.farid.websitebuilder.bg.LiveCallService
 import com.farid.websitebuilder.bg.Notifications
@@ -134,6 +135,9 @@ class App : Application() {
         LiveCallBridge.replyProvider = { spoken, progress ->
             liveReply(spoken, progress)
         }
+        LiveCallBridge.richReplyProvider = { spoken, progress ->
+            liveReplyRich(spoken, progress)
+        }
         LiveCallBridge.listener = object : LiveCallListener {
             override fun onTranscript(text: String, isFinal: Boolean) {
                 // Call panel line only. Voice commands land here too and
@@ -198,6 +202,7 @@ class App : Application() {
                             sessionId, text,
                             intent.getStringExtra(MainActivity.EXTRA_MODE)
                                 ?: MainActivity.MODE_CODER,
+                            intent.getStringExtra(EXTRA_SEND_ID),
                         )
                     }
                 }
@@ -511,7 +516,13 @@ class App : Application() {
     private suspend fun liveReply(
         spoken: String,
         progress: (String) -> Unit = {},
-    ): String {
+    ): String = liveReplyRich(spoken, progress).text
+
+    /** Rich live reply: pending question + options reach the bridge. */
+    private suspend fun liveReplyRich(
+        spoken: String,
+        progress: (String) -> Unit = {},
+    ): LiveCallReply {
         val sessionId = callSessionId()
         val mode = Prefs.get(this).agentMode
         val result = newEngine(sessionId, mode, spoken = true).runTurn(
@@ -546,8 +557,14 @@ class App : Application() {
         broadcastSessionsChanged()
         // Full reply returns to the bridge: chat gets it whole via
         // onReply, TTS speaks only the bridge's short summary of it.
-        return result.pendingQuestion
-            ?: result.text.ifBlank { "দুঃখিত, উত্তর পাওয়া যায়নি। আবার বলুন।" }
+        return LiveCallReply(
+            text = result.pendingQuestion
+                ?: result.text.ifBlank {
+                    "দুঃখিত, উত্তর পাওয়া যায়নি। আবার বলুন।"
+                },
+            questionPending = result.pendingQuestion != null,
+            pendingOptions = result.pendingOptions,
+        )
     }
 
     private fun callSessionId(): String =
@@ -717,6 +734,15 @@ class App : Application() {
     companion object {
         private const val DEFAULT_CALL_SESSION_ID = "live-call"
 
+        /**
+         * Optional broadcast extra carrying the per-send id. When
+         * MainActivity passes the same id to [stashPendingTurn] and
+         * the SEND_MESSAGE broadcast, the queue dedupes the pair by
+         * id exactly; without it, a short time-window payload dedupe
+         * covers the pair (see [PendingTurnQueue]).
+         */
+        const val EXTRA_SEND_ID = "send_id"
+
         @Volatile
         lateinit var instance: App
             private set
@@ -744,56 +770,145 @@ class App : Application() {
          * same payload for any other listener, but broadcast delivery can
          * race the service, so the runner must not depend on it alone.
          */
-        fun stashPendingTurn(sessionId: String, text: String, mode: String) {
+        fun stashPendingTurn(
+            sessionId: String,
+            text: String,
+            mode: String,
+            sendId: String? = null,
+        ) {
             if (sessionId.isBlank() || text.isBlank()) return
             // Queued per session: a rapid second send no longer
             // overwrites the first turn's text (the first job used to
             // run the second message, then the second job failed).
-            pendingTurns.enqueue(sessionId, PendingTurn(text, mode))
+            val queued = pendingTurns.enqueue(
+                sessionId, PendingTurn(text, mode, sendId),
+            )
             // Persist text+mode synchronously: if the process dies before
             // or during the turn, resume-after-death re-runs this exact
             // turn instead of failing with "বার্তাটি পাওয়া যায়নি".
-            runCatching { PendingTurnStore.save(instance, sessionId, text, mode) }
+            // A deduped broadcast twin must not re-persist: the first
+            // stash already did, and re-saving after the runner cleared
+            // it would resurrect a finished turn.
+            if (queued) {
+                runCatching {
+                    PendingTurnStore.save(instance, sessionId, text, mode)
+                }
+            }
+        }
+
+        /**
+         * Drop a stashed turn that never reached the service
+         * (failed send): an edited re-send must not run the old
+         * text first. Matches by sendId when given, else text.
+         */
+        fun clearPendingTurn(
+            sessionId: String,
+            text: String,
+            sendId: String? = null,
+        ) {
+            pendingTurns.remove(sessionId, text, sendId)
         }
     }
 }
 
 /** A typed message waiting for its AgentWorkService job to consume it. */
-internal data class PendingTurn(val text: String, val mode: String)
+internal data class PendingTurn(
+    val text: String,
+    val mode: String,
+    /** Per-send id when the sender supplies one; dedupe key. */
+    val sendId: String? = null,
+)
 
 /**
  * FIFO pending turns per session. Two sends in one session before the
  * first runner consumes now run in order with their own texts, instead
- * of the second overwriting the first. Consecutive duplicates are
- * dropped: MainActivity stashes synchronously AND broadcasts the same
- * payload, and that pair is one send, not two. (The persisted
- * PendingTurnStore still holds one slot per session — process death
- * between two rapid sends keeps only the newest; that store lives in
- * bg/ and needs its own queue to close fully.)
+ * of the second overwriting the first.
+ *
+ * MainActivity stashes synchronously AND broadcasts the same payload;
+ * that pair is one send, not two, so it must dedupe — but a user
+ * genuinely sending "yes" twice must not lose the second turn
+ * (audit M4). Dedupe is therefore by [PendingTurn.sendId] when the
+ * sender supplies one, and otherwise only for an identical payload
+ * re-enqueued within [TWIN_WINDOW_MS] of the previous enqueue (the
+ * broadcast twin lands in milliseconds; a human re-send does not).
+ * The last-enqueue record is kept even after [poll], so a twin that
+ * arrives after the runner already consumed the stash still dedupes
+ * instead of orphaning a duplicate for the next job.
+ *
+ * One lock guards map + queues together: the previous
+ * putIfAbsent-then-synchronize shape let [poll] empty and remove a
+ * queue while [enqueue] was about to add to it, silently losing the
+ * send. Depth is capped at [MAX_DEPTH] (oldest dropped; the
+ * persisted store holds the newest, and bg caps pending jobs at the
+ * same order of magnitude). (The persisted PendingTurnStore still
+ * holds one slot per session — process death between two rapid
+ * sends keeps only the newest; that store lives in bg/ and needs
+ * its own queue to close fully.)
  */
-internal class PendingTurnQueue {
-    private val queues = ConcurrentHashMap<String, ArrayDeque<PendingTurn>>()
+internal class PendingTurnQueue(
+    private val nowMs: () -> Long = System::currentTimeMillis,
+) {
+    private val lock = Any()
+    private val queues = HashMap<String, ArrayDeque<PendingTurn>>()
+    private val lastEnqueue =
+        HashMap<String, Pair<PendingTurn, Long>>()
+    private val recentSendIds = HashMap<String, ArrayDeque<String>>()
 
-    fun enqueue(sessionId: String, turn: PendingTurn) {
-        val fresh = ArrayDeque<PendingTurn>()
-        val queue = queues.putIfAbsent(sessionId, fresh) ?: fresh
-        synchronized(queue) {
-            if (queue.lastOrNull() != turn) queue.addLast(turn)
+    /** True when [turn] was queued; false when deduped as a twin. */
+    fun enqueue(sessionId: String, turn: PendingTurn): Boolean =
+        synchronized(lock) {
+            val now = nowMs()
+            val sendId = turn.sendId?.takeIf { it.isNotBlank() }
+            if (sendId != null) {
+                val seen = recentSendIds.getOrPut(sessionId) { ArrayDeque() }
+                if (sendId in seen) return@synchronized false
+                seen.addLast(sendId)
+                while (seen.size > MAX_DEPTH * 2) seen.removeFirst()
+            } else {
+                val last = lastEnqueue[sessionId]
+                if (last != null &&
+                    last.first.text == turn.text &&
+                    last.first.mode == turn.mode &&
+                    now - last.second in 0..TWIN_WINDOW_MS
+                ) {
+                    return@synchronized false
+                }
+            }
+            lastEnqueue[sessionId] = turn to now
+            val queue = queues.getOrPut(sessionId) { ArrayDeque() }
+            queue.addLast(turn)
+            while (queue.size > MAX_DEPTH) queue.removeFirst()
+            true
         }
+
+    fun poll(sessionId: String): PendingTurn? = synchronized(lock) {
+        val queue = queues[sessionId] ?: return@synchronized null
+        val turn = queue.removeFirstOrNull()
+        if (queue.isEmpty()) queues.remove(sessionId)
+        turn
     }
 
-    fun poll(sessionId: String): PendingTurn? {
-        val queue = queues[sessionId] ?: return null
-        synchronized(queue) {
-            val turn = queue.removeFirstOrNull()
-            if (queue.isEmpty()) queues.remove(sessionId, queue)
-            return turn
-        }
+    fun size(sessionId: String): Int = synchronized(lock) {
+        queues[sessionId]?.size ?: 0
     }
 
-    fun size(sessionId: String): Int {
-        val queue = queues[sessionId] ?: return 0
-        return synchronized(queue) { queue.size }
+    /** Remove one queued turn (failed send); true when removed. */
+    fun remove(sessionId: String, text: String, sendId: String?): Boolean =
+        synchronized(lock) {
+            val queue = queues[sessionId] ?: return@synchronized false
+            val index = queue.indexOfFirst { turn ->
+                if (!sendId.isNullOrBlank()) turn.sendId == sendId
+                else turn.text == text
+            }
+            if (index < 0) return@synchronized false
+            queue.removeAt(index)
+            if (queue.isEmpty()) queues.remove(sessionId)
+            true
+        }
+
+    companion object {
+        const val MAX_DEPTH = 16
+        const val TWIN_WINDOW_MS = 750L
     }
 }
 

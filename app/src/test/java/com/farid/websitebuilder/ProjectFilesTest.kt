@@ -107,6 +107,80 @@ class ProjectFilesTest {
     }
 
     @Test
+    fun `read refuses non-utf8 and search skips it`() {
+        val files = project()
+        File(files.root, "latin.txt")
+            .writeBytes(byteArrayOf(0x63, 0x61, 0x66, 0xE9.toByte()))
+        files.write("ok.txt", "needle")
+        try {
+            files.read("latin.txt")
+            fail("non-UTF-8 read must be refused, not mangled")
+        } catch (expected: ProjectFileException) {
+            // expected
+        }
+        assertEquals(1, files.search("needle").size)
+    }
+
+    @Test
+    fun `catastrophic regex times out instead of hanging`() {
+        val files = project()
+        files.write("evil.txt", "a".repeat(500) + "b")
+        val started = System.currentTimeMillis()
+        try {
+            files.search("(a+)+$", isRegex = true)
+            fail("catastrophic regex must time out")
+        } catch (expected: ProjectFileException) {
+            assertTrue(expected.message!!.contains("timed out"))
+        }
+        assertTrue(System.currentTimeMillis() - started < 20_000)
+        // Over-long regex refused up front.
+        try {
+            files.search("a".repeat(201), isRegex = true)
+            fail("over-long regex must be refused")
+        } catch (expected: ProjectFileException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun `deep tree deletes iteratively and symlinked root is refused`() {
+        val files = project()
+        var dir = File(files.root, "deep")
+        repeat(150) { dir = File(dir, "d$it") }
+        dir.mkdirs()
+        File(dir, "leaf.txt").writeText("x")
+        assertEquals("deep", files.delete("deep", recursive = true))
+        assertFalse(File(files.root, "deep").exists())
+        val target = File(tmp.root, "elsewhere").apply { mkdirs() }
+        val link = File(tmp.root, "linked-project")
+        symlink(link, target)
+        try {
+            ProjectFiles(link)
+            fail("symlinked project root must be refused")
+        } catch (expected: ProjectFileException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun `write after root deleted does not recreate it`() {
+        val root = File(tmp.root, "gone")
+        val files = ProjectFiles(root)
+        files.write("a.txt", "hi")
+        root.deleteRecursively()
+        try {
+            files.write("b.txt", "back?")
+            fail("write into deleted root must be refused")
+        } catch (expected: ProjectFileException) {
+            // expected
+        }
+        assertFalse(root.exists())
+        // Read-only construction does not create the folder either.
+        ProjectFiles(root, createRoot = false)
+        assertFalse(root.exists())
+    }
+
+    @Test
     fun `write through dangling symlink to secret is refused`() {
         val files = project()
         symlink(File(files.root, "innocent.txt"), File(files.root, ".env"))

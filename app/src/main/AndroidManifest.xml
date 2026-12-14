@@ -101,10 +101,14 @@
 
         <!-- After reboot/update: only enqueues the resume check (posts a
              "tap to resume" notification); never starts a foreground
-             service from boot. -->
+             service from boot. exported=false: BOOT_COMPLETED and
+             MY_PACKAGE_REPLACED are protected system broadcasts, which
+             the system still delivers to a non-exported receiver, but
+             no other app can trigger this receiver with an explicit
+             intent. -->
         <receiver
             android:name=".bg.BootReceiver"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
@@ -119,7 +123,7 @@
         <service
             android:name=".bg.AgentWorkService"
             android:exported="false"
-            android:foregroundServiceType="dataSync|specialUse">
+            android:foregroundServiceType="dataSync|specialUse|shortService">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="User-started AI agent chat/build turns that must keep running in the background with a progress notification" />
@@ -161,7 +165,7 @@
         <service
             android:name=".bg.LiveCallService"
             android:exported="false"
-            android:foregroundServiceType="microphone|dataSync" />
+            android:foregroundServiceType="microphone|dataSync|shortService" />
 
         <!-- WorkManager's library manifest declares SystemForegroundService
              with every FGS type (location|camera|health|specialUse|

@@ -55,6 +55,26 @@ class ChatAdapter(
 
     private val items = mutableListOf<ChatItem>()
 
+    /** Sequential stable ids: String.hashCode() is 32-bit and collides
+     *  across message/tool-step ids, breaking stable-id assumptions. */
+    private val stableIds = mutableMapOf<String, Long>()
+    private var nextStableId = 1L
+
+    /** Index of the newest Message (tool steps after it do not close
+     *  its option question), or -1. Maintained on every mutation so
+     *  bind never reads bindingAdapterPosition (NO_POSITION in
+     *  pre-layout binds briefly disabled the live question). */
+    private var lastMessageIndex = -1
+
+    private fun recomputeLastMessageIndex() {
+        lastMessageIndex = items.indexOfLast { it is ChatItem.Message }
+    }
+
+    private fun stableIdFor(item: ChatItem): Long {
+        val key = (if (item is ChatItem.Message) "m:" else "t:") + item.id
+        return stableIds.getOrPut(key) { nextStableId++ }
+    }
+
     /** Rounded backgrounds cached per (colour, radius): binds must not
      *  allocate a fresh drawable for every bubble/chip/button. The
      *  adapter dies with the activity, so a theme recreate rebuilds it. */
@@ -67,7 +87,7 @@ class ChatAdapter(
     }
 
     override fun getItemId(position: Int): Long =
-        items[position].id.hashCode().toLong()
+        synchronized(items) { stableIdFor(items[position]) }
 
     private fun assertMainThread() {
         check(Looper.myLooper() == Looper.getMainLooper()) {
@@ -77,7 +97,10 @@ class ChatAdapter(
 
     fun submit(newItems: List<ChatItem>) {
         assertMainThread()
-        val old = items.toList()
+        val old = synchronized(items) { items.toList() }
+        val oldLastMessage = old.indexOfLast { it is ChatItem.Message }
+        val newLastMessage =
+            newItems.indexOfLast { it is ChatItem.Message }
         val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
             override fun getOldListSize(): Int = old.size
             override fun getNewListSize(): Int = newItems.size
@@ -85,22 +108,42 @@ class ChatAdapter(
                 old[oldPos].id == newItems[newPos].id &&
                     (old[oldPos] is ChatItem.Message) ==
                     (newItems[newPos] is ChatItem.Message)
+            // "Latest question" is part of the rendered content: a
+            // message whose option buttons must retire (or revive)
+            // counts as changed, so DiffUtil rebinds it. Without
+            // this, submit() left the previous question tappable.
             override fun areContentsTheSame(oldPos: Int, newPos: Int): Boolean =
-                old[oldPos] == newItems[newPos]
-        })
-        items.clear()
-        items.addAll(newItems)
+                old[oldPos] == newItems[newPos] &&
+                    (oldPos == oldLastMessage) ==
+                    (newPos == newLastMessage)
+        }, false)
+        synchronized(items) {
+            items.clear()
+            items.addAll(newItems)
+            recomputeLastMessageIndex()
+            // Bound the stable-id map to what is on screen.
+            val liveKeys = items.map {
+                (if (it is ChatItem.Message) "m:" else "t:") + it.id
+            }.toSet()
+            stableIds.keys.retainAll(liveKeys)
+        }
         diff.dispatchUpdatesTo(this)
     }
 
     fun add(item: ChatItem) {
         assertMainThread()
-        // A new message can retire the previous message's option
-        // buttons (only the latest question stays tappable).
-        val previousLast = items.lastIndex
-        items.add(item)
+        // A new MESSAGE retires the previous message's option
+        // buttons (only the latest question stays tappable); a tool
+        // step after it does not.
+        val previousLastMessage = lastMessageIndex
+        synchronized(items) {
+            items.add(item)
+            recomputeLastMessageIndex()
+        }
         notifyItemInserted(items.lastIndex)
-        if (previousLast >= 0) notifyItemChanged(previousLast)
+        if (item is ChatItem.Message && previousLastMessage >= 0) {
+            notifyItemChanged(previousLastMessage)
+        }
     }
 
     /** Rebind visible rows (e.g. rotation changed the bubble width). */
@@ -111,23 +154,26 @@ class ChatAdapter(
 
     /** Tool steps currently shown, so a same-chat reload keeps them. */
     fun toolSteps(): List<ChatItem.ToolStep> =
-        items.filterIsInstance<ChatItem.ToolStep>()
+        synchronized(items) { items.filterIsInstance<ChatItem.ToolStep>() }
 
     /** একই id-র টুল ধাপ থাকলে সেটি আপডেট করে, না থাকলে নতুন যোগ করে। */
     fun upsertToolStep(step: ChatItem.ToolStep) {
         assertMainThread()
         // Only a ToolStep may be replaced: replacing a Message would
         // change the view type under a recycled MessageHolder (cast crash).
-        val index = items.indexOfFirst { it is ChatItem.ToolStep && it.id == step.id }
+        val index = synchronized(items) {
+            items.indexOfFirst { it is ChatItem.ToolStep && it.id == step.id }
+        }
         if (index >= 0) {
-            items[index] = step
+            synchronized(items) { items[index] = step }
             notifyItemChanged(index)
         } else {
             add(step)
         }
     }
 
-    fun snapshot(): List<ChatItem> = items.toList()
+    /** Copy safe to take off the main thread (working panel). */
+    fun snapshot(): List<ChatItem> = synchronized(items) { items.toList() }
 
     override fun getItemViewType(position: Int): Int = when (items[position]) {
         is ChatItem.Message -> VIEW_MESSAGE
@@ -145,7 +191,8 @@ class ChatAdapter(
 
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
         when (val item = items[position]) {
-            is ChatItem.Message -> (holder as MessageHolder).bind(item)
+            is ChatItem.Message -> (holder as MessageHolder)
+                .bind(item, position == lastMessageIndex)
             is ChatItem.ToolStep -> (holder as ToolStepHolder).bind(item)
         }
     }
@@ -161,7 +208,7 @@ class ChatAdapter(
         private val optionsContainer: LinearLayout = view.findViewById(R.id.optionsContainer)
         private val tvTime: TextView = view.findViewById(R.id.tvTime)
 
-        fun bind(item: ChatItem.Message) {
+        fun bind(item: ChatItem.Message, isLatestMessage: Boolean) {
             val ctx = itemView.context
             val isUser = item.role == ChatItem.Role.USER
             val align = if (isUser) Gravity.END else Gravity.START
@@ -212,7 +259,7 @@ class ChatAdapter(
                 // Only the latest message's question is still open.
                 // Older option buttons render disabled: tapping one
                 // weeks later must not fire it as a fresh turn.
-                val isLatest = bindingAdapterPosition == items.lastIndex &&
+                val isLatest = isLatestMessage &&
                     item.role == ChatItem.Role.ASSISTANT
                 for (option in item.options) {
                     val button = Button(ctx).apply {

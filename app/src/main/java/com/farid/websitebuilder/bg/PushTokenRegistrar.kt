@@ -84,11 +84,20 @@ object PushTokenRegistrar {
                     runCatching {
                         devicesRef(uploadedUid).document(uploadedHash).delete()
                     }
+                    writeStrings(
+                        context,
+                        mapOf(KEY_UPLOADED_UID to null, KEY_UPLOADED_HASH to null)
+                    )
                 }
-                writeStrings(
-                    context,
-                    mapOf(KEY_UPLOADED_UID to null, KEY_UPLOADED_HASH to null)
-                )
+                // P3-BG-12: rotation while signed out / as another
+                // account cannot delete the old doc from here (rules
+                // see the wrong user). Keep the marker instead of
+                // clearing it: if the same account signs in again,
+                // uploadIfSignedIn deletes the old doc before
+                // uploading the new token. If a different account
+                // signs in, the marker is overwritten and the old doc
+                // holds a rotated-away (dead) token — the server
+                // sender must prune unregistered tokens.
             }
         }
         storeToken(context, clean)
@@ -217,10 +226,16 @@ object PushTokenRegistrar {
             ?.takeIf { it.isNotEmpty() }
             ?: return // Signed out: token stays local until next sign-in.
         val hash = tokenHash(token)
-        if (readString(context, KEY_UPLOADED_UID) == uid &&
-            readString(context, KEY_UPLOADED_HASH) == hash
-        ) {
+        val markerUid = readString(context, KEY_UPLOADED_UID)
+        val markerHash = readString(context, KEY_UPLOADED_HASH)
+        if (markerUid == uid && markerHash == hash) {
             return // Already uploaded for this account + token.
+        }
+        // P3-BG-12: same account, older token doc still recorded
+        // (rotation happened while signed out) — delete it now that
+        // rules see the right user, before uploading the new token.
+        if (markerUid == uid && markerHash != null && markerHash != hash) {
+            runCatching { devicesRef(uid).document(markerHash).delete() }
         }
         val appContext = context.applicationContext
         val fields = HashMap<String, Any>()
@@ -235,10 +250,19 @@ object PushTokenRegistrar {
             devicesRef(uid).document(hash)
                 .set(fields, SetOptions.merge())
                 .addOnSuccessListener {
-                    writeStrings(
-                        appContext,
-                        mapOf(KEY_UPLOADED_UID to uid, KEY_UPLOADED_HASH to hash)
-                    )
+                    // P3-BG-12: an upload completing after sign-out /
+                    // account switch / another rotation must not write
+                    // the marker for the old uid/token — the next
+                    // sign-in would then skip a needed upload/delete.
+                    val currentUid = runCatching {
+                        FirebaseAuth.getInstance().currentUser?.uid
+                    }.getOrNull()
+                    if (currentUid == uid && storedToken(appContext) == token) {
+                        writeStrings(
+                            appContext,
+                            mapOf(KEY_UPLOADED_UID to uid, KEY_UPLOADED_HASH to hash)
+                        )
+                    }
                 }
                 // Offline / rules failure: marker stays unset, so the
                 // next registerCurrentToken() retries. Never logged with

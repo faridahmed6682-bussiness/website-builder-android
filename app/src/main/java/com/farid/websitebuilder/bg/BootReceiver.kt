@@ -83,14 +83,61 @@ class CheckpointDismissReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != ACTION_DISMISS_CHECKPOINT) return
+        // P3-BG-10: a null-jobId dismiss must clear nothing — it used
+        // to clear whatever checkpoint happened to exist.
         val jobId = intent.getStringExtra(Notifications.EXTRA_JOB_ID)
+            ?.takeIf { it.isNotBlank() } ?: return
+        val promptedAtMs = intent.getLongExtra(
+            Notifications.EXTRA_CHECKPOINT_UPDATED_AT, 0L
+        )
         runCatching {
             val appContext = context.applicationContext
             val checkpoint = AgentCheckpoint.load(appContext)
-            if (jobId == null || checkpoint?.jobId == jobId) {
+            val queued = AgentCheckpoint.loadQueue(appContext)
+            val dismissedChatIds = mutableSetOf<String>()
+            var changed = false
+            // P3-BG-10: only clear the entry this prompt was posted
+            // for. If the job was re-queued / re-checkpointed after
+            // the prompt (newer updatedAtMs), the dismiss is stale
+            // and the newer entry must survive.
+            val checkpointCleared = checkpoint != null &&
+                checkpoint.jobId == jobId &&
+                (promptedAtMs == 0L || checkpoint.updatedAtMs <= promptedAtMs)
+            if (checkpointCleared) {
                 AgentCheckpoint.clear(appContext)
+                checkpoint?.chatId?.let { dismissedChatIds.add(it) }
+                changed = true
             }
-            if (jobId != null) AgentCheckpoint.removeQueued(appContext, jobId)
+            val queuedEntry = queued.firstOrNull { it.job.jobId == jobId }
+            val queuedRemoved = queuedEntry != null &&
+                (promptedAtMs == 0L || queuedEntry.updatedAtMs <= promptedAtMs)
+            if (queuedRemoved) {
+                AgentCheckpoint.removeQueued(appContext, jobId)
+                queuedEntry?.job?.chatId?.let { dismissedChatIds.add(it) }
+                changed = true
+            }
+            if (!changed) return@runCatching
+            // P3-BG-10: dismissing is a permanent "no" for this job,
+            // so its persisted turn text goes too — unless another
+            // remaining checkpoint/queue entry for the same chat
+            // still needs that chat's single PendingTurnStore slot
+            // (a newer send for the same chat overwrote it).
+            val remainingChatIds = buildSet {
+                if (!checkpointCleared) checkpoint?.chatId?.let { add(it) }
+                for (entry in queued) {
+                    if (queuedRemoved && entry.job.jobId == jobId) continue
+                    entry.job.chatId?.let { add(it) }
+                }
+            }
+            for (chatId in dismissedChatIds) {
+                if (chatId !in remainingChatIds) {
+                    PendingTurnStore.clearAsync(appContext, chatId)
+                }
+            }
+            // P3-BG-10: surface the next queued jobs past the prompt
+            // cap now that one prompt is gone, instead of waiting for
+            // the next boot/update (where the 48h expiry may win).
+            ResumeCheckWorker.postResumePrompts(appContext)
         }
     }
 
@@ -125,8 +172,11 @@ class ResumeCheckWorker(
      */
     override suspend fun getForegroundInfo(): ForegroundInfo {
         val checkpoint = AgentCheckpoint.load(applicationContext)
+        // P3-BG-10: no delete intent on the worker FGS notification —
+        // dismissing it must not clear a live checkpoint.
         val notification = Notifications.resumeNotification(
-            applicationContext, checkpoint?.jobId, checkpoint?.chatId
+            applicationContext, checkpoint?.jobId, checkpoint?.chatId,
+            clearCheckpointOnDismiss = false
         )
         // Explicit type matches WorkManager's SystemForegroundService
         // manifest type; typeless promotion is invalid on Android 14+.
@@ -144,7 +194,7 @@ class ResumeCheckWorker(
          * are dropped by [AgentCheckpoint.load] / [AgentCheckpoint.loadQueue].
          */
         fun postResumePrompts(context: Context) {
-            val checkpoint = AgentCheckpoint.load(context)
+            var checkpoint = AgentCheckpoint.load(context)
             val queued = AgentCheckpoint.loadQueue(context)
             if (checkpoint == null && queued.isEmpty()) return
 
@@ -159,31 +209,45 @@ class ResumeCheckWorker(
                     AgentJob(checkpoint.jobId, checkpoint.chatId, checkpoint.label),
                     AgentCheckpoint.STATE_INTERRUPTED,
                 )
+                // Reload so the prompt carries the post-save
+                // updatedAtMs (P3-BG-10 dismiss guard).
+                checkpoint = AgentCheckpoint.load(context) ?: checkpoint
             }
 
             val prompted = mutableSetOf<String>()
             if (checkpoint != null) {
                 postPrompt(
-                    context, checkpoint.jobId, checkpoint.chatId, checkpoint.state
+                    context, checkpoint.jobId, checkpoint.chatId,
+                    checkpoint.state, checkpoint.updatedAtMs
                 )
                 prompted.add(checkpoint.jobId)
             }
             // Queued/deferred jobs that never held the checkpoint slot:
-            // offer each one too (capped so a long queue cannot spam).
+            // offer each one too (capped so a long queue cannot spam;
+            // dismissing/resuming one re-prompts the rest, P3-BG-10).
             for (entry in queued) {
                 if (prompted.size >= MAX_PROMPTS) break
                 if (!prompted.add(entry.job.jobId)) continue
-                postPrompt(context, entry.job.jobId, entry.job.chatId, entry.state)
+                postPrompt(
+                    context, entry.job.jobId, entry.job.chatId,
+                    entry.state, entry.updatedAtMs
+                )
             }
         }
 
         private const val MAX_PROMPTS = 3
 
-        private fun postPrompt(
+        /**
+         * Post one resume / needs-input prompt. Public so
+         * App.surfaceInterruptedCheckpoint can surface queued jobs at
+         * process start (P3-BG-02) with the same builders/ids.
+         */
+        fun postPrompt(
             context: Context,
             jobId: String,
             chatId: String?,
-            state: String
+            state: String,
+            updatedAtMs: Long = 0L
         ) {
             val notification: Notification = when (state) {
                 AgentCheckpoint.STATE_NEEDS_INPUT ->
@@ -191,10 +255,14 @@ class ResumeCheckWorker(
                         context, jobId, chatId,
                         "একটি প্রশ্ন আছে", "উত্তর দিতে ট্যাপ করুন",
                         needsInput = true,
-                        clearCheckpointOnDismiss = true
+                        clearCheckpointOnDismiss = true,
+                        checkpointUpdatedAtMs = updatedAtMs
                     )
                 else ->
-                    Notifications.resumeNotification(context, jobId, chatId)
+                    Notifications.resumeNotification(
+                        context, jobId, chatId,
+                        checkpointUpdatedAtMs = updatedAtMs
+                    )
             }
             Notifications.notifySafe(context, Notifications.doneId(jobId), notification)
         }

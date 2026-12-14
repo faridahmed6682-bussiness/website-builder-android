@@ -25,12 +25,18 @@ import com.farid.websitebuilder.R
  * ongoing). Importance is user-controlled after first creation, so these
  * are set once here and never re-created with different values.
  *
- * BG-12: channels are created once per process ([ensureChannels]); a
- * channel the user deleted in system settings stays deleted for the
- * rest of the process instead of being resurrected by the next builder
- * call. Only the two FGS channels are re-ensured at promotion time
- * ([ensureFgsChannels]) — an FGS notification on a deleted channel
- * would be invisible while work runs.
+ * BG-12 / P3-BG-09: the alert channels (agent_done /
+ * agent_needs_input) are created on first-ever run only, gated by a
+ * persisted flag — a channel the user deleted in system settings
+ * stays deleted across process death instead of resurrecting on the
+ * next cold start. [ensureAlertChannels] is the explicit way back
+ * (settings row / permission newly granted). Only the two FGS
+ * channels are re-ensured at promotion time ([ensureFgsChannels]) —
+ * an FGS notification on a deleted channel would be invisible while
+ * work runs. Note: installs predating the flag recreate a deleted
+ * alert channel exactly once, on the first run after updating;
+ * Android restores the user's prior channel settings on re-creation,
+ * which limits the harm.
  *
  * Every PendingIntent is explicit + FLAG_IMMUTABLE; content intents go
  * straight to the launcher activity (no trampoline receiver/service,
@@ -56,6 +62,13 @@ object Notifications {
     const val EXTRA_JOB_ID = "bg_job_id"
     const val EXTRA_OPEN_LIVE_CALL = "bg_open_live_call"
     const val EXTRA_RESUME_JOB = "bg_resume_job"
+    /**
+     * P3-BG-10: updatedAtMs of the checkpoint/queue entry a prompt was
+     * posted for, carried on its delete intent. A dismiss whose entry
+     * has since been re-queued (newer updatedAtMs) must not delete the
+     * newer entry. 0 / absent = legacy prompt, dismiss as before.
+     */
+    const val EXTRA_CHECKPOINT_UPDATED_AT = "bg_checkpoint_updated_at"
 
     /**
      * Done-alert ids are derived from the job so updates replace, not
@@ -72,6 +85,9 @@ object Notifications {
     fun pushRequestCode(seed: String): Int =
         3_000_000 + (seed.hashCode() and 0xFFFFF)
 
+    private const val CHANNEL_PREFS = "notification_channels"
+    private const val KEY_ALERT_CHANNELS_CREATED = "alert_channels_created"
+
     @Volatile
     private var channelsEnsured = false
 
@@ -79,7 +95,35 @@ object Notifications {
         if (channelsEnsured) return
         synchronized(this) {
             if (channelsEnsured) return
-            createChannels(context, includeAlertChannels = true)
+            val prefs = context.getSharedPreferences(
+                CHANNEL_PREFS, Context.MODE_PRIVATE
+            )
+            // P3-BG-09: alert channels only on first-ever run.
+            val alertCreated = prefs.getBoolean(KEY_ALERT_CHANNELS_CREATED, false)
+            if (!createChannels(context, includeAlertChannels = !alertCreated)) {
+                // P3-BG-09: NotificationManager was unavailable and
+                // nothing was created — do not latch the flag, or the
+                // channels would never be created this process.
+                return
+            }
+            if (!alertCreated) {
+                prefs.edit().putBoolean(KEY_ALERT_CHANNELS_CREATED, true).commit()
+            }
+            channelsEnsured = true
+        }
+    }
+
+    /**
+     * P3-BG-09: explicit way back for a user-deleted alert channel —
+     * call from the settings row / when POST_NOTIFICATIONS is newly
+     * granted, never automatically. Re-creation restores the user's
+     * prior channel settings (Android behaviour).
+     */
+    fun ensureAlertChannels(context: Context) {
+        synchronized(this) {
+            if (!createChannels(context, includeAlertChannels = true)) return
+            context.getSharedPreferences(CHANNEL_PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_ALERT_CHANNELS_CREATED, true).commit()
             channelsEnsured = true
         }
     }
@@ -88,15 +132,20 @@ object Notifications {
      * Re-ensure only the FGS channels (agent_work / live_call) at
      * promotion time (BG-12). Alert channels are deliberately not
      * resurrected here: if the user deleted agent_done to silence
-     * alerts, that choice stands until the next process start.
+     * alerts, that choice stands (P3-BG-09).
      */
     fun ensureFgsChannels(context: Context) {
         createChannels(context, includeAlertChannels = false)
     }
 
-    private fun createChannels(context: Context, includeAlertChannels: Boolean) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+    /** False when no NotificationManager was available (nothing created). */
+    private fun createChannels(
+        context: Context,
+        includeAlertChannels: Boolean
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
+        val manager = context.getSystemService(NotificationManager::class.java)
+            ?: return false
         manager.createNotificationChannel(
             NotificationChannel(
                 CHANNEL_AGENT_WORK,
@@ -119,7 +168,7 @@ object Notifications {
                 setShowBadge(false)
             }
         )
-        if (!includeAlertChannels) return
+        if (!includeAlertChannels) return true
         manager.createNotificationChannel(
             NotificationChannel(
                 CHANNEL_AGENT_DONE,
@@ -143,6 +192,7 @@ object Notifications {
                 description = "সহকারী আপনার উত্তরের জন্য অপেক্ষা করলে জানানো হয়"
             }
         )
+        return true
     }
 
     /** True when a normal (non-FGS) notification will actually be shown. */
@@ -222,10 +272,17 @@ object Notifications {
      * not re-post it forever. Until the manifest entry lands the
      * broadcast simply has no receiver and dismiss stays visual-only.
      */
-    fun checkpointDismissPendingIntent(context: Context, jobId: String?): PendingIntent {
+    fun checkpointDismissPendingIntent(
+        context: Context,
+        jobId: String?,
+        checkpointUpdatedAtMs: Long = 0L
+    ): PendingIntent {
         val intent = Intent(context, CheckpointDismissReceiver::class.java).apply {
             action = CheckpointDismissReceiver.ACTION_DISMISS_CHECKPOINT
             jobId?.let { putExtra(EXTRA_JOB_ID, it) }
+            if (checkpointUpdatedAtMs > 0L) {
+                putExtra(EXTRA_CHECKPOINT_UPDATED_AT, checkpointUpdatedAtMs)
+            }
         }
         return PendingIntent.getBroadcast(
             context, 4_000_000 + ((jobId?.hashCode() ?: 0) and 0xFFFFF), intent,
@@ -286,7 +343,9 @@ object Notifications {
         title: String,
         body: String,
         needsInput: Boolean = false,
-        clearCheckpointOnDismiss: Boolean = false
+        clearCheckpointOnDismiss: Boolean = false,
+        /** P3-BG-10: see [EXTRA_CHECKPOINT_UPDATED_AT]. */
+        checkpointUpdatedAtMs: Long = 0L
     ): Notification {
         ensureChannels(context)
         val channel = if (needsInput) CHANNEL_AGENT_NEEDS_INPUT else CHANNEL_AGENT_DONE
@@ -320,7 +379,9 @@ object Notifications {
                 openAppPendingIntent(context, doneId(jobId), chatId = chatId, jobId = jobId)
             )
         if (clearCheckpointOnDismiss || needsInput) {
-            builder.setDeleteIntent(checkpointDismissPendingIntent(context, jobId))
+            builder.setDeleteIntent(
+                checkpointDismissPendingIntent(context, jobId, checkpointUpdatedAtMs)
+            )
         }
         return builder.build()
     }
@@ -331,13 +392,30 @@ object Notifications {
      * the dataSync service — the receiver/worker never starts it directly.
      * Swipe-dismiss clears the checkpoint (BG-08 delete intent).
      */
-    fun resumeNotification(context: Context, jobId: String?, chatId: String?): Notification {
+    fun resumeNotification(
+        context: Context,
+        jobId: String?,
+        chatId: String?,
+        /** P3-BG-10: see [EXTRA_CHECKPOINT_UPDATED_AT]. */
+        checkpointUpdatedAtMs: Long = 0L,
+        /**
+         * P3-BG-10: false for the ResumeCheckWorker FGS notification —
+         * dismissing that transient foreground notification must never
+         * clear a live checkpoint.
+         */
+        clearCheckpointOnDismiss: Boolean = true
+    ): Notification {
         ensureChannels(context)
-        return NotificationCompat.Builder(context, CHANNEL_AGENT_DONE)
+        val builder = NotificationCompat.Builder(context, CHANNEL_AGENT_DONE)
             .setSmallIcon(R.drawable.ic_stat_notification)
             .setContentTitle("কাজ থামানো হয়েছে")
             .setContentText("চালিয়ে যেতে ট্যাপ করুন")
             .setAutoCancel(true)
+            // Re-posts (boot + dismiss-triggered re-prompt of the
+            // remaining queue, P3-BG-10) replace in place without
+            // alerting again. The terminal done/failed alert uses a
+            // different builder without this, so it still alerts.
+            .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setContentIntent(
@@ -346,8 +424,15 @@ object Notifications {
                     chatId = chatId, jobId = jobId, resumeJob = true
                 )
             )
-            .setDeleteIntent(checkpointDismissPendingIntent(context, jobId))
-            .build()
+        // P3-BG-10: no jobId (or FGS use) -> no delete intent at all;
+        // a null-jobId dismiss used to clear whatever checkpoint
+        // happened to exist.
+        if (clearCheckpointOnDismiss && jobId != null) {
+            builder.setDeleteIntent(
+                checkpointDismissPendingIntent(context, jobId, checkpointUpdatedAtMs)
+            )
+        }
+        return builder.build()
     }
 
     /**

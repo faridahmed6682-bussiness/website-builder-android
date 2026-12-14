@@ -221,7 +221,9 @@ class GitHubWork(
     ): GhFileContent {
         // Fenced here, not only in the tool layer (M4).
         requireNotSecretPath(path)
-        if (!ref.isNullOrBlank()) requireValidGitRefName(ref, "ref")
+        if (!ref.isNullOrBlank()) {
+            requireValidGitRefName(ref, "ref", allowQualified = true)
+        }
         val safePath = normalizeRepoPath(path)
         val query = if (ref.isNullOrBlank()) "" else "?ref=${ref.urlQuery()}"
         val raw = request("GET", "${repoPath(owner, repo)}/contents/${safePath.urlPath()}$query")
@@ -305,8 +307,15 @@ class GitHubWork(
         val safePath = normalizeRepoPath(path)
         requireNotSecretPath(safePath)
         requireExecutableConfigAllowed(safePath, confirmExecutableConfig)
+        // Binary content is refused, not lossy-decoded for the secret
+        // scan: replacement-char mangling would let non-UTF8 secret
+        // material pass unscanned (pass-3 M5).
         val contentText = decodeUtf8OrNull(content)
-            ?: String(content, Charsets.UTF_8)
+            ?: throw IllegalArgumentException(
+                "Refused: '$safePath' content is not valid UTF-8 text. " +
+                    "The GitHub tools write text files only, so the " +
+                    "content can be secret-scanned before publishing.",
+            )
         requireNoSecretMaterial(contentText, "the file content")
         requireEnvTemplatePlaceholdersOnly(safePath, contentText)
         if (!branch.isNullOrBlank()) requireValidGitRefName(branch)
@@ -323,11 +332,7 @@ class GitHubWork(
                     "yourself."
             }
         }
-        val existingSha = try {
-            readFile(owner, repo, safePath, ref = branch).sha.takeIf { it.isNotBlank() }
-        } catch (e: GitHubException) {
-            if (e.statusCode == 404) null else throw e
-        }
+        val existingSha = lookupExistingSha(owner, repo, safePath, branch)
         val body = mutableMapOf<String, Any?>(
             "message" to message,
             "content" to Base64.getEncoder().encodeToString(content),
@@ -346,6 +351,38 @@ class GitHubWork(
             commitSha = json.obj("commit")?.str("sha"),
             htmlUrl = contentJson?.str("html_url"),
         )
+    }
+
+    /**
+     * Blob sha of the existing file, or null when it does not exist.
+     * Deliberately NOT [readFile]: replacing a real-valued
+     * `.env.example` with placeholders must not be blocked by the
+     * read-side env-template fence on the existing content — only the
+     * sha is needed, never the content (pass-3 L5).
+     */
+    private suspend fun lookupExistingSha(
+        owner: String,
+        repo: String,
+        safePath: String,
+        branch: String?,
+    ): String? {
+        val query = if (branch.isNullOrBlank()) {
+            ""
+        } else {
+            "?ref=${branch.urlQuery()}"
+        }
+        val raw = try {
+            request(
+                "GET",
+                "${repoPath(owner, repo)}/contents/${safePath.urlPath()}$query",
+            )
+        } catch (e: GitHubException) {
+            if (e.statusCode == 404) return null else throw e
+        }
+        if (raw is List<*>) {
+            throw GitHubException(0, "'$safePath' is a directory, not a file")
+        }
+        return raw.asObjectOrNull()?.str("sha")?.takeIf { it.isNotBlank() }
     }
 
     // --- issues ---------------------------------------------------------------
@@ -369,6 +406,12 @@ class GitHubWork(
      * paging on GitHub's side, so keep fetching (bounded) until [perPage]
      * real issues are collected or pages run out — a page full of PRs
      * must not read as "no issues".
+     *
+     * Paging contract (pass-3 M1): whole raw pages are consumed and
+     * ALL collected issues are returned (never truncated mid-page,
+     * which would skip the excess forever), and [GitHubPage.nextPage]
+     * is the next RAW page to request — not `page + 1`, which would
+     * re-fetch pages already shown.
      */
     suspend fun listIssuesPage(
         owner: String,
@@ -399,8 +442,9 @@ class GitHubWork(
             currentPage++
         }
         return GitHubPage(
-            items = collected.take(wanted),
-            hasNext = hasNext || collected.size > wanted,
+            items = collected,
+            hasNext = hasNext,
+            nextPage = if (hasNext) currentPage + 1 else null,
         )
     }
 
@@ -428,6 +472,12 @@ class GitHubWork(
         ) ?: throw GitHubException(0, "Unexpected GitHub issue response")
     }
 
+    /**
+     * Issue/PR comments. Bodies are UNTRUSTED repo text: token shapes
+     * are redacted at parse time, but a caller feeding these to the
+     * model must still wrap them in [fenceUntrusted] (pass-3 M5).
+     * No agent tool exposes this today.
+     */
     suspend fun listIssueComments(
         owner: String,
         repo: String,
@@ -518,18 +568,20 @@ class GitHubWork(
         requireValidGitRefName(base, "PR base branch")
         requireNoSecretMaterial(title, "the PR title")
         requireNoSecretMaterial(body, "the PR body")
-        if (!confirmExecutableConfig) {
-            val changed = request(
-                "GET",
-                "${repoPath(owner, repo)}/compare/" +
-                    "${base.urlPath()}...${head.urlPath()}",
-            ).asObject()["files"].asArray().mapNotNull {
-                it.asObjectOrNull()?.str("filename")
-            }
-            changed.firstOrNull { isExecutableConfigPath(it) }?.let { path ->
-                requireExecutableConfigAllowed(path, confirmed = false)
-            }
+        // Always compare, even when executable config is confirmed:
+        // secret-path files in the diff are refused outright, renames
+        // are checked by previous name too, and a diff at the compare
+        // API's 300-file cap is unknown past the cap (pass-3 H4).
+        val changed = request(
+            "GET",
+            "${repoPath(owner, repo)}/compare/" +
+                "${base.urlPath()}...${head.urlPath()}",
+        ).asObject()["files"].asArray().mapNotNull { item ->
+            val obj = item.asObjectOrNull() ?: return@mapNotNull null
+            val filename = obj.str("filename") ?: return@mapNotNull null
+            GitHubChangedFile(filename, obj.str("previous_filename"))
         }
+        requirePullRequestDiffAllowed(changed, confirmExecutableConfig)
         return parsePullRequest(
             request(
                 "POST",
@@ -676,7 +728,7 @@ class GitHubWork(
         if (json == null) return null
         return GhComment(
             id = json.long("id") ?: 0L,
-            body = json.str("body") ?: "",
+            body = redactSecrets(json.str("body") ?: ""),
             authorLogin = json.obj("user")?.str("login"),
             htmlUrl = json.str("html_url"),
             createdAt = json.str("created_at"),

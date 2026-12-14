@@ -102,15 +102,21 @@ internal object KeyPoolRules {
      * on a daily key simply re-parks on the next 429. The error text
      * is inspected in memory only, never stored/logged.
      */
-    fun isDailyLimit(retryAfterSec: Long?, errorText: String?): Boolean {
+    fun isDailyLimit(
+        retryAfterSec: Long?,
+        errorText: String?,
+        explicitDaily: Boolean? = null,
+    ): Boolean {
+        // A caller that already classified strictly (health checker)
+        // wins outright; it must not smuggle the verdict in as a
+        // synthetic "daily" tag in the error text (audit M7/L4).
+        if (explicitDaily != null) return explicitDaily
         if (retryAfterSec != null && retryAfterSec > 3600) return true
         val text = errorText?.lowercase() ?: return false
-        val daily = "perday" in text || "per_day" in text ||
-            "per-day" in text || "per day" in text ||
-            "daily" in text || "rpd" in text
-        if (daily) return true
-        // Per-minute metric / wording, or no metric at all: RPM.
-        return false
+        // Metric names only (audit L4): bare "daily"/"rpd" substrings
+        // false-positive on per-minute bodies and model names.
+        return "perday" in text || "per_day" in text ||
+            "per-day" in text || "per day" in text
     }
 
     /** 403 bodies that mean the key itself is dead, not just denied. */
@@ -145,6 +151,7 @@ internal object KeyPoolRules {
         retryAfterSec: Long?,
         errorText: String?,
         nowMs: Long,
+        explicitDaily: Boolean? = null,
     ): FailureDecision = when {
         httpCode == 401 -> FailureDecision(
             disable = true,
@@ -156,7 +163,7 @@ internal object KeyPoolRules {
             limitKind = KeyLimitKind.DISABLED,
             cooldownUntilMs = 0L,
         )
-        httpCode == 429 && isDailyLimit(retryAfterSec, errorText) ->
+        httpCode == 429 && isDailyLimit(retryAfterSec, errorText, explicitDaily) ->
             FailureDecision(
                 disable = false,
                 limitKind = KeyLimitKind.RPD,
@@ -167,7 +174,9 @@ internal object KeyPoolRules {
             limitKind = KeyLimitKind.RPM,
             cooldownUntilMs = nowMs + maxOf(
                 RPM_PARK_MIN_MS,
-                (retryAfterSec ?: 0L) * 1000L,
+                // Cap before multiplying: a huge Retry-After must
+                // not overflow Long (audit L4).
+                (retryAfterSec ?: 0L).coerceIn(0L, 86_400L) * 1000L,
             ),
         )
         httpCode == 403 -> FailureDecision(
@@ -196,6 +205,24 @@ internal object KeyPoolRules {
      */
     fun successClearsPark(kind: KeyLimitKind): Boolean =
         kind == KeyLimitKind.RPM || kind == KeyLimitKind.ERROR
+
+    /**
+     * Park surviving a successful explicit test (audit M7): a
+     * models-endpoint 200 proves the key is alive (clear disable /
+     * RPM / ERROR) but NOT that daily generation quota is back, so
+     * an unexpired RPD park is preserved. Returns
+     * (limitKind, cooldownUntilMs) to store.
+     */
+    fun parkAfterTestSuccess(
+        kind: KeyLimitKind,
+        cooldownUntilMs: Long,
+        nowMs: Long,
+    ): Pair<KeyLimitKind, Long> =
+        if (kind == KeyLimitKind.RPD && cooldownUntilMs > nowMs) {
+            KeyLimitKind.RPD to cooldownUntilMs
+        } else {
+            KeyLimitKind.NONE to 0L
+        }
 
     data class Candidate(
         val id: String,
@@ -253,11 +280,20 @@ class KeyPool(
     // store while holding this lock); nothing takes them in reverse.
     private val lock: Any get() = sharedLock
 
+    /** True when pool-state storage had to be reset (audit M3). */
+    val storageWasReset: Boolean get() = encryptedPrefsWasReset(PREFS_FILE)
+
+    /** True when pool state would vanish on process death (M3). */
+    val storageIsMemoryOnly: Boolean get() = encryptedPrefsIsMemoryOnly(PREFS_FILE)
+
     init {
         // Drop state rows for deleted keys (audit L10) so a re-added
-        // key cannot resurrect an old park / usesToday. New keys get
-        // random UUID ids, so their state starts fresh regardless.
-        runCatching { prune() }
+        // key cannot resurrect an old park / usesToday. Once per
+        // process (audit M6): every construction used to decrypt-all
+        // on the constructing thread, including the main thread.
+        if (prunedOnce.compareAndSet(false, true)) {
+            runCatching { prune() }
+        }
     }
 
     /**
@@ -292,7 +328,7 @@ class KeyPool(
         // own project.
         val geminiGroupUses: Map<String, Int> =
             if (provider == KeyProvider.GEMINI) {
-                stored.groupBy { it.group.ifBlank { it.id } }
+                stored.groupBy { it.group.trim().lowercase().ifBlank { it.id } }
                     .mapValues { (_, keys) ->
                         keys.sumOf { states[it.id]?.usesToday ?: 0 }
                     }
@@ -306,7 +342,7 @@ class KeyPool(
                 key.id !in excludeIds &&
                 state.cooldownUntilMs <= now &&
                 (provider != KeyProvider.GEMINI ||
-                    (geminiGroupUses[key.group.ifBlank { key.id }] ?: 0) <
+                    (geminiGroupUses[key.group.trim().lowercase().ifBlank { key.id }] ?: 0) <
                     KeyPoolRules.GEMINI_DAILY_BUDGET_PER_GROUP)
         }
         if (eligible.isEmpty()) return null
@@ -359,7 +395,7 @@ class KeyPool(
         }
         val geminiGroupUses: Map<String, Int> =
             if (provider == KeyProvider.GEMINI) {
-                all.groupBy { it.key.group.ifBlank { it.key.id } }
+                all.groupBy { it.key.group.trim().lowercase().ifBlank { it.key.id } }
                     .mapValues { (_, keys) -> keys.sumOf { it.usesToday } }
             } else {
                 emptyMap()
@@ -367,7 +403,7 @@ class KeyPool(
         return all.any { status ->
             status.isUsable(now) &&
                 (provider != KeyProvider.GEMINI ||
-                    (geminiGroupUses[status.key.group.ifBlank { status.key.id }] ?: 0) <
+                    (geminiGroupUses[status.key.group.trim().lowercase().ifBlank { status.key.id }] ?: 0) <
                     KeyPoolRules.GEMINI_DAILY_BUDGET_PER_GROUP)
         }
     }
@@ -401,6 +437,7 @@ class KeyPool(
      */
     fun recordSuccess(id: String) {
         synchronized(lock) {
+            if (store.stored(id) == null) return // deleted: no orphan row (L5)
             val bucket = KeyPoolRules.pacificDayBucket(nowMs())
             val state = stateLocked(id, bucket)
             if (KeyPoolRules.successClearsPark(state.limitKind) &&
@@ -418,9 +455,18 @@ class KeyPool(
      * Counts a test/health probe against today's budget (audit L2):
      * probes reach the provider and burn quota, so pre-send budgets
      * must include them. Does not lease or park the key.
+     *
+     * WIRING (health/ApiHealthChecker.applyKeyVerdict, audit M7):
+     * call `keyPool.recordProbe(key.id)` for every probe that reached
+     * the provider (httpStatus != 0), pass the scrubbed snippet as
+     * `errorText` on FORBIDDEN_403 so a leaked key disables instead
+     * of parking 15 min forever, and pass `explicitDaily = daily`
+     * (dropping the synthetic "daily quota exceeded" tag) on
+     * QUOTA_429.
      */
     fun recordProbe(id: String) {
         synchronized(lock) {
+            if (store.stored(id) == null) return // deleted: no orphan row (L5)
             val now = nowMs()
             val bucket = KeyPoolRules.pacificDayBucket(now)
             val state = stateLocked(id, bucket)
@@ -438,21 +484,25 @@ class KeyPool(
     /**
      * Records a failed call and applies the R8 failure matrix.
      * [httpCode] 0 means network error / timeout (no response).
-     * [errorText] is used only to classify a 429 in memory; it is
+     * [errorText] is used only to classify a 429/403 in memory; it is
      * never stored or logged (callers should pass a scrubbed snippet).
+     * [explicitDaily] lets a strict caller classifier decide the
+     * daily-vs-minute verdict directly.
      */
     fun recordFailure(
         id: String,
         httpCode: Int,
         retryAfterSec: Long? = null,
         errorText: String? = null,
+        explicitDaily: Boolean? = null,
     ) {
         synchronized(lock) {
+            if (store.stored(id) == null) return // deleted: no orphan row (L5)
             val now = nowMs()
             val bucket = KeyPoolRules.pacificDayBucket(now)
             val state = stateLocked(id, bucket)
             val decision = KeyPoolRules.failureDecision(
-                httpCode, retryAfterSec, errorText, now,
+                httpCode, retryAfterSec, errorText, now, explicitDaily,
             )
             if (decision.limitKind == KeyLimitKind.NONE) {
                 // 400/404: not the key's fault, leave state untouched.
@@ -483,6 +533,7 @@ class KeyPool(
     /** Explicit user re-enable: clears disable + any park. */
     fun reEnable(id: String) {
         synchronized(lock) {
+            if (store.stored(id) == null) return // deleted: no orphan row (L5)
             store.setDisabled(id, false)
             val bucket = KeyPoolRules.pacificDayBucket(nowMs())
             val state = stateLocked(id, bucket)
@@ -495,32 +546,65 @@ class KeyPool(
 
     /**
      * A successful explicit key test revives even a 401-disabled key
-     * (R8: disabled "until user re-enables / key test succeeds").
+     * (R8: disabled "until user re-enables / key test succeeds"),
+     * but preserves an unexpired RPD park (audit M7): the test
+     * endpoint answering 200 does not prove daily quota is back.
+     * Manual re-enable ([reEnable]) still clears everything.
      */
-    fun recordTestSuccess(id: String) = reEnable(id)
+    fun recordTestSuccess(id: String) {
+        synchronized(lock) {
+            if (store.stored(id) == null) return
+            store.setDisabled(id, false)
+            val now = nowMs()
+            val bucket = KeyPoolRules.pacificDayBucket(now)
+            val state = stateLocked(id, bucket)
+            val (kind, until) = KeyPoolRules.parkAfterTestSuccess(
+                state.limitKind, state.cooldownUntilMs, now,
+            )
+            saveLocked(id, state.copy(cooldownUntilMs = until, limitKind = kind))
+        }
+    }
 
     /** Drops persisted state for a key that was deleted from the store. */
     fun forget(id: String) {
-        synchronized(lock) { prefs.edit().remove(prefKey(id)).commit() }
-    }
-
-    /** Removes state rows whose key no longer exists. */
-    fun prune() {
         synchronized(lock) {
-            val liveIds = store.allStored().map { it.id }.toSet()
-            val editor = prefs.edit()
-            prefs.all.keys
-                .filter { it.startsWith("s:") && it.removePrefix("s:") !in liveIds }
-                .forEach { editor.remove(it) }
-            editor.apply()
+            runCatching { prefs.edit().remove(prefKey(id)).commit() }
         }
     }
+
+    /**
+     * Removes state rows whose key no longer exists. Quarantined
+     * keys count as live (their park must survive until the owner
+     * returns). Committed, not apply() (audit L5).
+     */
+    fun prune() {
+        synchronized(lock) {
+            val liveIds = store.knownIds()
+            val orphans = safeAll().keys
+                .filter { it.startsWith("s:") && it.removePrefix("s:") !in liveIds }
+            if (orphans.isEmpty()) return
+            val editor = prefs.edit()
+            orphans.forEach { editor.remove(it) }
+            runCatching { editor.commit() }
+        }
+    }
+
+    /** Read guards (M3): decrypt throw reads as absent + reset flag. */
+    private fun safeAll(): Map<String, *> =
+        runCatching { prefs.all }
+            .onFailure { encryptedPrefsMarkReset(PREFS_FILE) }
+            .getOrDefault(emptyMap())
+
+    private fun safeGet(name: String): String? =
+        runCatching { prefs.getString(name, null) }
+            .onFailure { encryptedPrefsMarkReset(PREFS_FILE) }
+            .getOrNull()
 
     private fun prefKey(id: String): String = "s:$id"
 
     // State line: usesToday|dayBucket|lastUsedAtMs|cooldownUntilMs|limitKind
     private fun stateLocked(id: String, currentBucket: String): KeyState {
-        val line = prefs.getString(prefKey(id), null) ?: return KeyState(
+        val line = safeGet(prefKey(id)) ?: return KeyState(
             dayBucket = currentBucket,
         )
         val parsed = runCatching {
@@ -556,5 +640,6 @@ class KeyPool(
     private companion object {
         const val PREFS_FILE = "wba_key_pool_state_encrypted"
         val sharedLock = Any()
+        val prunedOnce = java.util.concurrent.atomic.AtomicBoolean(false)
     }
 }

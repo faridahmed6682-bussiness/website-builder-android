@@ -88,6 +88,13 @@ class AvatarView @JvmOverloads constructor(
     private var customBitmap: Bitmap? = null
     private var loadGeneration = 0
     private var loadInFlight = false
+    /** A refresh arrived while a load was in flight (or detached):
+     *  re-run refresh when that load lands instead of swallowing it
+     *  and showing the stale/default avatar (pass-3 M7). */
+    private var pendingRefresh = false
+    /** Bitmap set directly via [setCustomBitmap]; store refreshes
+     *  owed by dropped loads must not overwrite that preview. */
+    private var explicitBitmap = false
 
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -115,34 +122,59 @@ class AvatarView @JvmOverloads constructor(
      * the previously shown photo) stays up until the new bitmap arrives.
      */
     fun refresh(name: String? = null) {
+        explicitBitmap = false
         if (!name.isNullOrBlank()) avatarName = name
         if (!AvatarStore.hasCustomAvatar(context)) {
+            pendingRefresh = false
             loadGeneration++
             customBitmap = null
             invalidate()
             return
         }
         AvatarStore.peekCachedBitmap(context)?.let {
+            pendingRefresh = false
             loadGeneration++
             customBitmap = it
             invalidate()
             return
         }
-        if (loadInFlight) return // init + attach must not double-decode
+        if (loadInFlight) {
+            // Avatar changed/cleared externally while decoding: do
+            // not swallow this refresh — the in-flight callback
+            // re-runs refresh() against the newest store state.
+            pendingRefresh = true
+            return
+        }
         loadInFlight = true
         val generation = ++loadGeneration
         AvatarStore.loadCustomBitmapAsync(context) { bitmap ->
             loadInFlight = false
-            // Ignore stale loads (reset / newer refresh / detached view).
+            if (pendingRefresh) {
+                pendingRefresh = false
+                refresh()
+                return@loadCustomBitmapAsync
+            }
+            // Ignore stale loads (reset / newer refresh / detached
+            // view), but remember a refresh is owed: a load landing
+            // while detached must not strand a stale bitmap that
+            // onAttachedToWindow then sees as "already loaded".
             if (generation == loadGeneration && isAttachedToWindow) {
                 customBitmap = bitmap
                 invalidate()
+            } else if (!explicitBitmap) {
+                pendingRefresh = true
+                if (isAttachedToWindow) {
+                    pendingRefresh = false
+                    refresh()
+                }
             }
         }
     }
 
     /** Show [bitmap] directly (preview), or null for the generated default. */
     fun setCustomBitmap(bitmap: Bitmap?) {
+        explicitBitmap = true
+        pendingRefresh = false
         loadGeneration++
         customBitmap = bitmap
         invalidate()
@@ -150,13 +182,22 @@ class AvatarView @JvmOverloads constructor(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        // The init-time async load may have landed before attach and been
-        // dropped; retry once we are on screen.
-        if (customBitmap == null && AvatarStore.hasCustomAvatar(context)) refresh()
+        // The init-time async load may have landed before attach and
+        // been dropped; retry once we are on screen. refresh() also
+        // queues itself as pending if a load is still in flight, so
+        // detach/reattach can no longer strand the default avatar.
+        if (!explicitBitmap && AvatarStore.hasCustomAvatar(context) &&
+            (customBitmap == null || pendingRefresh)
+        ) {
+            refresh()
+        }
     }
 
     override fun onDetachedFromWindow() {
         loadGeneration++
+        // The in-flight result will be dropped on generation
+        // mismatch; remember that a refresh is owed on reattach.
+        if (loadInFlight) pendingRefresh = true
         super.onDetachedFromWindow()
     }
 

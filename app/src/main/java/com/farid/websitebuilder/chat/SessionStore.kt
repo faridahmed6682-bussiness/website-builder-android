@@ -32,20 +32,28 @@ import java.util.UUID
  * Writes are atomic (temp file + fsync + rename + directory fsync)
  * and every public call is synchronised on ONE process-wide lock, so
  * the many instances the UI/engine/service construct cannot lose each
- * other's read-modify-write updates. A corrupt file is moved aside as
- * `<name>.corrupt-<ts>` (capped, see [MAX_QUARANTINE_FILES]) and
- * treated as empty — the app must open even if a previous process
- * died mid-write. A file that exists but cannot be READ is different:
- * that throws [IOException] and no write follows, so one transient
- * storage error can never rewrite the index/sidecar as "empty" and
- * wipe every other chat. Unknown enum values from a newer app
- * version fall back instead of crashing (forward compat).
+ * other's read-modify-write updates. Every write also refreshes a
+ * `<name>.bak` copy of the last good contents. A corrupt index /
+ * tombstone / owner file is restored from that backup; with no good
+ * backup the operation FAILS with [IOException] — corrupt is never
+ * read as "empty", because the next write would then erase every
+ * other chat's row/tombstone/owner stamp (audit pass 3 C3). A file
+ * that exists but cannot be READ likewise throws. Only a single
+ * chat's message file may fall back to empty (after backup restore
+ * fails and the corrupt bytes are quarantined), since that cannot
+ * wipe other chats. Unknown enum values from a newer app version
+ * fall back instead of crashing (forward compat).
  *
- * Deletion is tombstoned FIRST and forever (until an explicit
- * [upsertSession] revive, e.g. a newer cloud copy pulling back):
- * [appendMessage]/[replaceMessages] for a tombstoned id are dropped,
- * so an in-flight or queued turn finishing after the user deleted
- * the chat cannot resurrect it locally or (via ChatSync) in cloud.
+ * Deletion is tombstoned FIRST (until an explicit revive — see
+ * [upsertSession]'s `revive` flag, e.g. a newer cloud copy pulling
+ * back): [appendMessage]/[replaceMessages] for a tombstoned id are
+ * dropped, so an in-flight or queued turn finishing after the user
+ * deleted the chat cannot resurrect it locally or (via ChatSync) in
+ * cloud. A row that coexists with a tombstone (crash mid-delete) is
+ * a zombie: reads hide it and finish the delete (pass 3 H1).
+ * Re-deleting an already-tombstoned id never re-stamps the
+ * tombstone, so a launch-time delete retry cannot out-stamp and
+ * re-delete a chat legitimately revived on another device (C1).
  *
  * Holds no secrets: message text and tool summaries only. API keys
  * never pass through here.
@@ -67,8 +75,15 @@ class SessionStore(private val dir: File) {
 
     // ------------------------------------------------------------ sessions
 
-    /** All sessions, most recently updated first. */
+    /**
+     * All live sessions, most recently updated first. Tombstoned
+     * rows (crash mid-delete) are hidden and the delete is finished
+     * here, so a zombie can never show in the drawer or be pushed.
+     * NOTE: this is NOT account-filtered; the drawer must use
+     * [listSessionsForOwner] (pass 3 H2).
+     */
     fun listSessions(): List<Session> = synchronized(LOCK) {
+        reconcileTombstonedLocked()
         readIndex().sortedByDescending { it.updatedAtMs }
     }
 
@@ -77,23 +92,41 @@ class SessionStore(private val dir: File) {
      * (SHA-256 hex of the uid, as ChatSync stores it): its own chats
      * plus never-owned (created signed-out / not yet synced) chats.
      * Another account's chats are hidden, not deleted. A null/blank
-     * hash (signed out) returns everything — the drawer decides what
-     * signed-out may see; this only stops account B browsing account
-     * A's chats after a sign-in switch on a shared phone.
+     * hash (signed out) sees ONLY never-owned chats: a synced chat
+     * must not be browsable signed-out on a shared phone (H2).
      */
     fun listSessionsForOwner(ownerUidHash: String?): List<Session> =
         synchronized(LOCK) {
-            val all = readIndex().sortedByDescending { it.updatedAtMs }
-            if (ownerUidHash.isNullOrBlank()) {
-                all
-            } else {
-                val owners = readOwners()
-                all.filter { session ->
+            reconcileTombstonedLocked()
+            val owners = readOwners()
+            readIndex().sortedByDescending { it.updatedAtMs }
+                .filter { session ->
                     val owner = owners[session.id]
-                    owner.isNullOrBlank() || owner == ownerUidHash
+                    owner.isNullOrBlank() ||
+                        (!ownerUidHash.isNullOrBlank() && owner == ownerUidHash)
                 }
-            }
         }
+
+    /**
+     * Finish any half-done delete: a row coexisting with its
+     * tombstone (kill between the tombstone write and the index
+     * write) is removed with its message files, at the ORIGINAL
+     * tombstone stamp — never re-stamped.
+     */
+    private fun reconcileTombstonedLocked() {
+        val tombstones = readTombstones()
+        if (tombstones.isEmpty()) return
+        val sessions = readIndex()
+        val zombies = sessions.filter { it.id in tombstones }
+        if (zombies.isEmpty()) return
+        writeIndex(sessions.filterNot { it.id in tombstones })
+        for (zombie in zombies) {
+            runCatching { messagesFile(zombie.id).delete() }
+            runCatching { legacyMessagesFile(zombie.id).delete() }
+            deleteQuarantineOf(messagesFile(zombie.id).name)
+            deleteQuarantineOf(legacyMessagesFile(zombie.id).name)
+        }
+    }
 
     /** Owning account uid hash for [sessionId], or "" when unowned. */
     fun ownerHash(sessionId: String): String = synchronized(LOCK) {
@@ -153,9 +186,43 @@ class SessionStore(private val dir: File) {
         }
     }
 
+    /** Live row for [sessionId]; null when absent OR tombstoned. */
     fun getSession(sessionId: String): Session? = synchronized(LOCK) {
+        if (readTombstones().containsKey(sessionId)) {
+            reconcileTombstonedLocked()
+            return null
+        }
         readIndex().firstOrNull { it.id == sessionId }
     }
+
+    /**
+     * Garbage-collect tombstones older than [beforeMs] that are not
+     * in [keepIds] (ChatSync passes ids whose delete has not been
+     * acknowledged by the cloud yet), plus their owner stamps when
+     * no live row remains. Returns how many tombstones were pruned.
+     * Retention is the caller's policy (a device offline longer than
+     * the window can resurrect a pruned delete — pass 3 M8/H7).
+     */
+    fun pruneTombstones(beforeMs: Long, keepIds: Set<String> = emptySet()): Int =
+        synchronized(LOCK) {
+            val tombstones = readTombstones().toMutableMap()
+            val pruned = tombstones.entries
+                .filter { (id, stamp) -> stamp in 1 until beforeMs && id !in keepIds }
+                .map { it.key }
+            if (pruned.isEmpty()) return 0
+            pruned.forEach { tombstones.remove(it) }
+            writeJsonAtomic(tombstoneFile, tombstones)
+            val liveIds = readIndex().map { it.id }.toSet()
+            val owners = readOwners().toMutableMap()
+            var ownersChanged = false
+            for (id in pruned) {
+                if (id !in liveIds && owners.remove(id) != null) {
+                    ownersChanged = true
+                }
+            }
+            if (ownersChanged) writeJsonAtomic(ownersFile, owners)
+            pruned.size
+        }
 
     /** Create and persist a session; returns it with its generated id. */
     fun createSession(
@@ -180,18 +247,47 @@ class SessionStore(private val dir: File) {
 
     /**
      * Insert or replace a session row (message file untouched).
-     * This is the explicit-revive path: upserting a tombstoned id
-     * clears its tombstone (ChatSync pulling a cloud copy that is
-     * newer than the delete). Late turn writes never come through
-     * here — they use [appendMessage], which drops tombstoned ids.
+     * A tombstoned id is REFUSED by default (the row is not stored;
+     * check [isDeleted]) so an async create landing after a delete
+     * cannot resurrect the chat (pass 3 M1). Only an explicit
+     * [revive] — ChatSync pulling a cloud copy newer than the
+     * delete — brings it back, and the index is written BEFORE the
+     * tombstone is cleared: a crash in between leaves row+tombstone,
+     * which reads reconcile as deleted and the next sync re-pulls.
      */
-    fun upsertSession(session: Session): Session = synchronized(LOCK) {
-        val sessions = readIndex().toMutableList()
-        clearTombstoneLocked(session.id)
-        val index = sessions.indexOfFirst { it.id == session.id }
-        if (index >= 0) sessions[index] = session else sessions.add(0, session)
-        writeIndex(sessions)
-        session
+    fun upsertSession(session: Session, revive: Boolean = false): Session =
+        synchronized(LOCK) {
+            val tombstoned = readTombstones().containsKey(session.id)
+            if (tombstoned && !revive) return session
+            upsertLocked(session)
+            if (tombstoned) clearTombstoneLocked(session.id)
+            session
+        }
+
+    /**
+     * Apply a pulled cloud snapshot as one locked unit, in an order
+     * a crash cannot turn into a pushable empty history (pass 3 H4):
+     * messages first, then the row at the cloud stamp, tombstone
+     * cleared LAST. Death/IO failure before the last step leaves
+     * the tombstone (or the old row stamp) in place, so the next
+     * sync re-pulls instead of pushing an incomplete local copy.
+     * [session] must already carry the merged message count/stamp.
+     */
+    fun applyPulledSession(session: Session, messages: List<ChatMessage>) {
+        synchronized(LOCK) {
+            require(session.id.isNotBlank()) { "session.id must not be blank" }
+            val normalised = LinkedHashMap<String, ChatMessage>()
+            for (message in messages) {
+                val id = message.id.ifBlank {
+                    "local-" + UUID.randomUUID().toString()
+                }
+                normalised.remove(id)
+                normalised[id] = message.copy(id = id, sessionId = session.id)
+            }
+            writeMessages(session.id, normalised.values.toList())
+            upsertLocked(session.copy(messageCount = normalised.size))
+            clearTombstoneLocked(session.id)
+        }
     }
 
     fun renameSession(sessionId: String, title: String): Session? = synchronized(LOCK) {
@@ -232,13 +328,25 @@ class SessionStore(private val dir: File) {
      */
     fun deleteSession(
         sessionId: String,
-        deletedAtMs: Long = System.currentTimeMillis(),
+        deletedAtMs: Long = 0L,
     ): Boolean = synchronized(LOCK) {
         require(sessionId.isNotBlank()) { "sessionId must not be blank" }
         val sessions = readIndex()
         val existed = sessions.any { it.id == sessionId } ||
             messagesFile(sessionId).isFile || legacyMessagesFile(sessionId).isFile
-        recordTombstoneLocked(sessionId, deletedAtMs)
+        // Stamp rule (pass 3 C1): an explicit stamp wins only when
+        // newer; no stamp + already tombstoned + no live row reuses
+        // the ORIGINAL delete stamp, so launch retries are
+        // idempotent and can never out-stamp a later revive. A live
+        // row being deleted now stamps now.
+        val existingStamp = readTombstones()[sessionId] ?: 0L
+        val stamp = when {
+            deletedAtMs > 0L -> maxOf(existingStamp, deletedAtMs)
+            existingStamp > 0L && sessions.none { it.id == sessionId } ->
+                existingStamp
+            else -> System.currentTimeMillis()
+        }
+        recordTombstoneLocked(sessionId, stamp)
         if (sessions.any { it.id == sessionId }) {
             writeIndex(sessions.filterNot { it.id == sessionId })
         }
@@ -307,15 +415,25 @@ class SessionStore(private val dir: File) {
     }
 
     /**
-     * Replace a session's whole history (import / repair / sync pull).
+     * Replace a session's whole history (import / repair).
      * Messages are normalised to [sessionId] and deduped by id (last
-     * copy wins). A missing row is created so history never sits in
-     * an orphan file no drawer entry points at — unless the id is
-     * tombstoned, in which case the write is dropped (a late repair
-     * must not resurrect a deleted chat; ChatSync revives explicitly
-     * via [upsertSession] before replacing).
+     * copy wins AND takes the last occurrence's position). A missing
+     * row is created so history never sits in an orphan file no
+     * drawer entry points at — unless the id is tombstoned, in
+     * which case the write is dropped (a late repair must not
+     * resurrect a deleted chat; ChatSync revives via
+     * [applyPulledSession]).
+     *
+     * The row's `updatedAtMs` (the sync LWW key) is PRESERVED
+     * unless [updatedAtMs] is passed: a repair must not make a
+     * stale local copy look newest and win over a cloud edit
+     * (pass 3 M2). A brand-new row stamps now.
      */
-    fun replaceMessages(sessionId: String, messages: List<ChatMessage>) {
+    fun replaceMessages(
+        sessionId: String,
+        messages: List<ChatMessage>,
+        updatedAtMs: Long? = null,
+    ) {
         synchronized(LOCK) {
             require(sessionId.isNotBlank()) { "sessionId must not be blank" }
             if (readTombstones().containsKey(sessionId)) return
@@ -324,6 +442,7 @@ class SessionStore(private val dir: File) {
                 val id = message.id.ifBlank {
                     "local-" + UUID.randomUUID().toString()
                 }
+                normalised.remove(id)
                 normalised[id] = message.copy(id = id, sessionId = sessionId)
             }
             val kept = normalised.values.toList()
@@ -334,7 +453,7 @@ class SessionStore(private val dir: File) {
             upsertLocked(
                 (existing ?: Session(id = sessionId, createdAtMs = now)).copy(
                     messageCount = kept.size,
-                    updatedAtMs = now,
+                    updatedAtMs = updatedAtMs ?: existing?.updatedAtMs ?: now,
                     lastMessagePreview = kept.lastOrNull()?.content
                         ?.trim()?.replace(Regex("\\s+"), " ")
                         ?.take(MAX_PREVIEW_CHARS) ?: "",
@@ -343,8 +462,10 @@ class SessionStore(private val dir: File) {
         }
     }
 
-    /** Drop a session's messages but keep the session row. */
-    fun clearMessages(sessionId: String) = replaceMessages(sessionId, emptyList())
+    /** Drop a session's messages but keep the row; stamps as an edit. */
+    fun clearMessages(sessionId: String) = replaceMessages(
+        sessionId, emptyList(), updatedAtMs = System.currentTimeMillis(),
+    )
 
     // ----------------------------------------------------------------- IO
 
@@ -381,7 +502,9 @@ class SessionStore(private val dir: File) {
     }
 
     private fun readIndex(): List<Session> {
-        val root = readJsonArray(indexFile) ?: return emptyList()
+        // Strict: corrupt index restores from .bak or throws (C3).
+        val root = readJsonStrict(indexFile) { parseJsonArray(it) }
+            ?: return emptyList()
         return root.mapNotNull { item ->
             val map = item as? Map<*, *> ?: return@mapNotNull null
             @Suppress("UNCHECKED_CAST")
@@ -398,7 +521,10 @@ class SessionStore(private val dir: File) {
         if (!file.exists() && legacyMessagesFile(sessionId).exists()) {
             file = legacyMessagesFile(sessionId)
         }
-        val root = readJsonArray(file) ?: return emptyList()
+        // Lenient per-chat: backup restore first, else quarantine
+        // and read empty — one chat's torn file cannot wipe others.
+        val root = readJsonLenient(file) { parseJsonArray(it) }
+            ?: return emptyList()
         return root.mapNotNull { item ->
             val map = item as? Map<*, *> ?: return@mapNotNull null
             @Suppress("UNCHECKED_CAST")
@@ -447,13 +573,56 @@ class SessionStore(private val dir: File) {
             if (id.isBlank() || hash.isBlank()) null else id to hash
         }.toMap()
 
-    /** Parsed JSON object; empty when missing/corrupt, throw on IO error. */
-    private fun readJsonObject(file: File): Map<String, Any?> {
-        val text = readFileTextOrNull(file) ?: return emptyMap()
-        val parsed = Json.parseObjectOrNull(text)
-        if (parsed == null) {
-            quarantine(file)
-            return emptyMap()
+    /**
+     * Parsed JSON object for tombstones/owners: empty only when the
+     * file is genuinely absent. Corrupt restores from `.bak` or
+     * throws — never empty (pass 3 C3).
+     */
+    private fun readJsonObject(file: File): Map<String, Any?> =
+        readJsonStrict(file) { Json.parseObjectOrNull(it) } ?: emptyMap()
+
+    private fun parseJsonArray(text: String): List<Any?>? {
+        if (text.isBlank()) return null
+        return Json.parseOrNull(text)?.asArray()?.items?.map { it.toPlain() }
+    }
+
+    /**
+     * Strict read: null when [file] is absent; corrupt content is
+     * restored from the `<name>.bak` last-good copy when that
+     * parses, otherwise the corrupt bytes are quarantined and
+     * [IOException] is thrown so no caller writes back an "empty"
+     * store over every other chat.
+     */
+    private fun <T> readJsonStrict(file: File, parse: (String) -> T?): T? {
+        val text = readFileTextOrNull(file) ?: return null
+        if (text.isNotBlank()) parse(text)?.let { return it }
+        restoreFromBackup(file, parse)?.let { return it }
+        quarantine(file)
+        throw IOException(
+            "Corrupt store file ${file.name} and no good backup; " +
+                "refusing to treat it as empty.",
+        )
+    }
+
+    /** Lenient read (per-chat message files): see [readJsonStrict]. */
+    private fun <T> readJsonLenient(file: File, parse: (String) -> T?): T? {
+        val text = readFileTextOrNull(file) ?: return null
+        if (text.isNotBlank()) parse(text)?.let { return it }
+        restoreFromBackup(file, parse)?.let { return it }
+        quarantine(file)
+        return null
+    }
+
+    /** Restore [file] from its `.bak` when the backup parses. */
+    private fun <T> restoreFromBackup(file: File, parse: (String) -> T?): T? {
+        val backup = File(dir, file.name + BACKUP_SUFFIX)
+        val backupText = runCatching { readFileTextOrNull(backup) }
+            .getOrNull() ?: return null
+        if (backupText.isBlank()) return null
+        val parsed = parse(backupText) ?: return null
+        quarantine(file)
+        runCatching {
+            writeBytesAtomic(file, backupText.toByteArray(Charsets.UTF_8))
         }
         return parsed
     }
@@ -470,35 +639,23 @@ class SessionStore(private val dir: File) {
         return file.readText(Charsets.UTF_8)
     }
 
-    /** Parsed JSON array, or null when missing/corrupt (file moved aside). */
-    private fun readJsonArray(file: File): List<Any?>? {
-        val text = readFileTextOrNull(file) ?: return null
-        if (text.isBlank()) {
-            // Our writes are never blank; a blank file is a torn write.
-            quarantine(file)
-            return null
-        }
-        val parsed = Json.parseOrNull(text)
-        val array = parsed?.asArray()
-        if (array == null) {
-            // Never lose data silently, never crash on it either.
-            quarantine(file)
-            return null
-        }
-        return array.items.map { it.toPlain() }
-    }
-
     /**
-     * Move a corrupt file aside, keeping at most
-     * [MAX_QUARANTINE_FILES] per base name (oldest pruned) so full
-     * transcripts do not accumulate forever. If the rename fails the
-     * corrupt file is deleted after all — re-reading and
+     * Move a corrupt file aside (unique suffix, so two quarantines
+     * in one millisecond cannot collide — pass 3 L3), keeping at
+     * most [MAX_QUARANTINE_FILES] per base name (oldest pruned) so
+     * full transcripts do not accumulate forever. If the rename
+     * fails the corrupt file is deleted after all — re-reading and
      * re-quarantining it on every call is worse.
      */
     private fun quarantine(file: File) {
+        if (!file.exists()) return
         val moved = runCatching {
             file.renameTo(
-                File(dir, "${file.name}.corrupt-${System.currentTimeMillis()}"),
+                File(
+                    dir,
+                    "${file.name}.corrupt-${System.currentTimeMillis()}" +
+                        "-${System.nanoTime()}",
+                ),
             )
         }.getOrDefault(false)
         if (!moved) runCatching { file.delete() }
@@ -512,6 +669,9 @@ class SessionStore(private val dir: File) {
     }
 
     private fun deleteQuarantineOf(baseName: String) {
+        // Quarantined copies AND the .bak of a deleted chat's
+        // messages must not survive the delete.
+        runCatching { File(dir, baseName + BACKUP_SUFFIX).delete() }
         dir.listFiles()
             ?.filter { it.name.startsWith("$baseName.corrupt-") }
             ?.forEach { runCatching { it.delete() } }
@@ -534,8 +694,18 @@ class SessionStore(private val dir: File) {
      * and the caller sees the failure.
      */
     private fun writeJsonAtomic(file: File, value: Any?) {
-        if (!dir.exists()) dir.mkdirs()
         val bytes = Json.stringify(value).toByteArray(Charsets.UTF_8)
+        writeBytesAtomic(file, bytes)
+        // Last-good backup generation (C3). Best-effort: the
+        // primary already landed durably, so a backup failure must
+        // not misreport the write as failed.
+        runCatching {
+            writeBytesAtomic(File(dir, file.name + BACKUP_SUFFIX), bytes)
+        }
+    }
+
+    private fun writeBytesAtomic(file: File, bytes: ByteArray) {
+        if (!dir.exists()) dir.mkdirs()
         val tmp = File(dir, ".${file.name}.tmp-${System.nanoTime()}")
         try {
             FileOutputStream(tmp).use { out ->
@@ -581,18 +751,20 @@ class SessionStore(private val dir: File) {
 
     private fun sessionFromMap(m: Map<String, Any?>): Session? {
         val id = m["id"] as? String ?: return null
-        if (id.isBlank()) return null
+        if (id.isBlank() || id.length > MAX_ID_CHARS) return null
         return Session(
             id = id,
-            title = m.str("title"),
+            title = m.str("title").take(MAX_TITLE_CHARS),
             mode = enumOr(m.str("mode"), AgentMode.CODER),
-            createdAtMs = m.long("createdAtMs"),
-            updatedAtMs = m.long("updatedAtMs"),
-            messageCount = m.long("messageCount").toInt(),
-            projectId = m["projectId"] as? String,
-            previewUrl = m["previewUrl"] as? String,
+            createdAtMs = m.long("createdAtMs").coerceAtLeast(0L),
+            updatedAtMs = m.long("updatedAtMs").coerceAtLeast(0L),
+            messageCount = m.long("messageCount")
+                .coerceIn(0L, MAX_MESSAGES_PER_CHAT.toLong()).toInt(),
+            projectId = (m["projectId"] as? String)?.take(500),
+            previewUrl = (m["previewUrl"] as? String)?.take(2_000),
             isRunning = m["isRunning"] as? Boolean ?: false,
-            lastMessagePreview = m.str("lastMessagePreview"),
+            lastMessagePreview = m.str("lastMessagePreview")
+                .take(MAX_PREVIEW_CHARS),
         )
     }
 
@@ -639,7 +811,7 @@ class SessionStore(private val dir: File) {
             content = m.str("content"),
             createdAtMs = m.long("createdAtMs"),
             model = m.str("model"),
-            toolCalls = (m["toolCalls"] as? List<*>)?.mapNotNull { item ->
+            toolCalls = (m["toolCalls"] as? List<*>)?.take(100)?.mapNotNull { item ->
                 val tc = item as? Map<*, *> ?: return@mapNotNull null
                 @Suppress("UNCHECKED_CAST")
                 val map = tc as Map<String, Any?>
@@ -654,7 +826,7 @@ class SessionStore(private val dir: File) {
                     finishedAtMs = map.long("finishedAtMs"),
                 )
             } ?: emptyList(),
-            attachments = (m["attachments"] as? List<*>)?.mapNotNull { item ->
+            attachments = (m["attachments"] as? List<*>)?.take(20)?.mapNotNull { item ->
                 val a = item as? Map<*, *> ?: return@mapNotNull null
                 @Suppress("UNCHECKED_CAST")
                 val map = a as Map<String, Any?>
@@ -687,6 +859,9 @@ class SessionStore(private val dir: File) {
         private const val TOMBSTONE_FILE = "deleted.json"
         private const val OWNERS_FILE = "owners.json"
         private const val MAX_QUARANTINE_FILES = 3
+        private const val BACKUP_SUFFIX = ".bak"
+        private const val MAX_ID_CHARS = 500
+        private const val MAX_MESSAGES_PER_CHAT = 1_000_000
         private const val STALE_TMP_MS = 60L * 60L * 1000L
         const val MAX_TITLE_CHARS = 80
         const val MAX_PREVIEW_CHARS = 120

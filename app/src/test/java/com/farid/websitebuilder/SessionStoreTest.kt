@@ -53,8 +53,14 @@ class SessionStoreTest {
         assertNull(store().getSession(session.id))
         assertTrue(store().messages(session.id).isEmpty())
         assertTrue(store().listSessions().isEmpty())
-        // Explicit revive (newer cloud copy) is the only way back.
+        // Plain upsert must NOT revive (pass 3 M1); explicit
+        // revive (newer cloud copy) is the only way back.
         store.upsertSession(Session(id = session.id, title = "Shop"))
+        assertTrue(store.isDeleted(session.id))
+        assertNull(store.getSession(session.id))
+        store.upsertSession(
+            Session(id = session.id, title = "Shop"), revive = true,
+        )
         assertFalse(store.isDeleted(session.id))
         store.appendMessage(message("m-4", session.id, "again"))
         assertEquals(1, store.messages(session.id).size)
@@ -171,9 +177,115 @@ class SessionStoreTest {
         assertTrue(mine.id in visible)
         assertTrue(unowned.id in visible)
         assertFalse(theirs.id in visible)
-        // Signed out: everything (drawer decides), nothing deleted.
-        assertEquals(3, store.listSessionsForOwner(null).size)
+        // Signed out: only never-owned chats (pass 3 H2).
+        assertEquals(
+            listOf(unowned.id),
+            store.listSessionsForOwner(null).map { it.id },
+        )
         assertEquals("hash-b", store().ownerHash(theirs.id))
+    }
+
+    @Test
+    fun `corrupt tombstones owners and index restore from backup`() {
+        val dir = File(tmp.root, "chat")
+        val store = SessionStore(dir)
+        val a = store.createSession(title = "A")
+        val b = store.createSession(title = "B")
+        store.stampOwner(a.id, "hash-a")
+        store.deleteSession(b.id, deletedAtMs = 123_456L)
+        // Tear all three strict files; .bak must restore them, so
+        // the next write cannot wipe every tombstone/owner (C3).
+        for (name in listOf("deleted.json", "owners.json", "sessions.json")) {
+            File(dir, name).writeText("{torn")
+        }
+        val reopened = SessionStore(dir)
+        assertEquals(123_456L, reopened.deletedAtMs(b.id))
+        assertEquals("hash-a", reopened.ownerHash(a.id))
+        assertEquals(listOf(a.id), reopened.listSessions().map { it.id })
+        // A later write keeps the restored entries.
+        reopened.recordTombstone("chat-c", 999L)
+        assertEquals(123_456L, SessionStore(dir).deletedAtMs(b.id))
+    }
+
+    @Test
+    fun `corrupt strict file without backup throws instead of empty`() {
+        val dir = File(tmp.root, "chat")
+        dir.mkdirs()
+        File(dir, "deleted.json").writeText("{torn")
+        try {
+            SessionStore(dir).tombstones()
+            fail("corrupt tombstones without backup must throw")
+        } catch (expected: IOException) {
+            // expected: never read as "nothing deleted"
+        }
+    }
+
+    @Test
+    fun `row plus tombstone zombie is hidden and reconciled`() {
+        val store = store()
+        val session = store.createSession(title = "Zombie")
+        store.appendMessage(message("m-1", session.id, "hi"))
+        // Crash mid-delete shape: tombstone written, row remains.
+        store.recordTombstone(session.id, 555L)
+        assertNull(store.getSession(session.id))
+        assertTrue(store.listSessions().isEmpty())
+        assertTrue(store.messages(session.id).isEmpty())
+        assertEquals(555L, store.deletedAtMs(session.id))
+    }
+
+    @Test
+    fun `delete retry never re-stamps the tombstone`() {
+        val store = store()
+        val session = store.createSession(title = "Retry")
+        store.deleteSession(session.id, deletedAtMs = 1_000L)
+        // Launch retry with no stamp, and with a later stamp for a
+        // row that no longer exists via deleteSession default:
+        store.deleteSession(session.id)
+        assertEquals(1_000L, store.deletedAtMs(session.id))
+    }
+
+    @Test
+    fun `replaceMessages preserves stamp and dedupe takes last position`() {
+        val store = store()
+        val session = store.createSession(title = "Order")
+        store.appendMessage(message("m-1", session.id, "one"))
+        val stamp = store.getSession(session.id)!!.updatedAtMs
+        Thread.sleep(5)
+        store.replaceMessages(
+            session.id,
+            listOf(
+                message("m-1", session.id, "one old"),
+                message("m-2", session.id, "two"),
+                message("m-1", session.id, "one new"),
+            ),
+        )
+        assertEquals(stamp, store.getSession(session.id)!!.updatedAtMs)
+        assertEquals(
+            listOf("m-2", "m-1"),
+            store.messages(session.id).map { it.id },
+        )
+        assertEquals("one new", store.messages(session.id)[1].content)
+    }
+
+    @Test
+    fun `applyPulledSession revives atomically and prune GCs tombstones`() {
+        val store = store()
+        val session = store.createSession(title = "Pull")
+        store.deleteSession(session.id, deletedAtMs = 2_000L)
+        store.applyPulledSession(
+            Session(id = session.id, title = "Pull", updatedAtMs = 3_000L),
+            listOf(message("m-9", session.id, "cloud")),
+        )
+        assertFalse(store.isDeleted(session.id))
+        assertEquals(3_000L, store.getSession(session.id)!!.updatedAtMs)
+        assertEquals(1, store.messages(session.id).size)
+        store.deleteSession("old-1", deletedAtMs = 100L)
+        store.stampOwner("old-1", "hash-a")
+        store.deleteSession("kept-1", deletedAtMs = 100L)
+        assertEquals(1, store.pruneTombstones(1_000L, setOf("kept-1")))
+        assertFalse(store.isDeleted("old-1"))
+        assertEquals("", store.ownerHash("old-1"))
+        assertTrue(store.isDeleted("kept-1"))
     }
 
     @Test

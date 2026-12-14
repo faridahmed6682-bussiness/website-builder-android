@@ -209,6 +209,23 @@ class RenderWakePinger(
         }
     }
 
+    /**
+     * Ticker elapsed update as a CAS on the CURRENT state under the
+     * lock (pass-3 L3): copying a state read outside the lock could
+     * republish a stale attempt/flags over a newer Waking value.
+     */
+    private fun publishElapsed(gen: Long, startedAtMs: Long) {
+        synchronized(lock) {
+            if (gen != generation) return
+            val current = _state.value
+            if (current is RenderWakeState.Waking) {
+                _state.value = current.copy(
+                    elapsedMs = nowMs() - startedAtMs,
+                )
+            }
+        }
+    }
+
     private suspend fun runLoop(gen: Long) {
         val startedAtMs = nowMs()
         var apiCode: Int? = null
@@ -221,13 +238,7 @@ class RenderWakePinger(
         val ticker = CoroutineScope(currentCoroutineContext()).launch {
             while (isActive) {
                 delay(1_000L)
-                val current = _state.value
-                if (current is RenderWakeState.Waking) {
-                    publish(
-                        gen,
-                        current.copy(elapsedMs = nowMs() - startedAtMs),
-                    )
-                }
+                publishElapsed(gen, startedAtMs)
             }
         }
         try {

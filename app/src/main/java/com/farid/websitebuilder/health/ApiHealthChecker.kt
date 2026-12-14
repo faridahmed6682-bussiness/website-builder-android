@@ -44,8 +44,10 @@ import okhttp3.Request
  *    `alreadyRunning` instead of double-probing every key/lane;
  *  - known-dead disabled keys are re-probed at most daily, keys inside
  *    a quota/forbidden park window are not re-probed until it lapses,
- *    and manually disabled keys sort behind enabled ones (a manual
- *    `force` check overrides all three).
+ *    and manually disabled keys sort behind enabled ones. A manual
+ *    `force` check overrides all three AND probes dead/disabled keys
+ *    first — they are the point of the manual run, and the run
+ *    deadline must not starve exactly the keys it promises to reach.
  *
  * Side effects on the key pool are deliberately narrow — only definitive
  * signals are fed back, mirroring the Keys screen's manual test:
@@ -311,22 +313,7 @@ class ApiHealthChecker(
                 !deadFresh && !parked
             }
         }
-        val orderedKeys = eligibleKeys.sortedWith(
-            compareBy(
-                { key: MaskedKey ->
-                    // Enabled first, manually disabled next, dead-due last.
-                    when {
-                        !key.disabled -> 0
-                        previous.entry(key.id)?.status ==
-                            HealthStatus.DEAD_401 -> 2
-                        else -> 1
-                    }
-                },
-                { merged[it.id]?.checkedAtMs ?: 0L }, // never/oldest first
-                { it.provider.id },
-                { it.addedAtMs },
-            ),
-        )
+        val orderedKeys = orderHealthKeys(eligibleKeys, previous, force)
         val keysToProbe = if (force) {
             orderedKeys
         } else {
@@ -375,9 +362,20 @@ class ApiHealthChecker(
             throw e
         }
         val completed = !partial && done == total
+        // Keys the per-run cap deferred: probing 40 of 300 planned
+        // keys is not a full sweep, however cleanly it finished.
+        val capDeferredKeys = (eligibleKeys.size - keysToProbe.size)
+            .coerceAtLeast(0)
         // Only a completed full sweep earns fresh checkedAtMs; a
-        // lanes-only or partial run must not mask stale key verdicts.
-        val checkedAtMs = if (completed && includeKeys && includeLanes) {
+        // lanes-only, partial or cap-deferred run must not mask stale
+        // key verdicts (rotation still advances coverage each run).
+        val checkedAtMs = if (healthRunEarnsFreshStamp(
+                completed = completed,
+                includeKeys = includeKeys,
+                includeLanes = includeLanes,
+                capDeferredKeys = capDeferredKeys,
+            )
+        ) {
             runStartedMs
         } else {
             previous.checkedAtMs
@@ -502,6 +500,11 @@ class ApiHealthChecker(
         result: ProbeResult,
         limitExhausted: Boolean = false,
     ) {
+        // Every probe that reached the provider burns quota: count
+        // it against today's budget (keys M7 wiring).
+        if (result.httpStatus != 0) {
+            runCatching { keyPool.recordProbe(key.id) }
+        }
         when (status) {
             HealthStatus.DEAD_401 ->
                 keyPool.recordFailure(key.id, httpCode = 401)
@@ -516,30 +519,25 @@ class ApiHealthChecker(
                 val daily = HealthClassifier.isDailyQuota(
                     result.httpStatus, result.retryAfterSec, result.errorSnippet,
                 )
+                // Strict classifier verdict passed explicitly; the
+                // pool must not re-derive daily-ness from weaker
+                // snippet markers (keys M7).
                 keyPool.recordFailure(
                     key.id,
                     httpCode = 429,
                     retryAfterSec = result.retryAfterSec,
-                    // Forward the snippet ONLY when the stricter health
-                    // classifier already judged this daily. The pool
-                    // re-derives daily-ness with weaker markers (bare
-                    // "daily"/"rpd"); forwarding a per-minute body let
-                    // an incidental word park the key to midnight. The
-                    // tag guarantees the pool reaches the same daily
-                    // verdict the health classifier reached. (Keys slice:
-                    // give recordFailure an explicit daily flag and drop
-                    // the tag.)
-                    errorText = if (daily) {
-                        (result.errorSnippet.orEmpty() +
-                            " daily quota exceeded").trim()
-                    } else {
-                        null
-                    },
+                    errorText = result.errorSnippet,
+                    explicitDaily = daily,
                 )
             }
 
             HealthStatus.FORBIDDEN_403 ->
-                keyPool.recordFailure(key.id, httpCode = 403)
+                // Snippet forwarded so a leaked-key 403 disables
+                // instead of parking 15 min forever (keys M7).
+                keyPool.recordFailure(
+                    key.id, httpCode = 403,
+                    errorText = result.errorSnippet,
+                )
 
             HealthStatus.OK -> {
                 // Revive only a key this system itself found dead; a
@@ -613,3 +611,54 @@ class ApiHealthChecker(
             snapshot.checkedAtMs == 0L || nowMs - snapshot.checkedAtMs > STALE_AFTER_MS
     }
 }
+
+/**
+ * Probe order for eligible keys (pure, unit-tested). Normal runs:
+ * enabled first, manually disabled next, dead-due last, oldest-checked
+ * first inside each band — the cap rotates through live keys first.
+ * A manual [force] run inverts the bands: dead first, disabled next,
+ * enabled last. Force exists to recheck exactly the dead/disabled
+ * keys, and with the cap lifted but the run deadline still applying,
+ * sorting them last let a large pool go partial before reaching one.
+ */
+internal fun orderHealthKeys(
+    keys: List<MaskedKey>,
+    previous: HealthSnapshot,
+    force: Boolean,
+): List<MaskedKey> = keys.sortedWith(
+    compareBy(
+        { key: MaskedKey ->
+            val dead = previous.entry(key.id)?.status ==
+                HealthStatus.DEAD_401
+            if (force) {
+                when {
+                    dead -> 0
+                    key.disabled -> 1
+                    else -> 2
+                }
+            } else {
+                when {
+                    !key.disabled -> 0
+                    dead -> 2
+                    else -> 1
+                }
+            }
+        },
+        { previous.entry(it.id)?.checkedAtMs ?: 0L }, // never/oldest first
+        { it.provider.id },
+        { it.addedAtMs },
+    ),
+)
+
+/**
+ * Whether a finished run may stamp the snapshot fresh (pure,
+ * unit-tested). Only a completed sweep of BOTH sections with no
+ * cap-deferred keys earns it; anything else keeps the previous
+ * `checkedAtMs` so staleness still triggers a sooner recheck.
+ */
+internal fun healthRunEarnsFreshStamp(
+    completed: Boolean,
+    includeKeys: Boolean,
+    includeLanes: Boolean,
+    capDeferredKeys: Int,
+): Boolean = completed && includeKeys && includeLanes && capDeferredKeys == 0

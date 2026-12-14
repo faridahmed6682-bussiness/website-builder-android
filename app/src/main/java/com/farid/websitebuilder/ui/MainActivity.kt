@@ -53,8 +53,8 @@ import com.farid.websitebuilder.net.RenderWake
 import com.farid.websitebuilder.net.RenderWakeState
 import com.farid.websitebuilder.bg.PendingTurnStore
 import com.farid.websitebuilder.browser.BrowserFragment
-import com.farid.websitebuilder.browser.CookieVault
 import com.farid.websitebuilder.chat.ChatSync
+import com.farid.websitebuilder.chat.ChatSyncOutcome
 import com.farid.websitebuilder.chat.ChatWorkspaceStore
 import com.farid.websitebuilder.chat.ProjectFiles
 import com.farid.websitebuilder.chat.SessionStore
@@ -72,6 +72,7 @@ import com.farid.websitebuilder.core.Wiring
 import com.farid.websitebuilder.keys.KeyStore
 import com.google.android.material.tabs.TabLayout
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -83,9 +84,13 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.Locale
 import java.util.UUID
 import kotlin.coroutines.resume
@@ -182,7 +187,19 @@ class MainActivity : AppCompatActivity() {
     /** Chats deleted here: late events / merges must not resurrect
      *  them. Persisted so a kill mid-delete still retries the
      *  ChatSync tombstone + workspace delete on next launch. */
-    private val deletedSessionIds = mutableSetOf<String>()
+    // Concurrent set: read from IO (load/persist/delete) and main.
+    private val deletedSessionIds: MutableSet<String> =
+        Collections.newSetFromMap(ConcurrentHashMap())
+
+    /** Chats whose turn the user stopped/deleted: a confirmation
+     *  dialog for one must deny even if tapped after the stop. */
+    private val confirmationDeniedSessionIds: MutableSet<String> =
+        Collections.newSetFromMap(ConcurrentHashMap())
+
+    /** Open confirmation dialog + its chat, so delete/stop of that
+     *  chat dismisses (denies) it instead of leaving it tappable. */
+    private var activeConfirmationDialog: AlertDialog? = null
+    private var activeConfirmationSessionId: String? = null
 
     /** UI-only empty chats the store does not know yet; sessions-changed
      *  merges keep only these, so a chat deleted elsewhere stays gone. */
@@ -195,13 +212,47 @@ class MainActivity : AppCompatActivity() {
 
     /** In-memory prefs message cache per chat (write-through, debounced). */
     private val messageCache =
-        mutableMapOf<String, MutableList<ChatItem.Message>>()
+        ConcurrentHashMap<String, MutableList<ChatItem.Message>>()
     private var cacheSaveJob: Job? = null
+    private var cacheSaveSessionId: String? = null
 
     /** Last SessionStore list read off the main thread; drawer/panel
      *  providers serve this instead of reading disk per refresh. */
     @Volatile
     private var cachedStoredSessions: List<Session> = emptyList()
+
+    /** Immutable UI-session snapshot for drawer/panel providers,
+     *  which may run off the main thread; never serve the live
+     *  [sessions] list to them (ConcurrentModificationException). */
+    @Volatile
+    private var uiSessionSnapshot: List<Session> = emptyList()
+
+    /** Owner uid hash per stored chat ("" = unowned), refreshed with
+     *  the stored list; drives delete ownership + sign-out pruning. */
+    @Volatile
+    private var ownerHashBySession: Map<String, String> = emptyMap()
+
+    /** Generation guard for stored-session refreshes. */
+    private var refreshGeneration = 0
+
+    /** Bumped on every user chat switch; a late notification-tap
+     *  resolution must not yank the user back. */
+    private var navigationGeneration = 0
+
+    /** Chat whose items the adapter currently shows. */
+    private var displayedSessionId: String = ""
+
+    /** Per-chat status line; never leak chat A's done/error to B. */
+    private val statusBySession = mutableMapOf<String, String>()
+
+    /** Serialises sign-in/sign-out completion on the process scope. */
+    private val authMutex = Mutex()
+
+    /** Uid last seen by onResume (rehost/refresh on change). */
+    private var lastSeenUid: String? = null
+
+    private var browserRehostGeneration = 0
+    private var lastShownTab = -1
 
     /** Project folder path per chat, resolved off the main thread. */
     private val projectPathCache = mutableMapOf<String, String>()
@@ -225,7 +276,28 @@ class MainActivity : AppCompatActivity() {
      * instead of the action running unseen.
      */
     private val confirmationHandler = ToolConfirmationHandler { request ->
+        if (confirmationMutex.isLocked) {
+            // A second destructive tool waits behind the open
+            // dialog; say so instead of timing out unseen silently.
+            runOnUiThread {
+                if (!isDestroyed) {
+                    toast("আরেকটি অনুমতির অপেক্ষা চলছে…")
+                }
+            }
+        }
         confirmationMutex.withLock { confirmToolAction(request) }
+    }
+
+    /** Dismiss (deny) the open confirmation if it belongs to
+     *  [sessionId] — delete/stop of that chat must not leave a
+     *  tappable approval that runs the tool afterwards. */
+    private fun dismissConfirmationFor(sessionId: String) {
+        confirmationDeniedSessionIds.add(sessionId)
+        if (activeConfirmationSessionId == sessionId) {
+            runOnUiThread {
+                runCatching { activeConfirmationDialog?.dismiss() }
+            }
+        }
     }
 
     /** Last observed stored-key count; -1 = not observed yet. */
@@ -269,9 +341,20 @@ class MainActivity : AppCompatActivity() {
      *  turns queued behind another chat's). */
     private val localWorkingChatIds = mutableSetOf<String>()
 
+    /** When each local-working chat was sent (stuck-state watchdog). */
+    private val localWorkingSinceMs = mutableMapOf<String, Long>()
+
+    /** Last send that never reached the service, per chat: a re-send
+     *  of the same text must not duplicate the user bubble. */
+    private val failedSendTextBySession = mutableMapOf<String, String>()
+
     // লাইভ কল অবস্থা। কল UI: উপরের বারে শুধু 📞 আইকন (btnCallTop);
     // ট্যাপে ফুল-স্ক্রিন CallPanel খোলে, বড় পিন-প্যানেল ডিফল্টে লুকানো।
     private var callPanel: CallPanel? = null
+
+    /** Deleted chat a stopping call is still bound to, until the
+     *  service reports ended (then App.activeCallSessionId clears). */
+    private var tombstonedCallSessionId: String? = null
     private var callActive = false
     private var callMuted = false
     private var callStartedAtMs = 0L
@@ -305,6 +388,14 @@ class MainActivity : AppCompatActivity() {
     private val eventReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             intent ?: return
+            // No UI mutation while stopped, any branch: one reload
+            // on resume instead (agent events already did this).
+            if (intent.action != ACTION_AGENT_EVENT &&
+                !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            ) {
+                eventsMissedWhileStopped = true
+                return
+            }
             when (intent.action) {
                 ACTION_AGENT_EVENT -> onAgentEvent(intent)
                 ACTION_SESSIONS_CHANGED -> onSessionsChanged(intent)
@@ -361,12 +452,14 @@ class MainActivity : AppCompatActivity() {
         if (savedInstanceState != null) {
             restoreInstanceState(savedInstanceState)
         } else {
-            currentTab = when (Prefs.get(this).lastTab) {
-                Prefs.TAB_PREVIEW -> TAB_PREVIEW
-                Prefs.TAB_ARTIFACTS -> TAB_FILES
-                Prefs.TAB_BROWSER -> TAB_BROWSER
-                else -> TAB_CHAT
-            }
+            currentTab = prefs.getInt(KEY_LAST_TAB, -1)
+                .takeIf { it in TAB_CHAT..TAB_CONNECTORS }
+                ?: when (Prefs.get(this).lastTab) {
+                    Prefs.TAB_PREVIEW -> TAB_PREVIEW
+                    Prefs.TAB_ARTIFACTS -> TAB_FILES
+                    Prefs.TAB_BROWSER -> TAB_BROWSER
+                    else -> TAB_CHAT
+                }
         }
         setupChat()
         setupDrawer()
@@ -427,12 +520,14 @@ class MainActivity : AppCompatActivity() {
         )
         val steps = JSONArray()
         if (::chatAdapter.isInitialized) {
-            chatAdapter.toolSteps().forEach { step ->
+            // Capped: unbounded steps with full details risk
+            // TransactionTooLargeException on save.
+            chatAdapter.toolSteps().takeLast(30).forEach { step ->
                 steps.put(
                     JSONObject()
                         .put("id", step.id)
-                        .put("title", step.title)
-                        .put("detail", step.detail)
+                        .put("title", step.title.take(200))
+                        .put("detail", step.detail.take(500))
                         .put("status", step.status.name)
                 )
             }
@@ -494,23 +589,52 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun persistDrafts() {
-        val obj = JSONObject()
-        composerDrafts.forEach { (id, text) -> obj.put(id, text) }
-        prefs.edit().putString(KEY_DRAFTS, obj.toString()).apply()
+    // Serialise + write off the main thread (whole-map JSON per
+    // keystroke-debounce/send is ANR bait on the A07); a single
+    // thread keeps writes in order. commit=true (delete path) stays
+    // synchronous: durability there beats smoothness.
+    private fun persistDrafts(commit: Boolean = false) {
+        val snapshot = composerDrafts.toMap()
+        val write = {
+            val obj = JSONObject()
+            snapshot.forEach { (id, text) -> obj.put(id, text) }
+            val editor = prefs.edit().putString(KEY_DRAFTS, obj.toString())
+            if (commit) editor.commit() else editor.apply()
+            Unit
+        }
+        if (commit) write() else persistScope.launch { write() }
     }
 
-    private fun persistModes() {
-        val obj = JSONObject()
-        modeBySession.forEach { (id, mode) -> obj.put(id, mode) }
-        prefs.edit().putString(KEY_MODES, obj.toString()).apply()
+    private fun persistModes(commit: Boolean = false) {
+        val snapshot = modeBySession.toMap()
+        val write = {
+            val obj = JSONObject()
+            snapshot.forEach { (id, mode) -> obj.put(id, mode) }
+            val editor = prefs.edit().putString(KEY_MODES, obj.toString())
+            if (commit) editor.commit() else editor.apply()
+            Unit
+        }
+        if (commit) write() else persistScope.launch { write() }
     }
 
-    private fun persistSessionSets() {
-        prefs.edit()
-            .putStringSet(KEY_DELETED, deletedSessionIds.toSet())
-            .putStringSet(KEY_UI_ONLY, uiOnlySessionIds.toSet())
-            .apply()
+    private fun persistSessionSets(commit: Boolean = false) {
+        // Cap the deleted set: it only holds unfinished deletes now,
+        // but a pathological run must not grow prefs without bound.
+        while (deletedSessionIds.size > MAX_DELETED_IDS) {
+            deletedSessionIds.firstOrNull()?.let {
+                deletedSessionIds.remove(it)
+            } ?: break
+        }
+        val deleted = deletedSessionIds.toSet()
+        val uiOnly = uiOnlySessionIds.toSet()
+        val write = {
+            val editor = prefs.edit()
+                .putStringSet(KEY_DELETED, deleted)
+                .putStringSet(KEY_UI_ONLY, uiOnly)
+            if (commit) editor.commit() else editor.apply()
+            Unit
+        }
+        if (commit) write() else persistScope.launch { write() }
     }
 
     private fun setupStartupServices() {
@@ -568,9 +692,9 @@ class MainActivity : AppCompatActivity() {
                 com.farid.websitebuilder.health.HealthStore(this).load()
             }
             HealthScheduler.schedule(this)
-            NotificationPermission.maybeRequestOnce(
-                this, notificationPermissionLauncher,
-            )
+            // No cold notification-permission ask at startup: it is
+            // asked in context at the first background send / live
+            // call, and from the settings dialog row.
         }
     }
 
@@ -592,12 +716,23 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Auth may have completed while this instance was stopped /
+        // a previous instance was destroyed: re-key the browser and
+        // re-filter the drawer for the account now signed in.
+        val uid = currentUid()
+        if (lastSeenUid != null && lastSeenUid != uid) {
+            rehostBrowserIfUidChanged()
+            refreshStoredSessionsAsync()
+        }
+        lastSeenUid = uid
         if (eventsMissedWhileStopped) {
             eventsMissedWhileStopped = false
             refreshStoredSessionsAsync()
             if (currentSessionId.isNotBlank()) {
-                loadMessagesAsync(currentSessionId)
+                loadMessagesAsync(currentSessionId, scrollToBottom = false)
             }
+            previewFragment?.refresh()
+            refreshFilesFragment()
         }
         // Avatar/name may have changed elsewhere (panel, settings).
         if (::avatarHeader.isInitialized) refreshAvatars()
@@ -673,11 +808,17 @@ class MainActivity : AppCompatActivity() {
             if (currentSessionId in localWorkingChatIds ||
                 runningChatId == currentSessionId
             ) {
-                // Never lose the tapped answer: park it in the
-                // composer/draft so it can be sent when free.
-                etComposer.setText(option)
-                etComposer.setSelection(option.length)
-                composerDrafts[currentSessionId] = option
+                // Never lose the tapped answer — and never destroy
+                // unsent typed text to park it: append below it.
+                val existing = etComposer.text.toString()
+                val parked = when {
+                    existing.isBlank() -> option
+                    existing.trim() == option -> existing
+                    else -> existing.trimEnd() + "\n" + option
+                }
+                etComposer.setText(parked)
+                etComposer.setSelection(parked.length)
+                composerDrafts[currentSessionId] = parked
                 persistDrafts()
                 toast("আগের কাজটি শেষ হলে পাঠান — উত্তরটি লেখার ঘরে রাখা আছে।")
             } else {
@@ -820,6 +961,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun appendItem(item: ChatItem, persist: Boolean = true) {
+        displayedSessionId = currentSessionId
         val wasNearBottom = run {
             val lm = rvChat.layoutManager as? LinearLayoutManager
             val lastVisible = lm?.findLastVisibleItemPosition() ?: -1
@@ -876,13 +1018,19 @@ class MainActivity : AppCompatActivity() {
         val baseText = text.ifEmpty { "এই সংযুক্ত ফাইলটা দেখুন।" }
         val displayText = baseText + attachmentDisplayNote
         val promptText = baseText + attachmentPromptNote
-        appendItem(
-            ChatItem.Message(
-                id = UUID.randomUUID().toString(),
-                role = ChatItem.Role.USER,
-                text = displayText,
+        // Re-send of a send that never reached the service: its
+        // bubble is already in history — do not duplicate it.
+        if (failedSendTextBySession[currentSessionId] == displayText) {
+            failedSendTextBySession.remove(currentSessionId)
+        } else {
+            appendItem(
+                ChatItem.Message(
+                    id = UUID.randomUUID().toString(),
+                    role = ChatItem.Role.USER,
+                    text = displayText,
+                )
             )
-        )
+        }
         // প্রথম বার্তা দিয়ে সেশনের নাম হয়।
         sessions.firstOrNull { it.id == currentSessionId }?.let { session ->
             if (session.title == DEFAULT_SESSION_TITLE) {
@@ -894,17 +1042,29 @@ class MainActivity : AppCompatActivity() {
             tvTitle.text = session.title
         }
         localWorkingChatIds.add(currentSessionId)
+        localWorkingSinceMs[currentSessionId] =
+            System.currentTimeMillis()
+        confirmationDeniedSessionIds.remove(currentSessionId)
         refreshWorkingUi()
+        watchLocalWorking(currentSessionId)
+        // In-context notification ask: first background job, when
+        // done/failed alerts actually matter to the user.
+        NotificationPermission.maybeRequestOnce(
+            this, notificationPermissionLauncher,
+        )
         // AgentWorkService শুধু job_id/chat_id নেয়, payload নেয় না — তাই
         // লেখাটা আগে core/App-এর ব্রিজে জমা রাখি (broadcast-এর delivery
         // সার্ভিস শুরুর সঙ্গে race করতে পারে, সরাসরি stash পারে না)।
-        App.stashPendingTurn(currentSessionId, promptText, currentMode)
+        // One send id for stash + broadcast twin: exact dedupe.
+        val sendId = UUID.randomUUID().toString()
+        App.stashPendingTurn(currentSessionId, promptText, currentMode, sendId)
         sendBroadcast(
             Intent(ACTION_SEND_MESSAGE)
                 .setPackage(packageName)
                 .putExtra(EXTRA_SESSION_ID, currentSessionId)
                 .putExtra(EXTRA_TEXT, promptText)
                 .putExtra(EXTRA_MODE, currentMode)
+                .putExtra(App.EXTRA_SEND_ID, sendId)
         )
         val sent = startAgentService(
             Intent(ACTION_AGENT_START)
@@ -917,11 +1077,24 @@ class MainActivity : AppCompatActivity() {
         )
         if (!sent) {
             // The persisted pending turn must not run later behind
-            // the user's back (they were told to re-send). The
-            // in-memory stash in App has no clear API; a re-send
-            // overwrites it, and the persisted copy is cleared here.
-            PendingTurnStore.clear(this, currentSessionId)
+            // the user's back (they were told to re-send). Cleared
+            // off-main and only if still this text, so a fast
+            // re-send's turn survives. The in-memory stash is
+            // cleared too, so an edited re-send cannot run the
+            // old text first.
+            App.clearPendingTurn(currentSessionId, promptText, sendId)
+            val failedSession = currentSessionId
+            failedSendTextBySession[failedSession] = displayText
+            val appContext = applicationContext
+            appScope.launch {
+                runCatching {
+                    PendingTurnStore.clearIfMatches(
+                        appContext, failedSession, promptText,
+                    )
+                }
+            }
             localWorkingChatIds.remove(currentSessionId)
+            localWorkingSinceMs.remove(currentSessionId)
             refreshWorkingUi()
             appendItem(
                 ChatItem.Message(
@@ -934,6 +1107,40 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Stuck-state watchdog: promotion refusal / queue-full deferral /
+     * interrupted jobs emit no done/error and an idle state with no
+     * chat id, which used to leave the chat on Stop forever. If the
+     * service is fully idle and this chat is still marked working
+     * well after sending, the job is not coming — clear it. While
+     * another chat runs, a queued turn is legitimate: keep waiting.
+     */
+    private fun watchLocalWorking(sessionId: String) {
+        lifecycleScope.launch {
+            while (sessionId in localWorkingChatIds &&
+                runningChatId != sessionId
+            ) {
+                delay(12_000)
+                if (sessionId !in localWorkingChatIds ||
+                    runningChatId == sessionId || isDestroyed
+                ) {
+                    break
+                }
+                if (!AgentWorkService.state.value.running) {
+                    localWorkingChatIds.remove(sessionId)
+                    localWorkingSinceMs.remove(sessionId)
+                    statusBySession[sessionId] =
+                        "কাজটি শুরু হয়নি — আবার পাঠান।"
+                    refreshWorkingUi()
+                    if (sessionId == currentSessionId) {
+                        toast("কাজটি শুরু হয়নি — আবার পাঠান।")
+                    }
+                    break
+                }
+            }
+        }
+    }
+
     private fun onAgentEvent(intent: Intent) {
         val sessionId = intent.getStringExtra(EXTRA_SESSION_ID)
         if (!sessionId.isNullOrBlank() && sessionId in deletedSessionIds) {
@@ -943,7 +1150,10 @@ class MainActivity : AppCompatActivity() {
             // No UI mutation / toasts off-screen; reload on resume.
             eventsMissedWhileStopped = true
             if (intent.getStringExtra(EXTRA_TYPE) in setOf("done", "error")) {
-                sessionId?.let { localWorkingChatIds.remove(it) }
+                sessionId?.let {
+                    localWorkingChatIds.remove(it)
+                    localWorkingSinceMs.remove(it)
+                }
             }
             return
         }
@@ -953,6 +1163,7 @@ class MainActivity : AppCompatActivity() {
             when (intent.getStringExtra(EXTRA_TYPE)) {
                 "done", "error" -> {
                     localWorkingChatIds.remove(sessionId)
+                    localWorkingSinceMs.remove(sessionId)
                     refreshWorkingUi()
                 }
                 else -> {
@@ -1015,6 +1226,8 @@ class MainActivity : AppCompatActivity() {
             }
             "error" -> {
                 localWorkingChatIds.remove(currentSessionId)
+                localWorkingSinceMs.remove(currentSessionId)
+                statusBySession[currentSessionId] = "সমস্যা হয়েছে"
                 refreshWorkingUi()
                 appendItem(
                     ChatItem.Message(
@@ -1032,15 +1245,19 @@ class MainActivity : AppCompatActivity() {
             }
             "done" -> {
                 localWorkingChatIds.remove(currentSessionId)
+                localWorkingSinceMs.remove(currentSessionId)
+                statusBySession[currentSessionId] =
+                    getString(R.string.agent_done)
                 refreshWorkingUi()
-                tvStatus.text = getString(R.string.agent_done)
                 previewFragment?.refresh()
                 refreshFilesFragment()
             }
             "status" -> {
-                tvStatus.text = intent.getStringExtra(EXTRA_TEXT)
+                val status = intent.getStringExtra(EXTRA_TEXT)
                     ?: intent.getStringExtra(EXTRA_STATUS)
                     ?: getString(R.string.agent_working)
+                statusBySession[currentSessionId] = status
+                tvStatus.text = status
             }
             else -> {
                 // Unknown event types are ignored, never persisted as
@@ -1057,28 +1274,40 @@ class MainActivity : AppCompatActivity() {
      * running is a passive label and Send stays usable (queueing).
      */
     private fun refreshWorkingUi(serviceStatus: String? = null) {
-        val currentRunning = runningChatId == currentSessionId ||
+        // Running vs merely queued are different states: Stop is
+        // only for the chat the service is actually running. A
+        // queued chat shows its queue state; tapping cancels the
+        // queued turn locally WITHOUT a service STOP (the service
+        // STOP is global and would kill the running chat + queue).
+        val currentRunning = runningChatId == currentSessionId
+        val currentQueued = !currentRunning &&
             currentSessionId in localWorkingChatIds
         val otherRunning = (runningChatId != null &&
             runningChatId != currentSessionId) ||
             localWorkingChatIds.any { it != currentSessionId }
-        agentWorking = currentRunning
+        // Composer button acts as Stop/cancel for running AND
+        // queued; the click handler distinguishes them.
+        agentWorking = currentRunning || currentQueued
         if (::avatarHeader.isInitialized) {
-            avatarHeader.isWorking = currentRunning || otherRunning
+            avatarHeader.isWorking =
+                currentRunning || currentQueued || otherRunning
         }
         if (::btnSend.isInitialized) {
-            btnSend.text = getString(
-                if (currentRunning) R.string.stop else R.string.send,
-            )
+            btnSend.text = when {
+                currentRunning -> getString(R.string.stop)
+                currentQueued -> "সারিতে আছে"
+                else -> getString(R.string.send)
+            }
             btnSend.contentDescription = btnSend.text
         }
         if (::tvStatus.isInitialized) {
             tvStatus.text = when {
                 currentRunning -> serviceStatus?.takeIf { it.isNotBlank() }
                     ?: getString(R.string.agent_working)
+                currentQueued -> "সারিতে আছে — আগের কাজ শেষ হলে চলবে"
                 otherRunning -> "অন্য চ্যাটে কাজ চলছে"
                 serviceStatus != null -> serviceStatus
-                else -> tvStatus.text
+                else -> statusBySession[currentSessionId] ?: "প্রস্তুত"
             }
         }
     }
@@ -1092,9 +1321,7 @@ class MainActivity : AppCompatActivity() {
         }
         // Rich side menu replaces the panel's old children (the old
         // btnNewChat/rvSessions list is gone after this, so nothing
-        // wires or notifies a detached adapter any more). WhatsApp
-        // hook stays null: no integration exists yet, so the row
-        // explains that honestly.
+        // wires or notifies a detached adapter any more).
         sideMenu = SideMenu.installInto(
             findViewById(R.id.drawerPanel),
             SideMenuCallbacks(
@@ -1108,25 +1335,23 @@ class MainActivity : AppCompatActivity() {
                     tabLayout.getTabAt(TAB_CHAT)?.select()
                 },
                 onNewChat = { space -> newSession(space) },
+                // WhatsApp row routes to the Connectors tab, where
+                // the working wa.me stopgap lives — not a dead end.
+                onWhatsApp = {
+                    drawer.closeDrawer(Gravity.START)
+                    tabLayout.getTabAt(TAB_CONNECTORS)?.select()
+                    toast(
+                        "WhatsApp-এর সরাসরি চ্যানেল এখনো নেই — " +
+                            "কানেক্টর ট্যাবে WhatsApp কার্ড থেকে পাঠানো যাবে।"
+                    )
+                },
                 onSettings = {
                     drawer.closeDrawer(Gravity.START)
                     showSettingsDialog()
                 },
                 onDeleteChat = { session -> deleteSession(session.id) },
             ),
-            sessionsProvider = {
-                // Store rows first (projectId/preview/running), then
-                // UI-only empty chats the store does not know yet.
-                val stored = cachedStoredSessions
-                val uiOnly = sessions.map { ui ->
-                    Session(
-                        id = ui.id,
-                        title = ui.title,
-                        updatedAtMs = ui.updatedAt,
-                    )
-                }
-                (stored + uiOnly).distinctBy { it.id }
-            },
+            sessionsProvider = { providerSessions() },
             currentSessionIdProvider = { currentSessionId },
         )
     }
@@ -1139,8 +1364,20 @@ class MainActivity : AppCompatActivity() {
         sideMenu?.refresh()
     }
 
+    /**
+     * Drawer/panel rows from immutable snapshots only (providers may
+     * run on IO): owner-filtered store rows first, then UI chats the
+     * store does not know yet; deleted ids never served, so an
+     * in-flight refresh cannot resurrect a deleted chat in a list.
+     */
+    private fun providerSessions(): List<Session> =
+        (cachedStoredSessions + uiSessionSnapshot)
+            .filter { it.id !in deletedSessionIds }
+            .distinctBy { it.id }
+
     /** Make sure a SessionStore chat exists in the UI session list. */
     private fun ensureUiSession(session: Session) {
+        if (session.id in deletedSessionIds) return
         uiOnlySessionIds.remove(session.id)
         if (sessions.none { it.id == session.id }) {
             sessions.add(
@@ -1170,6 +1407,7 @@ class MainActivity : AppCompatActivity() {
             "ফ্রি মডেল লেন",
             "API স্বাস্থ্য পরীক্ষা",
             "থিম (লাইট / ডার্ক)",
+            "নোটিফিকেশন অনুমতি",
             "অ্যাপ সেটিংস (ফোনের)",
         )
         trackDialog(AlertDialog.Builder(this)
@@ -1186,7 +1424,16 @@ class MainActivity : AppCompatActivity() {
                         HealthUi.showDialog(supportFragmentManager)
                     }.onFailure { toast("স্বাস্থ্য পরীক্ষা খোলা যায়নি") }
                     7 -> showThemeDialog()
-                    8 -> runCatching {
+                    8 -> {
+                        val shown = NotificationPermission
+                            .requestForSettings(
+                                this, notificationPermissionLauncher,
+                            )
+                        if (!shown) {
+                            toast("নোটিফিকেশন অনুমতি ইতিমধ্যে চালু আছে।")
+                        }
+                    }
+                    9 -> runCatching {
                         startActivity(
                             Intent(
                                 Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -1254,6 +1501,13 @@ class MainActivity : AppCompatActivity() {
     private suspend fun confirmToolAction(
         request: ToolConfirmationRequest,
     ): Boolean {
+        // Bound to its chat: a deleted/stopped chat's tool never
+        // gets a dialog, however long it queued behind another.
+        if (request.sessionId in deletedSessionIds ||
+            request.sessionId in confirmationDeniedSessionIds
+        ) {
+            return false
+        }
         if (isFinishing || isDestroyed ||
             !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         ) {
@@ -1263,13 +1517,24 @@ class MainActivity : AppCompatActivity() {
             // Re-check on the main thread: the activity may have
             // left the foreground while this was queued.
             if (isFinishing || isDestroyed ||
-                !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                request.sessionId in deletedSessionIds ||
+                request.sessionId in confirmationDeniedSessionIds
             ) {
                 return@withContext false
             }
             suspendCancellableCoroutine { cont ->
+                val chatTitle = sessions
+                    .firstOrNull { it.id == request.sessionId }?.title
+                    ?: cachedStoredSessions
+                        .firstOrNull { it.id == request.sessionId }?.title
+                    ?: "অন্য চ্যাট"
                 val message = buildString {
-                    append("সহকারী এই কাজটি করতে চায়:")
+                    append("চ্যাট: ")
+                    append(chatTitle)
+                    append("\nটুল: ")
+                    append(request.toolName)
+                    append("\n\nসহকারী এই কাজটি করতে চায়:")
                     append("\n\n")
                     append(request.summary)
                     if (request.detail.isNotBlank() &&
@@ -1287,7 +1552,14 @@ class MainActivity : AppCompatActivity() {
                     .setTitle("অনুমতি দরকার")
                     .setMessage(message)
                     .setPositiveButton("হ্যাঁ, চালান") { _, _ ->
-                        if (cont.isActive) cont.resume(true)
+                        // Re-check at approval time, not just show
+                        // time: delete/stop while the dialog was up
+                        // denies, even if the tap lands first.
+                        val allowed =
+                            request.sessionId !in deletedSessionIds &&
+                                request.sessionId !in
+                                confirmationDeniedSessionIds
+                        if (cont.isActive) cont.resume(allowed)
                     }
                     .setNegativeButton("না, চালাবেন না") { _, _ ->
                         if (cont.isActive) cont.resume(false)
@@ -1298,9 +1570,15 @@ class MainActivity : AppCompatActivity() {
                     .create()
                 dialog.setOnDismissListener {
                     openDialogs.remove(dialog)
+                    if (activeConfirmationDialog === dialog) {
+                        activeConfirmationDialog = null
+                        activeConfirmationSessionId = null
+                    }
                     if (cont.isActive) cont.resume(false)
                 }
                 openDialogs.add(dialog)
+                activeConfirmationDialog = dialog
+                activeConfirmationSessionId = request.sessionId
                 cont.invokeOnCancellation {
                     // Engine timeout / turn stopped: close the card
                     // so it cannot be approved after the fact.
@@ -1308,6 +1586,10 @@ class MainActivity : AppCompatActivity() {
                 }
                 runCatching { dialog.show() }.onFailure {
                     openDialogs.remove(dialog)
+                    if (activeConfirmationDialog === dialog) {
+                        activeConfirmationDialog = null
+                        activeConfirmationSessionId = null
+                    }
                     if (cont.isActive) cont.resume(false)
                 }
             }
@@ -1354,7 +1636,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle("থিম")
             .setSingleChoiceItems(labels, modes.indexOf(current)) { dialog, which ->
                 getSharedPreferences(THEME_PREFS, Context.MODE_PRIVATE)
-                    .edit().putInt(KEY_THEME_MODE, modes[which]).apply()
+                    .edit().putInt(KEY_THEME_MODE, modes[which]).commit()
                 dialog.dismiss()
                 // Recreates the activity if the effective mode flips;
                 // onConfigurationChanged covers the uiMode configChange.
@@ -1386,19 +1668,7 @@ class MainActivity : AppCompatActivity() {
             WorkingPanelHooks(
                 onEditAvatarClick = { avatarPicker.showDialog() },
                 onIdentityChanged = { refreshAvatars() },
-                sessionsProvider = {
-                    // Same merge as the side menu, so UI-only empty
-                    // chats also appear in the panel's History tab.
-                    val stored = cachedStoredSessions
-                    val uiOnly = sessions.map { ui ->
-                        Session(
-                            id = ui.id,
-                            title = ui.title,
-                            updatedAtMs = ui.updatedAt,
-                        )
-                    }
-                    (stored + uiOnly).distinctBy { it.id }
-                },
+                sessionsProvider = { providerSessions() },
                 onSignInClick = { startSignIn() },
                 onSignOutClick = { startSignOut() },
                 currentSessionId = { currentSessionId },
@@ -1463,9 +1733,13 @@ class MainActivity : AppCompatActivity() {
         val auth = WorkingPanel.auth(this)
         val appContext = applicationContext
         appScope.launch {
+            // Serialised with sign-out: overlapping auth operations
+            // on the parallel IO scope used to clear/set account
+            // state in either order.
+            authMutex.withLock {
             auth.handleSignInResult(data).fold(
                 onSuccess = { user ->
-                    val prefs = Prefs.get(this@MainActivity)
+                    val prefs = Prefs.get(appContext)
                     prefs.accountEmail = user.email.orEmpty()
                     prefs.accountDisplayName = user.displayName.orEmpty()
                     // Hand the Firebase ID token to the site so this
@@ -1473,15 +1747,17 @@ class MainActivity : AppCompatActivity() {
                     // Best-effort: Firebase sign-in already succeeded,
                     // a site/network failure must not undo it.
                     val paired = try {
-                        val token = auth.idToken()
-                        if (token == null) false
-                        else SiteClient(this@MainActivity).signIn(token)
-                            .pairingStored
+                        // AuthManager handoff: expectedUid check +
+                        // forced-refresh retry on a 401 (auth M2).
+                        auth.signInToSite()?.pairingStored ?: false
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
                         false
                     }
+                    // Drop any debounced sync scheduled under a
+                    // previous account before pulling this one's.
+                    runCatching { ChatSync(appContext).cancelPending() }
                     // Fresh sign-in: pull this account's cloud chats
                     // now, not only at next process start; register
                     // the push token under the new account; re-key
@@ -1491,15 +1767,25 @@ class MainActivity : AppCompatActivity() {
                     }
                     PushTokenRegistrar.registerCurrentToken(appContext)
                     withContext(Dispatchers.Main) {
-                        if (isFinishing || isDestroyed) return@withContext
+                        if (isFinishing || isDestroyed) {
+                            // onResume re-checks uid and rehosts /
+                            // re-filters then; nothing is lost.
+                            return@withContext
+                        }
                         toast(
                             if (paired) "সাইন ইন হয়েছে ✓"
                             else "সাইন ইন হয়েছে — সাইটের সঙ্গে যুক্ত করা যায়নি, " +
                                 "ইন্টারনেট দেখে আবার চেষ্টা করুন।"
                         )
+                        // Account-scoping notice (quarantined/restored
+                        // keys) must reach the user, not only KeysUi.
+                        auth.scopeNoticeBn.value
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { toast(it) }
+                        lastSeenUid = currentUid()
                         rehostBrowserIfUidChanged()
                         refreshStoredSessionsAsync()
-                        workingPanel?.refresh()
+                        refreshPanelAfterAuthChange()
                         sideMenu?.refresh()
                     }
                 },
@@ -1514,37 +1800,113 @@ class MainActivity : AppCompatActivity() {
                     }
                 },
             )
+            }
         }
     }
 
-    /** Identity-tab sign-out: push device doc, cookie jar, Firebase,
-     *  site pairing, saved account. Process scope so activity death
+    /**
+     * The panel captures cookieVaultUid at open time; after an
+     * account change its vault status would read the old uid.
+     * Recreate it (same identity tab) so hooks rebind fresh.
+     */
+    private fun refreshPanelAfterAuthChange() {
+        if (workingPanel?.isShowing == true) {
+            workingPanel?.dismiss()
+            workingPanel = null
+            showWorkingPanel(WorkingTab.IDENTITY)
+        }
+    }
+
+    /** Identity-tab sign-out: flush sync, push device doc, cookie
+     *  jar + WebView storage, Firebase, cancel pending sync, site
+     *  pairing, saved account. Process scope so activity death
      *  cannot leave account state half-cleared. */
     private fun startSignOut() {
         val appContext = applicationContext
         val uid = currentUid().takeIf { it != "local" }
+        // Chats owned by the outgoing account: only their drafts /
+        // caches are cleared; local unowned chats keep theirs.
+        val outgoingHash = runCatching {
+            ChatSync(appContext).currentOwnerHash()
+        }.getOrNull()
+        var ownedIds = if (outgoingHash.isNullOrBlank()) {
+            emptySet()
+        } else {
+            ownerHashBySession
+                .filterValues { it == outgoingHash }.keys.toSet()
+        }
+        val fragmentAtSignOut = browserFragment
         appScope.launch {
+            authMutex.withLock {
+            // Owner cache may not have refreshed yet this process:
+            // resolve owned ids from the store before sign-out.
+            if (ownedIds.isEmpty() && !outgoingHash.isNullOrBlank()) {
+                ownedIds = runCatching {
+                    val store = SessionStore(appContext)
+                    store.listSessions()
+                        .filter { store.ownerHash(it.id) == outgoingHash }
+                        .map { it.id }.toSet()
+                }.getOrDefault(emptySet())
+            }
+            // Flush debounced pushes while the uid is still valid,
+            // bounded so a dead network cannot hang sign-out.
+            runCatching {
+                withTimeoutOrNull(10_000) {
+                    ChatSync(appContext).flushAll()
+                }
+            }
             // Before Firebase sign-out, while rules still see the user.
             PushTokenRegistrar.unregisterCurrentDevice(appContext, uid)
-            // Runtime cookie jar out; encrypted vault stays for the
+            // Sequenced browser clear (browser H1/H2), awaited BEFORE
+            // Firebase sign-out/rehost: harvest into the outgoing
+            // uid's vault, wipe persistent WebView storage, clear the
+            // runtime jar (confirmed). Idempotent — the rehost below
+            // re-preparing is a no-op. Encrypted vault stays for the
             // same uid's next sign-in.
-            if (uid != null) {
-                runCatching { CookieVault(appContext, uid).clearRuntimeJar() }
+            if (fragmentAtSignOut != null) {
+                runCatching { fragmentAtSignOut.prepareForAccountSwitch() }
+            } else {
+                runCatching {
+                    BrowserFragment.clearProfileStorageAndJar(appContext)
+                }
             }
             WorkingPanel.auth(appContext).signOut()
+            // Nothing scheduled under the old account may fire now
+            // or under the next account (epoch bump).
+            runCatching { ChatSync(appContext).cancelPending() }
             runCatching { SiteClient(appContext).clearPairing() }
             val prefs = Prefs.get(appContext)
             prefs.clearAccount()
             prefs.unsentDraft = ""
+            // Outgoing account's message-cache copies leave prefs;
+            // SessionStore rows stay for its next sign-in.
+            if (ownedIds.isNotEmpty()) {
+                val editor = this@MainActivity.prefs.edit()
+                ownedIds.forEach { editor.remove(messagesKey(it)) }
+                editor.apply()
+            }
             withContext(Dispatchers.Main) {
-                composerDrafts.clear()
+                ownedIds.forEach { id ->
+                    composerDrafts.remove(id)
+                    messageCache.remove(id)
+                    statusBySession.remove(id)
+                }
                 persistDrafts()
-                if (::etComposer.isInitialized) etComposer.text.clear()
+                if (currentSessionId in ownedIds &&
+                    ::etComposer.isInitialized
+                ) {
+                    etComposer.text.clear()
+                }
                 if (isFinishing || isDestroyed) return@withContext
                 toast("সাইন আউট হয়েছে।")
+                lastSeenUid = currentUid()
                 rehostBrowserIfUidChanged()
-                workingPanel?.refresh()
+                // Owner-filtered refresh prunes the outgoing
+                // account's chats from the drawer / open chat.
+                refreshStoredSessionsAsync()
+                refreshPanelAfterAuthChange()
                 sideMenu?.refresh()
+            }
             }
         }
     }
@@ -1586,15 +1948,24 @@ class MainActivity : AppCompatActivity() {
             // same id the UI already selected.
             val appContext = applicationContext
             appScope.launch {
-                runCatching {
-                    SessionStore(appContext).upsertSession(
-                        Session(
-                            id = session.id,
-                            title = DEFAULT_SESSION_TITLE,
-                            projectId = space.id,
-                            updatedAtMs = session.updatedAt,
+                // Delete-before-upsert must win: upsertSession is the
+                // explicit-revive path and clears the tombstone.
+                if (session.id !in deletedSessionIds) {
+                    runCatching {
+                        SessionStore(appContext).upsertSession(
+                            Session(
+                                id = session.id,
+                                title = DEFAULT_SESSION_TITLE,
+                                projectId = space.id,
+                                updatedAtMs = session.updatedAt,
+                            )
                         )
-                    )
+                    }
+                    // Deleted while the upsert was in flight: finish
+                    // the delete after it, never revive the row.
+                    if (session.id in deletedSessionIds) {
+                        deleteChatEverywhere(session.id)
+                    }
                 }
                 withContext(Dispatchers.Main) {
                     refreshStoredSessionsAsync()
@@ -1616,6 +1987,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val switching = session.id != currentSessionId
+        if (switching) navigationGeneration++
         if (switching) {
             // Per-chat composer: stash the outgoing chat's unsent
             // text, restore the incoming chat's (or clear).
@@ -1635,8 +2007,10 @@ class MainActivity : AppCompatActivity() {
             // belongs to the newly opened chat.
             restoreModeForSession(session.id)
             if (App.activeCallSessionId != session.id) {
-                findViewById<TextView>(R.id.tvCallTranscript)
-                    .visibility = View.GONE
+                val transcript =
+                    findViewById<TextView>(R.id.tvCallTranscript)
+                transcript.visibility = View.GONE
+                transcript.text = ""
             }
             refreshWorkingUi()
         }
@@ -1648,16 +2022,29 @@ class MainActivity : AppCompatActivity() {
             .apply()
         Prefs.get(this).activeSessionId = currentSessionId
         tvTitle.text = session.title
-        loadMessagesAsync(session.id)
+        // Scroll to bottom only on an actual switch; reselection /
+        // resume reload preserves the reading position.
+        loadMessagesAsync(session.id, scrollToBottom = switching)
         refreshWorkingUi()
         if (closeDrawer) drawer.closeDrawer(Gravity.START)
     }
 
     /** Load + merge messages off the main thread; stale loads for a
      *  chat the user already left are dropped by generation. */
-    private fun loadMessagesAsync(sessionId: String) {
+    private fun loadMessagesAsync(
+        sessionId: String,
+        scrollToBottom: Boolean = true,
+    ) {
         val generation = ++loadGeneration
         val appContext = applicationContext
+        // Reading anchor for same-chat reloads.
+        val layoutManager = rvChat.layoutManager as? LinearLayoutManager
+        val anchorPos = layoutManager?.findFirstVisibleItemPosition() ?: -1
+        val anchorOffset = if (anchorPos >= 0) {
+            layoutManager?.findViewByPosition(anchorPos)?.top ?: 0
+        } else {
+            0
+        }
         lifecycleScope.launch {
             val items = withContext(Dispatchers.IO) {
                 loadMessages(appContext, sessionId)
@@ -1667,8 +2054,23 @@ class MainActivity : AppCompatActivity() {
             ) {
                 return@launch
             }
+            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                eventsMissedWhileStopped = true
+                return@launch
+            }
+            // A bubble appended while this load was in flight must
+            // not be overwritten by the older snapshot.
+            val loadedIds = items.map { it.id }.toSet()
+            val appendedTail = if (displayedSessionId == sessionId) {
+                chatAdapter.snapshot().filter {
+                    it is ChatItem.Message && it.id !in loadedIds
+                }
+            } else {
+                emptyList()
+            }
             val steps = toolStepsBySession[sessionId].orEmpty()
-            chatAdapter.submit(items + steps)
+            chatAdapter.submit(items + appendedTail + steps)
+            displayedSessionId = sessionId
             refreshEmptyState()
             when {
                 pendingScrollPosition >= 0 -> {
@@ -1682,8 +2084,16 @@ class MainActivity : AppCompatActivity() {
                     }
                     pendingScrollPosition = -1
                 }
-                chatAdapter.itemCount > 0 ->
+                scrollToBottom && chatAdapter.itemCount > 0 ->
                     rvChat.scrollToPosition(chatAdapter.itemCount - 1)
+                anchorPos >= 0 && chatAdapter.itemCount > 0 ->
+                    (rvChat.layoutManager as? LinearLayoutManager)
+                        ?.scrollToPositionWithOffset(
+                            anchorPos.coerceAtMost(
+                                chatAdapter.itemCount - 1,
+                            ),
+                            anchorOffset,
+                        )
             }
         }
     }
@@ -1711,18 +2121,42 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Re-read the store session list off the main thread and merge
-     *  it in (store rows authoritative; UI-only empties kept). */
+     *  it in (store rows authoritative; UI-only empties kept).
+     *  Owner-filtered: another account's chats never reach the
+     *  drawer; signed out, only unowned local chats show. */
     private fun refreshStoredSessionsAsync() {
+        val generation = ++refreshGeneration
         val appContext = applicationContext
         lifecycleScope.launch {
-            val stored = withContext(Dispatchers.IO) {
+            val (stored, owners) = withContext(Dispatchers.IO) {
                 runCatching {
-                    SessionStore(appContext).listSessions()
-                }.getOrDefault(emptyList())
+                    val store = SessionStore(appContext)
+                    val ownerHash =
+                        ChatSync(appContext).currentOwnerHash()
+                    val all = store.listSessions()
+                    val ownerMap = all.associate {
+                        it.id to store.ownerHash(it.id)
+                    }
+                    val visible = all.filter { session ->
+                        val owner = ownerMap[session.id].orEmpty()
+                        if (ownerHash.isNullOrBlank()) {
+                            owner.isBlank()
+                        } else {
+                            owner.isBlank() || owner == ownerHash
+                        }
+                    }
+                    visible to ownerMap
+                }.getOrNull()
+            } ?: return@launch // read failed: keep current list
+            // Stale refresh (a newer one started, or a delete landed
+            // meanwhile) must not repopulate the cache.
+            if (isDestroyed || generation != refreshGeneration) {
+                return@launch
             }
-            if (isDestroyed) return@launch
-            cachedStoredSessions = stored
-            mergeStoredSessions(stored)
+            ownerHashBySession = owners
+            cachedStoredSessions =
+                stored.filter { it.id !in deletedSessionIds }
+            mergeStoredSessions(cachedStoredSessions)
         }
     }
 
@@ -1738,20 +2172,37 @@ class MainActivity : AppCompatActivity() {
             }
         val storedIds = storedUi.map { it.id }.toSet()
         uiOnlySessionIds.removeAll(storedIds)
+        // Only UI-only empties survive a merge. The open chat gets
+        // no exemption: deleted elsewhere / owned by the previous
+        // account, it must close instead of staying sendable.
         val uiOnly = sessions.filter {
-            (it.id in uiOnlySessionIds || it.id == currentSessionId) &&
+            it.id in uiOnlySessionIds &&
                 it.id !in storedIds && it.id !in deletedSessionIds
         }
         val merged = (storedUi + uiOnly)
             .sortedByDescending { it.updatedAt }
-        if (merged.isEmpty()) return
+        val openVanished = currentSessionId.isNotBlank() &&
+            merged.none { it.id == currentSessionId } &&
+            sessions.any { it.id == currentSessionId }
         sessions.clear()
         sessions.addAll(merged)
         saveSessions()
         persistSessionSets()
         sideMenu?.refresh()
-        if (sessions.none { it.id == currentSessionId }) {
-            selectSession(sessions.first().id, closeDrawer = false)
+        when {
+            merged.isEmpty() -> {
+                if (openVanished) {
+                    toast("এই চ্যাটটি আর পাওয়া যাচ্ছে না।")
+                }
+                currentSessionId = ""
+                newSession()
+            }
+            sessions.none { it.id == currentSessionId } -> {
+                if (openVanished) {
+                    toast("এই চ্যাটটি আর পাওয়া যাচ্ছে না।")
+                }
+                selectSession(sessions.first().id, closeDrawer = false)
+            }
         }
     }
 
@@ -1763,23 +2214,64 @@ class MainActivity : AppCompatActivity() {
      * off the main thread. The side menu confirms before calling.
      */
     private fun deleteSession(sessionId: String): Boolean {
-        val existed = sessions.any { it.id == sessionId } ||
-            cachedStoredSessions.any { it.id == sessionId }
-        // Stop work for this chat before anything is deleted.
-        if (runningChatId == sessionId ||
-            sessionId in localWorkingChatIds
-        ) {
+        if (isDestroyed) {
+            // Side-menu dialog outlived this instance: still record
+            // the delete durably + run it; the live instance's
+            // owner-filtered refresh drops the row.
+            val appContext = applicationContext
+            appScope.launch { deleteChatEverywhere(sessionId) }
+            return true
+        }
+        // Ownership first: another account's chat (or an owned chat
+        // while signed out) is not ours to delete — destroying its
+        // local copy would tombstone it for its owner.
+        val owner = ownerHashBySession[sessionId].orEmpty()
+        if (owner.isNotBlank()) {
+            val mine = runCatching {
+                ChatSync(applicationContext).currentOwnerHash()
+            }.getOrNull()
+            if (owner != mine) {
+                toast(
+                    "এই চ্যাট অন্য অ্যাকাউন্টের — " +
+                        "সেই অ্যাকাউন্টে সাইন ইন করে মুছুন।"
+                )
+                return false
+            }
+        }
+        // Deny/dismiss any pending tool confirmation for this chat.
+        dismissConfirmationFor(sessionId)
+        // Stop work for this chat before anything is deleted — but
+        // only a service STOP when THIS chat is the running one.
+        // The service STOP is global: sending it for a merely
+        // queued chat kills the running chat and every queued job.
+        // A queued job's persisted turn is cleared in
+        // deleteChatEverywhere; dequeuing it in the service needs a
+        // per-chat STOP in bg/AgentWorkService (deferred there).
+        if (runningChatId == sessionId) {
             startAgentService(
                 Intent(ACTION_AGENT_STOP)
                     .putExtra(EXTRA_SESSION_ID, sessionId)
+                    .putExtra(EXTRA_CHAT_ID, sessionId)
             )
-            localWorkingChatIds.remove(sessionId)
-            if (runningChatId == sessionId) runningChatId = null
+            runningChatId = null
         }
-        PendingTurnStore.clear(this, sessionId)
+        localWorkingChatIds.remove(sessionId)
+        localWorkingSinceMs.remove(sessionId)
+        failedSendTextBySession.remove(sessionId)
+        statusBySession.remove(sessionId)
         if (App.activeCallSessionId == sessionId) {
-            App.activeCallSessionId = null
+            // Keep the tombstoned id bound until the service reports
+            // the call ended: nulling it falls back to the newly
+            // opened chat and spoken replies land there.
+            tombstonedCallSessionId = sessionId
             if (callActive) stopCall()
+        }
+        // Cancel a pending prefs-cache write for this chat so it
+        // cannot recreate messages_<id> after the delete.
+        if (cacheSaveSessionId == sessionId) {
+            cacheSaveJob?.cancel()
+            cacheSaveJob = null
+            cacheSaveSessionId = null
         }
         deletedSessionIds.add(sessionId)
         uiOnlySessionIds.remove(sessionId)
@@ -1795,9 +2287,9 @@ class MainActivity : AppCompatActivity() {
         // commit(), not apply(): a kill before flush must not
         // resurrect the deleted chat or its draft.
         prefs.edit().remove(messagesKey(sessionId)).commit()
-        persistDrafts()
-        persistModes()
-        persistSessionSets()
+        persistDrafts(commit = true)
+        persistModes(commit = true)
+        persistSessionSets(commit = true)
         saveSessions(commit = true)
         Prefs.get(this).unsentDraft = ""
         refreshDrawerEmpty()
@@ -1808,19 +2300,67 @@ class MainActivity : AppCompatActivity() {
             else selectSession(sessions.first().id, closeDrawer = false)
         }
         refreshWorkingUi()
-        return existed
+        // The tombstone/delete was performed even if the row was
+        // already gone from the lists (stale menu row).
+        return true
     }
 
-    /** Cloud tombstone + workspace/project delete; idempotent, also
-     *  retried on launch for deletes a kill interrupted. */
+    /**
+     * Cloud tombstone + workspace/project delete; idempotent, also
+     * retried on launch for deletes a kill interrupted. On a
+     * definitive outcome the id leaves [deletedSessionIds]: keeping
+     * it forever re-deleted (and re-stamped) the chat on every
+     * launch, banning any legitimate revive. Only a failed cloud
+     * push stays for retry.
+     */
     private suspend fun deleteChatEverywhere(sessionId: String) {
         val appContext = applicationContext
         withContext(Dispatchers.IO) {
-            runCatching { ChatSync(appContext).deleteChat(sessionId) }
+            runCatching { PendingTurnStore.clear(appContext, sessionId) }
+            // Global turn checkpoint must not offer resume for a
+            // deleted chat (agent_turn_checkpoint / cp_* keys).
             runCatching {
-                ChatWorkspaceStore(appContext).deleteWorkspace(sessionId)
+                val cp = appContext.getSharedPreferences(
+                    "agent_turn_checkpoint", Context.MODE_PRIVATE,
+                )
+                val prefix = "cp_" + sessionId
+                    .replace(Regex("[^A-Za-z0-9_-]"), "_") + "_"
+                val editor = cp.edit()
+                cp.all.keys.filter { it.startsWith(prefix) }
+                    .forEach { editor.remove(it) }
+                if (cp.getString("cp_session_id", null) == sessionId) {
+                    editor.remove("cp_session_id")
+                    editor.remove("cp_turn_id")
+                }
+                editor.apply()
             }
-            runCatching { SessionStore(appContext).deleteSession(sessionId) }
+            val outcome = runCatching {
+                ChatSync(appContext).deleteChat(sessionId)
+            }.getOrNull()
+            val refusedForOwnership =
+                outcome is ChatSyncOutcome.Unavailable &&
+                    outcome.reason.contains(
+                        "different account", ignoreCase = true,
+                    )
+            if (!refusedForOwnership) {
+                runCatching {
+                    ChatWorkspaceStore(appContext)
+                        .deleteWorkspace(sessionId)
+                }
+                runCatching {
+                    SessionStore(appContext).deleteSession(sessionId)
+                }
+            }
+            // Failed = cloud tombstone push failed: keep for launch
+            // retry. Everything else (pushed / queued offline /
+            // signed-out local tombstone / ownership refusal) is
+            // definitive — clear the id so it is never re-deleted.
+            if (outcome !is ChatSyncOutcome.Failed && outcome != null) {
+                if (deletedSessionIds.remove(sessionId)) {
+                    persistSessionSets()
+                }
+                confirmationDeniedSessionIds.remove(sessionId)
+            }
         }
     }
 
@@ -1851,12 +2391,14 @@ class MainActivity : AppCompatActivity() {
             val incomingIds = incoming.map { it.id }.toSet()
             uiOnlySessionIds.removeAll(incomingIds)
             val uiOnly = sessions.filter {
-                (it.id in uiOnlySessionIds ||
-                    it.id == currentSessionId) && it.id !in incomingIds
+                it.id in uiOnlySessionIds && it.id !in incomingIds &&
+                    it.id !in deletedSessionIds
             }
             val merged = (incoming + uiOnly)
                 .sortedByDescending { it.updatedAt }
             if (merged.isEmpty()) return
+            val openVanished = currentSessionId.isNotBlank() &&
+                merged.none { it.id == currentSessionId }
             sessions.clear()
             sessions.addAll(merged)
             saveSessions()
@@ -1864,6 +2406,9 @@ class MainActivity : AppCompatActivity() {
             refreshDrawerEmpty()
             refreshStoredSessionsAsync()
             if (sessions.none { it.id == currentSessionId }) {
+                if (openVanished) {
+                    toast("এই চ্যাটটি আর পাওয়া যাচ্ছে না।")
+                }
                 selectSession(sessions.first().id, closeDrawer = false)
             }
         } catch (_: Exception) {
@@ -1893,12 +2438,14 @@ class MainActivity : AppCompatActivity() {
         // Restored tab (recreation) or last-open tab (fresh launch),
         // set in onCreate before setupTabs.
         tabLayout.getTabAt(currentTab)?.select()
-        showTab(currentTab)
+        if (lastShownTab != currentTab) showTab(currentTab)
     }
 
     private fun showTab(position: Int) {
         val previousTab = currentTab
         currentTab = position
+        lastShownTab = position
+        prefs.edit().putInt(KEY_LAST_TAB, position).apply()
         // Leaving the Keys tab after adding keys: one health check.
         if (previousTab == TAB_KEYS && position != TAB_KEYS) {
             checkKeyCountForHealth()
@@ -2058,25 +2605,51 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Account changed: clear the runtime cookie jar and re-host the
-     *  browser fragment under the new uid's vault. */
+    /** Account changed: clear runtime jar + persistent WebView
+     *  storage, await that, then re-host under the new uid's vault.
+     *  Replacing immediately raced the old fragment's destroy-
+     *  harvest against the new account's restore. */
     private fun rehostBrowserIfUidChanged() {
         val uid = currentUid()
         if (uid == browserUid && browserFragment != null) return
-        val oldUid = browserUid
         browserUid = uid
-        runCatching { CookieVault(this, oldUid).clearRuntimeJar() }
-        if (browserFragment == null) return
+        // Uid-token guard: a second switch during prepare bumps the
+        // generation, so the stale rehost never replaces mid-prepare.
+        val generation = ++browserRehostGeneration
         registeredBrowserController?.let { Wiring.unregisterBrowser(it) }
         registeredBrowserController = null
-        val fragment = BrowserFragment.newInstance(uid = uid)
-        browserFragment = fragment
-        hostedTabs.add(TAB_BROWSER)
-        supportFragmentManager.beginTransaction()
-            .replace(R.id.containerBrowser, fragment)
-            .commitNowAllowingStateLoss()
-        observeBrowserController(fragment)
-        fragment.controller?.let { registerBrowserController(it) }
+        val oldFragment = browserFragment
+        val appContext = applicationContext
+        appScope.launch {
+            // Sequenced (browser H1/H2): harvest + storage/jar clear
+            // of the OLD account fully completes before the new
+            // fragment can claim a jar generation and restore.
+            if (oldFragment != null) {
+                runCatching { oldFragment.prepareForAccountSwitch() }
+            } else {
+                runCatching {
+                    BrowserFragment.clearProfileStorageAndJar(appContext)
+                }
+            }
+            withContext(Dispatchers.Main) {
+                if (isDestroyed || generation != browserRehostGeneration ||
+                    uid != browserUid
+                ) {
+                    return@withContext
+                }
+                // Browser tab never hosted: nothing to replace; the
+                // tab host creates it under browserUid on first open.
+                if (oldFragment == null) return@withContext
+                val fragment = BrowserFragment.newInstance(uid = uid)
+                browserFragment = fragment
+                hostedTabs.add(TAB_BROWSER)
+                supportFragmentManager.beginTransaction()
+                    .replace(R.id.containerBrowser, fragment)
+                    .commitNowAllowingStateLoss()
+                observeBrowserController(fragment)
+                fragment.controller?.let { registerBrowserController(it) }
+            }
+        }
     }
 
     /**
@@ -2190,21 +2763,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun restoreModeForSession(sessionId: String) {
-        currentMode = modeBySession[sessionId]
-            ?: prefs.getString(KEY_MODE, MODE_CODER) ?: MODE_CODER
+        // A chat that never chose a mode defaults to coder; it does
+        // not silently inherit whichever mode another chat toggled.
+        currentMode = modeBySession[sessionId] ?: MODE_CODER
         syncAgentModePref()
         paintModes?.invoke()
     }
 
     private fun setupModes() {
-        currentMode = modeBySession[currentSessionId]
-            ?: prefs.getString(KEY_MODE, null)
-            ?: when (Prefs.get(this).agentMode) {
-                AgentMode.GENERAL -> MODE_GENERAL
-                AgentMode.IMAGE -> MODE_IMAGE
-                AgentMode.SEARCH -> MODE_SEARCH
-                AgentMode.CODER -> MODE_CODER
-            }
+        currentMode = modeBySession[currentSessionId] ?: MODE_CODER
         syncAgentModePref()
         val buttons = listOf(
             findViewById<Button>(R.id.btnModeCoder),
@@ -2216,6 +2783,10 @@ class MainActivity : AppCompatActivity() {
             buttons.forEach { button ->
                 val selected = button.tag == currentMode
                 button.alpha = if (selected) 1f else 0.55f
+                button.isSelected = selected
+                button.contentDescription =
+                    button.text.toString() +
+                        if (selected) " (নির্বাচিত)" else ""
                 // Colour as well as alpha/bold, so the selected mode
                 // is unambiguous in both light and dark palettes.
                 button.setTextColor(
@@ -2256,11 +2827,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupComposer() {
-        // Legacy unbound draft: bind it once to the open chat, then
-        // clear the slot so it can never bleed into another chat.
+        // Legacy unbound draft: its chat is unprovable, so bind it
+        // only when exactly one chat exists; otherwise drop it
+        // rather than landing one chat's text in another.
         val legacyDraft = Prefs.get(this).unsentDraft
         if (legacyDraft.isNotEmpty()) {
-            if (currentSessionId.isNotBlank() &&
+            if (sessions.size == 1 &&
+                currentSessionId.isNotBlank() &&
                 composerDrafts[currentSessionId].isNullOrEmpty()
             ) {
                 composerDrafts[currentSessionId] = legacyDraft
@@ -2316,13 +2889,37 @@ class MainActivity : AppCompatActivity() {
         }
         btnSend.setOnClickListener {
             if (agentWorking) {
+                val target = currentSessionId
+                if (runningChatId != target) {
+                    // Queued only: cancel locally, never a global
+                    // service STOP (it would kill the running chat
+                    // and every other queued job). The queued job
+                    // itself needs per-chat dequeue in the service;
+                    // clearing its persisted turn makes it fail
+                    // honestly instead of running behind the user.
+                    localWorkingChatIds.remove(target)
+                    localWorkingSinceMs.remove(target)
+                    dismissConfirmationFor(target)
+                    val appContext = applicationContext
+                    appScope.launch {
+                        runCatching {
+                            PendingTurnStore.clear(appContext, target)
+                        }
+                    }
+                    statusBySession[target] = "সারির কাজ বাতিল হয়েছে"
+                    refreshWorkingUi()
+                    toast("সারিতে থাকা কাজটি বাতিল হয়েছে।")
+                    return@setOnClickListener
+                }
                 // Stop only the open chat's turn, and only flip the
                 // UI when the service state confirms it stopped
                 // (StateFlow will not re-emit an unchanged running).
-                val target = currentSessionId
+                dismissConfirmationFor(target)
+                val stopJobId = AgentWorkService.state.value.jobId
                 val sent = startAgentService(
                     Intent(ACTION_AGENT_STOP)
                         .putExtra(EXTRA_SESSION_ID, target)
+                        .putExtra(EXTRA_CHAT_ID, target)
                 )
                 if (!sent) {
                     toast("থামানো যায়নি — আবার চেষ্টা করুন।")
@@ -2331,9 +2928,10 @@ class MainActivity : AppCompatActivity() {
                     tvStatus.text = "থামানো হচ্ছে…"
                     lifecycleScope.launch {
                         delay(4_000)
-                        if (!isDestroyed &&
-                            AgentWorkService.state.value.running &&
-                            AgentWorkService.state.value.chatId == target
+                        val state = AgentWorkService.state.value
+                        if (!isDestroyed && state.running &&
+                            state.chatId == target &&
+                            state.jobId == stopJobId
                         ) {
                             toast("থামানো যায়নি — কাজ এখনো চলছে।")
                             refreshWorkingUi()
@@ -2361,24 +2959,50 @@ class MainActivity : AppCompatActivity() {
                     picker.prepareForSend(
                         projectRoot = currentProjectPath()?.let { File(it) },
                         onReady = { promptNote, displayNote, attachments ->
-                            if (sendSessionId in deletedSessionIds) {
-                                // Deleted mid-copy: surface the text
-                                // in the now-open chat, lose nothing.
-                                if (text.isNotBlank()) {
-                                    etComposer.setText(text)
-                                    etComposer.setSelection(text.length)
+                            when {
+                                sendSessionId in deletedSessionIds -> {
+                                    // Deleted mid-copy: surface the
+                                    // text without clobbering the
+                                    // now-open chat's draft.
+                                    restoreComposerText(
+                                        sendSessionId, text,
+                                    )
+                                    toast(
+                                        "চ্যাটটি মুছে গেছে — " +
+                                            "লেখাটি রাখা আছে।"
+                                    )
                                 }
-                                toast("চ্যাটটি মুছে গেছে — লেখাটি এখানে রাখা আছে।")
-                            } else if (sendSessionId in localWorkingChatIds ||
-                                runningChatId == sendSessionId
-                            ) {
-                                picker.restorePending(
-                                    sendSessionId, attachments,
+                                sendSessionId != currentSessionId -> {
+                                    // Switched chats during the copy:
+                                    // files went to the original
+                                    // chat's project, so the prompt
+                                    // must not land in this chat.
+                                    picker.restorePending(
+                                        sendSessionId, attachments,
+                                    )
+                                    restoreComposerText(
+                                        sendSessionId, text,
+                                    )
+                                    toast(
+                                        "চ্যাট বদলে গেছে — লেখা ও ফাইল " +
+                                            "আগের চ্যাটেই রাখা আছে।"
+                                    )
+                                }
+                                sendSessionId in localWorkingChatIds ||
+                                    runningChatId == sendSessionId -> {
+                                    picker.restorePending(
+                                        sendSessionId, attachments,
+                                    )
+                                    restoreComposerText(
+                                        sendSessionId, text,
+                                    )
+                                    toast(
+                                        "আগের কাজটি শেষ হলে আবার পাঠান।"
+                                    )
+                                }
+                                else -> sendUserText(
+                                    text, promptNote, displayNote,
                                 )
-                                restoreComposerText(sendSessionId, text)
-                                toast("আগের কাজটি শেষ হলে আবার পাঠান।")
-                            } else {
-                                sendUserText(text, promptNote, displayNote)
                             }
                         },
                         onError = { message ->
@@ -2412,6 +3036,11 @@ class MainActivity : AppCompatActivity() {
 
     private var voiceSessionId: String = ""
 
+    /** Chat that asked for the call (permission dialog may span a
+     *  chat switch; the call binds to the requester, not the
+     *  chat open at grant time). */
+    private var callRequestSessionId: String = ""
+
     private val voiceLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -2443,7 +3072,7 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
-            startCall()
+            startCall(callRequestSessionId)
         } else {
             toast(getString(R.string.mic_permission_denied))
             // Permanently denied: offer the app-settings route
@@ -2505,25 +3134,40 @@ class MainActivity : AppCompatActivity() {
         paintCallPanel()
     }
 
-    private fun startCall() {
+    private fun startCall(requestedSessionId: String = currentSessionId) {
+        if (callActive || LiveCallService.state.value.inCall) {
+            callPanel?.show()
+            return
+        }
+        val sessionId = requestedSessionId.ifBlank { currentSessionId }
+        if (sessionId in deletedSessionIds) {
+            toast("এই চ্যাটটি মুছে গেছে — কল শুরু করা যায়নি।")
+            return
+        }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
+            callRequestSessionId = sessionId
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             toast(getString(R.string.mic_permission_needed))
             return
         }
+        // In-context notification ask at first live call.
+        NotificationPermission.maybeRequestOnce(
+            this, notificationPermissionLauncher,
+        )
         // LiveCallService session_id extra পড়ে না — ব্রিজকে সরাসরি জানাই
         // কোন চ্যাটে বলা কথা/উত্তর যাবে।
-        App.activeCallSessionId = currentSessionId
+        App.activeCallSessionId = sessionId
+        tombstonedCallSessionId = null
         val started = startNamedService(
             LIVE_CALL_SERVICE_CLASS,
-            Intent(ACTION_CALL_START).putExtra(EXTRA_SESSION_ID, currentSessionId),
+            Intent(ACTION_CALL_START).putExtra(EXTRA_SESSION_ID, sessionId),
         )
         if (!started) {
-            // Do not paint a fake in-call panel (timer/mute/PTT) when
-            // the service never started. প্যানেল লুকানো থাকে বলে
-            // ব্যর্থতাটা toast-এ জানাতে হয়, নইলে আইকন ট্যাপে নীরব থাকে।
+            if (App.activeCallSessionId == sessionId) {
+                App.activeCallSessionId = null
+            }
             setCallStatus("কল সার্ভিস চালু করা গেল না")
             toast("কল সার্ভিস চালু করা গেল না")
             return
@@ -2589,6 +3233,7 @@ class MainActivity : AppCompatActivity() {
             "speaking" -> setCallStatus(getString(R.string.call_speaking))
             "failed" -> {
                 callActive = false
+                clearTombstonedCallBinding()
                 timerHandler.removeCallbacks(timerTick)
                 paintCallPanel()
                 setCallStatus(getString(R.string.call_failed))
@@ -2597,6 +3242,7 @@ class MainActivity : AppCompatActivity() {
             }
             "ended" -> {
                 callActive = false
+                clearTombstonedCallBinding()
                 timerHandler.removeCallbacks(timerTick)
                 paintCallPanel()
                 setCallStatus("কল শেষ হয়েছে")
@@ -2608,6 +3254,14 @@ class MainActivity : AppCompatActivity() {
             tv.text = line
             tv.visibility = View.VISIBLE
         }
+    }
+
+    private fun clearTombstonedCallBinding() {
+        val tombstoned = tombstonedCallSessionId ?: return
+        if (App.activeCallSessionId == tombstoned) {
+            App.activeCallSessionId = null
+        }
+        tombstonedCallSessionId = null
     }
 
     private fun sendCallControl(control: String) {
@@ -2682,13 +3336,19 @@ class MainActivity : AppCompatActivity() {
                         // when the service was killed and reports a
                         // bare idle). Queued / just-sent chats stay:
                         // an idle emission right after send must not
-                        // reopen the double-send window.
-                        state.chatId?.let {
-                            localWorkingChatIds.remove(it)
-                        }
-                        previousRunning?.let {
-                            localWorkingChatIds.remove(it)
-                        }
+                        // reopen the double-send window. The stuck
+                        // watchdog clears jobs that never start.
+                        listOfNotNull(state.chatId, previousRunning)
+                            .forEach {
+                                localWorkingChatIds.remove(it)
+                                localWorkingSinceMs.remove(it)
+                                if (statusBySession[it] ==
+                                    getString(R.string.agent_working)
+                                ) {
+                                    statusBySession[it] =
+                                        getString(R.string.agent_done)
+                                }
+                            }
                     }
                     refreshWorkingUi(
                         serviceStatus = state.statusText
@@ -2710,6 +3370,7 @@ class MainActivity : AppCompatActivity() {
                         timerHandler.post(timerTick)
                     } else if (!state.inCall && callActive) {
                         callActive = false
+                        clearTombstonedCallBinding()
                         timerHandler.removeCallbacks(timerTick)
                         paintCallPanel()
                         setCallStatus("কল শেষ হয়েছে")
@@ -2809,14 +3470,18 @@ class MainActivity : AppCompatActivity() {
                 // up in the store and materialise it, never silently
                 // land on the wrong chat.
                 val appContext = applicationContext
+                val navAtTap = navigationGeneration
                 lifecycleScope.launch {
                     val stored = withContext(Dispatchers.IO) {
                         runCatching {
                             SessionStore(appContext).getSession(id)
                         }.getOrNull()
                     }
+                    // Only auto-select if the user has not navigated
+                    // to another chat while this resolved.
                     if (stored != null && !isDestroyed &&
-                        id !in deletedSessionIds
+                        id !in deletedSessionIds &&
+                        navigationGeneration == navAtTap
                     ) {
                         ensureUiSession(stored)
                         selectSession(id, closeDrawer = false)
@@ -2887,27 +3552,45 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun saveSessions(commit: Boolean = false) {
-        val array = JSONArray()
-        sessions.forEach { session ->
-            array.put(
-                JSONObject()
-                    .put("id", session.id)
-                    .put("title", session.title)
-                    .put("updated_at", session.updatedAt)
-            )
+        // Publish the provider snapshot first (main thread copy).
+        uiSessionSnapshot = sessions.map {
+            Session(id = it.id, title = it.title, updatedAtMs = it.updatedAt)
         }
-        val editor = prefs.edit().putString(KEY_SESSIONS, array.toString())
-        // Delete path commits: apply() can lose the removal if the
-        // process is killed before the async flush.
-        if (commit) editor.commit() else editor.apply()
+        val snapshot = sessions.map {
+            Triple(it.id, it.title, it.updatedAt)
+        }
+        val write = {
+            val array = JSONArray()
+            snapshot.forEach { (id, title, updatedAt) ->
+                array.put(
+                    JSONObject()
+                        .put("id", id)
+                        .put("title", title)
+                        .put("updated_at", updatedAt)
+                )
+            }
+            val editor =
+                prefs.edit().putString(KEY_SESSIONS, array.toString())
+            // Delete path commits: apply() can lose the removal if
+            // the process is killed before the async flush.
+            if (commit) editor.commit() else editor.apply()
+            Unit
+        }
+        if (commit) write() else persistScope.launch { write() }
     }
 
     private fun messagesKey(sessionId: String) = "messages_$sessionId"
 
-    /** Prefs-cache messages only (no SessionStore merge). Served
-     *  from the in-memory cache after first read. */
-    private fun loadCachedMessages(sessionId: String): MutableList<ChatItem.Message> {
-        messageCache[sessionId]?.let { return it }
+    /** Prefs-cache messages only (no SessionStore merge). Returns
+     *  a copy: the cached list itself is never handed out, so IO
+     *  readers and main-thread appends cannot tear each other. */
+    private fun loadCachedMessages(
+        sessionId: String,
+    ): MutableList<ChatItem.Message> {
+        if (sessionId in deletedSessionIds) return mutableListOf()
+        messageCache[sessionId]?.let {
+            return synchronized(it) { it.toMutableList() }
+        }
         val result = mutableListOf<ChatItem.Message>()
         try {
             val array = JSONArray(prefs.getString(messagesKey(sessionId), "[]"))
@@ -2933,8 +3616,11 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
             // নষ্ট ক্যাশ হলে খালি চ্যাট — ক্র্যাশ নয়।
         }
-        messageCache[sessionId] = result
-        return result
+        val cached = Collections.synchronizedList(result)
+        val raced = messageCache.putIfAbsent(sessionId, cached)
+        return synchronized(raced ?: cached) {
+            (raced ?: cached).toMutableList()
+        }
     }
 
     /**
@@ -2944,6 +3630,20 @@ class MainActivity : AppCompatActivity() {
      * not carry, and cache-only messages (UI error bubbles, chip-only
      * replies) are kept in timestamp order. Runs on IO.
      */
+    /** Cached display text vs stored prompt text for one attachment
+     *  send: both start with the typed base (display adds a short
+     *  note, prompt adds the path note). */
+    private fun attachmentBaseMatches(
+        displayText: String,
+        promptText: String,
+    ): Boolean {
+        val base = displayText.substringBefore("\n").trim()
+        val promptBase = promptText.substringBefore("\n").trim()
+        if (base.length < 2 || promptBase.length < 2) return false
+        return promptText.startsWith(base) ||
+            displayText.startsWith(promptBase)
+    }
+
     private fun loadMessages(
         context: Context,
         sessionId: String,
@@ -2967,17 +3667,52 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
         }.getOrDefault(emptyList())
+        if (sessionId in deletedSessionIds) return emptyList()
         if (stored.isEmpty()) return cached
         val unmatched = cached.toMutableList()
         val merged = stored.map { message ->
-            val matchIndex = unmatched.indexOfFirst {
-                it.role == message.role && it.text == message.text
+            // Match tiers: shared id, then exact role+text (closest
+            // timestamp, so repeated identical replies keep their
+            // own options), then attachment sends — the store holds
+            // promptText with the project-path note while the cache
+            // holds displayText; they share the typed base text and
+            // a near timestamp.
+            val candidates = unmatched.withIndex().filter { (_, it) ->
+                it.role == message.role && (
+                    it.id == message.id ||
+                        it.text == message.text ||
+                        (message.role == ChatItem.Role.USER &&
+                            kotlin.math.abs(
+                                it.timestampMs - message.timestampMs,
+                            ) <= 10 * 60 * 1000L &&
+                            attachmentBaseMatches(it.text, message.text))
+                    )
             }
+            val matchIndex = candidates.minByOrNull { (_, it) ->
+                when {
+                    it.id == message.id -> -2L
+                    it.text == message.text ->
+                        kotlin.math.abs(
+                            it.timestampMs - message.timestampMs,
+                        )
+                    else -> Long.MAX_VALUE / 2 +
+                        kotlin.math.abs(
+                            it.timestampMs - message.timestampMs,
+                        )
+                }
+            }?.index ?: -1
             if (matchIndex < 0) {
                 message
             } else {
                 val match = unmatched.removeAt(matchIndex)
                 message.copy(
+                    // User bubble shows the display text, never the
+                    // raw attachment-path prompt note.
+                    text = if (message.role == ChatItem.Role.USER) {
+                        match.text
+                    } else {
+                        message.text
+                    },
                     options = match.options,
                     trainsOnPrompts = match.trainsOnPrompts,
                 )
@@ -2993,16 +3728,28 @@ class MainActivity : AppCompatActivity() {
     private fun persistMessage(item: ChatItem.Message) {
         val sessionId = currentSessionId
         if (sessionId.isBlank() || sessionId in deletedSessionIds) return
-        val existing = loadCachedMessages(sessionId)
-        if (existing.none { it.id == item.id }) existing.add(item)
-        while (existing.size > MAX_CACHED_MESSAGES) existing.removeAt(0)
+        // Load first (populates cache), then mutate the cached list
+        // under its lock; snapshot for the debounced IO write.
+        loadCachedMessages(sessionId)
+        val cached = messageCache[sessionId] ?: return
+        val snapshot = synchronized(cached) {
+            if (cached.none { it.id == item.id }) cached.add(item)
+            while (cached.size > MAX_CACHED_MESSAGES) cached.removeAt(0)
+            cached.toList()
+        }
         // Write through debounced on IO: re-serialising up to 200
-        // messages on the main thread per append is ANR bait.
+        // messages on the main thread per append is ANR bait. The
+        // deleted check repeats inside the IO block: a write
+        // scheduled just before a delete must not recreate
+        // messages_<id> with the deleted history.
         cacheSaveJob?.cancel()
+        cacheSaveSessionId = sessionId
         cacheSaveJob = lifecycleScope.launch {
             delay(300)
-            val snapshot = existing.toList()
             withContext(Dispatchers.IO) {
+                if (sessionId in deletedSessionIds) {
+                    return@withContext
+                }
                 val array = JSONArray()
                 snapshot.forEach { message ->
                     array.put(
@@ -3015,9 +3762,11 @@ class MainActivity : AppCompatActivity() {
                             .put("trains", message.trainsOnPrompts)
                     )
                 }
-                prefs.edit()
-                    .putString(messagesKey(sessionId), array.toString())
-                    .apply()
+                if (sessionId !in deletedSessionIds) {
+                    prefs.edit()
+                        .putString(messagesKey(sessionId), array.toString())
+                        .apply()
+                }
             }
         }
     }
@@ -3095,6 +3844,7 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_THEME_MODE = "night_mode"
         private const val KEY_SESSIONS = "sessions"
         private const val KEY_CURRENT_SESSION = "current_session"
+        private const val KEY_LAST_TAB = "last_tab"
         private const val KEY_MODE = "mode"
         private const val KEY_DRAFTS = "drafts_json"
         private const val KEY_MODES = "modes_json"
@@ -3113,6 +3863,16 @@ class MainActivity : AppCompatActivity() {
          *  sign-in/out, connector OAuth, chat delete, restore. */
         private val appScope =
             CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        /** Ordered off-main prefs writes (drafts/modes/sessions). */
+        private val persistScope = CoroutineScope(
+            SupervisorJob() +
+                Executors.newSingleThreadExecutor { runnable ->
+                    Thread(runnable, "ui-persist").apply { isDaemon = true }
+                }.asCoroutineDispatcher(),
+        )
+
+        private const val MAX_DELETED_IDS = 200
 
         /** One-time startup services already ran in this process. */
         @Volatile

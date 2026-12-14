@@ -3,13 +3,15 @@ package com.farid.websitebuilder.auth
 import android.content.Context
 import android.content.SharedPreferences
 import com.farid.websitebuilder.keys.encryptedPrefs
+import com.farid.websitebuilder.keys.encryptedPrefsIsMemoryOnly
+import com.farid.websitebuilder.keys.encryptedPrefsWasReset
+import com.google.firebase.auth.FirebaseAuth
 import com.farid.websitebuilder.net.Http
 import com.farid.websitebuilder.net.readSseEvents
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
-import kotlinx.coroutines.channels.trySendBlocking
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
@@ -42,6 +44,18 @@ data class SiteMe(
     /** Display only; never gate features on it client-side (L11). */
     val isOwner: Boolean,
 )
+
+/** Outcome of binding the stored pairing to an account (M1/M2). */
+enum class PairingScopeResult {
+    /** Pairing belongs to (or was claimed by) this account. */
+    BOUND,
+
+    /** Pairing belonged to another account and was forgotten. */
+    CLEARED_MISMATCH,
+
+    /** Storage commit failed; pairing must not be presented. */
+    FAILED,
+}
 
 /** One chat message in the site's orchestrated-chat shape. */
 data class SiteChatMessage(
@@ -172,22 +186,29 @@ class SiteClient(
     private val pairingPrefs: SharedPreferences
         get() = pairingPrefs(appContext)
 
-    /** One in-flight chat stream (audit M7: single-flight). */
-    private class ActiveChat(
-        val call: Call,
-        @Volatile var sessionId: String?,
-        @Volatile var turnId: String? = null,
-    )
-
-    @Volatile
-    private var activeChat: ActiveChat? = null
-    private val activeChatLock = Any()
+    // Active-chat state lives in the companion (audit L9): several
+    // SiteClient instances exist, and per-instance single-flight let
+    // two instances stream concurrently while cancelActiveChat on
+    // the wrong instance no-opped.
 
     /** True when a pairing id from a previous sign-in is stored. */
     val hasPairing: Boolean get() = pairingId() != null
 
     /** True when a pairing bound to [uid] (or legacy unbound) exists. */
     fun hasPairingFor(uid: String): Boolean = pairingIdFor(uid) != null
+
+    /** True when pairing storage had to be reset (audit M3). */
+    val pairingStorageWasReset: Boolean
+        get() = encryptedPrefsWasReset(PAIRING_PREFS_FILE)
+
+    /** True when the pairing would vanish on process death (M3). */
+    val pairingStorageIsMemoryOnly: Boolean
+        get() = encryptedPrefsIsMemoryOnly(PAIRING_PREFS_FILE)
+
+    /** Signed-in Firebase uid, or null. The ONLY uid trusted here. */
+    private fun currentUid(): String? =
+        runCatching { FirebaseAuth.getInstance().currentUser?.uid }
+            .getOrNull()?.takeIf { it.isNotBlank() }
 
     /**
      * Stored pairing id, or null. For header presentation and auth/me
@@ -217,54 +238,64 @@ class SiteClient(
 
     /**
      * If the stored pairing belongs to a different account than
-     * [uid], forget it (committed) and return true. A legacy unbound
-     * pairing is claimed by [uid]. Call on every sign-in / app start
-     * with a persisted session (audit M2).
+     * [uid], forget it (committed). A legacy unbound pairing is
+     * claimed by [uid] (entered/minted on this device before
+     * scoping; documented claim, audit M1). Call on every sign-in /
+     * app start with a persisted session. AuthManager passes only
+     * the FirebaseAuth uid; commit failures are reported, never
+     * swallowed (audit M1).
      */
-    fun clearPairingIfOwnerMismatch(uid: String): Boolean {
+    fun clearPairingIfOwnerMismatch(uid: String): PairingScopeResult {
         val owner = pairingOwnerUid()
         return when {
             owner == null -> {
-                if (pairingId() != null) {
-                    runCatching {
+                if (pairingId() == null) {
+                    PairingScopeResult.BOUND
+                } else {
+                    val ok = runCatching {
                         pairingPrefs.edit()
                             .putString(KEY_PAIRING_OWNER, uid)
                             .commit()
-                    }
+                    }.getOrDefault(false)
+                    if (ok) PairingScopeResult.BOUND else PairingScopeResult.FAILED
                 }
-                false
             }
-            owner != uid -> {
-                clearPairing()
-                true
-            }
-            else -> false
+            owner != uid ->
+                if (clearPairing()) {
+                    PairingScopeResult.CLEARED_MISMATCH
+                } else {
+                    PairingScopeResult.FAILED
+                }
+            else -> PairingScopeResult.BOUND
         }
     }
 
     /**
      * Forget the pairing (sign-out). Committed synchronously (audit
      * M4): process death right after sign-out must not resurrect it.
-     * The site keeps its own records.
+     * Returns commit success. The site keeps its own records.
      */
-    fun clearPairing() {
-        runCatching {
-            pairingPrefs.edit()
-                .remove(KEY_PAIRING_ID)
-                .remove(KEY_PAIRING_OWNER)
-                .commit()
-        }
-    }
+    fun clearPairing(): Boolean = runCatching {
+        pairingPrefs.edit()
+            .remove(KEY_PAIRING_ID)
+            .remove(KEY_PAIRING_OWNER)
+            .commit()
+    }.getOrDefault(false)
 
-    private fun storePairingId(id: String, ownerUid: String?) {
-        if (!PAIRING_ID_RE.matches(id)) return
-        runCatching {
+    private fun storePairingId(id: String, ownerUid: String?): Boolean {
+        if (!PAIRING_ID_RE.matches(id)) return false
+        return runCatching {
             val editor = pairingPrefs.edit().putString(KEY_PAIRING_ID, id)
-            if (!ownerUid.isNullOrBlank()) {
+            // Owner stamp always written/removed atomically with the
+            // id (audit M2): a null-uid response must not leave the
+            // previous account's stamp on the new pairing.
+            if (ownerUid.isNullOrBlank()) {
+                editor.remove(KEY_PAIRING_OWNER)
+            } else {
                 editor.putString(KEY_PAIRING_OWNER, ownerUid)
             }
             editor.commit()
-        }
+        }.getOrDefault(false)
     }
 
     /**
@@ -281,14 +312,15 @@ class SiteClient(
      */
     suspend fun signIn(idToken: String, expectedUid: String? = null): SiteIdentity =
         withContext(Dispatchers.IO) {
-            if (expectedUid != null) clearPairingIfOwnerMismatch(expectedUid)
+            val expected = expectedUid ?: currentUid()
+            if (expected != null) clearPairingIfOwnerMismatch(expected)
             val body = SiteJson.stringify(mapOf("idToken" to idToken))
-            val request = requestBuilder("/api/google/signin")
+            val request = requestBuilder("/api/google/signin", expected)
                 .post(body.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
             executeJson(request) { response, json ->
                 val uid = json["uid"] as? String
-                if (expectedUid != null && uid != null && uid != expectedUid) {
+                if (expected != null && uid != null && uid != expected) {
                     // Server verified a different account than the one
                     // signed in locally: keep no pairing from it.
                     clearPairing()
@@ -306,16 +338,16 @@ class SiteClient(
                     .firstNotNullOfOrNull { header -> parsePairingCookie(header) }
                 val fromBody = (json["pairingId"] as? String)
                     ?.takeIf { PAIRING_ID_RE.matches(it) }
-                (fromCookie ?: fromBody)?.let {
-                    storePairingId(it, uid ?: expectedUid)
-                }
+                val storedOk = (fromCookie ?: fromBody)
+                    ?.let { storePairingId(it, uid ?: expected) } ?: false
                 SiteIdentity(
                     uid = uid,
                     email = json["email"] as? String,
                     name = json["name"] as? String,
                     picture = json["picture"] as? String,
                     role = json["role"] as? String,
-                    pairingStored = hasPairing,
+                    pairingStored = storedOk &&
+                        (uid ?: expected)?.let { hasPairingFor(it) } == true,
                 )
             }
         }
@@ -351,9 +383,9 @@ class SiteClient(
             .build()
         val call = Http.streaming.newCall(httpRequest)
         val mine = ActiveChat(call, request.sessionId)
-        val claimed = synchronized(activeChatLock) {
-            if (activeChat == null) {
-                activeChat = mine
+        val claimed = synchronized(sharedActiveChatLock) {
+            if (sharedActiveChat == null) {
+                sharedActiveChat = mine
                 true
             } else {
                 false
@@ -362,7 +394,7 @@ class SiteClient(
         if (!claimed) {
             // Single-flight: a second stream must not overwrite the
             // first stream's cancel target (audit M7).
-            trySendBlocking(
+            trySend(
                 SiteChatEvent.Error(
                     "আগের উত্তর এখনো চলছে — শেষ হলে আবার পাঠান।",
                 ),
@@ -386,7 +418,7 @@ class SiteClient(
                             .getOrNull()
                             ?.let { body -> errorMessageOf(body) }
                             ?: "Server error (${it.code})."
-                        trySendBlocking(SiteChatEvent.Error(message))
+                        trySend(SiteChatEvent.Error(message))
                         close()
                         return
                     }
@@ -400,14 +432,26 @@ class SiteClient(
                             if (event.isDone) return@readSseEvents false
                             val parsed = parseChatEvent(event.data)
                             if (parsed is SiteChatEvent.TurnStarted &&
-                                activeChat === mine
+                                sharedActiveChat === mine
                             ) {
                                 mine.turnId = parsed.turnId
                                 if (parsed.sessionId != null) {
                                     mine.sessionId = parsed.sessionId
                                 }
                             }
-                            trySendBlocking(parsed)
+                            // trySend, never blocking (L9): a slow
+                            // collector must not stall the OkHttp
+                            // thread. Overflow closes the stream
+                            // instead of silently dropping text.
+                            if (trySend(parsed).isFailure) {
+                                close(
+                                    SiteException(
+                                        null,
+                                        "The reply arrived too fast to show.",
+                                    ),
+                                )
+                                return@readSseEvents false
+                            }
                             true
                         }
                         close()
@@ -431,8 +475,8 @@ class SiteClient(
             // Clear ALL active state, only if it is still this
             // stream's — a stale session/turn id must never let a
             // later Stop cancel an unrelated turn (audit M7).
-            synchronized(activeChatLock) {
-                if (activeChat === mine) activeChat = null
+            synchronized(sharedActiveChatLock) {
+                if (sharedActiveChat === mine) sharedActiveChat = null
             }
             call.cancel()
         }
@@ -465,8 +509,8 @@ class SiteClient(
      * leave it running in the background by design).
      */
     suspend fun cancelActiveChat() {
-        val active = synchronized(activeChatLock) {
-            activeChat.also { activeChat = null }
+        val active = synchronized(sharedActiveChatLock) {
+            sharedActiveChat.also { sharedActiveChat = null }
         } ?: return
         active.call.cancel()
         active.sessionId?.let { cancelTurn(it, active.turnId) }
@@ -474,11 +518,23 @@ class SiteClient(
 
     // -- internals ---------------------------------------------------------
 
-    private fun requestBuilder(path: String): Request.Builder {
+    /**
+     * Pairing presentation is account-scoped (audit M2): the stored
+     * pairing is attached ONLY when a Firebase user is signed in and
+     * the pairing belongs to them (legacy unbound counts as theirs
+     * until claimed). Signed out / revoked / mismatched: no header,
+     * so the device never acts as the previous account's pairing.
+     */
+    private fun requestBuilder(
+        path: String,
+        expectedUid: String? = currentUid(),
+    ): Request.Builder {
         val builder = Request.Builder()
             .url(base + path)
             .header("Accept", "application/json")
-        pairingId()?.let { builder.header(PAIRING_HEADER, it) }
+        expectedUid?.let { uid ->
+            pairingIdFor(uid)?.let { builder.header(PAIRING_HEADER, it) }
+        }
         return builder
     }
 
@@ -600,6 +656,17 @@ class SiteClient(
         )
 
     companion object {
+        /** One in-flight chat stream, shared by all instances (L9). */
+        private class ActiveChat(
+            val call: Call,
+            @Volatile var sessionId: String?,
+            @Volatile var turnId: String? = null,
+        )
+
+        @Volatile
+        private var sharedActiveChat: ActiveChat? = null
+        private val sharedActiveChatLock = Any()
+
         /** The owner's deployed site (same default as core Prefs). */
         const val DEFAULT_BASE_URL: String =
             "https://website-builder-agent-1vp3.onrender.com"

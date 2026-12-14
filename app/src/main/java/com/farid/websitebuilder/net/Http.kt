@@ -49,8 +49,12 @@ object Http {
     val streaming: OkHttpClient by lazy {
         baseBuilder()
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(150, TimeUnit.SECONDS) // idle gap, not total stream time;
-            // first byte on queued free lanes (AI Horde) can take minutes (M4)
+            // Idle gap, not total stream time. Must exceed Router's
+            // 180 s idle deadline (pass-3 M3), or the socket dies as
+            // a transport failure before the idle deadline can fire
+            // as a local deadline. Queued lanes (AI Horde) override
+            // this per provider (240 s).
+            .readTimeout(200, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             .callTimeout(0, TimeUnit.SECONDS) // unbounded; caller cancels
             .pingInterval(30, TimeUnit.SECONDS)

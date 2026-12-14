@@ -20,6 +20,8 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 /**
  * প্রজেক্টের ফাইল ট্রি: ফোল্ডার ট্যাপে খোলে/বন্ধ হয়, টেক্সট ফাইল ট্যাপে
@@ -88,7 +90,21 @@ class FilesFragment : Fragment() {
     // retained tens of MB across chats on a 4GB phone.
     private val draftStash =
         LinkedHashMap<String, Pair<String, String>>(16, 0.75f, true)
+    @Volatile
     private var treeGeneration = 0
+    // Conflated single-thread tree walk (pass-3 M5): expand/collapse
+    // taps and refreshes coalesce into one running walk + the
+    // newest pending request instead of a raw Thread per rebuild.
+    private data class TreeRequest(
+        val root: File?,
+        val generation: Int,
+        val expandedSnapshot: Set<String>,
+    )
+    private val treeLock = Any()
+    private var treeExecutor: ExecutorService? = null
+    private var treeRunning = false
+    private var pendingTreeRequest: TreeRequest? = null
+    private var viewDestroyed = false
     // True when editingFile came from savedInstanceState (process
     // death): originalContent is unknown and must be re-read.
     private var restoredEditorPending = false
@@ -101,6 +117,7 @@ class FilesFragment : Fragment() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        synchronized(treeLock) { viewDestroyed = false }
         listView = view.findViewById(R.id.listFiles)
         emptyView = view.findViewById(R.id.tvFilesEmpty)
         pathView = view.findViewById(R.id.tvCurrentPath)
@@ -204,6 +221,12 @@ class FilesFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        synchronized(treeLock) {
+            viewDestroyed = true
+            pendingTreeRequest = null
+            treeExecutor?.shutdown()
+            treeExecutor = null
+        }
         editorDraft = editor?.text?.toString()
         listView = null
         emptyView = null
@@ -258,49 +281,104 @@ class FilesFragment : Fragment() {
     // ---- Tree ---------------------------------------------------------------
 
     private fun rebuildRows() {
-        val root = rootDir
-        val generation = ++treeGeneration
-        val expandedSnapshot = expandedDirs.toSet()
+        val request = TreeRequest(
+            root = rootDir,
+            generation = ++treeGeneration,
+            expandedSnapshot = expandedDirs.toSet(),
+        )
         // Visibility now; rows arrive from IO (tree walk off main).
+        // Previous rows stay visible until the new walk lands.
         listView?.visibility = if (editingFile != null) View.GONE else View.VISIBLE
         if (editingFile == null) emptyView?.visibility = View.GONE
-        Thread {
-            val built = if (root != null && root.isDirectory) {
-                val out = mutableListOf<Row>()
-                val truncated = booleanArrayOf(false)
-                appendChildren(
-                    root, root, depth = 0, out,
-                    ancestors = emptySet(),
-                    expandedSnapshot = expandedSnapshot,
-                    truncated = truncated,
-                )
-                if (truncated[0]) {
-                    out.add(
-                        Row(
-                            file = root,
-                            depth = 0,
-                            expanded = false,
-                            name = "আরো ফাইল আছে — তালিকা ছোট করে " +
-                                "দেখানো হচ্ছে",
-                            isTruncationNote = true,
-                        ),
-                    )
+        val executor = synchronized(treeLock) {
+            when {
+                viewDestroyed -> return
+                treeRunning -> {
+                    pendingTreeRequest = request
+                    return
                 }
-                out
-            } else {
-                emptyList()
+                else -> {
+                    treeRunning = true
+                    treeExecutor?.takeUnless { it.isShutdown }
+                        ?: Executors.newSingleThreadExecutor { runnable ->
+                            Thread(runnable, "files-tree")
+                                .apply { isDaemon = true }
+                        }.also { treeExecutor = it }
+                }
             }
-            listView?.post {
-                if (generation != treeGeneration) return@post
-                rows = built
-                adapter.notifyDataSetChanged()
-                val showEmpty = rows.isEmpty() && editingFile == null
-                emptyView?.visibility =
-                    if (showEmpty) View.VISIBLE else View.GONE
-                listView?.visibility =
-                    if (editingFile != null) View.GONE else View.VISIBLE
+        }
+        try {
+            executor.execute { runTreeRequest(request) }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            synchronized(treeLock) { treeRunning = false }
+        }
+    }
+
+    private fun runTreeRequest(request: TreeRequest) {
+        val root = request.root
+        val built = if (root != null && root.isDirectory) {
+            val out = mutableListOf<Row>()
+            val truncated = booleanArrayOf(false)
+            appendChildren(
+                root, root, depth = 0, out,
+                ancestors = emptySet(),
+                expandedSnapshot = request.expandedSnapshot,
+                truncated = truncated,
+                generation = request.generation,
+            )
+            if (truncated[0] &&
+                request.generation == treeGeneration
+            ) {
+                out.add(
+                    Row(
+                        file = root,
+                        depth = 0,
+                        expanded = false,
+                        name = "আরো ফাইল আছে — তালিকা ছোট করে " +
+                            "দেখানো হচ্ছে",
+                        isTruncationNote = true,
+                    ),
+                )
             }
-        }.start()
+            out
+        } else {
+            emptyList()
+        }
+        listView?.post {
+            if (request.generation != treeGeneration) return@post
+            rows = built
+            adapter.notifyDataSetChanged()
+            val showEmpty = rows.isEmpty() && editingFile == null
+            emptyView?.visibility =
+                if (showEmpty) View.VISIBLE else View.GONE
+            listView?.visibility =
+                if (editingFile != null) View.GONE else View.VISIBLE
+        }
+        // Conflation: run only the newest pending request, if any.
+        val next = synchronized(treeLock) {
+            val pending = pendingTreeRequest
+            pendingTreeRequest = null
+            if (pending == null || viewDestroyed) treeRunning = false
+            pending?.takeUnless { viewDestroyed }
+        }
+        if (next != null) {
+            val executor = synchronized(treeLock) {
+                if (viewDestroyed) {
+                    treeRunning = false
+                    return
+                }
+                treeExecutor?.takeUnless { it.isShutdown }
+                    ?: Executors.newSingleThreadExecutor { runnable ->
+                        Thread(runnable, "files-tree")
+                            .apply { isDaemon = true }
+                    }.also { treeExecutor = it }
+            }
+            try {
+                executor.execute { runTreeRequest(next) }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                synchronized(treeLock) { treeRunning = false }
+            }
+        }
     }
 
     private fun appendChildren(
@@ -311,7 +389,11 @@ class FilesFragment : Fragment() {
         ancestors: Set<String>,
         expandedSnapshot: Set<String>,
         truncated: BooleanArray,
+        generation: Int,
     ) {
+        // Superseded by a newer rebuild: abandon this walk early
+        // instead of finishing a tree nobody will render.
+        if (generation != treeGeneration) return
         // Depth cap + ancestor set: a symlinked dir pointing at an
         // ancestor (still inside the root) would otherwise recurse
         // exponentially until MAX_ROWS.
@@ -363,7 +445,7 @@ class FilesFragment : Fragment() {
             if (expanded) {
                 appendChildren(
                     root, child, depth + 1, out, ancestors + dirPath,
-                    expandedSnapshot, truncated,
+                    expandedSnapshot, truncated, generation,
                 )
             }
         }

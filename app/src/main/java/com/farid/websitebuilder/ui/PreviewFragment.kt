@@ -1,5 +1,6 @@
 package com.farid.websitebuilder.ui
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Typeface
 import android.net.Uri
@@ -66,11 +67,19 @@ class PreviewFragment : Fragment() {
     private var hasProjectDirOverride = false
     private var previewVisible = true
     private var switchGeneration = 0
-    // Generated pages may load https CDN assets; the user can turn
-    // that egress off from the label under the toolbar (M8).
+    // Generated pages may load https CDN assets only after the user
+    // opts in per project from the label under the toolbar: default
+    // OFF (pass-3 M8), persisted per project path, so one untrusted
+    // chat cannot silently egress and toggling one project does not
+    // change another. @Volatile: shouldInterceptRequest reads it on
+    // a background thread.
     @Volatile
-    private var internetAllowed = true
+    private var internetAllowed = false
     private var internetLabel: TextView? = null
+    // Consecutive renderer deaths without a successful page finish;
+    // at 2 we stop auto-reloading a page that OOMs the renderer
+    // (pass-3 M3 crash loop) and wait for a manual reload.
+    private var rendererDeaths = 0
 
     private fun effectiveProjectArg(): String? =
         if (hasProjectDirOverride) projectDirOverride
@@ -96,11 +105,10 @@ class PreviewFragment : Fragment() {
                 hasProjectDirOverride = true
                 projectDirOverride = savedInstanceState.getString(STATE_PROJECT_DIR)
             }
-            internetAllowed = savedInstanceState
-                .getBoolean(STATE_INTERNET, internetAllowed)
         }
         projectDir = resolveProjectDir(effectiveProjectArg())
         indexFile = projectDir?.let { findIndex(it) }
+        loadInternetPreference()
 
         configureWebView(web)
         defaultUserAgent = web.settings.userAgentString
@@ -108,7 +116,12 @@ class PreviewFragment : Fragment() {
         addInternetLabel(view)
         btnPhone?.setOnClickListener { setDesktopMode(false) }
         btnDesktop?.setOnClickListener { setDesktopMode(true) }
-        view.findViewById<Button>(R.id.btnReload).setOnClickListener { loadPreview() }
+        view.findViewById<Button>(R.id.btnReload).setOnClickListener {
+            // Manual reload is the way out of the renderer-crash
+            // give-up state, so it resets the death counter.
+            rendererDeaths = 0
+            loadPreview()
+        }
 
         updateToggleUi()
         loadPreview()
@@ -127,7 +140,8 @@ class PreviewFragment : Fragment() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(STATE_DESKTOP, desktopMode)
-        outState.putBoolean(STATE_INTERNET, internetAllowed)
+        // Internet opt-in is persisted per project in prefs, not in
+        // saved state (which was fragment-global and reset to ON).
         if (hasProjectDirOverride) {
             outState.putString(STATE_PROJECT_DIR, projectDirOverride)
         }
@@ -155,9 +169,42 @@ class PreviewFragment : Fragment() {
     /** Reloads index.html from disk; call after the agent rewrites files. */
     fun refresh() {
         if (context == null) return // detached: keep state for re-attach
+        // Files were rewritten (or the chat switched): a page that
+        // previously OOMed the renderer may be fixed now.
+        rendererDeaths = 0
         projectDir = resolveProjectDir(effectiveProjectArg())
         indexFile = projectDir?.let { findIndex(it) }
+        loadInternetPreference()
         loadPreview()
+    }
+
+    /** Per-project internet opt-in, default off; keyed by path hash. */
+    private fun loadInternetPreference() {
+        val root = projectDir
+        val ctx = context
+        internetAllowed = if (root == null || ctx == null) {
+            false
+        } else {
+            ctx.getSharedPreferences(PREFS_PREVIEW, Context.MODE_PRIVATE)
+                .getBoolean(internetPrefKey(root), false)
+        }
+        updateInternetLabel()
+    }
+
+    private fun persistInternetPreference() {
+        val root = projectDir ?: return
+        val ctx = context ?: return
+        ctx.getSharedPreferences(PREFS_PREVIEW, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(internetPrefKey(root), internetAllowed)
+            .apply()
+    }
+
+    private fun internetPrefKey(root: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(root.canonicalPath.toByteArray(Charsets.UTF_8))
+        return "internet_" +
+            digest.take(16).joinToString("") { "%02x".format(it) }
     }
 
     /**
@@ -174,6 +221,7 @@ class PreviewFragment : Fragment() {
         }
         hasProjectDirOverride = true
         projectDirOverride = path
+        rendererDeaths = 0
         val web = webView
         if (context == null || web == null) return
         val generation = ++switchGeneration
@@ -196,6 +244,7 @@ class PreviewFragment : Fragment() {
     private fun setDesktopMode(desktop: Boolean) {
         if (desktopMode == desktop) return
         desktopMode = desktop
+        rendererDeaths = 0 // manual reload
         updateToggleUi()
         loadPreview()
     }
@@ -255,7 +304,8 @@ class PreviewFragment : Fragment() {
                         val root = projectDir
                         when {
                             target == null || root == null ||
-                                !isInside(root, target) -> {
+                                !isInside(root, target) ||
+                                isProtectedProjectFile(root, target) -> {
                                 toast("প্রজেক্টের বাইরের ফাইল খোলা যাবে না।")
                                 true
                             }
@@ -265,7 +315,10 @@ class PreviewFragment : Fragment() {
                                     val rel = index.canonicalPath
                                         .removePrefix(root.canonicalPath + "/")
                                     view?.loadUrl(
-                                        "https://" + previewHost() + "/" + rel,
+                                        "https://" + previewHost() + "/" +
+                                            rel.split('/').joinToString("/") {
+                                                Uri.encode(it)
+                                            },
                                     )
                                 } else {
                                     toast("এই ফোল্ডারে index.html নেই।")
@@ -280,7 +333,7 @@ class PreviewFragment : Fragment() {
                             // Navigation inside this project's own
                             // virtual origin (served from disk below).
                             false
-                        } else if (url.host?.endsWith(".preview.local") == true) {
+                        } else if (PreviewFilePolicy.isPreviewHost(url.host)) {
                             true // another project's origin: never
                         } else if (!internetAllowed) {
                             true
@@ -337,7 +390,7 @@ class PreviewFragment : Fragment() {
                 return when (url.scheme?.lowercase()) {
                     "https" -> when {
                         url.host == previewHost() -> serveProjectFile(url)
-                        url.host?.endsWith(".preview.local") == true ->
+                        PreviewFilePolicy.isPreviewHost(url.host) ->
                             blockedResponse()
                         internetAllowed -> null
                         else -> blockedResponse()
@@ -347,7 +400,8 @@ class PreviewFragment : Fragment() {
                         val target = fileUrlTarget(url)
                         val root = projectDir
                         if (target != null && root != null &&
-                            isInside(root, target)
+                            isInside(root, target) &&
+                            !isProtectedProjectFile(root, target)
                         ) {
                             null
                         } else {
@@ -370,15 +424,40 @@ class PreviewFragment : Fragment() {
                     showEmpty(true)
                 }
             }
+            override fun onPageFinished(view: WebView?, url: String?) {
+                // A page that finished loading breaks the consecutive-
+                // death chain; only deaths during load count toward
+                // the give-up limit.
+                val host = url?.let { runCatching { Uri.parse(it).host }
+                    .getOrNull() }
+                if (host != null && host == previewHost()) {
+                    rendererDeaths = 0
+                }
+            }
+
             override fun onRenderProcessGone(
                 view: WebView?,
                 detail: RenderProcessGoneDetail?,
             ): Boolean {
                 // Renderer OOM/crash on a heavy generated site must not
-                // kill the whole app: recreate the WebView and reload.
+                // kill the whole app: recreate the WebView and reload
+                // ONCE. A page that kills the renderer again before
+                // finishing must not loop recreate/toast forever on a
+                // 4GB phone (pass-3 M3): give up to the empty state
+                // and wait for the manual reload button.
                 val old = view ?: webView
-                if (old != null) recreateWebView(old)
-                toast("প্রিভিউ আবার লোড করা হচ্ছে…")
+                rendererDeaths++
+                val giveUp = rendererDeaths >= 2
+                if (old != null) recreateWebView(old, reload = !giveUp)
+                if (giveUp) {
+                    emptyView?.text =
+                        "প্রিভিউ বারবার বন্ধ হয়ে যাচ্ছে — সাইটটি খুব ভারী " +
+                            "হতে পারে। উপরের রিলোড বোতামে আবার চেষ্টা করুন।"
+                    showEmpty(true)
+                    toast("প্রিভিউ লোড করা যাচ্ছে না।")
+                } else {
+                    toast("প্রিভিউ আবার লোড করা হচ্ছে…")
+                }
                 return true
             }
             // onReceivedSslError deliberately not overridden: the
@@ -410,8 +489,9 @@ class PreviewFragment : Fragment() {
         // Re-validate at load time: index.html could have been swapped
         // for a symlink out of the project since it was resolved.
         if (index == null || root == null || !index.isFile ||
-            !isInside(root, index)
+            !isInside(root, index) || isProtectedProjectFile(root, index)
         ) {
+            emptyView?.setText(R.string.preview_no_index)
             showEmpty(true)
             web.loadUrl("about:blank")
             return
@@ -436,28 +516,53 @@ class PreviewFragment : Fragment() {
         // Per-project virtual https origin: each chat's localStorage /
         // cookies are isolated (shared file:// origin bled across
         // chats). Files are served from disk in shouldInterceptRequest.
-        web.loadUrl("https://" + previewHost() + "/" + index.name)
+        web.loadUrl(
+            "https://" + previewHost() + "/" + Uri.encode(index.name),
+        )
     }
 
     /** Stable per-project host; hash of the canonical project path. */
-    private fun previewHost(): String? {
-        val root = projectDir ?: return null
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest(root.canonicalPath.toByteArray(Charsets.UTF_8))
-        val hex = digest.take(8).joinToString("") { "%02x".format(it) }
-        return "p$hex.preview.local"
+    private fun previewHost(): String? =
+        projectDir?.let { PreviewFilePolicy.hostForProject(it.canonicalPath) }
+
+    /**
+     * True when [target]'s canonical path inside [root] is a protected
+     * file (dotfile/dot-dir, .env*, key material, attachments/).
+     * Canonical, so a symlink with an innocent name pointing at .env
+     * is still refused (pass-3 H1).
+     */
+    private fun isProtectedProjectFile(root: File, target: File): Boolean {
+        val rootPath = root.canonicalPath
+        val path = target.canonicalPath
+        if (path == rootPath) return false
+        if (!path.startsWith(rootPath + File.separator)) return true
+        val rel = path.removePrefix(rootPath + File.separator)
+            .replace(File.separatorChar, '/')
+        return PreviewFilePolicy.isProtectedRelativePath(rel)
     }
 
     /** Serve one project file for the virtual origin; traversal-proof. */
     private fun serveProjectFile(url: Uri): WebResourceResponse {
         val root = projectDir ?: return blockedResponse()
-        val rawPath = url.path?.removePrefix("/").orEmpty()
-        val decoded = runCatching { Uri.decode(rawPath) }.getOrDefault(rawPath)
-        var target = File(root, decoded.ifBlank { "index.html" })
+        // encodedPath + one percent-decode in the policy: url.path is
+        // already decoded, and decoding twice 404s names with %/+.
+        val rel = PreviewFilePolicy.resolveRelativePath(url.encodedPath)
+            ?: return blockedResponse()
+        // H1: generated JS must never read secrets same-origin —
+        // .env/.git/attachments/key files are refused here exactly as
+        // FilesFragment refuses to open them.
+        if (PreviewFilePolicy.isProtectedRelativePath(rel)) {
+            return blockedResponse()
+        }
+        var target = File(root, rel)
         if (target.isDirectory) {
             target = findIndex(target.canonicalFile) ?: return blockedResponse()
         }
-        if (!target.isFile || !isInside(root, target)) return blockedResponse()
+        if (!target.isFile || !isInside(root, target) ||
+            isProtectedProjectFile(root, target)
+        ) {
+            return blockedResponse()
+        }
         val mime = when (target.extension.lowercase()) {
             "html", "htm" -> "text/html"
             "css" -> "text/css"
@@ -481,13 +586,26 @@ class PreviewFragment : Fragment() {
             "pdf" -> "application/pdf"
             else -> "application/octet-stream"
         }
+        // M1: shouldInterceptRequest never sees WebSocket/WebRTC, so
+        // "internet off" also needs a CSP on served documents (and on
+        // service-worker scripts, which get their own policy from
+        // their script response): connect-src 'self' refuses wss://
+        // and cross-origin fetch/XHR/EventSource at the engine level.
+        val headers = if (internetAllowed) {
+            mapOf("Cache-Control" to "no-store")
+        } else {
+            mapOf(
+                "Cache-Control" to "no-store",
+                "Content-Security-Policy" to PreviewFilePolicy.OFFLINE_CSP,
+            )
+        }
         return try {
             WebResourceResponse(
                 mime,
                 "utf-8",
                 200,
                 "OK",
-                mapOf("Cache-Control" to "no-store"),
+                headers,
                 FileInputStream(target),
             )
         } catch (_: Exception) {
@@ -495,13 +613,37 @@ class PreviewFragment : Fragment() {
         }
     }
 
-    private fun recreateWebView(old: WebView) {
-        val parent = old.parent as? ViewGroup
-        val index = parent?.indexOfChild(old) ?: -1
-        val params = old.layoutParams
+    private fun recreateWebView(old: WebView, reload: Boolean = true) {
+        var parent = old.parent as? ViewGroup
+        var index = parent?.indexOfChild(old) ?: -1
+        var params = old.layoutParams
         parent?.removeView(old)
         runCatching { old.destroy() }
         val ctx = context ?: run {
+            webView = null
+            return
+        }
+        if (parent == null) {
+            // Old WebView was already detached: re-attach into the
+            // FrameLayout that holds the empty view instead of
+            // loading invisibly into an unattached WebView (M3).
+            val empty = emptyView
+            parent = empty?.parent as? ViewGroup
+            index = if (parent != null && empty != null) {
+                parent.indexOfChild(empty).coerceAtLeast(0)
+            } else {
+                -1
+            }
+            if (params == null) {
+                params = android.widget.FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+            }
+        }
+        if (parent == null) {
+            // No container to attach to (view destroyed): do not
+            // create/load a WebView nobody can see or stop.
             webView = null
             return
         }
@@ -514,11 +656,9 @@ class PreviewFragment : Fragment() {
         if (defaultUserAgent == null) {
             defaultUserAgent = fresh.settings.userAgentString
         }
-        if (parent != null && index >= 0) {
-            parent.addView(fresh, index)
-        }
+        parent.addView(fresh, if (index >= 0) index else parent.childCount)
         if (previewVisible) fresh.onResume()
-        loadPreview()
+        if (reload) loadPreview()
     }
 
     /** Honest internet-egress label + tap toggle under the toolbar. */
@@ -543,6 +683,8 @@ class PreviewFragment : Fragment() {
             isFocusable = true
             setOnClickListener {
                 internetAllowed = !internetAllowed
+                persistInternetPreference()
+                rendererDeaths = 0 // manual reload
                 updateInternetLabel()
                 loadPreview()
             }
@@ -649,7 +791,7 @@ class PreviewFragment : Fragment() {
         const val ARG_PROJECT_DIR = "arg_project_dir"
         private const val STATE_DESKTOP = "state_desktop"
         private const val STATE_PROJECT_DIR = "state_project_dir"
-        private const val STATE_INTERNET = "state_internet"
+        private const val PREFS_PREVIEW = "preview_prefs"
         private const val DESKTOP_WIDTH_CSS_PX = 1280f
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
@@ -659,5 +801,124 @@ class PreviewFragment : Fragment() {
             PreviewFragment().apply {
                 arguments = Bundle().apply { putString(ARG_PROJECT_DIR, projectDir) }
             }
+    }
+}
+
+/**
+ * Pure preview-origin / file-serving policy (JVM-testable, pass-3 L11):
+ * which host a project gets, which relative paths generated JS may
+ * never read, and how an encoded URL path resolves inside the root.
+ */
+internal object PreviewFilePolicy {
+
+    /**
+     * CSP served with every project file while internet is off.
+     * `connect-src 'self'` is the only in-WebView lever that also
+     * covers WebSocket (wss://) and EventSource, which never reach
+     * shouldInterceptRequest (pass-3 M1).
+     */
+    const val OFFLINE_CSP: String =
+        "connect-src 'self'; frame-src 'self' data: blob:; " +
+            "form-action 'self'; base-uri 'self'; " +
+            "object-src 'self' data: blob:; worker-src 'self' blob:"
+
+    private val PREVIEW_HOST = Regex("""p\.preview[0-9a-f]{16}""")
+    private val KEY_EXTENSIONS = setOf(
+        "key", "pem", "p12", "pfx", "jks", "keystore",
+    )
+    private val KEY_FILENAMES = setOf(
+        "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+        "credentials.json", ".npmrc", ".pypirc", ".netrc",
+    )
+
+    /**
+     * Per-project host with NO shared parent domain (pass-3 M2): the
+     * unique fake TLD `preview<hash>` means a page cannot set a
+     * parent-domain cookie (`domain=.preview.local` under the old
+     * scheme) that other projects would receive; the TLD itself is
+     * a public suffix under the default PSL rule, so even
+     * `domain=.preview<hash>` is rejected. The host is only ever
+     * intercepted and served from disk — it never reaches DNS.
+     * Changing the scheme resets preview localStorage/cookies once.
+     */
+    fun hostForProject(canonicalPath: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(canonicalPath.toByteArray(Charsets.UTF_8))
+        val hex = digest.take(8).joinToString("") { "%02x".format(it) }
+        return "p.preview$hex"
+    }
+
+    /** Own or another project's preview host (incl. the legacy scheme). */
+    fun isPreviewHost(host: String?): Boolean {
+        val h = host?.lowercase() ?: return false
+        return h.endsWith(".preview.local") || PREVIEW_HOST.matches(h)
+    }
+
+    /**
+     * Paths generated JS must never read same-origin (pass-3 H1):
+     * any dotfile/dot-dir segment (.env, .git/, .npmrc, …), *.env,
+     * key material (*.key/pem/p12/…, id_rsa, credentials.json), and
+     * the top-level attachments/ folder (user uploads, not site
+     * assets). Mirrors FilesFragment's protected-.env rule, wider.
+     */
+    fun isProtectedRelativePath(relativePath: String): Boolean {
+        val segments = relativePath.split('/', '\\')
+            .filter { it.isNotEmpty() && it != "." }
+        if (segments.isEmpty()) return false
+        if (segments.any { it.startsWith(".") }) return true
+        if (segments.first().equals("attachments", ignoreCase = true)) {
+            return true
+        }
+        val name = segments.last().lowercase()
+        if (name in KEY_FILENAMES) return true
+        if (name.endsWith(".env")) return true
+        if ("private" in name && "key" in name) return true
+        val ext = name.substringAfterLast('.', "")
+        return ext in KEY_EXTENSIONS
+    }
+
+    /**
+     * Encoded URL path -> safe relative path inside the project, or
+     * null. Percent-decodes exactly once (UTF-8); rejects traversal
+     * segments (including encoded ones), backslashes, NUL/control
+     * characters and malformed percent escapes. Blank -> index.html.
+     */
+    fun resolveRelativePath(encodedPath: String?): String? {
+        if (encodedPath == null) return null
+        val decoded = percentDecodeOnce(encodedPath) ?: return null
+        if (decoded.any { it.code < 0x20 || it.code == 0x7F || it == '\\' }) {
+            return null
+        }
+        val segments = decoded.split('/')
+            .filter { it.isNotEmpty() && it != "." }
+        if (segments.any { it == ".." }) return null
+        return if (segments.isEmpty()) {
+            "index.html"
+        } else {
+            segments.joinToString("/")
+        }
+    }
+
+    private fun percentDecodeOnce(value: String): String? {
+        val bytes = java.io.ByteArrayOutputStream(value.length)
+        var i = 0
+        while (i < value.length) {
+            val c = value[i]
+            if (c == '%') {
+                if (i + 2 >= value.length) return null
+                val hi = Character.digit(value[i + 1], 16)
+                val lo = Character.digit(value[i + 2], 16)
+                if (hi < 0 || lo < 0) return null
+                bytes.write(hi * 16 + lo)
+                i += 3
+            } else {
+                bytes.write(c.toString().toByteArray(Charsets.UTF_8))
+                i++
+            }
+        }
+        val decoded = String(bytes.toByteArray(), Charsets.UTF_8)
+        // Invalid UTF-8 decodes to U+FFFD; refuse rather than guess
+        // which file was meant.
+        return decoded.takeUnless { '\uFFFD' in it }
     }
 }

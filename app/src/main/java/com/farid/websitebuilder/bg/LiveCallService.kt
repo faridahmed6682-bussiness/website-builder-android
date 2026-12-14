@@ -34,6 +34,15 @@ object LiveCallBridge {
     @Volatile
     var replyProvider: (suspend (String, (String) -> Unit) -> String)? = null
 
+    /**
+     * Preferred provider (voice M1): carries questionPending +
+     * pendingOptions so answer words are not hijacked as commands.
+     * Core wires this alongside [replyProvider]; when set it wins.
+     */
+    @Volatile
+    var richReplyProvider:
+        (suspend (String, (String) -> Unit) -> LiveCallReply)? = null
+
     @Volatile
     var listener: LiveCallListener? = null
 }
@@ -147,7 +156,25 @@ class LiveCallService : Service() {
                 if (call == null) stopSelf(startId) else call.tapToTalk()
             }
             ACTION_START, null -> startCall(startId)
-            else -> if (liveCall == null) stopSelf(startId)
+            else -> {
+                // P3-BG-06: unknown action. In a call, re-promote
+                // (this start may have re-armed the FGS contract) and
+                // keep the call; a non-primary result means the mic
+                // FGS is gone, so end honestly like startCall does.
+                // With no call, promote before stopping so a future
+                // startForegroundService sender's contract is honoured
+                // instead of stopping unpromoted.
+                if (liveCall != null) {
+                    if (promoteToForeground() != PromoteResult.PRIMARY) {
+                        notifyCallFailed()
+                        endCall()
+                    }
+                } else {
+                    val promote = promoteToForeground()
+                    if (promote != PromoteResult.FAILED) stopForegroundCompat()
+                    stopSelf(startId)
+                }
+            }
         }
         return START_NOT_STICKY
     }
@@ -214,7 +241,8 @@ class LiveCallService : Service() {
                 replyProvider = provider ?: { _, _ ->
                     "সহকারী এখনো তৈরি হয়নি — অ্যাপ খুলে আবার চেষ্টা করুন।"
                 },
-                listener = makeForwardingListener(gen)
+                listener = makeForwardingListener(gen),
+                richReplyProvider = LiveCallBridge.richReplyProvider,
             )
             liveCall = call
             _state.value = LiveCallUiState(
@@ -397,49 +425,51 @@ class LiveCallService : Service() {
 
     /**
      * Promote to foreground. PRIMARY = microphone (the working type).
-     * FALLBACK = dataSync, which needs no runtime prerequisite and
-     * exists only to honour the startForegroundService contract when
-     * microphone is refused — stopSelf() does NOT cancel that debt,
-     * and an unpromoted stop crashes the process with
+     * FALLBACK = dataSync, then shortService (P3-BG-05, API 34+,
+     * ~3 min, no permission) — neither needs a runtime prerequisite,
+     * and both exist only to honour the startForegroundService
+     * contract when microphone is refused: stopSelf() does NOT cancel
+     * that debt, and an unpromoted stop can crash the process with
      * ForegroundServiceDidNotStartInTimeException (BG-01). A typeless
      * retry is useless on API 34+: it falls back to the manifest type
      * (microphone) and throws the same way. Callers must not run a
-     * call on FALLBACK; they notify and stop.
+     * call on FALLBACK; they notify and stop. FAILED = every type was
+     * refused (on API <29 no typed fallback exists); the contract is
+     * then NOT honoured and the process can still be killed.
      *
      * Requires the manifest to declare
-     * foregroundServiceType="microphone|dataSync" (the
+     * foregroundServiceType="microphone|dataSync|shortService" (the
      * FOREGROUND_SERVICE_DATA_SYNC permission is already declared);
-     * until then the fallback attempt throws and is reported as
-     * FAILED, exactly as before this fix.
+     * until shortService is declared there, that attempt throws and
+     * is reported as FAILED, exactly as before.
      */
     private fun promoteToForeground(): PromoteResult {
         Notifications.ensureFgsChannels(this)
         val primaryType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         } else 0
-        try {
-            ServiceCompat.startForeground(
-                this, Notifications.ID_LIVE_CALL, callNotification(), primaryType
-            )
-            return PromoteResult.PRIMARY
-        } catch (_: SecurityException) {
-            // Mic prerequisite lost between check and promotion (revoked).
-        } catch (_: IllegalStateException) {
-            // ForegroundServiceStartNotAllowedException (API 31+): the app
-            // was backgrounded before promotion (while-in-use rule).
+        if (tryPromote(primaryType)) return PromoteResult.PRIMARY
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return PromoteResult.FAILED
         }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return PromoteResult.FAILED
-        return try {
-            ServiceCompat.startForeground(
-                this, Notifications.ID_LIVE_CALL, callNotification(),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-            PromoteResult.FALLBACK
-        } catch (_: SecurityException) {
-            PromoteResult.FAILED
-        } catch (_: IllegalStateException) {
-            PromoteResult.FAILED
-        }
+        val fallback = tryPromote(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) ||
+            (Build.VERSION.SDK_INT >= 34 &&
+                tryPromote(ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE))
+        return if (fallback) PromoteResult.FALLBACK else PromoteResult.FAILED
+    }
+
+    private fun tryPromote(type: Int): Boolean = try {
+        ServiceCompat.startForeground(
+            this, Notifications.ID_LIVE_CALL, callNotification(), type
+        )
+        true
+    } catch (_: SecurityException) {
+        // Mic prerequisite lost between check and promotion (revoked).
+        false
+    } catch (_: IllegalStateException) {
+        // ForegroundServiceStartNotAllowedException (API 31+): the app
+        // was backgrounded before promotion (while-in-use rule).
+        false
     }
 
     private fun stopForegroundCompat() {
@@ -478,11 +508,18 @@ class LiveCallService : Service() {
                     // (user-mute alone lets a reply finish, which would talk
                     // over the phone call), keep the call up.
                     AudioManager.AUDIOFOCUS_LOSS,
-                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK ->
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT ->
                         liveCall?.suspendForAudioFocus()
-                    AudioManager.AUDIOFOCUS_GAIN ->
-                        liveCall?.resumeAfterAudioFocus(resumeListening = !muted)
+                    // Duckable loss (nav prompt): lower TTS, keep the
+                    // call/mic up instead of suspending + re-speaking.
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK ->
+                        liveCall?.setDucked(true)
+                    AudioManager.AUDIOFOCUS_GAIN -> {
+                        liveCall?.setDucked(false)
+                        liveCall?.resumeAfterAudioFocus(
+                            resumeListening = !muted,
+                        )
+                    }
                 }
             }
             .build()
@@ -530,11 +567,13 @@ class LiveCallService : Service() {
         if (noisyReceiver != null) return
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                // Headset pulled: mute rather than blasting the speaker.
+                // Headset pulled: cut TTS at once (mute alone lets
+                // speech finish on the speaker) AND mute the mic.
                 if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY &&
-                    !muted && isCurrentCall(gen)
+                    isCurrentCall(gen)
                 ) {
-                    setMuted(true)
+                    liveCall?.interruptSpeakingForNoisyRoute()
+                    if (!muted) setMuted(true)
                 }
             }
         }

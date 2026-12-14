@@ -47,6 +47,12 @@ data class GitHubPage<T>(
     val items: List<T>,
     val hasNext: Boolean,
     val totalCount: Int? = null,
+    /**
+     * Raw page number to request next, when it is not simply
+     * `page + 1` (issue listing consumes several raw pages to fill one
+     * result after PR filtering; pass-3 M1). Null = page + 1.
+     */
+    val nextPage: Int? = null,
 )
 
 /** Result of createBranch: [created] is false for a pre-existing branch (M10). */
@@ -88,6 +94,8 @@ class GitHubException(
     val rateLimitResetEpochSec: Long? = null,
     /** Seconds to wait before retrying (secondary rate limit), if reported. */
     val retryAfterSec: Long? = null,
+    /** `X-RateLimit-Remaining`, if GitHub reported one (pass-3 M2). */
+    val rateLimitRemaining: Int? = null,
 ) : IOException(message) {
     /**
      * Only 401 means the credential itself is bad. A 403 is usually a
@@ -96,10 +104,16 @@ class GitHubException(
      */
     val isAuthError: Boolean get() = statusCode == 401
 
-    /** 429, or a 403 that actually carries rate-limit timing headers. */
+    /**
+     * 429, or a 403 that is actually a rate limit (pass-3 M2):
+     * GitHub sends `X-RateLimit-Reset` on ordinary 403s too, so the
+     * reset header alone proves nothing. A 403 counts only with
+     * `Retry-After` (secondary limit) or remaining quota exhausted.
+     */
     val isRateLimited: Boolean
         get() = statusCode == 429 ||
-            (statusCode == 403 && (rateLimitResetEpochSec != null || retryAfterSec != null))
+            (statusCode == 403 &&
+                (retryAfterSec != null || rateLimitRemaining == 0))
 }
 
 /**
@@ -125,6 +139,25 @@ internal fun requireGitHubBaseUrl(baseUrl: String): String {
             (!isGitHub || parsed.port == 443),
     ) { "GitHub base URL must be https://api.github.com" }
     return baseUrl.trim().trimEnd('/')
+}
+
+/**
+ * Parse `X-OAuth-Scopes` (pass-3 M4). Absent header = unknown
+ * (fine-grained PAT). An EMPTY header is ambiguous in the wild: for a
+ * classic token (`ghp_`/`gho_`) it means no scopes granted; for a
+ * fine-grained token (`github_pat_`) it is treated as unknown rather
+ * than refusing the recommended token type.
+ */
+internal fun parseOAuthScopesHeader(
+    header: String?,
+    token: String?,
+): List<String>? {
+    if (header == null) return null
+    val scopes = header.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+    if (scopes.isNotEmpty()) return scopes
+    val classic = token != null &&
+        (token.startsWith("ghp_") || token.startsWith("gho_"))
+    return if (classic) emptyList() else null
 }
 
 /** GitHub error body -> human detail, incl. the errors[] validation list. */
@@ -183,9 +216,10 @@ class GitHubClient(
             name = json.str("name"),
             avatarUrl = json.str("avatar_url"),
             htmlUrl = json.str("html_url"),
-            oauthScopes = result.headers["x-oauth-scopes"]?.let { header ->
-                header.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-            },
+            oauthScopes = parseOAuthScopesHeader(
+                result.headers["x-oauth-scopes"],
+                tokenProvider(),
+            ),
         )
     }
 
@@ -294,7 +328,21 @@ class GitHubClient(
         confirmDefaultBranch: Boolean = false,
         confirmExecutableConfig: Boolean = false,
     ): String {
-        require(files.isNotEmpty()) { "No files to push" }
+        // Caps live here, not only in the tool layer, so a direct
+        // caller cannot push unbounded (pass-3 M5). Each file becomes
+        // one blob request, so the count cap also bounds request fan-out.
+        require(files.size in 1..MAX_PUSH_FILES) {
+            "Push takes 1-$MAX_PUSH_FILES files per commit " +
+                "(${files.size} given). Split the push."
+        }
+        val totalChars = files.sumOf { it.content.length }
+        require(totalChars <= MAX_PUSH_CHARS) {
+            "Pushed content is too large for one commit " +
+                "($totalChars chars, max $MAX_PUSH_CHARS). Split the push."
+        }
+        require(message.isNotBlank() && message.length <= 10_000) {
+            "Commit message must be 1-10000 chars"
+        }
         requireValidGitRefName(branch)
         requireNoSecretMaterial(message, "the commit message")
         // Validate + normalize every path BEFORE creating any blob, so a
@@ -384,7 +432,14 @@ class GitHubClient(
         return commitSha
     }
 
-    /** Open a DRAFT pull request [head] → [base]. */
+    /**
+     * Open a DRAFT pull request [head] → [base]. Same fences as
+     * [GitHubWork.createDraftPullRequest] (pass-3 M5): title/body
+     * caps, and the compare-API diff check — secret-path files are
+     * refused, code-execution config and ≥300-file diffs need
+     * [confirmExecutableConfig]. Prefer the Work version; this
+     * duplicate must never be the weaker door.
+     */
     suspend fun createDraftPullRequest(
         owner: String,
         repo: String,
@@ -392,12 +447,28 @@ class GitHubClient(
         head: String,
         base: String,
         body: String = "",
+        confirmExecutableConfig: Boolean = false,
     ): GitHubPullRequest {
+        require(title.isNotBlank() && head.isNotBlank() && base.isNotBlank()) {
+            "PR title, head and base must not be blank"
+        }
+        require(title.length <= 256) { "PR title is too long (max 256 chars)" }
+        require(body.length <= 65_536) { "PR body is too long" }
         // Ref validation rejects cross-fork "user:branch" heads (M10).
         requireValidGitRefName(head, "PR head branch")
         requireValidGitRefName(base, "PR base branch")
         requireNoSecretMaterial(title, "the PR title")
         requireNoSecretMaterial(body, "the PR body")
+        val changed = request(
+            "GET",
+            "${repoPath(owner, repo)}/compare/" +
+                "${base.urlPath()}...${head.urlPath()}",
+        ).asObject()["files"].asArray().mapNotNull { item ->
+            val obj = item.asObjectOrNull() ?: return@mapNotNull null
+            val filename = obj.str("filename") ?: return@mapNotNull null
+            GitHubChangedFile(filename, obj.str("previous_filename"))
+        }
+        requirePullRequestDiffAllowed(changed, confirmExecutableConfig)
         val json = request(
             "POST", "${repoPath(owner, repo)}/pulls",
             body = mapOf(
@@ -467,6 +538,8 @@ class GitHubClient(
     }
 
     companion object {
+        private const val MAX_PUSH_FILES = 50
+        private const val MAX_PUSH_CHARS = 512_000
         private val OWNER_OR_REPO = Regex("[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?")
         private val REPO = Regex("\\.?[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?")
         private val SHA = Regex("[0-9a-fA-F]{7,64}")
@@ -563,10 +636,17 @@ private suspend fun gitHubApiRequestOnce(
                 val retryAfter = response.header("Retry-After")?.toLongOrNull()
                     ?: if (
                         (response.code == 403 || response.code == 429) &&
-                        detail?.contains("rate limit", ignoreCase = true) == true
+                        detail?.contains(
+                            "secondary rate limit",
+                            ignoreCase = true,
+                        ) == true
                     ) {
                         // Secondary rate limit without timing headers:
                         // tell the caller to back off instead of hammering.
+                        // Only GitHub's actual secondary-limit wording
+                        // counts — an ordinary 403 whose detail merely
+                        // mentions "rate limit" (incl. echoed validation
+                        // text) is a permission error (pass-3 M2).
                         60L
                     } else {
                         null
@@ -578,6 +658,8 @@ private suspend fun gitHubApiRequestOnce(
                     rateLimitResetEpochSec =
                         response.header("X-RateLimit-Reset")?.toLongOrNull(),
                     retryAfterSec = retryAfter,
+                    rateLimitRemaining =
+                        response.header("X-RateLimit-Remaining")?.toIntOrNull(),
                 )
             }
             val parsed = if (text.isBlank()) {

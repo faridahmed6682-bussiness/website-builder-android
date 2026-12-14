@@ -215,6 +215,31 @@ class CallPanel private constructor(
                 transcriptText.text = line
                 transcriptText.visibility = View.VISIBLE
             }
+        } else if (!current.inCall) {
+            // No call running: any persisted per-call state is stale
+            // (pass-3 M5). The destroy-mid-call -> hang up from the
+            // notification -> recreate path never hit onDestroy's or
+            // onState's restore (no inCall->not-inCall transition was
+            // ever observed), so the leftover speaker route stayed and
+            // the NEXT call snapshotted it as the "prior" route.
+            // Restore the persisted route now and clear everything.
+            if (persistedSpeakerTouched) {
+                speakerTouched = true
+                routeSnapshotTaken = persistedRouteSnapshotTaken
+                priorDeviceId = persistedPriorDeviceId
+                priorSpeakerphoneOn = persistedPriorSpeakerphoneOn
+                restoreRoute()
+                speakerTouched = false
+                routeSnapshotTaken = false
+            }
+            persistedStartedAt = 0L
+            persistedMinimizedFor = 0L
+            persistedSpeakerAutoFor = 0L
+            persistedTranscript = null
+            persistedSpeakerTouched = false
+            persistedRouteSnapshotTaken = false
+            persistedPriorDeviceId = -1
+            persistedPriorSpeakerphoneOn = false
         }
         activity.lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
@@ -241,6 +266,10 @@ class CallPanel private constructor(
                 if (speakerTouched && !LiveCallService.state.value.inCall) {
                     restoreRoute()
                     speakerTouched = false
+                    routeSnapshotTaken = false
+                    // Clear persisted too (pass-3 M5): leaving it set
+                    // made the next panel restore a stale snapshot.
+                    persistRouteState()
                 }
             }
         })

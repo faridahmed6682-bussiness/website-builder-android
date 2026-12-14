@@ -16,6 +16,9 @@ cookies.txt
 *.key
 *.p12
 keystore.properties
+signing/
+*.keystore.base64
+*.idsig
 # CI release artefacts / local APK copies
 dist/
 *.apk

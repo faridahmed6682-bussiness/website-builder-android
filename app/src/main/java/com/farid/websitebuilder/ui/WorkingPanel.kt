@@ -12,6 +12,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputFilter
 import android.text.InputType
@@ -289,6 +290,8 @@ internal class WorkingPanelView(
     private var persistedSessionId: String? = null
     private var refreshJob: Job? = null
     private var renderJob: Job? = null
+    /** Uptime of the last collector render; throttle window anchor. */
+    private var lastRenderAtMs = 0L
     private var avatarLoadGeneration = 0
     /** Running rows' subtitle views, updated in place on tick (H3). */
     private val elapsedViews =
@@ -588,24 +591,44 @@ internal class WorkingPanelView(
         jobs += job
     }
 
-    /** Debounced collector render: slice emissions can arrive per
-     *  tool step; rebuilding 80 cards each time churns the A07. */
+    /**
+     * Throttled collector render (leading + trailing, pass-3 M4):
+     * emissions can arrive per tool step, and pure debounce starved
+     * the header/Activity for as long as they kept coming faster
+     * than 250ms. Now the first emission after a quiet window
+     * renders immediately, emissions inside the window coalesce
+     * into ONE trailing render at the window's end (never pushed
+     * back by later emissions), so the panel updates at least
+     * every 250ms and at most every 250ms.
+     */
     private fun scheduleRender() {
         if (dismissed) return
-        renderJob?.cancel()
+        if (renderJob?.isActive == true) return // trailing render queued
+        val now = SystemClock.uptimeMillis()
+        val waitMs = RENDER_THROTTLE_MS - (now - lastRenderAtMs)
+        if (waitMs <= 0L) {
+            lastRenderAtMs = now
+            doRender()
+            return
+        }
         val job = activity.lifecycleScope.launch {
-            delay(250L)
+            delay(waitMs)
             if (dismissed) return@launch
-            checkSessionChanged()
-            rebuildTasks()
-            renderHeader()
-            if (currentTab == WorkingTab.ACTIVITY) {
-                renderContent(keepScroll = true)
-            }
+            lastRenderAtMs = SystemClock.uptimeMillis()
+            doRender()
         }
         renderJob = job
         jobs.removeAll { it.isCompleted }
         jobs += job
+    }
+
+    private fun doRender() {
+        checkSessionChanged()
+        rebuildTasks()
+        renderHeader()
+        if (currentTab == WorkingTab.ACTIVITY) {
+            renderContent(keepScroll = true)
+        }
     }
 
     /** Chat switched while panel open: drop stale persisted tasks. */
@@ -1119,6 +1142,33 @@ internal class WorkingPanelView(
                     text = timeText
                     textSize = 11f
                     setTextColor(color(R.color.text_hint))
+                },
+            )
+        }
+        // Per-slice stop (agents M3): slice rows carry
+        // "slice-<sliceId>"; Wiring.stopSlice cancels only it.
+        if (task.id.startsWith("slice-") &&
+            (task.status == WorkingTaskStatus.RUNNING ||
+                task.status == WorkingTaskStatus.QUEUED)
+        ) {
+            row.addView(
+                TextView(context).apply {
+                    text = "থামান"
+                    textSize = 12f
+                    setTextColor(color(R.color.error))
+                    setPadding(dp(8), dp(4), dp(4), dp(4))
+                    isClickable = true
+                    isFocusable = true
+                    contentDescription = task.title + " থামান"
+                    setOnClickListener {
+                        val stopped = Wiring.stopSlice(
+                            task.id.removePrefix("slice-"),
+                        )
+                        toast(
+                            if (stopped) "থামানো হচ্ছে…"
+                            else "এই কাজটি আর চলছে না।",
+                        )
+                    }
                 },
             )
         }
@@ -1976,5 +2026,6 @@ internal class WorkingPanelView(
         const val MAX_COOKIE_DOMAINS = 8
         const val DETAIL_MIN_CHARS = 90
         const val MAX_NAME_CHARS = 40
+        const val RENDER_THROTTLE_MS = 250L
     }
 }

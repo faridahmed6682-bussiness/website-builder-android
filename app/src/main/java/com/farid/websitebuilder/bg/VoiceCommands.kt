@@ -443,6 +443,41 @@ object VoiceCommands {
         return chunks.ifEmpty { listOf(graphemeSafeEnd(trimmed.take(maxChars))) }
     }
 
+    /**
+     * Spoken form of a pending question's options (pass-3 M1): the
+     * options used to be dropped entirely on the voice path, so the
+     * user heard the question but never the choices. Numbered, each
+     * option capped, whole line capped; null when there is nothing
+     * speakable. [language] should follow the question text.
+     */
+    fun pendingOptionsLine(
+        options: List<String>,
+        language: VoiceLanguage,
+    ): String? {
+        val clean = options.map { it.trim() }.filter { it.isNotEmpty() }
+            .take(4)
+        if (clean.isEmpty()) return null
+        val digits = if (language == VoiceLanguage.BENGALI) {
+            listOf("১", "২", "৩", "৪")
+        } else {
+            listOf("1", "2", "3", "4")
+        }
+        val parts = clean.mapIndexed { index, option ->
+            val capped = if (option.length > 60) {
+                cutAtWord(option, 60) + "…"
+            } else {
+                option
+            }
+            "${digits[index]}. $capped"
+        }
+        val line = if (language == VoiceLanguage.BENGALI) {
+            "বিকল্পগুলো হলো: " + parts.joinToString(", ") + "।"
+        } else {
+            "The options are: " + parts.joinToString(", ") + "."
+        }
+        return if (line.length > 200) cutAtWord(line, 200) + "…" else line
+    }
+
     /** Fixed spoken lines, in the language of the user's last utterance. */
     fun line(kind: VoiceLine, language: VoiceLanguage): String = when (language) {
         VoiceLanguage.BENGALI -> when (kind) {

@@ -6,6 +6,7 @@ import com.farid.websitebuilder.chat.ChatMemoryNote
 import com.farid.websitebuilder.chat.ChatSnapshot
 import com.farid.websitebuilder.chat.ChatSyncCodec
 import com.farid.websitebuilder.chat.ChatSyncLocalState
+import com.farid.websitebuilder.chat.ChatUiState
 import com.farid.websitebuilder.chat.TurnCheckpoint
 import com.farid.websitebuilder.core.AgentMode
 import com.farid.websitebuilder.core.Attachment
@@ -244,7 +245,7 @@ class ChatSyncTest {
             uid = "uid-1",
             snapshot = snapshot,
             chunkCount = 1,
-            contentHash = "abc",
+            contentHash = "a".repeat(64),
             truncatedMessageCount = 0,
             droppedOlderMessageCount = 0,
         )
@@ -492,5 +493,105 @@ class ChatSyncTest {
         assertEquals(200L, ChatSyncLocalState(dir).get("chat-1").deletedAtMs)
         assertEquals("hash-a", ChatSyncLocalState(dir).get("chat-2").ownerUidHash)
         assertFalse(ChatSyncLocalState(dir).all().containsKey("chat-3"))
+    }
+
+    @Test
+    fun docIdAvoidsHashCollisionAndReservedNames() {
+        val hashedShape = "h-" + "a".repeat(64)
+        assertFalse(
+            ChatSyncCodec.docIdFor(hashedShape) == hashedShape,
+        )
+        assertFalse(ChatSyncCodec.docIdFor("__reserved__") == "__reserved__")
+        assertEquals("local-abc", ChatSyncCodec.docIdFor("local-abc"))
+    }
+
+    @Test
+    fun mainDocDecodeRejectsInvalidCountsAndMismatchedId() {
+        val snapshot = ChatSnapshot(
+            session = Session(
+                id = "local-chat-1", title = "T",
+                createdAtMs = 100L, updatedAtMs = 500L, messageCount = 1,
+            ),
+            messages = listOf(message("m-1", "hi")),
+            updatedAtMs = 500L,
+        )
+        val doc = ChatSyncCodec.mainDocToMap(
+            uid = "uid-1", snapshot = snapshot, chunkCount = 1,
+            contentHash = "a".repeat(64),
+            truncatedMessageCount = 0, droppedOlderMessageCount = 0,
+        )
+        assertTrue(
+            ChatSyncCodec.mainDocFromMap(doc, "uid-1", "local-chat-1") != null,
+        )
+        assertNull(
+            ChatSyncCodec.mainDocFromMap(doc, "uid-1", "other-chat"),
+        )
+        for ((key, value) in listOf(
+            "messageCount" to -1L,
+            "chunkCount" to 10_000L,
+            "updatedAtMs" to -5L,
+            "truncatedMessageCount" to 99L,
+            "contentHash" to "not-hex",
+        )) {
+            val bad = LinkedHashMap<String, Any?>(doc)
+            bad[key] = value
+            assertNull(key, ChatSyncCodec.mainDocFromMap(bad, "uid-1"))
+        }
+    }
+
+    @Test
+    fun oversizedDraftAndActivityNeverEncodeToEmpty() {
+        val snapshot = ChatSnapshot(
+            session = Session(
+                id = "local-chat-1", createdAtMs = 100L,
+                updatedAtMs = 500L, messageCount = 0,
+            ),
+            activity = ChatActivitySummary(
+                lines = (1..50).map { "line-$it-" + "x".repeat(500) },
+                topTools = (1..10).map { "tool-$it-" + "y".repeat(200) },
+            ),
+            updatedAtMs = 500L,
+            workspaceUi = ChatUiState(
+                draft = "ক".repeat(50_000), updatedAtMs = 500L,
+            ),
+        )
+        val doc = ChatSyncCodec.mainDocToMap(
+            uid = "uid-1", snapshot = snapshot, chunkCount = 0,
+            contentHash = "", truncatedMessageCount = 0,
+            droppedOlderMessageCount = 0,
+        )
+        val uiJson = doc["workspaceUiJson"] as String
+        assertFalse(uiJson == "{}")
+        val restored = ChatSyncCodec.mainDocFromMap(doc, "uid-1")!!
+        assertTrue(restored.workspaceUi!!.draft.isNotEmpty())
+        assertTrue(restored.workspaceUi!!.draftTruncated)
+        val activityJson = doc["activitySummaryJson"] as String
+        assertFalse(activityJson == "{}")
+        assertTrue(
+            (doc["fileManifestTruncated"] as Boolean) == false,
+        )
+    }
+
+    @Test
+    fun localStateCorruptRestoresFromBackupAndPendingOwnerBlocks() {
+        val dir = File(tmp.root, "chat-sync-corrupt")
+        val state = ChatSyncLocalState(dir)
+        state.update("chat-1") {
+            it.copy(ownerUidHash = "hash-a", deletedAtMs = 300L)
+        }
+        state.update("chat-2") {
+            it.copy(pendingOwnerUidHash = "pending-hash")
+        }
+        File(dir, "state.json").writeText("{torn")
+        val reopened = ChatSyncLocalState(dir)
+        assertEquals(300L, reopened.get("chat-1").deletedAtMs)
+        assertEquals("hash-a", reopened.get("chat-1").ownerUidHash)
+        // Pending owner is preserved and blocks other accounts.
+        val entry = reopened.get("chat-2")
+        assertEquals("pending-hash", entry.pendingOwnerUidHash)
+        assertFalse(entry.ownedBy("some-other-uid"))
+        // Prune aged tombstones not kept.
+        assertEquals(1, reopened.pruneTombstones(1_000L, emptySet()))
+        assertEquals(0L, ChatSyncLocalState(dir).get("chat-1").deletedAtMs)
     }
 }

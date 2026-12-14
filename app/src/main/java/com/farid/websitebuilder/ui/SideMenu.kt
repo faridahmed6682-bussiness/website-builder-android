@@ -31,6 +31,9 @@ import com.farid.websitebuilder.core.Prefs
 import com.farid.websitebuilder.core.Session
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Rich drawer side menu (programmatic Views, no layout XML, no new
@@ -332,6 +335,13 @@ internal fun decodeSpaces(json: String?): List<SideMenuSpace> {
 /** Entry points for the host activity. */
 object SideMenu {
 
+    /**
+     * Threading contract: [sessionsProvider] is invoked on a
+     * background refresh thread (pass-3 M5) — it must be thread-safe
+     * and must not touch UI; return a snapshot list. The other two
+     * providers are invoked on the main thread during render and
+     * must be cheap. [SideMenuView.refresh] itself is main-thread.
+     */
     fun create(
         context: Context,
         callbacks: SideMenuCallbacks = SideMenuCallbacks(),
@@ -410,7 +420,15 @@ class SideMenuView(
     private var whatsAppStatusOverride: WhatsAppStatus? = null
     private var whatsAppDetail: String = ""
     private var cachedSelectedSpaceId: String? = null
-    private var refreshGeneration = 0
+    private val refreshGeneration = AtomicInteger(0)
+    // Conflated single-thread refresh (pass-3 M5): rapid refresh()
+    // calls coalesce into at most one running load + one pending
+    // re-run instead of spawning an unbounded raw Thread per call.
+    private val refreshLock = Any()
+    private var refreshExecutor: ExecutorService? = null
+    private var refreshRunning = false
+    private var refreshPending = false
+    private var menuDetached = false
     private var chatRowLimit = MAX_CHAT_ROWS
     private val searchHandler = Handler(Looper.getMainLooper())
     private var pendingSearchRender: Runnable? = null
@@ -694,12 +712,47 @@ class SideMenuView(
 
     // ------------------------------------------------------------ public
 
-    /** Re-read spaces + sessions + WhatsApp state and re-render.
-     *  Disk reads run on IO; only the render lands on the main thread. */
+    /**
+     * Re-read spaces + sessions + WhatsApp state and re-render.
+     * Disk reads run on a single conflated background executor;
+     * only the render lands on the main thread. Previous lists stay
+     * visible until the new ones land (no empty flash on refresh).
+     * Call on the main thread; [sessionsProvider] runs off it.
+     */
     fun refresh() {
-        val generation = ++refreshGeneration
         chatRowLimit = MAX_CHAT_ROWS
-        Thread {
+        synchronized(refreshLock) {
+            if (menuDetached) {
+                refreshPending = true
+                return
+            }
+            if (refreshRunning) {
+                refreshPending = true
+                return
+            }
+            refreshRunning = true
+        }
+        startRefreshLoad()
+    }
+
+    private fun startRefreshLoad() {
+        val generation = refreshGeneration.incrementAndGet()
+        val executor = synchronized(refreshLock) {
+            if (menuDetached) {
+                // Detached between the conflation check and here:
+                // do not resurrect an executor nobody will shut down.
+                refreshRunning = false
+                refreshPending = true
+                return
+            }
+            refreshExecutor?.takeUnless { it.isShutdown }
+                ?: Executors.newSingleThreadExecutor { runnable ->
+                    Thread(runnable, "side-menu-refresh")
+                        .apply { isDaemon = true }
+                }.also { refreshExecutor = it }
+        }
+        try {
+            executor.execute {
             val loadedSpaces = runCatching { spaceStore.listSpaces() }
                 .getOrDefault(emptyList())
             val loaded = runCatching {
@@ -709,14 +762,64 @@ class SideMenuView(
             val selected = runCatching { spaceStore.selectedSpaceId() }
                 .getOrNull()
             post {
-                if (generation != refreshGeneration) return@post
+                if (generation != refreshGeneration.get()) return@post
                 spaces = loadedSpaces
                 sessionsLoadFailed = loaded.isFailure
                 sessions = loaded.getOrDefault(emptyList())
                 cachedSelectedSpaceId = selected
                 renderSections()
             }
-        }.start()
+            // Conflation: a refresh requested during this load runs
+            // once more with the newest state; otherwise go idle.
+            val rerun = synchronized(refreshLock) {
+                when {
+                    refreshPending && !menuDetached -> {
+                        refreshPending = false
+                        true
+                    }
+                    refreshPending -> {
+                        // Detached: keep pending for onAttached.
+                        refreshRunning = false
+                        false
+                    }
+                    else -> {
+                        refreshRunning = false
+                        false
+                    }
+                }
+            }
+            if (rerun) startRefreshLoad()
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // Executor shut down by detach between obtain and submit.
+            synchronized(refreshLock) {
+                refreshRunning = false
+                refreshPending = true
+            }
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        val owed = synchronized(refreshLock) {
+            menuDetached = false
+            val pending = refreshPending && !refreshRunning
+            if (pending) refreshPending = false
+            pending
+        }
+        if (owed) refresh()
+    }
+
+    override fun onDetachedFromWindow() {
+        synchronized(refreshLock) {
+            menuDetached = true
+            // Idle executor must not outlive the view; a running
+            // load finishes into the generation guard, and a
+            // pending refresh is owed on reattach.
+            refreshExecutor?.shutdown()
+            refreshExecutor = null
+        }
+        super.onDetachedFromWindow()
     }
 
     private fun selectSpaceCached(spaceId: String?) {
@@ -738,7 +841,13 @@ class SideMenuView(
         renderSections()
     }
 
-    /** Currently selected space, or null for "all chats". */
+    /**
+     * Currently selected space, or null for "all chats". Reflects
+     * the last completed [refresh] load: before the first load
+     * lands (async, off the main thread) this returns null even if
+     * a space is persisted, so callers must not treat an early null
+     * as a definitive "all chats" selection.
+     */
     fun selectedSpace(): SideMenuSpace? =
         spaces.firstOrNull { it.id == cachedSelectedSpaceId }
 
