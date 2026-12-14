@@ -17,7 +17,6 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
-import android.os.SystemClock
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.farid.websitebuilder.R
@@ -107,16 +106,6 @@ class LiveCallService : Service() {
     private var audioManager: AudioManager? = null
     private var focusRequest: AudioFocusRequest? = null
     private var previousAudioMode = AudioManager.MODE_NORMAL
-    /**
-     * True only while WE have set MODE_IN_COMMUNICATION in
-     * [requestAudioFocus] and not yet restored it. Abandon restores
-     * [previousAudioMode] iff this is set — regardless of whether a
-     * focus request exists (mode is set before the request is built,
-     * so a throw there left focusRequest null and leaked the mode) —
-     * and never stomps the mode when we never set it (e.g. the set
-     * threw, or a GSM call owns the mode now).
-     */
-    @Volatile private var modeSetByUs = false
     private var noisyReceiver: BroadcastReceiver? = null
     /** Permanent focus loss awaiting re-request/delayed gain (M1). */
     @Volatile private var focusLostPermanently = false
@@ -131,115 +120,13 @@ class LiveCallService : Service() {
     @Volatile private var pendingSetupSuspend = false
     @Volatile private var pendingSetupDuck = false
     @Volatile private var pendingSetupNoisy = false
-    @Volatile private var focusRetryGeneration = -1
-    @Volatile private var focusRetryScheduled = false
-    /** Backoff index for [VoiceCommands.focusRetryDelayMs]; reset on
-     *  GAIN / granted re-request / user tap / call end. */
-    @Volatile private var focusRetryAttempt = 0
-    @Volatile private var focusDucked = false
-    /** Coalesces duplicate suspension notifications (one per episode). */
-    @Volatile private var focusSuspendedNotified = false
-    /**
-     * Focus ping-pong guard: elapsed-realtime timestamps of suspend
-     * episodes inside the last [RAPID_LOSS_WINDOW_MS]. Guarded by
-     * itself (focus callbacks and handler runnables may differ).
-     * Cleared after a stable GAIN is held, and at call end/start.
-     */
-    private val suspendEpisodeTimestampsMs = mutableListOf<Long>()
-    /**
-     * Invalidates a pending IGNORE_SELF recheck: bumped on GAIN,
-     * granted re-request, a superseding SUSPEND/DUCK, and call end,
-     * so a recheck armed before any of those can never suspend.
-     */
-    @Volatile private var focusLossSeq = 0
-    @Volatile private var focusRecheckArmed = false
-    @Volatile private var focusRecheckGeneration = -1
-    @Volatile private var focusRecheckSeq = -1
-    @Volatile private var focusRecheckPermanent = false
-    /** Bounded re-arms while self audio is still active at recheck. */
-    @Volatile private var focusRecheckRearms = 0
-    @Volatile private var stableGainGeneration = -1
-    @Volatile private var stableGainToken = 0
-    @Volatile private var stableGainArmedToken = -1
+    private var focusRetryGeneration = -1
     private val focusRetry = object : Runnable {
         override fun run() {
             val gen = focusRetryGeneration
-            focusRetryScheduled = false
-            focusRetryGeneration = -1
             if (gen >= 0 && isCurrentCall(gen) && focusAwaitingGain) {
                 requestAudioFocusAgain(gen)
             }
-        }
-    }
-    /**
-     * Delayed recheck after an IGNORE_SELF loss (our own STT/TTS
-     * stole focus), if no GAIN arrived since (seq unchanged):
-     * - Telephony (GSM) up: a real call is hiding behind our audio —
-     *   suspend once, never drop it (the old one-shot returned here
-     *   and the call talked over the GSM call unsuspended).
-     * - Self audio still active: re-arm, bounded
-     *   ([MAX_FOCUS_RECHECK_REARMS] × [FOCUS_RECHECK_MS]); past the
-     *   bound suspend once instead of dropping the loss forever.
-     * - Self audio ended, no telephony: silently re-request focus
-     *   first (permanent self-steal never GAINs back, so suspending
-     *   here cycled suspend -> backoff -> grant -> self-steal ->
-     *   suspend with a paused flash each time). Only a DELAYED/FAILED
-     *   silent re-request suspends + notifies. A VoIP app holding
-     *   focus is MODE_IN_COMMUNICATION, not telephony, so it lands
-     *   here and its DELAYED/FAILED is what suspends us.
-     */
-    private val focusRecheck = object : Runnable {
-        override fun run() {
-            val gen = focusRecheckGeneration
-            val seq = focusRecheckSeq
-            val permanent = focusRecheckPermanent
-            focusRecheckArmed = false
-            focusRecheckGeneration = -1
-            if (gen < 0 || gen != callGeneration || seq != focusLossSeq) return
-            if (focusAwaitingGain) return
-            val call = liveCall
-            if (isTelephonyActive()) {
-                suspendForFocusLoss(gen, permanent, setupWindow = call == null)
-                return
-            }
-            if (call?.selfAudioActive == true) {
-                if (focusRecheckRearms < MAX_FOCUS_RECHECK_REARMS) {
-                    focusRecheckRearms++
-                    focusRecheckGeneration = gen
-                    focusRecheckSeq = seq
-                    focusRecheckPermanent = permanent
-                    focusRecheckArmed = true
-                    mainHandler.postDelayed(this, FOCUS_RECHECK_MS)
-                } else {
-                    suspendForFocusLoss(gen, permanent, setupWindow = false)
-                }
-                return
-            }
-            if (call == null) {
-                // Defensive: IGNORE_SELF needs self audio, so a call
-                // existed at arm time; if it is gone without a
-                // generation bump, keep the setup-window suspend.
-                suspendForFocusLoss(gen, permanent, setupWindow = true)
-                return
-            }
-            requestAudioFocusAgain(
-                gen, silentRecheck = true, recheckPermanent = permanent,
-            )
-        }
-    }
-    /** GAIN held for [STABLE_GAIN_MS] with no new loss: ping-pong over. */
-    private val stableGain = object : Runnable {
-        override fun run() {
-            if (stableGainGeneration == callGeneration &&
-                stableGainArmedToken == stableGainToken &&
-                !focusAwaitingGain
-            ) {
-                synchronized(suspendEpisodeTimestampsMs) {
-                    suspendEpisodeTimestampsMs.clear()
-                }
-            }
-            stableGainGeneration = -1
-            stableGainArmedToken = -1
         }
     }
     /** Latest bridge status (activity/summary) for the call notification. */
@@ -321,14 +208,14 @@ class LiveCallService : Service() {
                         // Muted AND suspended: also re-request focus
                         // (still no tapToTalk, so no LISTENING stop).
                         if (call.isFocusSuspended) {
-                            requestAudioFocusAgain(callGeneration, userTap = true)
+                            requestAudioFocusAgain(callGeneration)
                         }
                     }
                     // Pass-4 M1: tap while focus-suspended re-requests
                     // focus first and resumes only on grant, never
                     // unfocused against the other app/GSM call.
                     call.isFocusSuspended ->
-                        requestAudioFocusAgain(callGeneration, userTap = true)
+                        requestAudioFocusAgain(callGeneration)
                     // Pass-4 L10: thinking tap gets visible feedback
                     // instead of silently doing nothing.
                     _state.value.phase == LiveCallPhase.THINKING -> {
@@ -418,17 +305,6 @@ class LiveCallService : Service() {
         pendingSetupSuspend = false
         pendingSetupDuck = false
         pendingSetupNoisy = false
-        // Ping-pong tracking is per call: a previous call's suspend
-        // episodes / backoff / pending recheck must not leak in.
-        focusRetryAttempt = 0
-        focusDucked = false
-        focusSuspendedNotified = false
-        synchronized(suspendEpisodeTimestampsMs) {
-            suspendEpisodeTimestampsMs.clear()
-        }
-        cancelFocusRetry()
-        cancelFocusRecheck()
-        cancelStableGainTimer()
         try {
             acquireWakeLock()
             startWakeLockRenewal()
@@ -536,32 +412,24 @@ class LiveCallService : Service() {
         }
         if (pendingSetupDuck && !pendingSetupSuspend) {
             pendingSetupDuck = false
-            focusDucked = true
             call.setDucked(true)
         }
         if (pendingSetupSuspend) {
             pendingSetupSuspend = false
             pendingSetupDuck = false
-            focusDucked = false
             call.suspendForAudioFocus()
             showFocusSuspendedStatus()
-            // No synchronous steal-back: the loss already armed the
-            // bounded backoff re-request (coalesced if still pending);
-            // scheduling here only covers a retry that fired — and
-            // no-opped — before liveCall was assigned.
-            if (focusAwaitingGain) scheduleFocusRetry(gen)
+            if (focusLostPermanently) requestAudioFocusAgain(gen)
         } else if (focusAwaitingGain && !call.isFocusSuspended) {
             // Loss delivered directly just before start, then wiped by
             // LiveCall.start's reset: re-suspend (pass-5 L5).
             call.suspendForAudioFocus()
             showFocusSuspendedStatus()
-            scheduleFocusRetry(gen)
         }
     }
 
     /** Pass-5 M2: mirror suspension into UiState + notification. */
     private fun setFocusSuspendedUi(suspended: Boolean) {
-        if (!suspended) focusSuspendedNotified = false
         if (_state.value.inCall &&
             _state.value.focusSuspended != suspended
         ) {
@@ -885,266 +753,94 @@ class LiveCallService : Service() {
 
     /** BG-19: false when focus is denied; caller ends the call honestly. */
     private fun requestAudioFocus(gen: Int): Boolean {
-        val manager = try {
-            getSystemService(AudioManager::class.java)
-        } catch (_: RuntimeException) {
-            null
-        } ?: return false
+        val manager = getSystemService(AudioManager::class.java) ?: return false
         audioManager = manager
-        // Clear any stale request first: if building/requesting below
-        // throws, abandonAudioFocus still restores the mode via
-        // [audioManager] instead of leaking a dead request.
-        focusRequest = null
-        previousAudioMode = try {
-            manager.mode
-        } catch (_: RuntimeException) {
-            AudioManager.MODE_NORMAL
-        }
-        modeSetByUs = false
+        previousAudioMode = manager.mode
         try {
             // Needs MODIFY_AUDIO_SETTINGS in the manifest; harmless if absent.
             manager.mode = AudioManager.MODE_IN_COMMUNICATION
-            modeSetByUs = true
-        } catch (_: RuntimeException) {
+        } catch (_: SecurityException) {
             // Routing stays default; call still works on speaker/earpiece.
-            // modeSetByUs stays false: abandon must not restore a
-            // mode we never set.
         }
-        return try {
-            val attributes = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                .build()
-            val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-                .setAudioAttributes(attributes)
-                // Pass-4 M1: delayed gain lets a re-request during a GSM
-                // call grant automatically when that call ends.
-                .setAcceptsDelayedFocusGain(true)
-                .setWillPauseWhenDucked(false)
-                .setOnAudioFocusChangeListener { change ->
-                    // Pass-5 L5: setup window (gen current, liveCall not
-                    // yet assigned) records instead of dropping.
-                    if (gen != callGeneration) return@setOnAudioFocusChangeListener
-                    when (change) {
-                        AudioManager.AUDIOFOCUS_LOSS ->
-                            handleFocusLoss(gen, permanent = true, canDuck = false)
-                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT ->
-                            handleFocusLoss(gen, permanent = false, canDuck = false)
-                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK ->
-                            handleFocusLoss(gen, permanent = false, canDuck = true)
-                        AudioManager.AUDIOFOCUS_GAIN -> handleFocusGain(gen)
+        val attributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(attributes)
+            // Pass-4 M1: delayed gain lets a re-request during a GSM
+            // call grant automatically when that call ends.
+            .setAcceptsDelayedFocusGain(true)
+            .setWillPauseWhenDucked(false)
+            .setOnAudioFocusChangeListener { change ->
+                // Pass-5 L5: setup window (gen current, liveCall not
+                // yet assigned) records instead of dropping.
+                if (gen != callGeneration) return@setOnAudioFocusChangeListener
+                val setupWindow = liveCall == null
+                when (change) {
+                    // Permanent loss: suspend AND re-request (delayed
+                    // gain) instead of sitting deaf until the ceiling.
+                    AudioManager.AUDIOFOCUS_LOSS -> {
+                        focusLostPermanently = true
+                        focusAwaitingGain = true
+                        if (setupWindow) {
+                            pendingSetupSuspend = true
+                        } else {
+                            liveCall?.suspendForAudioFocus()
+                            showFocusSuspendedStatus()
+                            requestAudioFocusAgain(gen)
+                        }
+                    }
+                    // Transient loss: system usually sends GAIN itself,
+                    // but pass-5 L5 also arms the bounded re-request —
+                    // relying solely on GAIN left a lost GAIN deaf.
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                        focusAwaitingGain = true
+                        if (setupWindow) {
+                            pendingSetupSuspend = true
+                        } else {
+                            liveCall?.suspendForAudioFocus()
+                            showFocusSuspendedStatus()
+                            focusRetryGeneration = gen
+                            mainHandler.removeCallbacks(focusRetry)
+                            mainHandler.postDelayed(focusRetry, FOCUS_RETRY_MS)
+                        }
+                    }
+                    // Duckable loss (nav prompt): lower TTS, keep the
+                    // call/mic up instead of suspending + re-speaking.
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK ->
+                        if (setupWindow) {
+                            pendingSetupDuck = true
+                        } else {
+                            liveCall?.setDucked(true)
+                        }
+                    AudioManager.AUDIOFOCUS_GAIN -> {
+                        focusLostPermanently = false
+                        focusAwaitingGain = false
+                        pendingSetupSuspend = false
+                        pendingSetupDuck = false
+                        mainHandler.removeCallbacks(focusRetry)
+                        setFocusSuspendedUi(false)
+                        // H1: resume is a no-op re-speak-wise after a
+                        // mere duck; it only resumes a real suspension.
+                        liveCall?.setDucked(false)
+                        liveCall?.resumeAfterAudioFocus(
+                            resumeListening = !muted,
+                        )
                     }
                 }
-                .build()
-            focusRequest = request
-            manager.requestAudioFocus(request) ==
-                AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        } catch (_: RuntimeException) {
-            // Denied/thrown initial grant: caller ends the call
-            // honestly (BG-19) and abandonAudioFocus cleans up.
-            false
-        }
-    }
-
-    private fun isTelephonyActive(): Boolean {
-        val mode = try {
-            audioManager?.mode
-        } catch (_: RuntimeException) {
-            null
-        }
-        return mode == AudioManager.MODE_IN_CALL ||
-            mode == AudioManager.MODE_RINGTONE
-    }
-
-    /** Suspend episodes inside the rapid-loss window (prunes old). */
-    private fun rapidLossCycles(nowMs: Long): Int =
-        synchronized(suspendEpisodeTimestampsMs) {
-            suspendEpisodeTimestampsMs.removeAll {
-                it < nowMs - RAPID_LOSS_WINDOW_MS
             }
-            suspendEpisodeTimestampsMs.size
-        }
-
-    private fun recordSuspendEpisode(nowMs: Long) {
-        synchronized(suspendEpisodeTimestampsMs) {
-            suspendEpisodeTimestampsMs.removeAll {
-                it < nowMs - RAPID_LOSS_WINDOW_MS
-            }
-            suspendEpisodeTimestampsMs.add(nowMs)
-        }
+            .build()
+        focusRequest = request
+        return manager.requestAudioFocus(request) ==
+            AudioManager.AUDIOFOCUS_REQUEST_GRANTED
     }
 
-    /**
-     * Focus-loss decision point. The old code suspended on every loss
-     * and stole focus back synchronously (permanent) or on an
-     * unbounded fixed 3s loop (transient), so our own STT/TTS taking
-     * focus ping-ponged: loss -> suspend -> steal-back -> loss, with
-     * duplicate losses re-notifying each time. Now
-     * [VoiceCommands.focusLossAction] decides IGNORE_SELF (own audio
-     * stole it), DUCK, or SUSPEND; a suspend re-requests only on the
-     * bounded [VoiceCommands.focusRetryDelayMs] backoff.
-     */
-    private fun handleFocusLoss(gen: Int, permanent: Boolean, canDuck: Boolean) {
-        if (gen != callGeneration) return
-        // Any loss breaks a stable-GAIN hold.
-        cancelStableGainTimer()
-        val call = liveCall
-        val setupWindow = call == null
-        val action = VoiceCommands.focusLossAction(
-            canDuck = canDuck,
-            // Setup window: no self audio exists yet, so a loss there
-            // is external by construction (pending replay suspends).
-            selfAudioActive = call?.selfAudioActive ?: false,
-            msSinceSelfAudioStart = call?.msSinceSelfAudioStart ?: Long.MAX_VALUE,
-            telephonyActive = isTelephonyActive(),
-            rapidLossCycles = rapidLossCycles(SystemClock.elapsedRealtime()),
-        )
-        // Duplicate loss while already suspended awaiting GAIN:
-        // coalesce — no re-suspend, re-notify, or re-armed retry,
-        // whatever the new decision would have been.
-        val alreadySuspended = focusAwaitingGain &&
-            (pendingSetupSuspend || call?.isFocusSuspended == true ||
-                _state.value.focusSuspended)
-        if (alreadySuspended) {
-            if (permanent) focusLostPermanently = true
-            return
-        }
-        when (action) {
-            VoiceCommands.FocusLossAction.IGNORE_SELF -> {
-                // Own STT/TTS stole focus: do NOT suspend, cancel,
-                // notify, or re-request. Arm ONE delayed recheck in
-                // case a real external loss is hiding behind ours.
-                armFocusRecheck(gen, permanent)
-            }
-            VoiceCommands.FocusLossAction.DUCK -> {
-                cancelFocusRecheck()
-                if (focusDucked && (pendingSetupDuck || !setupWindow)) {
-                    return
-                }
-                focusDucked = true
-                if (setupWindow) {
-                    pendingSetupDuck = true
-                } else {
-                    call?.setDucked(true)
-                }
-            }
-            VoiceCommands.FocusLossAction.SUSPEND ->
-                suspendForFocusLoss(gen, permanent, setupWindow)
-        }
-    }
-
-    /** Suspend once for a real loss; re-request only via backoff. */
-    private fun suspendForFocusLoss(gen: Int, permanent: Boolean, setupWindow: Boolean) {
-        cancelFocusRecheck()
-        focusAwaitingGain = true
-        if (permanent) focusLostPermanently = true
-        focusDucked = false
-        pendingSetupDuck = false
-        recordSuspendEpisode(SystemClock.elapsedRealtime())
-        if (setupWindow) {
-            pendingSetupSuspend = true
-        } else {
-            liveCall?.suspendForAudioFocus()
-            showFocusSuspendedStatus()
-        }
-        // No synchronous steal-back and no fixed loop: the first
-        // re-request waits out the backoff, so a transient loss the
-        // system GAINs back itself never gets fought over.
-        scheduleFocusRetry(gen)
-    }
-
-    private fun handleFocusGain(gen: Int) {
-        if (gen != callGeneration) return
-        focusLostPermanently = false
-        focusAwaitingGain = false
-        pendingSetupSuspend = false
-        pendingSetupDuck = false
-        focusDucked = false
-        focusRetryAttempt = 0
-        cancelFocusRetry()
-        // Bumps focusLossSeq: an IGNORE_SELF recheck armed before
-        // this GAIN can never suspend the regained call.
-        cancelFocusRecheck()
-        startStableGainTimer(gen)
-        setFocusSuspendedUi(false)
-        // H1: resume is a no-op re-speak-wise after a mere duck; it
-        // only resumes a real suspension.
-        liveCall?.setDucked(false)
-        liveCall?.resumeAfterAudioFocus(
-            resumeListening = !muted,
-        )
-    }
-
-    private fun armFocusRecheck(gen: Int, permanent: Boolean) {
-        if (focusRecheckArmed && focusRecheckGeneration == gen) {
-            // One recheck only; a later permanent loss upgrades it
-            // without pushing the deadline out.
-            if (permanent) focusRecheckPermanent = true
-            return
-        }
-        mainHandler.removeCallbacks(focusRecheck)
-        focusRecheckGeneration = gen
-        focusRecheckSeq = focusLossSeq
-        focusRecheckPermanent = permanent
-        focusRecheckRearms = 0
-        focusRecheckArmed = true
-        mainHandler.postDelayed(focusRecheck, FOCUS_RECHECK_MS)
-    }
-
-    private fun cancelFocusRecheck() {
-        mainHandler.removeCallbacks(focusRecheck)
-        focusRecheckArmed = false
-        focusRecheckGeneration = -1
-        focusRecheckRearms = 0
-        // Invalidate any recheck already dequeued/running elsewhere.
-        focusLossSeq++
-    }
-
-    private fun cancelFocusRetry() {
-        mainHandler.removeCallbacks(focusRetry)
-        focusRetryScheduled = false
-        focusRetryGeneration = -1
-    }
-
-    /**
-     * Schedule the next focus re-request on the bounded backoff
-     * (4s, 15s, 30s, 60s, then cap). At the cap nothing is armed:
-     * the call waits for a system GAIN or a user tap. Coalesced —
-     * an already-pending retry for this call is left untouched and
-     * does not consume another attempt.
-     */
-    private fun scheduleFocusRetry(gen: Int) {
-        if (focusRetryScheduled && focusRetryGeneration == gen) return
-        cancelFocusRetry()
-        val delayMs = VoiceCommands.focusRetryDelayMs(focusRetryAttempt++)
-            ?: return
-        focusRetryGeneration = gen
-        focusRetryScheduled = true
-        mainHandler.postDelayed(focusRetry, delayMs)
-    }
-
-    private fun startStableGainTimer(gen: Int) {
-        mainHandler.removeCallbacks(stableGain)
-        stableGainToken++
-        stableGainGeneration = gen
-        stableGainArmedToken = stableGainToken
-        mainHandler.postDelayed(stableGain, STABLE_GAIN_MS)
-    }
-
-    private fun cancelStableGainTimer() {
-        mainHandler.removeCallbacks(stableGain)
-        stableGainToken++
-        stableGainGeneration = -1
-        stableGainArmedToken = -1
-    }
-
-    /** Notification-visible suspension state (pass-4 M1), coalesced
-     *  to one notification per suspension episode. */
+    /** Notification-visible suspension state (pass-4 M1). */
     private fun showFocusSuspendedStatus() {
         setFocusSuspendedUi(true)
         callStatusText = FOCUS_SUSPENDED_TEXT
-        if (_state.value.inCall && !focusSuspendedNotified) {
-            focusSuspendedNotified = true
+        if (_state.value.inCall) {
             Notifications.notifyForegroundSafe(
                 this, Notifications.ID_LIVE_CALL, callNotification(),
             )
@@ -1152,141 +848,60 @@ class LiveCallService : Service() {
     }
 
     /**
-     * Pass-4 M1: re-request focus on backoff expiry / on tap while
+     * Pass-4 M1: re-request focus after permanent loss / on tap while
      * suspended. Granted -> resume now. Delayed -> GAIN callback
-     * resumes when the other call ends. Delayed/failed/thrown ->
-     * next bounded backoff only; at the cap the call waits for GAIN
-     * or a tap (LiveCall's suspension bound ends it honestly if
-     * focus never returns). Never resumes unfocused. A user tap is
-     * a fresh intent, so it resets the backoff attempt counter and
-     * supersedes any pending retry.
-     *
-     * [silentRecheck]: the IGNORE_SELF recheck path, where the call
-     * was never suspended. GRANTED clears the pending loss and
-     * resumes — a no-op when not suspended (LiveCall only unducks),
-     * so no recognizer restart and no paused flash; and it cannot
-     * loop, since holding focus again sends us no new loss. Only
-     * DELAYED/FAILED suspends + notifies (once, via
-     * [suspendForFocusLoss], keeping coalescing + backoff).
+     * resumes when the other call ends. Failed -> bounded retry;
+     * LiveCall's 30-minute suspension bound ends the call honestly
+     * if focus never returns. Never resumes unfocused.
      */
-    private fun requestAudioFocusAgain(
-        gen: Int,
-        userTap: Boolean = false,
-        silentRecheck: Boolean = false,
-        recheckPermanent: Boolean = false,
-    ) {
+    private fun requestAudioFocusAgain(gen: Int) {
         if (!isCurrentCall(gen)) return
-        if (userTap) {
-            focusRetryAttempt = 0
-            cancelFocusRetry()
-        }
-        val manager = audioManager
-        val request = focusRequest
-        val result = if (manager == null || request == null) {
-            AudioManager.AUDIOFOCUS_REQUEST_FAILED
-        } else {
-            try {
-                manager.requestAudioFocus(request)
-            } catch (_: RuntimeException) {
-                AudioManager.AUDIOFOCUS_REQUEST_FAILED
-            }
-        }
-        when (result) {
+        val manager = audioManager ?: return
+        val request = focusRequest ?: return
+        when (manager.requestAudioFocus(request)) {
             AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
                 focusLostPermanently = false
                 focusAwaitingGain = false
-                pendingSetupSuspend = false
-                pendingSetupDuck = false
-                focusDucked = false
-                focusRetryAttempt = 0
-                cancelFocusRetry()
-                cancelFocusRecheck()
-                startStableGainTimer(gen)
+                mainHandler.removeCallbacks(focusRetry)
                 setFocusSuspendedUi(false)
                 liveCall?.setDucked(false)
                 liveCall?.resumeAfterAudioFocus(resumeListening = !muted)
             }
+            AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
+                focusLostPermanently = true
+                focusAwaitingGain = true
+                showFocusSuspendedStatus()
+                focusRetryGeneration = gen
+                mainHandler.removeCallbacks(focusRetry)
+                mainHandler.postDelayed(focusRetry, FOCUS_RETRY_MS)
+            }
             else -> {
-                if (silentRecheck) {
-                    // DELAYED/FAILED: a real external holder (e.g.
-                    // VoIP) outlived our own audio — suspend +
-                    // notify once, re-request on the bounded backoff.
-                    suspendForFocusLoss(
-                        gen, recheckPermanent, setupWindow = false,
-                    )
-                } else {
-                    // DELAYED and FAILED alike: stay suspended, show
-                    // the (coalesced) status once, next backoff only.
-                    focusLostPermanently = true
-                    focusAwaitingGain = true
-                    showFocusSuspendedStatus()
-                    scheduleFocusRetry(gen)
-                }
+                focusLostPermanently = true
+                focusAwaitingGain = true
+                showFocusSuspendedStatus()
+                focusRetryGeneration = gen
+                mainHandler.removeCallbacks(focusRetry)
+                mainHandler.postDelayed(focusRetry, FOCUS_RETRY_MS)
             }
         }
     }
 
     private fun abandonAudioFocus() {
-        // Clear the request FIRST and never early-return: the old
-        // `audioManager ?: return` leaked the request, the timers,
-        // and the audio mode whenever the manager was already null.
-        val request = focusRequest
-        focusRequest = null
-        // Capture + clear up front: the restore below runs iff we
-        // set the mode, even if focusRequest is null (mode is set
-        // before the request is built) or the restore throws.
-        val restoreMode = modeSetByUs
-        modeSetByUs = false
-        val manager = audioManager ?: if (request != null || restoreMode) {
-            // We held (or tried to hold) focus and/or set the mode,
-            // but the manager ref is gone: fetch one so the abandon
-            // and mode restore below still happen instead of leaking
-            // IN_COMMUNICATION.
-            try {
-                getSystemService(AudioManager::class.java)
-            } catch (_: RuntimeException) {
-                null
-            }
-        } else {
-            // Nothing was ever held/set in this episode; restoring a
-            // stale previous mode would stomp e.g. a GSM call.
-            null
-        }
-        audioManager = null
         focusLostPermanently = false
         focusAwaitingGain = false
         pendingSetupSuspend = false
         pendingSetupDuck = false
         pendingSetupNoisy = false
-        focusDucked = false
-        focusSuspendedNotified = false
-        focusRetryAttempt = 0
-        synchronized(suspendEpisodeTimestampsMs) {
-            suspendEpisodeTimestampsMs.clear()
-        }
-        cancelFocusRetry()
-        // Bumps focusLossSeq: no armed recheck survives call end.
-        cancelFocusRecheck()
-        cancelStableGainTimer()
+        mainHandler.removeCallbacks(focusRetry)
+        val manager = audioManager ?: return
+        focusRequest?.let { manager.abandonAudioFocusRequest(it) }
+        focusRequest = null
         try {
-            if (manager != null && request != null) {
-                manager.abandonAudioFocusRequest(request)
-            }
-        } catch (_: RuntimeException) {
-            // Already abandoned / service died; mode restore below
-            // must still run.
+            manager.mode = previousAudioMode
+        } catch (_: SecurityException) {
+            // See requestAudioFocus.
         }
-        // Restore the mode iff WE set it, even if abandoning above
-        // threw or there was no request to abandon (mode was set
-        // before the initial request was built). Never stomp a mode
-        // we did not set.
-        if (restoreMode) {
-            try {
-                manager?.mode = previousAudioMode
-            } catch (_: RuntimeException) {
-                // See requestAudioFocus.
-            }
-        }
+        audioManager = null
     }
 
     private fun acquireWakeLock() {
@@ -1359,15 +974,7 @@ class LiveCallService : Service() {
         const val ACTION_TOGGLE_MUTE = "com.farid.websitebuilder.bg.CALL_TOGGLE_MUTE"
         const val ACTION_TAP_TO_TALK = "com.farid.websitebuilder.bg.CALL_TAP_TO_TALK"
         private const val WAKE_LOCK_TIMEOUT_MS = 60 * 60 * 1000L
-        /** IGNORE_SELF recheck delay (see focusRecheck). */
-        private const val FOCUS_RECHECK_MS = 3_000L
-        /** Recheck re-arms while self audio stays active: 10 × 3s
-         *  bound, then suspend once. */
-        private const val MAX_FOCUS_RECHECK_REARMS = 10
-        /** Window in which suspend episodes count as rapid cycles. */
-        private const val RAPID_LOSS_WINDOW_MS = 10_000L
-        /** GAIN held this long resets the rapid-cycle count. */
-        private const val STABLE_GAIN_MS = 10_000L
+        private const val FOCUS_RETRY_MS = 3_000L
         private const val FOCUS_SUSPENDED_TEXT =
             "Live call paused for another call — it will resume when that call ends."
         /** BG-10: generous call ceiling. */

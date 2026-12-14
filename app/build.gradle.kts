@@ -219,6 +219,12 @@ android {
     }
 
     signingConfigs {
+        create("debugConfig") {
+            storeFile = file("${rootDir}/debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
         if (hasPinnedSigning) {
             create("pinned") {
                 storeFile = file(pinnedKeystorePath!!)
@@ -232,9 +238,8 @@ android {
 
     buildTypes {
         debug {
-            // Always the ephemeral debug key, even when pinned
-            // signing is configured for release.
-            signingConfig = signingConfigs.getByName("debug")
+            // Use the AI Studio container debug keystore for debug builds.
+            signingConfig = signingConfigs.getByName("debugConfig")
         }
         release {
             isMinifyEnabled = true
