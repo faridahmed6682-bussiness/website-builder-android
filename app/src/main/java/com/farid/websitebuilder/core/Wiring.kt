@@ -2018,7 +2018,8 @@ object Wiring {
      * address. [delegate] is injectable for tests.
      */
     internal fun publicOnlyDns(delegate: Dns = Dns.SYSTEM): Dns =
-        Dns { hostname ->
+        object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
             val addresses: List<InetAddress> = delegate.lookup(hostname)
             if (addresses.isEmpty() || addresses.any { address ->
                     BrowserController.isPrivateHost(address.hostAddress)
@@ -2029,7 +2030,8 @@ object Wiring {
                         "private/local address.",
                 )
             }
-            addresses
+            return addresses
+            }
         }
 
     internal fun fetchGuardError(uri: URI, tool: String): String? = when {
