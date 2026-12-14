@@ -3813,7 +3813,15 @@ internal fun parseGroundedSearchResponse(
                         val annotated = StringBuilder(blockText)
                         markers
                             .distinct()
-                            .sortedByDescending { it.first }
+                            // Same end: each insert pushes the
+                            // previous marker right, so insert in
+                            // reverse annotation order to read
+                            // [2] [1] as annotated, not [1] [2].
+                            .sortedWith(
+                                compareByDescending<Pair<Int, Int>> {
+                                    it.first
+                                }.thenBy { it.second },
+                            )
                             .forEach { (end, index) ->
                                 annotated.insert(end, " [$index]")
                             }
