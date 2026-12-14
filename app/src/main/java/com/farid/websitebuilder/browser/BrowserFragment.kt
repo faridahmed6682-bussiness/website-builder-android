@@ -71,6 +71,7 @@ class BrowserFragment : Fragment() {
     private var cursorOverlay: CursorOverlayView? = null
     private var pageContainer: FrameLayout? = null
     private var allowedSites: AllowedSites? = null
+    private var approvalsHistory: ApprovalsHistory? = null
     private var rootLayout: LinearLayout? = null
     private var uid: String = "local"
     private var activeDialog: AlertDialog? = null
@@ -572,6 +573,7 @@ class BrowserFragment : Fragment() {
         uid = arguments?.getString(ARG_UID)?.takeIf { it.isNotBlank() } ?: "local"
         vault = CookieVault(context, uid)
         allowedSites = AllowedSites(context, uid)
+        approvalsHistory = ApprovalsHistory(context, uid)
         // Claim jar ownership before anything can navigate/harvest.
         // A previous fragment for another account is superseded here:
         // its pending harvest/clear will be dropped by the vault.
@@ -676,8 +678,7 @@ class BrowserFragment : Fragment() {
         val sitesButton = Button(context).apply {
             text = "Sites"
             contentDescription =
-                "Saved sites list; removing a site does not block the " +
-                    "agent or make it ask"
+                "Always-allowed sites and approvals history"
             setOnClickListener { showAllowedSitesMenu() }
         }
         takeoverRow.addView(
@@ -749,6 +750,9 @@ class BrowserFragment : Fragment() {
         }
         ctrl.alwaysAllowedSitesProvider = { allowedSites?.list().orEmpty() }
         ctrl.onAlwaysAllowSite = { origin -> allowedSites?.allow(origin) }
+        ctrl.onApprovalHistory = { origin, label, always ->
+            approvalsHistory?.record(origin, label, always)
+        }
         ctrl.jsDialogHandler = { request -> showJsDialog(request) }
         ctrl.fileChooserHandler = { request -> pickFiles(request) }
         ctrl.onWebViewReplaced = { _, newView ->
@@ -859,6 +863,27 @@ class BrowserFragment : Fragment() {
      * that site or make the agent ask. "Take over" is the control
      * that pauses agent browsing.
      */
+    /** Muse-style approvals history: newest first, always-allowed labelled. */
+    private fun showApprovalsHistory() {
+        val activity = activity ?: return
+        if (!isAdded || activity.isFinishing || activity.isDestroyed) return
+        val entries = approvalsHistory?.list().orEmpty()
+        val now = System.currentTimeMillis()
+        val items = entries.map { it.display(now) } +
+            if (entries.isEmpty()) emptyList() else listOf("Clear approvals history")
+        activeDialog = AlertDialog.Builder(activity)
+            .setTitle("Approvals history")
+            .setItems(items.toTypedArray()) { _, which ->
+                if (which == entries.size && entries.isNotEmpty()) {
+                    approvalsHistory?.clear()
+                    toast("Approvals history cleared.")
+                }
+            }
+            .setNegativeButton("Close", null)
+            .setOnDismissListener { activeDialog = null }
+            .show()
+    }
+
     private fun showAllowedSitesMenu() {
         val activity = activity ?: return
         if (!isAdded || activity.isFinishing || activity.isDestroyed) return
@@ -868,25 +893,37 @@ class BrowserFragment : Fragment() {
         val currentOrigin = AllowedSites.normaliseOrigin(controller?.currentUrl)
         val items = mutableListOf<String>()
         val actions = mutableListOf<() -> Unit>()
+        val history = approvalsHistory?.list().orEmpty()
+        if (history.isNotEmpty()) {
+            items += "Approvals history (${history.size})"
+            actions += { showApprovalsHistory() }
+        }
         if (currentOrigin != null) {
             if (currentOrigin in allowed) {
-                items += "Remove current site from saved list: $currentOrigin"
+                items += "Remove always-allowed: $currentOrigin"
                 actions += {
                     store.revoke(currentOrigin)
                     controller?.revokeSiteApproval(currentOrigin)
                     toast(
                         "Removed $currentOrigin from the saved list. " +
-                            "This does not block the agent or make it " +
-                            "ask; use Take over to pause browsing."
+                            "Loopback direct connection for it is now off."
                     )
                 }
             } else {
-                items += "Save current site: $currentOrigin"
+                items += "Always allow current site: $currentOrigin"
                 actions += {
                     if (store.allow(currentOrigin)) {
+                        approvalsHistory?.record(
+                            currentOrigin,
+                            if (AllowedSites.isLoopbackHost(
+                                    android.net.Uri.parse(currentOrigin).host ?: ""
+                                )
+                            ) ApprovalsHistory.directLabel(currentOrigin)
+                            else "Saved site $currentOrigin",
+                            true,
+                        )
                         toast(
-                            "Saved: $currentOrigin. Saving does not " +
-                                "change agent access."
+                            "Saved: $currentOrigin (site always allowed)."
                         )
                     } else {
                         toast("This site cannot be saved.")
@@ -901,10 +938,8 @@ class BrowserFragment : Fragment() {
                 viewLifecycleOwner.lifecycleScope.launch {
                     val approved = showConfirmDialog(
                         title = "Remove this saved site?",
-                        message = "This only removes $origin from the " +
-                            "saved list. It will not block the agent " +
-                            "from using that site or make it ask; " +
-                            "use Take over to pause browsing.",
+                        message = "Remove $origin from always-allowed? " +
+                            "Loopback direct connection for it will stop.",
                         confirmLabel = "Remove",
                     )
                     if (approved) {
@@ -921,11 +956,8 @@ class BrowserFragment : Fragment() {
                 viewLifecycleOwner.lifecycleScope.launch {
                     val approved = showConfirmDialog(
                         title = "Clear all saved sites?",
-                        message = "This only clears the saved list " +
-                            "(${allowed.size} site(s)). It will not " +
-                            "block the agent from using those sites " +
-                            "or make it ask; use Take over to pause " +
-                            "browsing.",
+                        message = "Clear ${allowed.size} always-allowed " +
+                            "site(s)? Loopback direct connections will stop.",
                         confirmLabel = "Clear all",
                     )
                     if (approved) {
@@ -948,9 +980,9 @@ class BrowserFragment : Fragment() {
             "Saved sites (${allowed.size})"
         }
         val shownItems = items.ifEmpty {
-            listOf("No saved sites. Open a public https site to " +
-                "save it here; saving or removing a site does not " +
-                "change agent access.")
+            listOf("No always-allowed sites. Open a site or a " +
+                "localhost page (e.g. http://127.0.0.1:3000) and " +
+                "always-allow it here for direct connection.")
         }
         val dialog = AlertDialog.Builder(activity)
             .setTitle(title)

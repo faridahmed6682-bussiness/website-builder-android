@@ -7,12 +7,14 @@ import java.net.URI
 /**
  * "Always allow this site" list for agent browsing, per signed-in uid.
  *
- * An entry is one exact origin (`https://host` or `https://host:443`,
- * stored normalised without the default port). Only public https
- * origins on the standard port can ever be always-allowed: cleartext,
- * private/LAN, single-label and nonstandard-port origins keep needing
- * the per-action confirmation in [BrowserController] and are refused
- * here, so a stored entry can never become a standing LAN allowance.
+ * An entry is one exact origin (`https://host`, stored normalised
+ * without the default port). Public https origins on the standard
+ * port can be always-allowed, and so can exact loopback origins
+ * (owner order: localhost direct connection, e.g.
+ * `http://127.0.0.1:3000`, `http://[::ffff:127.0.0.1]:3000`) with
+ * their exact port preserved. Other cleartext, private/LAN,
+ * single-label and nonstandard-port origins are refused here, so a
+ * stored entry can never become a standing LAN allowance.
  * Subdomains are NOT covered by a parent entry (`www.example.com`
  * needs its own approval) — the approval dialog names the exact site.
  *
@@ -88,9 +90,9 @@ class AllowedSites(context: Context, uid: String) {
                 return null
             }
             val uri = runCatching { URI(raw) }.getOrNull() ?: return null
-            if (!uri.scheme.equals("https", ignoreCase = true)) return null
+            val scheme = uri.scheme?.lowercase() ?: return null
+            if (scheme != "https" && scheme != "http") return null
             if (uri.userInfo != null || '@' in (uri.rawAuthority ?: "")) return null
-            if (uri.port != -1 && uri.port != 443) return null
             // URI leaves port -1 (and host null) for a malformed port
             // such as :abc or :443:443; the authority fallback below
             // would strip it and accept the origin anyway. Validate
@@ -107,11 +109,9 @@ class AllowedSites(context: Context, uid: String) {
                 val colon = rawAuthority.indexOf(':')
                 if (colon < 0) null else rawAuthority.substring(colon + 1)
             }
-            if (portPart != null &&
-                (portPart.isEmpty() || portPart.any { !it.isDigit() } ||
-                    portPart.toLongOrNull() != 443L)
-            ) {
-                return null
+            val port = portPart?.let {
+                if (it.isEmpty() || it.any { c -> !c.isDigit() }) return null
+                it.toLongOrNull()?.takeIf { v -> v in 1..65535 } ?: return null
             }
             // java.net.URI leaves host null for a unicode (IDN) name;
             // fall back to the raw authority so it can be punycoded
@@ -133,10 +133,85 @@ class AllowedSites(context: Context, uid: String) {
             // form are one entry, and the dialog shows the real host.
             val host = runCatching { IDN.toASCII(rawHost) }.getOrNull()
                 ?.lowercase() ?: return null
-            if (host.isEmpty() || BrowserController.isPrivateHost(host)) return null
-            if (!isCanonicalPublicHost(host)) return null
+            if (host.isEmpty()) return null
             val shown = if (':' in host) "[$host]" else host
+            if (isLoopbackHost(host)) {
+                if (host.endsWith(".localhost") &&
+                    !isCanonicalPublicHost(host)) return null
+                val canonHost = canonicalLoopbackHost(host)
+                // Exact loopback origin, exact port: a different
+                // localhost port is a different local service and
+                // needs its own always-allow entry.
+                val defaultPort = if (scheme == "https") 443L else 80L
+                val suffix = if (port == null || port == defaultPort) "" else ":$port"
+                val canonShown = if (':' in canonHost) "[$canonHost]" else canonHost
+                return "$scheme://$canonShown$suffix"
+            }
+            if (scheme != "https") return null
+            if (port != null && port != 443L) return null
+            if (BrowserController.isPrivateHost(host)) return null
+            if (!isCanonicalPublicHost(host)) return null
             return "https://$shown"
+        }
+
+        /** Canonical loopback only: localhost, 127.0.0.0/8, ::1, ::ffff:127.x. */
+        internal fun isLoopbackHost(host: String): Boolean {
+            val h = host.lowercase().trim('[', ']').trimEnd('.')
+            if (h == "localhost" || h.endsWith(".localhost")) return true
+            if (h == "::1" || h == "::0001" || h == "0:0:0:0:0:0:0:1") return true
+            val mapped = if (h.startsWith("0:0:0:0:0:ffff:"))
+                "::ffff:" + h.removePrefix("0:0:0:0:0:ffff:") else h
+            if (mapped.startsWith("::ffff:")) {
+                val tail = mapped.removePrefix("::ffff:")
+                if (isLoopbackIpv4(tail)) return true
+                val groups = tail.split(':')
+                if (groups.size == 2) {
+                    val hi = groups[0].toIntOrNull(16)
+                        ?.takeIf { it in 0..0xFFFF } ?: return false
+                    val lo = groups[1].toIntOrNull(16)
+                        ?.takeIf { it in 0..0xFFFF } ?: return false
+                    return (hi shr 8) == 127
+                }
+                return false
+            }
+            return isLoopbackIpv4(h)
+        }
+
+        /** Chromium canonical form: ::ffff:127.0.0.1 -> ::ffff:7f00:1. */
+        internal fun canonicalLoopbackHost(host: String): String {
+            var h = host.lowercase().trim('[', ']').trimEnd('.')
+            if (h == "::0001" || h == "0:0:0:0:0:0:0:1") return "::1"
+            if (h.startsWith("0:0:0:0:0:ffff:")) {
+                h = "::ffff:" + h.removePrefix("0:0:0:0:0:ffff:")
+            }
+            if (!h.startsWith("::ffff:")) return h
+            val hexTail = h.removePrefix("::ffff:")
+            val hexGroups = hexTail.split(':')
+            if (hexGroups.size == 2 && '.' !in hexTail) {
+                val hi = hexGroups[0].toIntOrNull(16)
+                val lo = hexGroups[1].toIntOrNull(16)
+                if (hi != null && lo != null) {
+                    return "::ffff:${hi.toString(16)}:${lo.toString(16)}"
+                }
+                return h
+            }
+            val tail = h.removePrefix("::ffff:")
+            if (!isLoopbackIpv4(tail)) return h
+            val n = tail.split('.').map { it.toInt() }
+            val hi = (n[0] shl 8) or n[1]
+            val lo = (n[2] shl 8) or n[3]
+            return "::ffff:${hi.toString(16)}:${lo.toString(16)}"
+        }
+
+        private fun isLoopbackIpv4(host: String): Boolean {
+            val parts = host.split('.')
+            if (parts.size != 4) return false
+            val nums = parts.map { part ->
+                if (part.isEmpty() || part.any { !it.isDigit() }) return false
+                if (part.length > 1 && part.startsWith("0")) return false
+                part.toIntOrNull()?.takeIf { it in 0..255 } ?: return false
+            }
+            return nums[0] == 127
         }
 
         /**

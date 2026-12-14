@@ -235,6 +235,9 @@ class BrowserController(initialWebView: WebView) {
      */
     var onAlwaysAllowSite: ((String) -> Unit)? = null
 
+    /** Approvals-history recorder: (origin, label, alwaysAllowed). */
+    var onApprovalHistory: ((String, String, Boolean) -> Unit)? = null
+
     /** Native cursor overlay; null = actions run without the visual. */
     var cursor: CursorSink? = null
 
@@ -1739,6 +1742,18 @@ class BrowserController(initialWebView: WebView) {
      * This does not revoke access: the next agent action on that
      * public https origin session-allows it again, with no prompt.
      */
+    /** Saved-list-only always-allowed loopback (never session-seeded). */
+    internal fun isAlwaysAllowedLoopback(url: String?): Boolean {
+        val origin = AllowedSites.normaliseOrigin(url) ?: return false
+        val host = runCatching { Uri.parse(origin).host }.getOrNull() ?: return false
+        if (!AllowedSites.isLoopbackHost(host)) return false
+        return AllowedSites.approvalSatisfied(
+            url,
+            runCatching { alwaysAllowedSitesProvider?.invoke() }.getOrNull().orEmpty(),
+            emptyList(),
+        )
+    }
+
     fun revokeSiteApproval(urlOrOrigin: String?) {
         AllowedSites.normaliseOrigin(urlOrOrigin)?.let { sessionAllowedSites.remove(it) }
     }
@@ -1763,7 +1778,12 @@ class BrowserController(initialWebView: WebView) {
         if (destroyed || !sessionReady) {
             return BrowserError.PageError("Browser session is not ready; action paused.")
         }
-        sessionAllowedSites.add(origin)
+        // Loopback never session-seeds: only the saved list grants
+        // standing direct connection (audit B1).
+        val host = runCatching { Uri.parse(origin).host }.getOrNull()
+        if (host == null || !AllowedSites.isLoopbackHost(host)) {
+            sessionAllowedSites.add(origin)
+        }
         return null
     }
 
@@ -1947,7 +1967,14 @@ class BrowserController(initialWebView: WebView) {
         val epoch = sessionEpoch.get()
         val url = normalizeUrl(rawUrl)
             ?: return Result.failure(BrowserError.NavigationBlocked(rawUrl, "empty or unusable address"))
-        gate(url, allowPrivateNetwork)?.let { return Result.failure(it) }
+        // Localhost direct connection: an exact loopback origin the
+        // user always-allowed connects directly, no card. Any other
+        // private/LAN origin still needs explicit confirmation.
+        val loopbackOrigin = AllowedSites.normaliseOrigin(url)
+            ?.takeIf { AllowedSites.isLoopbackHost(Uri.parse(it).host ?: "") }
+        val directLoopback = loopbackOrigin != null && isAlwaysAllowedLoopback(url)
+        val allowPrivate = allowPrivateNetwork || directLoopback
+        gate(url, allowPrivate)?.let { return Result.failure(it) }
         val uri = runCatching { Uri.parse(url) }.getOrNull()
         val host = uri?.host?.lowercase()
         val origin = uri?.let { originOf(it) }
@@ -1961,7 +1988,7 @@ class BrowserController(initialWebView: WebView) {
                     dnsVerdict(host, DNS_MAIN_FRAME_TTL_MS, mainFrame = true)
                 }
             }
-            if (!allowPrivateNetwork && verdict != true) {
+            if (!allowPrivate && verdict != true) {
                 return Result.failure(
                     BrowserError.NavigationBlocked(
                         url,
@@ -1975,8 +2002,8 @@ class BrowserController(initialWebView: WebView) {
             }
         }
         val needsAllowance = needsPrivateAllowance(url) || verdict == false ||
-            (allowPrivateNetwork && verdict == null && host != null && !isLiteralIpHost(host))
-        if (allowPrivateNetwork && needsAllowance) {
+            (allowPrivate && verdict == null && host != null && !isLiteralIpHost(host))
+        if (allowPrivate && needsAllowance && !directLoopback) {
             // The boolean alone never opens the LAN: the user confirms
             // this exact origin here, whatever the caller forwarded.
             val approved = confirmWithUser(
@@ -2022,17 +2049,32 @@ class BrowserController(initialWebView: WebView) {
                 )
             )
         }
-        val armPrivate = allowPrivateNetwork && needsPrivateAllowance(url)
-        val armDns = allowPrivateNetwork &&
+        val armPrivate = allowPrivate && needsPrivateAllowance(url)
+        val armDns = allowPrivate &&
             (verdict == false || (verdict == null && host != null && !isLiteralIpHost(host)))
         armPendingAllowance(url, origin, armPrivate, armDns)
         if (armPrivate || armDns) {
             // A confirmed private page is the user's page: the agent
-            // opened it but must not read or drive it.
-            agentBlockedOrigin = origin
-            origin?.let { rememberUserOrigin(it) }
+            // opened it but must not read or drive it. An
+            // always-allowed loopback direct connection is exempt:
+            // the user granted that exact local origin standing use.
+            if (!directLoopback) {
+                agentBlockedOrigin = origin
+                origin?.let { rememberUserOrigin(it) }
+            }
         }
-        return loadAndWait(url, agentAction = true, epoch = epoch)
+        val result = loadAndWait(url, agentAction = true, epoch = epoch)
+        if (result.isSuccess && directLoopback && loopbackOrigin != null &&
+            AllowedSites.normaliseOrigin(withContext(Dispatchers.Main) { webView.url }) == loopbackOrigin) {
+            runCatching {
+                onApprovalHistory?.invoke(
+                    loopbackOrigin,
+                    ApprovalsHistory.directLabel(loopbackOrigin),
+                    true,
+                )
+            }
+        }
+        return result
     }
 
     /** User-typed navigation from the address bar: no budget, LAN allowed. */
@@ -2239,14 +2281,18 @@ class BrowserController(initialWebView: WebView) {
                 url == null -> Result.failure(BrowserError.PageError("Nothing to reload yet."))
                 // Reload is agent navigation too: it must not re-request a
                 // LAN/cleartext page the user happened to leave open.
-                else -> gate(url, allowPrivateNetwork = false)
+                else -> gate(url, allowPrivateNetwork = isAlwaysAllowedLoopback(url))
                     ?.let { Result.failure(it) } ?: run {
                         // Agent reload ends any user allowance (after
                         // charging + gating, so a refused attempt leaves
                         // the user's LAN page working).
-                        privateAllowance = null
-                        dnsAllowance = null
-                        pendingAllowance = null
+                        if (isAlwaysAllowedLoopback(url)) {
+                            armPendingAllowance(url, originOfUrl(url), true, false)
+                        } else {
+                            privateAllowance = null
+                            dnsAllowance = null
+                            pendingAllowance = null
+                        }
                         loadAndWait(url, agentAction = true, epoch = epoch)
                     }
             }
@@ -2372,13 +2418,17 @@ class BrowserController(initialWebView: WebView) {
             }
             historyTargetUrl = targetUrl
             if (targetUrl != null) {
-                gate(targetUrl, allowPrivateNetwork = false)?.let {
+                gate(targetUrl, allowPrivateNetwork = isAlwaysAllowedLoopback(targetUrl))?.let {
                     return@withContext Result.failure(it)
                 }
             }
-            privateAllowance = null
-            dnsAllowance = null
-            pendingAllowance = null
+            if (targetUrl != null && isAlwaysAllowedLoopback(targetUrl)) {
+                armPendingAllowance(targetUrl, originOfUrl(targetUrl), true, false)
+            } else {
+                privateAllowance = null
+                dnsAllowance = null
+                pendingAllowance = null
+            }
         }
         if (!can) {
             return@withContext Result.failure(
@@ -3031,6 +3081,7 @@ class BrowserController(initialWebView: WebView) {
         siteApprover = null
         alwaysAllowedSitesProvider = null
         onAlwaysAllowSite = null
+        onApprovalHistory = null
         cursor?.hide()
         cursor = null
         sessionAllowedSites.clear()
@@ -3056,6 +3107,9 @@ class BrowserController(initialWebView: WebView) {
     private fun gateCurrentPage(): BrowserError? {
         val url = webView.url ?: return null
         if (url == "about:blank") return null
+        // Always-allowed loopback: standing use, rechecked live so
+        // revoking in the saved list takes effect immediately.
+        if (isAlwaysAllowedLoopback(url)) return null
         val origin = originOfUrl(url)
         // A page the user opened on the LAN / split-DNS intranet is
         // theirs alone: provenance recorded at load time blocks the
@@ -3326,7 +3380,8 @@ class BrowserController(initialWebView: WebView) {
             } else {
                 80
             }
-            return Origin(s, host.lowercase().trim('[', ']'), port)
+            val h = host.lowercase().trim('[', ']').trimEnd('.')
+            return Origin(s, AllowedSites.canonicalLoopbackHost(h), port)
         }
 
         /**
