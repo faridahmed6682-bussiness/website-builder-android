@@ -969,7 +969,9 @@ object ToolDefs {
         tool(
             BROWSE_NAVIGATE,
             "Open a URL in the in-app browser tab. http/https only. " +
-                "Returns the final URL and page title.",
+                "Returns the final URL and page title. Never use this " +
+                "for GitHub PR/push/branch/issue/repo work — that is " +
+                "github_* API tools only, no browser.",
             props("url" to str("Absolute http(s) URL to open.", 2_048)),
             required = listOf("url"),
         ),

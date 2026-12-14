@@ -476,16 +476,16 @@ object Providers {
     // list_files/read_file and never opened the browser) ----
     // There was NO browser classification at all: the prompt fell to
     // CHAT, every file tool stayed on offer, and a weak free model
-    // picked file tools. Detection is deliberately narrow — an
-    // explicit browser noun, a named site/URL, or a web-page object
-    // plus an open/go/act verb, in Bengali, English, or romanised
-    // Bengali. "What is a browser", "build a browser app", "open
-    // index.html" and "open the preview" are NOT browser work.
+    // picked file tools. Owner rule (2026-12-15): browser ONLY
+    // when explicitly told to work in the browser — explicit noun
+    // or browse verb plus an open/act/work verb. A named site, a
+    // pasted URL or GitHub/PR work alone is NOT browser work.
 
     private val BROWSER_NOUN_RE = Regex(
         "ব্রাউজার|\\bbrowser\\b",
         RegexOption.IGNORE_CASE,
     )
+
     private val BROWSER_OPEN_VERB_RE = Regex(
         "খোলো|খুলো|খুলুন|খুলে|খুলবো|চালু\\s*করো|ওপেন|যাও|যান|ঢোকো|" +
             "ঢুকো|নিয়ে\\s*যাও|দেখাও|আনো|\\bkholo\\b|\\bkhulo\\b|" +
@@ -494,7 +494,7 @@ object Providers {
         RegexOption.IGNORE_CASE,
     )
     private val BROWSER_ACT_VERB_RE = Regex(
-        "ক্লিক|টাইপ|স্ক্রল|রিলোড|পিছনে\\s*যাও|স্ন্যাপশট|" +
+        "ক্লিক|টাইপ|স্ক্রল|রিলোড|পিছনে\\s*যাও|স্ন্যাপশট|ব্যবহার|" +
             "\\b(click|type|scroll|reload|refresh|snapshot)\\b|" +
             "go\\s+back|read\\s+the\\s+page|" +
             "পেজটা\\s*পড়ো|পেজ\\s*পড়ো",
@@ -556,15 +556,52 @@ object Providers {
         // to surface/navigate the browser anyway. Only the negator
         // adjacent to the verb counts — "খোলো, না হলে…" still opens.
         if (Regex(
-                "(খোলো|খুলো|খুলুন|খুলবেন|খুলবে)\\s*না($|[\\s,।.!?])|" +
+                // Bengali verb + না, every open/act/browse verb.
+                "(খোলো|খুলো|খুলুন|খুলবেন|খুলবে|ঢুকো|ঢোকো|যাও|যান|দেখো|" +
+                    "চেক(\\s*কর(ো|বেন|বে))?|পড়ো|" +
+                    "টাইপ(\\s*কর(ো|বেন|বে))?|স্ক্রল(\\s*কর(ো|বেন|বে))?|" +
+                    "কাজ\\s*কর(ো|বেন|বে)|ব্যবহার\\s*কর(ো|বেন|বে)|" +
+                    "চালু\\s*কর(ো|বেন|বে)|" +
+                    "ব্রাউজ(িং)?\\s*কর(ো|বেন|বে)|" +
+                    "ক্লিক(\\s*কর(ো|বেন|বে))?)" +
+                    "\\s*না($|[\\s,।.!?])|" +
+                    // "ব্রাউজার ছাড়া…", "browser না খুলে…"
+                    "(ব্রাউজার|\\bbrowser\\b)\\s*(ছাড়া|না\\s+খুলে)|" +
+                    "(ব্রাউজার|\\bbrowser\\b)[^।.!?]{0,16}" +
+                    "(ব্যবহার|\\buse\\b)\\s*না\\s*করে|" +
+                    "\\bno\\s+browser\\b|" +
+                    "(\\bbrowse\\b|\\bbrowser\\s+use\\b|\\bopen\\b|ওপেন|" +
+                    "\\blogin\\b|লগইন|সার্চ)\\s*কর(ো|বেন|বে)\\s*না($|[\\s,।.!?])|" +
+                    "\\bwithout\\s+(the\\s+)?browser\\b|" +
+                    "\\bnot\\s+in\\s+(the\\s+)?browser\\b|" +
                     "\\b(don't|do not|never|dont)\\s+" +
-                    "(open|launch|start|show|visit|navigate)\\b",
+                    "(open|launch|start|show|visit|navigate|browse|use|go|" +
+                    "check|read|look|click|type|scroll|reload|login|search)\\b",
                 RegexOption.IGNORE_CASE,
             ).containsMatchIn(text)
         ) {
             return null
         }
         val hasBrowserNoun = BROWSER_NOUN_RE.containsMatchIn(text)
+        // Owner rule (2026-12-15): browser ONLY when explicitly
+        // told to work in the browser, otherwise never. A named
+        // site ("youtube খোলো"), a pasted URL, a web-page object
+        // or GitHub PR/push work is NOT a
+        // browser ask. Returning null keeps the browser tab
+        // closed and browse_* tools off the turn entirely
+        // (AgentEngine strips them when there is no intent).
+        // Explicit browse verb without the noun also counts:
+        // "ব্রাউজ করো", "ব্রাউজিং করো", "browse youtube/this page".
+        val explicitBrowseVerb = Regex(
+            "ব্রাউজ(িং)?\\s*(করো|করে|করুন|কর)($|[\\s,।.!?])|" +
+                "\\bbrowse\\s+(to|the|this|that|koro)\\b|" +
+                "\\bbrowse\\s+করো|" +
+                "\\bbrowse\\s+[a-z0-9]|" +
+                "\\buse\\s+(the\\s+)?browser\\b|" +
+                "\\bbrowser\\s+use\\s*করো",
+            RegexOption.IGNORE_CASE,
+        ).containsMatchIn(text)
+        if (!hasBrowserNoun && !explicitBrowseVerb) return null
         val hasOpenVerb = BROWSER_OPEN_VERB_RE.containsMatchIn(text)
         val hasActVerb = BROWSER_ACT_VERB_RE.containsMatchIn(text)
         val pastedUrl = PASTED_URL_RE.find(text)?.value
@@ -580,12 +617,28 @@ object Providers {
             ?: domain?.let(::cleanUrl)
             ?: knownSite
 
-        val explicitBrowserAsk = hasBrowserNoun && (hasOpenVerb || hasActVerb)
+        // Broad verbs (দেখো/চেক/check/কাজ/login…) count only with
+        // a locative browser phrase, so "check the browser code"
+        // and "browser app বানাও, code দেখো" stay coding turns.
+        val locativeBrowserAct = Regex(
+            "ব্রাউজারে(?!র)|ব্রাউজার\\s*দিয়ে|\\bbrowser\\s*-?\\s*এ(?!র)|" +
+                "\\bin\\s+the\\s+browser\\b|\\bon\\s+the\\s+browser\\b|" +
+                "\\busing\\s+(the\\s+)?browser\\b|" +
+                "\\buse\\s+(the\\s+)?browser\\b",
+            RegexOption.IGNORE_CASE,
+        ).containsMatchIn(text) && Regex(
+            "দেখো|চেক|পড়ো|কাজ|ব্যবহার|লগইন|সার্চ|\\blogin\\b|" +
+                "\\b(check|read|look|click|type|scroll|work|search)\\b|ক্লিক",
+            RegexOption.IGNORE_CASE,
+        ).containsMatchIn(text)
+        val explicitBrowserAsk = explicitBrowseVerb ||
+            locativeBrowserAct ||
+            (hasBrowserNoun && (hasOpenVerb || hasActVerb))
         val namedDestinationAsk = hasOpenVerb &&
             (pastedUrl != null || domain != null || knownSite != null)
         val webObjectAsk = hasOpenVerb && WEB_OBJECT_RE.containsMatchIn(text)
-        // A bare pasted URL is a navigate ask, not coding input —
-        // unless a build verb makes it the subject of code work.
+        // A pasted URL beside an explicit browser ask navigates
+        // there; without one we already returned null above.
         val bareUrlAsk = (pastedUrl != null || domain != null) &&
             !text.contains('@') &&
             text.split(Regex("\\s+")).size <= 3
@@ -617,7 +670,8 @@ object Providers {
             return null
         }
         val kind = when {
-            url != null && (hasOpenVerb || bareUrlAsk) ->
+            url != null &&
+                (hasOpenVerb || bareUrlAsk || explicitBrowserAsk) ->
                 BrowserIntentKind.NAVIGATE
             // "ব্রাউজারে পিছনে যাও" carries the open verb যাও but is
             // page actuation, not a surface-only open.
@@ -641,8 +695,8 @@ object Providers {
     /**
      * Model tier for one user prompt (site classifyTask + intent
      * gate): greeting / casual / pure explanation -> [TaskClass.CHAT]
-     * (cheap chain, never Hydrogen); browser work ("ব্রাউজার খোলো",
-     * "open youtube") -> [TaskClass.CHEAP], the tool-capable cheap
+     * (cheap chain, never Hydrogen); explicit browser work
+     * ("ব্রাউজার খোলো") -> [TaskClass.CHEAP], the tool-capable cheap
      * chain — never CHAT (a casual/no-tool read is how the browser
      * ask ended up running file tools) and never CODING/Hydrogen;
      * explicit plan/review or reasoning -> [TaskClass.PLANNING];

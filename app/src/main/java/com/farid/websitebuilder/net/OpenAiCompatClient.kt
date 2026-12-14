@@ -635,6 +635,113 @@ class OpenAiCompatClient(
         return key?.let { "Bearer $it" }
     }
 
+    /** Parsed stored extra_content object, or null when absent/corrupt/oversized. */
+    private fun extraContentMap(tc: ToolCall): Map<*, *>? =
+        tc.extraContentJson
+            ?.takeIf { it.length <= MAX_EXTRA_CONTENT_CHARS }
+            ?.let { raw ->
+                runCatching { MiniJson.parse(raw) as? Map<*, *> }
+                    .getOrNull()
+            }
+
+    /**
+     * The signature where Gemini actually looks:
+     * extra_content.google.thought_signature (camelCase tolerated).
+     * A top-level thought_signature does NOT count — Gemini
+     * ignores it there and still 400s.
+     */
+    private fun googleThoughtSignature(tc: ToolCall): String? {
+        val extra = extraContentMap(tc) ?: return null
+        val google = extra["google"] as? Map<*, *> ?: return null
+        return listOf(
+            google["thought_signature"] as? String,
+            google["thoughtSignature"] as? String,
+        ).firstOrNull { !it.isNullOrBlank() }
+    }
+
+    /** True when [tc] carries a usable Gemini thought_signature. */
+    private fun hasThoughtSignature(tc: ToolCall): Boolean {
+        val extra = extraContentMap(tc) ?: return false
+        val google = extra["google"] as? Map<*, *>
+        return listOf(
+            google?.get("thought_signature") as? String,
+            google?.get("thoughtSignature") as? String,
+            extra["thought_signature"] as? String,
+            extra["thoughtSignature"] as? String,
+        ).any { !it.isNullOrBlank() }
+    }
+
+    /**
+     * extra_content to send for [tc]. Real signatures echo verbatim.
+     * When [injectSentinel] (Gemini, and the FIRST call of this
+     * assistant message has no google.thought_signature — history
+     * produced by another
+     * lane, a sanitised/legacy row, or a dropped oversized echo),
+     * Google's documented bypass sentinel rides on the FIRST call
+     * only: Gemini 3 otherwise 400s the whole request ("Function
+     * call is missing a thought_signature in functionCall parts"),
+     * and parallel sibling calls arrive unsigned and must be
+     * returned unsigned, so they are never given a signature here.
+     */
+    private fun extraContentFor(
+        tc: ToolCall,
+        injectSentinel: Boolean,
+    ): MiniJson.Raw? {
+        val extra = extraContentMap(tc)
+        if (!injectSentinel) {
+            if (extra == null) return null
+            // Normalise a camelCase thoughtSignature (some lanes)
+            // to the snake_case shape Gemini's OpenAI-compat
+            // surface validates; everything else echoes verbatim.
+            val google = extra["google"] as? Map<*, *>
+            val camel = (google?.get("thoughtSignature") as? String)
+                ?.takeIf { it.isNotBlank() }
+            val snake = (google?.get("thought_signature") as? String)
+                ?.takeIf { it.isNotBlank() }
+            if (provider.id != Providers.GEMINI.id ||
+                camel == null || snake != null
+            ) {
+                return MiniJson.Raw(
+                    MiniJson.stringify(extra, includeNulls = true),
+                )
+            }
+            val merged = LinkedHashMap<String, Any?>()
+            extra.forEach { (k, v) -> if (k is String) merged[k] = v }
+            val mergedGoogle = LinkedHashMap<String, Any?>()
+            google.forEach { (k, v) ->
+                if (k is String && k != "thoughtSignature") {
+                    mergedGoogle[k] = v
+                }
+            }
+            mergedGoogle["thought_signature"] = camel
+            merged["google"] = mergedGoogle
+            return MiniJson.Raw(
+                MiniJson.stringify(merged, includeNulls = true),
+            )
+        }
+        val merged = LinkedHashMap<String, Any?>()
+        extra?.forEach { (k, v) -> if (k is String) merged[k] = v }
+        val google = LinkedHashMap<String, Any?>()
+        (merged["google"] as? Map<*, *>)?.forEach { (k, v) ->
+            if (k is String) google[k] = v
+        }
+        // Fold a top-level signature (some lanes) into google.*,
+        // where Gemini validates it; sentinel only when the first
+        // call has no real signature in any shape.
+        google["thought_signature"] = listOf(
+            extra?.get("thought_signature") as? String,
+            extra?.get("thoughtSignature") as? String,
+        ).firstOrNull { !it.isNullOrBlank() }
+            ?: THOUGHT_SIGNATURE_SENTINEL
+        google.remove("thoughtSignature")
+        merged.remove("thought_signature")
+        merged.remove("thoughtSignature")
+        merged["google"] = google
+        return MiniJson.Raw(
+            MiniJson.stringify(merged, includeNulls = true),
+        )
+    }
+
     private fun buildRequest(request: ChatRequest, model: String, apiKey: String?): Request {
         val sendTools = request.tools.isNotEmpty() && provider.supportsTools
         // Always send a finite max_tokens: omitting it lets a lane
@@ -653,39 +760,44 @@ class OpenAiCompatClient(
         val payload = linkedMapOf<String, Any?>(
             "model" to model,
             "messages" to request.messages.map { msg ->
+                // Gemini 400 guard (see extraContentFor): the
+                // validator requires the FIRST functionCall part
+                // signed, so a first call without
+                // google.thought_signature gets the sentinel (or
+                // its folded top-level signature) even when a
+                // parallel sibling is signed. Other providers
+                // never see it.
+                val injectSentinel =
+                    provider.id == Providers.GEMINI.id &&
+                        msg.toolCalls.isNotEmpty() &&
+                        googleThoughtSignature(msg.toolCalls.first()) == null
                 linkedMapOf<String, Any?>(
                     "role" to msg.role,
                     "content" to msg.content,
                     "name" to msg.name,
                     "tool_call_id" to msg.toolCallId,
-                    "tool_calls" to msg.toolCalls.takeIf { it.isNotEmpty() }?.map { tc ->
-                        linkedMapOf<String, Any?>(
-                            "id" to tc.id,
-                            "type" to "function",
-                            "function" to linkedMapOf(
-                                "name" to tc.name,
-                                "arguments" to tc.argumentsJson,
-                            ),
-                            // Opaque provider echo (Gemini
-                            // thought_signature): re-validated as
-                            // a JSON object before it rides again;
-                            // a corrupt stored value is dropped,
-                            // never sent as invalid JSON.
-                            "extra_content" to tc.extraContentJson
-                                ?.takeIf { it.length <= MAX_EXTRA_CONTENT_CHARS }
-                                ?.let { raw ->
-                                    runCatching {
-                                        MiniJson.parse(raw) as? Map<*, *>
-                                    }.getOrNull()?.let {
-                                        MiniJson.Raw(
-                                            MiniJson.stringify(
-                                                it, includeNulls = true,
-                                            ),
-                                        )
-                                    }
-                                },
-                        )
-                    },
+                    "tool_calls" to msg.toolCalls.takeIf { it.isNotEmpty() }
+                        ?.mapIndexed { index, tc ->
+                            linkedMapOf<String, Any?>(
+                                "id" to tc.id,
+                                "type" to "function",
+                                "function" to linkedMapOf(
+                                    "name" to tc.name,
+                                    "arguments" to tc.argumentsJson,
+                                ),
+                                // Opaque provider echo (Gemini
+                                // thought_signature): re-validated
+                                // as a JSON object before it rides
+                                // again; a corrupt stored value is
+                                // dropped, never sent as invalid
+                                // JSON (sentinel path replaces it).
+                                "extra_content" to extraContentFor(
+                                    tc,
+                                    injectSentinel = injectSentinel &&
+                                        index == 0,
+                                ),
+                            )
+                        },
                 )
             },
             "stream" to true,
@@ -1167,26 +1279,68 @@ class OpenAiCompatClient(
                 }
                 // Capture the opaque echo payload (Gemini
                 // thought_signature under extra_content.google, or
-                // a bare thought_signature on some lanes). First
-                // whole object wins; oversized/non-object values
-                // are ignored rather than failing the call.
-                if (acc.extraContentJson == null) {
+                // a bare thought_signature / thoughtSignature on
+                // some lanes, incl. inside the function object).
+                // A signature-bearing fragment always wins over an
+                // earlier signature-less extra_content (streaming
+                // lanes may send the empty object first and the
+                // signature in a later fragment — first-wins lost
+                // it and Gemini 400ed the next round); oversized/
+                // non-object values are ignored, never fatal.
+                run {
                     val extra = fragment["extra_content"]
-                    val bareSig = fragment["thought_signature"] as? String
-                    acc.extraContentJson = when {
-                        extra is Map<*, *> -> MiniJson.stringify(
-                            extra, includeNulls = true,
-                        ).takeIf { it.length <= MAX_EXTRA_CONTENT_CHARS }
-                        !bareSig.isNullOrBlank() &&
-                            bareSig.length <= MAX_EXTRA_CONTENT_CHARS ->
+                    val fn = fragment["function"] as? Map<*, *>
+                    val bareSig = listOf(
+                        fragment["thought_signature"] as? String,
+                        fragment["thoughtSignature"] as? String,
+                        fn?.get("thought_signature") as? String,
+                        fn?.get("thoughtSignature") as? String,
+                    ).firstOrNull { !it.isNullOrBlank() }
+                    val bareCandidate = bareSig
+                        ?.takeIf {
+                            it.isNotBlank() &&
+                                it.length <= MAX_EXTRA_CONTENT_CHARS
+                        }
+                        ?.let {
                             MiniJson.stringify(
                                 mapOf(
                                     "google" to mapOf(
-                                        "thought_signature" to bareSig,
+                                        "thought_signature" to it,
                                     ),
                                 ),
                             )
-                        else -> null
+                        }
+                    val extraCandidate = (extra as? Map<*, *>)?.let {
+                        MiniJson.stringify(it, includeNulls = true)
+                            .takeIf { json ->
+                                json.length <= MAX_EXTRA_CONTENT_CHARS
+                            }
+                    }
+                    // Same fragment: a sig-less/oversized
+                    // extra_content must not shadow a bare
+                    // signature riding beside it.
+                    val candidate = when {
+                        extraCandidate != null &&
+                            hasThoughtSignature(
+                                ToolCall("", "", "{}", extraCandidate),
+                            ) -> extraCandidate
+                        bareCandidate != null -> bareCandidate
+                        else -> extraCandidate
+                    }
+                    if (candidate != null) {
+                        val existing = acc.extraContentJson
+                        val existingHasSig = existing != null &&
+                            hasThoughtSignature(
+                                ToolCall("", "", "{}", existing),
+                            )
+                        val candidateHasSig = hasThoughtSignature(
+                            ToolCall("", "", "{}", candidate),
+                        )
+                        if (existing == null ||
+                            (!existingHasSig && candidateHasSig)
+                        ) {
+                            acc.extraContentJson = candidate
+                        }
                     }
                 }
                 if (args.isNotEmpty() || rawArgs is Map<*, *>) {
@@ -1865,6 +2019,16 @@ class OpenAiCompatClient(
         const val MAX_TOOL_ID_CHARS = 512
         const val MAX_TOOL_NAME_CHARS = 256
         const val MAX_EXTRA_CONTENT_CHARS = 16_384
+
+        /**
+         * Google's documented dummy thought_signature for history
+         * whose real signature cannot be supplied (cross-lane
+         * handoff, legacy/sanitised rows). Gemini-only, first call
+         * of an unsigned assistant message only — see
+         * extraContentFor.
+         */
+        const val THOUGHT_SIGNATURE_SENTINEL =
+            "skip_thought_signature_validator"
         const val MAX_TOOL_ARGUMENT_CHARS = 1_048_576
         const val MAX_TOTAL_TOOL_ARGUMENT_CHARS = 2_097_152
         const val MAX_MODEL_ID_CHARS = 256

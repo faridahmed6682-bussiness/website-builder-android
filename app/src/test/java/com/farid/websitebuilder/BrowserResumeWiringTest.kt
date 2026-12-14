@@ -259,7 +259,7 @@ class BrowserResumeWiringTest {
                 engine.runTurn(
                     TurnRequest(
                         sessionId = "s-nav",
-                        userText = "youtube খোলো",
+                        userText = "ব্রাউজারে youtube খোলো",
                         mode = AgentMode.CODER,
                         persist = false,
                     ),

@@ -65,16 +65,16 @@ class BrowserIntentTest {
 
     @Test
     fun namedSiteAndUrlNavigate() {
+        // Owner rule: browser only when explicitly told. Named
+        // sites/URLs navigate only with an explicit browser ask.
         val cases = mapOf(
-            "youtube খোলো" to "https://www.youtube.com",
-            "ইউটিউবে যাও" to "https://www.youtube.com",
-            "open youtube" to "https://www.youtube.com",
-            "গুগল খোলো" to "https://www.google.com",
-            "open google.com" to "https://google.com",
+            "ব্রাউজারে youtube খোলো" to "https://www.youtube.com",
+            "ব্রাউজারে ইউটিউবে যাও" to "https://www.youtube.com",
+            "open youtube in the browser" to
+                "https://www.youtube.com",
+            "ব্রাউজারে গুগল খোলো" to "https://www.google.com",
             "ব্রাউজারে https://example.com/page খোলো" to
                 "https://example.com/page",
-            "https://example.com" to "https://example.com",
-            "example.com" to "https://example.com",
         )
         for ((prompt, url) in cases) {
             val intent = Providers.detectBrowserIntent(prompt)
@@ -125,6 +125,93 @@ class BrowserIntentTest {
             TaskClass.CODING,
             Providers.classifyPrompt("একটা ওয়েবসাইট বানাও"),
         )
+    }
+
+    @Test
+    fun githubWorkIsApiWorkNeverBrowserWork() {
+        // Owner order (screenshot 2026-12-15): "Draft PR খোলো"
+        // matched known-site + open-verb, restricted the turn to
+        // browse_* and force-opened github.com. PR/push/repo work
+        // must keep github_* tools and never surface the browser.
+        for (prompt in listOf(
+            "GitHub-এ Draft PR খোলো",
+            "Draft PR খোলো",
+            "পিআর বানাও",
+            "open a pull request",
+            "github-এ পুশ করো",
+            "পুশ করো",
+            "merge করে দাও",
+            "GitHub-এ আমার repo গুলো দেখাও",
+            "github branch খোলো",
+            "issue খোলো github-এ",
+        )) {
+            assertNull(prompt, Providers.detectBrowserIntent(prompt))
+            assertFalse(prompt, Providers.isBrowserWork(prompt))
+        }
+        // Explicit browser ask still browses, incl. GitHub work
+        // explicitly put in the browser (audit blocker 1).
+        for (prompt in listOf(
+            "ব্রাউজারে GitHub খোলো",
+            "open github PR in the browser",
+            "use the browser to check github PR",
+            "ব্রাউজারে গিয়ে github PR দেখো",
+            "youtube ব্রাউজ করো",
+            "ব্রাউজিং করো",
+            "browse youtube",
+            "ব্রাউজারে কাজ করো",
+            "use browser",
+            "browser use করো",
+            "ব্রাউজার ব্যবহার করো",
+            "ব্রাউজারে login করো",
+            "browse করো",
+            "ব্রাউজারে সার্চ করো",
+        )) {
+            assertNotNull(prompt, Providers.detectBrowserIntent(prompt))
+        }
+        // Negated explicit asks never browse (audit blocker 3).
+        for (prompt in listOf(
+            "don't browse to youtube",
+            "ব্রাউজারে ঢুকো না",
+            "ব্রাউজার চালু করো না",
+            "browser-এ যাও না, PR বানাও",
+            "ব্রাউজারে দেখো না",
+            "ব্রাউজারে চেক করো না, PR বানাও",
+            "don't check github in the browser",
+            "don't click in the browser",
+            "ব্রাউজার ছাড়া PR খোলো",
+            "without browser, open a PR",
+            "browser না খুলে PR বানাও",
+            "browse করো না",
+            "browser use করো না",
+            "ব্রাউজার ওপেন করো না",
+            "ব্রাউজারে login করো না",
+            "ব্রাউজার ব্যবহার না করে PR বানাও",
+            "no browser, open a PR",
+            "ব্রাউজারে চেক করবেন না",
+            "ব্রাউজার ব্যবহার করবেন না",
+            "ব্রাউজারে ক্লিক করবেন না",
+            "ব্রাউজারে সার্চ করবে না",
+            "ব্রাউজারের code দেখো",
+            "browser-এর code check করো",
+            "check the browser code",
+            "browser app বানাও, code দেখো",
+        )) {
+            assertNull(prompt, Providers.detectBrowserIntent(prompt))
+        }
+        // Explicit browse keeps its named destination.
+        val browseYt = Providers.detectBrowserIntent("browse youtube")
+        assertNotNull(browseYt)
+        assertEquals(BrowserIntentKind.NAVIGATE, browseYt!!.kind)
+        assertEquals("https://www.youtube.com", browseYt.url)
+        val checkPr = Providers.detectBrowserIntent(
+            "use the browser to check github PR",
+        )
+        assertNotNull(checkPr)
+        assertEquals("https://github.com", checkPr!!.url)
+        // Bare site/URL asks are not explicit browser work.
+        assertNull(Providers.detectBrowserIntent("github খোলো"))
+        assertNull(Providers.detectBrowserIntent("youtube খোলো"))
+        assertNull(Providers.detectBrowserIntent("https://example.com"))
     }
 
     @Test
@@ -200,7 +287,7 @@ class BrowserIntentTest {
                 open, BrowserTurnPolicy.restrictedNames(allowed, open),
             ),
         )
-        val navigate = Providers.detectBrowserIntent("youtube খোলো")!!
+        val navigate = Providers.detectBrowserIntent("ব্রাউজারে youtube খোলো")!!
         assertEquals(
             ToolDefs.BROWSE_NAVIGATE,
             BrowserTurnPolicy.forcedFirstTool(

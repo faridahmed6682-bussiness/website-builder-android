@@ -276,7 +276,7 @@ class RoutingSliceGTest {
             null, Providers.detectBrowserIntent("don't open the browser"),
         )
         assertTrue(Providers.detectBrowserIntent("ব্রাউজার খোলো") != null)
-        assertTrue(Providers.detectBrowserIntent("open youtube") != null)
+        assertEquals(null, Providers.detectBrowserIntent("open youtube"))
     }
 
     @Test

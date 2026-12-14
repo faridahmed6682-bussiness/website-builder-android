@@ -21,6 +21,7 @@ import com.farid.websitebuilder.net.RoutedResult
 import com.farid.websitebuilder.net.Router
 import com.farid.websitebuilder.net.TaskClass
 import com.farid.websitebuilder.net.StreamCallback
+import com.farid.websitebuilder.net.ToolCall
 import com.farid.websitebuilder.net.ToolDef
 import java.io.IOException
 import java.time.Instant
@@ -2257,6 +2258,144 @@ class RouterPass2ClientTest {
         val secondBody = transport.requests[1].body
         assertTrue(secondBody.contains("extra_content"))
         assertTrue(secondBody.contains("sig-abc123"))
+    }
+
+    @Test
+    fun `unsigned history gets sentinel on first gemini call only`() {
+        // History produced by another lane (no thought_signature)
+        // replayed to Gemini 400ed the whole request. The bypass
+        // sentinel rides the first call only; parallel siblings
+        // stay unsigned, and non-Gemini lanes never see it.
+        val unsigned = listOf(
+            ToolCall("call_1", "list_files", "{}"),
+            ToolCall("call_2", "read_file", "{\"path\":\"a.txt\"}"),
+        )
+        fun bodyFor(provider: com.farid.websitebuilder.net.ProviderConfig): String {
+            val transport = FakeTransport()
+            transport.enqueue(200, sseReply("done"))
+            val client = OpenAiCompatClient(
+                provider, transport.client, transport.client,
+            )
+            runBlocking {
+                client.streamSuspend(
+                    ChatRequest(
+                        model = "m",
+                        messages = listOf(
+                            ChatMessage.user("build"),
+                            ChatMessage.assistant(null, unsigned),
+                            ChatMessage.toolResult("call_1", "files"),
+                            ChatMessage.toolResult("call_2", "body"),
+                        ),
+                        tools = listOf(ToolDef("list_files", "list")),
+                    ),
+                    apiKey = "test-key",
+                )
+            }
+            return transport.requests.single().body
+        }
+        val geminiBody = bodyFor(Providers.GEMINI)
+        assertEquals(
+            1,
+            geminiBody.split("skip_thought_signature_validator")
+                .size - 1,
+        )
+        assertTrue(
+            geminiBody.indexOf("skip_thought_signature_validator") <
+                geminiBody.indexOf("call_2"),
+        )
+        assertFalse(
+            bodyFor(Providers.GROQ)
+                .contains("skip_thought_signature_validator"),
+        )
+        // A real signature anywhere in the message: no sentinel.
+        val signed = listOf(
+            ToolCall(
+                "call_1", "list_files", "{}",
+                extraContentJson =
+                    "{\"google\":{\"thought_signature\":\"sig-real\"}}",
+            ),
+            ToolCall("call_2", "read_file", "{}"),
+        )
+        val transport = FakeTransport()
+        transport.enqueue(200, sseReply("done"))
+        val client = OpenAiCompatClient(
+            Providers.GEMINI, transport.client, transport.client,
+        )
+        runBlocking {
+            client.streamSuspend(
+                ChatRequest(
+                    model = "m",
+                    messages = listOf(
+                        ChatMessage.user("build"),
+                        ChatMessage.assistant(null, signed),
+                        ChatMessage.toolResult("call_1", "files"),
+                        ChatMessage.toolResult("call_2", "body"),
+                    ),
+                    tools = listOf(ToolDef("list_files", "list")),
+                ),
+                apiKey = "test-key",
+            )
+        }
+        val signedBody = transport.requests.single().body
+        assertTrue(signedBody.contains("sig-real"))
+        assertFalse(
+            signedBody.contains("skip_thought_signature_validator"),
+        )
+        // Signed sibling only: validator needs the FIRST part
+        // signed, so the sentinel still rides call_1.
+        // Top-level signature: folded into google.*, no sentinel.
+        fun geminiBody(calls: List<ToolCall>): String {
+            val t = FakeTransport()
+            t.enqueue(200, sseReply("done"))
+            val c = OpenAiCompatClient(
+                Providers.GEMINI, t.client, t.client,
+            )
+            runBlocking {
+                c.streamSuspend(
+                    ChatRequest(
+                        model = "m",
+                        messages = listOf(
+                            ChatMessage.user("build"),
+                            ChatMessage.assistant(null, calls),
+                            ChatMessage.toolResult("call_1", "files"),
+                            ChatMessage.toolResult("call_2", "body"),
+                        ),
+                        tools = listOf(ToolDef("list_files", "list")),
+                    ),
+                    apiKey = "test-key",
+                )
+            }
+            return t.requests.single().body
+        }
+        val siblingSigned = geminiBody(
+            listOf(
+                ToolCall("call_1", "list_files", "{}"),
+                ToolCall(
+                    "call_2", "read_file", "{}",
+                    extraContentJson =
+                        "{\"google\":{\"thought_signature\":\"sig-2\"}}",
+                ),
+            ),
+        )
+        assertTrue(
+            siblingSigned.contains("skip_thought_signature_validator"),
+        )
+        assertTrue(siblingSigned.contains("sig-2"))
+        val topLevel = geminiBody(
+            listOf(
+                ToolCall(
+                    "call_1", "list_files", "{}",
+                    extraContentJson =
+                        "{\"thought_signature\":\"sig-top\"}",
+                ),
+                ToolCall("call_2", "read_file", "{}"),
+            ),
+        )
+        assertTrue(topLevel.contains("sig-top"))
+        assertTrue(topLevel.contains("\"google\""))
+        assertFalse(
+            topLevel.contains("skip_thought_signature_validator"),
+        )
     }
 
     @Test
