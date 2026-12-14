@@ -58,16 +58,20 @@ import com.farid.websitebuilder.keys.StoredKey
 import com.farid.websitebuilder.net.Http
 import com.farid.websitebuilder.net.KeyEntry
 import com.farid.websitebuilder.net.KeySource
+import com.farid.websitebuilder.net.LocalKeyRefusalException
 import com.farid.websitebuilder.net.NoProviderAvailableException
 import com.farid.websitebuilder.net.OpenAiCompatClient
 import com.farid.websitebuilder.net.PartialStreamException
+import com.farid.websitebuilder.net.Providers
 import com.farid.websitebuilder.net.Router
 import com.farid.websitebuilder.net.TaskClass
 import com.farid.websitebuilder.skills.SkillStore
 import java.io.File
 import java.io.IOException
+import java.net.InetAddress
 import java.net.URI
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.nio.charset.Charset
 import java.security.MessageDigest
 import java.time.ZonedDateTime
@@ -90,6 +94,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -898,9 +903,12 @@ object Wiring {
      * fingerprint-only lookup silently sent every UUID-id key
      * uncounted — no budget, park or disable recording.)
      * If the pool refuses the lease (parked/over-budget between
-     * selection and send) the call is refused with an IOException so
-     * the Router re-picks another key/lane — it never proceeds
-     * uncounted, which is how parallel slices overshot daily budgets.
+     * selection and send) the call is refused with a typed
+     * [LocalKeyRefusalException] so the Router skips only this key
+     * and re-picks another key of the same provider — a plain
+     * IOException read as transport and dropped the whole provider
+     * for the turn (net H1). It never proceeds uncounted, which is
+     * how parallel slices overshot daily budgets.
      */
     fun recordingInterceptor(
         store: KeyStore,
@@ -937,7 +945,7 @@ object Wiring {
                 // drop cached provider state so the Router's re-pick
                 // rebuilds candidates from fresh rows.
                 cache.invalidateProvider(stored.provider)
-                throw IOException(
+                throw LocalKeyRefusalException(
                     "API key is parked or over its daily budget; " +
                         "retrying with another key or lane.",
                 )
@@ -949,7 +957,7 @@ object Wiring {
             // session. Refuse so the Router re-picks.
             if (!pool.leaseStillValid(lease)) {
                 cache.invalidateProvider(stored.provider)
-                throw IOException(
+                throw LocalKeyRefusalException(
                     "Account changed before sending; " +
                         "retrying with the current account's keys.",
                 )
@@ -1607,6 +1615,13 @@ object Wiring {
     // re-checked against the https/private-host rules.
     private val fetchClient by lazy {
         Http.standard.newBuilder()
+            // Core H1: resolve through the public-only DNS below,
+            // so a public hostname whose A/AAAA points at the LAN
+            // (DNS rebinding) is refused at connect time — the
+            // hostname guard alone never sees the address. Pinning
+            // in Dns also closes the resolve/connect TOCTOU: OkHttp
+            // connects only to addresses this lookup returned.
+            .dns(publicOnlyDns())
             .followRedirects(false)
             .followSslRedirects(false)
             // Total deadline (audit L6): a slow-drip server must not
@@ -1818,8 +1833,9 @@ object Wiring {
      * .internal/.lan, single-label names, IPv4-mapped IPv6) — instead
      * of a second, weaker copy here. Embedded credentials (userinfo)
      * are refused: they would leak into errors/logs and can disguise
-     * the real host. DNS rebinding to a private address is not
-     * detected here. Error messages never echo the raw URL, which may
+     * the real host. DNS rebinding to a private address is refused
+     * by [publicOnlyDns] on [fetchClient] (core H1). Error messages
+     * never echo the raw URL, which may
      * carry a password. [extraHeaders] (the Jina reader's Accept /
      * optional Authorization) are sent only while the hop host is
      * still the original host — a cross-host redirect must never
@@ -1988,6 +2004,33 @@ object Wiring {
         }
         return controls * 10 > head * 3
     }
+
+    /**
+     * DNS for [fetchClient] that refuses non-public answers (core
+     * H1): every address [delegate] returns for a host must be a
+     * global address, judged by the same hardened
+     * [BrowserController.isPrivateHost] ranges as the hostname
+     * guard (private/loopback/link-local/CGNAT/ULA/mapped forms).
+     * ANY non-global address refuses the whole lookup — returning
+     * the public subset would still let a rebinding answer steer a
+     * retry, and a mixed answer is an attack shape, not a CDN one.
+     * The refusal names the host only, never the resolved LAN
+     * address. [delegate] is injectable for tests.
+     */
+    internal fun publicOnlyDns(delegate: Dns = Dns.SYSTEM): Dns =
+        Dns { hostname ->
+            val addresses: List<InetAddress> = delegate.lookup(hostname)
+            if (addresses.isEmpty() || addresses.any { address ->
+                    BrowserController.isPrivateHost(address.hostAddress)
+                }
+            ) {
+                throw UnknownHostException(
+                    "Refusing $hostname: it resolves to a " +
+                        "private/local address.",
+                )
+            }
+            addresses
+        }
 
     internal fun fetchGuardError(uri: URI, tool: String): String? = when {
         !uri.scheme.equals("https", ignoreCase = true) ->
@@ -2308,7 +2351,9 @@ object Wiring {
         // Site routing: Hydrogen only for planning / coding /
         // review. Planner and reviewer are planning-chain work
         // (not cheap, not coding); research stays on the cheap
-        // chain like search.
+        // chain like search. A coder slice's first round is its
+        // coding/plan step (Hydrogen); later execution rounds run
+        // CHEAP via loopTaskClass (net H2), like the main loop.
         val task = when (context.role) {
             AgentRole.CODER -> TaskClass.CODING
             AgentRole.PLANNER, AgentRole.REVIEWER -> TaskClass.PLANNING
@@ -2324,7 +2369,7 @@ object Wiring {
             roundsRun++
             val routed = try {
                 router.chat(
-                    task = task,
+                    task = Providers.loopTaskClass(task, round + 1),
                     messages = wire.toList(),
                     tools = if (lastRound) emptyList() else tools,
                     maxTokens = context.role.maxOutputTokens,

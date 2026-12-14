@@ -2079,6 +2079,11 @@ class ChatWorkspaceStore(
                         updatedAtMs = clampFutureStamp(it.updatedAtMs),
                     )
                 },
+                // Parity chat H4: stamp the notes slice at the
+                // SNAPSHOT stamp, never now — a crash before the
+                // final commit-marker write must not cement this
+                // partial apply as newest and refuse the re-apply.
+                stampMs = clampFutureStamp(snapshot.updatedAtMs),
             )
             writeStateLocked(
                 snapshot.sessionId,

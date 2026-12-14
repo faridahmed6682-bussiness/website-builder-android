@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Danger-tonal button text/icon by state.
+     Colours are palette tokens, so this one selector resolves
+     correctly in light and dark (values-night/colors.xml). -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_enabled="false" android:color="@color/btn_disabled_text" />
+    <item  android:color="@color/btn_danger_tonal_text" />
+</selector>

@@ -72,6 +72,10 @@ object SkillTriggers {
 
     private fun containsPhrase(haystack: String, phrase: String): Boolean {
         if (phrase.isBlank()) return false
+        // Cheap prefilter: with 600+ bundled skills this runs per
+        // trigger per turn, and a word-bounded regex match implies
+        // a plain substring hit — skip the regex compile otherwise.
+        if (phrase !in haystack) return false
         // \b is ASCII-only in Java regex; use Unicode lookarounds so
         // Bengali triggers and words with combining marks bound right.
         val pattern = "(?<![\\p{L}\\p{M}\\p{N}])" +
@@ -96,7 +100,8 @@ object SkillTriggers {
                 "These bundled playbooks match the request. Before " +
                     "acting on the matching part, call read_skill " +
                     "with the skill name and follow it. " +
-                    "list_skills shows every bundled skill.\n",
+                    "list_skills with a query searches the full " +
+                    "bundled catalog.\n",
             )
             for (meta in matches) {
                 append("- ").append(meta.id)

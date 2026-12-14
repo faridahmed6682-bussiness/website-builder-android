@@ -2,22 +2,34 @@ package com.farid.websitebuilder.connectors
 
 import android.content.Context
 import android.content.SharedPreferences
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKey
 import com.farid.websitebuilder.keys.KeyCodec
+import com.farid.websitebuilder.keys.encryptedPrefs
+import com.farid.websitebuilder.keys.encryptedPrefsAcknowledgeReset
+import com.farid.websitebuilder.keys.encryptedPrefsIsMemoryOnly
+import com.farid.websitebuilder.keys.encryptedPrefsWasReset
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.io.IOException
+import kotlinx.coroutines.flow.update
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * S10 — Encrypted connector token storage.
  *
- * Tokens live ONLY in [EncryptedSharedPreferences] (AES-256, key in the
- * Android Keystore). If encrypted storage cannot be opened, saving fails
- * loudly — there is deliberately NO plaintext fallback.
+ * Tokens live ONLY in EncryptedSharedPreferences (AES-256, key in the
+ * Android Keystore), opened through the shared keys-slice factory
+ * ([encryptedPrefs]). If encrypted storage cannot be opened the file
+ * is NEVER deleted (parity-wave H3, mirroring pass-5 auth H1 in
+ * KeyStore): a transient keystore failure (locked/busy after reboot
+ * or restore) is indistinguishable from corruption after two immediate
+ * retries, and deleting destroyed every GitHub + Google credential.
+ * Instead the factory falls back to process memory with a reset flag
+ * and retries creation throttled; on recovery memory writes migrate
+ * into the intact file. While memory-only, saves/handshakes/scoping
+ * refuse (see [storageIsMemoryOnly]) so nothing is silently lost and
+ * unscoped on-disk rows can never be claimed by the wrong account.
+ * There is deliberately NO plaintext fallback.
  *
  * The token value is never exposed to the UI: [ConnectorStatus] carries no
  * secret, and [tokenFor] is for API clients only. Nothing here logs tokens.
@@ -32,7 +44,10 @@ import java.util.concurrent.atomic.AtomicLong
  * connections usable on this device — exactly like the key pool — and
  * the next DIFFERENT account's sign-in quarantines them, so no account
  * ever inherits another's connector tokens. A failed scope blocks token
- * use in-process until a scope succeeds (fail closed).
+ * use in-process until a scope succeeds (fail closed), and
+ * [markScopePending] blocks it from the moment a sign-in is seen —
+ * before the async scope runs — so the previous account's tokens are
+ * never usable (or newly stamped) in the pending window (H1).
  */
 
 /**
@@ -163,15 +178,39 @@ class ConnectorStore internal constructor(
     private val prefsProvider: () -> SharedPreferences,
 ) {
     constructor(context: Context) : this(
-        { openEncryptedPrefs(context.applicationContext) },
+        { encryptedPrefs(context.applicationContext, PREFS_NAME) },
     ) {
         noteContext(context.applicationContext)
     }
 
-    // Resolved once: re-creating EncryptedSharedPreferences per access
-    // would race its keyset initialisation (see keys/KeyStore).
-    private val prefsLazy = lazy(prefsProvider)
-    private val prefs: SharedPreferences get() = prefsLazy.value
+    // Resolved per access (mirroring keys/KeyStore): the shared
+    // factory caches per file for the process and may replace a
+    // memory-only fallback with a recovered encrypted instance on a
+    // throttled retry; a captured instance would keep reading the
+    // broken fallback (and its empty view) for this store's life.
+    private val prefs: SharedPreferences get() = prefsProvider()
+
+    /** True when encrypted storage had to fall back / was reset (H3). */
+    val storageWasReset: Boolean
+        get() = encryptedPrefsWasReset(PREFS_NAME)
+
+    /**
+     * True when writes would vanish on process death because the
+     * encrypted file could not be opened (H3). Resolves [prefs]
+     * FIRST so a due recovery retry runs before refusing. Keyed on
+     * the factory's per-file flag, not `prefs is MemoryPrefs`, so
+     * unit tests injecting MemoryPrefs directly stay writable.
+     * Call off the main thread — a due retry touches the keystore.
+     */
+    val storageIsMemoryOnly: Boolean
+        get() {
+            prefs
+            return encryptedPrefsIsMemoryOnly(PREFS_NAME)
+        }
+
+    /** UI showed the reset warning; stop warning forever. */
+    fun acknowledgeStorageReset() =
+        encryptedPrefsAcknowledgeReset(PREFS_NAME)
 
     // Shared across ALL ConnectorStore instances in this process: callers
     // legitimately create short-lived stores (e.g. MainActivity handling an
@@ -183,8 +222,24 @@ class ConnectorStore internal constructor(
         refresh()
     }
 
-    fun status(connectorId: String): ConnectorStatus =
-        sharedStatuses.value[connectorId] ?: ConnectorStatus(connectorId, connected = false)
+    fun status(connectorId: String): ConnectorStatus {
+        val stored = sharedStatuses.value[connectorId]
+            ?: return ConnectorStatus(connectorId, connected = false)
+        // H1: derive the block live, not only at refresh() time —
+        // markScopePending can land after the last refresh, and a
+        // stale verified=true here would advertise the previous
+        // account's tools in the pending window.
+        return if (stored.connected && scopeBlockedForHash != null &&
+            stored.verified
+        ) {
+            stored.copy(
+                verified = false,
+                verifyErrorBn = SCOPE_BLOCKED_VERIFY_ERROR,
+            )
+        } else {
+            stored
+        }
+    }
 
     fun isConnected(connectorId: String): Boolean = status(connectorId).connected
 
@@ -213,12 +268,16 @@ class ConnectorStore internal constructor(
         ) {
             return@synchronized false
         }
-        // Slice C: while a failed account scope blocks token use, a
-        // new credential must not land in the unscoped pool either —
-        // it would be inherited by whoever scopes next. Refuse; the
-        // caller surfaces the failure and the user retries after
-        // signing in again.
+        // Slice C / H1: while account scoping is pending or has
+        // failed, a new credential must not land in the unscoped
+        // pool either — it would be stamped with the previous
+        // account (or "") and inherited by whoever scopes next.
+        // Refuse; the caller surfaces the failure and the user
+        // retries after signing in again.
         if (scopeBlockedForHash != null) return@synchronized false
+        // H3: memory-only storage would lose the token on process
+        // death while showing connected — refuse instead.
+        if (storageIsMemoryOnly) return@synchronized false
         require(token.isNotBlank()) { "Token must not be blank" }
         // Bump BEFORE the write: any in-flight refresh/callback for
         // the previous credential is stale from this moment, even if
@@ -392,8 +451,11 @@ class ConnectorStore internal constructor(
         expectedGeneration: Long? = null,
         expectedRefreshToken: String? = null,
     ): Boolean = synchronized(credentialLock) {
-        // Slice C: no refresh writes while scoping is blocked.
+        // Slice C / H1: no refresh writes while scoping is
+        // pending/blocked. H3: none into memory-only storage
+        // either — the rotated token would vanish on death.
         if (scopeBlockedForHash != null) return@synchronized false
+        if (storageIsMemoryOnly) return@synchronized false
         require(accessToken.isNotBlank()) { "Access token must not be blank" }
         if (!refreshWriteAllowed(
                 expectedGeneration = expectedGeneration,
@@ -527,7 +589,7 @@ class ConnectorStore internal constructor(
         refreshToken: String,
         expectedGeneration: Long,
     ): Boolean = synchronized(credentialLock) {
-        if (refreshToken.isBlank() ||
+        if (refreshToken.isBlank() || storageIsMemoryOnly ||
             generation(connectorId) != expectedGeneration ||
             tokenFor(connectorId) == null
         ) {
@@ -565,7 +627,7 @@ class ConnectorStore internal constructor(
             .getOrNull()?.takeIf { it.isNotBlank() }
     }
 
-    /** True while a failed scope blocks token use (slice C). */
+    /** True while a pending/failed scope blocks token use (H1). */
     fun isScopeBlocked(): Boolean = scopeBlockedForHash != null
 
     /**
@@ -590,6 +652,18 @@ class ConnectorStore internal constructor(
             val clean = uid.trim()
             require(clean.isNotEmpty()) { "uid must not be blank" }
             val myHash = KeyCodec.uidHash(clean)
+            // H3: never "succeed" scoping over the memory fallback.
+            // Its empty view would stamp this uid as owner/session
+            // in memory, those stamps would migrate over the real
+            // file on recovery, and the previous account's on-disk
+            // rows would then read as this account's with no block
+            // left. Fail (block stays) until storage recovers and a
+            // later scope runs against the real rows.
+            if (storageIsMemoryOnly) {
+                scopeBlockedForHash = myHash
+                refresh()
+                return ConnectorScopeResult(ConnectorScopeResult.Outcome.FAILED)
+            }
             val all = runCatching { prefs.all }.getOrNull() ?: run {
                 scopeBlockedForHash = myHash
                 refresh()
@@ -903,9 +977,13 @@ class ConnectorStore internal constructor(
         clientId: String? = null,
         connectGeneration: Long? = null,
     ): Boolean {
-        // Slice C: do not launch a sign-in whose callback save would
-        // be refused by a scope block; false = caller must not launch.
+        // Slice C / H1: do not launch a sign-in whose callback save
+        // would be refused by a pending/failed scope; H3: nor one
+        // whose handshake lives only in memory and dies with the
+        // process during the browser round-trip. False = caller
+        // must not launch.
         if (scopeBlockedForHash != null) return false
+        if (storageIsMemoryOnly) return false
         // commit(): the user now leaves for the browser and Android may kill
         // this process; the verifier must already be on disk when the
         // redirect comes back, or the sign-in can never complete.
@@ -1056,8 +1134,7 @@ class ConnectorStore internal constructor(
                         key(def.id, SUFFIX_WORKFLOW_OPT_IN), false,
                     ),
                 verifyErrorBn = if (connected && scopeBlockedForHash != null) {
-                    "The connection could not be linked to the account — " +
-                        "use is disabled for safety; sign in again."
+                    SCOPE_BLOCKED_VERIFY_ERROR
                 } else if (connected) {
                     prefs.getString(key(def.id, SUFFIX_VERIFY_ERROR), null)
                         ?.takeIf { it.isNotBlank() }
@@ -1182,17 +1259,54 @@ class ConnectorStore internal constructor(
         /** Total quarantined connections kept across accounts. */
         private const val MAX_QUARANTINED_CONNECTORS = 55
 
+        private const val SCOPE_BLOCKED_VERIFY_ERROR: String =
+            "The connection could not be linked to the account — " +
+                "use is disabled for safety; sign in again."
+
         /**
-         * Slice C scope block: hash of the account whose scoping
-         * failed; token use/save is refused process-wide until a
-         * scope for that account succeeds (or it signs out).
+         * Slice C / H1 scope block: hash of the account whose
+         * scoping is pending or failed; token use/save is refused
+         * process-wide until a scope for that account succeeds
+         * (or it signs out, owner-guarded in [noteSignedOut]).
          */
         @Volatile
         private var scopeBlockedForHash: String? = null
 
-        /** Hash of the account a failed scope is blocking, or null. */
+        /** Hash of the account a pending/failed scope blocks, or null. */
         internal fun connectorScopeBlockedHash(): String? =
             scopeBlockedForHash
+
+        /**
+         * Block connector token use until scoping for [uid]
+         * completes (H1, mirroring keys' markKeyScopePending):
+         * AuthManager calls this synchronously on the auth
+         * callback / refresh / sign-in result BEFORE launching
+         * async scoping, closing the window where the new
+         * session could use (or newly stamp) the previous
+         * account's tokens. No storage is touched, so it is
+         * main-thread safe and never waits on credentialLock —
+         * a scope in flight for the previous account must not
+         * delay the block (its success clears only its own hash).
+         * Cleared only by a successful [scopeToAccount] for this
+         * uid or an owner-guarded [noteSignedOut].
+         */
+        internal fun markScopePending(uid: String) {
+            scopeBlockedForHash = KeyCodec.uidHash(uid.trim())
+            // Cards/collectors must stop advertising verified at
+            // once; status() also derives this live (H1).
+            sharedStatuses.update { current ->
+                current.mapValues { (_, status) ->
+                    if (status.connected && status.verified) {
+                        status.copy(
+                            verified = false,
+                            verifyErrorBn = SCOPE_BLOCKED_VERIFY_ERROR,
+                        )
+                    } else {
+                        status
+                    }
+                }
+            }
+        }
         private const val SUFFIX_OAUTH_STATE = "oauth_state"
         private const val SUFFIX_OAUTH_VERIFIER = "oauth_verifier"
         private const val SUFFIX_OAUTH_AT = "oauth_started_at"
@@ -1212,20 +1326,19 @@ class ConnectorStore internal constructor(
         )
         private val ALL_SUFFIXES = CREDENTIAL_SUFFIXES + OAUTH_SUFFIXES
 
-        @Volatile
-        private var wipeNoticePending = false
-
         private const val NOTICE_PREFS_NAME = "connector_store_notices"
         private const val KEY_WIPE_NOTICE = "wipe_notice_pending"
 
         /**
-         * True once after a corrupted-keyset wipe destroyed stored
-         * tokens, so the UI can explain why everything disconnected
-         * instead of silently showing it (pass-2 M6). Consuming clears
-         * it. The flag is persisted in plain prefs (pass-3 L7 — it is
-         * a boolean, not a secret) so process death between the wipe
-         * and opening Connectors no longer loses the explanation; the
-         * in-memory flag is only a fallback if that write failed.
+         * True once when saved connections could not be read, so
+         * the UI can explain instead of silently showing
+         * everything disconnected. Two sources: a legacy wipe
+         * notice persisted by an older build (which deleted the
+         * file — H3 removed that), and the shared factory's
+         * reset flag for the current memory-fallback behaviour
+         * (file kept intact, recovery retried throttled).
+         * Consuming clears both so it does not nag; recovery
+         * clears the reset flag by itself.
          */
         fun consumeWipeNotice(context: Context): Boolean {
             val prefs = runCatching {
@@ -1236,67 +1349,9 @@ class ConnectorStore internal constructor(
             if (persisted) {
                 runCatching { prefs?.edit()?.remove(KEY_WIPE_NOTICE)?.commit() }
             }
-            val pending = wipeNoticePending || persisted
-            wipeNoticePending = false
-            return pending
-        }
-
-        private fun recordWipeNotice(context: Context) {
-            wipeNoticePending = true
-            runCatching {
-                context.applicationContext
-                    .getSharedPreferences(NOTICE_PREFS_NAME, Context.MODE_PRIVATE)
-                    .edit().putBoolean(KEY_WIPE_NOTICE, true).commit()
-            }
-        }
-
-        private fun openEncryptedPrefs(context: Context): SharedPreferences {
-            try {
-                return createEncryptedPrefs(context)
-            } catch (e: Exception) {
-                if (e !is IOException && e !is java.security.GeneralSecurityException) {
-                    throw e
-                }
-                // A transient Keystore failure must not destroy every
-                // credential (pass-2 M6): retry once WITHOUT deleting.
-                try {
-                    return createEncryptedPrefs(context)
-                } catch (retryFailure: Exception) {
-                    if (retryFailure !is IOException &&
-                        retryFailure !is java.security.GeneralSecurityException
-                    ) {
-                        throw retryFailure
-                    }
-                }
-                // Still unreadable: corrupted keyset / invalidated master
-                // key (known EncryptedSharedPreferences failure after
-                // keystore changes) would otherwise crash every launch
-                // forever, because the store is opened eagerly in init.
-                // Fail closed: wipe only the unreadable encrypted file,
-                // then retry ONCE. Tokens are lost and the user
-                // reconnects; there is still no plaintext fallback. If
-                // this retry also fails, that exception propagates loudly.
-                // Delete ONLY this store's file. Never delete the shared
-                // master-key alias: keys/pool/pairing/push stores share
-                // it and would be orphaned permanently.
-                runCatching { context.deleteSharedPreferences(PREFS_NAME) }
-                val prefs = createEncryptedPrefs(context)
-                recordWipeNotice(context)
-                return prefs
-            }
-        }
-
-        private fun createEncryptedPrefs(context: Context): SharedPreferences {
-            val masterKey = MasterKey.Builder(context)
-                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                .build()
-            return EncryptedSharedPreferences.create(
-                context,
-                PREFS_NAME,
-                masterKey,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-            )
+            val reset = encryptedPrefsWasReset(PREFS_NAME)
+            if (reset) encryptedPrefsAcknowledgeReset(PREFS_NAME)
+            return persisted || reset
         }
     }
 }

@@ -214,15 +214,37 @@ object Providers {
     }
 
     /**
-     * Keyless fallback chain. Coding/planning get Kilo only (the sole
-     * native-tool keyless lane); chat walks all four by priority.
-     * Empty model = resolve via discovery at call time (Router does this).
+     * Tier for one round of a tool loop (net H2, site
+     * routeTurnModel/EXECUTION_MODEL_CHAIN shape): a CODING turn's
+     * first round is the plan step and runs the coding chain
+     * (Hydrogen first); every later execution round runs CHEAP, so
+     * routine tool rounds do not burn Hydrogen's small daily quota.
+     * [escalated] (repeated tool failures = debugging) returns the
+     * rest of the turn to the coding chain. PLANNING turns are the
+     * thinking work itself and stay PLANNING every round; CHEAP/CHAT
+     * are unchanged. [round] is 1-based.
+     */
+    fun loopTaskClass(
+        task: TaskClass,
+        round: Int,
+        escalated: Boolean = false,
+    ): TaskClass = when {
+        escalated -> TaskClass.CODING
+        task == TaskClass.CODING && round > 1 -> TaskClass.CHEAP
+        else -> task
+    }
+
+    /**
+     * Keyless chain, tried FIRST for casual chat / browsing / tool
+     * calling (owner routing order), own cheap keys as fallback.
+     * Coding/planning get NO keyless lane: Hydrogen (own key) leads
+     * there, and the only native-tool keyless lane (Kilo) trains on
+     * prompts, so private code must never reach it. Chat walks all
+     * four by priority; Router also skips trains-on-prompts lanes
+     * whenever tools are attached. Empty model = discovery.
      */
     fun freeChain(task: TaskClass): List<ModelRef> = when (task) {
-        TaskClass.CODING, TaskClass.PLANNING -> listOf(
-            ModelRef(KILO.id, "kilo-auto/free"),
-            ModelRef(KILO.id, "openrouter/free"),
-        )
+        TaskClass.CODING, TaskClass.PLANNING -> emptyList()
         TaskClass.CHEAP, TaskClass.CHAT -> listOf(
             ModelRef(KILO.id, "kilo-auto/free"),
             ModelRef(KILO.id, "openrouter/free"),

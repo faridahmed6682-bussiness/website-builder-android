@@ -333,13 +333,30 @@ object ToolDefs {
      * Cumulative outbound budget after a private read (pass-5 H3):
      * chunked short calls (39-char URL tails, 80-char queries)
      * each stay under the per-call thresholds, so the gate also
-     * fires once the turn/session total of outbound characters
+     * fires once outbound characters beyond the free allowance
      * would exceed this. Approval of a gated call resets the
-     * budget in the engine; ordinary short fetches/searches
-     * (a few chars of tail/query each) stay ungated for a long
-     * research turn.
+     * budget in the engine.
+     *
+     * Parity chat H2: the first [EXFIL_OUTBOUND_FREE_CHARS]
+     * outbound characters in a window are not counted against
+     * this budget at all — 80 total was one ordinary research
+     * step (a 50-char search + one fetch), so legitimate turns
+     * gated constantly. Effective ungated total per window is
+     * FREE + BUDGET; chunked exfiltration still gates once past
+     * it, and the per-call thresholds are unchanged.
      */
     const val EXFIL_OUTBOUND_BUDGET_CHARS = 80
+    const val EXFIL_OUTBOUND_FREE_CHARS = 240
+
+    /**
+     * Budget-counted characters for a window total: only the
+     * excess over the free allowance counts (parity chat H2).
+     * [isExfilRisk]/[requiresConfirmation] take this excess as
+     * their `outboundCharsBefore`.
+     */
+    fun exfilBudgetCharsBefore(totalOutboundChars: Int): Int =
+        (totalOutboundChars - EXFIL_OUTBOUND_FREE_CHARS)
+            .coerceAtLeast(0)
 
     /**
      * Characters one outbound call could carry off-device: URL
@@ -470,7 +487,7 @@ object ToolDefs {
         WEB_SEARCH to setOf("query", "max_results"),
         WEB_FETCH to setOf("url"),
         READ_SKILL to setOf("name"),
-        LIST_SKILLS to emptySet(),
+        LIST_SKILLS to setOf("query"),
     )
 
     /**
@@ -517,10 +534,20 @@ object ToolDefs {
     fun skillTools(): List<ToolDef> = listOf(
         tool(
             LIST_SKILLS,
-            "List the bundled skill playbooks (frontend-design, " +
-                "code-review, testing, security, accessibility) " +
-                "with one-line descriptions.",
-            props(),
+            "List or search the bundled skill playbooks (600+; " +
+                "core: frontend-design, code-review, testing, " +
+                "security, accessibility). With no query it " +
+                "shows the core skills; pass a query (e.g. " +
+                "\"react\", \"database\") to search the full " +
+                "catalog. Results are capped — refine the query " +
+                "instead of expecting a full dump.",
+            props(
+                "query" to str(
+                    "Optional search words matched against skill " +
+                        "names, triggers and descriptions.",
+                    120,
+                ),
+            ),
         ),
         tool(
             READ_SKILL,
@@ -530,7 +557,8 @@ object ToolDefs {
                 "read before the first frontend file write.",
             props(
                 "name" to str(
-                    "Skill name, e.g. \"frontend-design\".",
+                    "Skill name from list_skills, e.g. " +
+                        "\"frontend-design\".",
                     100,
                 ),
             ),

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Mode-chip stroke: indigo selected/pressed, outline grey otherwise.
+     Colours are palette tokens, so this one selector resolves
+     correctly in light and dark (values-night/colors.xml). -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_selected="true" android:color="@color/btn_chip_selected_stroke" />
+    <item android:state_pressed="true" android:color="@color/btn_chip_selected_stroke" />
+    <item  android:color="@color/btn_chip_stroke" />
+</selector>

@@ -29,6 +29,8 @@ import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
 /**
  * Google (Gmail / Calendar / Drive) access-token lifecycle, read-only
@@ -242,12 +244,79 @@ internal fun shouldRestorePreviousRefreshToken(
     !previousAccountLabel.isNullOrBlank() &&
     verifiedAccountLabel == previousAccountLabel
 
+/**
+ * Parity-wave H4 credential pin for one Google tool execute,
+ * mirroring GitHubCredentialPin: the credential identity the
+ * availability check was evaluated under, plus a liveness check.
+ * Carried in the coroutine context so [GoogleOAuth.executeText]
+ * (and the refresh paths) enforce it before EVERY API call and
+ * abandon results if it moved, without threading a parameter
+ * through GoogleApiClient. Unlike the GitHub pin it holds NO
+ * token: a Google access token legitimately rotates on refresh
+ * mid-call under the same grant, so identity is generation +
+ * connected-at + account label, and liveness additionally
+ * requires still connected + verified + unblocked with a token
+ * present. Disconnect / reconnect (any account) / client-ID
+ * change bump the generation; an account switch quarantines and
+ * bumps it too; a pending scope (H1) blocks tokenFor and drops
+ * verified — every one of those kills the pin.
+ */
+internal class GoogleCredentialPin(
+    val connectorId: String,
+    val generation: Long,
+    val isCurrent: () -> Boolean,
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<GoogleCredentialPin>
+
+    override fun toString(): String = "GoogleCredentialPin(redacted)"
+}
+
+/**
+ * Pure pin-liveness predicate (H4), split out for unit tests:
+ * the pinned credential is still the stored one only when the
+ * generation, connected-at and label all match the capture and
+ * it is still connected + verified + unblocked with a token.
+ */
+internal fun googlePinStillCurrent(
+    capturedGeneration: Long,
+    currentGeneration: Long,
+    capturedConnectedAtEpochMs: Long,
+    capturedAccountLabel: String?,
+    status: ConnectorStatus,
+    hasToken: Boolean,
+    scopeBlocked: Boolean,
+): Boolean = currentGeneration == capturedGeneration &&
+    status.connected && status.verified &&
+    status.connectedAtEpochMs == capturedConnectedAtEpochMs &&
+    status.accountLabel == capturedAccountLabel &&
+    hasToken && !scopeBlocked
+
 class GoogleOAuth(
     context: Context,
     private val store: ConnectorStore = ConnectorStore(context),
     private val config: ConnectorConfig = ConnectorConfig(context),
     private val http: OkHttpClient = Http.standard,
 ) {
+
+    /**
+     * H4: refuse when this call runs under a [GoogleCredentialPin]
+     * (tool execute) whose credential is no longer the stored
+     * one — or when the pin is for a different connector, which
+     * would mean results are being read under an identity the
+     * availability check never approved. Unpinned callers (UI
+     * verify right after connect, still unverified) are untouched.
+     */
+    private suspend fun requirePinCurrent(def: ConnectorDef) {
+        val pin = currentCoroutineContext()[GoogleCredentialPin]
+            ?: return
+        if (pin.connectorId != def.id || !pin.isCurrent()) {
+            throw GoogleAuthException(
+                "credential_changed", needsReconnect = false,
+                def.name + "'s connection changed during the operation — " +
+                    "nothing further was read. Try again.",
+            )
+        }
+    }
 
     /**
      * A usable access token for [def]: the stored one if it is still
@@ -257,6 +326,7 @@ class GoogleOAuth(
      */
     suspend fun freshAccessToken(def: ConnectorDef): String {
         requireGoogle(def)
+        requirePinCurrent(def)
         val status = store.status(def.id)
         val stored = store.tokenFor(def.id)
         if (stored != null &&
@@ -288,11 +358,22 @@ class GoogleOAuth(
         def: ConnectorDef,
         buildRequest: (accessToken: String) -> Request,
     ): Pair<Int, String> = withContext(Dispatchers.IO) {
+        // H4: pin checked before the request, after the response
+        // (a disconnect/account switch during the call abandons
+        // its data instead of returning the previous account's),
+        // and again around the 401 refresh-retry, whose refresh
+        // must never mint a token for a swapped credential.
+        requirePinCurrent(def)
         val token = freshAccessToken(def)
+        requirePinCurrent(def)
         val first = callText(buildRequest(token))
+        requirePinCurrent(def)
         if (first.first != 401) return@withContext first
         val refreshed = refreshAccessToken(def, force = true, staleAccessToken = token)
-        callText(buildRequest(refreshed))
+        requirePinCurrent(def)
+        val second = callText(buildRequest(refreshed))
+        requirePinCurrent(def)
+        second
     }
 
     /**
@@ -310,6 +391,11 @@ class GoogleOAuth(
     ): String {
         requireGoogle(def)
         return refreshMutex(def.id).withLock {
+            // H4: inside the mutex, so a credential swap while
+            // waiting for a concurrent refresh cannot hand this
+            // pinned caller the new account's stored/refreshed
+            // token via the still-valid early return below.
+            requirePinCurrent(def)
             val status = store.status(def.id)
             val stored = store.tokenFor(def.id)
             if (stored != null &&
@@ -390,6 +476,20 @@ class GoogleOAuth(
         // during the network call makes this refresh stale and its
         // store write (or invalid_grant erase) must not land.
         val generation = store.generation(def.id)
+        // H4: under a tool pin the generation captured here must
+        // be the pinned one — otherwise this refresh would mint
+        // (and the caller would use) a swapped credential's token
+        // even though updateOAuthAccessToken's own guard passes.
+        val pin = currentCoroutineContext()[GoogleCredentialPin]
+        if (pin != null &&
+            (pin.connectorId != def.id || pin.generation != generation)
+        ) {
+            throw GoogleAuthException(
+                "credential_changed", needsReconnect = false,
+                def.name + "'s connection changed during the operation — " +
+                    "nothing further was read. Try again.",
+            )
+        }
         val refreshToken = store.refreshTokenFor(def.id)
             ?: throw GoogleAuthException(
                 "no_refresh_token", needsReconnect = true,
@@ -1159,13 +1259,67 @@ class GoogleToolExecutor(
                     "it from the menu, Connectors. Never ask for a token in chat.",
             )
         }
+        // Parity-wave H4: pin the credential this execute was
+        // checked under. executeText re-checks it before/after
+        // every API call; the post-dispatch check below covers
+        // the fan-out shape (gmailRecent turns per-message
+        // failures into placeholder rows, so a mid-fan-out swap
+        // could otherwise return the messages read before it).
+        val pin = captureCredentialPin(connectorId)
         val result = try {
-            dispatch(toolName, args)
+            withContext(pin) { dispatch(toolName, args) }
         } catch (e: GoogleAuthException) {
             // Bengali, token-free, already mapped.
             throw IllegalStateException(e.message ?: "Google connector error")
         }
+        if (!pin.isCurrent()) {
+            throw IllegalStateException(
+                "That Google connection changed during the operation, so " +
+                    "its results were discarded. Tell the user to try again.",
+            )
+        }
         return redactGoogleSecrets(result)
+    }
+
+    /**
+     * Capture the H4 pin, re-validating availability at capture
+     * time (the connectedConnectorIds check above and this read
+     * are not atomic): a credential that disconnected, lost
+     * verification, or entered a pending account scope (H1)
+     * between them refuses here instead of executing.
+     */
+    private fun captureCredentialPin(connectorId: String): GoogleCredentialPin {
+        val generation = store.generation(connectorId)
+        val status = store.status(connectorId)
+        val hasToken = store.tokenFor(connectorId) != null
+        if (!googlePinStillCurrent(
+                capturedGeneration = generation,
+                currentGeneration = generation,
+                capturedConnectedAtEpochMs = status.connectedAtEpochMs,
+                capturedAccountLabel = status.accountLabel,
+                status = status,
+                hasToken = hasToken,
+                scopeBlocked = store.isScopeBlocked(),
+            )
+        ) {
+            throw IllegalStateException(
+                "That Google connector is not connected. Tell the user to connect " +
+                    "it from the menu, Connectors. Never ask for a token in chat.",
+            )
+        }
+        val connectedAt = status.connectedAtEpochMs
+        val label = status.accountLabel
+        return GoogleCredentialPin(connectorId, generation) {
+            googlePinStillCurrent(
+                capturedGeneration = generation,
+                currentGeneration = store.generation(connectorId),
+                capturedConnectedAtEpochMs = connectedAt,
+                capturedAccountLabel = label,
+                status = store.status(connectorId),
+                hasToken = store.tokenFor(connectorId) != null,
+                scopeBlocked = store.isScopeBlocked(),
+            )
+        }
     }
 
     private suspend fun dispatch(toolName: String, args: JsonValue.Obj): String =

@@ -592,6 +592,18 @@ class Router(
                 ) {
                     continue
                 }
+                // Trains-on-prompts lanes never see private tool
+                // turns (files/GitHub/mail/delegate results can carry
+                // private code); browsing/search tools may use them.
+                if (provider.trainsOnPrompts && tools.any { tool ->
+                        tool.name in PRIVATE_TOOL_NAMES ||
+                            tool.name.startsWith("github_") ||
+                            tool.name.startsWith("gmail_") ||
+                            tool.name.startsWith("google_")
+                    }
+                ) {
+                    continue
+                }
                 // Health auto-skip (pass 0 only): a lane the checker
                 // recently found dead is deferred, never hard-blocked.
                 if (pass == 0 && HealthGate.isLaneSkipped(provider.id, clock())) {
@@ -856,6 +868,29 @@ class Router(
                                 throw e
                             } catch (e: ApiException) {
                                 lastError = e
+                                if (e.isLocalKeyRefusal) {
+                                    // Net H1: the pool refused THIS
+                                    // key before anything was sent
+                                    // (parked/over-budget since the
+                                    // snapshot, or account switch).
+                                    // Skip only this key: no park,
+                                    // no transport-provider mark (the
+                                    // provider's other keys/models
+                                    // stay in play), reservation and
+                                    // the attempt count refunded —
+                                    // no provider call was made.
+                                    if (key != null) {
+                                        refundDaily(
+                                            provider, key, reservedAtMs,
+                                        )
+                                        refundRpm(key, reservedAtMs)
+                                    }
+                                    attempts--
+                                    trainsAttempted = trainsBeforeSend
+                                    skipCandidate = false
+                                    notifyCooldownsChanged()
+                                    break // next key, same candidate
+                                }
                                 if (e.mentionsTools && sendTools.isNotEmpty() &&
                                     !toolRetryUsed && !emitted &&
                                     attempts < maxAttempts && clock() < deadline
@@ -914,7 +949,8 @@ class Router(
                                     park = !reasoningOnly,
                                 )
                                 val isTransport = e.httpStatus == null &&
-                                    !e.isLocalDeadline
+                                    !e.isLocalDeadline &&
+                                    !e.isLocalKeyRefusal
                                 if (isTransport) {
                                     transportFailedProviders.add(provider.id)
                                 }
@@ -1105,8 +1141,12 @@ class Router(
     ): List<ModelRef> {
         val own = Providers.chainFor(task).filter { hasKeys(it.providerId) }
         val free = if (allowKeyless) Providers.freeChain(task) else emptyList()
+        // Free-first applies to casual/browsing/tool-loop classes
+        // only; planning/coding/review stay Hydrogen-first (own).
+        val freeFirst = preferFree &&
+            (task == TaskClass.CHAT || task == TaskClass.CHEAP)
         val ordered = when {
-            preferFree -> free + own
+            freeFirst -> free + own
             own.isEmpty() -> free
             else -> own + free
         }
@@ -1191,6 +1231,9 @@ class Router(
             // Pass-5 L4: local-request first — it is not transport
             // and must not feed the distinct-provider abort.
             if (e.isLocalRequest) return null // local config bug: no park
+            // Net H1: a local key refusal is not transport and must
+            // not park/cache-fail the lane for healthy keys.
+            if (e.isLocalKeyRefusal) return null
             if (e.httpStatus == null && !e.isLocalDeadline) {
                 // Pass-4 M6: discovery transport failure counts
                 // toward the distinct-provider abort, like a send.
@@ -1565,7 +1608,9 @@ class Router(
         // deadline/request is our own fault, not the provider's.
         // Pass-5 L3: still notify — reserve-time spend must persist
         // even when this outcome parks nothing.
-        if (!park || error.isLocalDeadline || error.isLocalRequest) {
+        if (!park || error.isLocalDeadline || error.isLocalRequest ||
+            error.isLocalKeyRefusal
+        ) {
             notifyCooldownsChanged()
             return
         }
@@ -1705,6 +1750,11 @@ class Router(
         "quota:$stateId:$providerId:$model"
 
     companion object {
+        private val PRIVATE_TOOL_NAMES = setOf(
+            "read_file", "write_file", "edit_file", "list_files",
+            "search_files", "delete_file", "delegate_slices",
+            "read_skill", "list_skills",
+        )
         private const val RPM_PER_KEY = 15
         private const val LANE_5XX_PARK_MS = 30_000L
         private const val MODEL_FAULT_PARK_MS = 60 * 60_000L

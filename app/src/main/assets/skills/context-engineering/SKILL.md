@@ -1,0 +1,127 @@
+---
+name: context-engineering
+description: Curate LLM context windows for quality and cost: system prompts, compaction, just-in-time retrieval, progressive disclosure, and token budgets. Use for effective agent context.
+triggers: context engineering, context, engineering, llm
+---
+
+> **Source:** ssrjkk/agent-skills — `.claude/skills/ai/context-engineering/SKILL.md`
+> **License:** MIT (Copyright (c) 2026 ssrjkk)
+> **Original Claude Code skill:** `context-engineering` (tools: not stated; model: inherit)
+> **Adapted for Website Builder:** website-builder site (TypeScript/Node/Express on port 3000) + Kotlin/Android app.
+
+## Website Builder adaptation notes
+
+- **Website Builder role:** this skill's prompt maps to the Website Builder multi-agent team. The **Planner** owns requirements and the checklist below; the **Coder** implements; the **Reviewer** checks correctness and safety; the **Tester** validates behaviour and failure modes. Read this file with `view_file` before following it.
+- **Tools:** Claude Code tools map to Website Builder tools — Read/Glob/Grep → `view_file`, Write/Edit → `replace_file_content`, Bash → `run_command`, plus `read_skill`, `compile_applet`, `lint_applet`, `generate_image`.
+- **Models — free only:** use `gemini-3.8-flash`, `gemini-3.5-flash-lite`, Groq, or OpenRouter free models. Never use paid models, paid APIs, or paid inference endpoints. Model choice follows the existing Website Builder `gemini-api` skill (`@google/genai` SDK, server-side keys behind `/api/*` Express routes).
+- **No hooks, no plugins, no MCP servers.** Any upstream hook/plugin/MCP reference is dropped. Where the original text says "hook" or "MCP server", use the equivalent Website Builder tool call or ask the Website Builder Planner instead.
+- **Verification:** `npx tsc --noEmit`, `npm run build`, `npm run lint` (site) / `ktlint`, Android Lint (app). No keys or secrets in code, logs, or chat.
+
+# Context Engineering
+
+> Curating the context window for better answers and lower cost.
+
+## Quick Start
+```python
+# Keep a small stable system prompt, fetch only what the task needs
+SYSTEM = "You are a concise senior engineer."
+TASK = "Fix the bug in src/auth.py"
+```
+
+## When to Use
+- Long agent sessions that grow beyond the window
+- RAG where too much context hurts quality
+- Cost-sensitive high-volume LLM calls
+- Multi-turn agents with memory needs
+
+## Best Practices
+
+### Context Budgeting
+- Set a token budget per section (system, task, memory, retrieval)
+- Keep system prompt small and high-signal
+- Trim retrieved chunks to the top-k and relevant spans
+- Reserve space for the answer
+
+### Compaction
+- Summarize old turns instead of keeping raw history
+- Use structured summaries (decisions, actions, open items)
+- Keep the last turns verbatim for immediate coherence
+- Trigger compaction at a token threshold
+
+### Progressive Disclosure
+- Load details only when needed (lazy retrieval)
+- Use summaries + pointers to deeper docs
+- Ask clarifying questions before pulling big context
+- Keep examples cached, not repeated
+
+### Retrieval Quality
+- Retrieve on demand, not everything up front
+- Rerank and deduplicate before injecting
+- Cite sources so the model can verify
+- Keep injected context fresh and relevant
+
+## Dependencies
+```bash
+pip install tiktoken openai
+# tokenizer for budgeting
+```
+
+## Examples
+```python
+import tiktoken
+
+enc = tiktoken.get_encoding("cl100k_base")
+
+def count_tokens(text: str) -> int:
+    return len(enc.encode(text))
+
+BUDGET = {"system": 500, "task": 1000, "memory": 1500, "retrieval": 2000}
+print(count_tokens("hello world"))
+```
+```python
+# Compaction with structured summary
+def compact(history: list[dict], summary: str, keep_last: int = 6) -> list[dict]:
+    return [
+        {"role": "system", "content": f"Conversation summary so far:\n{summary}"}
+    ] + history[-keep_last:]
+```
+```python
+# Lazy retrieval: only fetch when needed
+def build_context(question: str, memory: dict) -> str:
+    chunks = []
+    if "codebase" in question.lower():
+        chunks += retrieve("code", question, k=4)
+    if "api" in question.lower():
+        chunks += retrieve("api_docs", question, k=2)
+    return "\n\n".join(chunks)[:BUDGET["retrieval"]]
+```
+```python
+# Token-aware trimming
+def trim_to_budget(text: str, budget: int) -> str:
+    tokens = enc.encode(text)
+    if len(tokens) <= budget:
+        return text
+    return enc.decode(tokens[:budget]) + "\n...[trimmed]"
+```
+
+## Step-by-Step
+1. Define a per-section token budget for your task.
+2. Write a tight system prompt with role and constraints.
+3. Retrieve only what the current turn needs (lazy).
+4. Inject top-k, deduplicated, cited chunks.
+5. Summarize older turns into structured memory.
+6. Trim long content to the budget.
+7. Measure token usage and cost per call.
+8. Iterate on budgets based on answer quality.
+
+## Validation
+1. Answers stay correct as the session grows
+2. Token cost per call is within budget
+3. Retrieved context is relevant (recall@k)
+4. Compaction preserves decisions and facts
+5. No budget overflow errors in production
+
+## Troubleshooting
+- Context overflow: compact earlier and trim harder.
+- Lost facts after compaction: improve the summary format.
+- Low quality with much context: reduce injected chunks, keep only relevant.

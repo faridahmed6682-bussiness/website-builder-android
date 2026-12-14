@@ -95,7 +95,7 @@ import java.util.concurrent.atomic.AtomicInteger
  *         },
  *         onNewChat = { space -> newSession() /* space?.id -> projectId */ },
  *         onSettings = { tabLayout.getTabAt(TAB_KEYS)?.select() },
- *         onDeleteChat = { session -> /* delete + return true */ },
+ *         onDeleteChat = { session, done -> /* delete, then done(outcome) */ },
  *     ),
  * )
  * ```
@@ -158,18 +158,42 @@ data class SideMenuCallbacks(
     /** Settings gear tapped. */
     val onSettings: (() -> Unit)? = null,
     /**
-     * Delete a chat (host owns SessionStore + its UI cache). Return
-     * true when deleted so the menu refreshes. Null = no delete
+     * Delete a chat (host owns SessionStore + its UI cache). The
+     * host reports the DEFINITIVE outcome via the callback (parity
+     * UI H3): ownership check + local delete must have resolved
+     * before the menu may toast success. Null = no delete
      * affordance on long-press.
      */
-    val onDeleteChat: ((Session) -> Boolean)? = null,
+    val onDeleteChat: ((Session, (DeleteChatOutcome) -> Unit) -> Unit)? = null,
 )
+
+/** Definitive result of a host chat delete (parity UI H3). */
+enum class DeleteChatOutcome {
+    /** Ownership proven and the chat deleted locally. */
+    DELETED,
+    /** Chat belongs to another account; nothing was touched. */
+    REFUSED_OWNERSHIP,
+    /** Delete did not land; tombstone kept for launch retry. */
+    FAILED,
+}
 
 /**
  * Spaces persistence: one JSON array + selected id in SharedPreferences
  * (`side_menu` file), serialised with the pure core [Json] so the codec
  * is JVM-testable. Holds names/descriptions only — never secrets.
  * A corrupt value reads as an empty list; the menu must always open.
+ *
+ * Account-scoped (parity UI H2): keys carry the signed-in account's
+ * owner hash (or "local" signed out), resolved per call so an
+ * account switch on the same store instance re-scopes immediately —
+ * one account's space names/descriptions/selection never show under
+ * another. Pre-scoping legacy keys are claimed once by the account
+ * active at first read after the update, then removed.
+ *
+ * Mutations refuse unreadable data (parity UI H1): a corrupt or
+ * oversized stored value, or one whose decode would drop rows, is
+ * never re-encoded over — create/rename/delete return failure and
+ * the raw value stays intact for recovery.
  */
 class SpaceStore(context: Context) {
 
@@ -179,9 +203,57 @@ class SpaceStore(context: Context) {
     // a per-instance lock let concurrent instances lose spaces.
     private val lock: Any get() = SHARED_LOCK
 
+    /** Owner-scoped key suffix for the account active right now. */
+    private fun ownerSuffix(): String =
+        ChatSync.currentOwnerHashOrNull()
+            ?.takeIf { it.isNotBlank() } ?: "local"
+
+    private fun spacesKey(): String = KEY_SPACES + "_" + ownerSuffix()
+    private fun selectedKey(): String =
+        KEY_SELECTED_SPACE + "_" + ownerSuffix()
+
+    /**
+     * One-time claim of the pre-scoping legacy keys by the current
+     * account (call under [lock]). Only when this account has no
+     * scoped value yet; the legacy keys are removed either way once
+     * claimed, so they cannot leak to the next account afterwards.
+     */
+    private fun claimLegacyLocked() {
+        val legacySpaces = prefs.getString(KEY_SPACES, null)
+        val legacySelected = prefs.getString(KEY_SELECTED_SPACE, null)
+        if (legacySpaces == null && legacySelected == null) return
+        val editor = prefs.edit()
+        if (legacySpaces != null &&
+            !prefs.contains(spacesKey())
+        ) {
+            editor.putString(spacesKey(), legacySpaces)
+        }
+        if (legacySelected != null &&
+            !prefs.contains(selectedKey())
+        ) {
+            editor.putString(selectedKey(), legacySelected)
+        }
+        editor.remove(KEY_SPACES).remove(KEY_SELECTED_SPACE)
+        editor.commit()
+    }
+
+    /** Raw stored JSON for the current account (claims legacy). */
+    private fun rawSpacesLocked(): String? {
+        claimLegacyLocked()
+        return prefs.getString(spacesKey(), null)
+    }
+
+    /**
+     * Spaces for a mutation, or null when the stored value is
+     * unreadable / would lose rows on re-encode (H1): the caller
+     * must refuse instead of overwriting it with a reduced list.
+     */
+    private fun mutableSpacesLocked(): List<SideMenuSpace>? =
+        decodeSpacesStrict(rawSpacesLocked())
+
     /** All spaces, most recently updated first. */
     fun listSpaces(): List<SideMenuSpace> = synchronized(lock) {
-        decodeSpaces(prefs.getString(KEY_SPACES, null))
+        decodeSpaces(rawSpacesLocked())
             .sortedByDescending { it.updatedAtMs }
     }
 
@@ -196,7 +268,10 @@ class SpaceStore(context: Context) {
         synchronized(lock) {
             val cleanName = name.trim().take(MAX_NAME_CHARS)
             if (cleanName.isBlank()) return null
-            val existing = decodeSpaces(prefs.getString(KEY_SPACES, null))
+            // H1: unreadable store or the shared cap — refuse
+            // honestly instead of creating a space decode drops.
+            val existing = mutableSpacesLocked() ?: return null
+            if (existing.size >= MAX_SPACES) return null
             if (existing.any { it.name.equals(cleanName, ignoreCase = true) }) {
                 return null
             }
@@ -212,8 +287,8 @@ class SpaceStore(context: Context) {
             // Pass-4 L8: a failed commit is a failed create, not a
             // success toast for a space that vanishes on refresh.
             val committed = prefs.edit()
-                .putString(KEY_SPACES, encodeSpaces(existing + space))
-                .putString(KEY_SELECTED_SPACE, space.id)
+                .putString(spacesKey(), encodeSpaces(existing + space))
+                .putString(selectedKey(), space.id)
                 .commit()
             if (committed) space else null
         }
@@ -226,7 +301,7 @@ class SpaceStore(context: Context) {
     ): SideMenuSpace? = synchronized(lock) {
         val cleanName = name.trim().take(MAX_NAME_CHARS)
         if (cleanName.isBlank()) return null
-        val existing = decodeSpaces(prefs.getString(KEY_SPACES, null))
+        val existing = mutableSpacesLocked() ?: return null
         if (existing.any {
                 it.id != spaceId && it.name.equals(cleanName, ignoreCase = true)
             }
@@ -242,7 +317,7 @@ class SpaceStore(context: Context) {
         )
         val committed = prefs.edit()
             .putString(
-                KEY_SPACES,
+                spacesKey(),
                 encodeSpaces(existing.map { if (it.id == spaceId) updated else it }),
             )
             .commit()
@@ -251,14 +326,14 @@ class SpaceStore(context: Context) {
 
     /** Delete the space row only; chats keep their projectId. */
     fun deleteSpace(spaceId: String): Boolean = synchronized(lock) {
-        val existing = decodeSpaces(prefs.getString(KEY_SPACES, null))
+        val existing = mutableSpacesLocked() ?: return false
         if (existing.none { it.id == spaceId }) return false
         val editor = prefs.edit().putString(
-            KEY_SPACES,
+            spacesKey(),
             encodeSpaces(existing.filterNot { it.id == spaceId }),
         )
-        if (prefs.getString(KEY_SELECTED_SPACE, null) == spaceId) {
-            editor.remove(KEY_SELECTED_SPACE)
+        if (prefs.getString(selectedKey(), null) == spaceId) {
+            editor.remove(selectedKey())
         }
         editor.commit()
     }
@@ -272,9 +347,9 @@ class SpaceStore(context: Context) {
      */
     fun spacesAndSelected(): Pair<List<SideMenuSpace>, String?> =
         synchronized(lock) {
-            val spaces = decodeSpaces(prefs.getString(KEY_SPACES, null))
+            val spaces = decodeSpaces(rawSpacesLocked())
                 .sortedByDescending { it.updatedAtMs }
-            val selected = prefs.getString(KEY_SELECTED_SPACE, null)
+            val selected = prefs.getString(selectedKey(), null)
                 ?.takeIf { it.isNotBlank() }
                 ?.takeIf { candidate -> spaces.any { it.id == candidate } }
             spaces to selected
@@ -285,11 +360,12 @@ class SpaceStore(context: Context) {
 
     /** Persist the selection; null clears it ("All chats"). */
     fun selectSpace(spaceId: String?) = synchronized(lock) {
+        claimLegacyLocked()
         val editor = prefs.edit()
         if (spaceId.isNullOrBlank()) {
-            editor.remove(KEY_SELECTED_SPACE)
+            editor.remove(selectedKey())
         } else {
-            editor.putString(KEY_SELECTED_SPACE, spaceId)
+            editor.putString(selectedKey(), spaceId)
         }
         // Pass-5 L7: commit, not apply — selection must not be
         // lost to process death right after the tap. The value is
@@ -303,6 +379,8 @@ class SpaceStore(context: Context) {
         private const val PREFS_FILE = "side_menu"
         private const val KEY_SPACES = "spaces_json"
         private const val KEY_SELECTED_SPACE = "selected_space_id"
+        /** Shared create/decode cap (H1): one limit, both sides. */
+        const val MAX_SPACES = 200
         const val MAX_NAME_CHARS = 60
         const val MAX_DESCRIPTION_CHARS = 140
     }
@@ -325,9 +403,11 @@ internal fun encodeSpaces(spaces: List<SideMenuSpace>): String =
 internal fun decodeSpaces(json: String?): List<SideMenuSpace> {
     // Cap everything: tampered/restored prefs must not OOM or flood
     // the drawer with unbounded rows parsed on the main thread.
-    if (json != null && json.length > 512_000) return emptyList()
+    if (json != null && json.length > MAX_SPACES_JSON_CHARS) {
+        return emptyList()
+    }
     val array = Json.parseOrNull(json)?.asArray() ?: return emptyList()
-    return array.items.take(200).mapNotNull { item ->
+    return array.items.take(SpaceStore.MAX_SPACES).mapNotNull { item ->
         val id = item.optString("id").trim().take(128)
             .takeIf { it.isNotBlank() } ?: return@mapNotNull null
         val name = item.optString("name").trim()
@@ -343,6 +423,53 @@ internal fun decodeSpaces(json: String?): List<SideMenuSpace> {
         )
     }.distinctBy { it.id }
         .distinctBy { it.name.lowercase(Locale.ROOT) }
+}
+
+private const val MAX_SPACES_JSON_CHARS = 512_000
+
+/**
+ * Strict decode for mutations (parity UI H1): null when [json] is
+ * present but unreadable, oversized, over the space cap, or holds
+ * any row the lenient [decodeSpaces] would drop/truncate/merge —
+ * re-encoding such a list would permanently delete those spaces.
+ * Absent/blank reads as a genuinely empty store.
+ */
+internal fun decodeSpacesStrict(json: String?): List<SideMenuSpace>? {
+    if (json.isNullOrBlank()) return emptyList()
+    if (json.length > MAX_SPACES_JSON_CHARS) return null
+    val array = Json.parseOrNull(json)?.asArray() ?: return null
+    if (array.items.size > SpaceStore.MAX_SPACES) return null
+    val decoded = array.items.map { item ->
+        val rawId = item.optString("id")
+        val rawName = item.optString("name")
+        val rawDescription = item.optString("description")
+        val id = rawId.trim()
+        val name = rawName.trim()
+        val description = rawDescription.trim()
+        // Any row decodeSpaces would drop or cut makes the whole
+        // store unreadable for mutation purposes.
+        if (id.isBlank() || id.length > 128 ||
+            name.isBlank() ||
+            name.length > SpaceStore.MAX_NAME_CHARS ||
+            description.length > SpaceStore.MAX_DESCRIPTION_CHARS
+        ) {
+            return null
+        }
+        SideMenuSpace(
+            id = id,
+            name = name,
+            description = description,
+            createdAtMs = item.optLong("createdAtMs"),
+            updatedAtMs = item.optLong("updatedAtMs"),
+        )
+    }
+    if (decoded.distinctBy { it.id }.size != decoded.size) return null
+    if (decoded.distinctBy { it.name.lowercase(Locale.ROOT) }.size !=
+        decoded.size
+    ) {
+        return null
+    }
+    return decoded
 }
 
 /** Entry points for the host activity. */
@@ -443,6 +570,8 @@ class SideMenuView(
     private var refreshPending = false
     private var menuDetached = false
     private var chatRowLimit = MAX_CHAT_ROWS
+    /** Chat ids with a delete in flight (parity UI H3 re-entry). */
+    private val pendingDeleteChatIds = mutableSetOf<String>()
     private val searchHandler = Handler(Looper.getMainLooper())
     private var pendingSearchRender: Runnable? = null
 
@@ -892,6 +1021,41 @@ class SideMenuView(
     fun selectedSpace(): SideMenuSpace? =
         spaces.firstOrNull { it.id == cachedSelectedSpaceId }
 
+    /**
+     * Account changed (parity UI H2): drop every piece of menu
+     * state that belonged to the previous account — search query,
+     * cached spaces/selection/sessions, WhatsApp override — then
+     * reload under the new account's scope. SpaceStore keys are
+     * owner-scoped per call, so the refresh reads only the new
+     * account's spaces.
+     */
+    fun resetForAccountChange() {
+        pendingSearchRender?.let { searchHandler.removeCallbacks(it) }
+        pendingSearchRender = null
+        query = ""
+        if (searchInput.text.isNotEmpty()) {
+            // Watcher re-sets query="" and posts a debounced
+            // render; cancel that render, refresh below covers it.
+            searchInput.text.clear()
+            pendingSearchRender?.let {
+                searchHandler.removeCallbacks(it)
+            }
+            pendingSearchRender = null
+        }
+        clearSearchButton.visibility = GONE
+        spaces = emptyList()
+        sessions = emptyList()
+        sessionsLoadFailed = false
+        cachedSelectedSpaceId = null
+        currentSessionIdOverride = null
+        whatsAppStatusOverride = null
+        whatsAppDetail = ""
+        chatRowLimit = MAX_CHAT_ROWS
+        refreshGeneration.incrementAndGet()
+        renderSections()
+        refresh()
+    }
+
     fun clearSearch() {
         pendingSearchRender?.let { searchHandler.removeCallbacks(it) }
         if (searchInput.text.isNotEmpty()) searchInput.text.clear()
@@ -1305,19 +1469,59 @@ class SideMenuView(
     }
 
     private fun confirmDeleteChat(session: Session) {
+        if (session.id in pendingDeleteChatIds) {
+            toast("Delete already in progress…")
+            return
+        }
         val title = session.title.ifBlank { "New chat" }
         AlertDialog.Builder(context)
             .setTitle("Delete chat?")
             .setMessage("“$title” will be deleted.")
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Delete") { _, _ ->
-                val deleted = runCatching {
-                    callbacks.onDeleteChat?.invoke(session) == true
-                }.getOrDefault(false)
-                if (deleted) {
-                    toast("Chat deleted.")
-                    refresh()
-                } else {
+                // H3: no success toast until the host reports the
+                // definitive outcome (ownership + local delete);
+                // the in-flight guard stops a double-tap re-run.
+                if (!pendingDeleteChatIds.add(session.id)) {
+                    toast("Delete already in progress…")
+                    return@setPositiveButton
+                }
+                val hook = callbacks.onDeleteChat
+                if (hook == null) {
+                    pendingDeleteChatIds.remove(session.id)
+                    toast("Couldn't delete the chat.")
+                    return@setPositiveButton
+                }
+                var reported = false
+                val started = runCatching {
+                    hook(session) { outcome ->
+                        // Host may report from any thread.
+                        post {
+                            if (reported) return@post
+                            reported = true
+                            pendingDeleteChatIds.remove(session.id)
+                            when (outcome) {
+                                DeleteChatOutcome.DELETED ->
+                                    toast("Chat deleted.")
+                                DeleteChatOutcome.REFUSED_OWNERSHIP ->
+                                    toast(
+                                        "This chat belongs to another " +
+                                            "account — sign in to that " +
+                                            "account to delete it."
+                                    )
+                                DeleteChatOutcome.FAILED ->
+                                    toast(
+                                        "The chat couldn't be deleted — " +
+                                            "it will be retried when you " +
+                                            "reopen the app."
+                                    )
+                            }
+                            refresh()
+                        }
+                    }
+                }.isSuccess
+                if (!started) {
+                    pendingDeleteChatIds.remove(session.id)
                     toast("Couldn't delete the chat.")
                 }
             }
@@ -1406,8 +1610,16 @@ class SideMenuView(
                             val created =
                                 spaceStore.createSpace(name, description)
                             if (created == null) {
-                                errorLabel.text =
-                                    "Couldn't create the space. Please try again."
+                                errorLabel.text = if (
+                                    spaces.size >= SpaceStore.MAX_SPACES
+                                ) {
+                                    "Space limit reached (" +
+                                        SpaceStore.MAX_SPACES +
+                                        "). Delete a space first."
+                                } else {
+                                    "Couldn't create the space. " +
+                                        "Please try again."
+                                }
                                 errorLabel.visibility = VISIBLE
                             } else {
                                 dialog.dismiss()

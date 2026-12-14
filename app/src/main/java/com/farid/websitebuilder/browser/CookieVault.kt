@@ -233,10 +233,20 @@ class CookieVault(context: Context, private val uid: String) {
      */
     fun captureHarvest(urls: Collection<String>, generation: Long): HarvestCapture? {
         if (!isSessionReady(generation)) return null
+        // Stamp the epoch BEFORE reading the jar and re-validate
+        // ownership + epoch after (audit H2). Reading the version
+        // after the headers let a clear/import that landed
+        // mid-read tag pre-clear cookies with the post-clear epoch,
+        // resurrecting deleted sign-ins at merge; an account switch
+        // landing mid-read tagged the next account's jar with this
+        // generation. Either movement drops the capture.
+        val versionBefore = vaultVersion()
         val manager = CookieManager.getInstance()
         val headers = urls.associateWith { url -> runCatching { manager.getCookie(url) }.getOrNull() }
+        if (!isSessionReady(generation)) return null
+        if (vaultVersion() != versionBefore) return null
         return HarvestCapture(
-            generation, uidHash(), vaultVersion(), headers,
+            generation, uidHash(), versionBefore, headers,
             HARVEST_SEQUENCE.incrementAndGet(),
         )
     }
@@ -578,14 +588,20 @@ class CookieVault(context: Context, private val uid: String) {
         val capture = if (generation != null) {
             captureHarvest(urls, generation) ?: return 0
         } else {
+            // Same epoch discipline as captureHarvest (audit H2):
+            // version first, re-check after the jar read, so a
+            // clear/import mid-read cannot be resurrected.
+            val versionBefore = vaultVersion()
             val manager = CookieManager.getInstance()
+            val headers = urls.associateWith { url ->
+                runCatching { manager.getCookie(url) }.getOrNull()
+            }
+            if (vaultVersion() != versionBefore) return 0
             HarvestCapture(
                 generation = -1L,
                 ownerHash = uidHash(),
-                vaultVersion = vaultVersion(),
-                headers = urls.associateWith { url ->
-                    runCatching { manager.getCookie(url) }.getOrNull()
-                },
+                vaultVersion = versionBefore,
+                headers = headers,
                 sequence = HARVEST_SEQUENCE.incrementAndGet(),
             )
         }

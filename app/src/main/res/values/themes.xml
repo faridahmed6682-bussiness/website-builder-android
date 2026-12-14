@@ -78,47 +78,104 @@
          Material3 defaults to a filled primary background, which made
          the bottom mode row invisible when its text was repainted
          primary/secondary on top of it (1.0:1, v1.0.34 screenshot).
-         Hierarchy: filled = the one primary action (Send, Save, New
-         chat, Start call); tonal/icon = secondary actions; mode chip
-         = selectable pill (selected state painted in MainActivity /
-         PreviewFragment as primary_container + on_primary_container).
-         Colours resolve per mode, so these live here only. -->
+         One distinct colour family per type (tokens in colors.xml,
+         state selectors in res/color/; colours resolve per mode, so
+         these live here only). Verified WCAG AA in light AND dark:
+         text pairs >= 4.5:1, strokes >= 3:1 against their surface.
+           Primary  indigo filled, bold   (Send, Save, New chat,
+                    Start call)           7.90:1 light / 8.02:1 dark
+           Tonal    teal container        (Reload, Refresh, Mute,
+                    Close editor)         8.41:1 both modes
+           ModeChip grey pill -> indigo pill + indigo stroke + bold
+                    when selected (selected pair painted in
+                    MainActivity / PreviewFragment as
+                    primary_container + on_primary_container;
+                    stroke selector here adds the indigo outline)
+                    selected 7.66:1 light / 6.41:1 dark,
+                    unselected 6.50:1 light / 7.29:1 dark
+           Icon     surface fill, outline stroke, indigo glyph
+                    (+ attach, mic)       glyph 7.90:1 light /
+                    8.96:1 dark, stroke 4.76:1 / 3.75:1
+           Danger   rose filled           (End call, Delete, Stop)
+                                          6.29:1 light / 5.81:1 dark
+           DangerTonal rose container     7.97:1 both modes
+         Disabled (all types): neutral grey pair, still >= 4.5:1,
+         so a disabled button never looks tappable. -->
+
     <style name="Widget.WebsiteBuilder.Button" parent="Widget.Material3.Button">
-        <item name="backgroundTint">@color/primary</item>
-        <item name="android:textColor">@color/on_primary</item>
+        <item name="backgroundTint">@color/btn_primary_bg_selector</item>
+        <item name="android:textColor">@color/btn_primary_text_selector</item>
+        <item name="iconTint">@color/btn_primary_text_selector</item>
+        <item name="rippleColor">@color/btn_primary_ripple</item>
         <item name="android:textAllCaps">false</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:minHeight">48dp</item>
         <item name="cornerRadius">12dp</item>
     </style>
 
     <style name="Widget.WebsiteBuilder.Button.Tonal" parent="Widget.Material3.Button.TonalButton">
-        <item name="backgroundTint">@color/surface_container_high</item>
-        <item name="strokeColor">@color/outline_variant</item>
+        <item name="backgroundTint">@color/btn_tonal_bg_selector</item>
+        <item name="strokeColor">@color/btn_tonal_stroke</item>
         <item name="strokeWidth">1dp</item>
-        <item name="android:textColor">@color/text_primary</item>
+        <item name="android:textColor">@color/btn_tonal_text_selector</item>
+        <item name="iconTint">@color/btn_tonal_text_selector</item>
         <item name="android:textAllCaps">false</item>
+        <item name="android:minHeight">48dp</item>
         <item name="cornerRadius">12dp</item>
     </style>
 
     <style name="Widget.WebsiteBuilder.Button.ModeChip" parent="Widget.Material3.Button.TonalButton">
-        <item name="backgroundTint">@color/surface_container</item>
-        <item name="strokeColor">@color/outline_variant</item>
+        <item name="backgroundTint">@color/btn_chip_bg_selector</item>
+        <item name="strokeColor">@color/btn_chip_stroke_selector</item>
         <item name="strokeWidth">1dp</item>
-        <item name="android:textColor">@color/text_secondary</item>
+        <item name="android:textColor">@color/btn_chip_text_selector</item>
+        <item name="iconTint">@color/btn_chip_text_selector</item>
         <item name="android:textAllCaps">false</item>
+        <item name="android:minHeight">48dp</item>
         <item name="android:paddingStart">14dp</item>
         <item name="android:paddingEnd">14dp</item>
         <item name="cornerRadius">24dp</item>
     </style>
 
+    <!-- Icon-only square (48dp in layouts): glyph comes from
+         app:icon in the layout, tinted here; no text. -->
     <style name="Widget.WebsiteBuilder.Button.Icon" parent="Widget.Material3.Button.TonalButton">
-        <item name="backgroundTint">@color/surface_container_high</item>
-        <item name="strokeColor">@color/outline_variant</item>
+        <item name="backgroundTint">@color/btn_icon_bg_selector</item>
+        <item name="strokeColor">@color/btn_icon_stroke</item>
         <item name="strokeWidth">1dp</item>
-        <item name="android:textColor">@color/text_primary</item>
+        <item name="android:textColor">@color/btn_icon_tint_selector</item>
+        <item name="iconTint">@color/btn_icon_tint_selector</item>
+        <item name="iconSize">24dp</item>
+        <item name="iconPadding">0dp</item>
+        <item name="iconGravity">textStart</item>
         <item name="android:textAllCaps">false</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="android:minWidth">48dp</item>
         <item name="android:paddingStart">0dp</item>
         <item name="android:paddingEnd">0dp</item>
         <item name="cornerRadius">14dp</item>
+    </style>
+
+    <style name="Widget.WebsiteBuilder.Button.Danger" parent="Widget.Material3.Button">
+        <item name="backgroundTint">@color/btn_danger_bg_selector</item>
+        <item name="android:textColor">@color/btn_danger_text_selector</item>
+        <item name="iconTint">@color/btn_danger_text_selector</item>
+        <item name="rippleColor">@color/btn_danger_ripple</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="cornerRadius">12dp</item>
+    </style>
+
+    <style name="Widget.WebsiteBuilder.Button.DangerTonal" parent="Widget.Material3.Button.TonalButton">
+        <item name="backgroundTint">@color/btn_danger_tonal_bg_selector</item>
+        <item name="strokeColor">@color/btn_danger_bg</item>
+        <item name="strokeWidth">1dp</item>
+        <item name="android:textColor">@color/btn_danger_tonal_text_selector</item>
+        <item name="iconTint">@color/btn_danger_tonal_text_selector</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="cornerRadius">12dp</item>
     </style>
 
 </resources>

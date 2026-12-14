@@ -9,6 +9,8 @@ import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.view.View
 import android.view.ViewGroup
@@ -120,8 +122,13 @@ class BrowserController(initialWebView: WebView) {
 
     sealed class BrowserError(message: String) : Exception(message) {
         class Paused : BrowserError("The user has taken over the browser; agent actions are paused.")
-        class BudgetExhausted(val used: Int) :
-            BrowserError("Browser action budget spent ($used/$MAX_ACTIONS). Stop and summarise; the user can re-prompt.")
+        class BudgetExhausted(val used: Int, val retryAfterSeconds: Long = 0L) :
+            BrowserError(
+                "Browser action budget spent ($used/$MAX_ACTIONS per " +
+                    "${BUDGET_WINDOW_MS / 60_000} minutes). Stop and summarise; " +
+                    "browsing resumes in about ${retryAfterSeconds}s when the " +
+                    "window resets (a re-prompt alone does not reset it)."
+            )
         class NavigationBlocked(val url: String, reason: String) :
             BrowserError("Navigation blocked for $url: $reason")
         class StaleRef(val ref: String) :
@@ -354,6 +361,16 @@ class BrowserController(initialWebView: WebView) {
         Collections.synchronizedSet(linkedSetOf())
 
     @Volatile private var lastKnownUrl: String? = null
+
+    // Main-thread-safe mirror of the live page state (audit H1):
+    // WebView getters throw off the UI thread, and account-switch
+    // prepare/resume run on IO. Callbacks on the main thread keep
+    // these fresh; the public getters below read live (and refresh
+    // the mirror) on the main thread and serve the mirror elsewhere.
+    @Volatile private var cachedUrl: String? = null
+    @Volatile private var cachedTitle: String? = null
+    @Volatile private var cachedCanGoBack: Boolean = false
+    @Volatile private var cachedCanGoForward: Boolean = false
     @Volatile private var lastCrashUrl: String? = null
     @Volatile private var lastCrashAtMs = 0L
 
@@ -373,17 +390,84 @@ class BrowserController(initialWebView: WebView) {
     private var budgetUsed = 0
     private var budgetWindowStartMs = 0L
 
-    val actionsUsed: Int get() = synchronized(budgetLock) { budgetUsed }
+    val actionsUsed: Int
+        get() = synchronized(budgetLock) {
+            // Report the same expired-window view actionsRemaining
+            // does, instead of a stale spent count.
+            val expired = budgetWindowStartMs == 0L ||
+                System.currentTimeMillis() - budgetWindowStartMs > BUDGET_WINDOW_MS
+            if (expired) 0 else budgetUsed
+        }
     val actionsRemaining: Int
         get() = synchronized(budgetLock) {
             val expired = budgetWindowStartMs == 0L ||
                 System.currentTimeMillis() - budgetWindowStartMs > BUDGET_WINDOW_MS
             if (expired) MAX_ACTIONS else (MAX_ACTIONS - budgetUsed).coerceAtLeast(0)
         }
-    val currentUrl: String? get() = webView.url
-    val currentTitle: String? get() = webView.title
-    val canGoBack: Boolean get() = webView.canGoBack()
-    val canGoForward: Boolean get() = webView.canGoForward()
+    /** Current page URL; safe from any thread (see cached mirror). */
+    val currentUrl: String?
+        get() {
+            if (!destroyed && Looper.myLooper() == Looper.getMainLooper()) {
+                runCatching { webView.url }.onSuccess {
+                    cachedUrl = it
+                    return it
+                }
+            }
+            return cachedUrl
+        }
+
+    /** Current page title; safe from any thread (see cached mirror). */
+    val currentTitle: String?
+        get() {
+            if (!destroyed && Looper.myLooper() == Looper.getMainLooper()) {
+                runCatching { webView.title }.onSuccess {
+                    cachedTitle = it
+                    return it
+                }
+            }
+            return cachedTitle
+        }
+
+    /** History availability; safe from any thread (see cached mirror). */
+    val canGoBack: Boolean
+        get() {
+            if (!destroyed && Looper.myLooper() == Looper.getMainLooper()) {
+                runCatching { webView.canGoBack() }.onSuccess {
+                    cachedCanGoBack = it
+                    return it
+                }
+            }
+            return cachedCanGoBack
+        }
+
+    val canGoForward: Boolean
+        get() {
+            if (!destroyed && Looper.myLooper() == Looper.getMainLooper()) {
+                runCatching { webView.canGoForward() }.onSuccess {
+                    cachedCanGoForward = it
+                    return it
+                }
+            }
+            return cachedCanGoForward
+        }
+
+    /** Refresh the cached mirror from the live view. Main thread only. */
+    private fun refreshCachedPageState(view: WebView = webView, url: String? = null) {
+        runCatching {
+            cachedUrl = url ?: view.url
+            cachedTitle = view.title
+            cachedCanGoBack = view.canGoBack()
+            cachedCanGoForward = view.canGoForward()
+        }
+    }
+
+    /** Refresh only the cached history flags. Main thread only. */
+    private fun refreshCachedHistory(view: WebView = webView) {
+        runCatching {
+            cachedCanGoBack = view.canGoBack()
+            cachedCanGoForward = view.canGoForward()
+        }
+    }
 
     init {
         configureWebView()
@@ -628,6 +712,11 @@ class BrowserController(initialWebView: WebView) {
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 generation++
+                // New page: mirror its URL at once and drop the old
+                // title until onReceivedTitle for this page lands.
+                cachedUrl = url
+                cachedTitle = null
+                refreshCachedHistory(view)
                 if (!url.isNullOrBlank() && url != "about:blank") {
                     // Only a start that belongs to the registered
                     // navigation (same origin as its target; redirects
@@ -694,9 +783,23 @@ class BrowserController(initialWebView: WebView) {
                 ) {
                     agentBlockedOrigin = null
                 }
+                refreshCachedPageState(view, url)
                 onUrlChanged?.invoke(url)
                 onPageFinished?.invoke(url)
                 resumeWaiters(url)
+            }
+
+            override fun doUpdateVisitedHistory(
+                view: WebView,
+                url: String?,
+                isReload: Boolean,
+            ) {
+                // SPA pushState / fragment moves fire neither
+                // onPageStarted nor onPageFinished; without this the
+                // cached URL (read off-main by account-switch
+                // prepare) would harvest the previous page.
+                if (!url.isNullOrBlank()) cachedUrl = url
+                refreshCachedHistory(view)
             }
 
             override fun onReceivedError(
@@ -801,6 +904,13 @@ class BrowserController(initialWebView: WebView) {
                     parent.addView(fresh, index, params)
                 }
                 webView = fresh
+                // The crashed document is gone; the mirror must not
+                // keep claiming its URL/title/history. A reload
+                // re-populates it from onPageStarted.
+                cachedUrl = null
+                cachedTitle = null
+                cachedCanGoBack = false
+                cachedCanGoForward = false
                 configureWebView()
                 if (hidden && activeAgentActions.get() == 0) fresh.onPause()
                 onWebViewReplaced?.invoke(view, fresh)
@@ -831,7 +941,13 @@ class BrowserController(initialWebView: WebView) {
 
     private fun makeChromeClient(): WebChromeClient = object : WebChromeClient() {
         override fun onProgressChanged(view: WebView, newProgress: Int) {
+            refreshCachedHistory(view)
             onProgress?.invoke(newProgress)
+        }
+
+        override fun onReceivedTitle(view: WebView, title: String?) {
+            cachedTitle = title
+            refreshCachedHistory(view)
         }
 
         override fun onJsAlert(
@@ -1659,7 +1775,14 @@ class BrowserController(initialWebView: WebView) {
                 budgetWindowStartMs = now
                 budgetUsed = 0
             }
-            if (budgetUsed >= MAX_ACTIONS) return BrowserError.BudgetExhausted(budgetUsed)
+            if (budgetUsed >= MAX_ACTIONS) {
+                val retryAfterMs =
+                    (BUDGET_WINDOW_MS - (now - budgetWindowStartMs)).coerceAtLeast(0L)
+                return BrowserError.BudgetExhausted(
+                    budgetUsed,
+                    (retryAfterMs + 999L) / 1000L,
+                )
+            }
             budgetUsed++
         }
         return null
@@ -1860,6 +1983,8 @@ class BrowserController(initialWebView: WebView) {
         ) {
             pendingAllowance = null
             webView.loadUrl(url)
+            cachedUrl = url
+            refreshCachedHistory()
             return@withContext Result.success(redactUrlForAgent(webView.url ?: url))
         }
         val navId = beginNavigation(url)
@@ -2337,11 +2462,18 @@ class BrowserController(initialWebView: WebView) {
                 )
             }
             webView.draw(Canvas(full))
-            val scaled = if (w > SCREENSHOT_MAX_WIDTH) {
-                val scale = SCREENSHOT_MAX_WIDTH.toFloat() / w
-                Bitmap.createScaledBitmap(full, SCREENSHOT_MAX_WIDTH, (h * scale).toInt().coerceAtLeast(1), true)
-            } else {
-                full
+            val scaled = try {
+                if (w > SCREENSHOT_MAX_WIDTH) {
+                    val scale = SCREENSHOT_MAX_WIDTH.toFloat() / w
+                    Bitmap.createScaledBitmap(full, SCREENSHOT_MAX_WIDTH, (h * scale).toInt().coerceAtLeast(1), true)
+                } else {
+                    full
+                }
+            } catch (e: OutOfMemoryError) {
+                full.recycle()
+                return@withContext Result.failure(
+                    BrowserError.PageError("Screenshot ran out of memory.")
+                )
             }
             if (scaled !== full) full.recycle()
             if (!sessionEpochCurrent(epoch)) {
@@ -2684,20 +2816,63 @@ class BrowserController(initialWebView: WebView) {
      */
     fun onHidden() {
         hidden = true
-        if (activeAgentActions.get() == 0 && !destroyed) webView.onPause()
+        if (activeAgentActions.get() == 0 && !destroyed) {
+            // WebView methods are main-thread only (audit H1); a
+            // lifecycle caller is already there, any other is posted.
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                runCatching { webView.onPause() }
+            } else {
+                // Handler, not view.post: a detached view's post
+                // queue may never run.
+                Handler(Looper.getMainLooper()).post {
+                    if (activeAgentActions.get() == 0 && !destroyed) {
+                        runCatching { webView.onPause() }
+                    }
+                }
+            }
+        }
     }
 
     fun onShown() {
         hidden = false
-        if (!destroyed) webView.onResume()
+        if (!destroyed) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                runCatching { webView.onResume() }
+            } else {
+                Handler(Looper.getMainLooper()).post {
+                    if (!destroyed && !hidden) runCatching { webView.onResume() }
+                }
+            }
+        }
     }
 
     /**
      * Stop the current page and blank the tab: timers/JS of a signed-in
      * page must not re-set cookies/storage after a clear, and the next
-     * account must not inherit the live document. Main thread.
+     * account must not inherit the live document. Main thread for
+     * the synchronous blank; off-main callers are posted to the main
+     * thread (the blank then lands asynchronously, so sequenced
+     * callers such as account-switch prepare hop to Main and await).
      */
     fun stopAndBlank() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            // State that gates the agent closes synchronously even
+            // when the view work itself has to be posted.
+            pendingAllowance = null
+            privateAllowance = null
+            dnsAllowance = null
+            agentBlockedOrigin = null
+            lastKnownUrl = null
+            lastCrashUrl = null
+            cachedUrl = "about:blank"
+            cachedTitle = null
+            snapshotGeneration = -1
+            sessionEpoch.incrementAndGet()
+            Handler(Looper.getMainLooper()).post {
+                if (!destroyed) stopAndBlank()
+            }
+            return
+        }
         pendingAllowance = null
         privateAllowance = null
         dnsAllowance = null
@@ -2706,10 +2881,15 @@ class BrowserController(initialWebView: WebView) {
         // any other lastKnownUrl path (audit M2).
         lastKnownUrl = null
         lastCrashUrl = null
+        // The signed-in page must not be reported (or harvested)
+        // after the blank, including by off-main readers.
+        cachedUrl = "about:blank"
+        cachedTitle = null
         snapshotGeneration = -1
         sessionEpoch.incrementAndGet()
         runCatching { webView.stopLoading() }
         runCatching { webView.loadUrl("about:blank") }
+        refreshCachedHistory()
     }
 
     /**
@@ -2720,17 +2900,35 @@ class BrowserController(initialWebView: WebView) {
      * [WebStorage.deleteAllData] is profile-global: it also wipes the
      * preview tab's storage, which is acceptable on account switch
      * (the alternative is leaking the previous account's tokens).
-     * Main thread. Pair with the vault jar clear (fragment sequences
+     * Main thread for the synchronous wipe (off-main calls post the
+     * view work to Main; sequenced callers hop and await). Pair with
+     * the vault jar clear (fragment sequences
      * harvest -> this -> jar clear -> restore next account).
      */
     fun clearBrowsingData() {
         setSessionReady(false)
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            // Never touch the WebView off-main (audit H1): close the
+            // session synchronously, post the wipe. Sequenced
+            // callers (prepare/clear) hop to Main themselves, so
+            // for them this still completes before the jar clear.
+            stopAndBlank()
+            synchronized(userOpenedOrigins) { userOpenedOrigins.clear() }
+            Handler(Looper.getMainLooper()).post {
+                if (!destroyed) clearBrowsingData()
+            }
+            return
+        }
         stopAndBlank()
         synchronized(userOpenedOrigins) { userOpenedOrigins.clear() }
         runCatching { webView.clearCache(true) }
         runCatching { webView.clearHistory() }
         runCatching { webView.clearFormData() }
         runCatching { WebStorage.getInstance().deleteAllData() }
+        cachedUrl = "about:blank"
+        cachedTitle = null
+        cachedCanGoBack = false
+        cachedCanGoForward = false
     }
 
     fun destroy() {
@@ -2738,6 +2936,10 @@ class BrowserController(initialWebView: WebView) {
         destroyed = true
         sessionEpoch.incrementAndGet()
         lastKnownUrl = null
+        cachedUrl = null
+        cachedTitle = null
+        cachedCanGoBack = false
+        cachedCanGoForward = false
         // Answer pending page callbacks with cancel/null first: cancelling
         // the scope alone leaves JsResult/file-chooser callbacks dangling
         // and the page wedged until view teardown.
@@ -3431,7 +3633,8 @@ class BrowserController(initialWebView: WebView) {
 
         /** Split camelCase + separators so cardNumber / card_number / "Card number" match alike. */
         internal fun normaliseWords(raw: String): List<String> =
-            raw.replace(Regex("([a-z0-9])([A-Z])"), "$1 $2")
+            raw.replace(Regex("([A-Z]+)([A-Z][a-z])"), "$1 $2")
+                .replace(Regex("([a-z0-9])([A-Z])"), "$1 $2")
                 .lowercase()
                 // Unicode letters survive: a Bengali label must not
                 // normalise to nothing and slip the sensitive check.
@@ -3703,16 +3906,43 @@ class BrowserController(initialWebView: WebView) {
             val labelSources = probe.allLabels
                 .map { it.lowercase().trim() }
                 .filter { it.isNotEmpty() }
-            fun matches(phrases: List<String>): String? = phrases.firstOrNull { phrase ->
-                labelSources.any { labelText ->
-                    if (phrase.any { it.code > 127 }) {
-                        phrase in labelText
-                    } else {
-                        Regex("(^|[^a-z])" + Regex.escape(phrase) + "([^a-z]|$)")
-                            .containsMatchIn(labelText)
+            // Match on normalised words, not raw text (audit H3):
+            // camelCase / snake_case / kebab labels (PayNow,
+            // delete_account, pay-now) must hit the same phrases as
+            // "Pay now". Trailing digits are stripped per word so
+            // pay2 still counts, as the old boundary match did. A
+            // label that is exactly a phrase with its spaces removed
+            // (PAYNOW, DeleteACCOUNT) also counts; a mere substring
+            // never does ("company" is not "pay").
+            val labelWords = probe.allLabels
+                .map { label ->
+                    normaliseWords(label)
+                        .map { it.trimEnd { c -> c.isDigit() } }
+                        .filter { it.isNotEmpty() }
+                }
+                .filter { it.isNotEmpty() }
+            fun matches(phrases: List<String>): String? =
+                phrases.firstOrNull { phrase ->
+                    val phraseWords = normaliseWords(phrase)
+                    phraseWords.isNotEmpty() && labelWords.any { words ->
+                        words.joinToString("") == phraseWords.joinToString("") ||
+                            (phraseWords.size <= words.size &&
+                                (0..words.size - phraseWords.size).any { start ->
+                                    // Bengali suffixes attach to the
+                                    // word (পেমেন্টটি), so a
+                                    // non-ASCII phrase word also
+                                    // matches as a word prefix, as
+                                    // the old substring match did.
+                                    phraseWords.indices.all { i ->
+                                        val labelWord = words[start + i]
+                                        val phraseWord = phraseWords[i]
+                                        labelWord == phraseWord ||
+                                            (phraseWord.any { it.code > 127 } &&
+                                                labelWord.startsWith(phraseWord))
+                                    }
+                                })
                     }
                 }
-            }
             matches(SENSITIVE_CLICK_PHRASES)?.let {
                 return "perform a consequential action (“$it”)"
             }
@@ -3768,7 +3998,7 @@ class BrowserController(initialWebView: WebView) {
                 }
                 // Icon-only / unlabelled action controls: nothing tells
                 // the user (or agent) what this does.
-                if (labelSources.isEmpty()) {
+                if (labelWords.isEmpty()) {
                     return "click an unlabelled control"
                 }
             }

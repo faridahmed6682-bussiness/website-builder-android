@@ -94,6 +94,19 @@ data class ChatResult(
 )
 
 /**
+ * The local key pool refused to lease the exact key about to be sent
+ * (parked/over-budget between Router selection and send, or the
+ * account changed). Thrown by the recording interceptor BEFORE any
+ * network traffic: the prompt never left the phone and the provider
+ * is blameless. Typed (not a plain [java.io.IOException]) so the
+ * client can mark it [ApiException.isLocalKeyRefusal] and the Router
+ * skips only that key instead of misclassifying it as a transport
+ * failure and dropping the whole provider for the turn (net H1).
+ */
+class LocalKeyRefusalException(message: String) :
+    java.io.IOException(message)
+
+/**
  * Provider/transport failure. [httpStatus] is null for network/timeout.
  * [body] is already scrubbed of the API key and truncated — safe to show.
  */
@@ -114,6 +127,13 @@ class ApiException(
      */
     val isLocalRequest: Boolean = false,
     /**
+     * Local key-pool refusal ([LocalKeyRefusalException]): this one
+     * key could not be leased, nothing was sent. Router skips only
+     * this key — no park, no transport-provider mark, reservation
+     * refunded (net H1).
+     */
+    val isLocalKeyRefusal: Boolean = false,
+    /**
      * A trains-on-prompts lane was actually sent the prompt before
      * this failure (pass-5 L10). Router sets it on exit paths that
      * propagate the exception itself (local-request abort), where
@@ -132,7 +152,9 @@ class ApiException(
     val isRateLimited: Boolean get() = httpStatus == 429
     val isAuthFailure: Boolean get() = httpStatus == 401 || httpStatus == 403
     val isServerError: Boolean get() = httpStatus != null && httpStatus >= 500
-    val isTransport: Boolean get() = httpStatus == null
+    val isTransport: Boolean
+        get() = httpStatus == null && !isLocalDeadline &&
+            !isLocalKeyRefusal
 
     /**
      * Daily-quota 429 (park to midnight Pacific) vs per-minute (R8 §6).
@@ -228,6 +250,21 @@ class OpenAiCompatClient(
     } ?: http
 
     /**
+     * IOException -> ApiException, preserving the local key-refusal
+     * shape (net H1): a pool refusal must never read as transport.
+     */
+    private fun ioError(
+        model: String,
+        apiKey: String?,
+        e: java.io.IOException,
+        fallback: String,
+    ): ApiException = ApiException(
+        provider.id, model, null,
+        scrub(e.message ?: fallback, apiKey), cause = e,
+        isLocalKeyRefusal = e is LocalKeyRefusalException,
+    )
+
+    /**
      * Stream one chat completion. [apiKey] is the user's own key, or null
      * for keyless lanes (AI Horde's public anon key is added automatically).
      * Tools are omitted (not an error) when the provider has no native tool
@@ -292,9 +329,7 @@ class OpenAiCompatClient(
             override fun onFailure(call: Call, e: IOException) {
                 try {
                     if (handle.markCancelled()) deliverCancelled()
-                    else deliverError(
-                        ApiException(provider.id, model, null, scrub(e.message ?: "network error", apiKey), cause = e),
-                    )
+                    else deliverError(ioError(model, apiKey, e, "network error"))
                 } catch (failure: RuntimeException) {
                     deliverError(
                         ApiException(provider.id, model, null, "network error", cause = failure),
@@ -321,9 +356,7 @@ class OpenAiCompatClient(
                         if (handle.markCancelled()) deliverCancelled() else deliverError(e)
                     } catch (e: IOException) {
                         if (handle.markCancelled()) deliverCancelled()
-                        else deliverError(
-                            ApiException(provider.id, model, null, scrub(e.message ?: "stream error", apiKey), cause = e),
-                        )
+                        else deliverError(ioError(model, apiKey, e, "stream error"))
                     } catch (e: RuntimeException) {
                         // A delta/tool callback (or a malformed chunk shape
                         // the parser did not anticipate) threw. Without
@@ -402,10 +435,7 @@ class OpenAiCompatClient(
         } catch (e: ApiException) {
             throw e
         } catch (e: IOException) {
-            throw ApiException(
-                provider.id, "", null,
-                scrub(e.message ?: "network error", apiKey), cause = e,
-            )
+            throw ioError("", apiKey, e, "network error")
         } catch (e: RuntimeException) {
             // Pass-5 L10: contract is ApiException-only.
             throw ApiException(
@@ -445,11 +475,7 @@ class OpenAiCompatClient(
                 override fun onFailure(call: Call, e: IOException) {
                     if (cont.isActive) {
                         cont.resumeWithException(
-                            ApiException(
-                                provider.id, "", null,
-                                scrub(e.message ?: "network error", apiKey),
-                                cause = e,
-                            ),
+                            ioError("", apiKey, e, "network error"),
                         )
                     }
                 }
@@ -466,11 +492,7 @@ class OpenAiCompatClient(
                         // unresumed forever.
                         if (cont.isActive) {
                             cont.resumeWithException(
-                                ApiException(
-                                    provider.id, "", null,
-                                    scrub(e.message ?: "network error", apiKey),
-                                    cause = e,
-                                ),
+                                ioError("", apiKey, e, "network error"),
                             )
                         }
                     } catch (e: RuntimeException) {

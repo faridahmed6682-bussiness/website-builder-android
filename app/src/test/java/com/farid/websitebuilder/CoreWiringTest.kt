@@ -696,6 +696,58 @@ class CoreWiringTest {
         assertFalse(guard("https://user:pass@example.com/")!!.contains("pass"))
     }
 
+    @Test
+    fun publicOnlyDnsRefusesRebindingAnswers() {
+        // Core H1: a public hostname resolving to the LAN must be
+        // refused at lookup, even mixed with a public address.
+        fun addr(vararg bytes: Int) = java.net.InetAddress.getByAddress(
+            "rebind.example.com",
+            ByteArray(bytes.size) { bytes[it].toByte() },
+        )
+        fun dnsOf(vararg addresses: java.net.InetAddress) =
+            Wiring.publicOnlyDns(okhttp3.Dns { addresses.toList() })
+        // Public answers pass through untouched.
+        val public = addr(93, 184, 216, 34)
+        assertEquals(
+            listOf(public),
+            dnsOf(public).lookup("rebind.example.com"),
+        )
+        for (bad in listOf(
+            addr(127, 0, 0, 1),
+            addr(192, 168, 1, 1),
+            addr(10, 0, 0, 5),
+            addr(169, 254, 169, 254),
+            addr(100, 64, 0, 1),
+            // IPv6 loopback / unique-local.
+            java.net.InetAddress.getByAddress(
+                "rebind.example.com",
+                ByteArray(16).also { it[15] = 1 },
+            ),
+            java.net.InetAddress.getByAddress(
+                "rebind.example.com",
+                ByteArray(16).also { it[0] = 0xFD.toByte() },
+            ),
+        )) {
+            for (dns in listOf(dnsOf(bad), dnsOf(public, bad))) {
+                try {
+                    dns.lookup("rebind.example.com")
+                    fail("non-public answer must be refused: $bad")
+                } catch (e: java.net.UnknownHostException) {
+                    // Host named, resolved LAN address never echoed.
+                    assertTrue(e.message!!.contains("rebind.example.com"))
+                    assertFalse(e.message!!.contains(bad.hostAddress))
+                }
+            }
+        }
+        // Empty answer fails closed too.
+        try {
+            dnsOf().lookup("rebind.example.com")
+            fail("empty answer must be refused")
+        } catch (e: java.net.UnknownHostException) {
+            // expected
+        }
+    }
+
     private class FakeLookup(
         var blocked: Boolean = false,
         val rows: MutableMap<String, StoredKey> = HashMap(),

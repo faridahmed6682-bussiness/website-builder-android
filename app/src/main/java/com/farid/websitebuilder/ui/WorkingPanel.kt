@@ -23,6 +23,7 @@ import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -72,10 +73,16 @@ import kotlinx.coroutines.withContext
  *  - Activity: subagent slices from [Wiring.sliceStates] (mapped through
  *    the existing [ActivityStep.fromSlice]), persisted tool calls from
  *    the current chat session ([SessionStore]), live chat tool steps
- *    (via [WorkingPanelHooks.liveToolSteps]), the background agent job
+ *    (via [WorkingPanelHooks.liveToolSteps]), live thinking rows (via
+ *    [WorkingPanelHooks.liveThinking]; provider summary shown only
+ *    where the provider gave one), the background agent job
  *    ([AgentWorkService.state]) and the live call
  *    ([LiveCallService.state]) — grouped Today / Yesterday / Earlier with a
- *    spinner while running, green ✓ done, red ✕ failed.
+ *    spinner while running, green ✓ done, red ✕ failed, ⊘ cancelled.
+ *    Filter tabs (All / Thinking / Main agent / Tools / Subagents)
+ *    appear when lanes mix; tool rows expand into scrubbed, capped
+ *    Arguments / Result / Error sections (stored args/results are
+ *    already redacted by the engine; the panel scrubs again).
  *  - Permissions: the manifest's `android.permission.*` list checked
  *    live against the system; tapping a row opens app settings.
  *  - Browser: the browser tab's controller state (via
@@ -105,6 +112,7 @@ import kotlinx.coroutines.withContext
  *         liveToolSteps = {
  *             chatAdapter.snapshot().filterIsInstance<ChatItem.ToolStep>()
  *         },
+ *         liveThinking = { chatAdapter.thinkingSteps() },
  *         browserState = {
  *             browserFragment?.controller?.let { ctrl ->
  *                 WorkingBrowserState(
@@ -176,6 +184,8 @@ class WorkingPanelHooks(
     val currentSessionId: () -> String = { "" },
     /** Live tool-step cards currently in the chat list. */
     val liveToolSteps: () -> List<ChatItem.ToolStep> = { emptyList() },
+    /** Live thinking rows currently in the chat list. */
+    val liveThinking: () -> List<ChatItem.Thinking> = { emptyList() },
     /** Browser tab state, or null when the tab has not been hosted yet. */
     val browserState: () -> WorkingBrowserState? = { null },
     /** "Go to browser tab" button. Null → button hidden. */
@@ -268,6 +278,7 @@ internal class WorkingPanelView(
 
     private val avatarImage: ImageView
     private val statusDot: View
+    private val headerSpinner: ProgressBar
     private val nameView: TextView
     private val statusView: TextView
     private val subStatusView: TextView
@@ -304,6 +315,8 @@ internal class WorkingPanelView(
     // header throttle otherwise re-mapped every slice 4x/s).
     private var lastTasksFingerprint: List<Any?>? = null
     private var cookieStatus: CookieVault.Status? = null
+    /** Activity filter tab; null = All lanes. */
+    private var activityLane: ActivityStepKind? = null
     private var dataLoaded = false
     private val expandedIds = mutableSetOf<String>()
     private var lastBrowserSnapshot: String? = null
@@ -430,6 +443,22 @@ internal class WorkingPanelView(
         header.addView(
             nameColumn,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+
+        // Live spinner beside the name while anything runs, so
+        // "is working" is motion, not only a coloured dot.
+        headerSpinner = ProgressBar(context).apply {
+            isIndeterminate = true
+            indeterminateTintList =
+                ColorStateList.valueOf(color(R.color.success))
+            visibility = View.GONE
+            contentDescription = "Working"
+        }
+        header.addView(
+            headerSpinner,
+            LinearLayout.LayoutParams(dp(22), dp(22)).apply {
+                marginEnd = dp(8)
+            },
         )
 
         val shareButton = MaterialButton(context).apply {
@@ -714,6 +743,26 @@ internal class WorkingPanelView(
             while (isActive && !dismissed) {
                 delay(1_000L)
                 checkSessionChanged()
+                // Header elapsed/counts advance too; text-only
+                // update, no view-tree rebuild.
+                if (tasks.any { it.isActive } ||
+                    AgentWorkService.state.value.running ||
+                    LiveCallService.state.value.inCall
+                ) {
+                    // Live thinking/tool rows have no flow of their
+                    // own; re-merge so their elapsed/summary stays
+                    // current while the sheet is open.
+                    val before = tasks
+                    rebuildTasks()
+                    renderHeader()
+                    if (tasks != before &&
+                        currentTab == WorkingTab.ACTIVITY &&
+                        SystemClock.uptimeMillis() -
+                        lastActivityRenderAtMs >= ACTIVITY_RENDER_MS
+                    ) {
+                        renderContent(keepScroll = true)
+                    }
+                }
                 // Tick updates only elapsed TextViews in place — no
                 // view-tree rebuild, no scroll jump, no focus loss.
                 if (currentTab == WorkingTab.ACTIVITY &&
@@ -793,13 +842,25 @@ internal class WorkingPanelView(
             setStroke(dp(2), color(R.color.surface))
         }
         val runningTask = tasks.firstOrNull { it.status == WorkingTaskStatus.RUNNING }
+        headerSpinner.visibility =
+            if (working || call.inCall) View.VISIBLE else View.GONE
+        headerSpinner.indeterminateTintList = ColorStateList.valueOf(
+            color(if (call.inCall) R.color.info else R.color.success),
+        )
         statusView.text = when {
             call.inCall -> "● On a live call" + if (call.muted) " (muted)" else ""
             working -> {
                 val what = (runningTask?.title?.takeIf { it.isNotBlank() }
                     ?: agent.statusText.takeIf { it.isNotBlank() })
                     ?.let { ActivityStep.capText(it, MAX_TITLE_CHARS) }
-                if (what != null) "● Working — $what" else "● Working"
+                val elapsed = runningTask?.startedAtMs?.let { started ->
+                    " • " + WorkingPanelData.formatElapsedBn(now - started)
+                }.orEmpty()
+                if (what != null) {
+                    "● Working — $what$elapsed"
+                } else {
+                    "● Working$elapsed"
+                }
             }
             else -> "○ Idle — waiting for a new task"
         }
@@ -920,14 +981,23 @@ internal class WorkingPanelView(
         val slices = Wiring.sliceStates.value
         val liveStepsSnapshot = runCatching { hooks.liveToolSteps() }
             .getOrDefault(emptyList())
+        val liveThinkingSnapshot = runCatching { hooks.liveThinking() }
+            .getOrDefault(emptyList())
         val agentSnapshot = AgentWorkService.state.value
         val callSnapshot = LiveCallService.state.value
         val fingerprint = listOf<Any?>(
-            slices, liveStepsSnapshot, persistedToolTasks,
-            agentSnapshot, callSnapshot, sessions,
+            slices, liveStepsSnapshot, liveThinkingSnapshot,
+            persistedToolTasks, agentSnapshot, callSnapshot, sessions,
         )
         if (fingerprint == lastTasksFingerprint) return
         val merged = LinkedHashMap<String, WorkingTask>()
+
+        // Thinking first: it is what the assistant is doing right
+        // now, so the header status/elapsed should name it.
+        for (thinking in liveThinkingSnapshot) {
+            val task = thinking.toWorkingTask()
+            merged.putIfAbsent(task.id, task)
+        }
 
         for (slice in slices) {
             val task = slice.toWorkingTask()
@@ -938,7 +1008,8 @@ internal class WorkingPanelView(
             // Finished live cards duplicate the persisted tool calls once
             // those are loaded; keep live rows only while they run (or
             // when there is no persisted history to duplicate).
-            val isRunning = step.status == ChatItem.ToolStatus.RUNNING
+            val isRunning = step.status == ChatItem.ToolStatus.RUNNING &&
+                !step.cancelled
             if (!isRunning && persistedToolTasks.isNotEmpty()) continue
             val task = step.toWorkingTask()
             merged.putIfAbsent(task.id, task)
@@ -1019,6 +1090,7 @@ internal class WorkingPanelView(
                 ActivityStepStatus.DONE -> WorkingTaskStatus.DONE
                 ActivityStepStatus.FAILED -> WorkingTaskStatus.FAILED
                 ActivityStepStatus.CANCELLED -> WorkingTaskStatus.CANCELLED
+                ActivityStepStatus.INFO -> WorkingTaskStatus.INFO
             },
             startedAtMs = step.startedAtMs,
             finishedAtMs = step.finishedAtMs,
@@ -1036,9 +1108,11 @@ internal class WorkingPanelView(
     private fun ToolCall.toWorkingTask(): WorkingTask = WorkingTask(
         id = "tool-$id",
         title = WorkingPanelData.toolLabelBn(name),
-        subtitle = summary.takeIf { it.isNotBlank() }
-            ?.let { ActivityStep.capText(it, MAX_SUBTITLE_CHARS) }
-            ?: "Tool call",
+        subtitle = listOfNotNull(
+            name.takeIf { it.isNotBlank() },
+            summary.takeIf { it.isNotBlank() }
+                ?.let { ActivityStep.capText(it, MAX_SUBTITLE_CHARS) },
+        ).joinToString(" • ").ifBlank { "Tool call" },
         status = when (status) {
             ToolCallStatus.PENDING -> WorkingTaskStatus.QUEUED
             ToolCallStatus.RUNNING -> WorkingTaskStatus.RUNNING
@@ -1048,32 +1122,126 @@ internal class WorkingPanelView(
         },
         startedAtMs = startedAtMs.takeIf { it > 0L },
         finishedAtMs = finishedAtMs.takeIf { it > 0L },
-        // Raw arguments/results are deliberately not shown: they can
-        // contain whole file contents. The summary line is the detail.
-        detail = if (summary.length > DETAIL_MIN_CHARS) {
-            ActivityStep.capText(summary, MAX_DETAIL_CHARS)
-        } else {
-            ""
-        },
+        // Expandable name/args/result (audit A3). Stored
+        // argumentsJson/resultJson are already redacted + capped by
+        // the engine before persistence; activitySectionsText
+        // scrubs obvious secret shapes again and caps each section,
+        // so a whole file body can never paint unbounded.
+        detail = activitySectionsText(
+            listOf(
+                "Tool" to name,
+                "Summary" to summary.takeIf {
+                    it.length > DETAIL_MIN_CHARS
+                }.orEmpty(),
+                "Arguments (redacted)" to argumentsJson.takeIf {
+                    it.isNotBlank() && it.trim() != "{}"
+                }.orEmpty(),
+                "Result" to resultJson.orEmpty(),
+            ),
+            maxCharsPerSection = MAX_DETAIL_CHARS,
+        ),
     )
 
     private fun ChatItem.ToolStep.toWorkingTask(): WorkingTask = WorkingTask(
         id = "live-$id",
         // Pass-5 L6: cap at the mapping boundary like detail.
         title = ActivityStep.capText(title, MAX_TITLE_CHARS),
-        subtitle = ActivityStep.capText(detail, MAX_SUBTITLE_CHARS),
-        status = when (status) {
-            ChatItem.ToolStatus.RUNNING -> WorkingTaskStatus.RUNNING
-            ChatItem.ToolStatus.DONE -> WorkingTaskStatus.DONE
-            ChatItem.ToolStatus.FAILED -> WorkingTaskStatus.FAILED
-            ChatItem.ToolStatus.INFO -> WorkingTaskStatus.INFO
+        subtitle = ActivityStep.capText(
+            listOfNotNull(
+                agentLabel.takeIf { it.isNotBlank() },
+                toolName.takeIf { it.isNotBlank() },
+                errorSummary.ifBlank { detail }
+                    .takeIf { it.isNotBlank() },
+                if (trainsOnPrompts) {
+                    ActivityStep.TRAINS_LABEL_BN
+                } else {
+                    null
+                },
+            ).joinToString(" • "),
+            MAX_SUBTITLE_CHARS,
+        ),
+        status = when {
+            cancelled -> WorkingTaskStatus.CANCELLED
+            status == ChatItem.ToolStatus.RUNNING ->
+                WorkingTaskStatus.RUNNING
+            status == ChatItem.ToolStatus.DONE -> WorkingTaskStatus.DONE
+            status == ChatItem.ToolStatus.FAILED ->
+                WorkingTaskStatus.FAILED
+            else -> WorkingTaskStatus.INFO
         },
-        detail = if (detail.length > DETAIL_MIN_CHARS) {
-            ActivityStep.capText(detail, MAX_DETAIL_CHARS)
-        } else {
-            ""
-        },
+        startedAtMs = startedAtMs,
+        finishedAtMs = finishedAtMs,
+        detail = activitySectionsText(
+            listOf(
+                "Tool" to toolName,
+                "Arguments" to argumentsSummary,
+                "Result" to resultSummary,
+                "Error" to errorSummary,
+                (if (status == ChatItem.ToolStatus.FAILED &&
+                    errorSummary.isBlank()
+                ) {
+                    "Error"
+                } else {
+                    "Detail"
+                }) to detail.takeIf {
+                    it.isNotBlank() && it != errorSummary &&
+                        it != resultSummary
+                }.orEmpty(),
+            ),
+            maxCharsPerSection = MAX_DETAIL_CHARS,
+        ),
     )
+
+    private fun ChatItem.Thinking.toWorkingTask(): WorkingTask {
+        val now = System.currentTimeMillis()
+        val elapsed = elapsedMs(now)
+        return WorkingTask(
+            id = "thinking-$id",
+            title = ActivityStep.capText(
+                when {
+                    cancelled -> "Cancelled"
+                    failed -> "Thinking failed"
+                    isRunning -> label.ifBlank { phase.label }
+                    elapsed != null -> "Thought for " +
+                        WorkingPanelData.formatElapsedBn(elapsed)
+                    else -> label.ifBlank { phase.label }
+                },
+                MAX_TITLE_CHARS,
+            ),
+            subtitle = ActivityStep.capText(
+                listOfNotNull(
+                    agentLabel.takeIf { it.isNotBlank() }
+                        ?: "Main agent",
+                    modelLabel.takeIf { it.isNotBlank() },
+                    summary.lineSequence().firstOrNull()
+                        ?.takeIf { it.isNotBlank() },
+                    if (trainsOnPrompts) {
+                        ActivityStep.TRAINS_LABEL_BN
+                    } else {
+                        null
+                    },
+                ).joinToString(" • "),
+                MAX_SUBTITLE_CHARS,
+            ),
+            status = when {
+                cancelled -> WorkingTaskStatus.CANCELLED
+                failed -> WorkingTaskStatus.FAILED
+                isRunning -> WorkingTaskStatus.RUNNING
+                else -> WorkingTaskStatus.DONE
+            },
+            startedAtMs = startedAtMs,
+            finishedAtMs = finishedAtMs,
+            // Provider summary only where given; blank summary
+            // yields no expansion rather than invented text.
+            detail = activitySectionsText(
+                listOf(
+                    "Thinking summary" to summary,
+                    "Error" to errorSummary,
+                ),
+                maxCharsPerSection = MAX_DETAIL_CHARS * 2,
+            ),
+        )
+    }
 
     // -------------------------------------------------------------- rendering
 
@@ -1136,8 +1304,25 @@ internal class WorkingPanelView(
                 ) { confirmStopAll(stoppableIds) },
             )
         }
+        // Filter tabs when lanes mix (thinking / main / tools /
+        // subagents); counts are over the full list, stop-all
+        // above always counts every sub-task regardless of tab.
+        val lanes = ActivityStepKind.entries.filter { lane ->
+            tasks.any { taskLane(it) == lane }
+        }
+        if (activityLane != null && activityLane !in lanes) {
+            activityLane = null
+        }
+        if (lanes.size > 1) {
+            contentColumn.addView(activityTabs(lanes))
+        } else {
+            activityLane = null
+        }
+        val visibleTasks = activityLane?.let { lane ->
+            tasks.filter { taskLane(it) == lane }
+        } ?: tasks
         var budget = activityRowLimit
-        for ((group, rows) in WorkingPanelData.groupTasks(tasks, now)) {
+        for ((group, rows) in WorkingPanelData.groupTasks(visibleTasks, now)) {
             if (budget <= 0) break
             contentColumn.addView(
                 sectionHeader(
@@ -1149,8 +1334,8 @@ internal class WorkingPanelView(
                 budget--
             }
         }
-        if (tasks.size > activityRowLimit) {
-            val hidden = tasks.size - activityRowLimit
+        if (visibleTasks.size > activityRowLimit) {
+            val hidden = visibleTasks.size - activityRowLimit
             contentColumn.addView(
                 noteText(
                     "+ " + countLabel(hidden, "more task") +
@@ -1167,6 +1352,78 @@ internal class WorkingPanelView(
                     }
                 },
             )
+        }
+    }
+
+    /** Lane of a merged task row, from its id prefix. */
+    private fun taskLane(task: WorkingTask): ActivityStepKind = when {
+        task.id.startsWith("thinking-") -> ActivityStepKind.THINKING
+        task.id.startsWith("slice-") -> ActivityStepKind.SUBAGENT
+        task.id.startsWith("tool-") || task.id.startsWith("live-") ->
+            ActivityStepKind.TOOL
+        else -> ActivityStepKind.MAIN
+    }
+
+    private fun activityTabs(lanes: List<ActivityStepKind>): View {
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        fun tab(lane: ActivityStepKind?, label: String, count: Int) {
+            val selected = activityLane == lane
+            row.addView(
+                TextView(context).apply {
+                    text = "$label $count"
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    minHeight = dp(48)
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                    setTextColor(
+                        color(
+                            if (selected) R.color.on_primary
+                            else R.color.text_secondary
+                        ),
+                    )
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(20).toFloat()
+                        setColor(
+                            color(
+                                if (selected) R.color.primary
+                                else R.color.surface_container
+                            ),
+                        )
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { marginEnd = dp(6) }
+                    isClickable = true
+                    isFocusable = true
+                    contentDescription = "Show $label activity"
+                    setOnClickListener {
+                        activityLane = lane
+                        activityRowLimit = MAX_TASKS
+                        renderContent(keepScroll = true)
+                    }
+                },
+            )
+        }
+        tab(null, "All", tasks.size)
+        for (lane in lanes) {
+            tab(
+                lane,
+                lane.tabLabel,
+                tasks.count { taskLane(it) == lane },
+            )
+        }
+        return HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(8) }
+            addView(row)
         }
     }
 
@@ -1242,9 +1499,26 @@ internal class WorkingPanelView(
             } else if (task.status == WorkingTaskStatus.FAILED) {
                 if (isNotEmpty()) append(" • ")
                 append("Failed")
+            } else if (task.status == WorkingTaskStatus.CANCELLED) {
+                if (isNotEmpty()) append(" • ")
+                append("Cancelled")
             } else if (task.status == WorkingTaskStatus.QUEUED) {
                 if (isNotEmpty()) append(" • ")
                 append("Queued")
+            } else if (task.status == WorkingTaskStatus.DONE) {
+                val started = task.startedAtMs
+                val finished = task.finishedAtMs
+                if (started != null && finished != null &&
+                    finished >= started
+                ) {
+                    if (isNotEmpty()) append(" • ")
+                    append("Done ")
+                    append(
+                        WorkingPanelData.formatElapsedBn(
+                            finished - started,
+                        ),
+                    )
+                }
             }
         }
         if (subtitle.isNotBlank()) {
@@ -1278,7 +1552,14 @@ internal class WorkingPanelView(
                 TextView(context).apply {
                     text = task.detail
                     textSize = 12f
+                    if (task.detail.contains("Arguments") ||
+                        task.detail.contains("Result:")
+                    ) {
+                        typeface = android.graphics.Typeface.MONOSPACE
+                    }
                     setTextColor(color(R.color.text_secondary))
+                    setTextIsSelectable(true)
+                    setLineSpacing(0f, 1.15f)
                     setPadding(0, dp(6), 0, 0)
                 },
             )
@@ -1360,6 +1641,15 @@ internal class WorkingPanelView(
             append(task.title).append(", ").append(task.status.labelBn)
             if (task.subtitle.isNotBlank()) append(", ").append(task.subtitle)
             if (timeText.isNotEmpty()) append(", ").append(timeText)
+            if (task.detail.isNotBlank()) {
+                append(
+                    if (expanded) {
+                        ", details expanded"
+                    } else {
+                        ", tap to see details"
+                    },
+                )
+            }
         }
         return row
     }

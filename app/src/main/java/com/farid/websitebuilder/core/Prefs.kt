@@ -95,12 +95,13 @@ class Prefs internal constructor(private val prefs: SharedPreferences) {
         set(value) = putString(KEY_AGENT_MODE, value.name, commit = true)
 
     /**
-     * Allow free model lanes while signed in. Keyless visitors always use
-     * them; for a signed-in account with its own keys this stays off unless
-     * the user turns it on (Keys screen toggle writes this).
+     * Free lanes FIRST for casual chat / browsing / tool calling
+     * (owner routing order); own cheap keys are the fallback and
+     * Hydrogen is planning/coding/review only. Default ON; the
+     * settings dialog is the kill switch.
      */
     var freeLanesEnabled: Boolean
-        get() = boolean(KEY_FREE_LANES)
+        get() = boolean(KEY_FREE_LANES, default = true)
         set(value) = putBoolean(KEY_FREE_LANES, value, commit = true)
 
     /** Assistant display name (rename in the working panel). */

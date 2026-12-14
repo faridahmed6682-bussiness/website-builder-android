@@ -223,6 +223,10 @@ class AuthManager(context: Context) {
                 // State publishes after scoping so UI never renders
                 // SignedIn over an unscoped pool.
                 markKeyScopePending(user.uid)
+                // Parity-wave H1: connectors fail closed in the
+                // same instant — no window where the previous
+                // account's tokens are usable/stampable.
+                ConnectorStore.markScopePending(user.uid)
                 val generation = scopeGeneration.incrementAndGet()
                 val authUser = user.toAuthUser()
                 scopeExecutor.launch {
@@ -345,6 +349,12 @@ class AuthManager(context: Context) {
             val user = result.user
                 ?: throw IllegalStateException("Firebase sign-in returned no user.")
             lastKnownUid = user.uid
+            // H1: block key + connector use before the async scope
+            // below, even if the auth listener has not fired (or
+            // failed to register) — the previous account's tokens
+            // must not be usable in this session meanwhile.
+            markKeyScopePending(user.uid)
+            ConnectorStore.markScopePending(user.uid)
             // Await scoping off-main and surface failure (M1/M6):
             // Firebase sign-in stands, but the caller is told keys
             // could not be scoped (key use stays blocked meanwhile).
@@ -425,6 +435,14 @@ class AuthManager(context: Context) {
             ) {
                 return AccountScopeResult(AccountScopeResult.Outcome.BOUND)
             }
+            // H1: direct callers (panels, handleSignInResult) get
+            // the same pending block the listener sets, before any
+            // store is constructed — a constructor throw then
+            // leaves connector/key use blocked, never unscoped.
+            // The already-bound early return above is the only
+            // path that skips this, and it requires no block.
+            markKeyScopePending(uid)
+            ConnectorStore.markScopePending(uid)
             // Audit M1: a pairing THROW is FAILED, never silently
             // BOUND. Contract: pairing failure blocks pairing
             // presentation (SiteClient) but not key use; key-scope
@@ -707,6 +725,7 @@ class AuthManager(context: Context) {
         }
         lastKnownUid = user.uid
         markKeyScopePending(user.uid)
+        ConnectorStore.markScopePending(user.uid)
         val generation = scopeGeneration.incrementAndGet()
         scopeExecutor.launch {
             scopeAccountNow(user.uid)

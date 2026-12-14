@@ -4,6 +4,8 @@ import android.app.AlertDialog
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
@@ -22,6 +24,7 @@ import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import com.farid.websitebuilder.core.Wiring
 import kotlin.coroutines.resume
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -94,10 +97,23 @@ class BrowserFragment : Fragment() {
      *  agent controller only once ready (it is gated until then anyway). */
     var onSessionReadyChanged: ((Boolean) -> Unit)? = null
 
+    /**
+     * State + controller gate move synchronously on any thread
+     * (both are volatile/atomic); the host callback is delivered
+     * on the main thread, where host UI/registry work belongs
+     * (audit H1). Sequenced callers (prepare/resume/clear) hop to
+     * Main before calling this, so their callbacks stay ordered.
+     */
     private fun setRestoreState(state: RestoreState) {
         restoreState = state
         controller?.setSessionReady(state == RestoreState.READY)
-        onSessionReadyChanged?.invoke(state == RestoreState.READY)
+        val callback = onSessionReadyChanged ?: return
+        val ready = state == RestoreState.READY
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            callback.invoke(ready)
+        } else {
+            Handler(Looper.getMainLooper()).post { callback.invoke(ready) }
+        }
     }
     private var pendingFilePick: ((Array<Uri>?) -> Unit)? = null
 
@@ -281,16 +297,27 @@ class BrowserFragment : Fragment() {
      */
     suspend fun resumeAfterCancelledSwitch(): Boolean =
         prepareMutex.withLock {
-            // No live tab: do not inject the jar for a preview/other
-            // WebView to share; a recreated view restores itself
-            // (audit L3).
-            if (view == null || controller == null) {
-                return@withLock false
+            // Host calls this from an IO scope (audit H1): every
+            // view/state touch below hops to Main; only the vault
+            // restore itself runs on IO.
+            val currentVault = withContext(Dispatchers.Main) {
+                // No live tab: do not inject the jar for a preview/other
+                // WebView to share; a recreated view restores itself
+                // (audit L3).
+                if (view == null || controller == null) {
+                    return@withContext null
+                }
+                if (restoreState != RestoreState.CLOSED) {
+                    return@withContext null
+                }
+                vault
             }
-            if (restoreState != RestoreState.CLOSED) {
-                return@withLock restoreState == RestoreState.READY
+            if (currentVault == null) {
+                // Distinguish "not closed" (report readiness) from
+                // "no live tab / no vault" (false), as before.
+                return@withLock restoreState == RestoreState.READY &&
+                    view != null && controller != null
             }
-            val currentVault = vault ?: return@withLock false
             sessionGeneration = currentVault.beginSession()
             prepareResult = null
             switchPrepared = false
@@ -299,31 +326,37 @@ class BrowserFragment : Fragment() {
             // owner-aware and empties this jar; audit M3).
             harvestSuppressed = clearInProgress
             clearBlankSeen = false
-            setRestoreState(RestoreState.PENDING)
             val generation = sessionGeneration
+            withContext(Dispatchers.Main) {
+                setRestoreState(RestoreState.PENDING)
+            }
             val restored = withContext(Dispatchers.IO) {
                 runCatching { currentVault.restore(generation) }.getOrNull()
             }
-            if (restored == null || restored < 0) {
-                setRestoreState(RestoreState.FAILED)
-                false
-            } else {
-                setRestoreState(RestoreState.READY)
-                val reloadUrl = resumeReloadUrl(
-                    preparedPageUrl, clearInProgress, view != null,
-                )
-                preparedPageUrl = null
-                val ctrl = controller
-                if (reloadUrl != null && ctrl != null) {
-                    // Reload the pre-prepare page instead of leaving a
-                    // blank tab with a stale address bar (audit L3).
-                    viewLifecycleOwner.lifecycleScope.launch {
-                        ctrl.navigateUser(reloadUrl)
+            withContext(Dispatchers.Main) {
+                if (restored == null || restored < 0) {
+                    setRestoreState(RestoreState.FAILED)
+                    false
+                } else {
+                    setRestoreState(RestoreState.READY)
+                    val reloadUrl = resumeReloadUrl(
+                        preparedPageUrl, clearInProgress, view != null,
+                    )
+                    preparedPageUrl = null
+                    val ctrl = controller
+                    if (reloadUrl != null && ctrl != null && view != null) {
+                        // Reload the pre-prepare page instead of leaving a
+                        // blank tab with a stale address bar (audit L3).
+                        runCatching {
+                            viewLifecycleOwner.lifecycleScope.launch {
+                                ctrl.navigateUser(reloadUrl)
+                            }
+                        }
+                    } else if (addressBar?.text?.toString() == "about:blank") {
+                        addressBar?.setText("")
                     }
-                } else if (addressBar?.text?.toString() == "about:blank") {
-                    addressBar?.setText("")
+                    true
                 }
-                true
             }
         }
 
@@ -331,33 +364,54 @@ class BrowserFragment : Fragment() {
         val currentVault = vault
         val generation = sessionGeneration
         val wasReady = restoreState == RestoreState.READY
-        // Capture jar headers synchronously while this generation still
-        // owns the jar; the merge below is generation/version-checked.
-        preparedPageUrl = controller?.currentUrl
-            ?.takeIf { it.isNotBlank() && it != "about:blank" }
-        val capture = if (wasReady && !harvestSuppressed && currentVault != null) {
-            controller?.currentUrl
-                ?.takeIf { it.isNotBlank() && it != "about:blank" }
-                ?.let { url -> currentVault.captureHarvest(listOf(url), generation) }
+        // Read the live URL on Main, once (audit H1): prepare runs
+        // on IO (clearRuntimeSession / host scopes), where a direct
+        // WebView read throws and used to abort the whole sequence
+        // before harvest/storage wipe/jar clear. A failed read must
+        // not abort it either — the wipe + jar clear below still run.
+        val pageUrl = try {
+            withContext(Dispatchers.Main) { controller?.currentUrl }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }?.takeIf { it.isNotBlank() && it != "about:blank" }
+        preparedPageUrl = pageUrl
+        // Capture jar headers while this generation still owns the
+        // jar; the merge below is generation/version-checked.
+        val capture = if (wasReady && !harvestSuppressed &&
+            currentVault != null && pageUrl != null
+        ) {
+            currentVault.captureHarvest(listOf(pageUrl), generation)
         } else {
             null
         }
-        setRestoreState(RestoreState.CLOSED)
-        // Main thread: stop the live page and wipe persistent storage
-        // before the jar clear, so page timers cannot re-set either.
-        withContext(Dispatchers.Main) {
-            val ctrl = controller
-            if (ctrl != null) {
-                ctrl.clearBrowsingData()
-            } else if (currentVault == null || generation < 0 ||
-                currentVault.isCurrentSession(generation)
-            ) {
-                // No live WebView (tab never opened / view destroyed):
-                // persistent storage still exists in the shared profile.
-                // Guarded by generation: a superseded fragment must not
-                // wipe the next account's storage.
-                context?.let { clearProfileStorage(it) }
+        // Main thread: close the session, stop the live page and
+        // wipe persistent storage before the jar clear, so page
+        // timers cannot re-set either. Guarded so a view failure
+        // here can never skip the jar clear that follows.
+        try {
+            withContext(Dispatchers.Main) {
+                setRestoreState(RestoreState.CLOSED)
+                val ctrl = controller
+                if (ctrl != null) {
+                    ctrl.clearBrowsingData()
+                } else if (currentVault == null || generation < 0 ||
+                    currentVault.isCurrentSession(generation)
+                ) {
+                    // No live WebView (tab never opened / view destroyed):
+                    // persistent storage still exists in the shared profile.
+                    // Guarded by generation: a superseded fragment must not
+                    // wipe the next account's storage.
+                    context?.let { clearProfileStorage(it) }
+                }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Session still closes synchronously (state + controller
+            // gate are thread-safe); only the host callback posts.
+            setRestoreState(RestoreState.CLOSED)
         }
         val cleared = withContext(Dispatchers.IO) {
             if (capture != null && currentVault != null) {
@@ -412,6 +466,14 @@ class BrowserFragment : Fragment() {
      * cleared sign-ins.
      */
     fun clearSavedSignIns(onDone: (() -> Unit)? = null) {
+        // View/WebView work below is main-thread only (audit H1):
+        // an off-main caller is re-dispatched whole, so the
+        // in-progress flag, state and wipe stay ordered on Main
+        // and a throw there can never wedge clearInProgress.
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            Handler(Looper.getMainLooper()).post { clearSavedSignIns(onDone) }
+            return
+        }
         if (clearInProgress) {
             onDone?.invoke()
             return
@@ -427,13 +489,18 @@ class BrowserFragment : Fragment() {
         // harvest after unsuppression (audit L2). A CLOSED tab (switch
         // prepared) stays closed.
         if (!wasClosed) setRestoreState(RestoreState.PENDING)
-        val ctrl = controller
-        if (ctrl != null) {
-            ctrl.clearBrowsingData()
-        } else if (currentVault == null || generation < 0 ||
-            currentVault.isCurrentSession(generation)
-        ) {
-            context?.let { clearProfileStorage(it) }
+        // Guarded: even if the view wipe throws, the vault/jar
+        // clear below must still run and clearInProgress must
+        // still reset in its completion (audit H1).
+        runCatching {
+            val ctrl = controller
+            if (ctrl != null) {
+                ctrl.clearBrowsingData()
+            } else if (currentVault == null || generation < 0 ||
+                currentVault.isCurrentSession(generation)
+            ) {
+                context?.let { clearProfileStorage(it) }
+            }
         }
         if (currentVault == null) {
             // No vault was ever created for this tab: nothing to
@@ -1126,6 +1193,12 @@ class BrowserFragment : Fragment() {
     }
 
     private fun toast(message: String) {
+        // Toast needs a Looper thread (audit H1): post when called
+        // from an IO completion instead of throwing there.
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            Handler(Looper.getMainLooper()).post { toast(message) }
+            return
+        }
         val ctx = context ?: return
         Toast.makeText(ctx, message, Toast.LENGTH_LONG).show()
     }

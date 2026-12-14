@@ -658,9 +658,13 @@ class SessionStore(private val dir: File) {
         liveIds: Set<String>? = null,
     ): Boolean {
         if (candidate.path == messagesFile(sessionId).path) return false
+        // Parity chat H5: fail CLOSED when the index is unreadable.
+        // Answering "not another chat's file" on corruption let
+        // readMessages adopt another chat's history and
+        // writeMessages delete its live message file.
         val ids = liveIds ?: runCatching {
             readIndex().map { it.id }.toSet()
-        }.getOrDefault(emptySet())
+        }.getOrElse { return true }
         return ids.any { it != sessionId && messagesFile(it).path == candidate.path }
     }
 
@@ -1142,33 +1146,49 @@ class SessionStore(private val dir: File) {
             content = m.str("content"),
             createdAtMs = m.long("createdAtMs").coerceIn(0L, now),
             model = m.str("model"),
-            toolCalls = (m["toolCalls"] as? List<*>)?.take(100)?.mapNotNull { item ->
-                val tc = item as? Map<*, *> ?: return@mapNotNull null
-                @Suppress("UNCHECKED_CAST")
-                val map = tc as Map<String, Any?>
-                ToolCall(
-                    id = map.str("id"),
-                    name = map.str("name"),
-                    argumentsJson = map.str("argumentsJson").ifBlank { "{}" },
-                    status = enumOr(map.str("status"), ToolCallStatus.SUCCEEDED),
-                    resultJson = map["resultJson"] as? String,
-                    summary = map.str("summary"),
-                    startedAtMs = map.long("startedAtMs").coerceIn(0L, now),
-                    finishedAtMs = map.long("finishedAtMs").coerceIn(0L, now),
-                )
-            } ?: emptyList(),
-            attachments = (m["attachments"] as? List<*>)?.take(20)?.mapNotNull { item ->
-                val a = item as? Map<*, *> ?: return@mapNotNull null
-                @Suppress("UNCHECKED_CAST")
-                val map = a as Map<String, Any?>
-                Attachment(
-                    id = map.str("id"),
-                    name = map.str("name"),
-                    mimeType = map.str("mimeType"),
-                    uri = map.str("uri"),
-                    sizeBytes = map.long("sizeBytes").coerceAtLeast(0L),
-                )
-            } ?: emptyList(),
+            // Parity chat H3: cap at the engine's config maximum
+            // (5000), newest kept. take(100) silently dropped calls
+            // 101+ of a 240-call turn and the next append rewrote
+            // the file without them — permanent record loss.
+            toolCalls = (m["toolCalls"] as? List<*>)
+                ?.takeLast(MAX_TOOL_CALLS_PER_MESSAGE)
+                ?.mapNotNull { item ->
+                    val tc = item as? Map<*, *>
+                        ?: return@mapNotNull null
+                    @Suppress("UNCHECKED_CAST")
+                    val map = tc as Map<String, Any?>
+                    ToolCall(
+                        id = map.str("id"),
+                        name = map.str("name"),
+                        argumentsJson = map.str("argumentsJson")
+                            .ifBlank { "{}" },
+                        status = enumOr(
+                            map.str("status"),
+                            ToolCallStatus.SUCCEEDED,
+                        ),
+                        resultJson = map["resultJson"] as? String,
+                        summary = map.str("summary"),
+                        startedAtMs = map.long("startedAtMs")
+                            .coerceIn(0L, now),
+                        finishedAtMs = map.long("finishedAtMs")
+                            .coerceIn(0L, now),
+                    )
+                } ?: emptyList(),
+            attachments = (m["attachments"] as? List<*>)?.take(20)
+                ?.mapNotNull { item ->
+                    val a = item as? Map<*, *>
+                        ?: return@mapNotNull null
+                    @Suppress("UNCHECKED_CAST")
+                    val map = a as Map<String, Any?>
+                    Attachment(
+                        id = map.str("id"),
+                        name = map.str("name"),
+                        mimeType = map.str("mimeType"),
+                        uri = map.str("uri"),
+                        sizeBytes = map.long("sizeBytes")
+                            .coerceAtLeast(0L),
+                    )
+                } ?: emptyList(),
             isStreaming = false,
             isError = m["isError"] as? Boolean ?: false,
             checkpointId = m["checkpointId"] as? String,
@@ -1195,6 +1215,8 @@ class SessionStore(private val dir: File) {
         private const val BACKUP_SUFFIX = ".bak"
         private const val GEN_SUFFIX = ".gen"
         private const val MAX_ID_CHARS = 500
+        /** AgentEngineConfig.maxToolCallsPerTurn upper bound. */
+        private const val MAX_TOOL_CALLS_PER_MESSAGE = 5_000
         private const val MAX_MESSAGES_PER_CHAT = 1_000_000
         private const val STALE_TMP_MS = 60L * 60L * 1000L
         const val MAX_TITLE_CHARS = 80

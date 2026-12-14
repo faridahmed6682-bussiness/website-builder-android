@@ -298,12 +298,23 @@ data class TurnRequest(
     val preAuthorizedProjectEdits: Boolean = false,
     /**
      * Memory-notes block for this chat (parity I). Null = the
-     * engine reads `workspaceStore.memoryContext(sessionId)`
-     * itself (fail-safe: any read error injects nothing); a
-     * caller that already holds an owner-scoped block passes it
-     * here, and "" explicitly suppresses memory for the turn.
+     * engine reads the workspace memory itself, owner-gated
+     * (parity chat H1; fail-safe: any read error injects
+     * nothing); a caller that already holds an owner-scoped
+     * block passes it here, and "" explicitly suppresses memory
+     * for the turn.
      */
     val memoryContext: String? = null,
+    /**
+     * Owner uid hash of the account running this turn, for the
+     * memory-notes gate (parity chat H1). Null = resolve the
+     * signed-in account in the engine at turn time; "" = signed
+     * out (unowned chats only). A queued turn resumed after an
+     * account switch must never inject the previous account's
+     * pinned notes, so the gate compares this against the
+     * workspace marker and injects nothing on a mismatch.
+     */
+    val ownerUidHash: String? = null,
 )
 
 data class TurnResult(
@@ -410,7 +421,19 @@ class AgentEngine(
      * advertised. Wiring passes SkillStore.fromContext(context).
      */
     private val skillStore: SkillStore? = null,
+    /**
+     * Current account owner hash resolver for the memory gate
+     * (parity chat H1). Null = resolve FirebaseAuth in the
+     * engine; tests/wiring may inject. Returning null means
+     * signed out (unowned chats only), never "anyone".
+     */
+    private val currentOwnerHash: (() -> String?)? = null,
 ) {
+
+    /** Signed-in account's owner hash, or null signed out. */
+    private fun resolveOwnerHash(): String? =
+        currentOwnerHash?.let { runCatching { it() }.getOrNull() }
+            ?: ChatSync.currentOwnerHashOrNull()
 
     /**
      * Every turn job this engine owns, registered BEFORE the
@@ -660,6 +683,28 @@ class AgentEngine(
             ?.getLong(exfilPrefix + "private_at_ms", 0L) ?: 0L
         val persistedOutboundAt = exfilPrefs
             ?.getLong(exfilPrefix + "outbound_at_ms", 0L) ?: 0L
+        // Fixed windows (parity chat H2): timestamps are window
+        // STARTS, never refreshed by persisting. The old code
+        // rewrote both to now on every counted call / private
+        // read, so the 24h budget and 7d private seed never
+        // expired for an active chat. Future-dated stamps are
+        // treated as expired, not as fresh forever.
+        var privateAtMs = if (persistedPrivateAt in 1..exfilNow &&
+            exfilNow - persistedPrivateAt <= MAX_PRIVATE_SEED_AGE_MS
+        ) {
+            persistedPrivateAt
+        } else {
+            0L
+        }
+        var outboundWindowStartMs =
+            if (persistedOutboundAt in 1..exfilNow &&
+                exfilNow - persistedOutboundAt <=
+                OUTBOUND_BUDGET_WINDOW_MS
+            ) {
+                persistedOutboundAt
+            } else {
+                0L
+            }
         val privateDataRead = AtomicBoolean(
             request.history.any { message ->
                 message.toolCalls.any {
@@ -667,36 +712,64 @@ class AgentEngine(
                         (!it.resultJson.isNullOrBlank() ||
                             it.status == ToolCallStatus.SUCCEEDED)
                 }
-            } || (persistedPrivateAt > 0L &&
-                exfilNow - persistedPrivateAt <=
-                MAX_PRIVATE_SEED_AGE_MS),
+            } || privateAtMs > 0L,
         )
         val outboundChars = AtomicInteger(
-            if (persistedOutboundAt > 0L &&
-                exfilNow - persistedOutboundAt <=
-                OUTBOUND_BUDGET_WINDOW_MS
-            ) {
-                exfilPrefs?.getInt(exfilPrefix + "chars", 0) ?: 0
+            if (outboundWindowStartMs > 0L) {
+                (exfilPrefs?.getInt(exfilPrefix + "chars", 0) ?: 0)
+                    .coerceAtLeast(0)
             } else {
                 0
             },
         )
-        fun persistExfilState() {
+        var lastPersistedOutboundChars = outboundChars.get()
+        fun persistExfilState(privateReadJustHappened: Boolean) {
             val prefs = exfilPrefs ?: return
             runCatching {
-                val editor = prefs.edit()
-                if (privateDataRead.get()) {
-                    editor.putLong(
-                        exfilPrefix + "private_at_ms",
-                        System.currentTimeMillis(),
-                    )
+                val now = System.currentTimeMillis()
+                // Only an actual private read stamps the seed;
+                // outbound persists preserve the original stamp.
+                if (privateReadJustHappened) privateAtMs = now
+                var chars = outboundChars.get()
+                when {
+                    // Approval reset the total: new fixed window
+                    // starts with the approved call.
+                    chars < lastPersistedOutboundChars ->
+                        outboundWindowStartMs = now
+                    // Window expired mid-turn: restart it with
+                    // only the current call counted.
+                    outboundWindowStartMs > 0L &&
+                        now - outboundWindowStartMs >
+                        OUTBOUND_BUDGET_WINDOW_MS -> {
+                        chars = (chars - lastPersistedOutboundChars)
+                            .coerceAtLeast(0)
+                        outboundChars.set(chars)
+                        outboundWindowStartMs = now
+                    }
+                    // First counted outbound opens the window;
+                    // later persists never move its start.
+                    chars > 0 && outboundWindowStartMs == 0L ->
+                        outboundWindowStartMs = now
                 }
-                editor.putInt(exfilPrefix + "chars", outboundChars.get())
-                editor.putLong(
-                    exfilPrefix + "outbound_at_ms",
-                    System.currentTimeMillis(),
-                )
+                val editor = prefs.edit()
+                if (privateAtMs > 0L) {
+                    editor.putLong(
+                        exfilPrefix + "private_at_ms", privateAtMs,
+                    )
+                } else {
+                    editor.remove(exfilPrefix + "private_at_ms")
+                }
+                editor.putInt(exfilPrefix + "chars", chars)
+                if (outboundWindowStartMs > 0L) {
+                    editor.putLong(
+                        exfilPrefix + "outbound_at_ms",
+                        outboundWindowStartMs,
+                    )
+                } else {
+                    editor.remove(exfilPrefix + "outbound_at_ms")
+                }
                 editor.apply()
+                lastPersistedOutboundChars = chars
             }
         }
         // Pre-authorised edit budget for this turn (pass-5 M4):
@@ -938,6 +1011,9 @@ class AgentEngine(
             // neither counts nor resets.
             var consecutiveToolFailures = 0
             var escalationNoted = false
+            // Net H2: true once 3-failure escalation (debugging)
+            // returns a cheap execution loop to the coding chain.
+            var escalatedToCoding = false
             var pendingEscalationNote: String? = null
 
             // Mode gates the toolset (audit C2) and handler presence
@@ -1072,7 +1148,16 @@ class AgentEngine(
                     customInstruction = config.customInstruction,
                     memoryContext = request.memoryContext
                         ?: runCatching {
-                            workspaceStore?.memoryContext(request.sessionId)
+                            // Parity chat H1: owner-gate the notes.
+                            // Signed out passes "" (unowned only);
+                            // null would mean readable-by-anyone in
+                            // the workspace gate.
+                            val owner = request.ownerUidHash
+                                ?: resolveOwnerHash() ?: ""
+                            workspaceStore?.memoryContext(
+                                request.sessionId,
+                                ownerUidHash = owner,
+                            )
                         }.getOrNull().orEmpty(),
                     buildTurn = buildTurn,
                 ) + skillInjection
@@ -1185,7 +1270,12 @@ class AgentEngine(
 
                 val routed = try {
                     router.chat(
-                    task = effectiveTaskClass,
+                    // Net H2: CODING round 1 is the plan step
+                    // (Hydrogen); later execution rounds run CHEAP
+                    // (site EXECUTION_MODEL_CHAIN) unless escalated.
+                    task = Providers.loopTaskClass(
+                        effectiveTaskClass, round, escalatedToCoding,
+                    ),
                     messages = wire.toList(),
                     tools = tools,
                     maxTokens = config.maxTokens,
@@ -1663,10 +1753,12 @@ class AgentEngine(
                         // approach instead of repeating itself. The
                         // note is deferred until after the batch so
                         // it never splits tool-call/tool-result
-                        // pairing. Already-Hydrogen turns (CODING /
-                        // PLANNING) and free-lane turns get the note
-                        // only — claiming a Hydrogen switch that
-                        // cannot happen would be dishonest.
+                        // pairing. PLANNING turns (already Hydrogen
+                        // every round) and free-lane turns get the
+                        // note only — claiming a Hydrogen switch
+                        // that cannot happen would be dishonest. A
+                        // CODING turn's execution rounds run CHEAP
+                        // (net H2), so it escalates like CHEAP/CHAT.
                         when (record.toolCall.status) {
                             ToolCallStatus.SUCCEEDED ->
                                 consecutiveToolFailures = 0
@@ -1680,10 +1772,13 @@ class AgentEngine(
                             escalationNoted = true
                             val escalateTier = !casualDirect &&
                                 !config.preferFree &&
+                                !escalatedToCoding &&
                                 effectiveTaskClass in setOf(
                                     TaskClass.CHEAP, TaskClass.CHAT,
+                                    TaskClass.CODING,
                                 )
                             if (escalateTier) {
+                                escalatedToCoding = true
                                 effectiveTaskClass = TaskClass.CODING
                                 effectiveExplicitModel = null
                                 emit(
@@ -2134,7 +2229,9 @@ class AgentEngine(
         turnStartedAtMs: Long = System.currentTimeMillis(),
         outboundChars: AtomicInteger = AtomicInteger(0),
         outboundDeclined: AtomicBoolean = AtomicBoolean(false),
-        onExfilStateChanged: () -> Unit = {},
+        // True = a private read just happened (stamps the seed);
+        // false = counted outbound (fixed window, H2).
+        onExfilStateChanged: (Boolean) -> Unit = {},
         preAuthorizedEditsUsed: AtomicInteger = AtomicInteger(0),
         preAuthorizedCharsUsed: AtomicInteger = AtomicInteger(0),
         frontendGate: FrontendDesignGate? = null,
@@ -2292,11 +2389,15 @@ class AgentEngine(
                 preAuthorizedEditsUsed.incrementAndGet()
                 preAuthorizedCharsUsed.addAndGet(preAuthPayloadChars)
             }
-            // Cumulative exfiltration state (pass-5 H3).
+            // Cumulative exfiltration state (pass-5 H3). Only
+            // chars beyond the free allowance count against the
+            // budget (parity chat H2).
             val outbound = ToolDefs.outboundChars(call.name, args)
+            val budgetCharsBefore =
+                ToolDefs.exfilBudgetCharsBefore(outboundChars.get())
             val exfilGated = privateDataRead.get() &&
                 ToolDefs.isExfilRisk(
-                    call.name, args, outboundChars.get(),
+                    call.name, args, budgetCharsBefore,
                 )
             if (exfilGated && outboundDeclined.get()) {
                 // No fresh card for varied chunks after a decline.
@@ -2314,7 +2415,7 @@ class AgentEngine(
             if (!preAuthorized && ToolDefs.requiresConfirmation(
                     call.name, args, writeTargetExists,
                     privateDataRead = privateDataRead.get(),
-                    outboundCharsBefore = outboundChars.get(),
+                    outboundCharsBefore = budgetCharsBefore,
                 ) || (!preAuthorized && sensitiveTarget &&
                     call.name == ToolDefs.WRITE_FILE)
             ) {
@@ -2369,13 +2470,11 @@ class AgentEngine(
                     ) {
                         outboundDeclined.set(true)
                     }
-                    // A declined/unavailable outbound attempt
-                    // still counts toward the cumulative budget,
-                    // so varied chunks stay gated (pass-5 H3).
-                    if (privateDataRead.get() && outbound > 0) {
-                        outboundChars.addAndGet(outbound)
-                        onExfilStateChanged()
-                    }
+                    // Parity chat H2: a declined/unavailable
+                    // attempt is NOT charged to the persisted
+                    // budget — refusing once must not make future
+                    // legitimate fetches gate sooner. (This turn
+                    // still denies further gated outbound above.)
                     throw ProjectFileException(
                         when (outcome) {
                             ConfirmationOutcome.DECLINED ->
@@ -2433,7 +2532,7 @@ class AgentEngine(
                     outboundDeclined.set(false)
                 }
                 outboundChars.addAndGet(outbound)
-                onExfilStateChanged()
+                onExfilStateChanged(false)
             }
 
             // Tool deadline capped at remaining turn time (M2):
@@ -2556,7 +2655,7 @@ class AgentEngine(
             call.name in ToolDefs.PRIVATE_READ_TOOLS
         ) {
             privateDataRead.set(true)
-            onExfilStateChanged()
+            onExfilStateChanged(true)
         }
         emit(
             AgentEvent(

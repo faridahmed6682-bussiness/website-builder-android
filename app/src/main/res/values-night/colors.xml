@@ -8,7 +8,7 @@
     <!-- Brand: indigo primary, teal secondary, emerald tertiary (live/ok) -->
     <color name="primary">#A5B4FC</color>
     <color name="on_primary">#1E1B4B</color>
-    <color name="primary_container">#3730A3</color>
+    <color name="primary_container">#4338CA</color>
     <color name="on_primary_container">#E0E7FF</color>
     <color name="primary_fixed">#E0E7FF</color>
     <color name="primary_fixed_dim">#C7D2FE</color>
@@ -86,6 +86,45 @@
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
     <color name="transparent">#00000000</color>
+
+    <!-- Button types: one distinct colour family per type, wired in
+         values/themes.xml (Widget.WebsiteBuilder.Button.*) and the
+         state selectors in res/color/. Aliases point at the palette
+         token above so light/dark can never drift apart; only
+         pressed/stroke/ripple shades are literal per mode.
+         Primary (Send/Save/New chat): indigo filled.
+         Tonal (Reload/Refresh/Mute): teal container.
+         Mode chip: neutral grey pill, indigo when selected
+           (selected pair = primary_container/on_primary_container,
+           which MainActivity/PreviewFragment paint directly).
+         Icon (+/mic): surface fill, outline stroke, indigo glyph.
+         Danger (End/Delete/Stop): rose filled; DangerTonal = rose
+           container. Every text pair >= 4.5:1, every stroke >= 3:1
+           against the surface it sits on, in both modes. -->
+    <color name="btn_primary_bg">@color/primary</color>
+    <color name="btn_primary_text">@color/on_primary</color>
+    <color name="btn_tonal_bg">@color/secondary_container</color>
+    <color name="btn_tonal_text">@color/on_secondary_container</color>
+    <color name="btn_chip_bg">@color/surface_container</color>
+    <color name="btn_chip_text">@color/text_secondary</color>
+    <color name="btn_chip_selected_bg">@color/primary_container</color>
+    <color name="btn_chip_selected_text">@color/on_primary_container</color>
+    <color name="btn_chip_stroke">@color/outline</color>
+    <color name="btn_chip_selected_stroke">@color/primary</color>
+    <color name="btn_icon_bg">@color/surface</color>
+    <color name="btn_icon_tint">@color/primary</color>
+    <color name="btn_icon_stroke">@color/outline</color>
+    <color name="btn_danger_bg">@color/error</color>
+    <color name="btn_danger_text">@color/on_error</color>
+    <color name="btn_danger_tonal_bg">@color/error_container</color>
+    <color name="btn_danger_tonal_text">@color/on_error_container</color>
+    <color name="btn_disabled_bg">@color/surface_container_highest</color>
+    <color name="btn_disabled_text">@color/text_secondary</color>
+    <color name="btn_primary_pressed">#C7D2FE</color>
+    <color name="btn_tonal_stroke">#3D9990</color>
+    <color name="btn_danger_pressed">#FDA4AF</color>
+    <color name="btn_primary_ripple">#3D1E1B4B</color>
+    <color name="btn_danger_ripple">#3D4C0519</color>
     <!-- Launcher icon: identical in both modes (icon must not flip at night) -->
     <color name="ic_launcher_background">#0B1120</color>
     <color name="ic_launcher_foreground">#E0E7FF</color>

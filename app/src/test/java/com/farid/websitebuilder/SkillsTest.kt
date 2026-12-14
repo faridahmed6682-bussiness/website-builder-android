@@ -22,8 +22,9 @@ import org.junit.Test
  * Parity fix H: bundled skills — frontmatter parsing, trigger
  * matching/injection, the mandatory frontend-design gate, the
  * read_skill/list_skills executor, and ToolDefs gating. The real
- * assets are parsed too, so a malformed SKILL.md fails here, not
- * on the user's phone.
+ * catalog + every bundled asset are parsed too (5 core + 629
+ * website skills), so a malformed SKILL.md fails here, not on
+ * the user's phone.
  */
 class SkillsTest {
 
@@ -36,9 +37,40 @@ class SkillsTest {
         "---\nname: $name\ndescription: $description\n" +
             "triggers: $triggers\n---\n\n$body\n"
 
+    private val extraIds = listOf("pandas", "pocock-tdd", "react-19")
+
+    private val openedPaths = mutableListOf<String>()
+
+    private fun catalogText(): String = buildString {
+        append("# test catalog\n")
+        for (id in SkillCatalog.CORE_IDS + extraIds) {
+            append(id).append('\t')
+                .append(
+                    if (id == "react-19") {
+                        "React UI library.\t"
+                    } else {
+                        "Does $id things.\t"
+                    },
+                )
+                .append("alpha, ").append(id.replace('-', ' '))
+                .append('\n')
+        }
+    }
+
     private fun store(): SkillStore = SkillStore { path ->
-        val id = path.removePrefix("skills/").removeSuffix("/SKILL.md")
-        if (id in SkillCatalog.BUNDLED_IDS) skillMd(id) else null
+        openedPaths += path
+        when {
+            path == SkillCatalog.CATALOG_PATH -> catalogText()
+            else -> {
+                val id = path.removePrefix("skills/")
+                    .removeSuffix("/SKILL.md")
+                if (id in SkillCatalog.CORE_IDS + extraIds) {
+                    skillMd(id)
+                } else {
+                    null
+                }
+            }
+        }
     }
 
     private fun metas(): List<SkillMeta> = listOf(
@@ -80,20 +112,113 @@ class SkillsTest {
     @Test
     fun bundledAssetsAllParseWithTriggers() {
         val assetsDir = findAssetsDir()
-        for (id in SkillCatalog.BUNDLED_IDS) {
-            val file = File(assetsDir, "skills/$id/SKILL.md")
+        val catalogFile = File(assetsDir, SkillCatalog.CATALOG_PATH)
+        assertTrue("missing catalog $catalogFile", catalogFile.isFile)
+        val metas = SkillCatalog.parseCatalog(catalogFile.readText())
+        // 5 core first, then the 629 website skills, ids unique.
+        assertEquals(634, metas.size)
+        assertEquals(
+            SkillCatalog.CORE_IDS,
+            metas.take(SkillCatalog.CORE_IDS.size).map { it.id },
+        )
+        assertEquals(metas.size, metas.map { it.id }.toSet().size)
+        // Every catalog id has exactly one flattened asset dir.
+        val dirs = File(assetsDir, "skills").listFiles()
+            ?.filter { it.isDirectory }?.map { it.name }?.toSet()
+        assertEquals(metas.map { it.id }.toSet(), dirs)
+        for (meta in metas) {
+            val file = File(assetsDir, meta.assetPath)
             assertTrue("missing asset $file", file.isFile)
-            val skill = SkillCatalog.parse(id, file.readText())
-            assertNotNull("unparseable asset $id", skill)
+            val text = file.readText()
+            assertFalse(
+                "Nexus wording left in ${meta.id}",
+                text.contains("Nexus"),
+            )
+            val skill = SkillCatalog.parse(meta.id, text)
+            assertNotNull("unparseable asset ${meta.id}", skill)
+            assertEquals(meta.description, skill!!.meta.description)
+            assertEquals(meta.triggers, skill.meta.triggers)
             assertTrue(
-                "no triggers in $id",
-                skill!!.meta.triggers.isNotEmpty(),
+                "no triggers in ${meta.id}",
+                skill.meta.triggers.isNotEmpty(),
             )
             assertTrue(
-                "body too thin in $id",
-                skill.body.length > 500,
+                "empty body in ${meta.id}",
+                skill.body.isNotBlank(),
             )
+            if (meta.id in SkillCatalog.CORE_IDS) {
+                assertTrue(
+                    "core body too thin in ${meta.id}",
+                    skill.body.length > 500,
+                )
+            }
         }
+    }
+
+    @Test
+    fun realCatalogTriggerMatchKeepsCoreFirst() {
+        val assetsDir = findAssetsDir()
+        val metas = SkillCatalog.parseCatalog(
+            File(assetsDir, SkillCatalog.CATALOG_PATH).readText(),
+        )
+        val design = SkillTriggers.match(
+            "design a landing page for my website", metas,
+        )
+        assertEquals("frontend-design", design.first().id)
+        val pandas = SkillTriggers.match("use pandas please", metas)
+        assertEquals(listOf("pandas"), pandas.map { it.id })
+        assertTrue(
+            SkillTriggers.match("hello there", metas).isEmpty(),
+        )
+        // Any bundled skill is readable by its catalog id, and a
+        // unique bare suffix resolves to the prefixed id.
+        assertEquals(
+            "pocock-tdd",
+            SkillCatalog.resolveId("tdd", metas),
+        )
+        assertEquals(
+            "code-review",
+            SkillCatalog.resolveId("code-review", metas),
+        )
+        assertNull(SkillCatalog.resolveId("../catalog", metas))
+        assertNull(SkillCatalog.resolveId("no-such-skill", metas))
+    }
+
+    @Test
+    fun parseCatalogDropsMalformedAndDuplicateRows() {
+        val metas = SkillCatalog.parseCatalog(
+            "# comment\n" +
+                "good-one\tGood.\talpha, beta phrase\n" +
+                "good-one\tDuplicate.\talpha\n" +
+                "Bad Id\tNope.\talpha\n" +
+                "missing-cols\tOnly two\n" +
+                "blank-desc\t\talpha\n" +
+                "\n",
+        )
+        assertEquals(listOf("good-one"), metas.map { it.id })
+        assertEquals(
+            listOf("alpha", "beta phrase"), metas[0].triggers,
+        )
+    }
+
+    @Test
+    fun searchRanksIdOverDescriptionAndRequiresAllTokens() {
+        val metas = listOf(
+            SkillMeta("react-19", "UI library.", listOf("react")),
+            SkillMeta("other", "Mentions react here.", listOf("x")),
+            SkillMeta("react-native", "Mobile.", listOf("react")),
+        )
+        assertEquals(
+            listOf("react-19", "react-native", "other"),
+            SkillCatalog.search(metas, "react", 25).map { it.id },
+        )
+        assertEquals(
+            listOf("react-native"),
+            SkillCatalog.search(metas, "react mobile", 25)
+                .map { it.id },
+        )
+        assertTrue(SkillCatalog.search(metas, "  ", 25).isEmpty())
+        assertTrue(SkillCatalog.search(metas, "zzz", 25).isEmpty())
     }
 
     private fun findAssetsDir(): File {
@@ -166,19 +291,49 @@ class SkillsTest {
     fun storeListsReadsAndRejectsUnknown() {
         val store = store()
         assertEquals(
-            SkillCatalog.BUNDLED_IDS,
+            SkillCatalog.CORE_IDS + extraIds,
             store.list().map { it.id },
         )
-        assertTrue(store.listText().contains("frontend-design"))
+        // Listing reads the catalog only — no skill bodies.
+        assertEquals(
+            listOf(SkillCatalog.CATALOG_PATH), openedPaths,
+        )
+        // No query: core skills + search hint, never the full dump.
+        val listed = store.listText()
+        assertTrue(listed.contains("frontend-design"))
+        assertTrue(listed.contains("8 bundled skills"))
+        assertTrue(listed.contains("query"))
+        assertFalse(listed.contains("react-19"))
+        assertTrue(
+            listed.lines().size <= SkillStore.MAX_LISTED + 2,
+        )
+        // Query: ranked matches only, capped.
+        val searched = store.listText("react")
+        assertTrue(searched.contains("react-19"))
+        assertFalse(searched.contains("pandas"))
+        assertTrue(
+            store.listText("zzzz").contains("No bundled skill"),
+        )
         assertTrue(
             store.readText(" Frontend_Design ")
                 .contains("# Skill: frontend-design"),
         )
+        // Unique bare suffix resolves; reading opens one body.
+        openedPaths.clear()
+        assertTrue(
+            store.readText("tdd").contains("# Skill: pocock-tdd"),
+        )
+        assertEquals(
+            listOf("skills/pocock-tdd/SKILL.md"), openedPaths,
+        )
         try {
-            store.readText("nope")
+            store.readText("pocock-nope")
             fail("unknown skill must throw")
         } catch (e: IllegalArgumentException) {
-            assertTrue(e.message!!.contains("frontend-design"))
+            // Close matches + search hint, not every bundled id.
+            assertTrue(e.message!!.contains("pocock-tdd"))
+            assertTrue(e.message!!.contains("list_skills"))
+            assertFalse(e.message!!.contains("accessibility"))
         }
         try {
             store.readText("  ")
@@ -189,6 +344,22 @@ class SkillsTest {
     }
 
     @Test
+    fun storeFallsBackToCoreWhenCatalogMissing() {
+        val store = SkillStore { path ->
+            val id = path.removePrefix("skills/")
+                .removeSuffix("/SKILL.md")
+            if (id in SkillCatalog.CORE_IDS) skillMd(id) else null
+        }
+        assertEquals(
+            SkillCatalog.CORE_IDS,
+            store.list().map { it.id },
+        )
+        assertTrue(
+            store.readText("testing").contains("# Skill: testing"),
+        )
+    }
+
+    @Test
     fun skillToolsExecutorDispatchesBothTools() {
         val store = store()
         val listed = SkillTools.execute(
@@ -196,6 +367,12 @@ class SkillsTest {
             Json.parse("{}").asObject()!!,
         )
         assertTrue(listed.contains("accessibility"))
+        val searched = SkillTools.execute(
+            store, ToolDefs.LIST_SKILLS,
+            Json.parse("{\"query\":\"pandas\"}").asObject()!!,
+        )
+        assertTrue(searched.contains("- pandas:"))
+        assertFalse(searched.contains("- react-19:"))
         val read = SkillTools.execute(
             store, ToolDefs.READ_SKILL,
             Json.parse("""{"name":"testing"}""").asObject()!!,
@@ -311,7 +488,7 @@ class SkillsTest {
         )
         assertEquals(setOf("name"), ToolDefs.ARG_KEYS[ToolDefs.READ_SKILL])
         assertEquals(
-            emptySet<String>(),
+            setOf("query"),
             ToolDefs.ARG_KEYS[ToolDefs.LIST_SKILLS],
         )
     }

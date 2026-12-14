@@ -1233,10 +1233,30 @@ fun isValidGitHubVerificationUri(uri: String?): Boolean {
  */
 private const val SECRET_ASSIGNMENT_KEY: String =
     """(?:[a-z0-9]+[_-])+(?:token|key|secret|password|passwd|""" +
-        """credentials?)|secret[_-]?access[_-]?key|api[_-]?key|""" +
+        """credentials?|cookie)|secret[_-]?access[_-]?key|api[_-]?key|""" +
+        // Bare token/cookie are too generic alone (`token = …`
+        // fixtures), but with a delimited suffix they are the
+        // same family as H2's camel forms (`token_value`,
+        // `cookie_hash`); `session_cookie` rides the prefixed
+        // alternative above.
+        """(?:token|cookie)(?:[_-](?:value|text|hash|json|pem|""" +
+        """bytes|hex|id))+|""" +
         """password(?:[_-]?hash)?|passwd|credentials?|pwd|pass|""" +
-        """secret|(?-i:[a-z][a-z0-9]*(?:Token|Key|Secret|Password|""" +
-        """Passwd|Credential))"""
+        """secret|""" +
+        // Parity-wave H2: camelCase stems with an optional camel
+        // suffix (`apiKeyValue`, `refreshTokenValue`,
+        // `masterPasswordHash`, `privateKeyPem`, `accessKeyId`,
+        // `sessionCookie`), and bare stems with a camel suffix
+        // (`tokenValue`, `passwordText`, `credentialsJson`).
+        // Case-sensitive ((?-i:…)) so `monkey`/`tokenizer`/
+        // `secretary` never match: the stem/suffix capitals must
+        // really be there.
+        """(?-i:[a-z][a-z0-9]*(?:Token|Key|Secret|Password|""" +
+        """Passwd|Credential|Cookie)""" +
+        """(?:Value|Text|Hash|Json|Pem|Bytes|Hex|Id|Cookie)*)|""" +
+        """(?-i:(?:token|secret|password|passwd|credentials?|""" +
+        """cookie)(?:Value|Text|Hash|Json|Pem|Bytes|Hex|Id|""" +
+        """Cookie)+)"""
 
 /** Token shapes that must never be posted to GitHub or echoed to the model. */
 private val SECRET_PATTERNS: List<Regex> = listOf(
@@ -1344,9 +1364,20 @@ private val PRIVATE_KEY_JSON_PATTERN: Regex = Regex(
 // key suffix (`password_hash`, `token_value`). The lookbehind
 // keeps bare `pass`/`pwd` from matching inside longer words.
 private const val ASSIGNMENT_KEY_AND_SEP: String =
-    """(?<![A-Za-z0-9_])($SECRET_ASSIGNMENT_KEY""" +
+    // Parity-wave H2: the key alternation is wrapped in a
+    // non-capturing group BEFORE the delimited suffix — unwrapped,
+    // alternation precedence bound `(?:[_-][a-z0-9]+)*` to the
+    // last alternative only, so `api_key_value`, `secret_key_value`
+    // and `user_password_hash` bypassed the fence entirely.
+    // The optional YAML tag (`api_key: !!str RealSecret…`,
+    // `password: !mytag …`) sits between separator and value;
+    // without it the tag itself was captured as the (short,
+    // non-secret) value and the real value was never judged.
+    """(?<![A-Za-z0-9_])((?:$SECRET_ASSIGNMENT_KEY)""" +
         """(?:[_-][a-z0-9]+)*)["']?\s*\]?\s*""" +
-        """(?::\s*[A-Za-z_][A-Za-z0-9_<>\[\].?]*\s*)?[:=]\s*"""
+        """(?::\s*[A-Za-z_][A-Za-z0-9_<>\[\].?]*\s*)?[:=]\s*""" +
+        """(?:!(?:![A-Za-z][A-Za-z0-9_-]*|<[^>\s]+>""" +
+        """|[A-Za-z][A-Za-z0-9_-]*)\s+)?"""
 private val QUOTED_ASSIGNMENT_PATTERN: Regex = Regex(
     """(?i)$ASSIGNMENT_KEY_AND_SEP['"`]([^'"`]+)['"`]""",
 )
@@ -1365,8 +1396,12 @@ private val CONCAT_ASSIGNMENT_PATTERN: Regex = Regex(
 )
 /** YAML block scalar: `password: |` + indented value (pass-5 H1). */
 private val BLOCK_SCALAR_ASSIGNMENT_PATTERN: Regex = Regex(
-    """(?im)(?<![A-Za-z0-9_])($SECRET_ASSIGNMENT_KEY""" +
-        """(?:[_-][a-z0-9]+)*)["']?\s*:\s*[|>][+-]?\s*\r?\n""" +
+    // H2: same alternation wrap as ASSIGNMENT_KEY_AND_SEP, plus
+    // an optional YAML tag before the block scalar (`key: !!str |`).
+    """(?im)(?<![A-Za-z0-9_])((?:$SECRET_ASSIGNMENT_KEY)""" +
+        """(?:[_-][a-z0-9]+)*)["']?\s*:\s*""" +
+        """(?:!(?:![A-Za-z][A-Za-z0-9_-]*|<[^>\s]+>""" +
+        """|[A-Za-z][A-Za-z0-9_-]*)\s+)?[|>][+-]?\s*\r?\n""" +
         """[ \t]+(\S[^\r\n]*)""",
 )
 private val DEFINE_ASSIGNMENT_PATTERN: Regex = Regex(

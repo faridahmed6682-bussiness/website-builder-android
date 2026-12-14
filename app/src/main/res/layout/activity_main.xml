@@ -25,16 +25,16 @@
             android:paddingStart="6dp"
             android:paddingEnd="12dp">
 
-            <Button
+            <ImageButton
                 android:id="@+id/btnMenu"
                 android:layout_width="48dp"
                 android:layout_height="48dp"
                 android:background="?android:attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@string/menu"
-                android:minWidth="0dp"
-                android:text="☰"
-                android:textColor="@color/text_primary"
-                android:textSize="20sp" />
+                android:padding="12dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_menu"
+                app:tint="@color/text_primary" />
 
             <!-- Assistant avatar: tap opens the WorkingPanel; long-press changes
                  the picture directly (also changeable from the panel badge).
@@ -73,16 +73,16 @@
                  the call and opens ui/CallPanel; during a call, tap reopens
                  the call screen. contentDescription becomes call_open_panel
                  during a call (CallPanel). -->
-            <Button
+            <ImageButton
                 android:id="@+id/btnCallTop"
                 android:layout_width="48dp"
                 android:layout_height="48dp"
                 android:background="?android:attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@string/call_start"
-                android:minWidth="0dp"
-                android:text="📞"
-                android:textColor="@color/text_primary"
-                android:textSize="18sp" />
+                android:padding="12dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_call"
+                app:tint="@color/primary" />
         </LinearLayout>
 
         <!-- Live-call panel: hidden by default, takes no screen space. The view
@@ -370,8 +370,7 @@
                 android:layout_height="48dp"
                 android:contentDescription="@string/attach_file"
                 android:minWidth="0dp"
-                android:text="＋"
-                android:textSize="20sp" />
+                app:icon="@drawable/ic_add" />
 
             <Button
                 android:id="@+id/btnMic"
@@ -381,8 +380,7 @@
                 android:layout_marginStart="4dp"
                 android:contentDescription="@string/voice_input"
                 android:minWidth="0dp"
-                android:text="🎤"
-                android:textSize="18sp" />
+                app:icon="@drawable/ic_mic" />
 
             <EditText
                 android:id="@+id/etComposer"
@@ -390,15 +388,15 @@
                 android:layout_height="wrap_content"
                 android:layout_marginStart="8dp"
                 android:layout_weight="1"
-                android:background="@color/surface_container_low"
+                android:background="@drawable/bg_composer_input"
                 android:gravity="center_vertical"
                 android:hint="@string/composer_hint"
                 android:inputType="textMultiLine|textCapSentences"
                 android:lineSpacingExtra="4sp"
                 android:maxLines="5"
                 android:minHeight="48dp"
-                android:paddingStart="12dp"
-                android:paddingEnd="12dp"
+                android:paddingStart="16dp"
+                android:paddingEnd="16dp"
                 android:paddingTop="10dp"
                 android:paddingBottom="10dp"
                 android:textColor="@color/text_primary"

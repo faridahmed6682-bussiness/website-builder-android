@@ -631,7 +631,12 @@ class ChatSync(
             return emptyList()
         }
         if (workspaces.workspaceExists(chatId)) {
-            val notes = workspaces.memoryNotes(chatId, currentOwnerHash())
+            // Parity chat H1: signed out passes "" (unowned only),
+            // never null — null means "readable by anyone" in the
+            // workspace gate and leaked owned notes signed out.
+            val notes = workspaces.memoryNotes(
+                chatId, currentOwnerHash() ?: "",
+            )
             if (notes.isNotEmpty()) {
                 return notes.map {
                     ChatMemoryNote(
@@ -2267,6 +2272,18 @@ class ChatSync(
 
         private fun currentFirebaseUid(): String? =
             runCatching { FirebaseAuth.getInstance().currentUser?.uid }.getOrNull()
+
+        /**
+         * Owner hash of the signed-in account without constructing
+         * the stores (parity UI H2 / chat H1): SpaceStore key
+         * scoping and the engine memory gate resolve this per
+         * call, where a full ChatSync (SessionStore init sweep)
+         * would be main-thread IO. Null = signed out.
+         */
+        fun currentOwnerHashOrNull(): String? =
+            currentFirebaseUid()?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { uidHash(it) }
     }
 }
 

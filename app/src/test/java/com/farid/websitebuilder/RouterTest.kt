@@ -13,6 +13,7 @@ import com.farid.websitebuilder.net.KeySource
 import com.farid.websitebuilder.net.ModelRef
 import com.farid.websitebuilder.net.NoProviderAvailableException
 import com.farid.websitebuilder.net.Http
+import com.farid.websitebuilder.net.LocalKeyRefusalException
 import com.farid.websitebuilder.net.OpenAiCompatClient
 import com.farid.websitebuilder.net.PartialStreamException
 import com.farid.websitebuilder.net.Providers
@@ -744,6 +745,43 @@ class RouterFallbackTest {
     }
 
     @Test
+    fun `local key refusal skips only that key, provider stays`() {
+        // Net H1: the pool refused key 1 locally (parked between
+        // snapshot and send). That is not transport: the same
+        // provider's next key on the SAME model must serve, with
+        // no park and the reservation/attempt refunded.
+        val first = geminiKey(1, projectId = "proj-a")
+        val second = geminiKey(2, projectId = "proj-a")
+        val harness = Harness(
+            mapOf(Providers.GEMINI.id to listOf(first, second)),
+        )
+        harness.transport.enqueueFailure(
+            LocalKeyRefusalException("parked or over budget"),
+        )
+        harness.transport.enqueue(200, sseReply("second key served"))
+
+        val result = harness.chat()
+
+        assertEquals(Providers.GEMINI.id, result.providerId)
+        assertEquals("gemini-3.5-flash-lite", result.model)
+        assertEquals(second.id, result.keyId)
+        // The refused send made no provider call: not counted.
+        assertEquals(1, result.attempts)
+        assertEquals(2, harness.transport.requests.size)
+        assertTrue(
+            harness.transport.requests.all {
+                it.body.contains("gemini-3.5-flash-lite")
+            },
+        )
+        // No park/disable for the refused key; budget spent once
+        // (the served key), not twice.
+        assertFalse(harness.cooldowns.isParked(first.id, NOW))
+        assertFalse(harness.cooldowns.entry(first.id).disabled)
+        assertEquals(0, harness.cooldowns.entry(first.id).usesToday)
+        assertEquals(1, harness.cooldowns.entry("budget:gemini:proj-a").usesToday)
+    }
+
+    @Test
     fun `all keys failing on a model exhausts without touching keyless lanes`() {
         val harness = Harness(
             mapOf(Providers.GEMINI.id to listOf(geminiKey(1), geminiKey(2))),
@@ -1307,7 +1345,7 @@ class RouterKeylessTest {
     @Test
     fun `keyless auth and server failures park the lane, not a key`() {
         // Tool turns isolate Kilo, the only native-tool keyless lane.
-        val tools = listOf(ToolDef("write_file", "write"))
+        val tools = listOf(ToolDef("browse_navigate", "browse"))
         val cases = listOf(
             401 to ("lane:kilo" to 15 * MINUTE),
             403 to ("lane:kilo" to 15 * MINUTE),
@@ -1350,7 +1388,7 @@ class RouterKeylessTest {
 
     @Test
     fun `keyless 429 park is clamped between five and sixty minutes`() {
-        val tools = listOf(ToolDef("write_file", "write"))
+        val tools = listOf(ToolDef("browse_navigate", "browse"))
 
         val tooShort = Harness()
         tooShort.transport.enqueue(
@@ -1770,7 +1808,7 @@ class RouterPass2Test {
             val harness = Harness()
             harness.transport.enqueue(200, sseReply("kilo anyway"))
             val result = harness.chat(
-                tools = listOf(ToolDef("write_file", "write")),
+                tools = listOf(ToolDef("browse_navigate", "browse")),
                 allowKeyless = true,
             )
             assertEquals(Providers.KILO.id, result.providerId)

@@ -119,12 +119,14 @@ fun createConnectorsView(
     }
     val scroll = ScrollView(context).apply { addView(list) }
 
-    // One-time explanation when a corrupted keyset wiped stored tokens
-    // (pass-2 M6) instead of silently showing everything disconnected.
+    // One-time explanation when saved connections could not be read
+    // (H3: the encrypted file is kept and recovery is retried, not
+    // deleted) instead of silently showing everything disconnected.
     if (ConnectorStore.consumeWipeNotice(context)) {
         Toast.makeText(
             context,
-            "Saved connections could not be read and were deleted — reconnect the services you need.",
+            "Saved connections could not be read right now — they are kept " +
+                "on this phone and may return; reconnect if they do not.",
             Toast.LENGTH_LONG,
         ).show()
     }

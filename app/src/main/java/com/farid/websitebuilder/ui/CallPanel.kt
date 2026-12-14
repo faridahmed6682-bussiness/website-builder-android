@@ -18,6 +18,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import android.widget.Button
+import android.widget.ImageButton
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -78,7 +79,7 @@ class CallPanel private constructor(
     private val audioManager: AudioManager? =
         activity.getSystemService(AudioManager::class.java)
 
-    private var headerButton: Button? = null
+    private var headerButton: ImageButton? = null
     private lateinit var overlay: LinearLayout
     private lateinit var ring: View
     private lateinit var avatarView: AvatarView
@@ -327,7 +328,7 @@ class CallPanel private constructor(
      * only entry point.
      */
     private fun installHeaderButton() {
-        activity.findViewById<Button>(R.id.btnCallTop)?.let { existing ->
+        activity.findViewById<ImageButton>(R.id.btnCallTop)?.let { existing ->
             existing.contentDescription =
                 activity.getString(R.string.call_start)
             existing.setOnClickListener {
@@ -338,11 +339,9 @@ class CallPanel private constructor(
         }
         val status = activity.findViewById<TextView>(R.id.tvStatus) ?: return
         val header = status.parent as? LinearLayout ?: return
-        val button = Button(activity).apply {
-            text = "📞"
-            textSize = 18f
-            minWidth = 0
-            minimumWidth = 0
+        val button = ImageButton(activity).apply {
+            setImageResource(R.drawable.ic_call)
+            setColorFilter(color(R.color.text_primary))
             setPadding(0, 0, 0, 0)
             background = activity.getDrawable(
                 android.R.drawable.list_selector_background,
@@ -636,7 +635,7 @@ class CallPanel private constructor(
             contentDescription = activity.getString(
                 if (state.inCall) R.string.call_open_panel else R.string.call_start
             )
-            setTextColor(
+            setColorFilter(
                 if (state.inCall) color(R.color.tertiary)
                 else color(R.color.text_primary)
             )

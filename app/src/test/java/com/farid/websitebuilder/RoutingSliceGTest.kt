@@ -42,12 +42,43 @@ class RoutingSliceGTest {
     }
 
     @Test
+    fun codingLoopRunsCheapAfterPlanRound() {
+        // Net H2: CODING round 1 is the plan step (Hydrogen chain);
+        // execution rounds run CHEAP; debugging escalation returns
+        // to CODING. PLANNING stays PLANNING every round.
+        assertEquals(
+            TaskClass.CODING, Providers.loopTaskClass(TaskClass.CODING, 1),
+        )
+        assertEquals(
+            TaskClass.CHEAP, Providers.loopTaskClass(TaskClass.CODING, 2),
+        )
+        assertEquals(
+            TaskClass.CHEAP, Providers.loopTaskClass(TaskClass.CODING, 9),
+        )
+        assertEquals(
+            TaskClass.CODING,
+            Providers.loopTaskClass(TaskClass.CODING, 9, escalated = true),
+        )
+        assertEquals(
+            TaskClass.PLANNING,
+            Providers.loopTaskClass(TaskClass.PLANNING, 5),
+        )
+        assertEquals(
+            TaskClass.CHAT, Providers.loopTaskClass(TaskClass.CHAT, 5),
+        )
+        // The execution chain really has no Hydrogen.
+        assertFalse(
+            Providers.chainFor(Providers.loopTaskClass(TaskClass.CODING, 2))
+                .any { it.model.contains("hydrogen") },
+        )
+    }
+
+    @Test
     fun freeLaneFallbackPreservedPerTask() {
-        // Coding/planning: Kilo only (sole native-tool keyless lane).
+        // Coding/planning: no keyless lane (Hydrogen own-key leads;
+        // the trains-on-prompts lane never sees private code).
         for (task in listOf(TaskClass.CODING, TaskClass.PLANNING)) {
-            val free = Providers.freeChain(task)
-            assertTrue(free.isNotEmpty())
-            assertTrue(free.all { it.providerId == Providers.KILO.id })
+            assertTrue(Providers.freeChain(task).isEmpty())
         }
         // Chat/cheap: all keyless lanes by priority.
         for (task in listOf(TaskClass.CHEAP, TaskClass.CHAT)) {

@@ -870,9 +870,11 @@ class App : Application() {
             sessions = sessionStore,
             sessionId = sessionId,
             config = AgentEngineConfig(
-                // Site routing: the cheap chain serves chat / the
-                // tool loop (general, spoken, search); Hydrogen is
-                // only for planning / coding / review. CODER mode
+                // Site routing: the cheap chain serves chat and
+                // the execution rounds of the tool loop; Hydrogen
+                // is only for the plan step (CODING round 1),
+                // planning / review, and debugging escalation
+                // (Providers.loopTaskClass, net H2). CODER mode
                 // picks the toolset, not the tier — the prompt
                 // decides, so "hi" in the default coder mode is
                 // casual chat (cheap), a build ask is CODING, and
