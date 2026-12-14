@@ -82,7 +82,7 @@ jobs:
           # and versionName stay v1.0.<run_number>.
           version_code=$((GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))
           version_name="1.0.$GITHUB_RUN_NUMBER"
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] || [ "$GITHUB_REF" != "refs/heads/main" ]; then
             mode=ephemeral
             echo "::notice title=Pull request::Ephemeral signing; this run builds and verifies only, nothing is published."
           else
@@ -195,6 +195,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
+          cache-read-only: true
       - name: Unit tests (${{ matrix.variant }} variant)
         env:
           GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
@@ -246,6 +247,7 @@ jobs:
           fi
           exit $code
       - name: Upload test logs on failure
+        continue-on-error: true
         if: failure()
         uses: actions/upload-artifact@v4
         with:
@@ -287,6 +289,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
+          cache-read-only: true
       - name: Lint release variant (non-blocking)
         continue-on-error: true
         env:
@@ -309,6 +312,7 @@ jobs:
           exit $code
 
       - name: Upload lint report
+        continue-on-error: true
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -753,6 +757,7 @@ jobs:
 
       # M1: overwrite on re-run attempts (see bundle above).
       - name: Upload build logs on failure
+        continue-on-error: true
         if: failure()
         uses: actions/upload-artifact@v4
         with:
@@ -770,6 +775,7 @@ jobs:
       # is uploaded by the lint job.) Runs after keystore
       # removal above.
       - name: Upload mapping and merged manifest
+        continue-on-error: true
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -1100,3 +1106,21 @@ jobs:
             fi
           done
           echo "::notice title=Publish::$RELEASE_TAG published (prerelease=$prerelease)."
+
+      - name: Failure summary (publish job)
+        if: failure()
+        run: |
+          {
+            echo "## ❌ FAILED: job publish (see step above for the failing step)"
+            echo ""
+            echo "Commit: $GITHUB_SHA · Run: $GITHUB_RUN_NUMBER · Tag: v1.0.$GITHUB_RUN_NUMBER"
+            for log in /tmp/gh-create.out /tmp/gh-release.err /tmp/gh-tag.err /tmp/gh-higher.err /tmp/publish-apksigner.txt dist/publish-meta.txt; do
+              if [ -f "$log" ]; then
+                echo ""
+                echo "### $log"
+                echo '```'
+                head -60 "$log" || true
+                echo '```'
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

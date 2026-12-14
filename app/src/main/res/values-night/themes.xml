@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Dark theme (night). Light twin: values/themes.xml. Text appearances
      are defined once in values/ and pick up night colours automatically. -->
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
 
-    <style name="Theme.WebsiteBuilder" parent="Theme.Material3.Dark.NoActionBar">
+    <style name="Theme.WebsiteBuilder" parent="Theme.Material3.Dark.NoActionBar" tools:ignore="NewApi">
         <item name="colorPrimary">@color/primary</item>
         <item name="colorOnPrimary">@color/on_primary</item>
         <item name="colorPrimaryContainer">@color/primary_container</item>
