@@ -255,7 +255,7 @@ object Wiring {
         private val evictionScope by lazy {
             CoroutineScope(SupervisorJob() + Dispatchers.IO)
         }
-        internal data class Identity(val id: String, val provider: KeyProvider)
+        data class Identity(val id: String, val provider: KeyProvider)
 
         private val identities = ConcurrentHashMap<String, Identity>()
         private val negatives = ConcurrentHashMap<String, Long>()
