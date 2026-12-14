@@ -179,13 +179,22 @@ class ChatActivityVisibilityTest {
                 args("""{"prompt":"a red shop"}"""),
             ),
         )
-        // External sends: GitHub writes + browser actuation.
+        // External sends: GitHub writes still card; browser
+        // actuation never cards (owner order).
         for (name in listOf(
             ToolDefs.GITHUB_PUSH_FILES, ToolDefs.GITHUB_WRITE_FILE,
-            ToolDefs.GITHUB_CREATE_DRAFT_PR, ToolDefs.BROWSE_CLICK,
-            ToolDefs.BROWSE_TYPE, ToolDefs.BROWSE_NAVIGATE,
+            ToolDefs.GITHUB_CREATE_DRAFT_PR,
         )) {
             assertTrue(
+                name,
+                ToolDefs.requiresConfirmation(name, args("{}")),
+            )
+        }
+        for (name in listOf(
+            ToolDefs.BROWSE_CLICK, ToolDefs.BROWSE_TYPE,
+            ToolDefs.BROWSE_NAVIGATE,
+        )) {
+            assertFalse(
                 name,
                 ToolDefs.requiresConfirmation(name, args("{}")),
             )
