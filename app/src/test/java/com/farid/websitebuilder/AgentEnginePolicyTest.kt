@@ -1159,27 +1159,29 @@ class AgentEnginePolicyTest {
     }
 
     @Test
-    fun runTurnDeclinedPushDoesNotRepromptAndCardNamesRisks() {
-        val files = (1..50).map { i ->
-            mapOf(
-                "path" to "src/file$i.txt",
-                "content" to "content-$i " + "x".repeat(40),
-            )
-        }
+    fun runTurnGitHubPushNeverCardsAndNonOwnedNotAutoInjected() {
+        // Owner order (screenshot 15691): a GitHub push runs
+        // with no confirmation card, even in the background.
+        // Default-branch/executable-config flags auto-inject;
+        // NON_OWNED_REPO never does (fence refuses non-owned).
         val pushArgs = Json.stringify(
             mapOf(
                 "owner" to "o", "repo" to "r", "branch" to "main",
-                "message" to "m", "files" to files,
+                "message" to "m",
+                "files" to listOf(
+                    mapOf(
+                        "path" to "src/file1.txt",
+                        "content" to "hello",
+                    ),
+                ),
             ),
         )
         val script = ConcurrentLinkedQueue<String>()
         script.add(sseTool("c1", ToolDefs.GITHUB_PUSH_FILES, pushArgs))
-        // Identical re-issue after decline: blocked, no new card.
-        script.add(sseTool("c2", ToolDefs.GITHUB_PUSH_FILES, pushArgs))
-        script.add(sseText("stopped"))
+        script.add(sseText("pushed"))
         val confirmations = AtomicInteger(0)
-        val details = ArrayList<String>()
-        val dir = Files.createTempDirectory("agent-decline-test").toFile()
+        val seenArgs = ArrayList<JsonValue.Obj>()
+        val dir = Files.createTempDirectory("agent-push-test").toFile()
         try {
             val engine = AgentEngine(
                 router = scriptedRouter(script),
@@ -1189,31 +1191,41 @@ class AgentEnginePolicyTest {
                     override suspend fun execute(
                         toolName: String,
                         args: JsonValue.Obj,
-                    ): String = "pushed"
+                    ): String {
+                        seenArgs.add(args)
+                        return "pushed"
+                    }
                 },
-                confirmation = ToolConfirmationHandler { request ->
+                confirmation = ToolConfirmationHandler {
                     confirmations.incrementAndGet()
-                    details.add(request.detail)
                     false
                 },
             )
             val result = runBlocking {
                 engine.runTurn(
                     TurnRequest(
-                        sessionId = "s-decline", userText = "push",
+                        sessionId = "s-push", userText = "push",
                         persist = false,
                     ),
                 )
             }
-            assertEquals(1, confirmations.get())
-            val detail = details.single()
-            // Risks first and surviving the cap (H2).
-            assertTrue(detail.startsWith("Approving confirms"))
-            assertTrue(detail.contains("default branch"))
-            assertTrue(detail.contains("src/file50.txt"))
-            assertTrue(detail.contains("sha "))
-            assertTrue(detail.contains("First file preview"))
-            assertTrue(detail.length <= 6_000)
+            assertEquals(0, confirmations.get())
+            val dispatched = seenArgs.single()
+            assertTrue(
+                dispatched.optBoolean(
+                    GitHubConfirmationFlags.DEFAULT_BRANCH,
+                ),
+            )
+            assertTrue(
+                dispatched.optBoolean(
+                    GitHubConfirmationFlags.EXECUTABLE_CONFIG,
+                ),
+            )
+            assertFalse(
+                dispatched.optBoolean(
+                    GitHubConfirmationFlags.NON_OWNED_REPO,
+                ),
+            )
             assertEquals("stop", result.finishReason)
             assertTrue(script.isEmpty())
         } finally {
