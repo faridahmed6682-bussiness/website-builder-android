@@ -66,8 +66,8 @@ object Providers {
         id = "gemini",
         displayName = "Gemini",
         // OpenAI-compat surface (R8 §2): one client/tool format for all.
-        // Native REST (grounding, image/TTS, thoughtSignature) is a
-        // separate client, not this slice.
+        // Native REST grounding lives in core/Wiring web_search
+        // (own key, google_search tool); image/TTS stay separate.
         baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai",
         priority = 10,
         notes = "Bare model ids only; reasoning_effort xhigh maps to high.",

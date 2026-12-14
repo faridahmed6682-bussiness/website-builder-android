@@ -141,7 +141,11 @@ Bengali-first Android app: the mobile version of the website-builder agent.
   connections, and they return when that account signs in again.
 - **Keys + free models** — your own Gemini/Groq/OpenRouter keys (Keys tab)
   or keyless free models; light work runs phone-direct, heavy verify/MCP
-  goes to the Render server (woken when the app opens).
+  goes to the Render server (woken when the app opens). Web page reading
+  falls back to the free Jina AI reader when a direct fetch fails; an
+  optional Jina AI key (Keys tab) only raises its rate limit. Web search
+  uses Google Search grounding on your own Gemini key; without one (or on
+  free lanes) it is a free DuckDuckGo search, labelled not grounding.
 - **Sign-in** — Firebase Auth (Google), same project as the website;
   chats sync to Firestore while signed in. App settings/preferences
   do not sync — they stay on this phone only. Per-chat state survives

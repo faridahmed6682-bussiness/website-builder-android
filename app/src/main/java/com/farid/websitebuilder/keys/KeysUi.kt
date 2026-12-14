@@ -271,6 +271,9 @@ class KeysDialogFragment : DialogFragment() {
  * `/models` list is public and returns 200 for any (or no) key, so
  * testing there would "prove" a dead key valid and revive it.
  * Custom keys have no known endpoint, so they cannot be tested here.
+ * Jina AI keys are not tested either: the reader answers with no key
+ * at all, so a 200 would prove nothing about the key (same trap as
+ * OpenRouter's public /models), and the key is optional anyway.
  * The key value is used only as a header and is never logged.
  */
 internal data class KeyTestResult(
@@ -322,7 +325,8 @@ internal object KeyTester {
     private val client get() = Http.standard
 
     /** True when this provider has a testable models endpoint. */
-    fun canTest(provider: KeyProvider): Boolean = provider != KeyProvider.CUSTOM
+    fun canTest(provider: KeyProvider): Boolean =
+        provider != KeyProvider.CUSTOM && provider != KeyProvider.JINA
 
     suspend fun test(provider: KeyProvider, value: String): KeyTestResult =
         withContext(Dispatchers.IO) {
@@ -343,7 +347,8 @@ internal object KeyTester {
                     .header("Authorization", "Bearer $value")
                     .header("X-Title", "Website Builder")
                     .build()
-                KeyProvider.CUSTOM -> return@withContext KeyTestResult(-1)
+                KeyProvider.JINA, KeyProvider.CUSTOM ->
+                    return@withContext KeyTestResult(-1)
             }
             try {
                 client.newCall(request).execute().use { response ->
@@ -426,8 +431,8 @@ private class KeysPanel(
 
         bulkInput = EditText(context).apply {
             hint = "Paste keys — one per line\n" +
-                "Gemini (AIza… / AQ.…), Groq (gsk_…), OpenRouter (sk-or-…) " +
-                "\u2014 detected automatically"
+                "Gemini (AIza… / AQ.…), Groq (gsk_…), OpenRouter (sk-or-…), " +
+                "Jina AI (jina_…, optional) \u2014 detected automatically"
             // Masked while pasting (M6): full keys must not sit in
             // plaintext for shoulder-surfing / accessibility readers.
             inputType = InputType.TYPE_CLASS_TEXT or
@@ -457,6 +462,7 @@ private class KeysPanel(
                     "Provider: Gemini",
                     "Provider: Groq",
                     "Provider: OpenRouter",
+                    "Provider: Jina AI (web reader, optional)",
                     "Provider: Custom",
                 ),
             )
@@ -472,7 +478,9 @@ private class KeysPanel(
         column.addView(
             text(
                 context,
-                "Note: with Groq and OpenRouter, more keys do not mean more quota — " +
+                "Note: a Jina AI key is optional — reading web pages works free " +
+                    "without one; the key only raises the reader's rate limit. " +
+                    "With Groq and OpenRouter, more keys do not mean more quota — " +
                     "their daily limit is shared across all keys. With Gemini, keys from " +
                     "different projects/Gmails get separate quota, so adding a group name helps. " +
                     "The clipboard is cleared after adding, but the key may remain in " +
@@ -616,7 +624,8 @@ private class KeysPanel(
             1 -> KeyProvider.GEMINI
             2 -> KeyProvider.GROQ
             3 -> KeyProvider.OPENROUTER
-            4 -> KeyProvider.CUSTOM
+            4 -> KeyProvider.JINA
+            5 -> KeyProvider.CUSTOM
             else -> null
         }
         val group = groupInput.text.toString()
@@ -912,7 +921,14 @@ private class KeysPanel(
     private fun onTestClicked(status: KeyStatus, button: Button) {
         val key = status.key
         if (!KeyTester.canTest(key.provider)) {
-            showStatus("The test address for a custom key is unknown, so it cannot be tested.")
+            showStatus(
+                if (key.provider == KeyProvider.JINA) {
+                    "Jina AI keys cannot be tested here — the web reader " +
+                        "works free without a key, so a test would prove nothing."
+                } else {
+                    "The test address for a custom key is unknown, so it cannot be tested."
+                },
+            )
             return
         }
         if (!testingIds.add(key.id)) return // already testing (L9)

@@ -47,7 +47,7 @@
     <string name="empty_body">Describe any website, online shop, dashboard or game below, or pick an example.</string>
     <string name="composer_hint">Describe what you want to build…</string>
     <string name="composer_hint_image">Describe the image in detail…</string>
-    <string name="composer_hint_search">What do you want to search for…</string>
+    <string name="composer_hint_search">Search… (Google-grounded with your Gemini key; free fallback otherwise)</string>
     <string name="send">Send</string>
     <string name="stop">Stop</string>
     <string name="attach_image">Attach image</string>

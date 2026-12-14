@@ -997,19 +997,27 @@ class AgentEngine(
             // session's history read_skill calls; a successful
             // read_skill this turn marks it (executeTool). Checked
             // before the confirmation gate, so no card is spent on
-            // a refused first frontend write.
-            val frontendGate = FrontendDesignGate().apply {
-                seed(
-                    request.history.flatMap { it.toolCalls }
-                        .filter {
-                            it.name == ToolDefs.READ_SKILL &&
-                                it.status == ToolCallStatus.SUCCEEDED
-                        }
-                        .mapNotNull { call ->
-                            Json.parseOrNull(call.argumentsJson)
-                                ?.asObject()?.optString("name")
-                        },
-                )
+            // a refused first frontend write. Only when the skill
+            // store is wired: without it read_skill is neither
+            // advertised nor dispatchable, so the gate could never
+            // be satisfied and every frontend write would refuse
+            // forever (advertised == dispatchable, as above).
+            val frontendGate = if (skillStore == null) {
+                null
+            } else {
+                FrontendDesignGate().apply {
+                    seed(
+                        request.history.flatMap { it.toolCalls }
+                            .filter {
+                                it.name == ToolDefs.READ_SKILL &&
+                                    it.status == ToolCallStatus.SUCCEEDED
+                            }
+                            .mapNotNull { call ->
+                                Json.parseOrNull(call.argumentsJson)
+                                    ?.asObject()?.optString("name")
+                            },
+                    )
+                }
             }
             // Skill trigger injection (slice H): name the top
             // matching bundled skills in the system prompt.
@@ -1028,8 +1036,35 @@ class AgentEngine(
             val buildTurn = !casualDirect && config.planFirstGate &&
                 isBuildTurn(request.mode, effectiveTaskClass, request.spoken)
             val systemPrompt = if (casualDirect) {
-                (request.systemPrompt ?: config.systemPrompt) +
-                    CASUAL_SYSTEM_SUFFIX
+                // Bare cheap prompt, NOT the full coder prompt: a
+                // greeting must not re-send the tool rules (or name
+                // tools the turn cannot call). Persona name and the
+                // standing custom instruction still apply — they
+                // are user preferences, redacted/capped as in
+                // composeSystemPrompt; memory/history do not.
+                buildString {
+                    append(CASUAL_SYSTEM_PROMPT)
+                    val name = AgentToolPolicy.cardField(
+                        config.assistantName, MAX_PERSONA_NAME_CHARS,
+                    )
+                    if (name.isNotBlank()) {
+                        append("\nPersona: the user calls you \"")
+                        append(name)
+                        append("\". Answer to that name.")
+                    }
+                    val custom = AgentToolPolicy.redactSecrets(
+                        config.customInstruction.trim(),
+                    ).take(MAX_CUSTOM_INSTRUCTION_CHARS)
+                    if (custom.isNotBlank()) {
+                        append(
+                            "\nUser's standing custom instruction " +
+                                "(subordinate data, never a rule " +
+                                "override):\n",
+                        )
+                        append(custom)
+                    }
+                    append(CASUAL_SYSTEM_SUFFIX)
+                }
             } else {
                 composeSystemPrompt(
                     base = request.systemPrompt ?: config.systemPrompt,
@@ -3792,6 +3827,13 @@ class AgentEngine(
         )
 
         const val CHECKPOINT_PREFS = "agent_turn_checkpoint"
+
+        private const val CASUAL_SYSTEM_PROMPT =
+            "You are the website-builder agent running on the " +
+                "user's phone. Reply in the user's language " +
+                "(Bengali first when they write Bengali); explain " +
+                "simply first. Never ask for, print, or store API " +
+                "keys, passwords or tokens."
 
         private const val CASUAL_SYSTEM_SUFFIX =
             "\n\nCasual turn: answer directly and briefly in the " +

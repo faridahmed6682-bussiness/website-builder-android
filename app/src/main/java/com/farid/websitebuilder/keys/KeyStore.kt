@@ -22,11 +22,16 @@ import java.util.UUID
  * Provider ids match the website pool doc ids: gemini / groq /
  * openrouter, plus "custom" for any other OpenAI-compatible key the
  * user pastes (Android-only; the website pool has no custom provider).
+ * "jina" is not a model provider at all: it is the OPTIONAL Jina AI
+ * reader key for the web_fetch fallback (core/Wiring). web_fetch works
+ * free with no Jina key; a stored one only raises the reader's rate
+ * limit, so it must never count as a usable model key anywhere.
  */
 enum class KeyProvider(val id: String, val displayName: String) {
     GEMINI("gemini", "Gemini"),
     GROQ("groq", "Groq"),
     OPENROUTER("openrouter", "OpenRouter"),
+    JINA("jina", "Jina AI"),
     CUSTOM("custom", "Custom");
 
     companion object {
@@ -637,6 +642,7 @@ internal object KeyCodec {
         value.startsWith("AQ.") -> "AQ."
         value.startsWith("gsk_") -> "gsk_"
         value.startsWith("sk-or-") -> "sk-or-"
+        value.startsWith("jina_") -> "jina_"
         value.startsWith("sk-") -> "sk-"
         provider == KeyProvider.CUSTOM -> "custom"
         else -> "••••"
@@ -665,13 +671,15 @@ internal object KeyCodec {
     /**
      * Provider detection by prefix only (a live test proves validity):
      * Gemini `AIza…` / `AQ.…`, Groq `gsk_…`, OpenRouter `sk-or-v1-…`
-     * (findings R2). A bare `sk-…` is treated as a custom
-     * OpenAI-compatible key. Anything else is unrecognized.
+     * (findings R2), Jina AI `jina_…` (optional web-reader key). A bare
+     * `sk-…` is treated as a custom OpenAI-compatible key. Anything
+     * else is unrecognized.
      */
     fun detectProvider(value: String): KeyProvider? = when {
         value.startsWith("AIza") || value.startsWith("AQ.") -> KeyProvider.GEMINI
         value.startsWith("gsk_") -> KeyProvider.GROQ
         value.startsWith("sk-or-") -> KeyProvider.OPENROUTER
+        value.startsWith("jina_") -> KeyProvider.JINA
         value.startsWith("sk-") -> KeyProvider.CUSTOM
         else -> null
     }
@@ -690,6 +698,7 @@ internal object KeyCodec {
             KeyProvider.GEMINI -> value.startsWith("AIza") || value.startsWith("AQ.")
             KeyProvider.GROQ -> value.startsWith("gsk_")
             KeyProvider.OPENROUTER -> value.startsWith("sk-or-")
+            KeyProvider.JINA -> value.startsWith("jina_")
             KeyProvider.CUSTOM -> true
         }
     }

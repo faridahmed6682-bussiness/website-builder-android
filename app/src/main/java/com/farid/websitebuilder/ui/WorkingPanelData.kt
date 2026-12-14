@@ -260,8 +260,8 @@ object WorkingPanelData {
         "browse_back" -> "Go back in browser"
         "browse_reload" -> "Reload page"
         "browse_scroll" -> "Scroll page"
-        "web_fetch" -> "Read web page"
-        "web_search" -> "Web search"
+        "web_fetch" -> "Read web page (direct/Jina Reader)"
+        "web_search" -> "Web search (grounded/free)"
         else -> toolName.replace('_', ' ').trim().ifBlank { "Task" }
     }
 

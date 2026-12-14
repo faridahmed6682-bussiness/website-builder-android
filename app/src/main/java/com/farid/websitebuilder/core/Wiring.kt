@@ -91,7 +91,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import com.farid.websitebuilder.net.ChatMessage as WireMessage
 import com.farid.websitebuilder.net.ToolCall as WireToolCall
 
@@ -110,9 +112,14 @@ import com.farid.websitebuilder.net.ToolCall as WireToolCall
  *    per-role slice runner (staging writes for coders, base-hash
  *    hold-back merge) and live [sliceStates] for the ActivityFeed;
  *  - web: `web_fetch` is real (https, private hosts refused, HTML
- *    stripped); `web_search` queries DuckDuckGo's no-key HTML endpoint
- *    through the same guarded fetch path and returns parsed results
- *    (labelled, never invented);
+ *    stripped) with a Jina AI reader fallback (`https://r.jina.ai/`
+ *    + the same guarded URL, free with no key; an optional stored
+ *    Jina key only raises its rate limit) when the direct fetch fails
+ *    or returns a near-empty HTML shell; `web_search` first tries
+ *    Google Search grounding on the user's OWN Gemini key (native
+ *    Interactions API, `google_search` tool, supported models only)
+ *    and otherwise falls back to DuckDuckGo's no-key HTML endpoint,
+ *    explicitly labelled NOT grounding (never invented either way);
  *  - github: `github_*` tools -> connectors/GitHubToolExecutor over the
  *    encrypted connector token (one-click device flow or PAT); offered
  *    only while connected, never to subagent slices;
@@ -778,11 +785,15 @@ object Wiring {
      * Router may never try) on every engine construction, worst in
      * the keyless shape. Recorded success/failure invalidates the
      * boolean via the shared cache. "custom" keys have no Router
-     * provider, so they do not count.
+     * provider and "jina" keys are not model keys at all (optional
+     * web-reader key), so neither counts — a Jina-only user must
+     * still get the keyless free lanes.
      */
     fun hasUsableOwnKey(store: KeyStore, pool: KeyPool): Boolean =
         KeyProvider.entries.any { provider ->
-            if (provider.id == "custom") {
+            if (provider == KeyProvider.CUSTOM ||
+                provider == KeyProvider.JINA
+            ) {
                 false
             } else {
                 sharedKeyCache.usable(provider) ?: runCatching {
@@ -898,8 +909,13 @@ object Wiring {
     ): Interceptor =
         Interceptor { chain ->
             val request = chain.request()
+            // Bearer (OpenAI-compat lanes) or x-goog-api-key (native
+            // Gemini grounding): both must lease/record the exact
+            // own key sent, never proceed uncounted.
             val secret = request.header("Authorization")
                 ?.removePrefix("Bearer ")?.trim()?.takeIf { it.isNotBlank() }
+                ?: request.header("x-goog-api-key")
+                    ?.trim()?.takeIf { it.isNotBlank() }
             val stored = secret?.let {
                     resolveSentKey(sentKeyLookup(store), cache, it)
                 }
@@ -1114,7 +1130,7 @@ object Wiring {
         browser = if (browserController != null) browserHandler() else null,
         delegate = delegateHandler(context, router, sessionId, config.preferFree, config.allowKeyless),
         questions = questionHandler(),
-        webSearch = webSearchHandler(),
+        webSearch = webSearchHandler(context, preferFree = config.preferFree),
         config = config,
         // Per-chat checkpoint mirror (chat/ChatWorkspace.kt). App
         // passes its shared instance so engine writes and App reads
@@ -1292,44 +1308,280 @@ object Wiring {
 
     // ---------------------------------------------------------------- web
 
-    fun webSearchHandler(): WebSearchHandler =
-        WebSearchHandler { toolName, args ->
+    /**
+     * [context] supplies (lazily, only when a path actually runs)
+     * the user's OWN Gemini key for Google Search grounding in
+     * web_search and the OPTIONAL stored Jina AI key for the
+     * web_fetch reader fallback; null still gets both free paths
+     * (DuckDuckGo search, no-key Jina reader). [preferFree] is the
+     * free-lane toggle: grounding must not burn the own key then,
+     * so search stays on the free fallback, labelled not-grounding.
+     * Same two tools, same confirmation gate either way — grounding
+     * and the reader are inside web_search/web_fetch, not new tool
+     * surfaces (no duplicate jina_*/google_search tool names).
+     */
+    fun webSearchHandler(
+        context: Context? = null,
+        preferFree: Boolean = false,
+    ): WebSearchHandler {
+        val appContext = context?.applicationContext
+        return WebSearchHandler { toolName, args ->
             when (toolName) {
                 ToolDefs.WEB_SEARCH -> webSearch(
                     query = args.requireString("query"),
                     maxResults = args.optInt("max_results", 5),
+                    appContext = appContext,
+                    preferFree = preferFree,
                 )
-                ToolDefs.WEB_FETCH -> webFetch(args.requireString("url"))
+                ToolDefs.WEB_FETCH -> webFetch(
+                    args.requireString("url"),
+                    jinaKey = { storedJinaKey(appContext) },
+                )
                 else -> throw IllegalArgumentException("Unknown web tool: $toolName")
             }
         }
+    }
 
     /**
-     * Real search, no key needed: DuckDuckGo's HTML endpoint (the same
-     * engine the browser tab falls back to) fetched through the guarded
-     * [fetchRaw] path, results parsed out of the markup. Failure is an
-     * honest error, never invented results. The query leaves the phone
-     * to DuckDuckGo, like any search box.
+     * First enabled stored Jina AI key, or null. Any store failure
+     * reads as "no key": the reader is free without one, so a broken
+     * key store must never break web_fetch. The value is used only
+     * as an Authorization header to r.jina.ai, never logged/shown.
      */
-    private suspend fun webSearch(query: String, maxResults: Int): String {
+    private fun storedJinaKey(appContext: Context?): String? {
+        if (appContext == null) return null
+        return runCatching {
+            KeyStore(appContext).allStored(KeyProvider.JINA)
+                .firstOrNull { !it.disabled }
+                ?.value
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        }.getOrNull()
+    }
+
+    /**
+     * Search parity (site rule): Google Search grounding only on
+     * the user's OWN Gemini key; every other path is a free search
+     * fallback explicitly labelled NOT grounding. Jina search
+     * (s.jina.ai) is deliberately not auto-used: it needs a Jina
+     * key and bills a fixed token charge per query, so spending a
+     * stored reader key on search unasked would be dishonest; the
+     * keyless Jina READER fallback lives inside web_fetch instead.
+     */
+    private suspend fun webSearch(
+        query: String,
+        maxResults: Int,
+        appContext: Context?,
+        preferFree: Boolean,
+    ): String {
         val limit = maxResults.coerceIn(1, 10)
         // Model-supplied query: cap it so it cannot become a
-        // multi-KB URL (audit L6).
+        // multi-KB URL / prompt (audit L6).
         val cappedQuery = query.trim().take(MAX_SEARCH_QUERY_CHARS)
+        val grounding = when {
+            preferFree -> GroundingOutcome(
+                text = null,
+                fallbackReason = "free-lane preference is on, so " +
+                    "your Gemini key was not used for grounding",
+            )
+            appContext == null -> GroundingOutcome(
+                text = null,
+                fallbackReason = "no own-key context is available " +
+                    "in this path",
+            )
+            else -> groundedWebSearch(appContext, cappedQuery, limit)
+        }
+        grounding.text?.let { return it }
+        return freeWebSearch(cappedQuery, limit, grounding.fallbackReason)
+    }
+
+    private data class GroundingOutcome(
+        val text: String?,
+        val fallbackReason: String,
+    )
+
+    /**
+     * Google Search grounding via the native Gemini Interactions
+     * API (`tools: [{type: "google_search"}]`, x-goog-api-key) on a
+     * usable own key from the same pool the Router uses. The call
+     * goes through [recordingInterceptor], so the exact key sent is
+     * leased/counted and a 401/403/429 parks it exactly like a chat
+     * call — grounding never bypasses budgets. Only models Google
+     * lists as grounding-supported are tried (Hydrogen and
+     * 3.1 Flash-Lite are not listed, so they are excluded even
+     * though they head other chains). A reply with no search
+     * citations is NOT accepted as grounded. Any failure returns a
+     * plain fallback reason (status only, never key/error bodies)
+     * and the caller runs the labelled free fallback.
+     */
+    private suspend fun groundedWebSearch(
+        appContext: Context,
+        query: String,
+        limit: Int,
+    ): GroundingOutcome {
+        val store = KeyStore(appContext)
+        val pool = KeyPool(appContext, store)
+        val keys = runCatching {
+            KeyPoolKeySource(store, pool, sharedKeyCache)
+                .keysFor(KeyProvider.GEMINI.id)
+        }.getOrDefault(emptyList())
+        if (keys.isEmpty()) {
+            return GroundingOutcome(
+                text = null,
+                fallbackReason = "no usable own Gemini key " +
+                    "(add one in Keys for Google Search grounding)",
+            )
+        }
+        val client = Http.standard.newBuilder()
+            .addInterceptor(recordingInterceptor(store, pool, sharedKeyCache))
+            .callTimeout(GROUNDING_DEADLINE_MS, TimeUnit.MILLISECONDS)
+            .build()
+        var reason = "Google Search grounding did not return citations"
+        var attempts = 0
+        for (key in keys.take(MAX_GROUNDING_KEYS)) {
+            var keyFault = false
+            for (model in GROUNDING_MODELS) {
+                if (attempts >= MAX_GROUNDING_ATTEMPTS) break
+                attempts++
+                val request = Request.Builder()
+                    .url(GEMINI_INTERACTIONS_URL)
+                    .header("x-goog-api-key", key.secret)
+                    .post(
+                        groundedSearchRequestJson(query, limit, model)
+                            .toRequestBody(GROUNDING_JSON_MEDIA),
+                    )
+                    .build()
+                val outcome = try {
+                    withContext(Dispatchers.IO) {
+                        client.newCall(request).execute().use { response ->
+                            val body = readCappedBody(response)
+                            response.code to body
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: IOException) {
+                    // Parked/over-budget refusal from the recording
+                    // interceptor, or a network fault: try the next
+                    // key, never resend uncounted on this one.
+                    reason = "grounding call failed before a reply " +
+                        "(network or key parked/over budget)"
+                    keyFault = true
+                    null
+                }
+                if (outcome == null) break
+                val (code, body) = outcome
+                if (code in 200..299) {
+                    val parsed = parseGroundedSearchResponse(body, limit)
+                        ?: return GroundingOutcome(
+                            text = null,
+                            fallbackReason = "Gemini answered without " +
+                                "Google Search citations, so it is " +
+                                "not treated as grounded",
+                        )
+                    return GroundingOutcome(
+                        text = formatGroundedSearch(query, model, parsed),
+                        fallbackReason = "",
+                    )
+                }
+                reason = "Google Search grounding failed on your " +
+                    "Gemini key (HTTP $code)"
+                // 400/404 = model/tool shape unsupported here: try
+                // the next supported model on the same key. Key
+                // faults (401/403/429) and 5xx move to the next key.
+                if (code != 400 && code != 404) {
+                    keyFault = true
+                    break
+                }
+            }
+            if (!keyFault && attempts >= MAX_GROUNDING_ATTEMPTS) break
+        }
+        return GroundingOutcome(text = null, fallbackReason = reason)
+    }
+
+    /** Response body capped like fetchRaw: a huge reply cannot OOM. */
+    private fun readCappedBody(response: okhttp3.Response): String {
+        val stream = response.body?.byteStream() ?: return ""
+        return stream.use { input ->
+            val buffer = ByteArray(FETCH_MAX_BYTES + 1)
+            var total = 0
+            while (total < buffer.size) {
+                val read = input.read(buffer, total, buffer.size - total)
+                if (read < 0) break
+                total += read
+            }
+            String(buffer.copyOf(minOf(total, FETCH_MAX_BYTES)), Charsets.UTF_8)
+        }
+    }
+
+    private fun formatGroundedSearch(
+        query: String,
+        model: String,
+        parsed: GroundedSearchResult,
+    ): String = buildString {
+        append("Search results (").append(GROUNDED_SEARCH_LABEL)
+        append(", model ").append(model).append(") for: ").append(query)
+        if (parsed.queries.isNotEmpty()) {
+            append("\nGoogle queries run: ")
+            append(parsed.queries.joinToString("; "))
+        }
+        append("\n\n").append(parsed.text.trim().take(GROUNDED_TEXT_CHARS))
+        append("\n\nSources (cite these; do not invent others):")
+        parsed.sources.forEachIndexed { index, source ->
+            append('\n').append(index + 1).append(". ").append(source.title)
+            append("\n   ").append(source.url)
+        }
+    }
+
+    /**
+     * Free fallback, no key needed: DuckDuckGo's HTML endpoint (the
+     * same engine the browser tab falls back to) fetched through
+     * the guarded [fetchRaw] path, results parsed out of the
+     * markup. Always labelled NOT Google Search grounding, with
+     * why grounding did not run. Failure is an honest error, never
+     * invented results. The query leaves the phone to DuckDuckGo,
+     * like any search box.
+     */
+    private suspend fun freeWebSearch(
+        cappedQuery: String,
+        limit: Int,
+        fallbackReason: String,
+    ): String {
         val url = "https://html.duckduckgo.com/html/?q=" +
             URLEncoder.encode(cappedQuery, "UTF-8")
-        val page = fetchRaw(url, tool = "web_search")
+        val page = try {
+            fetchRaw(url, tool = "web_search")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            throw IOException(
+                "web_search failed: $fallbackReason; the " +
+                    "$FREE_SEARCH_LABEL also failed (${e.message}). " +
+                    "Do not invent results or sources; try web_fetch " +
+                    "on a known URL or say plainly that you cannot " +
+                    "verify the fact.",
+            )
+        }
         val results = parseSearchResults(page.body, limit)
         if (results.isEmpty()) {
             throw IOException(
-                "web_search found no readable results (the search " +
-                    "endpoint may be blocking this device). Do not invent " +
-                    "results or sources; try web_fetch on a known URL or " +
-                    "say plainly that you cannot verify the fact.",
+                "web_search found no readable results: " +
+                    "$fallbackReason; the $FREE_SEARCH_LABEL " +
+                    "returned nothing readable (the endpoint may be " +
+                    "blocking this device). Do not invent results or " +
+                    "sources; try web_fetch on a known URL or say " +
+                    "plainly that you cannot verify the fact.",
             )
         }
         return buildString {
-            append("Search results (DuckDuckGo) for: ").append(cappedQuery)
+            append("Search results (").append(FREE_SEARCH_LABEL)
+            append(") for: ").append(cappedQuery)
+            append("\nGrounding status: ").append(fallbackReason)
+            append(
+                ". If you describe these sources to the user, say " +
+                    "plainly this was free search, not Google " +
+                    "Search grounding.",
+            )
             append("\nVerify important facts by fetching the page.\n")
             results.forEachIndexed { index, result ->
                 append('\n').append(index + 1).append(". ").append(result.title)
@@ -1363,29 +1615,199 @@ object Wiring {
             .build()
     }
 
-    private suspend fun webFetch(rawUrl: String): String {
-        val page = fetchRaw(rawUrl.trim(), tool = "web_fetch")
-        val text = if (page.contentType.contains("html")) {
+    /**
+     * Direct fetch first; Jina AI reader (`https://r.jina.ai/<url>`,
+     * clean markdown text, free with no key) only as a fallback when
+     * the direct fetch fails (blocked/timeout/non-text) or returns a
+     * near-empty HTML shell (JS-rendered page). The guard runs BEFORE
+     * any network call and a refusal is final: a private/http/
+     * credentialled URL is never handed to the reader either, so the
+     * fallback cannot launder an SSRF target through a third party.
+     * Confirmation is unchanged — this is still the one web_fetch
+     * call the engine gated (long query/tail, exfil budget).
+     */
+    private suspend fun webFetch(
+        rawUrl: String,
+        jinaKey: () -> String? = { null },
+    ): String {
+        val url = rawUrl.trim()
+        val uri = runCatching { URI(url) }.getOrNull()
+            ?: throw IllegalArgumentException("web_fetch needs a valid URL.")
+        fetchGuardError(uri, "web_fetch")?.let {
+            throw IllegalArgumentException(it)
+        }
+        var directError: IOException? = null
+        val page = try {
+            fetchRaw(url, tool = "web_fetch")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            directError = e
+            null
+        }
+        if (page != null) {
+            val text = readableText(page)
+            val thinHtmlShell = page.contentType.contains("html") &&
+                text.trim().length < JINA_FALLBACK_MIN_TEXT_CHARS
+            if (!thinHtmlShell || jinaReaderUrl(url) == null) {
+                return formatFetchResult(
+                    host = page.host,
+                    uri = runCatching { URI(page.finalUrl) }.getOrNull(),
+                    page = page,
+                    text = text,
+                    viaJinaReader = false,
+                )
+            }
+            // Near-empty shell: try the reader, but a reader failure
+            // must not turn a successful (if thin) fetch into an error.
+            val readerPage = try {
+                fetchViaJinaReader(url, jinaKey)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                null
+            }
+            if (readerPage != null && readableText(readerPage).isNotBlank()) {
+                return formatFetchResult(
+                    host = uri.host.lowercase(),
+                    uri = uri,
+                    page = readerPage,
+                    text = readableText(readerPage),
+                    viaJinaReader = true,
+                )
+            }
+            return formatFetchResult(
+                host = page.host,
+                uri = runCatching { URI(page.finalUrl) }.getOrNull(),
+                page = page,
+                text = text,
+                viaJinaReader = false,
+            )
+        }
+        // Direct fetch failed: reader fallback, else an honest
+        // combined error (host-only messages, never the raw URL).
+        if (jinaReaderUrl(url) == null) throw directError!!
+        val readerPage = try {
+            fetchViaJinaReader(url, jinaKey)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            throw IOException(
+                "${directError!!.message} " +
+                    "Jina AI reader fallback also failed: ${e.message}",
+            )
+        }
+        return formatFetchResult(
+            host = uri.host.lowercase(),
+            uri = uri,
+            page = readerPage,
+            text = readableText(readerPage),
+            viaJinaReader = true,
+        )
+    }
+
+    private fun readableText(page: FetchedPage): String =
+        if (page.contentType.contains("html")) {
             stripHtml(page.body)
         } else {
             page.body
         }
-        val uri = runCatching { URI(page.finalUrl) }.getOrNull()
-        return buildString {
-            // rawPath, not path: a decoded %0A would inject fake
-            // lines into the tool result (audit L6).
-            append("Source: https://").append(page.host)
-                .append(uri?.rawPath?.takeIf { it.isNotEmpty() } ?: "/")
-            // Query included: citations must identify the exact page.
-            // (The model supplied this URL; errors never echo it.)
-            uri?.rawQuery?.let { append('?').append(it.take(500)) }
-            append("\n\n")
-            append(text.trim().take(FETCH_TEXT_CHARS))
-            if (page.truncated || text.length > FETCH_TEXT_CHARS) {
-                append("\n\n[truncated]")
-            }
+
+    private fun formatFetchResult(
+        host: String,
+        uri: URI?,
+        page: FetchedPage,
+        text: String,
+        viaJinaReader: Boolean,
+    ): String = buildString {
+        // rawPath, not path: a decoded %0A would inject fake
+        // lines into the tool result (audit L6). For reader results
+        // [host]/[uri] are the ORIGINAL page, never r.jina.ai, so
+        // citations still name the real source.
+        append("Source: https://").append(host)
+            .append(uri?.rawPath?.takeIf { it.isNotEmpty() } ?: "/")
+        // Query included: citations must identify the exact page.
+        // (The model supplied this URL; errors never echo it.)
+        uri?.rawQuery?.let { append('?').append(it.take(500)) }
+        if (viaJinaReader) append(" (via Jina AI reader)")
+        append("\n\n")
+        append(text.trim().take(FETCH_TEXT_CHARS))
+        if (page.truncated || text.trim().length > FETCH_TEXT_CHARS) {
+            append("\n\n[truncated]")
         }
     }
+
+    /**
+     * Reader URL for [rawUrl], or null when the fallback must not
+     * run. Pure and guard-identical to web_fetch: https only, no
+     * embedded credentials, host present and not private/local
+     * (same [fetchGuardError] gate, encoded-IP forms included).
+     * Already-reader URLs return null (no double wrap), and the
+     * fragment is stripped — it would bind to the r.jina.ai URL
+     * instead of the target, and fragments never reach an origin.
+     */
+    internal fun jinaReaderUrl(rawUrl: String): String? {
+        val url = rawUrl.trim()
+        if (url.isEmpty() || url.length > MAX_FETCH_URL_CHARS) return null
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        if (fetchGuardError(uri, "web_fetch") != null) return null
+        if (uri.host.lowercase() == JINA_READER_HOST) return null
+        return "https://$JINA_READER_HOST/" + url.substringBefore('#')
+    }
+
+    /**
+     * One reader fetch through the same guarded [fetchRaw] path
+     * (r.jina.ai itself passes the guard; every redirect hop is
+     * re-checked and the key header is dropped off-host there).
+     * Free with no key; a stored key only raises the rate limit, so
+     * a key the reader rejects (401/403) retries once keyless — a
+     * stale optional key must not block reading.
+     */
+    private suspend fun fetchViaJinaReader(
+        url: String,
+        jinaKey: () -> String?,
+    ): FetchedPage {
+        val readerUrl = jinaReaderUrl(url)
+            ?: throw IOException(
+                "web_fetch Jina AI reader fallback is not available " +
+                    "for this URL.",
+            )
+        val key = runCatching {
+            jinaKey()?.trim()?.takeIf { it.isNotEmpty() }
+        }.getOrNull()
+        val attempts: List<String?> =
+            if (key != null) listOf(key, null) else listOf(null)
+        var lastError: IOException? = null
+        for ((index, attemptKey) in attempts.withIndex()) {
+            try {
+                return fetchRaw(
+                    readerUrl,
+                    tool = "web_fetch",
+                    extraHeaders = buildMap {
+                        put("Accept", "text/plain, text/markdown;q=0.9")
+                        if (attemptKey != null) {
+                            put("Authorization", "Bearer $attemptKey")
+                        }
+                    },
+                    deadlineMs = JINA_READER_DEADLINE_MS,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                lastError = e
+                val keyRejected = e is FetchHttpException &&
+                    (e.code == 401 || e.code == 403)
+                if (!keyRejected || index == attempts.lastIndex) throw e
+            }
+        }
+        throw lastError ?: IOException("web_fetch Jina AI reader failed.")
+    }
+
+    /** HTTP-status fetch failure, so callers can branch on the code. */
+    internal class FetchHttpException(
+        val code: Int,
+        message: String,
+    ) : IOException(message)
 
     /**
      * Guarded fetch shared by web_fetch/web_search: https only,
@@ -1398,9 +1820,17 @@ object Wiring {
      * are refused: they would leak into errors/logs and can disguise
      * the real host. DNS rebinding to a private address is not
      * detected here. Error messages never echo the raw URL, which may
-     * carry a password.
+     * carry a password. [extraHeaders] (the Jina reader's Accept /
+     * optional Authorization) are sent only while the hop host is
+     * still the original host — a cross-host redirect must never
+     * receive the reader key.
      */
-    private suspend fun fetchRaw(url: String, tool: String): FetchedPage {
+    private suspend fun fetchRaw(
+        url: String,
+        tool: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+        deadlineMs: Long = FETCH_DEADLINE_MS,
+    ): FetchedPage {
         val uri = runCatching { URI(url) }.getOrNull()
             ?: throw IllegalArgumentException("$tool needs a valid URL.")
         fetchGuardError(uri, tool)?.let {
@@ -1414,7 +1844,7 @@ object Wiring {
             // ONE deadline across all hops (audit L1): callTimeout is
             // per call, so each hop gets only the remaining budget.
             val deadlineNanos = System.nanoTime() +
-                FETCH_DEADLINE_MS * 1_000_000L
+                deadlineMs * 1_000_000L
             while (true) {
                 val remainingMs =
                     (deadlineNanos - System.nanoTime()) / 1_000_000L
@@ -1423,12 +1853,21 @@ object Wiring {
                         "$tool $currentHost timed out.",
                     )
                 }
-                val request = Request.Builder().url(currentUrl).get()
+                val requestBuilder = Request.Builder().url(currentUrl).get()
                     .header(
                         "Accept",
                         "text/html, text/plain, application/json;q=0.9",
                     )
-                    .build()
+                // Extra headers (reader Accept/Authorization) only on
+                // the original host: never leak the Jina key to a
+                // redirect target. header() replaces, so a reader
+                // Accept overrides the default above.
+                if (currentHost == host) {
+                    for ((name, value) in extraHeaders) {
+                        requestBuilder.header(name, value)
+                    }
+                }
+                val request = requestBuilder.build()
                 val hopClient = fetchClient.newBuilder()
                     .callTimeout(remainingMs, TimeUnit.MILLISECONDS)
                     .build()
@@ -1459,7 +1898,8 @@ object Wiring {
                 }
                 return@withContext response.use { response ->
                     if (!response.isSuccessful) {
-                        throw IOException(
+                        throw FetchHttpException(
+                            response.code,
                             "$tool $currentHost failed: HTTP ${response.code}",
                         )
                     }
@@ -1672,7 +2112,7 @@ object Wiring {
         // not find no engine and silently do nothing.
         val engine = SubagentEngine(
             runner = SliceRunner { sliceContext ->
-                runSlice(sliceContext, router, project, preferFree, allowKeyless)
+                runSlice(sliceContext, router, project, preferFree, allowKeyless, context)
             },
             merger = sliceMerger(project, stagingRoot, baseHashes),
             stagingRoot = stagingRoot,
@@ -1833,6 +2273,7 @@ object Wiring {
         project: ProjectFiles,
         preferFree: Boolean,
         allowKeyless: Boolean = true,
+        appContext: Context? = null,
     ): SliceOutcome {
         val staging = context.stagingDir?.let { ProjectFiles(it) }
         val tools = buildList {
@@ -2068,7 +2509,7 @@ object Wiring {
                     roundsWithUsage = roundsWithUsage,
                 )
                 val resultText = try {
-                    executeSliceTool(context, call, project, staging, written)
+                    executeSliceTool(context, call, project, staging, written, appContext, preferFree)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -2104,6 +2545,8 @@ object Wiring {
         project: ProjectFiles,
         staging: ProjectFiles?,
         written: MutableSet<String>,
+        appContext: Context? = null,
+        preferFree: Boolean = false,
     ): String {
         val allowed = context.isToolAllowed(call.name) ||
             (call.name == ToolDefs.SEARCH_FILES && context.isToolAllowed("grep"))
@@ -2291,7 +2734,7 @@ object Wiring {
                     "it merges into the project when the slice finishes."
             }
             ToolDefs.WEB_SEARCH, ToolDefs.WEB_FETCH ->
-                webSearchHandler().execute(call.name, args)
+                webSearchHandler(appContext, preferFree).execute(call.name, args)
             else -> throw IllegalArgumentException(
                 "Tool ${call.name} is not available to subagents.",
             )
@@ -2551,7 +2994,27 @@ object Wiring {
     private const val FETCH_MAX_BYTES = 512 * 1024
     private const val FETCH_DEADLINE_MS = 30_000L
     private const val MAX_SEARCH_QUERY_CHARS = 500
+    private const val GEMINI_INTERACTIONS_URL =
+        "https://generativelanguage.googleapis.com/v1beta/interactions"
+    private const val GROUNDING_DEADLINE_MS = 60_000L
+    private const val MAX_GROUNDING_KEYS = 3
+    private const val MAX_GROUNDING_ATTEMPTS = 4
+    private const val GROUNDED_TEXT_CHARS = 8_000
+    private val GROUNDING_JSON_MEDIA =
+        "application/json; charset=utf-8".toMediaType()
     private const val FETCH_TEXT_CHARS = 12_000
+    // Jina AI reader fallback (web_fetch only). Shorter deadline than
+    // the direct fetch so direct-timeout + reader (+ one keyless
+    // retry after a rejected optional key) stays inside the engine's
+    // 90 s web-tool budget.
+    private const val JINA_READER_HOST = "r.jina.ai"
+    private const val JINA_READER_DEADLINE_MS = 20_000L
+    // HTML that strips to less than this is a JS shell, not a page;
+    // only then does a successful direct fetch still try the reader.
+    // Non-HTML bodies (JSON/text) never do — short is legitimate there.
+    private const val JINA_FALLBACK_MIN_TEXT_CHARS = 40
+    // Matches the web_fetch schema's url maxLength (ToolDefs).
+    private const val MAX_FETCH_URL_CHARS = 2_048
     private const val SLICE_TOOL_RESULT_CHARS = 16_000
     private const val SLICE_STATE_LINGER_MS = 60_000L
     private const val SLICE_PERSIST_DEBOUNCE_MS = 500L
@@ -3071,3 +3534,164 @@ internal fun parseRetryAfterSec(value: String?, nowMs: Long): Long? {
 
 /** Retry-After saturation cap: a week is already absurd for a park. */
 private const val MAX_RETRY_AFTER_SEC = 7L * 24L * 60L * 60L
+
+// ---------------------------------------------------------- search parity
+
+/** Honest label for the own-key path; only used with real citations. */
+internal const val GROUNDED_SEARCH_LABEL =
+    "Google Search grounding via your own Gemini key"
+
+/** Honest label for every non-grounding search path. */
+internal const val FREE_SEARCH_LABEL =
+    "free DuckDuckGo search — NOT Google Search grounding"
+
+/**
+ * Models Google lists as supporting Grounding with Google Search
+ * (ai.google.dev/gemini-api/docs/grounding, checked 2026-12-14),
+ * cheapest first so a search does not burn coding-tier quota.
+ * Deliberately absent: gemini-4-hydrogen and gemini-3.1-flash-lite
+ * (not in Google's supported table) and every paid/pro id.
+ */
+internal val GROUNDING_MODELS = listOf(
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+)
+
+/** One parsed grounded reply: answer text plus citable sources. */
+internal data class GroundedSearchResult(
+    val text: String,
+    val sources: List<SearchResult>,
+    val queries: List<String>,
+)
+
+/**
+ * Interactions API request for one grounded search. Minimal
+ * documented shape only (model/input/tools); the prompt asks for a
+ * concise sourced answer, the tool does the searching/citing.
+ */
+internal fun groundedSearchRequestJson(
+    query: String,
+    limit: Int,
+    model: String,
+): String = Json.stringify(
+    mapOf(
+        "model" to model,
+        "input" to "Search the web and answer concisely with " +
+            "citations. Use at most $limit sources. " +
+            "Question/query: $query",
+        "tools" to listOf(mapOf("type" to "google_search")),
+    ),
+)
+
+/**
+ * Parses a grounded reply, or null when it is not provably
+ * grounded (no answer text, or no citable https source) — the
+ * caller then falls back and labels the result free/not-grounding
+ * instead of dressing an ungrounded answer up as grounded.
+ *
+ * Two shapes: Interactions API (`steps[]`: google_search_call
+ * queries, model_output text with url_citation annotations) and
+ * the older generateContent shape (`candidates[]` text parts +
+ * groundingMetadata webSearchQueries/groundingChunks), so a
+ * server-side shape change degrades to the free fallback, never
+ * to a crash or a fake label. Source URLs pass the same
+ * [isSearchUrlAllowed] gate as DuckDuckGo results (https, public
+ * host, no credentials).
+ */
+internal fun parseGroundedSearchResponse(
+    json: String,
+    limit: Int,
+): GroundedSearchResult? {
+    if (limit <= 0) return null
+    val root = Json.parseOrNull(json)?.asObject() ?: return null
+    val texts = mutableListOf<String>()
+    val queries = mutableListOf<String>()
+    val sources = mutableListOf<SearchResult>()
+    val seenUrls = HashSet<String>()
+
+    fun addSource(title: String, url: String) {
+        val cleanUrl = url.trim()
+        if (sources.size >= limit || cleanUrl.isEmpty()) return
+        if (!isSearchUrlAllowed(cleanUrl)) return
+        if (!seenUrls.add(cleanUrl)) return
+        sources.add(
+            SearchResult(
+                title = title.trim().ifBlank { cleanUrl },
+                url = cleanUrl,
+            ),
+        )
+    }
+
+    // Interactions API shape.
+    root["steps"]?.asArray()?.items?.forEach { step ->
+        val obj = step.asObject() ?: return@forEach
+        when (obj.optString("type")) {
+            "google_search_call" -> {
+                obj["arguments"]?.asObject()
+                    ?.get("queries")?.asArray()?.items
+                    ?.mapNotNull { it.asStringOrNull() }
+                    ?.filter { it.isNotBlank() }
+                    ?.let { queries.addAll(it) }
+            }
+            "model_output" -> {
+                obj["content"]?.asArray()?.items?.forEach { block ->
+                    val content = block.asObject() ?: return@forEach
+                    if (content.optString("type") != "text") {
+                        return@forEach
+                    }
+                    content.optString("text")
+                        .takeIf { it.isNotBlank() }
+                        ?.let { texts.add(it) }
+                    content["annotations"]?.asArray()?.items
+                        ?.forEach { annotation ->
+                            val ann = annotation.asObject()
+                                ?: return@forEach
+                            if (ann.optString("type") ==
+                                "url_citation"
+                            ) {
+                                addSource(
+                                    ann.optString("title"),
+                                    ann.optString("url"),
+                                )
+                            }
+                        }
+                }
+            }
+        }
+    }
+
+    // generateContent shape (groundingMetadata).
+    root["candidates"]?.asArray()?.items?.firstOrNull()
+        ?.asObject()?.let { candidate ->
+            candidate["content"]?.asObject()
+                ?.get("parts")?.asArray()?.items
+                ?.forEach { part ->
+                    part.asObject()?.optString("text")
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { texts.add(it) }
+                }
+            val metadata = candidate["groundingMetadata"]?.asObject()
+            metadata?.get("webSearchQueries")?.asArray()?.items
+                ?.mapNotNull { it.asStringOrNull() }
+                ?.filter { it.isNotBlank() }
+                ?.let { queries.addAll(it) }
+            metadata?.get("groundingChunks")?.asArray()?.items
+                ?.forEach { chunk ->
+                    val web = chunk.asObject()?.get("web")?.asObject()
+                        ?: return@forEach
+                    addSource(
+                        web.optString("title"),
+                        web.optString("uri"),
+                    )
+                }
+        }
+
+    val text = texts.joinToString("\n").trim()
+    if (text.isEmpty() || sources.isEmpty()) return null
+    return GroundedSearchResult(
+        text = text,
+        sources = sources,
+        queries = queries.distinct().take(5),
+    )
+}

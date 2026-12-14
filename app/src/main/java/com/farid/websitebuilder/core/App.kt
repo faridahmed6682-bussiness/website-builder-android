@@ -924,9 +924,13 @@ class App : Application() {
             "honestly in the user's language; offer a detailed image " +
             "prompt or description instead. Never claim an image was made."
         AgentMode.SEARCH -> AgentEngine.DEFAULT_SYSTEM_PROMPT +
-            "\n\nSearch mode: use web_search/web_fetch when they work; if " +
-            "they report unavailable, say so honestly and do not invent " +
-            "results or sources."
+            "\n\nSearch mode: use web_search/web_fetch. web_search " +
+            "is Google Search grounding only when its result says so " +
+            "(user's own Gemini key); a result labelled free search / " +
+            "NOT Google Search grounding must be described that way, " +
+            "never as grounded. web_fetch may use a labelled Jina AI " +
+            "reader fallback. If search/fetch report unavailable, " +
+            "say so honestly and do not invent results or sources."
         else -> null
     }
 

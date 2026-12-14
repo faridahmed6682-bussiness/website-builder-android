@@ -748,17 +748,29 @@ class RouterFallbackTest {
         val harness = Harness(
             mapOf(Providers.GEMINI.id to listOf(geminiKey(1), geminiKey(2))),
         )
-        // Pass-3 H1: 5xx parks the model and skips its other keys,
-        // so four Gemini models cost 4 sends, not 2 keys x 4 models.
-        repeat(4) { harness.transport.enqueue(503, errorJson("still boom")) }
+        // Pass-3 H1: 5xx parks the model and skips its other keys.
+        // The cheap chain's Gemini tier is the two Flash-Lites
+        // (3.8/3.6 Flash are coding-tier, never cheap), and no
+        // Groq/OpenRouter keys are configured, so exhaustion is
+        // 2 sends — not 2 keys x 2 models, and no keyless lane is
+        // touched with allowKeyless = false.
+        repeat(2) { harness.transport.enqueue(503, errorJson("still boom")) }
 
         val e = assertThrows(NoProviderAvailableException::class.java) {
             harness.chat(allowKeyless = false)
         }
-        assertEquals(4, e.attempts)
+        assertEquals(2, e.attempts)
         assertEquals(503, e.lastError?.httpStatus)
         assertTrue(e.message!!.contains("HTTP 503"))
-        assertEquals(4, harness.transport.requests.size)
+        assertEquals(2, harness.transport.requests.size)
+        assertTrue(
+            harness.transport.requests[0].body
+                .contains("gemini-3.5-flash-lite"),
+        )
+        assertTrue(
+            harness.transport.requests[1].body
+                .contains("gemini-3.1-flash-lite"),
+        )
         assertTrue(
             harness.transport.requests.all {
                 it.url.contains("generativelanguage.googleapis.com")

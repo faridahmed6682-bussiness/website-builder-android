@@ -332,12 +332,15 @@ class ApiHealthChecker(
         val merged = previous.entries.associateBy { it.id }.toMutableMap()
 
         val keys = if (includeKeys) keyStore.listMasked() else emptyList()
-        // Custom keys have no probe endpoint: record them without
-        // spending a probe slot, cap count or deadline budget.
-        val (customKeys, probeableKeys) = keys.partition {
-            it.provider == KeyProvider.CUSTOM
+        // Custom keys have no probe endpoint, and Jina AI keys are
+        // not model keys (optional web-reader key; the reader answers
+        // keyless, so a probe would prove nothing): record both
+        // without spending a probe slot, cap count or deadline budget.
+        val (uncheckableKeys, probeableKeys) = keys.partition {
+            it.provider == KeyProvider.CUSTOM ||
+                it.provider == KeyProvider.JINA
         }
-        for (key in customKeys) {
+        for (key in uncheckableKeys) {
             merged[key.id] = HealthEntry(
                 id = key.id,
                 kind = HealthKind.KEY,
@@ -587,8 +590,8 @@ class ApiHealthChecker(
             group = key.group,
             disabled = key.disabled,
         )
-        // Custom keys are partitioned out before probing (recorded
-        // UNCHECKABLE in checkAllLocked); they never reach here.
+        // Custom/Jina keys are partitioned out before probing
+        // (recorded UNCHECKABLE in checkAllLocked); never reach here.
         val provider = Providers.byId(key.provider.id)
             ?: return base.copy(status = HealthStatus.UNCHECKABLE, checkedAtMs = clock())
         // Unreadable key value is a local failure (M-4): keep the

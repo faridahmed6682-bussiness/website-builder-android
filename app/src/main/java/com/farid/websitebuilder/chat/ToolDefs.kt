@@ -932,14 +932,19 @@ object ToolDefs {
     )
 
     /**
-     * Placeholder until a free search backend is wired: the schema is
-     * stable now, [AgentEngine] answers with an honest "not available"
-     * tool result when no handler is injected (never fake results).
+     * One search tool, two honestly-labelled paths (handler in
+     * Wiring): Google Search grounding on the user's own Gemini
+     * key where the model supports it, otherwise a free DuckDuckGo
+     * fallback labelled NOT grounding. Never fake results.
      */
     fun webSearch(): ToolDef = tool(
         WEB_SEARCH,
-        "Search the web for current information. Results are labelled " +
-            "with their source; verify important facts by fetching the page.",
+        "Search the web for current information. With the user's own " +
+            "Gemini key this uses Google Search grounding and returns " +
+            "cited sources; otherwise it is a free DuckDuckGo search " +
+            "labelled NOT Google Search grounding — repeat that label " +
+            "honestly and never call free results grounded. Verify " +
+            "important facts by fetching the page.",
         props(
             "query" to str("Search query.", 500),
             "max_results" to int("Maximum results. Default 5.", 1, 20),
@@ -949,8 +954,12 @@ object ToolDefs {
 
     fun webFetch(): ToolDef = tool(
         WEB_FETCH,
-        "Fetch one web page and return its readable text.",
-        props("url" to str("Absolute http(s) URL to fetch.", 2_048)),
+        "Fetch one web page and return its readable text. If the " +
+            "direct fetch fails or the page needs JavaScript, it " +
+            "retries through the Jina AI reader (r.jina.ai), which " +
+            "receives the URL; the result says when that happened. " +
+            "The reader is not Google Search grounding.",
+        props("url" to str("Absolute https URL to fetch.", 2_048)),
         required = listOf("url"),
     )
 

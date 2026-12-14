@@ -141,6 +141,7 @@ class AgentEnginePolicyTest {
             includeGitHub = true,
             includeAskQuestion = true,
             googleToolNames = ToolDefs.GOOGLE_TOOLS,
+            includeSkills = true,
         )
         assertEquals(ToolDefs.ALL_TOOL_NAMES, full)
         val bare = ToolDefs.allowedNames(
@@ -153,6 +154,8 @@ class AgentEnginePolicyTest {
         )
         assertFalse(ToolDefs.WEB_SEARCH in bare)
         assertFalse(ToolDefs.ASK_QUESTION in bare)
+        // Skill tools only when the skill store is wired.
+        assertTrue(bare.none { it in ToolDefs.SKILL_TOOLS })
         assertTrue(bare.none { it.startsWith("github_") })
         assertTrue(ToolDefs.DELETE_FILE in bare)
     }
@@ -821,6 +824,7 @@ class AgentEnginePolicyTest {
                 includeWebSearch = true, includeGitHub = true,
                 includeAskQuestion = true,
                 googleToolNames = ToolDefs.GOOGLE_TOOLS,
+                includeSkills = true,
             )
             val advertised = ToolDefs.all(
                 includeBrowser = true, includeDelegate = true,
@@ -828,6 +832,7 @@ class AgentEnginePolicyTest {
                 includeAskQuestion = true,
                 allowedNames = allowed,
                 googleTools = emptyList(),
+                includeSkills = true,
             ).map { it.name }.toSet()
             // Google schemas come from wiring; everything else
             // advertised == allowed.
