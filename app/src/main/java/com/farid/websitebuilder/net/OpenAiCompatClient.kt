@@ -1235,7 +1235,11 @@ class OpenAiCompatClient(
             // Pass-4 M7: an NDJSON lane flushing one object per
             // packet must be read to EOF; buffered-only detection
             // truncated it to the first object. Bare JSON keeps
-            // the early return for held-open lanes.
+            // the early return for held-open lanes. A mislabelled
+            // (application/json) NDJSON lane is recognised by
+            // shape inside readCappedBody: a delta chunk with no
+            // finish_reason is mid-stream by definition, however
+            // long the gap before the next object.
             val isNdjson = contentType?.lowercase()?.let {
                 it.contains("ndjson") || it.contains("jsonl")
             } ?: false
@@ -1436,12 +1440,47 @@ class OpenAiCompatClient(
     }
 
     /**
+     * True when [objectText] is a streaming chunk that cannot be
+     * the end of the reply: `choices[0].delta` present and no
+     * non-blank `finish_reason` (mirrors handleChunk's shape).
+     * A bare-JSON completion carries `message` instead, and a
+     * terminal chunk carries `finish_reason`; neither qualifies.
+     * Unparseable objects do not qualify either — they keep the
+     * grace behaviour below and handleChunk tolerates them.
+     */
+    private fun isStreamingDeltaObject(objectText: String): Boolean {
+        val chunk = try {
+            MiniJson.parse(objectText) as? Map<*, *>
+        } catch (e: IllegalArgumentException) {
+            null
+        } ?: return false
+        if (chunk["error"] != null) return false
+        val choice = (chunk["choices"] as? List<*>)
+            ?.firstOrNull() as? Map<*, *> ?: return false
+        val finish = choice["finish_reason"] as? String
+        if (!finish.isNullOrBlank()) return false
+        return choice["delta"] is Map<*, *>
+    }
+
+    /**
      * Read a whole non-SSE body, capped; [tooBig] is thrown past it.
      * Returns as soon as one complete top-level JSON object has
      * arrived (pass-3 L6): a lane holding the connection open after
      * its bare-JSON reply must not stall the turn to read-timeout.
      * NDJSON bodies keep scanning while non-whitespace is already
      * buffered after a completed object, bounded by the cap.
+     *
+     * The one exception to the early return is shape, not timing:
+     * a delta chunk with no finish_reason (see
+     * [isStreamingDeltaObject]) is mid-stream, so the body is read
+     * on to EOF or a terminal object even when the lane labelled
+     * it application/json and flushes objects seconds apart. The
+     * old grace-only wait truncated such a reply to its first
+     * object whenever the inter-object gap exceeded
+     * [NDJSON_GRACE_MS] — silently returning partial content as
+     * success. A delta stream that then dies without finish/EOF
+     * is bounded by the same read/idle timeouts as SSE and
+     * labelled NDJSON, instead of succeeding truncated.
      */
     private fun readCappedBody(
         source: okio.BufferedSource,
@@ -1452,6 +1491,7 @@ class OpenAiCompatClient(
         var scanned = 0L
         var depth = 0
         var started = false
+        var objectStart = -1L
         var inString = false
         var escaped = false
         while (true) {
@@ -1478,6 +1518,7 @@ class OpenAiCompatClient(
                 when (b) {
                     '"'.code.toByte() -> inString = true
                     '{'.code.toByte(), '['.code.toByte() -> {
+                        if (depth == 0) objectStart = scanned - 1
                         depth++
                         started = true
                     }
@@ -1487,20 +1528,37 @@ class OpenAiCompatClient(
                             // NDJSON (pass-4 M7): more objects may
                             // still be in flight; keep scanning.
                             started = false
+                            objectStart = -1L
                         } else if (started && depth == 0) {
-                            // One complete object. Pass-5 M5: an
-                            // NDJSON lane mislabelled application/json
-                            // flushes objects separately, so buffered-
-                            // only detection truncated to object one.
-                            // Grace-wait briefly for a next
-                            // non-whitespace byte; EOF or grace expiry
-                            // means a bare-JSON reply (held-open lanes
-                            // pay at most the grace).
-                            if (!awaitNextObjectByte(source, scanned)) {
-                                return source.readUtf8(scanned)
+                            // One complete object. A delta chunk
+                            // with no finish_reason is mid-stream
+                            // NDJSON mislabelled application/json:
+                            // keep reading to EOF/terminal however
+                            // long the gap (the grace-only wait
+                            // truncated it to "one " when the next
+                            // object arrived 1s later). Any other
+                            // object may be a complete bare-JSON
+                            // reply, so grace-wait briefly for a
+                            // next non-whitespace byte; EOF or
+                            // grace expiry means bare JSON
+                            // (held-open lanes pay at most the
+                            // grace, and a trailing usage object
+                            // flushed promptly is still captured).
+                            val objectText = if (objectStart >= 0) {
+                                source.buffer.clone().apply {
+                                    skip(objectStart)
+                                }.readUtf8(scanned - objectStart)
+                            } else {
+                                ""
                             }
-                            onActivity()
                             started = false
+                            objectStart = -1L
+                            if (!isStreamingDeltaObject(objectText)) {
+                                if (!awaitNextObjectByte(source, scanned)) {
+                                    return source.readUtf8(scanned)
+                                }
+                                onActivity()
+                            }
                         }
                     }
                 }

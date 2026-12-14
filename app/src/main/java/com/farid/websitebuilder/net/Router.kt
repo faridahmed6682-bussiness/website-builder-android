@@ -1545,10 +1545,14 @@ class Router(
         }
         // Pass-4 L4: normalize Gemini ids so google/gemini-x and
         // gemini-x are ONE candidate with one park identity.
-        // Dedupe by provider+model, merging supportsTools: tool
-        // support is a property of the model, so a pin recorded
-        // with supportsTools=false must not shadow the chain's
-        // tool-capable entry for the same model on a tool turn.
+        // Dedupe by provider+model, merging supportsTools
+        // restrictively: a chat-only flag on ANY ref for the same
+        // provider+model (e.g. an explicit pin) must gate the merged
+        // candidate out of tool turns. OR-merging upgraded a
+        // supportsTools=false Kilo pin via the free chain's
+        // tool-capable kilo-auto/free entry, so the tool turn landed
+        // on the very model flagged chat-only instead of falling
+        // through to openrouter/free.
         val merged = linkedMapOf<Pair<String, String>, ModelRef>()
         for (ref in withExplicit) {
             val normalized = ref.copy(
@@ -1560,7 +1564,7 @@ class Router(
                 normalized
             } else {
                 existing.copy(
-                    supportsTools = existing.supportsTools ||
+                    supportsTools = existing.supportsTools &&
                         normalized.supportsTools,
                 )
             }

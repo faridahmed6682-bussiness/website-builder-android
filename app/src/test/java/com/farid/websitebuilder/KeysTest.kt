@@ -1015,7 +1015,11 @@ class KeysPass4FixesTest {
         val result = store.scopeToAccount("uid-b")
         assertEquals(1, result.corruptDropped)
         assertEquals(1, result.quarantined)
-        assertEquals(1, store.purgeQuarantined())
+        // Purge removes BOTH separately-kept rows: uid-a's
+        // quarantined key (q:…) and the corrupt row, which pass-5
+        // L3 quarantines under bad: instead of deleting it.
+        assertEquals(2, store.quarantinedCount())
+        assertEquals(2, store.purgeQuarantined())
         assertEquals(0, store.quarantinedCount())
         assertEquals(0, store.purgeQuarantined())
     }

@@ -1736,9 +1736,11 @@ class AgentEngine(
                 // "max_tokens"): the reply was CUT OFF, not finished.
                 // It must never finish as a clean "stop" (the user
                 // would read half a plan/answer as complete), and
-                // tool calls in it must never execute — their
-                // arguments may be sliced mid-JSON (a half-written
-                // write_file payload). Instead spend a bounded
+                // tool calls in it must never execute — even
+                // syntactically complete arguments may carry a
+                // half-written payload (arguments sliced mid-JSON
+                // never reach here: the client 502s them and the
+                // Router falls back). Instead spend a bounded
                 // continuation round: text resumes where it stopped,
                 // calls are re-issued complete in smaller pieces.
                 if (isTruncatedFinish(result.finishReason)) {

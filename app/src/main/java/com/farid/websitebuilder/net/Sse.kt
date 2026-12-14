@@ -84,9 +84,14 @@ class SseParser {
         }
         when (field) {
             "data" -> {
-                // +1 for the '\n' joiner dispatch() will insert.
+                // +1 for the '\n' joiner dispatch() will insert
+                // BETWEEN lines: the first line has no joiner, so
+                // a joined payload of exactly MAX_SSE_EVENT_CHARS
+                // passes (exact cap, like the line cap).
+                val joiner = if (dataLines.isEmpty()) 0 else 1
                 if (dataLines.size >= MAX_SSE_DATA_LINES ||
-                    dataChars + value.length + 1 > MAX_SSE_EVENT_CHARS
+                    dataChars + joiner + value.length >
+                    MAX_SSE_EVENT_CHARS
                 ) {
                     throw IOException(
                         "SSE event exceeds $MAX_SSE_EVENT_CHARS chars; " +
@@ -94,7 +99,7 @@ class SseParser {
                     )
                 }
                 dataLines.add(value)
-                dataChars += value.length + 1
+                dataChars += joiner + value.length
             }
             "event" -> if (value.length <= MAX_SSE_FIELD_CHARS) event = value
             // Length first: contains() must not scan a line-sized

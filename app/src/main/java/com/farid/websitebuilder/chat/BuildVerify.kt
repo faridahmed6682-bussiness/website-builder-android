@@ -1395,6 +1395,18 @@ object BuildVerify {
     private fun maskCode(src: String): String = maskCodeFull(src).text
 
     /**
+     * The `/` of `</div>` / `</>`: without this, single-line JSX
+     * (`<span>x</span></div>`) masked everything between the two
+     * closing slashes as a regex literal and reported both tags
+     * unclosed.
+     */
+    private fun isJsxClosingSlash(src: String, index: Int): Boolean =
+        index > 0 && src[index - 1] == '<' &&
+            (src.startsWith("/>", index) ||
+                Regex("""^/[A-Za-z][\w.-]*\s*>""")
+                    .containsMatchIn(src.substring(index)))
+
+    /**
      * Blank comments, string/template/regex contents while keeping
      * length, newlines and delimiters, so offsets/lines in the mask
      * match the original. Template `${...}` expressions stay live.
@@ -1430,6 +1442,15 @@ object BuildVerify {
         )
         fun inExpression(index: Int): Boolean {
             val prev = prevSignificant(index) ?: return true
+            if (prev == '>') {
+                // `=> "x"` is an expression; `<p>"quoted"</p>`
+                // is JSX text — the quote there is not a string
+                // delimiter (treating it as one reported an
+                // unterminated string for ordinary quoted copy).
+                var j = index - 1
+                while (j >= 0 && src[j].isWhitespace()) j--
+                return j > 0 && src[j - 1] == '='
+            }
             if (prev in exprPrevChars) return true
             return prevWord(index) in exprPrevWords
         }
@@ -1491,7 +1512,8 @@ object BuildVerify {
                 c == '`' && inExpression(i) -> {
                     inTemplate = true; templateStart = i; i++
                 }
-                c == '/' && inExpression(i) -> {
+                c == '/' && inExpression(i) &&
+                    !isJsxClosingSlash(src, i) -> {
                     // Possible regex literal: look ahead for its end
                     // on this line; otherwise it is division.
                     var j = i + 1

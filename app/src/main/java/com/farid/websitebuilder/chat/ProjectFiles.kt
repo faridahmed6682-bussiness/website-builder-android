@@ -753,9 +753,15 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
             }
             if (stack.isNotEmpty()) walkTruncated = true
         }
-        var moreMatchesPossible = false
+        // Exact-cap honesty: reaching the cap does not by itself
+        // mean truncation (the remaining lines/files may hold no
+        // further match — e.g. only the empty line after a final
+        // newline). Keep scanning, without collecting, until one
+        // more match proves truncation or everything is scanned.
+        // Bounded by the same file cap and deadline as collecting.
+        var moreMatchesExist = false
         for (file in candidates) {
-            if (matches.size >= cap || filesScanned >= MAX_SEARCH_FILES) break
+            if (moreMatchesExist || filesScanned >= MAX_SEARCH_FILES) break
             filesScanned++
             // Never scan secret files, whether named as such or reached
             // through an innocently-named symlink (canonical check).
@@ -809,6 +815,10 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
                     line.contains(query, ignoreCase = true)
                 }
                 if (hit) {
+                    if (matches.size >= cap) {
+                        moreMatchesExist = true
+                        break
+                    }
                     matches.add(
                         SearchMatch(
                             path = relative(file),
@@ -816,23 +826,17 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
                             text = line.trim().take(MAX_MATCH_LINE_CHARS),
                         ),
                     )
-                    if (matches.size >= cap) {
-                        if (index < lines.lastIndex) {
-                            moreMatchesPossible = true
-                        }
-                        break
-                    }
                 }
             }
         }
         // Exactly-at-cap with everything scanned is complete,
-        // not truncated: only unscanned candidates / lines or
-        // an unfinished walk count.
+        // not truncated: only a proven further match, unscanned
+        // candidates (file cap), or an unfinished walk count.
         ProjectSearchResult(
             matches,
             truncated = walkTruncated ||
                 filesScanned < candidates.size ||
-                moreMatchesPossible,
+                moreMatchesExist,
         )
     }
 

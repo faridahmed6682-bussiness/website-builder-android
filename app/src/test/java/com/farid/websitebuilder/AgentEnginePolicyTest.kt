@@ -1881,14 +1881,19 @@ class AgentEnginePolicyTest {
 
     @Test
     fun truncatedLengthToolCallIsNotExecuted() {
-        // A length-cut tool call's arguments may be sliced
-        // mid-JSON: never execute it; the model re-issues it
-        // complete on the continuation round.
+        // A length-cut tool call must never execute; the model
+        // re-issues it complete on the continuation round. The
+        // arguments here are syntactically complete JSON (the
+        // cut landed after the call, so its content may still
+        // be short of what the model meant to write): arguments
+        // sliced mid-JSON never reach the engine at all — the
+        // client 502s them and the Router falls back to the
+        // next candidate (RouterTest pins that layer).
         val script = ConcurrentLinkedQueue<String>()
         script.add(
             sseTool(
                 "c1", ToolDefs.WRITE_FILE,
-                "{\"path\":\"a.txt\",\"content\":\"partial",
+                "{\"path\":\"a.txt\",\"content\":\"partial\"}",
                 finishReason = "length",
             ),
         )
