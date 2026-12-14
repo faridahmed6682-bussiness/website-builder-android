@@ -979,7 +979,7 @@ class BrowserFilesTest {
     }
 
     @Test
-    fun `download url safety and final hop reconfirm`() {
+    fun `download url safety`() {
         assertTrue(BrowserController.isSafeDownloadUrl("https://example.com/file.pdf"))
         assertFalse(
             BrowserController.isSafeDownloadUrl("https://user@example.com/file.pdf")
@@ -989,28 +989,11 @@ class BrowserFilesTest {
         )
         assertFalse(BrowserController.isSafeDownloadUrl("https://example.com/a b.pdf"))
         assertFalse(BrowserController.isSafeDownloadUrl("file:///etc/passwd"))
-
-        // Same host/type/name: no re-confirm.
-        assertFalse(
-            BrowserController.downloadNeedsReconfirm(
-                "example.com", "application/pdf", "report.pdf",
-                "example.com", "application/pdf", "report.pdf",
-            )
-        )
-        // Redirect to another host serving an APK under a benign name.
-        assertTrue(
-            BrowserController.downloadNeedsReconfirm(
-                "example.com", "application/pdf", "report.pdf",
-                "evil.example", "application/vnd.android.package-archive",
-                "report.pdf",
-            )
-        )
-        assertTrue(
-            BrowserController.downloadNeedsReconfirm(
-                "example.com", null, "report.pdf",
-                "example.com", null, "report.apk",
-            )
-        )
+        // No download / download-changed card exists any more
+        // (owner order): a redirect to another host/name/type
+        // saves under per-hop validation + the size cap. The
+        // no-card source contract is pinned in
+        // `no card blocks navigate click type download or site approval`.
     }
 
     private fun vaultCookie(
@@ -1467,37 +1450,12 @@ class BrowserFilesTest {
     }
 
     @Test
-    fun `download reconfirm covers origin path and active content`() {
+    fun `download active content classification`() {
         assertTrue(BrowserController.isExecutableDownload("page.html", null))
         assertTrue(BrowserController.isExecutableDownload("icon.svg", null))
         assertTrue(BrowserController.isExecutableDownload("file.apk.pdf", null))
         assertTrue(BrowserController.isExecutableDownload("bundle.zip", null))
         assertFalse(BrowserController.isExecutableDownload("photo.jpg", null))
-        // Same host/name/type but a different path or port: re-confirm.
-        assertTrue(
-            BrowserController.downloadNeedsReconfirm(
-                "example.com", "application/pdf", "report.pdf",
-                "example.com", "application/pdf", "report.pdf",
-                approvedUrl = "https://example.com/files/report.pdf",
-                finalUrl = "https://example.com/other/report.pdf",
-            )
-        )
-        assertTrue(
-            BrowserController.downloadNeedsReconfirm(
-                "example.com", "application/pdf", "report.pdf",
-                "example.com", "application/pdf", "report.pdf",
-                approvedUrl = "https://example.com/files/report.pdf",
-                finalUrl = "https://example.com:8443/files/report.pdf",
-            )
-        )
-        assertFalse(
-            BrowserController.downloadNeedsReconfirm(
-                "example.com", "application/pdf", "report.pdf",
-                "example.com", "application/pdf", "report.pdf",
-                approvedUrl = "https://example.com/files/report.pdf",
-                finalUrl = "https://example.com/files/report.pdf",
-            )
-        )
     }
 
     // ============================================================ pass 5
@@ -1611,21 +1569,13 @@ class BrowserFilesTest {
     }
 
     @Test
-    fun `prompt text capped and download query change reconfirms`() {
+    fun `prompt text capped`() {
         assertEquals(
             "hello world",
             BrowserController.cleanDialogText("hello\u202E world", 200),
         )
         assertEquals(
             5, BrowserController.cleanDialogText("123456789", 5).length,
-        )
-        assertTrue(
-            BrowserController.downloadNeedsReconfirm(
-                "example.com", "application/pdf", "report.pdf",
-                "example.com", "application/pdf", "report.pdf",
-                approvedUrl = "https://example.com/f/report.pdf?v=1",
-                finalUrl = "https://example.com/f/report.pdf?v=2",
-            )
         )
     }
 
@@ -1685,11 +1635,13 @@ class BrowserFilesTest {
     }
 
     @Test
-    fun `no card blocks navigate click type or site approval`() {
-        // Owner order: browsing never waits on a permission card.
-        // Pin the source contract: the site gate auto-allows and
-        // click/type contain no confirmation call. Downloads and
-        // explicit private-network opens may still confirm.
+    fun `no card blocks navigate click type download or site approval`() {
+        // Owner order: browsing/downloads never wait on a
+        // permission card, and a private/local agent open is a
+        // hard refusal, not a card. Pin the source contract:
+        // the site gate auto-allows, click/type/download contain
+        // no confirmation call, and no confirm site/string
+        // remains anywhere in the controller.
         var dir: File? = File("").absoluteFile
         var source: String? = null
         repeat(5) {
@@ -1738,6 +1690,42 @@ class BrowserFilesTest {
         assertFalse(type.contains("confirmWithUser"))
         // Sensitive-field refusal is not a card and must stay.
         assertTrue(type.contains("sensitiveFieldReason"))
+        // No confirm site or card string anywhere: downloads
+        // proceed, private/local agent opens hard-refuse.
+        for (banned in listOf(
+            "confirmWithUser",
+            "ConfirmationRequest",
+            "ConfirmationDeclined",
+            ".confirmer",
+            "downloadNeedsReconfirm",
+            "Download file?",
+            "Download changed",
+            "Open a private/local page?",
+        )) {
+            assertFalse(banned, text.contains(banned))
+        }
+        val download = bodyOf(
+            "private fun onDownloadRequested",
+            "private fun saveDownloadStream",
+        )
+        // Caps/validation refusals stay: private/cleartext
+        // refusal, per-hop DNS/private checks, size cap.
+        assertTrue(download.contains("needsPrivateAllowanceParts"))
+        assertTrue(download.contains("dnsVerdict"))
+        assertTrue(download.contains("MAX_DOWNLOAD_BYTES"))
+        assertTrue(download.contains("downloadSlots.tryAcquire()"))
+        val navigate = bodyOf(
+            "private suspend fun navigateInternal",
+            "suspend fun navigateUser(",
+        )
+        assertTrue(
+            navigate.contains(
+                "private/local or cleartext page ",
+            ),
+        )
+        assertTrue(
+            navigate.contains("for the agent; open it yourself"),
+        )
     }
 
     @Test

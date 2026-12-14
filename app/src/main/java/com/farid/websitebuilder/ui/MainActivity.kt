@@ -401,7 +401,7 @@ class MainActivity : AppCompatActivity() {
                                 }?.title
                             ?: "Another chat"
                         toast(
-                            "Waiting for permission: $title — " +
+                            "অনুমতির অপেক্ষায়: $title — " +
                                 request.toolName,
                         )
                     }
@@ -2559,9 +2559,9 @@ class MainActivity : AppCompatActivity() {
     /**
      * Approve-edits action: pre-authorise project file edits/writes
      * for the NEXT send in the open chat only, so a background build
-     * does not stall on a confirmation card nobody sees. Delete
-     * and sensitive paths still ask (engine policy); GitHub
-     * writes, browser actuation and delegate slices never card.
+     * does not stall on a confirmation card nobody sees. Only
+     * delete/destructive still asks (engine policy, Bengali
+     * card); everything else never cards.
      */
     private fun toggleApproveEdits() {
         val sessionId = currentSessionId
@@ -2578,8 +2578,9 @@ class MainActivity : AppCompatActivity() {
             App.armLivePreAuthorizedEdits(sessionId)
             toast(
                 "File edits pre-approved for the next message — " +
-                    "deletes and sensitive files will still ask " +
-                    "for permission as before.",
+                    "only deletes/destructive actions will still " +
+                    "ask (Bengali card); sensitive files are " +
+                    "refused outright, never carded.",
             )
         }
     }
@@ -2939,29 +2940,54 @@ class MainActivity : AppCompatActivity() {
                     ?: cachedStoredSessions
                         .firstOrNull { it.id == request.sessionId }?.title
                     ?: "Another chat"
+                // Owner order: this card only ever shows for
+                // delete/destructive tools, and it is in Bengali.
+                val isDelete = request.toolName in setOf(
+                    "delete_file", "delete_dir",
+                )
+                val isMoveOverwrite = request.toolName == "move_file"
+                val isCancelReminder =
+                    request.toolName == "cancel_reminder"
+                val isImportOverwrite =
+                    request.toolName == "github_import"
+                val isScreenshotOverwrite =
+                    request.toolName == "browse_screenshot"
                 val message = buildString {
-                    append("Chat: ")
+                    append("চ্যাট: ")
                     append(chatTitle)
-                    append("\nTool: ")
-                    append(request.toolName)
-                    append("\n\nThe assistant wants to do this:")
                     append("\n\n")
-                    append(request.summary)
-                    if (request.detail.isNotBlank() &&
-                        request.detail != request.summary
-                    ) {
-                        append("\n")
-                        append(request.detail)
-                    }
+                    append(request.detail.ifBlank { request.summary })
                     if (request.spoken) {
-                        append("\n\n(Instruction from the live call)")
+                        append("\n\n(লাইভ কল থেকে নির্দেশ)")
                     }
-                    append("\n\nRun it? If you say no, it won't happen.")
+                    append(
+                        "\n\nনা বললে এটি করা হবে না।",
+                    )
                 }
                 val dialog = AlertDialog.Builder(this@MainActivity)
-                    .setTitle("Permission needed")
+                    .setTitle(
+                        when {
+                            isDelete -> "ডিলিট করবেন?"
+                            isMoveOverwrite ->
+                                "আগের ফাইলটি ডিলিট করে বদলে দেবেন?"
+                            isCancelReminder ->
+                                "রিমাইন্ডার বাতিল করবেন?"
+                            isImportOverwrite ->
+                                "আগের ফাইল ডিলিট করে ইমপোর্ট করবেন?"
+                            isScreenshotOverwrite ->
+                                "আগের ফাইল ডিলিট করে স্ক্রিনশট বসাবেন?"
+                            else -> "ডিলিট করবেন?"
+                        },
+                    )
                     .setMessage(message)
-                    .setPositiveButton("Yes, run it") { _, _ ->
+                    .setPositiveButton(
+                        when {
+                            isMoveOverwrite || isImportOverwrite ||
+                                isScreenshotOverwrite -> "হ্যাঁ, বদলে দিন"
+                            isCancelReminder -> "হ্যাঁ, বাতিল করুন"
+                            else -> "হ্যাঁ, ডিলিট করুন"
+                        },
+                    ) { _, _ ->
                         // Re-check at approval time, not just show
                         // time: delete/stop while the dialog was up
                         // denies, even if the tap lands first.
@@ -2979,7 +3005,7 @@ class MainActivity : AppCompatActivity() {
                             )
                         }
                     }
-                    .setNegativeButton("No, don't run it") { _, _ ->
+                    .setNegativeButton("না") { _, _ ->
                         if (cont.isActive) {
                             cont.resume(ConfirmationOutcome.DECLINED)
                         }

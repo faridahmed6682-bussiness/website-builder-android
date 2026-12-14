@@ -1441,11 +1441,15 @@ object MemoryTools {
     )
 
     /**
-     * No tool here needs a confirmation card: all effects are local,
-     * reversible (cancel / mark done) and user-asked. Wiring should
-     * still keep them off subagents and out of SEARCH/IMAGE modes.
+     * Owner order: no confirmation card except delete/destructive.
+     * There is no delete_memory tool; the one delete-type tool is
+     * [CANCEL_REMINDER] (it destroys a pending reminder), so only
+     * it cards. Saving/reading memory, lessons, goals and
+     * reminders run straight through. Wiring should still keep
+     * them off subagents and out of SEARCH/IMAGE modes.
      */
-    fun requiresConfirmation(name: String): Boolean = false
+    fun requiresConfirmation(name: String): Boolean =
+        name == CANCEL_REMINDER
 
     /** Executor over the app store + WorkManager, reminders re-armed. */
     fun create(context: Context): MemoryToolExecutor {

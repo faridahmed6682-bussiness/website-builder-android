@@ -213,9 +213,7 @@ object ToolDefs {
      * Browser tools that only look at the current page. Navigate /
      * back / reload issue GETs in the signed-in browser (logout /
      * confirm / exfiltration links), so they are actuation, not
-     * read (owner rule: no card, but the exfiltration gate in
-     * [requiresConfirmation] still applies after a private
-     * read). Scroll is also
+     * read (owner rule: no card for browser work at all). Scroll is also
      * actuation-adjacent (it can trigger lazy-load GETs), so it is
      * not a read tool either — IMAGE/SEARCH never get it — but it
      * needs no confirmation: it only moves the viewport of a page
@@ -249,8 +247,8 @@ object ToolDefs {
 
     /**
      * Tools that read private data (mail, files, repo, live page).
-     * After one runs, a long-query outbound URL/search is treated
-     * as a possible exfiltration channel and gated (H2).
+     * Kept for outbound accounting; a long outbound call after a
+     * private read no longer cards (owner order).
      */
     val PRIVATE_READ_TOOLS: Set<String> =
         READ_ONLY_FILE_TOOLS + GITHUB_READ_TOOLS + GOOGLE_TOOLS +
@@ -274,10 +272,11 @@ object ToolDefs {
      * the set (audit C2), handler availability gates the groups.
      * CODER and GENERAL both get everything wired (Slice B parity:
      * GENERAL is a full agent — file writes, delegate_slices and
-     * GitHub writes included; the fences are unchanged:
-     * [requiresConfirmation] still gates delete/secret/exfil calls
-     * and the GitHub fence still refuses secret files and
-     * non-owned repos); IMAGE stays read-only plus generate_image;
+     * GitHub writes included; the fences are unchanged: only
+     * delete/destructive calls card ([requiresConfirmation],
+     * Bengali card), secret files are refused outright and the
+     * GitHub fence still refuses secret files and non-owned
+     * repos); IMAGE stays read-only plus generate_image;
      * SEARCH is web + browser-read only. [AgentEngine]
      * enforces this same set at dispatch, so advertised ==
      * dispatchable. [googleToolNames] is the connected subset of
@@ -458,20 +457,10 @@ object ToolDefs {
      * fetches/searches stay ungated.
      */
     /**
-     * Cumulative outbound budget after a private read (pass-5 H3):
-     * chunked short calls (39-char URL tails, 80-char queries)
-     * each stay under the per-call thresholds, so the gate also
-     * fires once outbound characters beyond the free allowance
-     * would exceed this. Approval of a gated call resets the
-     * budget in the engine.
-     *
-     * Parity chat H2: the first [EXFIL_OUTBOUND_FREE_CHARS]
-     * outbound characters in a window are not counted against
-     * this budget at all — 80 total was one ordinary research
-     * step (a 50-char search + one fetch), so legitimate turns
-     * gated constantly. Effective ungated total per window is
-     * FREE + BUDGET; chunked exfiltration still gates once past
-     * it, and the per-call thresholds are unchanged.
+     * Cumulative outbound budget after a private read (pass-5 H3),
+     * kept as exfil-risk classification/accounting only: since
+     * the owner's no-card order it never raises a confirmation
+     * card, however far past the budget a call goes.
      */
     const val EXFIL_OUTBOUND_BUDGET_CHARS = 80
     const val EXFIL_OUTBOUND_FREE_CHARS = 240
@@ -520,8 +509,7 @@ object ToolDefs {
         args: JsonValue.Obj,
         outboundCharsBefore: Int = 0,
     ): Boolean {
-        // Cumulative chunking gate (pass-5 H3), checked first so
-        // a sequence of individually-short calls still gates.
+        // Cumulative chunking classification (pass-5 H3).
         if (outboundChars(name, args) > 0 &&
             outboundCharsBefore + outboundChars(name, args) >
             EXFIL_OUTBOUND_BUDGET_CHARS
@@ -546,7 +534,8 @@ object ToolDefs {
     /**
      * Whether [path] is secret-shaped (never merely executable
      * config): `.env*`, credential/key files, `.git/` internals.
-     * Writing one always needs confirmation, build or not.
+     * Classification only — secret access itself is hard-refused
+     * by ProjectFiles/the GitHub fence, never carded.
      */
     fun isSecretPath(path: String): Boolean {
         val normalized = path.trim().replace('\\', '/').lowercase()
@@ -601,13 +590,10 @@ object ToolDefs {
     }
 
     /**
-     * Whether writing [path] locally needs a confirmation card:
-     * secret-shaped paths always; other sensitive/executable
-     * paths (CI workflows, shell scripts, Gradle/Docker, hooks)
-     * too — except ordinary website-build config, which is the
-     * build the user asked for. The engine's canonical-target
-     * gate must use this same predicate (not [isSensitivePath])
-     * or package.json/vite.config writes card again there.
+     * Whether [path] is secret-shaped or sensitive/executable
+     * beyond ordinary website-build config. Classification only:
+     * since the owner's no-card order this no longer raises a
+     * confirmation card for any write.
      */
     fun requiresPathConfirmation(path: String): Boolean =
         isSecretPath(path) ||
@@ -615,31 +601,29 @@ object ToolDefs {
 
     /**
      * Whether one call needs explicit user confirmation before it
-     * runs. Website-build work never cards: creating, overwriting
-     * or editing project files (incl. package.json / vite.config)
-     * and delegating slices — coder slices included — run
-     * straight through, because the user asked for the build and
-     * the work is visible in the working panel. Cards stay for
-     * the destructive/secret cases: delete, secret or
-     * executable-config paths ([requiresPathConfirmation]),
-     * and outbound calls that look like exfiltration after a
-     * private read (pass-4 H2 / pass-5 H3). GitHub writes and
-     * browser actuation never card (owner order). Note the
-     * exfiltration gate does NOT cover GitHub writes
-     * ([outboundChars] is 0 for them); the GitHub fence still
-     * refuses secret files/token-shaped content and any write
-     * to a non-owned repo (no auto-confirmation flag).
-     * Two local-write exceptions card despite the owner order,
-     * because their payload is not the build the user asked for:
-     * [GITHUB_IMPORT] with overwrite=true (a whole foreign repo
-     * replacing existing project files) or into a sensitive /
-     * executable-config destination, and [BROWSE_SCREENSHOT]
-     * overwriting an existing file ([writeTargetExists], probed
-     * by the engine) or landing on a sensitive path. Sensitive /
-     * executable-config files INSIDE an import bundle are not
-     * carded one by one — they are refused/skipped by the import
-     * fence (parseGitHubZipball + the wiring sink), so approval
-     * of an overwrite can never plant them.
+     * runs. Owner order (2026-12-15): NO permission/confirmation
+     * card for anything except delete/destructive-like actions —
+     * delete_file, delete_dir, a move_file that overwrites an
+     * existing destination, the memory delete-type tool
+     * (cancel_reminder, via [MemoryTools.requiresConfirmation]),
+     * and the parity destructive overwrites: a github_import
+     * with overwrite=true (a foreign repo replacing existing
+     * project files) and a browse_screenshot replacing an
+     * existing file ([writeTargetExists], probed by the engine).
+     * Everything else runs straight through with no card: build
+     * writes/edits (incl. secret-shaped or executable-config
+     * paths), a sensitive import/screenshot destination alone,
+     * outbound web_fetch/web_search/browser calls however long
+     * or exfil-shaped, generate_image (incl. overwrite), GitHub
+     * writes and delegation. The hard fences are NOT cards and
+     * stay intact: ProjectFiles/ExtraBuildTools still refuse
+     * secret-file access, sensitive/executable files inside an
+     * import bundle are refused/skipped by the import fence,
+     * the screenshot sink refuses sensitive paths, and the
+     * GitHub fence still refuses secret files, token-shaped
+     * content and non-owned-repo writes. [privateDataRead] and
+     * [outboundCharsBefore] are kept for call-site compatibility;
+     * neither gates any more.
      */
     fun requiresConfirmation(
         name: String,
@@ -647,123 +631,19 @@ object ToolDefs {
         writeTargetExists: Boolean = false,
         privateDataRead: Boolean = false,
         outboundCharsBefore: Int = 0,
-    ): Boolean {
-        // After a private-data read, outbound calls carrying a
-        // long URL tail / host / search query gate as possible
-        // exfiltration even when their plain policy would not
-        // (pass-4 H2); the cumulative budget gates chunked short
-        // calls too (pass-5 H3).
-        if (privateDataRead &&
-            isExfilRisk(name, args, outboundCharsBefore)
-        ) {
-            return true
-        }
-        return when (name) {
-            DELETE_FILE -> true
-            WRITE_FILE, EDIT_FILE ->
-                requiresPathConfirmation(args.optString("path"))
-            // ExtraBuildTools names (chat/ExtraBuildTools.kt),
-            // gated here too so folding them into the advertised
-            // set cannot resurrect build-write cards: multi_replace
-            // is an edit, move_file is a rename (gates only when
-            // it would overwrite or touch a gated path),
-            // delete_dir is a delete, generate_image sends the
-            // prompt off-device (external send: overwrite / gated
-            // destination / exfil-shaped prompt still card).
-            "multi_replace", "multi_replace_file_content" ->
-                requiresPathConfirmation(
-                    args.optString("path").ifBlank {
-                        args.optString("TargetFile")
-                    },
-                )
-            "move_file", "move" ->
-                args.optBoolean("overwrite", false) ||
-                    requiresPathConfirmation(
-                        args.optString("source_path").ifBlank {
-                            args.optString("SourcePath")
-                        },
-                    ) ||
-                    requiresPathConfirmation(
-                        args.optString("destination_path").ifBlank {
-                            args.optString("DestinationPath")
-                        },
-                    )
-            "delete_dir" -> true
-            "generate_image", "generate_image_pollinations" ->
-                args.optBoolean("overwrite", false) ||
-                    (args.optString("path").isNotBlank() &&
-                        // An image landing on any sensitive path
-                        // (package.json included) is not build
-                        // config writing; keep the fence predicate.
-                        isSensitivePath(args.optString("path"))) ||
-                    (privateDataRead &&
-                        (args.optString("prompt").ifBlank {
-                            args.optString("Prompt")
-                        }.length > 80 ||
-                            outboundCharsBefore +
-                            args.optString("prompt").ifBlank {
-                                args.optString("Prompt")
-                            }.length > EXFIL_OUTBOUND_BUDGET_CHARS))
-            // Owner order: browser work never blocks on a
-            // permission card (opening Google AI Studio failed
-            // waiting for a confirmation that never arrived).
-            // The exfiltration gate above still cards long
-            // outbound URLs after a private read.
-            BROWSE_CLICK, BROWSE_TYPE, BROWSE_NAVIGATE,
-            BROWSE_BACK, BROWSE_FORWARD, BROWSE_RELOAD,
-            BROWSE_PRESS_KEY, BROWSE_HOVER -> false
-            // Screenshot writes a file: a fresh timestamped PNG
-            // runs straight through, replacing an existing file
-            // or landing on a sensitive path cards (the wiring
-            // sink also refuses sensitive paths outright).
-            BROWSE_SCREENSHOT -> writeTargetExists ||
-                (args.optString("path").isNotBlank() &&
-                    isSensitivePath(args.optString("path")))
-            // Path-carried data gates too, not just a long query
-            // (pass-4 H2): a >160-char tail or >512-char URL is
-            // not an ordinary page fetch.
-            WEB_FETCH -> urlQueryLength(args.optString("url")) > 64 ||
-                urlTailLength(args.optString("url")) > 160 ||
-                args.optString("url").length > 512
-            WEB_SEARCH, GITHUB_CODE_SEARCH ->
-                args.optString("query").length > 200
-            // Import is a local bulk write of foreign content,
-            // not a GitHub write: overwriting existing project
-            // files, or importing into a sensitive/executable
-            // destination, needs the user's OK first. A plain
-            // import that keeps existing files runs straight
-            // through; sensitive/executable files inside the
-            // bundle are refused by the import fence either way.
-            GITHUB_IMPORT ->
-                args.optBoolean("overwrite", false) ||
-                    (args.optString("path").isNotBlank() &&
-                        requiresPathConfirmation(
-                            args.optString("path"),
-                        ))
-            // Owner order: GitHub write/build work never blocks
-            // on a permission card (background write failed
-            // waiting for a confirmation nobody could give,
-            // screenshot 15691). Same as browser actuation
-            // above. The exfiltration gate at the top does not
-            // cover GitHub writes (outboundChars is 0 for them);
-            // the GitHub fence still refuses secret files,
-            // token-shaped content and non-owned-repo writes.
-            in GITHUB_WRITE_TOOLS -> false
-            // Delegation is build work the user asked for; the
-            // slices' own delete/secret/exfil calls still gate
-            // at their own dispatch. No card for spawning coders.
-            DELEGATE_SLICES -> false
-            // Memory/goals/reminders + version snapshots are
-            // local, reversible, user-asked state (MemoryTools /
-            // ProjectVersions); no card. Restore/delete of a
-            // snapshot is menu-only behind its own dialog.
-            in MEMORY_TOOLS -> MemoryTools.requiresConfirmation(name)
-            in VERSION_TOOLS -> false
-            ExtraBuildTools.ANALYZE_PROJECT,
-            ExtraBuildTools.READ_MULTIPLE_FILES,
-            ExtraBuildTools.PLAN -> false
-            else -> false
-        }
+    ): Boolean = when (name) {
+        DELETE_FILE, ExtraBuildTools.DELETE_DIR -> true
+        // Site alias spellings card exactly like the canonical
+        // names, so an aliased destructive call cannot slip past.
+        ExtraBuildTools.MOVE_FILE, "move" ->
+            args.optBoolean("overwrite", false)
+        // Destructive overwrites (parity): replacing existing
+        // project files with a foreign repo, or an existing file
+        // with a screenshot, deletes what was there.
+        GITHUB_IMPORT -> args.optBoolean("overwrite", false)
+        BROWSE_SCREENSHOT -> writeTargetExists
+        in MEMORY_TOOLS -> MemoryTools.requiresConfirmation(name)
+        else -> false
     }
 
     /** Top-level argument keys each tool accepts (schemas say so too). */

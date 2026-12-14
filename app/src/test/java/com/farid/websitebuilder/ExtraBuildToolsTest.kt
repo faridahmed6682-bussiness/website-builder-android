@@ -126,10 +126,10 @@ class ExtraBuildToolsTest {
             ExtraBuildTools.allowedNames(AgentMode.SEARCH),
         )
 
-        // Owner rule: no confirmation cards for build writes.
-        // multi_replace (edit) and move_file (rename) run
-        // straight through on ordinary/build-config paths;
-        // secret/executable paths and move-overwrite still gate.
+        // Owner order: no confirmation cards except
+        // delete/destructive. multi_replace (incl. secret paths)
+        // and a plain move run straight through; only
+        // move-overwrite and delete_dir card.
         assertFalse(
             ExtraBuildTools.requiresConfirmation(
                 ExtraBuildTools.MULTI_REPLACE,
@@ -142,7 +142,7 @@ class ExtraBuildToolsTest {
                 args("""{"path":"package.json"}"""),
             ),
         )
-        assertTrue(
+        assertFalse(
             ExtraBuildTools.requiresConfirmation(
                 ExtraBuildTools.MULTI_REPLACE,
                 args("""{"path":".env"}"""),
@@ -167,7 +167,9 @@ class ExtraBuildToolsTest {
                 ),
             ),
         )
-        assertTrue(
+        // Move onto a secret-shaped destination without
+        // overwrite: no card (executor refuses secret paths).
+        assertFalse(
             ExtraBuildTools.requiresConfirmation(
                 ExtraBuildTools.MOVE_FILE,
                 args(
@@ -191,28 +193,29 @@ class ExtraBuildToolsTest {
                 ExtraBuildTools.PLAN, args("{}"),
             ),
         )
-        // Plain new image: no gate. Overwrite / sensitive path /
-        // long prompt after a private read: gate.
+        // Image generation never cards: plain, overwrite,
+        // sensitive path and long prompt after a private read
+        // all run straight through (owner order).
         assertFalse(
             ExtraBuildTools.requiresConfirmation(
                 ExtraBuildTools.GENERATE_IMAGE,
                 args("""{"prompt":"a red shop"}"""),
             ),
         )
-        assertTrue(
+        assertFalse(
             ExtraBuildTools.requiresConfirmation(
                 ExtraBuildTools.GENERATE_IMAGE,
                 args("""{"prompt":"x","overwrite":true}"""),
             ),
         )
-        assertTrue(
+        assertFalse(
             ExtraBuildTools.requiresConfirmation(
                 ExtraBuildTools.GENERATE_IMAGE,
                 args("""{"prompt":"x","path":"package.json"}"""),
             ),
         )
         val longPrompt = "p".repeat(200)
-        assertTrue(
+        assertFalse(
             ExtraBuildTools.requiresConfirmation(
                 ExtraBuildTools.GENERATE_IMAGE,
                 args("""{"prompt":"$longPrompt"}"""),

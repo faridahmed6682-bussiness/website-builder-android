@@ -57,7 +57,7 @@ import kotlinx.coroutines.withContext
  *    A card that does not disclose which risk applies is a blind
  *    confirmation, however the flags are injected.
  *  - No confirmer / background / timeout / dismissal = deny for
- *    anything that still cards (delete, secret paths, exfil).
+ *    anything that still cards (delete/destructive only).
  *
  * [isAvailable] gates advertising: the engine only offers github_*
  * tools while GitHub is connected, VERIFIED (pass-4 M7 — an

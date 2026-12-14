@@ -158,10 +158,10 @@ class JinaReaderTest {
                 args("""{"url":"https://example.com/article"}"""),
             ),
         )
-        // Long query string still gates as an exfiltration channel —
-        // it would also be the URL handed to the reader on fallback.
+        // Long query string: exfil-shaped, but no card (owner
+        // order — only delete/destructive cards).
         val longQuery = "https://example.com/?q=" + "a".repeat(100)
-        assertTrue(
+        assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.WEB_FETCH,
                 args("""{"url":"$longQuery"}"""),

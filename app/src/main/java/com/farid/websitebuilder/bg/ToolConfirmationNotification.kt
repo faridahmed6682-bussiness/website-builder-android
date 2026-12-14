@@ -57,6 +57,9 @@ object ToolConfirmationNotification {
         chatId: String?,
         title: String,
         body: String,
+        // Owner order: delete/destructive cards are in Bengali.
+        approveLabel: String = "হ্যাঁ, ডিলিট করুন",
+        denyLabel: String = "না",
     ): Outcome {
         val appContext = context.applicationContext
         Notifications.ensureChannels(appContext)
@@ -74,7 +77,10 @@ object ToolConfirmationNotification {
         val posted = Notifications.notifySafe(
             appContext,
             notificationId,
-            buildNotification(appContext, token, chatId, title, body),
+            buildNotification(
+                appContext, token, chatId, title, body,
+                approveLabel, denyLabel,
+            ),
         )
         if (!posted) {
             PendingToolConfirmations.cancel(token)
@@ -102,6 +108,8 @@ object ToolConfirmationNotification {
         chatId: String?,
         title: String,
         body: String,
+        approveLabel: String,
+        denyLabel: String,
     ): Notification {
         val channel = Notifications.CHANNEL_AGENT_NEEDS_INPUT
         return NotificationCompat.Builder(context, channel)
@@ -131,12 +139,12 @@ object ToolConfirmationNotification {
             )
             .addAction(
                 R.drawable.ic_stat_notification,
-                "Yes, run it",
+                approveLabel,
                 actionPendingIntent(context, token, approve = true),
             )
             .addAction(
                 R.drawable.ic_stat_notification,
-                "No, do not run it",
+                denyLabel,
                 actionPendingIntent(context, token, approve = false),
             )
             // Swipe-dismiss is an explicit no, never a silent yes.

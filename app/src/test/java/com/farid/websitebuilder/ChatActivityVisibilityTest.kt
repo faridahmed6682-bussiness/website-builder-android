@@ -14,7 +14,7 @@ import org.junit.Test
  * history cards (full detail also in the working panel, via
  * assistant avatar/header tap), and no confirmation cards
  * for website-build file writes / delegation / GitHub writes /
- * browser actuation — while delete and secret paths still gate.
+ * browser actuation — only delete/destructive still cards.
  */
 class ChatActivityVisibilityTest {
 
@@ -127,7 +127,7 @@ class ChatActivityVisibilityTest {
     }
 
     @Test
-    fun deleteSecretAndExternalSendStillCard() {
+    fun onlyDeleteAndMoveOverwriteStillCard() {
         assertTrue(
             ToolDefs.requiresConfirmation(
                 ToolDefs.DELETE_FILE, args("""{"path":"src/App.tsx"}"""),
@@ -138,21 +138,22 @@ class ChatActivityVisibilityTest {
                 "delete_dir", args("""{"path":"src"}"""),
             ),
         )
-        // Secret / executable-config paths card on write and edit.
+        // Secret / executable-config paths: no card on write or
+        // edit (owner order; hard secret refusals still apply).
         for (path in listOf(
             ".env", ".env.local", "credentials.json", "id_rsa",
             "cert.pem", ".git/config",
             ".github/workflows/ci.yml", "deploy.sh",
             "build.gradle.kts", "Dockerfile",
         )) {
-            assertTrue(
+            assertFalse(
                 path,
                 ToolDefs.requiresConfirmation(
                     ToolDefs.WRITE_FILE,
                     args("""{"path":"$path","content":"x"}"""),
                 ),
             )
-            assertTrue(
+            assertFalse(
                 path,
                 ToolDefs.requiresConfirmation(
                     ToolDefs.EDIT_FILE,
@@ -165,8 +166,8 @@ class ChatActivityVisibilityTest {
         }
         assertTrue(ToolDefs.isSecretPath(".env"))
         assertTrue(ToolDefs.isSecretPath("keys/id_ed25519"))
-        // Move that overwrites, and image generation that sends a
-        // prompt off-device onto a sensitive path: still gated.
+        // Move that overwrites cards (destructive); image
+        // generation onto a sensitive path does not.
         assertTrue(
             ToolDefs.requiresConfirmation(
                 "move_file",
@@ -177,7 +178,7 @@ class ChatActivityVisibilityTest {
                 ),
             ),
         )
-        assertTrue(
+        assertFalse(
             ToolDefs.requiresConfirmation(
                 "generate_image",
                 args("""{"prompt":"x","path":"package.json"}"""),

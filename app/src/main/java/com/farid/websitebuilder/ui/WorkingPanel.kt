@@ -1480,17 +1480,15 @@ internal class WorkingPanelView(
     private fun confirmStopAll(stoppableIds: List<String>) {
         if (activity.isFinishing || activity.isDestroyed) return
         AlertDialog.Builder(context)
-            .setTitle("Stop all sub-tasks?")
+            .setTitle("সব সাব-টাস্ক বন্ধ করবেন?")
             .setMessage(
-                countLabel(
-                    stoppableIds.size,
-                    "running or waiting sub-task",
-                ) + " will be stopped. The main agent, live call " +
-                    "and finished tasks will keep running or stay " +
-                    "as they are.",
+                "চলমান বা অপেক্ষায় থাকা " +
+                    stoppableIds.size + "টি সাব-টাস্ক বন্ধ করা হবে। " +
+                    "মূল এজেন্ট, লাইভ কল আর শেষ হয়ে যাওয়া " +
+                    "টাস্কগুলো যেমন আছে তেমনই থাকবে।",
             )
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Stop all") { _, _ ->
+            .setNegativeButton("না", null)
+            .setPositiveButton("হ্যাঁ, সব বন্ধ করুন") { _, _ ->
                 // Exactly the counted snapshot (pass-5 M6): slices
                 // that finished meanwhile simply refuse; a batch
                 // started after the dialog opened is untouched.

@@ -835,10 +835,13 @@ class FilesFragment : Fragment() {
             return
         }
         AlertDialog.Builder(ctx)
-            .setTitle("Unsaved changes")
-            .setMessage("Your changes haven't been saved. Discard them and continue?")
-            .setPositiveButton("Discard") { _, _ -> action() }
-            .setNegativeButton("Cancel", null)
+            .setTitle("সেভ না করা পরিবর্তন ডিলিট করবেন?")
+            .setMessage(
+                "আপনার পরিবর্তনগুলো সেভ করা হয়নি। " +
+                    "সেগুলো ফেলে দিয়ে এগিয়ে যাবেন?",
+            )
+            .setPositiveButton("হ্যাঁ, ফেলে দিন") { _, _ -> action() }
+            .setNegativeButton("না", null)
             .show()
     }
 

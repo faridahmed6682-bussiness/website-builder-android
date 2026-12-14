@@ -697,38 +697,44 @@ private fun connectorCard(
                 ) {
                     return@setOnClickListener
                 }
+                // Destructive-like (replaces the current
+                // credential, grants workflow push), so this
+                // card stays — in Bengali (owner order).
                 val workflowDialog = AlertDialog.Builder(context)
-                    .setTitle("Add workflow permission?")
+                    .setTitle("ওয়ার্কফ্লো অনুমতি যোগ করবেন?")
                     .setMessage(
-                        "With this permission (workflow scope), the token can " +
-                            "push CI workflow files (.github/workflows) — " +
-                            "and that workflow can run with Actions secrets. " +
-                            "Add it only if you want to push or change workflow files; " +
-                            "it is not needed for normal " +
-                            "repo work." +
+                        "এই অনুমতি (workflow scope) থাকলে টোকেনটি " +
+                            "CI ওয়ার্কফ্লো ফাইল (.github/workflows) " +
+                            "পুশ করতে পারবে — আর সেই ওয়ার্কফ্লো " +
+                            "Actions secrets নিয়ে চলতে পারে। শুধু " +
+                            "ওয়ার্কফ্লো ফাইল পুশ বা বদলাতে চাইলেই " +
+                            "এটি যোগ করুন; সাধারণ রেপো কাজে এটি " +
+                            "লাগে না।" +
                             if (status.connected) {
                                 // Pass-5 L4: say plainly that the
                                 // current credential — a PAT
                                 // included — is replaced by a broad
                                 // OAuth token.
-                                "\n\nYou will sign in again and the current " +
-                                    "connection (including any token/PAT) " +
-                                    "will be replaced with an OAuth token with repo, read:user, workflow " +
-                                    "permissions. " +
-                                    "If you sign in with a different GitHub account, " +
-                                    "the connection will belong to that account."
+                                "\n\nআপনাকে আবার সাইন ইন করতে হবে " +
+                                    "এবং বর্তমান সংযোগটি (যেকোনো " +
+                                    "টোকেন/PAT সহ) repo, read:user, " +
+                                    "workflow অনুমতিসহ একটি OAuth " +
+                                    "টোকেন দিয়ে বদলে যাবে। অন্য " +
+                                    "GitHub অ্যাকাউন্ট দিয়ে সাইন ইন " +
+                                    "করলে সংযোগটি সেই অ্যাকাউন্টের " +
+                                    "হয়ে যাবে।"
                             } else {
                                 ""
                             },
                     )
-                    .setPositiveButton("Add") { _, _ ->
+                    .setPositiveButton("হ্যাঁ, যোগ করুন") { _, _ ->
                         showGitHubDeviceFlow(
                             context, store, config, scope,
                             scopes = GitHubOAuth.WORKFLOW_SCOPES,
                             replacingDialogKey = "workflow:" + def.id,
                         )
                     }
-                    .setNegativeButton("Cancel", null)
+                    .setNegativeButton("না", null)
                     .create()
                 showConnectorDialog(
                     context, workflowDialog, "workflow:" + def.id,
@@ -1167,21 +1173,21 @@ private fun confirmDisconnect(
         otherId != def.id && store.status(otherId).connected
     }
     val dialog = AlertDialog.Builder(context)
-        .setTitle(def.name + " — disconnect?")
+        .setTitle(def.name + " — সংযোগ ডিলিট করবেন?")
         .setMessage(
             buildString {
-                append("The stored token will be deleted from this phone. ")
+                append("সেভ করা টোকেনটি এই ফোন থেকে ডিলিট করা হবে। ")
                 if (def.isGoogle) {
-                    append("An attempt will also be made to revoke permission from the Google account. ")
+                    append("Google অ্যাকাউন্ট থেকেও অনুমতি বাতিলের চেষ্টা করা হবে। ")
                     if (otherGoogleConnected) {
-                        append("Other Google connections may also be affected — " +
-                            "reconnect them if needed. ")
+                        append("অন্য Google সংযোগগুলোতেও প্রভাব পড়তে পারে — " +
+                            "দরকার হলে সেগুলো আবার সংযোগ করুন। ")
                     }
                 }
-                append("Reconnecting will require a new token/sign-in.")
+                append("আবার সংযোগ করতে নতুন টোকেন/সাইন-ইন লাগবে।")
             },
         )
-        .setPositiveButton("Disconnect") { _, _ ->
+        .setPositiveButton("হ্যাঁ, ডিলিট করুন") { _, _ ->
             if (!tryAcquireConnectorUiAction(
                     connectorUiInFlight, "disconnect:" + def.id,
                 )
@@ -1295,7 +1301,7 @@ private fun confirmDisconnect(
               }
             }
         }
-        .setNegativeButton("Cancel", null)
+        .setNegativeButton("না", null)
         .create()
     // onDismiss also runs on host-gone dismissal, re-enabling the
     // trigger via rerender instead of stranding it disabled.
@@ -1576,19 +1582,19 @@ private fun showClientIdDialog(
                 save(rawValue)
             } else {
                 val confirmDialog = AlertDialog.Builder(context)
-                    .setTitle("Changing the Client ID will disconnect connections")
+                    .setTitle("Client ID বদলালে সংযোগগুলো ডিলিট হবে")
                     .setMessage(
-                        "Stored tokens are tied to the old Client ID. When the new ID " +
-                            "is saved, " +
+                        "সেভ করা টোকেনগুলো পুরনো Client ID-র সঙ্গে বাঁধা। " +
+                            "নতুন ID সেভ হলে, " +
                             (if (def.isGoogle) {
-                                "permission will be revoked from Google and "
+                                "Google থেকে অনুমতি বাতিল হবে এবং "
                             } else {
-                                "the stored token will be deleted and "
+                                "সেভ করা টোকেন ডিলিট হবে এবং "
                             }) +
                             affected.joinToString(", ") { it.name } +
-                            " will be disconnected; you will then need to reconnect.",
+                            "-এর সংযোগ বিচ্ছিন্ন হবে; তারপর আবার সংযোগ করতে হবে।",
                     )
-                    .setPositiveButton("Disconnect and save") { _, _ ->
+                    .setPositiveButton("হ্যাঁ, ডিলিট করে সেভ করুন") { _, _ ->
                         // Pass-5 M1 (ui-rest): in-process flow-active
                         // token. render() replays the marker on every
                         // render and this flow itself renders
@@ -1817,7 +1823,7 @@ private fun showClientIdDialog(
                             pendingFlowActive.set(false)
                         }
                     }
-                    .setNegativeButton("Cancel", null)
+                    .setNegativeButton("না", null)
                     .create()
                 // Takes the slot over from the Client ID dialog
                 // being auto-dismissed; if it somehow cannot

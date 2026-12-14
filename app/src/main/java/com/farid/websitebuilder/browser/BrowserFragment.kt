@@ -191,26 +191,33 @@ class BrowserFragment : Fragment() {
                     return@launch
                 }
                 val domainNote = cappedDomainList(preview.domains)
+                // Destructive (replaces/removes saved sign-ins),
+                // so this card stays — in Bengali (owner order).
                 val overwriteNote = if (preview.overwriteCount > 0) {
-                    " It will replace ${preview.overwriteCount} existing " +
-                        "saved sign-in(s) for: ${cappedDomainList(preview.overwriteDomains)}."
+                    " এতে ${preview.overwriteCount}টি সেভ করা সাইন-ইন " +
+                        "বদলে যাবে: " +
+                        "${cappedDomainList(preview.overwriteDomains)}।"
                 } else {
                     ""
                 }
                 val evictionNote = if (preview.evictionCount > 0) {
-                    " ${preview.evictionCount} existing saved sign-in(s) for: " +
-                        "${cappedDomainList(preview.evictionDomains)} will be " +
-                        "removed to make room (vault limit)."
+                    " জায়গা করতে ${preview.evictionCount}টি সেভ করা " +
+                        "সাইন-ইন ডিলিট হবে: " +
+                        "${cappedDomainList(preview.evictionDomains)} " +
+                        "(ভল্টের সীমা)।"
                 } else {
                     ""
                 }
                 val approved = showConfirmDialog(
-                    title = "Import cookies?",
-                    message = "Import ${preview.imported} cookie(s) for: $domainNote." +
+                    title = "কুকি ইমপোর্ট করবেন?",
+                    message = "এই সাইটগুলোর জন্য ${preview.imported}টি " +
+                        "কুকি ইমপোর্ট হবে: $domainNote।" +
                         overwriteNote + evictionNote +
-                        " Only import a cookies file you exported yourself — " +
-                        "someone else's file can sign you in as them.",
-                    confirmLabel = "Import",
+                        " শুধু নিজের এক্সপোর্ট করা cookies ফাইলই " +
+                        "ইমপোর্ট করুন — অন্যের ফাইল আপনাকে তার " +
+                        "অ্যাকাউন্টে সাইন ইন করে দিতে পারে।",
+                    confirmLabel = "হ্যাঁ, ইমপোর্ট করুন",
+                    negativeLabel = "না",
                 )
                 if (!approved) {
                     toast("Cookie import cancelled.")
@@ -263,7 +270,7 @@ class BrowserFragment : Fragment() {
     private fun cappedDomainList(domains: List<String>): String {
         val shown = domains.take(5).joinToString(", ")
         val extra = domains.size - 5
-        return if (extra > 0) "$shown and $extra more" else shown
+        return if (extra > 0) "$shown এবং আরও $extraটি" else shown
     }
 
     /**
@@ -740,14 +747,13 @@ class BrowserFragment : Fragment() {
                 bar.visibility = if (progress in 1..99) View.VISIBLE else View.GONE
             }
         }
-        // Confirmation gate: only downloads (and an explicit
-        // private-network open) ask the user here. Browsing —
-        // navigate/click/type/scroll/read on any site — never
-        // blocks on a card (owner order), so no site-approval
-        // dialog is wired at all.
-        ctrl.confirmer = { request ->
-            showConfirmDialog(request.title, request.message, request.confirmLabel)
-        }
+        // No browser confirmation gate is wired (owner order):
+        // browsing and downloads never block on a card, and a
+        // private/local agent open is hard-refused in the
+        // controller instead of carded. The only cards left in
+        // this fragment are the Bengali delete/destructive ones
+        // (cookie import replacing sign-ins, removing saved
+        // sites/sign-ins).
         ctrl.alwaysAllowedSitesProvider = { allowedSites?.list().orEmpty() }
         ctrl.onAlwaysAllowSite = { origin -> allowedSites?.allow(origin) }
         ctrl.onApprovalHistory = { origin, label, always ->
@@ -937,10 +943,15 @@ class BrowserFragment : Fragment() {
             actions += {
                 viewLifecycleOwner.lifecycleScope.launch {
                     val approved = showConfirmDialog(
-                        title = "Remove this saved site?",
-                        message = "Remove $origin from always-allowed? " +
-                            "Loopback direct connection for it will stop.",
-                        confirmLabel = "Remove",
+                        title = "সেভ করা এই সাইটটি ডিলিট করবেন?",
+                        message = "এতে শুধু $origin সেভ করা তালিকা থেকে " +
+                            "সরে যাবে। এটি localhost হলে তার সরাসরি " +
+                            "(direct) সংযোগ বন্ধ হয়ে যাবে। অন্য " +
+                            "সাইটে এজেন্ট বাধা পাবে না বা অনুমতি " +
+                            "চাইবে না; ব্রাউজিং থামাতে Take over " +
+                            "ব্যবহার করুন।",
+                        confirmLabel = "হ্যাঁ, ডিলিট করুন",
+                        negativeLabel = "না",
                     )
                     if (approved) {
                         store.revoke(origin)
@@ -955,10 +966,15 @@ class BrowserFragment : Fragment() {
             actions += {
                 viewLifecycleOwner.lifecycleScope.launch {
                     val approved = showConfirmDialog(
-                        title = "Clear all saved sites?",
-                        message = "Clear ${allowed.size} always-allowed " +
-                            "site(s)? Loopback direct connections will stop.",
-                        confirmLabel = "Clear all",
+                        title = "সেভ করা সব সাইট ডিলিট করবেন?",
+                        message = "এতে শুধু সেভ করা তালিকা খালি হবে " +
+                            "(${allowed.size}টি সাইট)। localhost " +
+                            "সাইটগুলোর সরাসরি (direct) সংযোগ বন্ধ " +
+                            "হয়ে যাবে। অন্য সাইটে এজেন্ট বাধা পাবে " +
+                            "না বা অনুমতি চাইবে না; ব্রাউজিং থামাতে " +
+                            "Take over ব্যবহার করুন।",
+                        confirmLabel = "হ্যাঁ, সব ডিলিট করুন",
+                        negativeLabel = "না",
                     )
                     if (approved) {
                         val cleared = store.clear()
@@ -1011,11 +1027,13 @@ class BrowserFragment : Fragment() {
                     0 -> importCookiesLauncher.launch(arrayOf("text/plain", "*/*"))
                     1 -> viewLifecycleOwner.lifecycleScope.launch {
                         val approved = showConfirmDialog(
-                            title = "Clear saved sign-ins?",
-                            message = "This deletes every saved cookie and signs " +
-                                "the browser out of all sites. You will need to " +
-                                "sign in again (or re-import cookies.txt).",
-                            confirmLabel = "Clear",
+                            title = "সেভ করা সাইন-ইন ডিলিট করবেন?",
+                            message = "এতে সেভ করা সব কুকি ডিলিট হবে এবং " +
+                                "ব্রাউজার সব সাইট থেকে সাইন আউট হয়ে যাবে। " +
+                                "আপনাকে আবার সাইন ইন করতে হবে " +
+                                "(অথবা cookies.txt আবার ইমপোর্ট করতে হবে)।",
+                            confirmLabel = "হ্যাঁ, ডিলিট করুন",
+                            negativeLabel = "না",
                         )
                         if (approved) clearSavedSignIns()
                     }
@@ -1087,14 +1105,18 @@ class BrowserFragment : Fragment() {
         title: String,
         message: String,
         confirmLabel: String,
+        negativeLabel: String = "না",
     ): Boolean = dialogMutex.withLock {
-        showConfirmDialogLocked(title, message, confirmLabel)
+        showConfirmDialogLocked(
+            title, message, confirmLabel, negativeLabel,
+        )
     }
 
     private suspend fun showConfirmDialogLocked(
         title: String,
         message: String,
         confirmLabel: String,
+        negativeLabel: String = "না",
     ): Boolean = withContext(Dispatchers.Main) {
         val activity = activity ?: return@withContext false
         if (!isAdded || activity.isFinishing || activity.isDestroyed) {
@@ -1107,7 +1129,7 @@ class BrowserFragment : Fragment() {
                 .setPositiveButton(confirmLabel) { _, _ ->
                     if (cont.isActive) cont.resume(true)
                 }
-                .setNegativeButton("Cancel") { _, _ ->
+                .setNegativeButton(negativeLabel) { _, _ ->
                     if (cont.isActive) cont.resume(false)
                 }
                 .setOnCancelListener {

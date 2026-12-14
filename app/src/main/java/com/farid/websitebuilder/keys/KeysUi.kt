@@ -1212,13 +1212,13 @@ private class KeysPanel(
     private fun onPurgeClicked() {
         if (!ready) return
         AlertDialog.Builder(listContainer.context)
-            .setTitle("Delete keys from other accounts?")
+            .setTitle("অন্য অ্যাকাউন্টের চাবিগুলো ডিলিট করবেন?")
             .setMessage(
-                "All keys kept separately for other accounts will be " +
-                    "deleted. Even if you sign in to those accounts again, " +
-                    "they will not come back."
+                "অন্য অ্যাকাউন্টের জন্য আলাদা করে রাখা সব চাবি " +
+                    "ডিলিট করা হবে। ওই অ্যাকাউন্টগুলোতে আবার সাইন ইন " +
+                    "করলেও সেগুলো ফিরে আসবে না।"
             )
-            .setPositiveButton("Delete") { _, _ ->
+            .setPositiveButton("হ্যাঁ, ডিলিট করুন") { _, _ ->
                 scope.launch {
                     try {
                         val deleted = withContext(Dispatchers.IO) {
@@ -1242,19 +1242,19 @@ private class KeysPanel(
                     refresh()
                 }
             }
-            .setNegativeButton("No", null)
+            .setNegativeButton("না", null)
             .show()
     }
 
     private fun onDeleteClicked(status: KeyStatus) {
         val key = status.key
         AlertDialog.Builder(listContainer.context)
-            .setTitle("Delete this key?")
+            .setTitle("এই চাবিটি ডিলিট করবেন?")
             .setMessage(
-                "${key.provider.displayName} ${key.masked} will be deleted. " +
-                    "This cannot be undone."
+                "${key.provider.displayName} ${key.masked} ডিলিট করা হবে। " +
+                    "এটি আর ফেরত আনা যাবে না।"
             )
-            .setPositiveButton("Delete") { _, _ ->
+            .setPositiveButton("হ্যাঁ, ডিলিট করুন") { _, _ ->
                 scope.launch {
                     try {
                         val (deleted, stillThere) =
@@ -1286,7 +1286,7 @@ private class KeysPanel(
                     refresh()
                 }
             }
-            .setNegativeButton("No", null)
+            .setNegativeButton("না", null)
             .show()
     }
 

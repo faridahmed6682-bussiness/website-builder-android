@@ -1507,21 +1507,35 @@ object Wiring {
                 ) {
                     return outcome
                 }
+                // Bengali detail only (owner order); the English
+                // tool summary stays off the card.
                 val body = buildString {
-                    append(request.summary)
-                    if (request.detail.isNotBlank() &&
-                        request.detail != request.summary
-                    ) {
-                        append("\n").append(request.detail)
-                    }
-                    append("\n(Instruction from live call)")
+                    append(request.detail.ifBlank { request.summary })
+                    append("\n(লাইভ কল থেকে নির্দেশ)")
                 }
                 return when (
                     ToolConfirmationNotification.confirm(
                         context = context,
                         chatId = request.sessionId,
-                        title = "Permission needed — " + request.toolName,
+                        title = when (request.toolName) {
+                            "move_file" ->
+                                "আগের ফাইলটি ডিলিট করে বদলে দেবেন?"
+                            "cancel_reminder" ->
+                                "রিমাইন্ডার বাতিল করবেন?"
+                            "github_import" ->
+                                "আগের ফাইল ডিলিট করে ইমপোর্ট করবেন?"
+                            "browse_screenshot" ->
+                                "আগের ফাইল ডিলিট করে স্ক্রিনশট বসাবেন?"
+                            else -> "ডিলিট করবেন?"
+                        },
                         body = body,
+                        approveLabel = when (request.toolName) {
+                            "move_file", "github_import",
+                            "browse_screenshot" -> "হ্যাঁ, বদলে দিন"
+                            "cancel_reminder" -> "হ্যাঁ, বাতিল করুন"
+                            else -> "হ্যাঁ, ডিলিট করুন"
+                        },
+                        denyLabel = "না",
                     )
                 ) {
                     ToolConfirmationNotification.Outcome.APPROVED ->
@@ -2320,8 +2334,9 @@ object Wiring {
      * any network call and a refusal is final: a private/http/
      * credentialled URL is never handed to the reader either, so the
      * fallback cannot launder an SSRF target through a third party.
-     * Confirmation is unchanged — this is still the one web_fetch
-     * call the engine gated (long query/tail, exfil budget).
+     * No confirmation card gates web_fetch (owner order: cards
+     * only for delete/destructive); the fetch guard above is a
+     * refusal, not a card.
      */
     private suspend fun webFetch(
         rawUrl: String,

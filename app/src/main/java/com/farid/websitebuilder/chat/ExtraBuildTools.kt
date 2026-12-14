@@ -275,16 +275,14 @@ object ExtraBuildTools {
 
     /**
      * Confirmation policy (mirrored in ToolDefs.requiresConfirmation;
-     * owner rule: NO confirmation cards for website-build writes).
-     * multi_replace is an edit and move_file a rename — both run
-     * straight through like write_file/edit_file, gating only on
-     * secret/executable-config paths ([ToolDefs.requiresPathConfirmation],
-     * which exempts ordinary build config like package.json) and,
-     * for move, an explicit overwrite. delete_dir is a delete and
-     * always gates. `generate_image` sends the prompt to
-     * Pollinations (external), so it gates on overwrite, a gated
-     * destination, or a long prompt after a private read
-     * (possible exfiltration channel).
+     * owner order: NO confirmation cards except delete/destructive).
+     * Only delete_dir and a move_file that overwrites an existing
+     * destination card. multi_replace (incl. secret/executable
+     * paths) and generate_image (incl. overwrite, gated
+     * destination, long prompt after a private read) run straight
+     * through; the executor's secret-path refusals stay intact.
+     * [privateDataRead]/[outboundCharsBefore] are kept for
+     * call-site compatibility and no longer gate.
      */
     fun requiresConfirmation(
         name: String,
@@ -293,32 +291,7 @@ object ExtraBuildTools {
         outboundCharsBefore: Int = 0,
     ): Boolean = when (canonical(name)) {
         DELETE_DIR -> true
-        MULTI_REPLACE -> ToolDefs.requiresPathConfirmation(
-            args.optString("path").ifBlank {
-                args.optString("TargetFile")
-            },
-        )
-        MOVE_FILE ->
-            args.optBoolean("overwrite", false) ||
-                ToolDefs.requiresPathConfirmation(
-                    args.optString("source_path").ifBlank {
-                        args.optString("SourcePath")
-                    },
-                ) ||
-                ToolDefs.requiresPathConfirmation(
-                    args.optString("destination_path").ifBlank {
-                        args.optString("DestinationPath")
-                    },
-                )
-        GENERATE_IMAGE ->
-            args.optBoolean("overwrite", false) ||
-                (args.optString("path").isNotBlank() &&
-                    // An image landing on any sensitive path
-                    // (package.json included) is not build-config
-                    // writing; keep the fence predicate.
-                    ToolDefs.isSensitivePath(args.optString("path"))) ||
-                (privateDataRead &&
-                    isExfilRisk(name, args, outboundCharsBefore))
+        MOVE_FILE -> args.optBoolean("overwrite", false)
         else -> false
     }
 

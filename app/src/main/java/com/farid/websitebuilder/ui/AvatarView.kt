@@ -41,10 +41,10 @@ import kotlin.math.sqrt
  *
  * UI strings are kept in this file (not res/values/strings.xml) so this
  * slice touches no shared resource file; move them to strings.xml during
- * integration if desired: avatar_title "Assistant photo",
- * avatar_pick "Choose a photo", avatar_reset "Restore default photo",
+ * integration if desired: avatar_title "সহকারীর ছবি",
+ * avatar_pick "ছবি বেছে নিন", avatar_reset "ডিফল্ট ছবি ফিরিয়ে আনুন",
  * avatar_saved "Assistant photo saved",
- * avatar_reset_done "Default photo restored".
+ * avatar_reset_done "ডিফল্ট ছবি ফিরিয়ে আনা হয়েছে".
  *
  * Integration hooks (header / working panel / notifications) are documented
  * in [AvatarStore]'s KDoc — this slice deliberately does not edit
@@ -114,7 +114,7 @@ class AvatarView @JvmOverloads constructor(
 
     init {
         if (contentDescription.isNullOrBlank()) {
-            contentDescription = "Assistant photo"
+            contentDescription = "সহকারীর ছবি"
         }
         // First frame: cached photo if we have it, default otherwise;
         // refresh() then loads from disk off the main thread if needed.
@@ -340,7 +340,7 @@ class AvatarView @JvmOverloads constructor(
 object AvatarUi {
 
     /**
-     * "Assistant photo" dialog: preview, [onPickRequested] for choosing a photo,
+     * "সহকারীর ছবি" dialog: preview, [onPickRequested] for choosing a photo,
      * reset-to-default when a custom photo exists, and close. After a reset,
      * [onChanged] fires so every visible [AvatarView] can [AvatarView.refresh].
      */
@@ -365,25 +365,44 @@ object AvatarUi {
         }
         val hasCustom = AvatarStore.hasCustomAvatar(activity)
         val builder = AlertDialog.Builder(activity)
-            .setTitle("Assistant photo")
+            .setTitle("সহকারীর ছবি")
             .setView(container)
             .setMessage(
                 if (hasCustom) {
-                    "Choosing a new photo will replace the current one. The photo stays only on this phone."
+                    "নতুন ছবি বেছে নিলে বর্তমান ছবিটি বদলে যাবে। " +
+                        "ছবিটি শুধু এই ফোনেই থাকবে।"
                 } else {
-                    "Choose a photo from the gallery. The photo stays only on this phone, " +
-                        "and no permission is needed."
+                    "গ্যালারি থেকে একটি ছবি বেছে নিন। ছবিটি শুধু " +
+                        "এই ফোনেই থাকবে, কোনো অনুমতি লাগবে না।"
                 },
             )
-            .setPositiveButton("Choose a photo") { _, _ -> onPickRequested() }
-            .setNegativeButton("Close", null)
+            .setPositiveButton("ছবি বেছে নিন") { _, _ -> onPickRequested() }
+            .setNegativeButton("বন্ধ করুন", null)
         if (hasCustom) {
-            builder.setNeutralButton("Restore default photo") { _, _ ->
-                AvatarStore.clearAvatarAsync(activity) {
-                    Toast.makeText(
-                        activity, "Default photo restored", Toast.LENGTH_SHORT,
-                    ).show()
-                    onChanged()
+            builder.setNeutralButton("ডিফল্ট ছবি ফিরিয়ে আনুন") { _, _ ->
+                // Destructive (deletes the chosen photo), so a
+                // Bengali card first (owner order).
+                val confirm = AlertDialog.Builder(activity)
+                    .setTitle("ডিফল্ট ছবি ফিরিয়ে আনবেন?")
+                    .setMessage(
+                        "এতে আপনার বেছে নেওয়া ছবিটি ডিলিট হয়ে " +
+                            "ডিফল্ট ছবি ফিরে আসবে।",
+                    )
+                    .setPositiveButton("হ্যাঁ, ডিলিট করে ফিরিয়ে আনুন") { _, _ ->
+                        AvatarStore.clearAvatarAsync(activity) {
+                            Toast.makeText(
+                                activity,
+                                "ডিফল্ট ছবি ফিরিয়ে আনা হয়েছে",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            onChanged()
+                        }
+                    }
+                    .setNegativeButton("না", null)
+                try {
+                    confirm.show()
+                } catch (_: android.view.WindowManager.BadTokenException) {
+                    // Activity finishing under us: nothing to show.
                 }
             }
         }

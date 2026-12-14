@@ -54,7 +54,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.delay
@@ -73,8 +72,9 @@ import kotlinx.coroutines.withTimeoutOrNull
  *   (including ads/iframes) get no callable native surface. Results come back
  *   through evaluateJavascript callbacks only.
  * - Agent navigation is gated: http(s) (+ about:blank) only; file:, content:,
- *   javascript:, data: and other schemes are refused; private/LAN targets need
- *   explicit user confirmation ([navigate] allowPrivateNetwork). Perception
+ *   javascript:, data: and other schemes are refused; private/LAN/cleartext
+ *   targets are hard-refused for the agent, card or no card — the user opens
+ *   those themselves ([navigateUser]). Perception
  *   and actions ([snapshot], [readText], [screenshot], [click], [type]) gate
  *   the current page the same way with no private-network allowance, so a
  *   LAN/cleartext page the user opened themselves is never read or driven
@@ -98,14 +98,15 @@ import kotlinx.coroutines.withTimeoutOrNull
  *   dispatch; scroll shows a centre swipe gesture. The cursor is
  *   native (a page cannot fake it) and best-effort/time-boxed, so it
  *   can never block or change the action it announces.
- * - No confirmation card blocks navigate/click/type (owner order):
- *   submits and sensitive-labelled clicks run at once, still
- *   fingerprint-checked at dispatch so a swapped target aborts.
- *   [confirmer] remains only for downloads and an explicit
- *   private-network open; the file picker itself is the user's
- *   choice, with no pre-confirmation card in front of it.
- *   Sensitive fields (password/OTP/payment/secret) are still
- *   never typed into — that is a refusal, not a card.
+ * - No confirmation card blocks navigate/click/type/download
+ *   (owner order): submits and sensitive-labelled clicks run at
+ *   once, still fingerprint-checked at dispatch so a swapped
+ *   target aborts; downloads proceed under the size cap and
+ *   per-hop scheme/host/DNS/private validation, with no card
+ *   before or after a redirect. The file picker itself is the
+ *   user's choice, with no card in front of it. Sensitive
+ *   fields (password/OTP/payment/secret) are still never typed
+ *   into — that is a refusal, not a card.
  * - Sensitive fields are never typed into: password/OTP/payment/secret
  *   detection looks at type, autocomplete, name/id/aria/label/placeholder/
  *   title/class/data-*, inputmode (+maxlength/pattern), contenteditable
@@ -152,16 +153,7 @@ class BrowserController(initialWebView: WebView) {
         class ElementNotFound(val ref: String) :
             BrowserError("No element with ref $ref on the current page. Take a new snapshot.")
         class PageError(message: String) : BrowserError(message)
-        class ConfirmationDeclined(val what: String) :
-            BrowserError("The user did not confirm: $what. Nothing was submitted or clicked.")
     }
-
-    /** A consequential action the user must approve in person. */
-    data class ConfirmationRequest(
-        val title: String,
-        val message: String,
-        val confirmLabel: String = "Continue",
-    )
 
     /** The user's answer to "may the agent use this site?" */
     enum class SiteApproval { ALLOW_ONCE, ALWAYS_ALLOW, TAKE_OVER, DENY }
@@ -204,14 +196,6 @@ class BrowserController(initialWebView: WebView) {
     var onPageFinished: ((String?) -> Unit)? = null
     var onError: ((String) -> Unit)? = null
     var onProgress: ((Int) -> Unit)? = null
-
-    /**
-     * Shows a confirmation to the user and suspends until they answer.
-     * Only downloads and explicit private-network opens ask; browsing
-     * (navigate/click/type/scroll/read) never cards. Null fails
-     * closed for those two remaining asks.
-     */
-    var confirmer: (suspend (ConfirmationRequest) -> Boolean)? = null
 
     /**
      * Legacy site-approval hook, no longer consulted: browsing must
@@ -263,13 +247,13 @@ class BrowserController(initialWebView: WebView) {
     var onPausedChanged: ((Boolean) -> Unit)? = null
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private val confirmMutex = Mutex()
+    private val pageDialogMutex = Mutex()
 
     /** Serialises agent actions so parallel callers cannot interleave. */
     private val actionMutex = Mutex()
 
-    /** Bounded confirmation queue: page-triggered prompts cannot pile up. */
-    private val pendingConfirms = AtomicInteger(0)
+    /** Bounded page-prompt queue: JS dialogs cannot pile up. */
+    private val pendingPagePrompts = AtomicInteger(0)
 
     // Pending page callbacks, answered (cancelled) on destroy so the
     // page is never wedged waiting for a dialog that will not come.
@@ -305,7 +289,7 @@ class BrowserController(initialWebView: WebView) {
     @Volatile private var privateAllowance: Origin? = null
 
     /**
-     * Exact origin the user typed/tapped/confirmed whose DNS answer is
+     * Exact origin the user typed/tapped whose DNS answer is
      * non-global (split-DNS intranet). Exempts only that origin;
      * redirects/subresources to other origins are re-checked.
      */
@@ -325,7 +309,7 @@ class BrowserController(initialWebView: WebView) {
      * Bumped whenever the session closes/reopens or the tab is
      * blanked. Page-triggered prompts (download/file-chooser/JS
      * dialog) capture it at request time and re-check after every
-     * confirmation await, so an approval left open across an account
+     * prompt await, so a prompt left open across an account
      * switch cannot capture the next account's cookies or answer a
      * replaced page (audit M8).
      */
@@ -354,7 +338,7 @@ class BrowserController(initialWebView: WebView) {
      * [privateAllowance]/[dnsAllowance] only when that main-frame load
      * actually starts (intercept / shouldOverride / onPageStarted).
      * Granting the allowance before the load — while the previous page
-     * is still alive through a DNS wait or confirmation dialog — would
+     * is still alive through a DNS wait — would
      * let that page's timers/fetch reach the LAN origin first.
      */
     private class PendingAllowance(
@@ -596,7 +580,7 @@ class BrowserController(initialWebView: WebView) {
                 // Let http(s)/about load in place. Anything else (tel:, intent:,
                 // app deep links, file:, javascript:, data:) is refused here so
                 // an agent action can never silently launch another app; the UI
-                // layer may offer the user a confirmation for user taps.
+                // layer may offer the user a choice for user taps.
                 if (scheme !in ALLOWED_SCHEMES) return true
                 if (scheme == "about") return request.url.toString() != "about:blank"
                 if (request.isForMainFrame) {
@@ -1122,9 +1106,9 @@ class BrowserController(initialWebView: WebView) {
             return true
         }
         // Bound the queue: a page looping alert() must not build an
-        // hours-long dialog backlog that also blocks real confirmations.
-        if (pendingConfirms.incrementAndGet() > MAX_PAGE_PROMPTS) {
-            pendingConfirms.decrementAndGet()
+        // hours-long dialog backlog.
+        if (pendingPagePrompts.incrementAndGet() > MAX_PAGE_PROMPTS) {
+            pendingPagePrompts.decrementAndGet()
             if (kind == JsDialogKind.ALERT) result?.confirm() else {
                 result?.cancel(); promptResult?.cancel()
             }
@@ -1136,8 +1120,8 @@ class BrowserController(initialWebView: WebView) {
             try {
                 // The timeout covers queueing on the mutex too, not just
                 // the dialog itself.
-                val answer = withTimeoutOrNull(CONFIRM_TIMEOUT_MS) {
-                    confirmMutex.withLock {
+                val answer = withTimeoutOrNull(PAGE_DIALOG_TIMEOUT_MS) {
+                    pageDialogMutex.withLock {
                         try {
                             handler(
                                 JsDialogRequest(
@@ -1183,7 +1167,7 @@ class BrowserController(initialWebView: WebView) {
             } finally {
                 result?.let { pendingJsResults.remove(it) }
                 promptResult?.let { pendingPromptResults.remove(it) }
-                pendingConfirms.decrementAndGet()
+                pendingPagePrompts.decrementAndGet()
             }
         }
         return true
@@ -1207,7 +1191,7 @@ class BrowserController(initialWebView: WebView) {
         }
         val epoch = sessionEpoch.get()
         // Page-supplied MIME is unvalidated input: only a plain
-        // type/subtype may reach the confirmation or MediaStore.
+        // type/subtype may reach MediaStore.
         val safeMimeType = mimeType?.substringBefore(';')?.trim()?.lowercase()
             ?.takeIf { Regex("^[a-z0-9.+-]+/[a-z0-9.+-]+$").matches(it) }
         scope.launch {
@@ -1233,39 +1217,15 @@ class BrowserController(initialWebView: WebView) {
             val fileName = sanitizeDownloadFileName(
                 URLUtil.guessFileName(url, contentDisposition, safeMimeType)
             )
-            val sizeNote = if (contentLength > 0) {
-                " (${contentLength / 1024} KB claimed)"
-            } else {
-                " (size unknown)"
-            }
-            val pathNote = uri.path
-                ?.takeIf { it.isNotBlank() && it != "/" }
-                ?.let { cleanAgentText(it, 120) } ?: ""
-            val execNote = if (isExecutableDownload(fileName, safeMimeType)) {
-                " WARNING: this looks like an app/program file. Installing or " +
-                    "running files from websites can harm your phone."
-            } else {
-                ""
-            }
-            val approved = confirmWithUser(
-                ConfirmationRequest(
-                    title = "Download file?",
-                    message = "Download “$fileName”$sizeNote from " +
-                        "${origin?.display() ?: host}$pathNote" +
-                        (if (safeMimeType.isNullOrBlank()) "" else " (type: $safeMimeType)") +
-                        "? Downloads are capped at ${MAX_DOWNLOAD_BYTES / (1024 * 1024)} MB." +
-                        execNote,
-                    confirmLabel = "Download",
-                ),
-                pageTriggered = true,
-            )
-            if (!approved) {
-                onError?.invoke("Download cancelled.")
-                return@launch
-            }
+            // No download card (owner order): proceed at once.
+            // The refusals above (session, malformed/non-http(s),
+            // private/cleartext not user-opened) plus the slot,
+            // size-cap and per-hop validation in downloadInApp
+            // are the fences; they are refusals, not cards.
             if (!sessionEpochCurrent(epoch)) {
-                // Approved across an account switch: capturing cookies
-                // now would take the next account's jar (audit M8).
+                // Account switched before the download started:
+                // capturing cookies now would take the next
+                // account's jar (audit M8).
                 onError?.invoke(
                     "Download cancelled: the browser account changed."
                 )
@@ -1430,56 +1390,10 @@ class BrowserController(initialWebView: WebView) {
                     ?.let { URLUtil.guessFileName(current, it, effectiveMime) }
                     ?.let { sanitizeDownloadFileName(it) }
                 val finalName = dispositionName?.takeIf { it.isNotBlank() } ?: fileName
-                // The confirmation described the initial URL/name/type.
-                // A redirect chain landing on a different host, type,
-                // name, or executable-ness needs a fresh confirmation
-                // describing what will actually be saved.
-                if (downloadNeedsReconfirm(
-                        approvedHost = originalOrigin?.host,
-                        approvedMime = mimeType,
-                        approvedName = fileName,
-                        finalHost = host,
-                        finalMime = effectiveMime,
-                        finalName = finalName,
-                        approvedUrl = startUrl,
-                        finalUrl = current,
-                    )
-                ) {
-                    val execNote = if (isExecutableDownload(finalName, effectiveMime)) {
-                        " WARNING: this looks like an app/program file."
-                    } else {
-                        ""
-                    }
-                    val finalPathNote = uri.path
-                        ?.takeIf { it.isNotBlank() && it != "/" }
-                        ?.let { cleanAgentText(it, 120) } ?: ""
-                    // Blocking IO thread waits; the dialog runs on main.
-                    val approved = runBlocking { confirmWithUser(
-                        ConfirmationRequest(
-                            title = "Download changed — continue?",
-                            message = "This download redirected to " +
-                                "${hopOrigin?.display() ?: host}$finalPathNote" +
-                                " and will save " +
-                                "“$finalName”" +
-                                (if (effectiveMime.isNullOrBlank()) {
-                                    ""
-                                } else {
-                                    " (type: $effectiveMime)"
-                                }) +
-                                ", which differs from what you approved." + execNote,
-                            confirmLabel = "Download",
-                        ),
-                        pageTriggered = true,
-                    ) }
-                    if (!approved) {
-                        throw IllegalStateException("download cancelled after redirect")
-                    }
-                    if (!sessionEpochCurrent(epoch)) {
-                        throw IllegalStateException(
-                            "browser session changed; download stopped"
-                        )
-                    }
-                }
+                // No download-changed card (owner order): a
+                // redirect to a different host/name/type still
+                // saves, under the per-hop scheme/host/DNS/private
+                // validation above and the size cap below.
                 return saveDownloadStream(
                     connection, finalName, effectiveMime, deadlineMs, epoch,
                 )
@@ -1588,46 +1502,6 @@ class BrowserController(initialWebView: WebView) {
             }
         }
         return if (mediaUri != null) "Downloads" else (file?.absolutePath ?: "Downloads")
-    }
-
-    /**
-     * Ask the user, one dialog at a time, bounded. No UI / timeout /
-     * handler failure all mean "no" — consequential actions fail closed.
-     */
-    private suspend fun confirmWithUser(
-        request: ConfirmationRequest,
-        pageTriggered: Boolean = false,
-    ): Boolean {
-        val handler = confirmer ?: return false
-        if (destroyed) return false
-        // Bounded queue: page-triggered prompts (downloads, uploads, JS
-        // dialogs) get a small allowance so a looping page cannot queue
-        // hours of dialogs ahead of a real consequential confirmation.
-        val limit = if (pageTriggered) MAX_PAGE_PROMPTS else MAX_PENDING_CONFIRMS
-        if (pendingConfirms.incrementAndGet() > limit) {
-            pendingConfirms.decrementAndGet()
-            return false
-        }
-        try {
-            // Timeout covers waiting for the mutex as well as the dialog.
-            return withTimeoutOrNull(CONFIRM_TIMEOUT_MS) {
-                confirmMutex.withLock {
-                    if (destroyed) {
-                        false
-                    } else {
-                        try {
-                            handler(request)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            false
-                        }
-                    }
-                }
-            } ?: false
-        } finally {
-            pendingConfirms.decrementAndGet()
-        }
     }
 
     private fun resumeWaiters(
@@ -1960,9 +1834,9 @@ class BrowserController(initialWebView: WebView) {
 
     private suspend fun navigateInternal(rawUrl: String, allowPrivateNetwork: Boolean = false): Result<String?> {
         chargeAction()?.let { return Result.failure(it) }
-        // Bind the whole navigation (DNS wait + private-network
-        // confirmation) to this session epoch: an approval left open
-        // across a clear+reopen must not load into the new session
+        // Bind the whole navigation (DNS wait included) to this
+        // session epoch: a navigation left waiting across a
+        // clear+reopen must not load into the new session
         // (audit M5).
         val epoch = sessionEpoch.get()
         val url = normalizeUrl(rawUrl)
@@ -2003,32 +1877,32 @@ class BrowserController(initialWebView: WebView) {
         }
         val needsAllowance = needsPrivateAllowance(url) || verdict == false ||
             (allowPrivate && verdict == null && host != null && !isLiteralIpHost(host))
-        if (allowPrivate && needsAllowance && !directLoopback) {
-            // The boolean alone never opens the LAN: the user confirms
-            // this exact origin here, whatever the caller forwarded.
-            val approved = confirmWithUser(
-                ConfirmationRequest(
-                    title = "Open a private/local page?",
-                    message = "The agent wants to open ${origin?.display() ?: url}, which is " +
-                        "on your private/local network or uses cleartext http. " +
-                        "Only continue if you asked for this page.",
-                    confirmLabel = "Open it",
+        if (needsAllowance && !directLoopback) {
+            // Hard refusal, no card (owner order: cards only for
+            // delete/destructive). The boolean never opens the
+            // LAN for the agent, whatever the caller forwarded;
+            // the user opens such a page themselves in the
+            // address bar ([navigateUser]), and agent perception
+            // of it stays blocked there too. The one exemption is
+            // an exact loopback origin the user always-allowed
+            // ([directLoopback]): that standing grant connects
+            // directly below, still with no card.
+            return Result.failure(
+                BrowserError.NavigationBlocked(
+                    url,
+                    "private/local or cleartext page " +
+                        "(${origin?.display() ?: url}) is refused " +
+                        "for the agent; open it yourself in the " +
+                        "browser if you need it",
                 )
             )
-            if (!approved) {
-                return Result.failure(
-                    BrowserError.ConfirmationDeclined("open ${origin?.display() ?: url}")
-                )
-            }
-            if (paused) return Result.failure(BrowserError.Paused())
         }
         // Arm a one-shot pending allowance for this exact URL instead of
         // granting it now: the previous page stays alive until the load
         // starts and must not inherit reach to this origin during the
-        // DNS wait / confirmation above. Promotion happens in the
-        // main-frame request callbacks. Charging/gating/confirmation
-        // already passed, so a refused attempt never touched the user's
-        // existing allowance.
+        // DNS wait above. Promotion happens in the main-frame request
+        // callbacks. Charging/gating already passed, so a refused
+        // attempt never touched the user's existing allowance.
         if (paused) return Result.failure(BrowserError.Paused())
         if (!sessionEpochCurrent(epoch)) {
             return Result.failure(
@@ -2038,8 +1912,8 @@ class BrowserController(initialWebView: WebView) {
             )
         }
         // Auto session-allow (public https only, no prompt and no
-        // saved-list check; private/cleartext kept its own
-        // confirmation above and gains no standing allowance).
+        // saved-list check; private/cleartext was hard-refused
+        // above and gains no standing allowance).
         ensureSiteApproved(url, "open")?.let { return Result.failure(it) }
         if (paused) return Result.failure(BrowserError.Paused())
         if (!sessionEpochCurrent(epoch)) {
@@ -2053,16 +1927,14 @@ class BrowserController(initialWebView: WebView) {
         val armDns = allowPrivate &&
             (verdict == false || (verdict == null && host != null && !isLiteralIpHost(host)))
         armPendingAllowance(url, origin, armPrivate, armDns)
-        if (armPrivate || armDns) {
-            // A confirmed private page is the user's page: the agent
-            // opened it but must not read or drive it. An
-            // always-allowed loopback direct connection is exempt:
-            // the user granted that exact local origin standing use.
-            if (!directLoopback) {
-                agentBlockedOrigin = origin
-                origin?.let { rememberUserOrigin(it) }
-            }
-        }
+        // Only a directLoopback navigation can reach here with
+        // armPrivate/armDns set (every other private/DNS case was
+        // hard-refused above), and that exact always-allowed
+        // loopback origin is the user's standing grant: the agent
+        // may read and drive it, so no agentBlockedOrigin is set.
+        // For a public page both flags are false and this call
+        // only ends any allowance the previous, user-opened page
+        // held unless it is this same origin.
         val result = loadAndWait(url, agentAction = true, epoch = epoch)
         if (result.isSuccess && directLoopback && loopbackOrigin != null &&
             AllowedSites.normaliseOrigin(withContext(Dispatchers.Main) { webView.url }) == loopbackOrigin) {
@@ -2160,7 +2032,7 @@ class BrowserController(initialWebView: WebView) {
         }
         if (!sessionReady || (epoch >= 0 && !sessionEpochCurrent(epoch))) {
             // Account switch / clear closed (or closed+reopened) the
-            // session while this navigation was queued or confirming:
+            // session while this navigation was queued:
             // do not load on the old approval (audit M5).
             pendingAllowance = null
             return@withContext Result.failure(
@@ -3232,7 +3104,6 @@ class BrowserController(initialWebView: WebView) {
         onPageFinished = null
         onError = null
         onProgress = null
-        confirmer = null
         siteApprover = null
         alwaysAllowedSitesProvider = null
         onAlwaysAllowSite = null
@@ -3497,7 +3368,7 @@ class BrowserController(initialWebView: WebView) {
         private const val CURSOR_TIMEOUT_MS = 1_200L
         private val ALLOWED_SCHEMES = setOf("http", "https", "about")
         private val REF_PATTERN = Regex("e\\d{1,4}")
-        private const val CONFIRM_TIMEOUT_MS = 120_000L
+        private const val PAGE_DIALOG_TIMEOUT_MS = 120_000L
         private const val FILE_CHOOSER_TIMEOUT_MS = 180_000L
         private const val DNS_TIMEOUT_MS = 6_000L
         private const val CRASH_LOOP_WINDOW_MS = 60_000L
@@ -3506,7 +3377,6 @@ class BrowserController(initialWebView: WebView) {
         private const val DNS_UNKNOWN_TTL_MS = 2_000L
         private const val MAX_USER_ORIGINS = 20
         private const val MAX_PAGE_PROMPTS = 2
-        private const val MAX_PENDING_CONFIRMS = 4
         private const val MAX_DNS_CACHE_ENTRIES = 512
         private const val MAX_DOWNLOAD_REDIRECTS = 5
         private const val DOWNLOAD_CONNECT_TIMEOUT_MS = 15_000
@@ -3829,52 +3699,8 @@ class BrowserController(initialWebView: WebView) {
         }
 
         /**
-         * Final download hop differs from what the user approved (host,
-         * MIME, filename, or executable-ness): re-confirm before saving.
-         */
-        internal fun downloadNeedsReconfirm(
-            approvedHost: String?,
-            approvedMime: String?,
-            approvedName: String,
-            finalHost: String?,
-            finalMime: String?,
-            finalName: String,
-            approvedUrl: String? = null,
-            finalUrl: String? = null,
-        ): Boolean {
-            if (!approvedHost.isNullOrBlank() && !finalHost.isNullOrBlank() &&
-                !approvedHost.equals(finalHost, ignoreCase = true)
-            ) return true
-            // Same host is not same destination: a scheme downgrade,
-            // port change, or different path than approved re-confirms.
-            if (!approvedUrl.isNullOrBlank() && !finalUrl.isNullOrBlank()) {
-                if (originStringOf(approvedUrl) != originStringOf(finalUrl)) {
-                    return true
-                }
-                // Path AND query: a same-path redirect that swaps the
-                // query (different file/token) is a different download
-                // than approved (audit L6).
-                val approvedPath = approvedUrl.substringAfter("://", "")
-                    .substringAfter('/', "").substringBefore('#')
-                val finalPath = finalUrl.substringAfter("://", "")
-                    .substringAfter('/', "").substringBefore('#')
-                if (approvedPath != finalPath) return true
-            }
-            val aMime = approvedMime?.lowercase()?.substringBefore(';')?.trim()
-            val fMime = finalMime?.lowercase()?.substringBefore(';')?.trim()
-            if (!aMime.isNullOrBlank() && !fMime.isNullOrBlank() && aMime != fMime) {
-                return true
-            }
-            if (finalName != approvedName) return true
-            if (isExecutableDownload(finalName, finalMime) &&
-                !isExecutableDownload(approvedName, approvedMime)
-            ) return true
-            return false
-        }
-
-        /**
          * Download filename safe to show and save: path separators,
-         * control and bidi-override characters stripped so the confirmed
+         * control and bidi-override characters stripped so the saved
          * name cannot be spoofed (e.g. U+202E reversing the extension).
          */
         internal fun sanitizeDownloadFileName(raw: String?): String {
@@ -4617,8 +4443,8 @@ class BrowserController(initialWebView: WebView) {
                     (hostPart.startsWith("[") && hostPart.contains(':')))
             return if (looksLikeHost) {
                 // Bare LAN/local addresses are plain http dev servers far
-                // more often than https; the gate still refuses them for
-                // the agent without the user's confirmation.
+                // more often than https; the gate still hard-refuses
+                // them for the agent.
                 val scheme = if (isPrivateHost(bareHost)) "http" else "https"
                 "$scheme://$input"
             } else {
@@ -4671,13 +4497,13 @@ class BrowserController(initialWebView: WebView) {
             if (scheme == "http" && !allowPrivateNetwork) {
                 return BrowserError.NavigationBlocked(
                     url,
-                    "cleartext http needs the user's explicit confirmation; use https",
+                    "cleartext http is refused for the agent; use https",
                 )
             }
             if (!allowPrivateNetwork && isPrivateHost(host)) {
                 return BrowserError.NavigationBlocked(
                     url,
-                    "private/local network address needs the user's explicit confirmation",
+                    "private/local network address is refused for the agent",
                 )
             }
             if (!allowPrivateNetwork && uri.port >= 0 &&
@@ -4685,7 +4511,7 @@ class BrowserController(initialWebView: WebView) {
             ) {
                 return BrowserError.NavigationBlocked(
                     url,
-                    "nonstandard port ${uri.port} needs the user's explicit confirmation",
+                    "nonstandard port ${uri.port} is refused for the agent",
                 )
             }
             return null

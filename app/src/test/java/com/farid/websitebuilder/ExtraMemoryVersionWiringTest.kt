@@ -48,8 +48,8 @@ import org.junit.Test
  * Audit B3 wiring: ExtraBuildTools + MemoryTools +
  * ProjectVersions save/list folded into ToolDefs/AgentEngine
  * (advertised == dispatchable, mode-gated), subagent scope, and
- * the owner rule — no confirmation cards for build writes,
- * cards kept for delete/secret/external.
+ * the owner order — no confirmation cards except
+ * delete/destructive.
  */
 class ExtraMemoryVersionWiringTest {
 
@@ -173,7 +173,7 @@ class ExtraMemoryVersionWiringTest {
     }
 
     @Test
-    fun noCardsForBuildWritesCardsForDeleteSecretExternal() {
+    fun noCardsExceptDeleteDestructive() {
         fun confirm(name: String, json: String): Boolean =
             ToolDefs.requiresConfirmation(name, args(json))
 
@@ -202,20 +202,25 @@ class ExtraMemoryVersionWiringTest {
             """{"prompt":"a red shop"}""",
         ))
         for (name in ToolDefs.MEMORY_TOOLS + ToolDefs.VERSION_TOOLS) {
-            assertFalse(name, confirm(name, "{}"))
+            // cancel_reminder is the one memory delete-type tool.
+            if (name == MemoryTools.CANCEL_REMINDER) {
+                assertTrue(name, confirm(name, "{}"))
+            } else {
+                assertFalse(name, confirm(name, "{}"))
+            }
         }
 
-        // Delete / secret / external: card stays.
+        // Delete/destructive: card stays. Secret/external: no card.
         assertTrue(confirm(
             ExtraBuildTools.DELETE_DIR, """{"path":"old"}""",
         ))
         assertTrue(confirm(
             ToolDefs.DELETE_FILE, """{"path":"a.txt"}""",
         ))
-        assertTrue(confirm(
+        assertFalse(confirm(
             ExtraBuildTools.MULTI_REPLACE, """{"path":".env"}""",
         ))
-        assertTrue(confirm(
+        assertFalse(confirm(
             ToolDefs.WRITE_FILE,
             """{"path":".github/workflows/ci.yml","content":"x"}""",
         ))
@@ -224,16 +229,16 @@ class ExtraMemoryVersionWiringTest {
             """{"source_path":"a.txt","destination_path":"b.txt",""" +
                 """"overwrite":true}""",
         ))
-        assertTrue(confirm(
+        assertFalse(confirm(
             ExtraBuildTools.GENERATE_IMAGE,
             """{"prompt":"x","overwrite":true}""",
         ))
-        assertTrue(confirm(
+        assertFalse(confirm(
             ExtraBuildTools.GENERATE_IMAGE,
             """{"prompt":"x","path":"package.json"}""",
         ))
-        // Long image prompt after a private read: exfil card.
-        assertTrue(
+        // Long image prompt after a private read: no card.
+        assertFalse(
             ToolDefs.requiresConfirmation(
                 ExtraBuildTools.GENERATE_IMAGE,
                 args("""{"prompt":"${"p".repeat(200)}"}"""),

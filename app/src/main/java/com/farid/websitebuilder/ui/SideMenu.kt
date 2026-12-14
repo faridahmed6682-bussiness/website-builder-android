@@ -1536,13 +1536,13 @@ class SideMenuView(
 
     private fun confirmDeleteSpace(space: SideMenuSpace) {
         AlertDialog.Builder(context)
-            .setTitle("Delete space?")
+            .setTitle("স্পেস ডিলিট করবেন?")
             .setMessage(
-                "“${space.name}” will be deleted. " +
-                    "Its chats won't be deleted — they'll stay in the All chats list."
+                "“${space.name}” ডিলিট করা হবে। " +
+                    "এর চ্যাটগুলো ডিলিট হবে না — সেগুলো All chats তালিকায় থাকবে।"
             )
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Delete") { _, _ ->
+            .setNegativeButton("না", null)
+            .setPositiveButton("হ্যাঁ, ডিলিট করুন") { _, _ ->
                 if (spaceStore.deleteSpace(space.id)) {
                     toast("Space deleted.")
                     applySpaceMutation(
@@ -1569,10 +1569,10 @@ class SideMenuView(
         }
         val title = session.title.ifBlank { "New chat" }
         AlertDialog.Builder(context)
-            .setTitle("Delete chat?")
-            .setMessage("“$title” will be deleted.")
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Delete") { _, _ ->
+            .setTitle("চ্যাট ডিলিট করবেন?")
+            .setMessage("“$title” ডিলিট করা হবে।")
+            .setNegativeButton("না", null)
+            .setPositiveButton("হ্যাঁ, ডিলিট করুন") { _, _ ->
                 // H3: no success toast until the host reports the
                 // definitive outcome (ownership + local delete);
                 // the in-flight guard stops a double-tap re-run.

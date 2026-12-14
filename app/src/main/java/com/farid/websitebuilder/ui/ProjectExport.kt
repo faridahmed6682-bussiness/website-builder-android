@@ -1439,12 +1439,14 @@ object ProjectExportUi {
                                     )
                                 } else {
                                     AlertDialog.Builder(activity)
-                                        .setTitle("Delete snapshot?")
+                                        .setTitle("স্ন্যাপশট ডিলিট করবেন?")
                                         .setMessage(
-                                            "\"${version.label}\" will be " +
-                                                "deleted permanently.",
+                                            "\"${version.label}\" স্থায়ীভাবে " +
+                                                "ডিলিট করা হবে।",
                                         )
-                                        .setPositiveButton("Delete") { _, _ ->
+                                        .setPositiveButton(
+                                            "হ্যাঁ, ডিলিট করুন",
+                                        ) { _, _ ->
                                             runAsync(activity, "Deleting…") {
                                                 val deleted = ProjectVersions
                                                     .forSession(activity, sessionId)
@@ -1456,7 +1458,7 @@ object ProjectExportUi {
                                                 }
                                             }
                                         }
-                                        .setNegativeButton("Cancel", null)
+                                        .setNegativeButton("না", null)
                                         .show()
                                 }
                             }
@@ -1477,14 +1479,14 @@ object ProjectExportUi {
         onProjectRestored: () -> Unit,
     ) {
         AlertDialog.Builder(activity)
-            .setTitle("Restore \"$label\"?")
+            .setTitle("\"$label\" ফিরিয়ে আনবেন?")
             .setMessage(
-                "The project files will be replaced with this " +
-                    "snapshot. The current state is saved as a new " +
-                    "snapshot first, so this can be undone. " +
-                    "node_modules, dist and .git are left untouched.",
+                "প্রজেক্টের ফাইলগুলো এই স্ন্যাপশট দিয়ে বদলে দেওয়া " +
+                    "হবে। বর্তমান অবস্থা আগে নতুন স্ন্যাপশট হিসেবে " +
+                    "সেভ করা হবে, তাই এটি ফেরত আনা যাবে। " +
+                    "node_modules, dist আর .git-এ হাত দেওয়া হবে না।",
             )
-            .setPositiveButton("Restore") { _, _ ->
+            .setPositiveButton("হ্যাঁ, ফিরিয়ে আনুন") { _, _ ->
                 runAsync(activity, "Restoring…") {
                     val result = ProjectVersions.forSession(activity, sessionId)
                         .restore(versionId)
@@ -1496,7 +1498,7 @@ object ProjectExportUi {
                         } ?: "")
                 }
             }
-            .setNegativeButton("Cancel", null)
+            .setNegativeButton("না", null)
             .show()
     }
 
@@ -1565,16 +1567,19 @@ object ProjectExportUi {
                     toast(activity, "Enter the GitHub owner and repo name.")
                     return@setPositiveButton
                 }
+                // Destructive (the branch tree is replaced), so
+                // this card stays — in Bengali (owner order).
                 AlertDialog.Builder(activity)
-                    .setTitle("Deploy to $owner/$repo?")
+                    .setTitle("$owner/$repo-তে ডিপ্লয় করবেন?")
                     .setMessage(
-                        "Branch: $branch" +
-                            (subdir?.let { "\nFolder: $it/" } ?: "") +
-                            "\nThe branch's file tree will match the " +
-                            "project exactly (files removed from the " +
-                            "project stop being published).",
+                        "ব্রাঞ্চ: $branch" +
+                            (subdir?.let { "\nফোল্ডার: $it/" } ?: "") +
+                            "\nব্রাঞ্চের ফাইলগুলো হুবহু প্রজেক্টের " +
+                            "মতো হয়ে যাবে (প্রজেক্ট থেকে সরানো ফাইল " +
+                            "আর প্রকাশিত থাকবে না, ব্রাঞ্চের পুরোনো " +
+                            "ফাইল বদলে যাবে)।",
                     )
-                    .setPositiveButton("Deploy now") { _, _ ->
+                    .setPositiveButton("হ্যাঁ, এখনই ডিপ্লয় করুন") { _, _ ->
                         runAsyncRaw(activity) {
                             val result = ProjectDeployer(activity, projectRoot)
                                 .deployToGitHubPages(
@@ -1600,7 +1605,7 @@ object ProjectExportUi {
                             showDeployResult(activity, "GitHub Pages", result)
                         }
                     }
-                    .setNegativeButton("Cancel", null)
+                    .setNegativeButton("না", null)
                     .show()
             }
             .setNegativeButton("Cancel", null)
@@ -1656,11 +1661,24 @@ object ProjectExportUi {
                     showDeployResult(activity, "Render deploy", result)
                 }
             }
-            .setNeutralButton("Clear saved hook") { _, _ ->
-                runAsync(activity, "Clearing…") {
-                    store.setRenderHook(sessionId, null)
-                    "Saved Render hook cleared."
-                }
+            .setNeutralButton("সেভ করা হুক ডিলিট করুন") { _, _ ->
+                // Destructive: Bengali card before the saved
+                // hook is deleted (owner order).
+                AlertDialog.Builder(activity)
+                    .setTitle("সেভ করা Render হুক ডিলিট করবেন?")
+                    .setMessage(
+                        "এতে এই প্রজেক্টের সেভ করা Render ডিপ্লয় " +
+                            "হুকটি ডিলিট হয়ে যাবে। আবার ডিপ্লয় " +
+                            "করতে হলে হুকটি নতুন করে সেভ করতে হবে।",
+                    )
+                    .setPositiveButton("হ্যাঁ, ডিলিট করুন") { _, _ ->
+                        runAsync(activity, "Clearing…") {
+                            store.setRenderHook(sessionId, null)
+                            "Saved Render hook cleared."
+                        }
+                    }
+                    .setNegativeButton("না", null)
+                    .show()
             }
             .setNegativeButton("Cancel", null)
             .show()

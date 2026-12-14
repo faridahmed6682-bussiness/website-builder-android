@@ -612,8 +612,13 @@ class MemoryToolsTest {
             MemoryTools.ALL_NAMES,
             MemoryTools.READ_ONLY_NAMES + MemoryTools.SIDE_EFFECTING_NAMES,
         )
+        // Only the delete-type tool (cancel_reminder) cards.
         for (name in MemoryTools.ALL_NAMES) {
-            assertFalse(MemoryTools.requiresConfirmation(name))
+            assertEquals(
+                name,
+                name == MemoryTools.CANCEL_REMINDER,
+                MemoryTools.requiresConfirmation(name),
+            )
         }
     }
 

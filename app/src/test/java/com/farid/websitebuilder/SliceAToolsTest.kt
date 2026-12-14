@@ -551,7 +551,7 @@ class SliceAToolsTest {
     // ------------------------------------------- audit blockers
 
     @Test
-    fun githubImportOverwriteAndSensitiveDestCard() {
+    fun githubImportOverwriteCardsSensitiveDestDoesNot() {
         // Plain import keeping existing files: no card.
         assertFalse(
             ToolDefs.requiresConfirmation(
@@ -567,8 +567,11 @@ class SliceAToolsTest {
                 args("""{"repoUrl":"o/r","overwrite":true}"""),
             ),
         )
-        // Sensitive/executable destination: card first.
-        assertTrue(
+        // Sensitive/executable destination alone: no card
+        // (owner order, delete-only cards); the import fence
+        // refuses/skips sensitive files in the bundle instead
+        // (zipballRefusesSensitiveExecutablePaths).
+        assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.GITHUB_IMPORT,
                 args(
@@ -675,7 +678,9 @@ class SliceAToolsTest {
                 writeTargetExists = true,
             ),
         )
-        assertTrue(
+        // Sensitive path alone: no card (owner order); the
+        // screenshot sink refuses sensitive paths outright.
+        assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.BROWSE_SCREENSHOT,
                 args("""{"path":"package.json"}"""),
@@ -705,7 +710,9 @@ class SliceAToolsTest {
         assertTrue(
             ToolDefs.isExfilRisk(ToolDefs.GITHUB_CODE_SEARCH, long),
         )
-        assertTrue(
+        // Classified exfil-risk, but never carded (owner order:
+        // cards only for delete/destructive).
+        assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.GITHUB_CODE_SEARCH, long,
                 privateDataRead = true,
