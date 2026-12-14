@@ -245,7 +245,7 @@ object Wiring {
      * ids-only/by-value API to remove; this cache removes core's
      * own extra passes.
      */
-    internal class KeyLookupCache(
+    class KeyLookupCache(
         private val nowMs: () -> Long = System::currentTimeMillis,
         // Shared cache only: schedule a delayed prune so secret
         // snapshots are evicted at TTL even while idle (audit M6),

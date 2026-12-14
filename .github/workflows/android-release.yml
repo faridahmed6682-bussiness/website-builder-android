@@ -211,6 +211,7 @@ jobs:
             /tmp/gradle-test.log
             app/build/test-results/test${{ matrix.variant }}UnitTest/*.xml
           if-no-files-found: ignore
+          retention-days: 3
 
   # Lint job (M3): lintRelease (FGS-type / exported / permission
   # checks unit tests cannot see) in parallel with tests, on its
@@ -272,7 +273,7 @@ jobs:
             /tmp/gradle-lint.log
             app/build/reports/lint-results-release.*
           if-no-files-found: ignore
-          retention-days: 30
+          retention-days: 3
 
   # Build job: assemble + verify + bundle ONLY, on a fresh runner
   # where no test/lint code has executed (M2). Residual, accepted
@@ -670,9 +671,9 @@ jobs:
             dist/APK_SIZES.txt
             dist/publish-meta.txt
           if-no-files-found: error
-          # 30d, matching mapping: a publish-only re-run after
-          # 7 days must not die on an expired bundle (L2).
-          retention-days: 30
+          # 7d (storage quota): publish re-runs happen promptly;
+          # the GitHub Release itself is the durable copy.
+          retention-days: 7
 
       # M1: overwrite on re-run attempts (see bundle above).
       - name: Upload build logs on failure
@@ -684,6 +685,7 @@ jobs:
           path: |
             /tmp/gradle-build.log
           if-no-files-found: ignore
+          retention-days: 3
 
       # Private artifact only (never a release asset): R8 mapping
       # for deobfuscating release crash traces, the merged +
@@ -704,7 +706,7 @@ jobs:
             app/build/packaged-manifest.txt
             app/build/packaged-permissions.txt
           if-no-files-found: ignore
-          retention-days: 30
+          retention-days: 7
 
       - name: Remove decoded keystore
         if: always()

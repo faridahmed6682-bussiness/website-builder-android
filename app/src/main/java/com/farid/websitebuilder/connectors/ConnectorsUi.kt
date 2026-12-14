@@ -1308,7 +1308,7 @@ private fun showClientIdDialog(
                 clientIdChangeAffectedIds(
                     isGoogle = def.isGoogle,
                     defId = def.id,
-                    googleIds = ConnectorDef.GOOGLE_IDS,
+                    googleIds = ConnectorDef.GOOGLE_IDS.toList(),
                     connectedIds = Connectors.ALL
                         .filter { store.status(it.id).connected }
                         .map { it.id }.toSet(),
