@@ -151,6 +151,14 @@
     <string name="share">Share</string>
 
     <!-- Browser -->
+    <string name="browser_card_title">Browser</string>
+    <string name="browser_open">Open browser</string>
+    <string name="browser_card_browsing">Assistant is browsing</string>
+    <string name="browser_card_paused">Paused — you are driving</string>
+    <string name="browser_card_opening">Opening page…</string>
+    <string name="browser_card_close">Hide browser card</string>
+    <string name="browser_card_idle">Page open in browser</string>
+    <string name="browser_card_give_back">Give back</string>
     <string name="browser_take_over">Take over</string>
     <string name="browser_give_back">Give back to assistant</string>
     <string name="browser_type_hint">Type here to enter text on the page</string>

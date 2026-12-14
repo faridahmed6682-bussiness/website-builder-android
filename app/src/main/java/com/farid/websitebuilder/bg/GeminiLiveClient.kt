@@ -14,6 +14,7 @@ import android.media.audiofx.NoiseSuppressor
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -151,13 +152,25 @@ class GeminiLiveClient(
     override val isAvailable: Boolean =
         models.any { GeminiLiveProtocol.normalizeModel(it).isNotEmpty() }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Last line of defence: an uncaught throw in a launched job
+    // (e.g. AudioRecord read/state when the mic is taken/released)
+    // must surface as a call error, never crash the process.
+    private val crashGuard = CoroutineExceptionHandler { _, e ->
+        if (e !is CancellationException && !stopped.get()) {
+            runCatching {
+                listener?.onError("Live call hit an error — tap to restart.")
+            }
+        }
+    }
+    private val scope =
+        CoroutineScope(SupervisorJob() + Dispatchers.IO + crashGuard)
     // Playback writes must stay in chunk order: scope (IO) launched one
     // job per chunk, so writes raced/reordered and audio garbled.
     private val playbackDispatcher = Executors.newSingleThreadExecutor { r ->
         Thread(r, "live-playback").apply { isDaemon = true }
     }.asCoroutineDispatcher()
-    private val playbackScope = CoroutineScope(SupervisorJob() + playbackDispatcher)
+    private val playbackScope =
+        CoroutineScope(SupervisorJob() + playbackDispatcher + crashGuard)
     private val http = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -172,6 +185,7 @@ class GeminiLiveClient(
     @Volatile private var toolRunning = false
     @Volatile private var toolResultMirroredThisTurn = false
     private val stopped = AtomicBoolean(false)
+    private val captureFailed = AtomicBoolean(false)
     private val playbackGeneration = AtomicInteger(0)
     private val trackLock = Any()
     private val captureLock = Any()
@@ -253,6 +267,12 @@ class GeminiLiveClient(
             .build()
         val socket = http.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                // A timed-out attempt's late onOpen must not clobber
+                // a newer attempt's socket (or resurrect itself after
+                // its setup already failed/timed out).
+                if (done.isCompleted) return
+                val current = activeSocket
+                if (current != null && current !== webSocket) return
                 activeSocket = webSocket
                 if (!webSocket.send(GeminiLiveProtocol.setupJson(model))) {
                     done.complete(LiveConnectOutcome.SETUP_FAILED to 0)
@@ -277,7 +297,10 @@ class GeminiLiveClient(
                 response: Response?,
             ) {
                 val code = response?.code ?: 0
-                if (activeSocket === webSocket) activeSocket = null
+                // Capture before clearing: a stale socket's late
+                // failure must not error over a newer live session.
+                val wasActive = activeSocket === webSocket
+                if (wasActive) activeSocket = null
                 if (!done.isCompleted) {
                     done.complete(
                         if (code == 401 || code == 403 || code == 429) {
@@ -286,7 +309,7 @@ class GeminiLiveClient(
                             LiveConnectOutcome.SETUP_FAILED to code
                         },
                     )
-                } else if (!stopped.get()) {
+                } else if (!stopped.get() && wasActive) {
                     listener?.onError("Live connection lost — tap to restart.")
                 }
             }
@@ -301,8 +324,17 @@ class GeminiLiveClient(
         // onOpen may not have fired yet; claim the socket so its first
         // frames are not dropped as stale, without clobbering a newer one.
         if (activeSocket == null && !done.isCompleted) activeSocket = socket
-        val (outcome, code) = withTimeoutOrNull(SETUP_TIMEOUT_MS) { done.await() }
-            ?: (LiveConnectOutcome.SETUP_FAILED to 0)
+        val awaited = withTimeoutOrNull(SETUP_TIMEOUT_MS) { done.await() }
+        val (outcome, code) = awaited ?: run {
+            // Setup timeout: detach + cancel first, then complete
+            // done, so late callbacks (onOpen/onMessage/onFailure)
+            // see a stale socket and a completed deferred and are
+            // ignored instead of driving/erroring the next attempt.
+            if (activeSocket === socket) activeSocket = null
+            runCatching { socket.cancel() }
+            done.complete(LiveConnectOutcome.SETUP_FAILED to 0)
+            LiveConnectOutcome.SETUP_FAILED to 0
+        }
         if (outcome == LiveConnectOutcome.KEY_REJECTED && code != 0) {
             lease.recordFailure(code)
         }
@@ -522,7 +554,10 @@ class GeminiLiveClient(
                     maxOf(minBuf, 8192),
                 )
             }.getOrNull()
-            if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+            if (rec == null ||
+                runCatching { rec.state }.getOrNull() !=
+                AudioRecord.STATE_INITIALIZED
+            ) {
                 rec?.let { runCatching { it.release() } }
                 failCapture("Microphone could not start.")
                 return@launch
@@ -579,7 +614,10 @@ class GeminiLiveClient(
                     }
                     if (!recording) {
                         runCatching { rec.startRecording() }
-                        recording = rec.recordingState ==
+                        // recordingState throws IllegalStateException
+                        // if the mic was taken/released under us.
+                        recording = runCatching { rec.recordingState }
+                            .getOrNull() ==
                             AudioRecord.RECORDSTATE_RECORDING
                         if (!recording) {
                             if (++readErrors >= MAX_READ_ERRORS) {
@@ -590,7 +628,12 @@ class GeminiLiveClient(
                             continue
                         }
                     }
-                    val n = rec.read(buf, 0, buf.size)
+                    // read() throws IllegalStateException when the
+                    // recorder is stopped/released mid-flight (mic
+                    // taken by another app / shutdown race); treat
+                    // it as a read error, never an uncaught crash.
+                    val n = runCatching { rec.read(buf, 0, buf.size) }
+                        .getOrElse { AudioRecord.ERROR }
                     when {
                         n > 0 -> {
                             readErrors = 0
@@ -616,8 +659,19 @@ class GeminiLiveClient(
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Anything else escaping the loop (mic taken/
+                // released under us) ends capture cleanly via the
+                // tap-to-talk fallback, never as an uncaught crash.
+                failCapture("Microphone stopped working.")
             } finally {
                 if (recording) runCatching { rec.stop() }
+                // Sole release site for a started recorder:
+                // shutdown only stop()s (see below), so a read()
+                // blocked in flight is never released under itself
+                // and release can never happen twice.
                 releaseRecorder(rec)
             }
         }
@@ -629,7 +683,14 @@ class GeminiLiveClient(
      * sitting in LISTENING deaf forever.
      */
     private fun failCapture(message: String) {
-        if (stopped.get()) return
+        // Once only: repeated read errors / a racing shutdown must
+        // not re-error or re-close. Never touches the recorder —
+        // release stays with the capture loop's finally.
+        if (stopped.get() ||
+            !captureFailed.compareAndSet(false, true)
+        ) {
+            return
+        }
         listener?.onError("$message Continuing in tap-to-talk mode.")
         val socket = activeSocket
         activeSocket = null
@@ -723,9 +784,12 @@ class GeminiLiveClient(
     private fun shutdownCaptureAndPlayback() {
         playbackGeneration.incrementAndGet()
         recordJob?.cancel()
+        // stop() only: it unblocks a read() in flight so the loop
+        // exits and its finally releases the recorder. Releasing
+        // here raced that blocked read (IllegalStateException /
+        // native crash) and could double-release with the finally.
         synchronized(captureLock) { recorder }?.let { rec ->
             runCatching { rec.stop() }
-            releaseRecorder(rec)
         }
         synchronized(trackLock) {
             runCatching { track?.stop(); track?.release() }

@@ -25,6 +25,7 @@ import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.EditText
@@ -595,13 +596,52 @@ class MainActivity : AppCompatActivity() {
     private val hostedTabs = mutableSetOf<Int>()
     private var currentTab = TAB_CHAT
 
-    /** True while the browser tab is showing because the agent's
-     *  first browse_navigate of a turn auto-surfaced it from the
-     *  chat: system Back then returns to the chat (the browser
-     *  toolbar still offers web-history back). Cleared by any
-     *  manual move off the browser tab. */
+    /** True while the browser tab is showing because the user
+     *  tapped Open browser on the in-chat browser card: system
+     *  Back then returns to the chat (the browser toolbar still
+     *  offers web-history back). Cleared by any manual move off
+     *  the browser tab. */
     @Volatile
     private var browserAutoSurfaced = false
+
+    // In-chat browser card (activity_main browserCard): shown over
+    // the chat when the agent browses, instead of switching tabs.
+    // Views are bound in setupBrowserCard; null only before that.
+    private var browserCard: View? = null
+    private var tvBrowserCardStatus: TextView? = null
+    private var tvBrowserCardTitle: TextView? = null
+    private var tvBrowserCardUrl: TextView? = null
+    private var btnBrowserCardTakeOver: Button? = null
+    private val browserCardHandler = Handler(Looper.getMainLooper())
+
+    /** 1s card refresh while it is visible on the chat tab AND
+     *  the agent is working. Self-stops (no repost) when hidden,
+     *  off the chat tab, stopped, or the agent is idle — paused
+     *  or not, the card keeps its last (neutral/paused) repaint
+     *  instead of polling forever behind a static card or
+     *  claiming browsing after the turn ended. showTab return to
+     *  chat / onStart / onResume / a fresh agent surface restart
+     *  it (one immediate repaint; looping only while working, so
+     *  a pause toggled in the Browser tab syncs on return),
+     *  onDestroy removes it. */
+    private val browserCardTick = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed ||
+                currentTab != TAB_CHAT ||
+                browserCard?.visibility != View.VISIBLE ||
+                !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            ) {
+                return
+            }
+            refreshBrowserCard()
+            // Idle (incl. paused): the repaint above is the last
+            // one until a restart path above fires — no indefinite
+            // 1s polling. Card stays visible; Open browser works.
+            if (agentWorking) {
+                browserCardHandler.postDelayed(this, 1000)
+            }
+        }
+    }
 
     /** Stable identity so onDestroy only unregisters our own hook. */
     private val browserSurfaceHandler: () -> Boolean =
@@ -703,6 +743,9 @@ class MainActivity : AppCompatActivity() {
         }
         setupChat()
         setupDrawer()
+        // Before setupTabs: its first showTab already starts/stops
+        // the card refresh, so the card views must be bound.
+        setupBrowserCard()
         setupTabs()
         setupModes()
         setupComposer()
@@ -1303,6 +1346,8 @@ class MainActivity : AppCompatActivity() {
             timerHandler.removeCallbacks(timerTick)
             timerHandler.post(timerTick)
         }
+        // Card tick stops itself while stopped; restart on return.
+        startBrowserCardRefresh()
         // Browser controller may have been recreated while stopped.
         // Never re-register the OLD account's controller while a
         // rehost is in flight or the uid has moved on: agent
@@ -1372,6 +1417,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
         checkKeyCountForHealth()
+        // Idempotent with the onStart restart: guarantees the card
+        // tick is running again even if it self-stopped pre-STARTED.
+        startBrowserCardRefresh()
         publishForegroundChat()
     }
 
@@ -1430,6 +1478,7 @@ class MainActivity : AppCompatActivity() {
         }
         timerHandler.removeCallbacks(timerTick)
         timerHandler.removeCallbacks(callStartWatchdog)
+        browserCardHandler.removeCallbacks(browserCardTick)
         try {
             unregisterReceiver(eventReceiver)
         } catch (_: IllegalArgumentException) {
@@ -2128,7 +2177,22 @@ class MainActivity : AppCompatActivity() {
             localWorkingChatIds.any { it != currentSessionId }
         // Composer button acts as Stop/cancel for running AND
         // queued; the click handler distinguishes them.
+        val wasAgentWorking = agentWorking
         agentWorking = currentRunning || currentQueued
+        // Browser card follows the agent: work starting restarts
+        // its refresh (no-op if hidden/off-chat); work ending
+        // repaints it neutral/paused at once and stops polling,
+        // rather than leaving "Assistant is browsing" up. Only on
+        // transition, so frequent status refreshes cannot keep
+        // resetting the 1s tick.
+        if (agentWorking != wasAgentWorking) {
+            if (agentWorking) {
+                startBrowserCardRefresh()
+            } else {
+                refreshBrowserCard()
+                stopBrowserCardRefresh()
+            }
+        }
         if (::avatarHeader.isInitialized) {
             avatarHeader.isWorking =
                 currentRunning || currentQueued || otherRunning
@@ -4376,11 +4440,12 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * Wiring auto-surface hook (first browse_navigate of a turn):
-     * bring the browser tab forward only when the user is actually
-     * watching the chat — never yank them out of Keys/Connectors/
-     * another tab, and never while backgrounded. Returns whether
-     * the tab was (or already is) showing, so Wiring latches its
-     * once-per-turn flag only on a real surface.
+     * show the compact browser card over the chat — never yank
+     * the user to the Browser tab, out of Keys/Connectors/another
+     * tab, or while backgrounded. The full tab opens only from
+     * the card's Open browser button. Returns whether the card
+     * was (or the browser tab already is) showing, so Wiring
+     * latches its once-per-turn flag only on a real surface.
      */
     private fun surfaceBrowserTabForAgent(): Boolean {
         if (isFinishing || isDestroyed ||
@@ -4390,8 +4455,8 @@ class MainActivity : AppCompatActivity() {
         }
         if (currentTab == TAB_BROWSER) return true
         if (currentTab != TAB_CHAT) return false
-        // The live-call panel covers the chat: surfacing under it
-        // would strand the user on the browser tab after the call.
+        // The live-call panel covers the chat: a card under it
+        // would only surface stale after the call.
         if (callPanel?.isShowing == true) return false
         runOnUiThread {
             // Re-check on the main thread: the user may have moved
@@ -4399,17 +4464,146 @@ class MainActivity : AppCompatActivity() {
             if (isFinishing || isDestroyed ||
                 !lifecycle.currentState.isAtLeast(
                     Lifecycle.State.RESUMED,
-                ) || currentTab != TAB_CHAT
+                ) || currentTab != TAB_CHAT ||
+                callPanel?.isShowing == true
             ) {
                 return@runOnUiThread
             }
-            browserAutoSurfaced = true
-            tabLayout.getTabAt(TAB_BROWSER)?.select()
-            toast(
-                "The assistant is opening a page in the browser — press Back to return to chat.",
-            )
+            showBrowserCard()
         }
         return true
+    }
+
+    /** Bind the in-chat browser card and its buttons. */
+    private fun setupBrowserCard() {
+        browserCard = findViewById(R.id.browserCard)
+        tvBrowserCardStatus = findViewById(R.id.tvBrowserCardStatus)
+        tvBrowserCardTitle = findViewById(R.id.tvBrowserCardTitle)
+        tvBrowserCardUrl = findViewById(R.id.tvBrowserCardUrl)
+        btnBrowserCardTakeOver = findViewById(R.id.btnBrowserCardTakeOver)
+        findViewById<Button>(R.id.btnBrowserCardOpen)
+            .setOnClickListener {
+                // Full Browser tab (existing WebView/controller/
+                // cursor/takeover). Flag first so system Back
+                // returns to the chat the card was tapped from;
+                // showTab keeps it for TAB_BROWSER and clears it
+                // on any manual move off that tab.
+                val tab = tabLayout.getTabAt(TAB_BROWSER)
+                    ?: return@setOnClickListener
+                browserAutoSurfaced = true
+                tab.select()
+            }
+        btnBrowserCardTakeOver?.setOnClickListener {
+            toggleBrowserCardTakeover()
+        }
+        findViewById<ImageButton>(R.id.btnBrowserCardClose)
+            .setOnClickListener {
+                // Hide the card only: browsing continues, and the
+                // next agent surface shows the card again.
+                browserCard?.visibility = View.GONE
+                stopBrowserCardRefresh()
+            }
+    }
+
+    private fun showBrowserCard() {
+        browserCard?.visibility = View.VISIBLE
+        refreshBrowserCard()
+        startBrowserCardRefresh()
+    }
+
+    /** Restart the card refresh if it is up on the chat tab:
+     *  one immediate tick (repaint), which then reposts only
+     *  while the agent is working — idle/paused cards repaint
+     *  once and stop. */
+    private fun startBrowserCardRefresh() {
+        browserCardHandler.removeCallbacks(browserCardTick)
+        if (isFinishing || isDestroyed ||
+            currentTab != TAB_CHAT ||
+            browserCard?.visibility != View.VISIBLE
+        ) {
+            return
+        }
+        browserCardHandler.post(browserCardTick)
+    }
+
+    private fun stopBrowserCardRefresh() {
+        browserCardHandler.removeCallbacks(browserCardTick)
+    }
+
+    /** Paint title/url/status/takeover label from the controller. */
+    private fun refreshBrowserCard() {
+        val controller = registeredBrowserController
+        val url = controller?.currentUrl
+            ?.takeIf { it.isNotBlank() && it != "about:blank" }
+        val title = controller?.currentTitle?.takeIf { it.isNotBlank() }
+        val paused = controller?.paused == true
+        setCardText(
+            tvBrowserCardStatus,
+            getString(
+                when {
+                    paused -> R.string.browser_card_paused
+                    // Turn over: neutral, never "browsing"/"opening".
+                    !agentWorking -> R.string.browser_card_idle
+                    url == null -> R.string.browser_card_opening
+                    else -> R.string.browser_card_browsing
+                },
+            ),
+        )
+        setCardText(
+            tvBrowserCardTitle,
+            title ?: url ?: getString(
+                if (agentWorking) {
+                    R.string.browser_card_opening
+                } else {
+                    R.string.browser_card_idle
+                },
+            ),
+        )
+        // URL line only when it adds to the title line.
+        val urlLine = url?.takeIf { title != null && it != title }
+        tvBrowserCardUrl?.visibility =
+            if (urlLine == null) View.GONE else View.VISIBLE
+        setCardText(tvBrowserCardUrl, urlLine.orEmpty())
+        setCardText(
+            btnBrowserCardTakeOver,
+            getString(
+                if (paused) {
+                    R.string.browser_card_give_back
+                } else {
+                    R.string.browser_take_over
+                },
+            ),
+        )
+    }
+
+    private fun setCardText(view: TextView?, text: String) {
+        if (view != null && view.text?.toString() != text) {
+            view.text = text
+        }
+    }
+
+    /**
+     * Card Take over/Give back: same controller pause the Browser
+     * tab toggle uses. setPaused fires the fragment's
+     * onPausedChanged, which persists the state and re-syncs the
+     * tab's own toggle/note, so no fragment change is needed.
+     */
+    private fun toggleBrowserCardTakeover() {
+        if (registeredBrowserController == null) {
+            // No controller yet: host the fragment without
+            // switching tabs — it is already eager-hosted in
+            // onCreate, so this only covers the not-yet-hosted
+            // case — then toggle. (During an account rehost the
+            // registered controller stays null on purpose and the
+            // tap is a no-op rather than pausing the old account.)
+            hostTabFragment(TAB_BROWSER)
+        }
+        val controller = registeredBrowserController ?: run {
+            refreshBrowserCard()
+            return
+        }
+        controller.setPaused(!controller.paused)
+        refreshBrowserCard()
     }
 
     private fun showTab(position: Int) {
@@ -4439,6 +4633,17 @@ class MainActivity : AppCompatActivity() {
         pages.forEach { (tab, viewId) ->
             findViewById<View>(viewId).visibility =
                 if (tab == position) View.VISIBLE else View.GONE
+        }
+        // Browser card lives in pageChat: its refresh runs only
+        // while the chat tab shows. Returning to chat with the
+        // card still up (e.g. Back from Open browser) restarts it
+        // with an immediate repaint — looping only while the
+        // agent works; idle/paused repaint once (syncing a pause
+        // toggled in the Browser tab) and stop.
+        if (position == TAB_CHAT) {
+            startBrowserCardRefresh()
+        } else {
+            stopBrowserCardRefresh()
         }
         val chatOnly = if (position == TAB_CHAT) View.VISIBLE else View.GONE
         findViewById<View>(R.id.modeScroll).visibility = chatOnly
@@ -4759,9 +4964,10 @@ class MainActivity : AppCompatActivity() {
                     when {
                         drawer.isDrawerOpen(Gravity.START) ->
                             drawer.closeDrawer(Gravity.START)
-                        // Auto-surfaced by the agent: Back is the
-                        // way back to the chat it came from (web
-                        // history stays on the browser toolbar).
+                        // Opened from the in-chat browser card:
+                        // Back is the way back to the chat it came
+                        // from (web history stays on the browser
+                        // toolbar).
                         currentTab == TAB_BROWSER &&
                             browserAutoSurfaced -> {
                             browserAutoSurfaced = false
@@ -5215,6 +5421,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startVoiceInput() {
+        // The external recognizer would fight the live call for
+        // the mic (and can kill capture); speak in the call instead.
+        if (LiveCallService.state.value.inCall) {
+            toast("Live call is on — speak in the call")
+            return
+        }
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
