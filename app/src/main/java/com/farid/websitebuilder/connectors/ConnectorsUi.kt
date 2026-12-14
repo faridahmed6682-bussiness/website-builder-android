@@ -373,7 +373,12 @@ private fun connectorCard(
         textSize = 13f
     })
     val isGitHub = def.id == Connectors.GITHUB.id
-    val gitHubClientIdSet = isGitHub && config.clientId(def.id) != null
+    // Built-in Nexus Agent 6682 GitHub App client id: one-click
+    // connect needs no setup (install grants repo access).
+    val gitHubClientIdSet = isGitHub
+    val gitHubAppClient = isGitHub && isGitHubAppClientId(
+        config.clientId(def.id) ?: GitHubOAuth.DEFAULT_CLIENT_ID,
+    )
     // Pass-2 M2: the three Google connectors can silently be three
     // different accounts; warn when known labels disagree.
     val googleAccountMismatch = def.isGoogle && status.connected &&
@@ -405,7 +410,9 @@ private fun connectorCard(
         // PAT), with re-verify offered below to learn them. Scope
         // strings are one-lined (pass-5 L2).
         card.addView(TextView(context).apply {
-            text = if (status.grantedScopes.isEmpty()) {
+            text = if (GitHubOAuth.APP_PERMISSION_MARKER in status.grantedScopes) {
+                "Permissions: Nexus Agent 6682 app installation"
+            } else if (status.grantedScopes.isEmpty()) {
                 "Permissions: unknown — verify again to check"
             } else {
                 "Permissions: " + status.grantedScopes.joinToString(", ") {
@@ -671,7 +678,8 @@ private fun connectorCard(
     // unverified, expired, or while granted scopes are UNKNOWN
     // (a fine-grained PAT may already hold Workflows R/W;
     // accepting would silently replace it with an OAuth token).
-    if (workflowOptInVisible(isGitHub, gitHubClientIdSet, status.grantedScopes) &&
+    if (!gitHubAppClient &&
+        workflowOptInVisible(isGitHub, gitHubClientIdSet, status.grantedScopes) &&
         status.connected && status.verified && !status.expired &&
         status.grantedScopes.isNotEmpty()
     ) {
@@ -749,6 +757,14 @@ private fun connectorCard(
         buttons.add(AppCompatButton(context).apply {
             text = "Use token"
             setOnClickListener { showPatDialog(context, def, store, config, scope) }
+        })
+    }
+    if (isGitHub) {
+        // Nexus Agent 6682 GitHub App installation: choose which
+        // repositories the app may access (one tap, GitHub page).
+        buttons.add(AppCompatButton(context).apply {
+            text = "Install app"
+            setOnClickListener { openUrl(context, GitHubOAuth.INSTALL_URL) }
         })
     }
     if (isGitHub && (!status.connected || needsReconnect)) {
@@ -956,16 +972,13 @@ private fun showGitHubConnectOptions(
     val dialog = AlertDialog.Builder(context)
         .setTitle("Connect GitHub")
         .setMessage(
-            "To connect with one-click sign-in, you need to enter a GitHub OAuth App " +
-                "Client ID once (with Device Flow enabled). After that, " +
-                "just approve with the code and you will be connected.\n\n" +
+            "One-click connect uses the Nexus Agent 6682 GitHub App. " +
+                "First install it on your repositories, then approve " +
+                "with the code and you will be connected.\n\n" +
                 "Or connect now with a Personal Access Token.",
         )
-        .setPositiveButton("Set Client ID") { _, _ ->
-            showClientIdDialog(
-                context, def, store, config, scope, rerender,
-                replacingDialogKey = "github-options:" + def.id,
-            )
+        .setPositiveButton("Install app") { _, _ ->
+            openUrl(context, GitHubOAuth.INSTALL_URL)
         }
         .setNeutralButton("Connect with token") { _, _ ->
             showPatDialog(
@@ -1021,7 +1034,9 @@ private fun showGitHubDeviceFlow(
         orientation = LinearLayout.VERTICAL
         setPadding(dp(context, 20), dp(context, 8), dp(context, 20), 0)
         addView(TextView(context).apply {
-            text = "When the GitHub page opens, enter this code and approve. " +
+            text = "First install Nexus Agent 6682 on your repositories " +
+                "(Install app button on the GitHub card). Then, when the " +
+                "GitHub page opens, enter this code and approve. " +
                 "Once you approve, the connection will complete here automatically."
             textSize = 13f
         })

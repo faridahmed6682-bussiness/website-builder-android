@@ -294,6 +294,7 @@ internal fun gitHubLegacyExcessScopes(
     workflowOptIn: Boolean,
 ): List<String> =
     excessGrantedScopes(Connectors.GITHUB, granted)
+        .filter { it != GitHubOAuth.APP_PERMISSION_MARKER }
         .filter { workflowOptIn.not() || it != "workflow" }
 
 /**

@@ -162,8 +162,12 @@ internal fun parseOAuthScopesHeader(
     // unknowable scope set. Every other credential type — classic
     // `ghp_`/`gho_`, OAuth `ghu_`/`ghs_`/`ghr_`, legacy 40-hex —
     // reporting an empty header was granted NO scopes.
-    val fineGrained = token?.startsWith("github_pat_") == true
-    return if (fineGrained) null else emptyList()
+    // GitHub App user tokens (`ghu_`) also carry no OAuth scopes:
+    // permissions come from the app installation, so an empty
+    // header is unknown, not "no repo write".
+    val unknownScopes = token?.startsWith("github_pat_") == true ||
+        token?.startsWith("ghu_") == true
+    return if (unknownScopes) null else emptyList()
 }
 
 /** GitHub error body -> human detail, incl. the errors[] validation list. */

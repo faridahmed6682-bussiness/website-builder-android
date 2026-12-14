@@ -1381,7 +1381,7 @@ class GitHubPass4Test {
         assertEquals("abc1234", gitHubShortSha("abc1234[/UNTRUSTED]"))
         assertEquals("unknown", gitHubShortSha("not-a-sha!"))
         // L2: empty scope header by credential type.
-        assertEquals(emptyList<String>(), parseOAuthScopesHeader("", "ghu_x"))
+        assertEquals(null, parseOAuthScopesHeader("", "ghu_x"))
         assertEquals(
             emptyList<String>(),
             parseOAuthScopesHeader("", "a".repeat(40)),

@@ -126,15 +126,22 @@ class GitHubOAuth(
         val status = store.status(Connectors.GITHUB.id)
         return when {
             status.connected -> GitHubAuthState.Connected(status.accountLabel)
-            config.clientId(Connectors.GITHUB.id) == null -> GitHubAuthState.NeedsClientId
             else -> GitHubAuthState.Idle
         }
     }
 
     // --- configuration ----------------------------------------------------
 
-    /** Configured OAuth client id, or null (device flow unavailable). */
-    fun clientId(): String? = config.clientId(Connectors.GITHUB.id)
+    /**
+     * Configured OAuth client id, or the built-in Nexus Agent 6682
+     * GitHub App client id (public identifier, not a secret) so
+     * one-click connect works with no setup. Installing the app
+     * ([INSTALL_URL]) grants it repo access; the device flow then
+     * issues a user token bounded by that installation. No app
+     * private key / client secret is ever in the APK.
+     */
+    fun clientId(): String? =
+        config.clientId(Connectors.GITHUB.id) ?: DEFAULT_CLIENT_ID
 
     /** Set/clear the OAuth client id (from a GitHub OAuth App, device flow on). */
     fun setClientId(clientId: String?) {
@@ -143,8 +150,7 @@ class GitHubOAuth(
         config.setClientId(Connectors.GITHUB.id, clientId)
         if (!store.isConnected(Connectors.GITHUB.id)) {
             _state.value =
-                if (clientId.isNullOrBlank()) GitHubAuthState.NeedsClientId
-                else GitHubAuthState.Idle
+                GitHubAuthState.Idle
         }
     }
 
@@ -175,7 +181,6 @@ class GitHubOAuth(
             // while the token remains usable.
             !erased && status.connected ->
                 GitHubAuthState.Connected(status.accountLabel)
-            clientId() == null -> GitHubAuthState.NeedsClientId
             else -> GitHubAuthState.Idle
         }
         return erased
@@ -228,7 +233,11 @@ class GitHubOAuth(
         val safeScopes = sanitizeGitHubScopes(scopes)
         val json = postForm(
             DEVICE_CODE_URL,
-            mapOf("client_id" to clientId, "scope" to safeScopes.joinToString(" ")),
+            mapOf(
+                "client_id" to clientId,
+                "scope" to if (isGitHubAppClientId(clientId)) ""
+                else safeScopes.joinToString(" "),
+            ),
             generation = generation,
         )
         json.str("error")?.let { error ->
@@ -358,7 +367,12 @@ class GitHubOAuth(
                     // field present but blank means NO scopes granted.
                     // Pass-4 M6: persist the scopes GitHub actually
                     // granted, so excess-scope warnings can fire.
-                    val grantedScopes = if (json.containsKey("scope")) {
+                    val grantedScopes = if (isGitHubAppClientId(clientId)) {
+                        // GitHub App user token: permissions come
+                        // from the app installation, not OAuth
+                        // scopes (scope field is empty) — unknown.
+                        null
+                    } else if (json.containsKey("scope")) {
                         sanitizeGitHubGrantedScopes(
                             (json.str("scope") ?: "")
                                 .split(' ', ',').map { it.trim() }
@@ -595,11 +609,7 @@ class GitHubOAuth(
                     )
                 ) {
                     bumpGeneration()
-                    _state.value = if (clientId() == null) {
-                        GitHubAuthState.NeedsClientId
-                    } else {
-                        GitHubAuthState.Idle
-                    }
+                    _state.value = GitHubAuthState.Idle
                 }
                 throw fail(
                     error,
@@ -639,7 +649,9 @@ class GitHubOAuth(
                 generation,
             )
         }
-        val grantedScopes = if (json.containsKey("scope")) {
+        val grantedScopes = if (isGitHubAppClientId(clientId)) {
+            null
+        } else if (json.containsKey("scope")) {
             sanitizeGitHubGrantedScopes(
                 (json.str("scope") ?: "")
                     .split(' ', ',').map { it.trim() }
@@ -818,7 +830,11 @@ class GitHubOAuth(
             ),
             refreshToken = refreshToken?.takeIf { it.isNotBlank() },
             grantedScopes = grantedScopes ?: user?.oauthScopes
-                ?: emptyList(),
+                ?: if (isGitHubAppClientId(clientId() ?: "")) {
+                    listOf(APP_PERMISSION_MARKER)
+                } else {
+                    emptyList()
+                },
             // Pass-5 M1: opt-in is recorded only when THIS flow
             // requested workflow (the explicit opt-in button) AND
             // GitHub actually granted it — recording opt-in for a
@@ -941,8 +957,9 @@ class GitHubOAuth(
         description: String? = null,
     ): String = when (error) {
         "incorrect_client_credentials", "unauthorized_client" ->
-            "The Client ID is wrong, or Device Flow is not enabled on the OAuth App. " +
-                "Enable “Enable Device Flow” in the GitHub OAuth App settings and try again."
+            "Device Flow is not enabled on the Nexus Agent 6682 GitHub App. " +
+                "Enable “Enable Device Flow” in the app settings on GitHub, " +
+                "install the app on your repositories, and try again."
         else -> "Could not get a code from GitHub. Please try again." +
             errorDescriptionSuffix(description)
     }
@@ -1027,6 +1044,20 @@ class GitHubOAuth(
     }
 
     companion object {
+        /** Nexus Agent 6682 GitHub App (id 5883196) install page. */
+        const val INSTALL_URL =
+            "https://github.com/apps/nexus-agent-6682/installations/new"
+
+        /**
+         * Public client id of Nexus Agent 6682 (verified via
+         * api.github.com/apps/nexus-agent-6682). A client id is
+         * not a secret; the app private key stays server-side.
+         */
+        const val DEFAULT_CLIENT_ID = "Iv23lid1qkcWPNTlkqsU"
+
+        /** Stored in grantedScopes for App tokens (no OAuth scopes). */
+        const val APP_PERMISSION_MARKER = "nexus-agent-6682-app"
+
         const val DEVICE_CODE_URL = "https://github.com/login/device/code"
         const val TOKEN_URL = "https://github.com/login/oauth/access_token"
         const val DEFAULT_VERIFICATION_URI = "https://github.com/login/device"
@@ -1074,3 +1105,8 @@ class GitHubOAuth(
         val PAT_HELP_BN: String = Connectors.GITHUB.tokenHelpBn
     }
 }
+
+
+/** GitHub App client ids start with `Iv`; OAuth Apps with `Ov`/hex. Pure. */
+internal fun isGitHubAppClientId(clientId: String): Boolean =
+    clientId.startsWith("Iv1.") || clientId.startsWith("Iv23li")
