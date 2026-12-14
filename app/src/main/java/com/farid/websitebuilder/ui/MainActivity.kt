@@ -5215,6 +5215,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startVoiceInput() {
+        // The external recognizer would fight the live call for
+        // the mic (and can kill capture); speak in the call instead.
+        if (LiveCallService.state.value.inCall) {
+            toast("Live call is on — speak in the call")
+            return
+        }
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,

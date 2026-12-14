@@ -156,7 +156,8 @@ class LiveCall(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var recognizer: SpeechRecognizer? = null
-    private var recognizerActive = false
+    /** Read cross-thread by [selfAudioActive] (focus-loss callback). */
+    @Volatile private var recognizerActive = false
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     /** Languages whose missing voice was already reported (once each). */
@@ -171,8 +172,9 @@ class LiveCall(
     private var currentSpeech: Pair<String, VoiceLanguage>? = null
     private var speechWaiter: CompletableDeferred<Unit>? = null
     private var bridge: VoiceToolBridge? = null
-    /** Realtime transport when one is actually running (pass-2 M2). */
-    private var transport: GeminiLiveTransport? = null
+    /** Realtime transport when one is actually running (pass-2 M2).
+     *  Volatile: read cross-thread by [selfAudioActive]. */
+    @Volatile private var transport: GeminiLiveTransport? = null
 
     @Volatile var phase: LiveCallPhase = LiveCallPhase.IDLE
         private set
@@ -206,7 +208,35 @@ class LiveCall(
     /** Service gates tap recovery on a focus re-request (pass-4 M1). */
     val isFocusSuspended: Boolean get() = focusSuspended
     private var utteranceSeq = 0
-    private var currentUtteranceId: String? = null
+    /** Volatile: read cross-thread by [selfAudioActive]. */
+    @Volatile private var currentUtteranceId: String? = null
+    /**
+     * elapsedRealtime of the last successful recognizer start / TTS
+     * queue; -1 = never. The out-of-process STT/TTS engines request
+     * audio focus themselves, so the service needs this (with
+     * [selfAudioActive]) to tell our own engine stealing focus from
+     * a real GSM call — see VoiceCommands.focusLossAction.
+     */
+    @Volatile private var lastSelfAudioStartMs = -1L
+
+    /**
+     * Our own tap-to-talk STT/TTS is producing audio right now.
+     * Transport (Gemini Live) audio is not self-audio for this
+     * purpose: it does not go through the recognizer/TTS engines
+     * that steal focus, so a focus loss then is a real one.
+     */
+    val selfAudioActive: Boolean
+        get() = transport == null &&
+            (recognizerActive || currentUtteranceId != null)
+
+    /** Milliseconds since our STT/TTS last started; MAX if never. */
+    val msSinceSelfAudioStart: Long
+        get() {
+            val startedAtMs = lastSelfAudioStartMs
+            if (startedAtMs < 0L) return Long.MAX_VALUE
+            return (SystemClock.elapsedRealtime() - startedAtMs)
+                .coerceAtLeast(0L)
+        }
     /** All utterance ids of the current speech, for chunk-failure
      *  accounting (pass-2 L2); only the last one ends the speech. */
     private val activeUtteranceIds = mutableSetOf<String>()
@@ -1100,6 +1130,9 @@ class LiveCall(
         try {
             ensureRecognizer().startListening(intent)
             recognizerActive = true
+            // Our recognizer engine may now steal audio focus from
+            // the service; stamp it so that loss is ignored as self.
+            lastSelfAudioStartMs = SystemClock.elapsedRealtime()
             // Session watchdog: a recognizer that never calls back
             // wedged LISTENING forever (DONE did nothing). Recreate
             // and restart, submitting any partial first.
@@ -1371,7 +1404,12 @@ class LiveCall(
         currentUtteranceId = lastQueuedId
         // Actually playing now (pass-4 H1): a duck->GAIN from here
         // must not re-speak it.
-        if (lastQueuedId != null) speechInterrupted = false
+        if (lastQueuedId != null) {
+            speechInterrupted = false
+            // Our TTS engine may now steal audio focus from the
+            // service; stamp it so that loss is ignored as self.
+            lastSelfAudioStartMs = SystemClock.elapsedRealtime()
+        }
         if (lastQueuedId == null) {
             listener.onError("The reply cannot be spoken — read it as text instead.")
             completeSpeech(dropHeld = true)

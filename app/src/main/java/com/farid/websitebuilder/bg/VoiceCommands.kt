@@ -548,6 +548,51 @@ object VoiceCommands {
     ): Boolean =
         wasFocusSuspended && speechInterrupted && !muted && !routeHeld
 
+    /** What the service should do when audio focus is lost. */
+    enum class FocusLossAction { IGNORE_SELF, SUSPEND, DUCK }
+
+    /**
+     * Focus-loss decision. The out-of-process SpeechRecognizer/TTS
+     * engines request audio focus themselves, so starting our own
+     * recognizer/TTS can look exactly like another app stealing focus.
+     * Treating that as a GSM call suspended/cancelled the recognizer,
+     * stole focus back, and restarted it — a repeated
+     * "paused for another call" loop. A real telephony call always
+     * suspends (even inside the self-audio window); a duckable loss
+     * only ducks; a loss while our own STT/TTS is active, or within
+     * 2.5 s of it starting, is our own engine and is ignored. Three
+     * rapid loss cycles trip the circuit breaker the same way, so a
+     * focus fight can never churn the recognizer/TTS indefinitely.
+     */
+    fun focusLossAction(
+        canDuck: Boolean,
+        selfAudioActive: Boolean,
+        msSinceSelfAudioStart: Long,
+        telephonyActive: Boolean,
+        rapidLossCycles: Int,
+    ): FocusLossAction = when {
+        telephonyActive -> FocusLossAction.SUSPEND
+        canDuck -> FocusLossAction.DUCK
+        selfAudioActive || msSinceSelfAudioStart in 0L..2_500L ->
+            FocusLossAction.IGNORE_SELF
+        rapidLossCycles >= 3 -> FocusLossAction.IGNORE_SELF
+        else -> FocusLossAction.SUSPEND
+    }
+
+    /**
+     * Capped backoff before automatically re-requesting audio focus
+     * after a suspension; null from attempt 4 on means no more
+     * automatic retries (a tap / delayed GAIN can still resume), so
+     * focus recovery cannot spin against another app either.
+     */
+    fun focusRetryDelayMs(attempt: Int): Long? = when (attempt) {
+        0 -> 4_000L
+        1 -> 15_000L
+        2 -> 30_000L
+        3 -> 60_000L
+        else -> null
+    }
+
     /** True when [heard] mostly overlaps the summary being spoken. */
     fun isLikelyEcho(heard: String, spoken: String?): Boolean {
         if (spoken == null) return false
