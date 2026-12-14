@@ -729,7 +729,15 @@ class ProjectDeployer(
                 if (created.status != 201) {
                     return DeployResult.Failed(
                         "GitHub refused to create $owner/$repo " +
-                            "(${created.status}): ${githubError(created.body)}",
+                            "(${created.status}): ${githubError(created.body)}" +
+                            if (created.status == 403) {
+                                ". The Nexus Agent 6682 GitHub App needs " +
+                                    "Repository creation (or Administration) " +
+                                    "Read and write; approve the updated " +
+                                    "installation permissions, then reconnect."
+                            } else {
+                                ""
+                            },
                         httpStatus = created.status,
                     )
                 }

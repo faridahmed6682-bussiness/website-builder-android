@@ -411,7 +411,9 @@ private fun connectorCard(
         // strings are one-lined (pass-5 L2).
         card.addView(TextView(context).apply {
             text = if (GitHubOAuth.APP_PERMISSION_MARKER in status.grantedScopes) {
-                "Permissions: Nexus Agent 6682 app installation"
+                "Permissions: Nexus Agent 6682 app installation. " +
+                    "Creating new repos needs Repository creation: " +
+                    "Read and write on the app."
             } else if (status.grantedScopes.isEmpty()) {
                 "Permissions: unknown — verify again to check"
             } else {

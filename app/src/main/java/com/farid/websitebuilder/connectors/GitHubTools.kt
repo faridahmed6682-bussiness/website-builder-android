@@ -234,7 +234,7 @@ class GitHubToolExecutor(
                     GitHubCreateDedupe.abandon(dedupeKey)
                 }
             }
-            throw IllegalStateException(mapGitHubError(e))
+            throw IllegalStateException(mapGitHubError(e, toolName))
         } catch (e: IllegalArgumentException) {
             dedupeKey?.let { GitHubCreateDedupe.abandon(it) }
             // Fence/validation messages echo model-supplied paths/names;
@@ -373,7 +373,10 @@ class GitHubToolExecutor(
     }
 
     /** Actionable, redacted error text per status class (M7/M8). */
-    private fun mapGitHubError(e: GitHubException): String {
+    private fun mapGitHubError(
+        e: GitHubException,
+        toolName: String? = null,
+    ): String {
         // Redacted AND one-lined/fence-neutralised (pass-4 L4).
         val detail = oneLineGitHubText(e.message ?: "", 500)
         val waitSec = e.retryAfterSec ?: e.rateLimitResetEpochSec?.let {
@@ -388,6 +391,18 @@ class GitHubToolExecutor(
                 "GitHub rejected the stored credential (HTTP 401). Tell " +
                     "the user to reconnect GitHub from the menu → " +
                     "Connectors. Do not retry. Detail: $detail"
+            e.statusCode == 403 &&
+                toolName == ToolDefs.GITHUB_CREATE_REPO ->
+                "GitHub refused creating a new repository (HTTP 403). " +
+                    "The Nexus Agent 6682 GitHub App needs the " +
+                    "'Repository creation' permission set to Read and " +
+                    "write (or 'Administration' Read and write) in " +
+                    "GitHub Settings, Developer settings, GitHub Apps, " +
+                    "Nexus Agent 6682, Permissions. After saving, " +
+                    "accept the updated permissions on the installation " +
+                    "then Disconnect and One-click connect again in Connectors (or use a PAT with repo scope). Do not use " +
+                    "the browser and do not retry until that " +
+                    "permission is granted. Detail: $detail"
             e.statusCode == 403 ->
                 "GitHub refused this (HTTP 403: missing scope/permission, " +
                     "SSO, or branch protection). Retrying unchanged will " +
