@@ -71,6 +71,7 @@ jobs:
           # Fail loudly instead; dispatch a fresh run from main.
           if [ "$GITHUB_RUN_ATTEMPT" -gt 99 ]; then
             echo "::error title=Version::Run attempt $GITHUB_RUN_ATTEMPT exceeds 99; versionCode would collide with the next run. Dispatch a fresh workflow run from main instead of re-running this one."
+            { echo "## ❌ FAILED: job config — step Determine signing mode and version"; echo '```'; echo "Run attempt $GITHUB_RUN_ATTEMPT exceeds 99; dispatch a fresh workflow run from main."; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
@@ -87,7 +88,9 @@ jobs:
           else
             present=0; missing=""
             for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
-              if [ -n "${!name}" ]; then present=$((present + 1)); else missing="$missing $name"; fi
+              # Whitespace-only secret counts as absent.
+              trimmed=$(printf '%s' "${!name}" | tr -d '[:space:]')
+              if [ -n "$trimmed" ]; then present=$((present + 1)); else missing="$missing $name"; fi
             done
             if [ "$present" -eq 0 ]; then
               mode=ephemeral
@@ -95,6 +98,7 @@ jobs:
               { echo "## Signing (ephemeral)"; echo "No pinned secrets; debug key, certificate changes every run. Prerelease only."; } >> "$GITHUB_STEP_SUMMARY"
             elif [ "$present" -ne 4 ]; then
               echo "::error title=Pinned signing::Partial signing secrets ($present of 4 set; missing:$missing). Refusing to publish: finish adding all 4 secrets, or remove them all for an ephemeral prerelease."
+              { echo "## ❌ FAILED: job config — step Determine signing mode and version"; echo '```'; echo "Partial signing secrets ($present of 4 set; missing:$missing). Add all 4 or remove all."; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
               exit 1
             else
               mode=pinned
@@ -124,10 +128,12 @@ jobs:
           # name it here, early, with where to fix it. (Value never
           # printed.) Repo variables live at: GitHub repo -> Settings
           # -> Secrets and variables -> Actions -> Variables tab.
-          if [ -n "${GOOGLE_OAUTH_CLIENT_ID:-}" ]; then
+          GOOGLE_OAUTH_CLIENT_ID=$(printf '%s' "${GOOGLE_OAUTH_CLIENT_ID:-}" | tr -d '[:space:]')
+          if [ -n "$GOOGLE_OAUTH_CLIENT_ID" ]; then
             oauth_lc=$(printf '%s' "$GOOGLE_OAUTH_CLIENT_ID" | tr 'A-Z' 'a-z')
             if ! printf '%s' "$oauth_lc" | grep -Eq '^[a-z0-9-]+\.apps\.googleusercontent\.com$'; then
               echo "::error title=Google OAuth::vars.GOOGLE_OAUTH_CLIENT_ID is set but malformed (expected <prefix>.apps.googleusercontent.com). Fix it in repo Settings -> Secrets and variables -> Actions -> Variables, then re-run. Refusing to build an APK whose Google sign-in cannot return."
+              { echo "## ❌ FAILED: job config — step Check pinned-release configuration"; echo '```'; echo "vars.GOOGLE_OAUTH_CLIENT_ID set but malformed (expected <prefix>.apps.googleusercontent.com)."; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
               exit 1
             fi
           fi
@@ -137,6 +143,7 @@ jobs:
             # pinned Gradle build also hard-fails without it.
             if [ -z "${GOOGLE_OAUTH_CLIENT_ID:-}" ]; then
               echo "::error title=Google OAuth::vars.GOOGLE_OAUTH_CLIENT_ID is not set; it is mandatory for a pinned release. Set it in repo Settings -> Secrets and variables -> Actions -> Variables (name: GOOGLE_OAUTH_CLIENT_ID, value: the Android OAuth client ID ending .apps.googleusercontent.com), then re-run. Refusing to publish a pinned release whose Google connector sign-in cannot return to the app. This is a configuration gate, not a code failure."
+              { echo "## ❌ FAILED: job config — step Check pinned-release configuration"; echo '```'; echo "Pinned release but vars.GOOGLE_OAUTH_CLIENT_ID is not set (mandatory)."; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
               exit 1
             fi
             # Cert pin is enforced at verify time (after decode prints
@@ -146,6 +153,7 @@ jobs:
               echo "::warning title=Signing pin::vars.ANDROID_SIGNING_CERT_SHA256 is not set yet. This pinned run will build, print the signing SHA-256 in the decode/verify step summaries, then FAIL at verify by design. Copy that SHA-256 into repo Settings -> Secrets and variables -> Actions -> Variables (name: ANDROID_SIGNING_CERT_SHA256), then re-run this workflow to publish."
             elif ! printf '%s' "$EXPECTED_CERT_SHA256" | sed 's/[^0-9A-Fa-f]//g' | grep -Eq '^[0-9A-Fa-f]{64}$'; then
               echo "::error title=Signing pin::vars.ANDROID_SIGNING_CERT_SHA256 is set but is not a SHA-256 fingerprint (64 hex digits, colons optional). Fix it in repo Settings -> Secrets and variables -> Actions -> Variables, then re-run. Refusing to publish."
+              { echo "## ❌ FAILED: job config — step Check pinned-release configuration"; echo '```'; echo "vars.ANDROID_SIGNING_CERT_SHA256 set but not a SHA-256 fingerprint (64 hex digits)."; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
               exit 1
             fi
           elif [ -z "${GOOGLE_OAUTH_CLIENT_ID:-}" ]; then
@@ -195,6 +203,7 @@ jobs:
           set +e
           # Escape %/CR so log lines cannot forge workflow commands.
           esc() { printf '%s' "$1" | sed 's/%/%25/g; s/\r/%0D/g'; }
+          GOOGLE_OAUTH_CLIENT_ID=$(printf '%s' "${GOOGLE_OAUTH_CLIENT_ID:-}" | tr -d '[:space:]'); export GOOGLE_OAUTH_CLIENT_ID
           gradle ":app:test${VARIANT}UnitTest" --stacktrace > /tmp/gradle-test.log 2>&1
           code=$?
           tail -100 /tmp/gradle-test.log
@@ -285,13 +294,14 @@ jobs:
         run: |
           set +e
           esc() { printf '%s' "$1" | sed 's/%/%25/g; s/\r/%0D/g'; }
+          GOOGLE_OAUTH_CLIENT_ID=$(printf '%s' "${GOOGLE_OAUTH_CLIENT_ID:-}" | tr -d '[:space:]'); export GOOGLE_OAUTH_CLIENT_ID
           gradle :app:lintRelease > /tmp/gradle-lint.log 2>&1
           code=$?
           tail -60 /tmp/gradle-lint.log
           if [ "$code" -ne 0 ]; then
             echo "::warning title=Lint::lintRelease reported problems (exit $code). Non-blocking for now; see the lint-report artifact. FLIP CONDITION (tracked here): after the first green main run whose lintRelease exits 0, or once every finding is triaged/fixed, remove continue-on-error from this step so lint blocks publish; do not leave it non-blocking past that point."
             grep -E 'Error:|Warning:' /tmp/gradle-lint.log | head -40 | while IFS= read -r line; do echo "::warning::$(esc "$line")"; done
-            { echo "## Lint (non-blocking)"; echo "lintRelease exit $code; report in lint-report artifact. Flip condition: first green main run with lintRelease exit 0 (or all findings triaged) -> remove continue-on-error from the lint step."; } >> "$GITHUB_STEP_SUMMARY"
+            { echo "## Lint (non-blocking)"; echo "lintRelease exit $code; report in lint-report artifact. Flip condition: first green main run with lintRelease exit 0 (or all findings triaged) -> remove continue-on-error from the lint step."; echo ""; echo "### Exact lint error lines"; echo '```'; grep -E 'Error:|Warning:' /tmp/gradle-lint.log | head -60 || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           else
             echo "::notice title=Lint::lintRelease clean. Flip condition candidate met: if this is a green main run, remove continue-on-error from the lint step in the next change so lint blocks publish."
             { echo "## Lint (non-blocking, clean)"; echo "lintRelease exit 0. Flip condition candidate met on a green main run: remove continue-on-error from the lint step so lint blocks publish."; } >> "$GITHUB_STEP_SUMMARY"
@@ -436,6 +446,7 @@ jobs:
             export ANDROID_REQUIRE_PINNED_SIGNING=false
           fi
           esc() { printf '%s' "$1" | sed 's/%/%25/g; s/\r/%0D/g'; }
+          GOOGLE_OAUTH_CLIENT_ID=$(printf '%s' "${GOOGLE_OAUTH_CLIENT_ID:-}" | tr -d '[:space:]'); export GOOGLE_OAUTH_CLIENT_ID
           gradle :app:assembleRelease --stacktrace > /tmp/gradle-build.log 2>&1
           code=$?
           tail -60 /tmp/gradle-build.log
@@ -647,6 +658,11 @@ jobs:
               return int(raw) if raw.isdigit() else 0
           by_name = {name(el): el for el in components}
           errors = []
+          # Completeness/duplicate gate: a duplicated component
+          # entry would silently shadow in by_name.
+          all_names = [name(el) for el in components]
+          for dup in sorted({n for n in all_names if all_names.count(n) > 1}):
+              errors.append(f"duplicate component {dup} in packaged manifest")
           # FGS type bits (ServiceInfo): dataSync=1, camera=64,
           # microphone=128, shortService=2048, specialUse=1<<30.
           # Manifest declares dataSync|specialUse|shortService and
@@ -659,6 +675,7 @@ jobs:
               "com.farid.websitebuilder.bg.CheckpointDismissReceiver": ("false", 0),
               "com.farid.websitebuilder.bg.PushService": ("false", 0),
               "com.farid.websitebuilder.bg.LiveCallService": ("false", 128 | 1 | 2048),
+              "androidx.work.impl.foreground.SystemForegroundService": ("false", 1),
           }
           for comp, (exp_exported, exp_bits) in expected.items():
               el = by_name.get(comp)
@@ -667,8 +684,8 @@ jobs:
                   continue
               if exported(el) != exp_exported:
                   errors.append(f"{comp} exported={exported(el) or 'unset'}, expected {exp_exported}")
-              if exp_bits and (fgs_bits(el) & exp_bits) != exp_bits:
-                  errors.append(f"{comp} foregroundServiceType bits {fgs_bits(el):#x} missing expected {exp_bits:#x}")
+              if fgs_bits(el) != exp_bits:
+                  errors.append(f"{comp} foregroundServiceType bits {fgs_bits(el):#x}, expected exactly {exp_bits:#x}")
           required_perms = {
               "android.permission.FOREGROUND_SERVICE",
               "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
