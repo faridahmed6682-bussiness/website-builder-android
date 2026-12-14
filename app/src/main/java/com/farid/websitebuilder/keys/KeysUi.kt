@@ -988,8 +988,8 @@ private class KeysPanel(
                             } else {
                                 "❌ ${key.provider.displayName} ${key.masked} — " +
                                     "permission denied (HTTP 403); " +
-                                    "paused for a while.",
-                            },
+                                    "paused for a while."
+                            }
                         )
                     }
                     code == 429 -> {
