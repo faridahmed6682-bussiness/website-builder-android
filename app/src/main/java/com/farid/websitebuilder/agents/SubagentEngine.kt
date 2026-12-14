@@ -136,6 +136,13 @@ data class SliceState(
      */
     val batchId: String = "",
     /**
+     * Chat (session) this slice belongs to, stamped by the engine /
+     * publisher. The activity feed filters on it so one chat's batch
+     * never renders in another chat, and persistence keys on it.
+     * Blank only for engine-only tests that never publish.
+     */
+    val sessionId: String = "",
+    /**
      * Coder finished running but its staging has NOT merged yet
      * (pass-5 H-1). Status stays RUNNING (non-terminal) while this
      * is true, so per-slice stop, stop-all, the panel stop button
@@ -761,6 +768,8 @@ class SubagentEngine(
      * run id) so [stopSlice] can be qualified end-to-end.
      */
     val batchId: String = UUID.randomUUID().toString(),
+    /** Chat (session) owning this batch; stamped on every state. */
+    val sessionId: String = "",
 ) {
     private val maxConcurrent = maxConcurrent.coerceIn(1, MAX_SLICES)
 
@@ -917,6 +926,7 @@ class SubagentEngine(
                 title = slice.title,
                 filesTotal = slice.files.size,
                 batchId = batchId,
+                sessionId = sessionId,
             )
         }
         try {
@@ -1105,7 +1115,7 @@ class SubagentEngine(
         updateState(slice.id) {
             it.copy(
                 status = SliceStatus.CANCELLED,
-                detail = "বন্ধ করা হয়েছে",
+                detail = "Stopped",
                 currentTool = null,
                 finishedAtMs = clock(),
                 filesDone = applied.size,
@@ -1131,7 +1141,7 @@ class SubagentEngine(
         updateState(slice.id) {
             it.copy(
                 status = SliceStatus.MERGING,
-                detail = "মার্জ হচ্ছে…",
+                detail = "Merging…",
                 mergePending = false,
             )
         }
@@ -1157,7 +1167,7 @@ class SubagentEngine(
                 updateState(slice.id) {
                     it.copy(
                         status = SliceStatus.CANCELLED,
-                        detail = "বন্ধ করা হয়েছে",
+                        detail = "Stopped",
                         currentTool = null,
                         finishedAtMs = clock(),
                         filesDone = applied.size,
@@ -1175,8 +1185,8 @@ class SubagentEngine(
             updateState(slice.id) {
                 it.copy(
                     status = SliceStatus.DONE,
-                    detail = if (outcome.heldBack.isEmpty()) "শেষ" else
-                        outcome.heldBack.size.toString() + "টি ফাইল আটকে আছে",
+                    detail = if (outcome.heldBack.isEmpty()) "Done" else
+                        outcome.heldBack.size.toString() + " file(s) held back",
                     filesDone = outcome.applied.size,
                     finishedAtMs = clock(),
                     mergePending = false,
@@ -1277,7 +1287,7 @@ class SubagentEngine(
         }
         try {
             updateState(slice.id) {
-                it.copy(status = SliceStatus.RUNNING, startedAtMs = startedAt, detail = "চলছে…")
+                it.copy(status = SliceStatus.RUNNING, startedAtMs = startedAt, detail = "Running…")
             }
             val timeoutMs = (slice.timeoutMs ?: slice.role.timeoutMs)
                 .coerceIn(1L, MAX_TIMEOUT_MS)
@@ -1476,9 +1486,9 @@ class SubagentEngine(
                                 SliceStatus.DONE
                             },
                             detail = if (awaitingMerge) {
-                                "মার্জের অপেক্ষায়…"
+                                "Waiting to merge…"
                             } else {
-                                "শেষ"
+                                "Done"
                             },
                             currentTool = null,
                             filesDone = if (slice.role.writesAllowed) {
@@ -1619,7 +1629,7 @@ class SubagentEngine(
                     }
                     updateState(slice.id) {
                         it.copy(
-                            detail = "আবার চেষ্টা হচ্ছে… (" +
+                            detail = "Retrying… (" +
                                 (e.message ?: "transient") + ")",
                             tokensIn = tokensInTotal,
                             tokensOut = tokensOutTotal,
@@ -1720,7 +1730,7 @@ class SubagentEngine(
             updateState(slice.id) {
                 it.copy(
                     status = SliceStatus.CANCELLED,
-                    detail = "বন্ধ করা হয়েছে",
+                    detail = "Stopped",
                     currentTool = null,
                     finishedAtMs = clock(),
                     stopReason = StopReason.CANCELLED,
@@ -1759,8 +1769,8 @@ class SubagentEngine(
             it.copy(
                 status = status,
                 detail = when (status) {
-                    SliceStatus.CANCELLED -> "বন্ধ করা হয়েছে"
-                    else -> error ?: "ব্যর্থ"
+                    SliceStatus.CANCELLED -> "Stopped"
+                    else -> error ?: "Failed"
                 },
                 currentTool = null,
                 finishedAtMs = clock(),

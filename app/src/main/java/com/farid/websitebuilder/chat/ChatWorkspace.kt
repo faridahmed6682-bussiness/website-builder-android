@@ -173,6 +173,12 @@ data class WorkspaceSubagent(
     val error: String? = null,
     /** Delegate run this slice belonged to (its staging folder name). */
     val stagingRunId: String = "",
+    /** Delegate batch identity (SliceState.batchId); [id] is stored
+     *  batch-qualified (`"<batchId>/<sliceId>"`) when this is set. */
+    val batchId: String = "",
+    /** Any call for this slice hit a trains-on-prompts lane; the
+     *  disclosure must survive restore, so it is persisted too. */
+    val trainsOnPrompts: Boolean = false,
 ) {
     val isTerminal: Boolean
         get() = status in WorkspaceActivityEntry.TERMINAL_STATUSES
@@ -290,6 +296,7 @@ data class ChatWorkspaceSnapshot(
                 "filesDone" to s.filesDone, "startedAtMs" to s.startedAtMs,
                 "finishedAtMs" to s.finishedAtMs, "summary" to s.summary,
                 "error" to s.error, "stagingRunId" to s.stagingRunId,
+                "batchId" to s.batchId, "trainsOnPrompts" to s.trainsOnPrompts,
             )
         },
         "memoryNotes" to memoryNotes.map { n ->
@@ -395,6 +402,8 @@ data class ChatWorkspaceSnapshot(
                             .take(ChatWorkspaceStore.MAX_DETAIL_CHARS),
                         error = (s["error"] as? String)?.take(2_000),
                         stagingRunId = s.str("stagingRunId"),
+                        batchId = s.str("batchId"),
+                        trainsOnPrompts = s["trainsOnPrompts"] as? Boolean ?: false,
                     )
                 },
                 memoryNotes = m.mapList("memoryNotes")
@@ -1562,6 +1571,8 @@ class ChatWorkspaceStore(
                 finishedAtMs = m.longOrNull("finishedAtMs"),
                 summary = m.str("summary"), error = m["error"] as? String,
                 stagingRunId = m.str("stagingRunId"),
+                batchId = m.str("batchId"),
+                trainsOnPrompts = m["trainsOnPrompts"] as? Boolean ?: false,
             )
         }
     }
@@ -1589,6 +1600,8 @@ class ChatWorkspaceStore(
                     "filesDone" to s.filesDone, "startedAtMs" to s.startedAtMs,
                     "finishedAtMs" to s.finishedAtMs, "summary" to s.summary,
                     "error" to s.error, "stagingRunId" to s.stagingRunId,
+                    "batchId" to s.batchId,
+                    "trainsOnPrompts" to s.trainsOnPrompts,
                 )
             },
             backup = true,

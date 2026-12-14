@@ -387,20 +387,20 @@ class GooglePass4Test {
     fun `oauth result toast never prefixes unverified as failure`() {
         // Pass-4 L1.
         assertEquals(
-            "Gmail সংযুক্ত হয়েছে ✓",
+            "Gmail connected ✓",
             connectorOAuthResultToastBn(Result.success(Connectors.GMAIL)),
         )
         val unverified = connectorOAuthResultToastBn(
             Result.failure(
-                IllegalStateException("Gmail সংযুক্ত হয়েছে, কিন্তু যাচাই হয়নি — কারণ"),
+                IllegalStateException("Gmail connected, but not verified — reason"),
             ),
         )
-        assertTrue(unverified.startsWith("Gmail সংযুক্ত হয়েছে"))
-        assertFalse(unverified.startsWith("সংযোগ ব্যর্থ"))
+        assertTrue(unverified.startsWith("Gmail connected"))
+        assertFalse(unverified.startsWith("Connection failed"))
         assertEquals(
-            "সংযোগ ব্যর্থ: বাতিল",
+            "Connection failed: cancelled",
             connectorOAuthResultToastBn(
-                Result.failure(IllegalStateException("বাতিল")),
+                Result.failure(IllegalStateException("cancelled")),
             ),
         )
     }

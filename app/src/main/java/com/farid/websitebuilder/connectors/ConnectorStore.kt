@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import com.farid.websitebuilder.keys.KeyCodec
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,7 +21,83 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * The token value is never exposed to the UI: [ConnectorStatus] carries no
  * secret, and [tokenFor] is for API clients only. Nothing here logs tokens.
+ *
+ * Account scoping (slice C, mirroring keys/KeyStore): a credential is
+ * stamped with the hash of the Firebase uid signed in when it was
+ * connected ("" = connected signed-out / legacy pre-scoping row).
+ * [scopeToAccount] on sign-in QUARANTINES another account's credentials
+ * (moved to `q:<uidHash>:connector.…` rows, never deleted) and restores
+ * this account's; unbound credentials are claimed by the signing-in
+ * account. Sign-out ([noteSignedOut]) keeps the outgoing account's
+ * connections usable on this device — exactly like the key pool — and
+ * the next DIFFERENT account's sign-in quarantines them, so no account
+ * ever inherits another's connector tokens. A failed scope blocks token
+ * use in-process until a scope succeeds (fail closed).
  */
+
+/**
+ * Outcome of binding connector credentials to a signed-in account.
+ * Callers MUST surface [noticeBn] (AuthManager merges it into the
+ * scope notice) so a quarantine/restore/claim is never silent.
+ */
+data class ConnectorScopeResult(
+    val outcome: Outcome,
+    /** Previous account's connections quarantined (not deleted). */
+    val quarantined: Int = 0,
+    /** This account's quarantined connections restored. */
+    val restored: Int = 0,
+    /** Unbound (signed-out / legacy) connections claimed. */
+    val claimedUnbound: Int = 0,
+    /** This account's connections left quarantined: an active
+     *  connection for the same service already exists. */
+    val restoreSkipped: Int = 0,
+    /** Oldest quarantined connections evicted over the cap. */
+    val quarantineEvicted: Int = 0,
+) {
+    enum class Outcome { BOUND, FAILED }
+
+    val isBound: Boolean get() = outcome == Outcome.BOUND
+
+    /** English user notice, or null when nothing worth saying happened. */
+    fun noticeBn(): String? = when {
+        outcome == Outcome.FAILED ->
+            "Connector connections could not be linked to this account — " +
+                "connector use is disabled for safety. " +
+                "Sign in again and try again."
+        quarantined > 0 || restored > 0 || claimedUnbound > 0 ||
+            restoreSkipped > 0 || quarantineEvicted > 0 -> buildString {
+            if (quarantined > 0) {
+                append(
+                    "${quarantined} connector connection(s) from the previous account " +
+                        "were not deleted — they are kept separate; sign in to that " +
+                        "account again and they will come back. ",
+                )
+            }
+            if (restored > 0) {
+                append("Your ${restored} previous connector connection(s) have been restored. ")
+            }
+            if (claimedUnbound > 0) {
+                append(
+                    "${claimedUnbound} connector connection(s) connected while signed out " +
+                        "have been linked to this account. ",
+                )
+            }
+            if (restoreSkipped > 0) {
+                append(
+                    "Because an active connection for the same service exists, ${restoreSkipped} " +
+                        "older connection(s) are still kept separate. ",
+                )
+            }
+            if (quarantineEvicted > 0) {
+                append(
+                    "To stay within the storage limit, the oldest kept-separate " +
+                        "${quarantineEvicted} connector connection(s) were deleted.",
+                )
+            }
+        }.trim()
+        else -> null
+    }
+}
 
 /** Non-secret connection state, safe to render. */
 data class ConnectorStatus(
@@ -82,11 +159,19 @@ data class OAuthHandshake(
     val connectGeneration: Long? = null,
 )
 
-class ConnectorStore(context: Context) {
+class ConnectorStore internal constructor(
+    private val prefsProvider: () -> SharedPreferences,
+) {
+    constructor(context: Context) : this(
+        { openEncryptedPrefs(context.applicationContext) },
+    ) {
+        noteContext(context.applicationContext)
+    }
 
-    private val appContext = context.applicationContext
-
-    private val prefs: SharedPreferences by lazy { openEncryptedPrefs(appContext) }
+    // Resolved once: re-creating EncryptedSharedPreferences per access
+    // would race its keyset initialisation (see keys/KeyStore).
+    private val prefsLazy = lazy(prefsProvider)
+    private val prefs: SharedPreferences get() = prefsLazy.value
 
     // Shared across ALL ConnectorStore instances in this process: callers
     // legitimately create short-lived stores (e.g. MainActivity handling an
@@ -95,7 +180,6 @@ class ConnectorStore(context: Context) {
     val statuses: StateFlow<Map<String, ConnectorStatus>> = sharedStatuses.asStateFlow()
 
     init {
-        noteContext(appContext)
         refresh()
     }
 
@@ -129,6 +213,12 @@ class ConnectorStore(context: Context) {
         ) {
             return@synchronized false
         }
+        // Slice C: while a failed account scope blocks token use, a
+        // new credential must not land in the unscoped pool either —
+        // it would be inherited by whoever scopes next. Refuse; the
+        // caller surfaces the failure and the user retries after
+        // signing in again.
+        if (scopeBlockedForHash != null) return@synchronized false
         require(token.isNotBlank()) { "Token must not be blank" }
         // Bump BEFORE the write: any in-flight refresh/callback for
         // the previous credential is stale from this moment, even if
@@ -136,6 +226,9 @@ class ConnectorStore(context: Context) {
         bumpGeneration(connectorId)
         val editor = prefs.edit()
             .putString(key(connectorId, SUFFIX_TOKEN), token.trim())
+            // Slice C: stamp the owning account (hash only; "" when
+            // connected signed-out, claimed by the next sign-in).
+            .putString(key(connectorId, SUFFIX_OWNER_HASH), sessionOwnerHash())
             // Pass-5 L2: a GitHub label is only stored with a
             // valid login shape; scopes are shape-sanitised so a
             // newline-bearing element cannot forge card lines.
@@ -299,6 +392,8 @@ class ConnectorStore(context: Context) {
         expectedGeneration: Long? = null,
         expectedRefreshToken: String? = null,
     ): Boolean = synchronized(credentialLock) {
+        // Slice C: no refresh writes while scoping is blocked.
+        if (scopeBlockedForHash != null) return@synchronized false
         require(accessToken.isNotBlank()) { "Access token must not be blank" }
         if (!refreshWriteAllowed(
                 expectedGeneration = expectedGeneration,
@@ -458,6 +553,293 @@ class ConnectorStore(context: Context) {
         return ok
     }
 
+    /** Owner hash stamped on credentials saved right now ("" = unbound). */
+    private fun sessionOwnerHash(): String =
+        prefs.getString(META_SESSION_UID, null)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { KeyCodec.uidHash(it) } ?: ""
+
+    /** Account uid credentials are bound to, or null if never scoped. */
+    fun ownerUid(): String? = synchronized(credentialLock) {
+        runCatching { prefs.getString(META_OWNER_UID, null) }
+            .getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
+    /** True while a failed scope blocks token use (slice C). */
+    fun isScopeBlocked(): Boolean = scopeBlockedForHash != null
+
+    /**
+     * Bind connector credentials to [uid] (slice C, mirroring
+     * KeyStore.scopeToAccount). NEVER deletes a connection: another
+     * account's active credentials move to quarantine rows and are
+     * restored when that account returns; this account's quarantined
+     * credentials move back (unless an active connection for the same
+     * service already exists — that one wins and the quarantined copy
+     * stays, reported); unbound credentials (connected signed-out, or
+     * legacy pre-scoping rows) are claimed by [uid] and reported.
+     * Pending OAuth handshakes from a previous account/session are
+     * dropped so a callback cannot land in this account. One commit;
+     * on read/commit failure the result is FAILED and token use is
+     * blocked in-process until a scope succeeds, so a failed scope
+     * cannot leave the previous account's tokens usable. Callers must
+     * pass the uid from FirebaseAuth (AuthManager enforces this).
+     * Blocking IO: call off the main thread.
+     */
+    fun scopeToAccount(uid: String): ConnectorScopeResult =
+        synchronized(credentialLock) {
+            val clean = uid.trim()
+            require(clean.isNotEmpty()) { "uid must not be blank" }
+            val myHash = KeyCodec.uidHash(clean)
+            val all = runCatching { prefs.all }.getOrNull() ?: run {
+                scopeBlockedForHash = myHash
+                refresh()
+                return ConnectorScopeResult(ConnectorScopeResult.Outcome.FAILED)
+            }
+            // Account actually changing? In-flight work pinned to a
+            // generation must refuse from this moment, even if the
+            // commit below fails (same rule as disconnect).
+            val previousOwner = (all[META_OWNER_UID] as? String)
+                ?.takeIf { it.isNotBlank() }
+            val previousSession = (all[META_SESSION_UID] as? String)
+                ?.takeIf { it.isNotBlank() }
+            val accountChanged = previousOwner != clean ||
+                (previousSession != null && previousSession != clean)
+            if (accountChanged) {
+                for (def in Connectors.ALL) {
+                    if (rawTokenFor(def.id) != null) bumpGeneration(def.id)
+                }
+            }
+            val editor = prefs.edit()
+            var quarantined = 0
+            var restored = 0
+            var claimed = 0
+            var restoreSkipped = 0
+            // Pass 1: active rows.
+            for (def in Connectors.ALL) {
+                if (accountChanged) {
+                    // A handshake launched under the previous
+                    // account/session must not complete into this one.
+                    for (suffix in OAUTH_SUFFIXES) {
+                        editor.remove(key(def.id, suffix))
+                    }
+                }
+                if (rawTokenFor(def.id) == null) continue
+                val ownerHash = prefs.getString(
+                    key(def.id, SUFFIX_OWNER_HASH), null,
+                ).orEmpty()
+                when {
+                    ownerHash == myHash -> Unit // already this account's
+                    ownerHash.isEmpty() -> {
+                        bumpGeneration(def.id)
+                        editor.putString(
+                            key(def.id, SUFFIX_OWNER_HASH), myHash,
+                        )
+                        claimed++
+                    }
+                    else -> {
+                        bumpGeneration(def.id)
+                        moveRowLocked(
+                            editor,
+                            fromPrefix = "connector.${def.id}.",
+                            toPrefix = "q:$ownerHash:connector.${def.id}.",
+                            all = all,
+                        )
+                        quarantined++
+                    }
+                }
+            }
+            // Pass 2: restore this account's quarantined rows. An
+            // active connection (kept or just claimed) wins; the
+            // quarantined copy stays and is reported, never merged.
+            for (def in Connectors.ALL) {
+                val qPrefix = "q:$myHash:connector.${def.id}."
+                if ((all[qPrefix + SUFFIX_TOKEN] as? String)
+                        .isNullOrBlank()
+                ) {
+                    continue
+                }
+                // Active row survives pass 1 iff it was this
+                // account's or unbound (claimed); another account's
+                // was just quarantined, freeing the slot.
+                val activeOwner = prefs.getString(
+                    key(def.id, SUFFIX_OWNER_HASH), null,
+                ).orEmpty()
+                val slotTaken = rawTokenFor(def.id) != null &&
+                    (activeOwner == myHash || activeOwner.isEmpty())
+                if (slotTaken) {
+                    restoreSkipped++
+                } else {
+                    bumpGeneration(def.id)
+                    moveRowLocked(
+                        editor,
+                        fromPrefix = qPrefix,
+                        toPrefix = "connector.${def.id}.",
+                        all = all,
+                    )
+                    editor.putString(
+                        key(def.id, SUFFIX_OWNER_HASH), myHash,
+                    )
+                    restored++
+                }
+            }
+            // Pass 3: cap total quarantine, oldest first, reported.
+            var quarantineEvicted = 0
+            val quarantinedGroups = quarantinedGroupPrefixes(all)
+            // Post-move total: pre-existing groups, minus the ones
+            // just restored, plus the ones just quarantined.
+            val totalQuarantined =
+                quarantinedGroups.size - restored + quarantined
+            if (totalQuarantined > MAX_QUARANTINED_CONNECTORS) {
+                var excess = totalQuarantined - MAX_QUARANTINED_CONNECTORS
+                val oldestFirst = quarantinedGroups.sortedBy { prefix ->
+                    (all[prefix + SUFFIX_CONNECTED_AT] as? Number)
+                        ?.toLong() ?: 0L
+                }
+                for (prefix in oldestFirst) {
+                    if (excess <= 0) break
+                    // Never evict this account's rows in the scope
+                    // that just promised to keep/restore them.
+                    if (prefix.startsWith("q:$myHash:")) continue
+                    for (suffix in CREDENTIAL_SUFFIXES) {
+                        editor.remove(prefix + suffix)
+                    }
+                    quarantineEvicted++
+                    excess--
+                }
+            }
+            editor.putString(META_OWNER_UID, clean)
+            editor.putString(META_SESSION_UID, clean)
+            val committed = runCatching { editor.commit() }
+                .getOrDefault(false)
+            if (!committed) {
+                scopeBlockedForHash = myHash
+                refresh()
+                return ConnectorScopeResult(
+                    ConnectorScopeResult.Outcome.FAILED,
+                )
+            }
+            // Clear the block only if it is this account's (a stale
+            // scope must not unblock a newer account's session).
+            if (scopeBlockedForHash == myHash) scopeBlockedForHash = null
+            refresh()
+            ConnectorScopeResult(
+                outcome = ConnectorScopeResult.Outcome.BOUND,
+                quarantined = quarantined,
+                restored = restored,
+                claimedUnbound = claimed,
+                restoreSkipped = restoreSkipped,
+                quarantineEvicted = quarantineEvicted,
+            )
+        }
+
+    /**
+     * Mark the signed-in session ended (AuthManager.signOut /
+     * external revocation). Like the key pool, the outgoing account's
+     * connections stay usable on this device while signed out; the
+     * next DIFFERENT account's [scopeToAccount] quarantines them.
+     * Credentials connected after this are unbound and claimed by the
+     * next sign-in. A pending OAuth handshake launched under the
+     * outgoing session is dropped. Owner-guarded: a late cleanup
+     * after a new account scoped touches nothing of theirs.
+     * [previousUid] null means the caller verified nobody is signed
+     * in. Returns commit success.
+     */
+    fun noteSignedOut(previousUid: String? = null): Boolean =
+        synchronized(credentialLock) {
+            val blocked = scopeBlockedForHash
+            if (blocked != null &&
+                (previousUid == null ||
+                    blocked == KeyCodec.uidHash(previousUid))
+            ) {
+                scopeBlockedForHash = null
+            }
+            val stamp = runCatching {
+                prefs.getString(META_SESSION_UID, null)
+            }
+            if (stamp.isFailure) return false
+            val current = stamp.getOrNull()?.takeIf { it.isNotBlank() }
+            if (current == null) {
+                refresh()
+                return true
+            }
+            if (previousUid != null && current != previousUid) {
+                return true // a newer session's stamp: leave it
+            }
+            val editor = prefs.edit().remove(META_SESSION_UID)
+            for (def in Connectors.ALL) {
+                for (suffix in OAUTH_SUFFIXES) {
+                    editor.remove(key(def.id, suffix))
+                }
+            }
+            val ok = runCatching { editor.commit() }.getOrDefault(false)
+            refresh()
+            ok
+        }
+
+    /** Quarantined connection groups held for other accounts. */
+    fun quarantinedCount(): Int = synchronized(credentialLock) {
+        runCatching { quarantinedGroupPrefixes(prefs.all).size }
+            .getOrDefault(0)
+    }
+
+    /**
+     * Delete every quarantined connection (manual escape hatch for a
+     * shared phone, mirroring KeyStore.purgeQuarantined). Returns
+     * groups deleted, or -1 when storage could not be read/committed.
+     */
+    fun purgeQuarantined(): Int = synchronized(credentialLock) {
+        val all = runCatching { prefs.all }.getOrNull() ?: return -1
+        val groups = quarantinedGroupPrefixes(all)
+        if (groups.isEmpty()) return 0
+        val editor = prefs.edit()
+        for (prefix in groups) {
+            for (suffix in CREDENTIAL_SUFFIXES) editor.remove(prefix + suffix)
+        }
+        if (runCatching { editor.commit() }.getOrDefault(false)) {
+            groups.size
+        } else {
+            -1
+        }
+    }
+
+    /** Move one credential row between key prefixes in [editor]. */
+    private fun moveRowLocked(
+        editor: SharedPreferences.Editor,
+        fromPrefix: String,
+        toPrefix: String,
+        all: Map<String, *>,
+    ) {
+        for (suffix in CREDENTIAL_SUFFIXES) {
+            val value = all[fromPrefix + suffix]
+            when (value) {
+                is String -> editor.putString(toPrefix + suffix, value)
+                is Long -> editor.putLong(toPrefix + suffix, value)
+                is Boolean -> editor.putBoolean(toPrefix + suffix, value)
+                is Int -> editor.putInt(toPrefix + suffix, value)
+                else -> editor.remove(toPrefix + suffix)
+            }
+            editor.remove(fromPrefix + suffix)
+        }
+        // Handshakes never travel with a quarantined credential.
+        for (suffix in OAUTH_SUFFIXES) editor.remove(fromPrefix + suffix)
+    }
+
+    /** `q:<hash>:connector.<id>.` prefixes holding a token in [all]. */
+    private fun quarantinedGroupPrefixes(
+        all: Map<String, *>,
+    ): List<String> = all.keys.mapNotNull { name ->
+        if (!name.startsWith("q:") ||
+            !name.endsWith("." + SUFFIX_TOKEN)
+        ) {
+            null
+        } else {
+            name.removeSuffix(SUFFIX_TOKEN)
+                .takeIf {
+                    (all[name] as? String)?.isNotBlank() == true
+                }
+        }
+    }.distinct()
+
     /** Current connect generation for [connectorId] (pass-4 M3). */
     fun generation(connectorId: String): Long =
         generations.computeIfAbsent(connectorId) {
@@ -469,11 +851,29 @@ class ConnectorStore(context: Context) {
      * clipboard, or put in an intent extra.
      */
     fun tokenFor(connectorId: String): String? =
-        prefs.getString(key(connectorId, SUFFIX_TOKEN), null)?.takeIf { it.isNotBlank() }
+        // Slice C fail-closed: while account scoping has failed, no
+        // token leaves the store — the active rows may still be the
+        // previous account's. Disconnect (erase) stays possible.
+        if (scopeBlockedForHash != null) {
+            null
+        } else {
+            prefs.getString(key(connectorId, SUFFIX_TOKEN), null)
+                ?.takeIf { it.isNotBlank() }
+        }
 
     /** OAuth refresh token, same handling rules as [tokenFor]. */
     fun refreshTokenFor(connectorId: String): String? =
-        prefs.getString(key(connectorId, SUFFIX_REFRESH), null)?.takeIf { it.isNotBlank() }
+        if (scopeBlockedForHash != null) {
+            null
+        } else {
+            prefs.getString(key(connectorId, SUFFIX_REFRESH), null)
+                ?.takeIf { it.isNotBlank() }
+        }
+
+    /** Raw token read bypassing the scope block; store-internal only. */
+    private fun rawTokenFor(connectorId: String): String? =
+        prefs.getString(key(connectorId, SUFFIX_TOKEN), null)
+            ?.takeIf { it.isNotBlank() }
 
     // --- Transient OAuth handshake state (state nonce + PKCE verifier) ---
     // Stored encrypted alongside tokens; cleared as soon as it is consumed.
@@ -503,6 +903,9 @@ class ConnectorStore(context: Context) {
         clientId: String? = null,
         connectGeneration: Long? = null,
     ): Boolean {
+        // Slice C: do not launch a sign-in whose callback save would
+        // be refused by a scope block; false = caller must not launch.
+        if (scopeBlockedForHash != null) return false
         // commit(): the user now leaves for the browser and Android may kill
         // this process; the verifier must already be on disk when the
         // redirect comes back, or the sign-in can never complete.
@@ -629,7 +1032,10 @@ class ConnectorStore(context: Context) {
                     null
                 },
                 connectedAtEpochMs = if (connected) prefs.getLong(key(def.id, SUFFIX_CONNECTED_AT), 0L) else 0L,
-                verified = connected && prefs.getBoolean(key(def.id, SUFFIX_VERIFIED), false),
+                // Slice C: while scoping is blocked the card must
+                // not advertise a verified, usable connection.
+                verified = connected && scopeBlockedForHash == null &&
+                    prefs.getBoolean(key(def.id, SUFFIX_VERIFIED), false),
                 expiresAtEpochMs = if (connected) prefs.getLong(key(def.id, SUFFIX_EXPIRES_AT), 0L) else 0L,
                 hasRefreshToken = connected &&
                     prefs.getString(key(def.id, SUFFIX_REFRESH), null)?.isNotBlank() == true,
@@ -649,7 +1055,10 @@ class ConnectorStore(context: Context) {
                     prefs.getBoolean(
                         key(def.id, SUFFIX_WORKFLOW_OPT_IN), false,
                     ),
-                verifyErrorBn = if (connected) {
+                verifyErrorBn = if (connected && scopeBlockedForHash != null) {
+                    "The connection could not be linked to the account — " +
+                        "use is disabled for safety; sign in again."
+                } else if (connected) {
                     prefs.getString(key(def.id, SUFFIX_VERIFY_ERROR), null)
                         ?.takeIf { it.isNotBlank() }
                 } else {
@@ -766,6 +1175,24 @@ class ConnectorStore(context: Context) {
         private const val SUFFIX_GRANTED_SCOPES = "granted_scopes"
         private const val SUFFIX_VERIFY_ERROR = "verify_error"
         private const val SUFFIX_WORKFLOW_OPT_IN = "workflow_opt_in"
+        private const val SUFFIX_OWNER_HASH = "owner_hash"
+        private const val META_OWNER_UID = "meta.owner_uid"
+        private const val META_SESSION_UID = "meta.session_uid"
+
+        /** Total quarantined connections kept across accounts. */
+        private const val MAX_QUARANTINED_CONNECTORS = 55
+
+        /**
+         * Slice C scope block: hash of the account whose scoping
+         * failed; token use/save is refused process-wide until a
+         * scope for that account succeeds (or it signs out).
+         */
+        @Volatile
+        private var scopeBlockedForHash: String? = null
+
+        /** Hash of the account a failed scope is blocking, or null. */
+        internal fun connectorScopeBlockedHash(): String? =
+            scopeBlockedForHash
         private const val SUFFIX_OAUTH_STATE = "oauth_state"
         private const val SUFFIX_OAUTH_VERIFIER = "oauth_verifier"
         private const val SUFFIX_OAUTH_AT = "oauth_started_at"
@@ -777,11 +1204,13 @@ class ConnectorStore(context: Context) {
             SUFFIX_OAUTH_REDIRECT, SUFFIX_OAUTH_CLIENT_ID,
             SUFFIX_OAUTH_GENERATION,
         )
-        private val ALL_SUFFIXES = listOf(
+        /** Credential row suffixes (quarantine/restore move these). */
+        private val CREDENTIAL_SUFFIXES = listOf(
             SUFFIX_TOKEN, SUFFIX_REFRESH, SUFFIX_LABEL, SUFFIX_CONNECTED_AT,
             SUFFIX_VERIFIED, SUFFIX_EXPIRES_AT, SUFFIX_GRANTED_SCOPES,
-            SUFFIX_VERIFY_ERROR, SUFFIX_WORKFLOW_OPT_IN,
-        ) + OAUTH_SUFFIXES
+            SUFFIX_VERIFY_ERROR, SUFFIX_WORKFLOW_OPT_IN, SUFFIX_OWNER_HASH,
+        )
+        private val ALL_SUFFIXES = CREDENTIAL_SUFFIXES + OAUTH_SUFFIXES
 
         @Volatile
         private var wipeNoticePending = false

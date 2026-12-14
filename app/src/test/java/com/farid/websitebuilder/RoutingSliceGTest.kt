@@ -1,0 +1,168 @@
+package com.farid.websitebuilder
+
+import com.farid.websitebuilder.chat.AgentEngineConfig
+import com.farid.websitebuilder.net.Providers
+import com.farid.websitebuilder.net.TaskClass
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Slice G routing: site parity — cheap chain for chat / tool loop,
+ * Hydrogen only for planning / coding / review. A plain "hi" in
+ * the default coder mode must never reach the Hydrogen chain.
+ */
+class RoutingSliceGTest {
+
+    @Test
+    fun cheapAndChatChainsNeverContainHydrogenOrCodingFlash() {
+        for (task in listOf(TaskClass.CHEAP, TaskClass.CHAT)) {
+            val chain = Providers.chainFor(task)
+            assertEquals("gemini-3.5-flash-lite", chain.first().model)
+            assertFalse(chain.any { it.model.contains("hydrogen") })
+            assertFalse(chain.any { it.model == "gemini-3.8-flash" })
+            assertFalse(chain.any { it.model == "gemini-3.6-flash" })
+            // Free fallbacks preserved, auto-router floor last.
+            assertEquals("openrouter/free", chain.last().model)
+        }
+        assertEquals(Providers.cheapChain(), Providers.chainFor(TaskClass.CHAT))
+    }
+
+    @Test
+    fun codingAndPlanningChainsStartWithHydrogen() {
+        assertEquals(
+            "gemini-4-hydrogen",
+            Providers.chainFor(TaskClass.CODING).first().model,
+        )
+        assertEquals(
+            "gemini-4-hydrogen",
+            Providers.chainFor(TaskClass.PLANNING).first().model,
+        )
+    }
+
+    @Test
+    fun freeLaneFallbackPreservedPerTask() {
+        // Coding/planning: Kilo only (sole native-tool keyless lane).
+        for (task in listOf(TaskClass.CODING, TaskClass.PLANNING)) {
+            val free = Providers.freeChain(task)
+            assertTrue(free.isNotEmpty())
+            assertTrue(free.all { it.providerId == Providers.KILO.id })
+        }
+        // Chat/cheap: all keyless lanes by priority.
+        for (task in listOf(TaskClass.CHEAP, TaskClass.CHAT)) {
+            val providers = Providers.freeChain(task).map { it.providerId }
+            assertEquals(
+                listOf(
+                    Providers.KILO.id, Providers.KILO.id,
+                    Providers.UNCLOSEAI.id, Providers.POLLINATIONS.id,
+                    Providers.AI_HORDE.id,
+                ),
+                providers,
+            )
+        }
+    }
+
+    @Test
+    fun casualPromptsRouteToCheapChat() {
+        val casual = listOf(
+            "hi",
+            "Hi!",
+            "hello",
+            "হাই",
+            "আসসালামু আলাইকুম, কেমন আছো?",
+            "কেমন আছো",
+            "thanks",
+            "ধন্যবাদ",
+            "who are you",
+            "তুমি কে",
+            "what is a database",
+            "explain how firebase works",
+            "কীভাবে কাজ করে এটা",
+            "",
+        )
+        for (prompt in casual) {
+            assertEquals(prompt, TaskClass.CHAT, Providers.classifyPrompt(prompt))
+        }
+    }
+
+    @Test
+    fun buildPromptsRouteToCoding() {
+        val coding = listOf(
+            "build a shop website",
+            "ওয়েবসাইট বানাও",
+            "দোকানের জন্য একটা ওয়েবসাইট তৈরি করো",
+            "fix this error in my code",
+            "explain and fix this code",
+            "hi, build a landing page",
+            "plan and build a dashboard",
+            "review my code and fix it",
+        )
+        for (prompt in coding) {
+            assertEquals(
+                prompt, TaskClass.CODING, Providers.classifyPrompt(prompt),
+            )
+        }
+    }
+
+    @Test
+    fun planReviewAndReasoningRouteToPlanning() {
+        val planning = listOf(
+            "plan a website for my shop",
+            "ওয়েবসাইটের পরিকল্পনা করো",
+            "review my code",
+            "কোডটা রিভিউ করো",
+            "which is better, react or plain html",
+            "compare these two options",
+            "কোনটা ভালো হবে",
+        )
+        for (prompt in planning) {
+            assertEquals(
+                prompt, TaskClass.PLANNING, Providers.classifyPrompt(prompt),
+            )
+        }
+    }
+
+    @Test
+    fun engineDefaultTierIsCheapChatNotHydrogen() {
+        assertEquals(TaskClass.CHAT, AgentEngineConfig().taskClass)
+    }
+
+    @Test
+    fun modelLabelsMatchSiteNaming() {
+        assertEquals(
+            "Gemini 3.5 Flash Lite",
+            Providers.modelLabel("gemini", "gemini-3.5-flash-lite"),
+        )
+        assertEquals(
+            "Gemini 4 Hydrogen",
+            Providers.modelLabel("gemini", "gemini-4-hydrogen"),
+        )
+        assertEquals(
+            "Gemini 3.8 Flash",
+            Providers.modelLabel("gemini", "google/gemini-3.8-flash"),
+        )
+        assertEquals(
+            "GPT-OSS 20B",
+            Providers.modelLabel("groq", "openai/gpt-oss-20b"),
+        )
+        assertEquals(
+            "OpenRouter Free Auto-Router",
+            Providers.modelLabel("openrouter", "openrouter/free"),
+        )
+        assertEquals(
+            "Gemma 4 31B (:free)",
+            Providers.modelLabel("openrouter", "google/gemma-4-31b-it:free"),
+        )
+        // Unknown discovery id: prettified, never a raw slug.
+        assertEquals(
+            "Some Model 7B (:free)",
+            Providers.modelLabel("openrouter", "vendor/some-model-7b:free"),
+        )
+        // Blank discovery model: provider display name.
+        assertEquals(
+            Providers.UNCLOSEAI.displayName,
+            Providers.modelLabel(Providers.UNCLOSEAI.id, ""),
+        )
+    }
+}

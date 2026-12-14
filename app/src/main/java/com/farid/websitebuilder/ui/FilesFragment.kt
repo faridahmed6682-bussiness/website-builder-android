@@ -26,8 +26,8 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /**
- * প্রজেক্টের ফাইল ট্রি: ফোল্ডার ট্যাপে খোলে/বন্ধ হয়, টেক্সট ফাইল ট্যাপে
- * এডিটরে খোলে এবং সংরক্ষণ করা যায়।
+ * Project file tree: tapping a folder expands/collapses it; tapping a
+ * text file opens it in the editor, where it can be saved.
  *
  * Host usage:
  *   FilesFragment.newInstance(projectDir.absolutePath)
@@ -291,8 +291,8 @@ class FilesFragment : Fragment() {
                     it.startsWith(newRootPath + File.separator)
             }
         }
-        pathView?.text = rootDir?.let { "প্রজেক্ট: ${it.name}" }
-            ?: "প্রজেক্ট ফোল্ডার পাওয়া যায়নি"
+        pathView?.text = rootDir?.let { "Project: ${it.name}" }
+            ?: "Project folder not found"
         rebuildRows()
     }
 
@@ -352,8 +352,8 @@ class FilesFragment : Fragment() {
                         file = root,
                         depth = 0,
                         expanded = false,
-                        name = "আরো ফাইল আছে — তালিকা ছোট করে " +
-                            "দেখানো হচ্ছে",
+                        name = "More files exist — showing a " +
+                            "shortened list",
                         isTruncationNote = true,
                     ),
                 )
@@ -482,7 +482,7 @@ class FilesFragment : Fragment() {
         if (row.isTruncationNote) return
         val file = row.file
         if (!isInsideRoot(file)) {
-            toast("প্রজেক্টের বাইরের ফাইল খোলা যাবে না।")
+            toast("Files outside the project can't be opened.")
             return
         }
         if (row.isDirectory) {
@@ -490,7 +490,7 @@ class FilesFragment : Fragment() {
             if (!expandedDirs.remove(path)) expandedDirs.add(path)
             rebuildRows()
         } else if (isProtectedEnvFile(file)) {
-            toast("এটি সুরক্ষিত গোপন ফাইল — এখানে খোলা বা সম্পাদনা করা যাবে না।")
+            toast("This is a protected secret file — it can't be opened or edited here.")
         } else {
             confirmDiscardIfDirty { openInEditor(file) }
         }
@@ -535,7 +535,7 @@ class FilesFragment : Fragment() {
                     // Shown so the user knows it exists, marked
                     // protected: tapping explains, never opens.
                     "• " + row.name + "  (" + formatSize(row.sizeBytes) +
-                        ") — সুরক্ষিত"
+                        ") — protected"
                 else ->
                     "• " + row.name + "  (" + formatSize(row.sizeBytes) + ")"
             }
@@ -544,34 +544,32 @@ class FilesFragment : Fragment() {
     }
 
     private fun formatSize(bytes: Long): String =
-        WorkingPanelData.bnDigits(
-            when {
-                bytes < 1024 -> "$bytes B"
-                bytes < 1024 * 1024 -> "${bytes / 1024} KB"
-                else -> String.format(
-                    java.util.Locale.US, "%.1f MB",
-                    bytes / (1024.0 * 1024.0),
-                )
-            },
-        )
+        when {
+            bytes < 1024 -> "$bytes B"
+            bytes < 1024 * 1024 -> "${bytes / 1024} KB"
+            else -> String.format(
+                java.util.Locale.US, "%.1f MB",
+                bytes / (1024.0 * 1024.0),
+            )
+        }
 
     // ---- Editor -------------------------------------------------------------
 
     private fun openInEditor(file: File, restoreDraft: String? = null) {
         if (!isInsideRoot(file) || !file.isFile) {
-            toast("ফাইলটি খোলা গেল না।")
+            toast("Couldn't open the file.")
             return
         }
         if (isProtectedEnvFile(file)) {
-            toast("এটি সুরক্ষিত গোপন ফাইল — এখানে খোলা বা সম্পাদনা করা যাবে না।")
+            toast("This is a protected secret file — it can't be opened or edited here.")
             return
         }
         if (!isTextFile(file)) {
-            toast("এটি টেক্সট ফাইল নয়, তাই এখানে সম্পাদনা করা যাবে না।")
+            toast("This isn't a text file, so it can't be edited here.")
             return
         }
         if (file.length() > MAX_EDIT_BYTES) {
-            toast("ফাইলটি অনেক বড়, এখানে সম্পাদনা করা যাবে না।")
+            toast("This file is too large to edit here.")
             return
         }
         val generation = ++loadGeneration
@@ -588,9 +586,9 @@ class FilesFragment : Fragment() {
                 }
                 if (isProtectedEnvFile(file)) {
                     // Swapped for a symlink to a secret while reading.
-                    toast("এটি সুরক্ষিত গোপন ফাইল — এখানে খোলা বা সম্পাদনা করা যাবে না।")
+                    toast("This is a protected secret file — it can't be opened or edited here.")
                 } else if (content == null) {
-                    toast("ফাইলটি পড়া গেল না (UTF-8 টেক্সট নয় বা অনেক বড়)।")
+                    toast("Couldn't read the file (not UTF-8 text, or too large).")
                 } else {
                     // A draft stashed on chat switch comes back; if the
                     // file changed on disk meanwhile, the draft still
@@ -649,15 +647,15 @@ class FilesFragment : Fragment() {
         val file = editingFile ?: return
         val content = editor?.text?.toString() ?: return
         if (!isInsideRoot(file)) {
-            toast("প্রজেক্টের বাইরে সংরক্ষণ করা যাবে না।")
+            toast("Can't save outside the project.")
             return
         }
         if (isProtectedEnvFile(file)) {
-            toast("এটি সুরক্ষিত গোপন ফাইল — এখানে সংরক্ষণ করা যাবে না।")
+            toast("This is a protected secret file — it can't be saved here.")
             return
         }
         if (content.toByteArray(Charsets.UTF_8).size > MAX_SAVE_BYTES) {
-            toast("ফাইলটি অনেক বড় হয়ে গেছে, সংরক্ষণ করা যাবে না।")
+            toast("The file has become too large and can't be saved.")
             return
         }
         saving = true
@@ -693,14 +691,14 @@ class FilesFragment : Fragment() {
                     }
                     toast(
                         if (remaining != null) {
-                            "সংরক্ষিত হয়েছে — নতুন খসড়াটি রাখা আছে।"
+                            "Saved — the newer draft has been kept."
                         } else {
-                            "সংরক্ষিত হয়েছে।"
+                            "Saved."
                         },
                     )
                     rebuildRows()
                 } else {
-                    toast("সংরক্ষণ করা গেল না।")
+                    toast("Couldn't save.")
                 }
                 updateSaveEnabled()
             }
@@ -810,7 +808,7 @@ class FilesFragment : Fragment() {
         editorTitle?.text = relativePath(file) + if (
             isDirty() && draftLength > MAX_SAVED_DRAFT_CHARS
         ) {
-            "  •  বড় খসড়া — অ্যাপ বন্ধ হলে থাকবে না, সেভ করুন"
+            "  •  Large draft — it won't survive closing the app, please save"
         } else {
             ""
         }
@@ -822,7 +820,7 @@ class FilesFragment : Fragment() {
         // content land on disk anyway. Block the exit until the
         // write settles (chat switch still stashes safely).
         if (saving) {
-            toast("সংরক্ষণ চলছে — শেষ হলে আবার চেষ্টা করুন।")
+            toast("Saving in progress — please try again when it finishes.")
             return
         }
         if (!isDirty()) {
@@ -837,10 +835,10 @@ class FilesFragment : Fragment() {
             return
         }
         AlertDialog.Builder(ctx)
-            .setTitle("অসংরক্ষিত পরিবর্তন")
-            .setMessage("পরিবর্তনগুলো সংরক্ষণ করা হয়নি। ফেলে দিয়ে এগিয়ে যাবেন?")
-            .setPositiveButton("ফেলে যান") { _, _ -> action() }
-            .setNegativeButton("বাতিল", null)
+            .setTitle("Unsaved changes")
+            .setMessage("Your changes haven't been saved. Discard them and continue?")
+            .setPositiveButton("Discard") { _, _ -> action() }
+            .setNegativeButton("Cancel", null)
             .show()
     }
 

@@ -139,6 +139,14 @@
             android:name=".bg.CheckpointDismissReceiver"
             android:exported="false" />
 
+        <!-- Background spoken-turn tool confirmation: approve/deny/
+             dismiss taps on the needs-input notification resolve the
+             exact pending call by one-shot token. Explicit immutable
+             PendingIntents only, exported=false. -->
+        <receiver
+            android:name=".bg.ToolConfirmationReceiver"
+            android:exported="false" />
+
         <!-- Firebase Cloud Messaging: token refresh + data-payload pushes
              become notifications on their own id range (never replacing
              a local resume/needs-input prompt) with deep-link extras;

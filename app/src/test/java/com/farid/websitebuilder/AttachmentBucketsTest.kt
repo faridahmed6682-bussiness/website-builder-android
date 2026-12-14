@@ -130,10 +130,10 @@ class UiRestPureLogicTest {
     }
 
     @Test
-    fun `formatSize uses Bengali digits`() {
-        assertEquals("৫১২ B", AttachmentPicker.formatSize(512))
+    fun `formatSize uses English digits`() {
+        assertEquals("512 B", AttachmentPicker.formatSize(512))
         assertTrue(AttachmentPicker.formatSize(10L * 1024 * 1024)
-            .startsWith("১০.০"))
+            .startsWith("10.0"))
     }
 
     @Test
@@ -179,13 +179,13 @@ class UiRestPureLogicTest {
             WorkingDayGroup.EARLIER,
             WorkingPanelData.dayGroupOf(at(7, 23, 30), now, tz),
         )
-        // Future timestamps clamp to today / এইমাত্র.
+        // Future timestamps clamp to today / "Just now".
         assertEquals(
             WorkingDayGroup.TODAY,
             WorkingPanelData.dayGroupOf(now + 86_400_000L, now, tz),
         )
         assertEquals(
-            "এইমাত্র",
+            "Just now",
             WorkingPanelData.relativeBn(now + 3_600_000L, now, tz),
         )
     }

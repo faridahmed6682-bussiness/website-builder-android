@@ -23,6 +23,7 @@
 
         <Button
             android:id="@+id/btnCollapseAll"
+            style="@style/Widget.WebsiteBuilder.Button.Tonal"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:minHeight="48dp"
@@ -35,6 +36,7 @@
 
         <Button
             android:id="@+id/btnRefresh"
+            style="@style/Widget.WebsiteBuilder.Button.Tonal"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:minHeight="48dp"
@@ -104,6 +106,7 @@
 
                 <Button
                     android:id="@+id/btnSave"
+            style="@style/Widget.WebsiteBuilder.Button"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:enabled="false"
@@ -117,6 +120,7 @@
 
                 <Button
                     android:id="@+id/btnCloseEditor"
+            style="@style/Widget.WebsiteBuilder.Button.Tonal"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:minHeight="48dp"

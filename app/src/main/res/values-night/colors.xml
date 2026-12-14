@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Dark palette (night). Light twin lives in values/colors.xml with the
-     exact same names. Brand: indigo + teal on near-black navy neutrals.
+     exact same names. Brand: one indigo accent on slate-charcoal neutrals.
      Every text/background pairing used by layouts meets WCAG AA (>= 4.5:1);
      outline meets >= 3:1 for UI boundaries. -->
 <resources>
@@ -30,26 +30,26 @@
     <color name="tertiary_fixed_dim">#A7F3D0</color>
     <color name="on_tertiary_fixed">#022C22</color>
     <color name="on_tertiary_fixed_variant">#065F46</color>
-    <!-- Surfaces: indigo-tinted neutrals, one step per container level -->
-    <color name="background">#070B16</color>
+    <!-- Surfaces: slate-charcoal neutrals, one step per container level -->
+    <color name="background">#0A0F1A</color>
     <color name="on_background">#E6EBF5</color>
-    <color name="surface">#0B1120</color>
+    <color name="surface">#0F172A</color>
     <color name="on_surface">#E6EBF5</color>
-    <color name="surface_dim">#070B16</color>
-    <color name="surface_bright">#263652</color>
-    <color name="surface_container_lowest">#05080F</color>
-    <color name="surface_container_low">#0E1628</color>
-    <color name="surface_container">#131E33</color>
-    <color name="surface_container_high">#1B2942</color>
-    <color name="surface_container_highest">#263652</color>
-    <color name="surface_variant">#1B2942</color>
+    <color name="surface_dim">#0A0F1A</color>
+    <color name="surface_bright">#2A3B57</color>
+    <color name="surface_container_lowest">#070C15</color>
+    <color name="surface_container_low">#121E33</color>
+    <color name="surface_container">#182740</color>
+    <color name="surface_container_high">#21334F</color>
+    <color name="surface_container_highest">#2A3B57</color>
+    <color name="surface_variant">#21334F</color>
     <color name="on_surface_variant">#A8B6CC</color>
     <color name="surface_tint">#A5B4FC</color>
     <color name="inverse_surface">#E6EBF5</color>
-    <color name="inverse_on_surface">#131E33</color>
+    <color name="inverse_on_surface">#182740</color>
     <color name="inverse_primary">#4338CA</color>
     <color name="outline">#64748B</color>
-    <color name="outline_variant">#2A3A55</color>
+    <color name="outline_variant">#33465F</color>
     <!-- Status: text-safe in both modes (warning darkened in light for AA on cards) -->
     <color name="error">#FB7185</color>
     <color name="on_error">#4C0519</color>
@@ -68,20 +68,20 @@
     <color name="info_container">#0C4A6E</color>
     <color name="on_info_container">#E0F2FE</color>
     <!-- Chat bubbles + call panel (panel itself uses surface_container) -->
-    <color name="bubble_user">#3730A3</color>
+    <color name="bubble_user">#2E2A6E</color>
     <color name="bubble_user_text">#EEF2FF</color>
-    <color name="bubble_assistant">#131E33</color>
+    <color name="bubble_assistant">#182740</color>
     <color name="bubble_assistant_text">#E6EBF5</color>
     <color name="bubble_error">#4C0519</color>
     <color name="bubble_error_text">#FFE4E6</color>
-    <color name="call_panel">#131E33</color>
+    <color name="call_panel">#182740</color>
     <color name="on_call_panel">#E6EBF5</color>
     <!-- Text + misc -->
     <color name="text_primary">#E6EBF5</color>
     <color name="text_secondary">#A8B6CC</color>
-    <color name="text_hint">#8FA0B8</color>
-    <color name="divider">#22304A</color>
-    <color name="scrim">#A6070B16</color>
+    <color name="text_hint">#9FB0C6</color>
+    <color name="divider">#26364E</color>
+    <color name="scrim">#A60A0F1A</color>
     <color name="ripple">#33A5B4FC</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>

@@ -21,7 +21,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
 /**
- * API health status screen: Bengali, built in code like the Keys screen
+ * API health status screen: English, built in code like the Keys screen
  * so this slice needs no layout resources.
  *
  * Shows the last stored snapshot immediately, auto-rechecks when it is
@@ -81,16 +81,16 @@ private class HealthPanel(
             setPadding(pad, pad, pad, pad)
         }
 
-        column.addView(text(context, "API স্বাস্থ্য পরীক্ষা", 20f, bold = true))
+        column.addView(text(context, "API Health Check", 20f, bold = true))
         column.addView(
             text(
                 context,
-                "আপনার সব কী আর ফ্রি লেন ঠিক আছে কিনা নিজে নিজে পরীক্ষা করা হয় " +
-                    "(প্রতি ৬ ঘণ্টায় একবার, আর এখানে বোতাম টিপলেই)। মৃত বা " +
-                    "লিমিটে আটকে থাকা লেন সাময়িকভাবে বাদ দিয়ে চলা হয়। " +
-                    "পরীক্ষায় শুধু মডেলের তালিকা চাওয়া হয় — কোনো উত্তর তৈরি " +
-                    "হয় না; তবু প্রতিটি পরীক্ষা ওই কী-র আজকের ব্যবহারে " +
-                    "গণনা করা হয়, যাতে লিমিটের হিসাব ঠিক থাকে।",
+                "All your keys and free lanes are checked automatically " +
+                    "(once every 6 hours, and whenever you tap the button here). Dead or " +
+                    "rate-limited lanes are temporarily skipped. " +
+                    "A check only requests the model list — no response is " +
+                    "generated; even so, each check counts toward that key's usage " +
+                    "for today, so limit tracking stays accurate.",
                 14f,
             ),
             matchWrap(topMargin = dp(8)),
@@ -100,7 +100,7 @@ private class HealthPanel(
         column.addView(summaryText, matchWrap(topMargin = dp(12)))
 
         recheckButton = Button(context).apply {
-            text = "আবার পরীক্ষা করুন"
+            text = "Check again"
             setOnClickListener { runCheck(manual = true) }
         }
         column.addView(recheckButton, matchWrap(topMargin = dp(8)))
@@ -132,35 +132,35 @@ private class HealthPanel(
         if (running) return
         running = true
         recheckButton.isEnabled = false
-        recheckButton.text = "পরীক্ষা চলছে…"
-        progressText.text = "শুরু হচ্ছে…"
+        recheckButton.text = "Checking…"
+        progressText.text = "Starting…"
         scope.launch {
             try {
                 val result = checker.checkAll(force = manual) { done, total, entry ->
                     progressText.text =
-                        "পরীক্ষা চলছে: $done/$total — ${entry.providerName} " +
+                        "Checking: $done/$total — ${entry.providerName} " +
                             entry.maskedLabel
                 }
                 render(result.snapshot)
                 progressText.text = buildString {
                     if (result.alreadyRunning) {
-                        append("আরেকটি পরীক্ষা ইতিমধ্যে চলছে — শেষ হলে ফল এখানে দেখা যাবে।")
+                        append("Another check is already running — results will appear here when it finishes.")
                     } else {
-                        append("পরীক্ষা শেষ: " + result.probed + "টি দেখা হয়েছে।")
+                        append("Check complete: " + result.probed + " checked.")
                     }
                     if (result.partial) {
-                        append(" সময়সীমার কারণে পরীক্ষা মাঝপথে থেমেছে; বাকিটা পরের পরীক্ষায় হবে।")
+                        append(" The check stopped early due to the time limit; the rest will be checked next time.")
                     }
                     if (result.deferredKeys > 0) {
                         append(
-                            " বাকি ${result.deferredKeys}টি কী পরের পরীক্ষায় " +
-                                "দেখা হবে (একবারে সবগুলোতে চাপ দেওয়া হয় না)।",
+                            " Remaining keys to check next time: ${result.deferredKeys} " +
+                                "(they are not all checked at once).",
                         )
                     }
                     if (result.skippedKeys > 0) {
                         append(
-                            " ${result.skippedKeys}টি কী এখন লিমিটে/বন্ধ " +
-                                "থাকায় এই পরীক্ষায় বাদ দেওয়া হয়েছে।",
+                            " Keys skipped in this check because they are " +
+                                "rate-limited/disabled: ${result.skippedKeys}.",
                         )
                     }
                 }
@@ -168,16 +168,16 @@ private class HealthPanel(
                 // Screen closed mid-check: partial results were saved.
                 throw e
             } catch (e: Exception) {
-                progressText.text = "পরীক্ষা শেষ করা যায়নি। আবার চেষ্টা করুন।"
+                progressText.text = "The check could not be completed. Try again."
                 Toast.makeText(
                     appContext,
-                    "পরীক্ষা শেষ করা যায়নি। আবার চেষ্টা করুন।",
+                    "The check could not be completed. Try again.",
                     Toast.LENGTH_SHORT,
                 ).show()
             } finally {
                 running = false
                 recheckButton.isEnabled = true
-                recheckButton.text = "আবার পরীক্ষা করুন"
+                recheckButton.text = "Check again"
             }
         }
     }
@@ -189,14 +189,14 @@ private class HealthPanel(
         // over a large pool is a real check.
         val lastRunMs = maxOf(snapshot.lastRunAtMs, snapshot.checkedAtMs)
         summaryText.text = if (lastRunMs == 0L) {
-            "এখনো কোনো পরীক্ষা হয়নি।"
+            "No check has run yet."
         } else {
-            "শেষ পরীক্ষা: ${formatTime(lastRunMs)} " +
-                "(${relativeBn(lastRunMs, now)})\n" +
-                "✅ ঠিক আছে ${snapshot.okCount}টি  •  " +
-                "⚠️ লিমিটে ${snapshot.quotaCount}টি  •  " +
-                "❌ মৃত ${snapshot.deadCount}টি  •  " +
-                "সমস্যা মোট ${snapshot.problemCount}টি"
+            "Last check: ${formatTime(lastRunMs)} " +
+                "(${relativeTime(lastRunMs, now)})\n" +
+                "✅ OK: ${snapshot.okCount}  •  " +
+                "⚠️ Rate-limited: ${snapshot.quotaCount}  •  " +
+                "❌ Dead: ${snapshot.deadCount}  •  " +
+                "Total problems: ${snapshot.problemCount}"
         }
 
         listContainer.removeAllViews()
@@ -204,15 +204,15 @@ private class HealthPanel(
         val lanes = snapshot.entries.filter { it.kind == HealthKind.LANE }
 
         listContainer.addView(
-            text(context, "আপনার কী", 16f, bold = true),
+            text(context, "Your Keys", 16f, bold = true),
             matchWrap(topMargin = dp(12)),
         )
         if (keys.isEmpty()) {
             listContainer.addView(
                 text(
                     context,
-                    "এখনো কোনো কী রাখা হয়নি — Keys পর্দা থেকে কী যোগ করুন। " +
-                        "কী ছাড়া ফ্রি লেন দিয়েই চলবে।",
+                    "No keys saved yet — add keys from the Keys screen. " +
+                        "Without keys, free lanes will be used.",
                     14f,
                 ),
                 matchWrap(topMargin = dp(8)),
@@ -224,12 +224,12 @@ private class HealthPanel(
         }
 
         listContainer.addView(
-            text(context, "ফ্রি লেন (কী ছাড়া)", 16f, bold = true),
+            text(context, "Free lanes (no key needed)", 16f, bold = true),
             matchWrap(topMargin = dp(20)),
         )
         if (lanes.isEmpty()) {
             listContainer.addView(
-                text(context, "এখনো পরীক্ষা হয়নি।", 14f),
+                text(context, "Not checked yet.", 14f),
                 matchWrap(topMargin = dp(8)),
             )
         } else {
@@ -245,7 +245,7 @@ private class HealthPanel(
             append(entry.providerName)
             if (entry.kind == HealthKind.KEY) {
                 append("  ").append(entry.maskedLabel)
-                if (entry.group.isNotBlank()) append("  •  গ্রুপ: ").append(entry.group)
+                if (entry.group.isNotBlank()) append("  •  Group: ").append(entry.group)
             }
         }
         row.addView(text(context, title, 15f, bold = true))
@@ -254,53 +254,53 @@ private class HealthPanel(
     }
 
     private fun statusLine(entry: HealthEntry, nowMs: Long): String {
-        val parts = mutableListOf(statusLabelBn(entry))
+        val parts = mutableListOf(statusLabel(entry))
         entry.httpStatus?.let { parts += "HTTP $it" }
         if (entry.checkedAtMs > 0L) {
-            parts += "সাড়া ${entry.latencyMs} ms"
-            parts += "দেখা হয়েছে ${formatTime(entry.checkedAtMs)}"
+            parts += "Response ${entry.latencyMs} ms"
+            parts += "Checked ${formatTime(entry.checkedAtMs)}"
         }
-        entry.modelCount?.let { parts += "মডেল ${it}টি" }
+        entry.modelCount?.let { parts += "Models: $it" }
         entry.limitRemainingUsd?.let {
-            parts += "বাকি ব্যালান্স \$${"%.2f".format(Locale.US, it)}"
+            parts += "Remaining balance \$${"%.2f".format(Locale.US, it)}"
         }
         if (entry.disabled && entry.status == HealthStatus.OK) {
-            parts += "কীটি বন্ধ রাখা আছে (নিজে চালু না করলে ব্যবহার হবে না)"
+            parts += "Key is disabled (it will not be used unless you enable it)"
         }
         if (entry.isSkipped(nowMs)) {
-            parts += "সাময়িক বাদ দেওয়া হচ্ছে ${formatTime(entry.skipUntilMs)} পর্যন্ত"
+            parts += "Temporarily skipped until ${formatTime(entry.skipUntilMs)}"
         }
         return parts.joinToString("  •  ")
     }
 
-    private fun statusLabelBn(entry: HealthEntry): String = when (entry.status) {
-        HealthStatus.OK -> "✅ ঠিক আছে"
+    private fun statusLabel(entry: HealthEntry): String = when (entry.status) {
+        HealthStatus.OK -> "✅ OK"
         HealthStatus.QUOTA_429 ->
             if (entry.dailyQuota) {
-                "⚠️ দৈনিক লিমিট শেষ"
+                "⚠️ Daily limit reached"
             } else {
-                "⚠️ লিমিটে আটকে আছে (কিছুক্ষণ পর ঠিক হবে)"
+                "⚠️ Rate-limited (should recover soon)"
             }
-        HealthStatus.DEAD_401 -> "❌ কী গ্রহণ করা হয়নি — মৃত/ভুল কী"
-        HealthStatus.FORBIDDEN_403 -> "❌ অনুমতি মেলেনি"
-        HealthStatus.SERVER_5XX -> "⚠️ সার্ভারের সমস্যা"
-        HealthStatus.TIMEOUT -> "⚠️ সাড়া মেলেনি (সময় শেষ)"
-        HealthStatus.NETWORK -> "⚠️ ইন্টারনেটে পৌঁছানো যায়নি"
-        HealthStatus.UNKNOWN -> "❔ বোঝা যায়নি"
-        HealthStatus.UNCHECKABLE -> "— এই কী পরীক্ষা করা যায় না"
-        HealthStatus.NOT_CHECKED -> "— এখনো পরীক্ষা হয়নি"
+        HealthStatus.DEAD_401 -> "❌ Key not accepted — dead/invalid key"
+        HealthStatus.FORBIDDEN_403 -> "❌ Permission denied"
+        HealthStatus.SERVER_5XX -> "⚠️ Server problem"
+        HealthStatus.TIMEOUT -> "⚠️ No response (timed out)"
+        HealthStatus.NETWORK -> "⚠️ Could not reach the internet"
+        HealthStatus.UNKNOWN -> "❔ Unknown"
+        HealthStatus.UNCHECKABLE -> "— This key cannot be checked"
+        HealthStatus.NOT_CHECKED -> "— Not checked yet"
     }
 
     private fun formatTime(ms: Long): String =
-        SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()).format(Date(ms))
+        SimpleDateFormat("dd MMM, HH:mm", Locale.US).format(Date(ms))
 
-    private fun relativeBn(thenMs: Long, nowMs: Long): String {
+    private fun relativeTime(thenMs: Long, nowMs: Long): String {
         val minutes = (nowMs - thenMs).coerceAtLeast(0) / 60_000L
         return when {
-            minutes < 1 -> "এইমাত্র"
-            minutes < 60 -> "$minutes মিনিট আগে"
-            minutes < 24 * 60 -> "${minutes / 60} ঘণ্টা আগে"
-            else -> "${minutes / (24 * 60)} দিন আগে"
+            minutes < 1 -> "just now"
+            minutes < 60 -> "$minutes min ago"
+            minutes < 24 * 60 -> "${minutes / 60} hr ago"
+            else -> "${minutes / (24 * 60)} d ago"
         }
     }
 

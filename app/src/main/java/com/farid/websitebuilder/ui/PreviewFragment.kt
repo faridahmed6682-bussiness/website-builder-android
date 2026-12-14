@@ -29,7 +29,7 @@ import java.io.FileInputStream
 import java.security.MessageDigest
 
 /**
- * ওয়েবসাইট প্রিভিউ: স্যান্ডবক্সের প্রজেক্ট ফোল্ডার থেকে index.html WebView-তে লোড করে।
+ * Website preview: loads index.html from the sandbox project folder into a WebView.
  *
  * Host usage:
  *   PreviewFragment.newInstance(projectDir.absolutePath)
@@ -206,8 +206,8 @@ class PreviewFragment : Fragment() {
         // counter) loads again.
         if (rendererDeaths >= 2) {
             emptyView?.text =
-                "প্রিভিউ বারবার বন্ধ হয়ে যাচ্ছে — সাইটটি খুব ভারী " +
-                    "হতে পারে। উপরের রিলোড বোতামে আবার চেষ্টা করুন।"
+                "The preview keeps closing — the site may be " +
+                    "too heavy. Try the reload button above."
             showEmpty(true)
             return
         }
@@ -346,10 +346,35 @@ class PreviewFragment : Fragment() {
     }
 
     private fun updateToggleUi() {
-        btnPhone?.alpha = if (desktopMode) 0.55f else 1f
-        btnDesktop?.alpha = if (desktopMode) 1f else 0.55f
-        btnPhone?.setTypeface(null, if (desktopMode) Typeface.NORMAL else Typeface.BOLD)
-        btnDesktop?.setTypeface(null, if (desktopMode) Typeface.BOLD else Typeface.NORMAL)
+        // No alpha dimming (it broke AA contrast); selected and
+        // unselected are distinct background+text container pairs,
+        // matching the mode chips on the chat tab.
+        fun paint(button: Button?, selected: Boolean) {
+            button ?: return
+            button.alpha = 1f
+            button.isSelected = selected
+            button.backgroundTintList =
+                android.content.res.ColorStateList.valueOf(
+                    ContextCompat.getColor(
+                        button.context,
+                        if (selected) R.color.primary_container
+                        else R.color.surface_container,
+                    )
+                )
+            button.setTextColor(
+                ContextCompat.getColor(
+                    button.context,
+                    if (selected) R.color.on_primary_container
+                    else R.color.text_secondary,
+                )
+            )
+            button.setTypeface(
+                null,
+                if (selected) Typeface.BOLD else Typeface.NORMAL,
+            )
+        }
+        paint(btnPhone, selected = !desktopMode)
+        paint(btnDesktop, selected = desktopMode)
     }
 
     @Suppress("DEPRECATION")
@@ -402,7 +427,7 @@ class PreviewFragment : Fragment() {
                             target == null || root == null ||
                                 !isInside(root, target) ||
                                 isProtectedProjectFile(root, target) -> {
-                                toast("প্রজেক্টের বাইরের ফাইল খোলা যাবে না।")
+                                toast("Files outside the project can't be opened.")
                                 true
                             }
                             !mainFrame -> {
@@ -442,7 +467,7 @@ class PreviewFragment : Fragment() {
                                             } + query + fragment,
                                     )
                                 } else {
-                                    toast("এই ফোল্ডারে index.html নেই।")
+                                    toast("There is no index.html in this folder.")
                                 }
                                 true
                             }
@@ -465,7 +490,7 @@ class PreviewFragment : Fragment() {
                             try {
                                 startActivity(Intent(Intent.ACTION_VIEW, url))
                             } catch (_: Exception) {
-                                toast("লিংকটি খোলা গেল না।")
+                                toast("Couldn't open the link.")
                             }
                             true
                         }
@@ -478,7 +503,7 @@ class PreviewFragment : Fragment() {
                             try {
                                 startActivity(Intent(Intent.ACTION_VIEW, url))
                             } catch (_: Exception) {
-                                toast("লিংকটি খোলা গেল না।")
+                                toast("Couldn't open the link.")
                             }
                         }
                         true
@@ -593,12 +618,12 @@ class PreviewFragment : Fragment() {
                 if (old != null) recreateWebView(old, reload = !giveUp)
                 if (giveUp) {
                     emptyView?.text =
-                        "প্রিভিউ বারবার বন্ধ হয়ে যাচ্ছে — সাইটটি খুব ভারী " +
-                            "হতে পারে। উপরের রিলোড বোতামে আবার চেষ্টা করুন।"
+                        "The preview keeps closing — the site may be " +
+                            "too heavy. Try the reload button above."
                     showEmpty(true)
-                    toast("প্রিভিউ লোড করা যাচ্ছে না।")
+                    toast("The preview can't be loaded.")
                 } else {
-                    toast("প্রিভিউ আবার লোড করা হচ্ছে…")
+                    toast("Reloading the preview…")
                 }
                 return true
             }
@@ -961,11 +986,11 @@ class PreviewFragment : Fragment() {
 
     private fun updateInternetLabel() {
         internetLabel?.text = if (internetAllowed) {
-            "🌐 প্রিভিউতে ইন্টারনেট চালু আছে — সাইটটি অনলাইন থেকে " +
-                "ছবি/স্ক্রিপ্ট আনতে পারে। বন্ধ করতে ট্যাপ করুন।"
+            "🌐 Internet is on in the preview — the site can load " +
+                "images/scripts online. Tap to turn off."
         } else {
-            "🚫 প্রিভিউতে ইন্টারনেট বন্ধ — শুধু প্রজেক্টের ফাইল চলবে। " +
-                "চালু করতে ট্যাপ করুন।"
+            "🚫 Internet is off in the preview — only project files will run. " +
+                "Tap to turn on."
         }
         internetLabel?.contentDescription = internetLabel?.text
     }

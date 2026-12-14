@@ -75,7 +75,7 @@ object AgentTools {
 enum class AgentRole(
     /** Wire id used in the `delegate_slices` JSON contract. */
     val id: String,
-    /** Bengali-first UI label (R6 §3). */
+    /** UI label (English chrome; name kept for callers). */
     val labelBn: String,
     val labelEn: String,
     /** Agent-loop round cap for this role (R6 §2.3 / §4). */
@@ -90,7 +90,7 @@ enum class AgentRole(
 ) {
     RESEARCH(
         id = "research",
-        labelBn = "গবেষণা",
+        labelBn = "Research",
         labelEn = "Research",
         maxRounds = 6,
         timeoutMs = 90_000L,
@@ -106,7 +106,7 @@ enum class AgentRole(
     ),
     CODER(
         id = "coder",
-        labelBn = "কোডার",
+        labelBn = "Coder",
         labelEn = "Coder",
         maxRounds = 8,
         timeoutMs = 120_000L,
@@ -121,7 +121,7 @@ enum class AgentRole(
     ),
     REVIEWER(
         id = "reviewer",
-        labelBn = "রিভিউয়ার",
+        labelBn = "Reviewer",
         labelEn = "Reviewer",
         maxRounds = 4,
         timeoutMs = 90_000L,
@@ -145,7 +145,7 @@ enum class AgentRole(
      */
     PLANNER(
         id = "planner",
-        labelBn = "পরিকল্পনাকারী",
+        labelBn = "Planner",
         labelEn = "Planner",
         maxRounds = 1,
         timeoutMs = 60_000L,

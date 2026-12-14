@@ -17,6 +17,7 @@ import com.farid.websitebuilder.agents.SliceResult
 import com.farid.websitebuilder.agents.SliceRunner
 import com.farid.websitebuilder.agents.SliceSpec
 import com.farid.websitebuilder.agents.SliceState
+import com.farid.websitebuilder.agents.SliceStatus
 import com.farid.websitebuilder.agents.StagingCleanup
 import com.farid.websitebuilder.agents.StopReason
 import com.farid.websitebuilder.agents.SubagentEngine
@@ -25,6 +26,7 @@ import com.farid.websitebuilder.agents.TransientSliceException
 import com.farid.websitebuilder.agents.accountUsageRound
 import com.farid.websitebuilder.agents.validateDelegateRequest
 import com.farid.websitebuilder.agents.canonicalisePath
+import com.farid.websitebuilder.bg.ToolConfirmationNotification
 import com.farid.websitebuilder.browser.BrowserController
 import com.farid.websitebuilder.chat.AgentEngine
 import com.farid.websitebuilder.chat.AgentEngineConfig
@@ -42,6 +44,8 @@ import com.farid.websitebuilder.chat.ToolConfirmationHandler
 import com.farid.websitebuilder.chat.ToolConfirmationRequest
 import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.chat.WebSearchHandler
+import com.farid.websitebuilder.chat.WorkspaceActivityEntry
+import com.farid.websitebuilder.chat.WorkspaceSubagent
 import com.farid.websitebuilder.connectors.GitHubToolExecutor
 import com.farid.websitebuilder.connectors.GoogleToolExecutor
 import com.farid.websitebuilder.connectors.GoogleTools
@@ -59,6 +63,7 @@ import com.farid.websitebuilder.net.OpenAiCompatClient
 import com.farid.websitebuilder.net.PartialStreamException
 import com.farid.websitebuilder.net.Router
 import com.farid.websitebuilder.net.TaskClass
+import com.farid.websitebuilder.skills.SkillStore
 import java.io.File
 import java.io.IOException
 import java.net.URI
@@ -69,6 +74,7 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -130,6 +136,19 @@ object Wiring {
         if (browserController === controller) browserController = null
     }
 
+    /**
+     * Auto-surface hook, registered by MainActivity while it exists:
+     * invoked on the first browse_navigate of a turn (after the
+     * confirmation gate, at dispatch) so the user watching the chat
+     * actually sees the page the agent opened. Returns true when
+     * the browser tab was shown (or already was); false leaves the
+     * per-turn latch unset so a later navigate can still surface
+     * once the user is back in the chat. Null (no activity) = the
+     * turn browses unseen, exactly as before.
+     */
+    @Volatile
+    var browserSurfaceHandler: (() -> Boolean)? = null
+
     // --------------------------------------------------------- confirmation
 
     /**
@@ -166,15 +185,247 @@ object Wiring {
     private val sliceStatesByBatch =
         HashMap<String, List<SliceState>>()
 
+    /**
+     * Publish one batch snapshot: stamp the owning chat on every row
+     * (the feed filters on [SliceState.sessionId]), merge into the
+     * live list, and persist this chat's rows to its workspace
+     * (debounced; [flush] writes at once for the terminal snapshot).
+     * Returns the stamped list actually published, for the
+     * linger-clear identity check.
+     */
     private fun publishSliceStates(
+        context: Context,
         sessionId: String,
         batchKey: String,
         states: List<SliceState>,
-    ) {
+        flush: Boolean = false,
+    ): List<SliceState> {
+        val stamped = states.map {
+            if (it.sessionId == sessionId) it
+            else it.copy(sessionId = sessionId)
+        }
         synchronized(sliceStatesLock) {
-            sliceStatesByBatch["$sessionId\u0000$batchKey"] = states
+            sliceStatesByBatch["$sessionId\u0000$batchKey"] = stamped
             _sliceStates.value = sliceStatesByBatch.values.flatten()
         }
+        if (stamped.isNotEmpty() && sessionId.isNotBlank()) {
+            scheduleSlicePersist(context, sessionId, flush)
+        }
+        return stamped
+    }
+
+    // Debounced workspace persistence for slice rows: progress
+    // emissions can arrive per tool call, and each save is two
+    // fsync'd file writes — coalesce per chat, flush on terminal.
+    private val slicePersistScope =
+        CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val slicePersistJobs = HashMap<String, Job>()
+    /** Serialises persist read+write so a slow debounced write can
+     *  never land after (and overwrite) the terminal flush. */
+    private val slicePersistLock = Any()
+
+    private fun scheduleSlicePersist(
+        context: Context,
+        sessionId: String,
+        flush: Boolean,
+    ) {
+        val appContext = context.applicationContext
+        synchronized(sliceStatesLock) {
+            slicePersistJobs.remove(sessionId)?.cancel()
+            slicePersistJobs[sessionId] = slicePersistScope.launch {
+                if (!flush) delay(SLICE_PERSIST_DEBOUNCE_MS)
+                persistSliceStates(appContext, sessionId)
+            }
+        }
+    }
+
+    /**
+     * Write this chat's live slice rows (union of its batches) into
+     * the chat workspace: subagents.json (rich rows, restored by
+     * [restoredSliceStates]) and activity.json (feed rows, also read
+     * by ChatSync's activity summary). An empty union writes
+     * nothing — the linger-clear must never erase the history the
+     * next chat-open restores.
+     */
+    private fun persistSliceStates(context: Context, sessionId: String) {
+        synchronized(slicePersistLock) { persistSliceStatesLocked(context, sessionId) }
+    }
+
+    private fun persistSliceStatesLocked(context: Context, sessionId: String) {
+        val rows = synchronized(sliceStatesLock) {
+            sliceStatesByBatch.entries
+                .filter { it.key.startsWith("$sessionId\u0000") }
+                .flatMap { it.value }
+        }
+        if (rows.isEmpty()) return
+        runCatching {
+            val store = ChatWorkspaceStore(context)
+            store.saveSubagents(
+                sessionId, rows.map { sliceStateToWorkspaceSubagent(it) },
+            )
+            store.saveActivity(
+                sessionId, rows.map { sliceStateToWorkspaceActivity(it) },
+            )
+        }
+    }
+
+    /** Live rows belonging to [sessionId] only (feed filter). */
+    internal fun sliceStatesForSession(
+        states: List<SliceState>,
+        sessionId: String,
+    ): List<SliceState> =
+        if (sessionId.isBlank()) emptyList()
+        else states.filter { it.sessionId == sessionId }
+
+    internal fun sliceStateToWorkspaceSubagent(
+        state: SliceState,
+    ): WorkspaceSubagent = WorkspaceSubagent(
+        // Batch-qualified id: slice ids repeat across batches.
+        id = state.qualifiedId,
+        sessionId = state.sessionId,
+        role = state.role.id,
+        title = state.title,
+        status = state.status.name,
+        detail = state.detail,
+        currentTool = state.currentTool,
+        filesTotal = state.filesTotal,
+        filesDone = state.filesDone,
+        startedAtMs = state.startedAtMs,
+        finishedAtMs = state.finishedAtMs,
+        summary = state.summary.orEmpty(),
+        error = state.error,
+        stagingRunId = state.batchId,
+        batchId = state.batchId,
+        trainsOnPrompts = state.trainsOnPrompts,
+    )
+
+    internal fun sliceStateToWorkspaceActivity(
+        state: SliceState,
+    ): WorkspaceActivityEntry = WorkspaceActivityEntry(
+        id = state.qualifiedId,
+        sessionId = state.sessionId,
+        title = state.title,
+        agentLabel = state.role.labelBn,
+        status = when (state.status) {
+            SliceStatus.QUEUED, SliceStatus.DEFERRED ->
+                WorkspaceActivityEntry.STATUS_QUEUED
+            SliceStatus.RUNNING, SliceStatus.MERGING ->
+                WorkspaceActivityEntry.STATUS_RUNNING
+            SliceStatus.DONE -> WorkspaceActivityEntry.STATUS_DONE
+            SliceStatus.FAILED -> WorkspaceActivityEntry.STATUS_FAILED
+            SliceStatus.CANCELLED ->
+                WorkspaceActivityEntry.STATUS_CANCELLED
+            SliceStatus.INTERRUPTED ->
+                WorkspaceActivityEntry.STATUS_INTERRUPTED
+        },
+        detail = listOfNotNull(
+            state.summary?.takeIf { it.isNotBlank() },
+            state.currentTool?.takeIf { it.isNotBlank() }
+                ?.let { "Tool: $it" },
+            state.detail.takeIf { it.isNotBlank() },
+        ).joinToString("\n"),
+        error = state.error,
+        startedAtMs = state.startedAtMs,
+        finishedAtMs = state.finishedAtMs,
+    )
+
+    internal fun workspaceSubagentToSliceState(
+        row: WorkspaceSubagent,
+    ): SliceState {
+        val batchId = row.batchId.ifBlank { row.stagingRunId }
+        val bareId = if (batchId.isNotBlank() &&
+            row.id.startsWith("$batchId/")
+        ) {
+            row.id.removePrefix("$batchId/")
+        } else {
+            row.id
+        }
+        return SliceState(
+            id = bareId,
+            role = AgentRole.fromId(row.role) ?: AgentRole.CODER,
+            title = row.title,
+            status = runCatching { SliceStatus.valueOf(row.status) }
+                .getOrDefault(SliceStatus.INTERRUPTED),
+            detail = row.detail,
+            currentTool = row.currentTool,
+            filesTotal = row.filesTotal,
+            filesDone = row.filesDone,
+            startedAtMs = row.startedAtMs,
+            finishedAtMs = row.finishedAtMs,
+            summary = row.summary.ifBlank { null },
+            error = row.error,
+            trainsOnPrompts = row.trainsOnPrompts,
+            batchId = batchId,
+            sessionId = row.sessionId,
+        )
+    }
+
+    /**
+     * Persisted slice rows for [sessionId], for restoring the feed
+     * when the chat is (re)opened and no live batch is publishing.
+     * Rows left non-terminal by a dead process read INTERRUPTED
+     * (restoreOnLaunch also rewrites them in the store; this covers
+     * a restore racing it). Falls back to activity rows when a
+     * synced snapshot carried activity without subagents.
+     * Call off the main thread (file reads).
+     */
+    fun restoredSliceStates(
+        context: Context,
+        sessionId: String,
+    ): List<SliceState> {
+        if (sessionId.isBlank()) return emptyList()
+        val store = ChatWorkspaceStore(context.applicationContext)
+        val liveIds = sliceStatesForSession(_sliceStates.value, sessionId)
+            .map { it.qualifiedId }.toSet()
+        val now = System.currentTimeMillis()
+        fun settle(state: SliceState): SliceState =
+            if (state.status.isTerminal ||
+                state.qualifiedId in liveIds
+            ) {
+                state
+            } else {
+                state.copy(
+                    status = SliceStatus.INTERRUPTED,
+                    finishedAtMs = state.finishedAtMs ?: now,
+                    mergePending = false,
+                )
+            }
+        val subagents = runCatching { store.subagents(sessionId) }
+            .getOrDefault(emptyList())
+        if (subagents.isNotEmpty()) {
+            return subagents.map {
+                settle(workspaceSubagentToSliceState(it))
+            }
+        }
+        return runCatching { store.activity(sessionId) }
+            .getOrDefault(emptyList())
+            .map { entry ->
+                settle(
+                    SliceState(
+                        id = entry.id,
+                        role = AgentRole.CODER,
+                        title = entry.title,
+                        status = when (entry.status) {
+                            WorkspaceActivityEntry.STATUS_DONE ->
+                                SliceStatus.DONE
+                            WorkspaceActivityEntry.STATUS_FAILED ->
+                                SliceStatus.FAILED
+                            WorkspaceActivityEntry.STATUS_CANCELLED ->
+                                SliceStatus.CANCELLED
+                            WorkspaceActivityEntry.STATUS_RUNNING ->
+                                SliceStatus.RUNNING
+                            WorkspaceActivityEntry.STATUS_QUEUED ->
+                                SliceStatus.QUEUED
+                            else -> SliceStatus.INTERRUPTED
+                        },
+                        detail = entry.detail,
+                        error = entry.error,
+                        startedAtMs = entry.startedAtMs,
+                        finishedAtMs = entry.finishedAtMs,
+                        sessionId = sessionId,
+                    ),
+                )
+            }
     }
 
     private fun clearSliceStatesLater(
@@ -877,25 +1128,64 @@ object Wiring {
         // in the app. Delegating handler reads the registered
         // confirmer per call (audit L4): a background turn started
         // before MainActivity exists can still confirm once the
-        // user opens the app mid-turn; no confirmer = deny.
+        // user opens the app mid-turn; no confirmer = deny. One
+        // exception, fail-closed: a SPOKEN turn whose dialog is
+        // UNAVAILABLE (app not in front — the live-call case) is
+        // offered as an approve/deny notification bound to this
+        // exact call by one-shot token (bg/
+        // ToolConfirmationNotification); a DECLINED dialog is
+        // never re-asked, and typed background turns keep the
+        // old deny-unseen behaviour.
         confirmation = object : DetailedConfirmationHandler {
             override suspend fun confirmDetailed(
                 request: ToolConfirmationRequest,
             ): ConfirmationOutcome {
                 val handler = confirmationHandler
-                    ?: return ConfirmationOutcome.UNAVAILABLE
-                return if (handler is DetailedConfirmationHandler) {
-                    handler.confirmDetailed(request)
-                } else if (handler.confirm(request)) {
-                    ConfirmationOutcome.APPROVED
-                } else {
-                    ConfirmationOutcome.DECLINED
+                val outcome = when {
+                    handler == null -> ConfirmationOutcome.UNAVAILABLE
+                    handler is DetailedConfirmationHandler ->
+                        handler.confirmDetailed(request)
+                    handler.confirm(request) ->
+                        ConfirmationOutcome.APPROVED
+                    else -> ConfirmationOutcome.DECLINED
+                }
+                if (outcome != ConfirmationOutcome.UNAVAILABLE ||
+                    !request.spoken
+                ) {
+                    return outcome
+                }
+                val body = buildString {
+                    append(request.summary)
+                    if (request.detail.isNotBlank() &&
+                        request.detail != request.summary
+                    ) {
+                        append("\n").append(request.detail)
+                    }
+                    append("\n(Instruction from live call)")
+                }
+                return when (
+                    ToolConfirmationNotification.confirm(
+                        context = context,
+                        chatId = request.sessionId,
+                        title = "Permission needed — " + request.toolName,
+                        body = body,
+                    )
+                ) {
+                    ToolConfirmationNotification.Outcome.APPROVED ->
+                        ConfirmationOutcome.APPROVED
+                    ToolConfirmationNotification.Outcome.DECLINED ->
+                        ConfirmationOutcome.DECLINED
+                    ToolConfirmationNotification.Outcome.UNAVAILABLE ->
+                        ConfirmationOutcome.UNAVAILABLE
                 }
             }
         },
         // Google read tools, advertised only for connected
         // connectors (engine reads toolDefs() per turn).
         google = googleHandler(context),
+        // Bundled skills (slice H): read_skill/list_skills +
+        // trigger injection + frontend-design gate.
+        skillStore = SkillStore.fromContext(context),
     )
 
     /** Adapt connectors/GoogleToolExecutor to the chat port. */
@@ -928,8 +1218,15 @@ object Wiring {
 
     // ------------------------------------------------------------ browser
 
-    fun browserHandler(): BrowserToolHandler =
-        BrowserToolHandler { toolName, args ->
+    /**
+     * One handler per engine, and one engine per turn, so the
+     * surface latch below is exactly "first browse_navigate of
+     * this turn": later navigates in the same turn never yank the
+     * user back to the browser after they returned to the chat.
+     */
+    fun browserHandler(): BrowserToolHandler {
+        val surfacedThisTurn = AtomicBoolean(false)
+        return BrowserToolHandler { toolName, args ->
             val controller = browserController ?: throw IllegalStateException(
                 "Browser is not available yet (the browser tab has not been " +
                     "opened in this process). Tell the user to open the " +
@@ -937,6 +1234,15 @@ object Wiring {
             )
             when (toolName) {
                 ToolDefs.BROWSE_NAVIGATE -> {
+                    // Auto-surface before the page loads so the
+                    // user sees it open; only latched when the UI
+                    // actually showed the tab (chat in front).
+                    if (surfacedThisTurn.compareAndSet(false, true)) {
+                        val shown = runCatching {
+                            browserSurfaceHandler?.invoke() == true
+                        }.getOrDefault(false)
+                        if (!shown) surfacedThisTurn.set(false)
+                    }
                     val url = args.requireString("url")
                     val finalUrl = controller.navigate(url).getOrThrow()
                     val title = withContext(Dispatchers.Main) {
@@ -975,9 +1281,14 @@ object Wiring {
                     "Went back to " + (controller.back().getOrThrow() ?: "(previous page)")
                 ToolDefs.BROWSE_RELOAD ->
                     "Reloaded " + (controller.reload().getOrThrow() ?: "(current page)")
+                ToolDefs.BROWSE_SCROLL -> controller.scroll(
+                    direction = args.optString("direction", "down"),
+                    pages = args.optInt("pages", 1),
+                ).getOrThrow()
                 else -> throw IllegalArgumentException("Unknown browser tool: $toolName")
             }
         }
+    }
 
     // ---------------------------------------------------------------- web
 
@@ -1366,6 +1677,7 @@ object Wiring {
             merger = sliceMerger(project, stagingRoot, baseHashes),
             stagingRoot = stagingRoot,
             batchId = batchId,
+            sessionId = sessionId,
         )
         activeEngines.add(engine)
         try {
@@ -1396,7 +1708,7 @@ object Wiring {
                 coroutineScope {
                     val collectJob = launch {
                         engine.states.collect {
-                            publishSliceStates(sessionId, batchKey, it)
+                            publishSliceStates(context, sessionId, batchKey, it)
                         }
                     }
                     try {
@@ -1404,8 +1716,13 @@ object Wiring {
                     } finally {
                         collectJob.cancel()
                         val terminal = engine.states.value
-                        publishSliceStates(sessionId, batchKey, terminal)
-                        clearSliceStatesLater(sessionId, batchKey, terminal)
+                        // Flush: the terminal snapshot is the one a
+                        // kill right after the batch must not lose.
+                        val published = publishSliceStates(
+                            context, sessionId, batchKey, terminal,
+                            flush = true,
+                        )
+                        clearSliceStatesLater(sessionId, batchKey, published)
                     }
                 }
             } catch (e: Throwable) {
@@ -1547,9 +1864,14 @@ object Wiring {
         var roundsRun = 0
         var roundsWithUsage = 0
         var lastText = ""
+        // Site routing: Hydrogen only for planning / coding /
+        // review. Planner and reviewer are planning-chain work
+        // (not cheap, not coding); research stays on the cheap
+        // chain like search.
         val task = when (context.role) {
-            AgentRole.CODER, AgentRole.REVIEWER -> TaskClass.CODING
-            AgentRole.RESEARCH, AgentRole.PLANNER -> TaskClass.CHEAP
+            AgentRole.CODER -> TaskClass.CODING
+            AgentRole.PLANNER, AgentRole.REVIEWER -> TaskClass.PLANNING
+            AgentRole.RESEARCH -> TaskClass.CHEAP
         }
         for (round in 0 until context.role.maxRounds) {
             currentCoroutineContext().ensureActive()
@@ -1577,7 +1899,7 @@ object Wiring {
                         if (attemptTrains && !trainsOnPrompts) {
                             trainsOnPrompts = true
                             context.reportProgress(
-                                detail = "চলছে…",
+                                detail = "Running…",
                                 filesDone = written.size,
                                 trainsOnPrompts = true,
                                 tokensIn = tokensIn,
@@ -1662,7 +1984,7 @@ object Wiring {
             // recorded instead of releasing the reservation
             // uncharged (agents M-3/M-4).
             context.reportProgress(
-                detail = "চলছে…",
+                detail = "Running…",
                 filesDone = written.size,
                 trainsOnPrompts = trainsOnPrompts,
                 tokensIn = tokensIn,
@@ -1736,7 +2058,7 @@ object Wiring {
             for (call in normalizedCalls) {
                 currentCoroutineContext().ensureActive()
                 context.reportProgress(
-                    detail = "টুল: ${call.name}",
+                    detail = "Tool: ${call.name}",
                     currentTool = call.name,
                     filesDone = written.size,
                     trainsOnPrompts = trainsOnPrompts,
@@ -1961,7 +2283,7 @@ object Wiring {
                 }
                 written.add(canonical)
                 context.reportProgress(
-                    detail = "লেখা হয়েছে: $canonical",
+                    detail = "Wrote: $canonical",
                     currentTool = call.name,
                     filesDone = written.size,
                 )
@@ -2232,6 +2554,7 @@ object Wiring {
     private const val FETCH_TEXT_CHARS = 12_000
     private const val SLICE_TOOL_RESULT_CHARS = 16_000
     private const val SLICE_STATE_LINGER_MS = 60_000L
+    private const val SLICE_PERSIST_DEBOUNCE_MS = 500L
     private const val SLICE_IDLE_DEADLINE_MS = 180_000L
     private const val SLICE_WIRE_MAX_CHARS = 160_000
     private const val MAX_GOAL_CHARS = 4_000

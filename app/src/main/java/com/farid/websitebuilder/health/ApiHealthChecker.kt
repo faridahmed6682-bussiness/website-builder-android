@@ -45,7 +45,10 @@ import okhttp3.Request
  *    `alreadyRunning` instead of double-probing every key/lane;
  *  - known-dead disabled keys are re-probed at most daily, keys inside
  *    a quota/forbidden park window are not re-probed until it lapses,
- *    and manually disabled keys sort behind enabled ones. A manual
+ *    and manually disabled keys sort behind enabled ones. A normal
+ *    run reserves a quarter of its key slots for dead-due keys
+ *    ([selectHealthKeysForRun]), so ≥40 enabled keys cannot starve
+ *    the daily dead recheck forever. A manual
  *    `force` check overrides all three, probes keys before lanes, and
  *    interleaves dead/enabled/disabled bands (see [orderHealthKeys])
  *    so neither the dead band nor the lanes can starve the enabled
@@ -365,12 +368,9 @@ class ApiHealthChecker(
                 !deadFresh && !parked
             }
         }
-        val orderedKeys = orderHealthKeys(eligibleKeys, previous, force)
-        val keysToProbe = if (force) {
-            orderedKeys
-        } else {
-            orderedKeys.take(maxKeysPerRun.coerceAtLeast(0))
-        }
+        val keysToProbe = selectHealthKeysForRun(
+            eligibleKeys, previous, force, maxKeysPerRun,
+        )
         val lanes = if (includeLanes) Providers.keylessLanes else emptyList()
         val total = lanes.size + keysToProbe.size
 
@@ -818,11 +818,42 @@ class ApiHealthChecker(
     }
 }
 
+/** Eligible keys split into bands, oldest-checked first in each. */
+private data class HealthKeyBands(
+    val enabled: List<MaskedKey>,
+    val disabled: List<MaskedKey>,
+    val dead: List<MaskedKey>,
+)
+
+private fun healthKeyBands(
+    keys: List<MaskedKey>,
+    previous: HealthSnapshot,
+): HealthKeyBands {
+    val oldestFirst = compareBy<MaskedKey>(
+        { previous.entry(it.id)?.checkedAtMs ?: 0L },
+        { it.provider.id },
+        { it.addedAtMs },
+    )
+    fun isDead(key: MaskedKey): Boolean =
+        previous.entry(key.id)?.status == HealthStatus.DEAD_401 ||
+            (previous.entry(key.id)?.status == HealthStatus.FORBIDDEN_403 &&
+                previous.entry(key.id)?.disabled == true)
+    return HealthKeyBands(
+        enabled = keys.filter { !isDead(it) && !it.disabled }
+            .sortedWith(oldestFirst),
+        disabled = keys.filter { !isDead(it) && it.disabled }
+            .sortedWith(oldestFirst),
+        dead = keys.filter { isDead(it) }.sortedWith(oldestFirst),
+    )
+}
+
 /**
  * Probe order for eligible keys (pure, unit-tested). Normal runs:
  * enabled first, manually disabled next, dead-due last, oldest-checked
- * first inside each band — the cap rotates through live keys first.
- * A manual [force] run interleaves the bands round-robin
+ * first inside each band — the cap rotates through live keys first
+ * (see [selectHealthKeysForRun] for the dead-band slot reserve that
+ * keeps that order from starving dead rechecks). A manual [force]
+ * run interleaves the bands round-robin
  * (dead → enabled → disabled → dead …): dead/disabled keys are the
  * point of the manual run, but probing the whole dead band first
  * could burn the run deadline before reaching any enabled key the
@@ -833,31 +864,51 @@ internal fun orderHealthKeys(
     previous: HealthSnapshot,
     force: Boolean,
 ): List<MaskedKey> {
-    val oldestFirst = compareBy<MaskedKey>(
-        { previous.entry(it.id)?.checkedAtMs ?: 0L },
-        { it.provider.id },
-        { it.addedAtMs },
-    )
-    fun isDead(key: MaskedKey): Boolean =
-        previous.entry(key.id)?.status == HealthStatus.DEAD_401 ||
-            (previous.entry(key.id)?.status == HealthStatus.FORBIDDEN_403 &&
-                previous.entry(key.id)?.disabled == true)
-    val dead = keys.filter { isDead(it) }.sortedWith(oldestFirst)
-    val disabled = keys.filter { !isDead(it) && it.disabled }
-        .sortedWith(oldestFirst)
-    val enabled = keys.filter { !isDead(it) && !it.disabled }
-        .sortedWith(oldestFirst)
-    if (!force) return enabled + disabled + dead
-    val bands = listOf(dead, enabled, disabled)
+    val bands = healthKeyBands(keys, previous)
+    if (!force) return bands.enabled + bands.disabled + bands.dead
+    val ordered = listOf(bands.dead, bands.enabled, bands.disabled)
     val out = ArrayList<MaskedKey>(keys.size)
     var index = 0
     while (out.size < keys.size) {
-        for (band in bands) {
+        for (band in ordered) {
             if (index < band.size) out += band[index]
         }
         index++
     }
     return out
+}
+
+/**
+ * Keys one run actually probes (pure, unit-tested). [force] lifts
+ * the cap entirely (deadline still applies in the caller). A normal
+ * run reserves a quarter of its [maxKeysPerRun] slots for the
+ * dead-due band — 10 of the default 40, leaving 30 for
+ * enabled/disabled — because plain band order + `take(cap)` meant
+ * a pool with ≥40 enabled keys NEVER re-probed a dead key, however
+ * long past its daily recheck it was, so a revived key stayed
+ * disabled forever. Unused reserve flows back: fewer dead-due than
+ * the reserve gives the slots to enabled/disabled, and fewer
+ * enabled/disabled than their share lets dead-due fill the run.
+ * Probe order inside the run stays enabled → disabled → dead.
+ */
+internal fun selectHealthKeysForRun(
+    keys: List<MaskedKey>,
+    previous: HealthSnapshot,
+    force: Boolean,
+    maxKeysPerRun: Int,
+): List<MaskedKey> {
+    if (force) return orderHealthKeys(keys, previous, force = true)
+    val cap = maxKeysPerRun.coerceAtLeast(0)
+    if (cap == 0) return emptyList()
+    val bands = healthKeyBands(keys, previous)
+    val nonDead = bands.enabled + bands.disabled
+    // A 1-slot run goes to a live key; from 2 slots up the dead
+    // band always gets at least one reserved slot.
+    val reserve = if (cap >= 2) maxOf(1, cap / 4) else 0
+    var deadCount = minOf(bands.dead.size, reserve)
+    val nonDeadCount = minOf(nonDead.size, cap - deadCount)
+    deadCount = minOf(bands.dead.size, cap - nonDeadCount)
+    return nonDead.take(nonDeadCount) + bands.dead.take(deadCount)
 }
 
 /**

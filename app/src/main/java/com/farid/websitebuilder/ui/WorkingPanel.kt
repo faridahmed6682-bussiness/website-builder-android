@@ -66,8 +66,7 @@ import kotlinx.coroutines.withContext
  * with a working/idle status dot and an edit-avatar badge, assistant
  * name, live status line, share + close buttons.
  *
- * Tabs (Bengali labels): কাজকর্ম (Activity) • 🛡 অনুমতি (Permissions) •
- * 🖥 ব্রাউজার (Browser) • ইতিহাস (History) • পরিচয় (Identity).
+ * Tabs: Activity • 🛡 Permissions • 🖥 Browser • History • Identity.
  *
  * Everything shown is real app state, never placeholder data:
  *  - Activity: subagent slices from [Wiring.sliceStates] (mapped through
@@ -75,7 +74,7 @@ import kotlinx.coroutines.withContext
  *    the current chat session ([SessionStore]), live chat tool steps
  *    (via [WorkingPanelHooks.liveToolSteps]), the background agent job
  *    ([AgentWorkService.state]) and the live call
- *    ([LiveCallService.state]) — grouped আজ / গতকাল / আগের কাজ with a
+ *    ([LiveCallService.state]) — grouped Today / Yesterday / Earlier with a
  *    spinner while running, green ✓ done, red ✕ failed.
  *  - Permissions: the manifest's `android.permission.*` list checked
  *    live against the system; tapping a row opens app settings.
@@ -136,12 +135,13 @@ import kotlinx.coroutines.withContext
  */
 
 /** The panel's five tabs, in display order. */
+// labelBn is a legacy property name; the labels are English.
 enum class WorkingTab(val labelBn: String) {
-    ACTIVITY("কাজকর্ম"),
-    PERMISSIONS("🛡 অনুমতি"),
-    BROWSER("🖥 ব্রাউজার"),
-    HISTORY("ইতিহাস"),
-    IDENTITY("পরিচয়"),
+    ACTIVITY("Activity"),
+    PERMISSIONS("🛡 Permissions"),
+    BROWSER("🖥 Browser"),
+    HISTORY("History"),
+    IDENTITY("Identity"),
 }
 
 /**
@@ -178,7 +178,7 @@ class WorkingPanelHooks(
     val liveToolSteps: () -> List<ChatItem.ToolStep> = { emptyList() },
     /** Browser tab state, or null when the tab has not been hosted yet. */
     val browserState: () -> WorkingBrowserState? = { null },
-    /** "ব্রাউজার ট্যাবে যান" button. Null → button hidden. */
+    /** "Go to browser tab" button. Null → button hidden. */
     val onOpenBrowserTab: (() -> Unit)? = null,
     /** History row tap (panel dismisses itself first). Null → toast. */
     val onSessionClick: ((String) -> Unit)? = null,
@@ -357,7 +357,7 @@ internal class WorkingPanelView(
                 }
             }
             clipToOutline = true
-            contentDescription = "সহকারীর ছবি — বদলাতে ট্যাপ করুন"
+            contentDescription = "Assistant picture — tap to change"
             isClickable = true
             isFocusable = true
             setOnClickListener { onEditAvatar() }
@@ -387,7 +387,7 @@ internal class WorkingPanelView(
                 setColor(color(R.color.primary))
                 setStroke(dp(2), color(R.color.surface))
             }
-            contentDescription = "অ্যাভাটার বদলান"
+            contentDescription = "Change avatar"
             isClickable = true
             isFocusable = true
             setOnClickListener { onEditAvatar() }
@@ -433,13 +433,13 @@ internal class WorkingPanelView(
         )
 
         val shareButton = MaterialButton(context).apply {
-            text = "শেয়ার"
+            text = "Share"
             textSize = 13f
             isAllCaps = false
             cornerRadius = dp(12)
             backgroundTintList = ColorStateList.valueOf(color(R.color.surface_container_high))
             setTextColor(color(R.color.text_primary))
-            contentDescription = "আজকের কাজ শেয়ার করুন"
+            contentDescription = "Share today's tasks"
             setOnClickListener { onShare() }
         }
         header.addView(
@@ -458,7 +458,7 @@ internal class WorkingPanelView(
                 shape = GradientDrawable.OVAL
                 setColor(color(R.color.surface_container_high))
             }
-            contentDescription = "বন্ধ করুন"
+            contentDescription = "Close"
             isClickable = true
             isFocusable = true
             setOnClickListener { dismissSheet() }
@@ -794,14 +794,14 @@ internal class WorkingPanelView(
         }
         val runningTask = tasks.firstOrNull { it.status == WorkingTaskStatus.RUNNING }
         statusView.text = when {
-            call.inCall -> "● লাইভ কলে আছে" + if (call.muted) " (মিউট)" else ""
+            call.inCall -> "● On a live call" + if (call.muted) " (muted)" else ""
             working -> {
                 val what = (runningTask?.title?.takeIf { it.isNotBlank() }
                     ?: agent.statusText.takeIf { it.isNotBlank() })
                     ?.let { ActivityStep.capText(it, MAX_TITLE_CHARS) }
-                if (what != null) "● কাজ করছে — $what" else "● কাজ করছে"
+                if (what != null) "● Working — $what" else "● Working"
             }
-            else -> "○ এখন অবসরে আছে — নতুন কাজের অপেক্ষায়"
+            else -> "○ Idle — waiting for a new task"
         }
         statusView.setTextColor(
             color(
@@ -816,11 +816,11 @@ internal class WorkingPanelView(
         val doneToday = today.count { it.status == WorkingTaskStatus.DONE }
         val runningToday = today.count { it.status == WorkingTaskStatus.RUNNING }
         subStatusView.text = when {
-            today.isEmpty() -> "আজ এখনো কোনো কাজ হয়নি"
+            today.isEmpty() -> "No tasks yet today"
             runningToday > 0 ->
-                "আজ ${WorkingPanelData.bnNumber(doneToday)}টি কাজ শেষ, " +
-                    "${WorkingPanelData.bnNumber(runningToday)}টি চলছে"
-            else -> "আজ ${WorkingPanelData.bnNumber(doneToday)}টি কাজ শেষ"
+                countLabel(doneToday, "task") + " done today, " +
+                    WorkingPanelData.bnNumber(runningToday) + " running"
+            else -> countLabel(doneToday, "task") + " done today"
         }
         // Running-count badge on the Activity tab.
         val activityTab = tabLayout.getTabAt(WorkingTab.ACTIVITY.ordinal)
@@ -839,7 +839,7 @@ internal class WorkingPanelView(
         if (hook != null) {
             hook()
         } else {
-            toast("অ্যাভাটার বদলানোর সুবিধা এখনো এই প্যানেলে যুক্ত হয়নি")
+            toast("Changing the avatar is not connected in this panel yet")
         }
     }
 
@@ -860,7 +860,7 @@ internal class WorkingPanelView(
             setSingleLine(true)
             inputType = InputType.TYPE_CLASS_TEXT or
                 InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-            contentDescription = "সহকারীর নাম"
+            contentDescription = "Assistant name"
         }
         val container = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -868,21 +868,22 @@ internal class WorkingPanelView(
             addView(input)
         }
         AlertDialog.Builder(context)
-            .setTitle("সহকারীর নাম")
+            .setTitle("Assistant name")
             .setMessage(
-                "খালি রাখলে ডিফল্ট নাম “${AvatarStore.DEFAULT_NAME_BN}” " +
-                    "ব্যবহার হবে। ডিফল্ট ছবির অক্ষরও নাম অনুযায়ী বদলাবে।"
+                "Leave it blank to use the default name " +
+                    "“${AvatarStore.DEFAULT_NAME_BN}”. The default " +
+                    "picture's letter will also change with the name."
             )
             .setView(container)
-            .setNegativeButton("বাতিল", null)
-            .setPositiveButton("সেভ করুন") { _, _ ->
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ ->
                 prefs.assistantName =
                     input.text.toString().trim().take(MAX_NAME_CHARS)
                 refreshAvatar()
                 renderHeader()
                 if (currentTab == WorkingTab.IDENTITY) renderContent()
                 hooks.onIdentityChanged?.invoke()
-                toast("সহকারীর নাম সেভ হয়েছে")
+                toast("Assistant name saved")
             }
             .show()
     }
@@ -899,12 +900,12 @@ internal class WorkingPanelView(
         )
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "$name — আজকের কাজ")
+            putExtra(Intent.EXTRA_SUBJECT, "$name — Today's tasks")
             putExtra(Intent.EXTRA_TEXT, text)
         }
         runCatching {
-            activity.startActivity(Intent.createChooser(send, "শেয়ার করুন"))
-        }.onFailure { toast("শেয়ার করার মতো কোনো অ্যাপ পাওয়া যায়নি") }
+            activity.startActivity(Intent.createChooser(send, "Share"))
+        }.onFailure { toast("No app found to share with") }
     }
 
     // ------------------------------------------------------------- task merge
@@ -960,8 +961,8 @@ internal class WorkingPanelView(
                 // Pass-5 L6: cap at the mapping boundary.
                 title = agent.statusText.takeIf { it.isNotBlank() }
                     ?.let { ActivityStep.capText(it, MAX_TITLE_CHARS) }
-                    ?: "কাজ চলছে",
-                subtitle = sessionTitle ?: "মূল এজেন্ট",
+                    ?: "Working",
+                subtitle = sessionTitle ?: "Main agent",
                 status = WorkingTaskStatus.RUNNING,
             )
             merged.putIfAbsent(task.id, task)
@@ -971,8 +972,8 @@ internal class WorkingPanelView(
         if (call.inCall) {
             val task = WorkingTask(
                 id = "live-call",
-                title = "লাইভ কল",
-                subtitle = if (call.muted) "কল চলছে (মিউট)" else "কল চলছে",
+                title = "Live call",
+                subtitle = if (call.muted) "Call in progress (muted)" else "Call in progress",
                 status = WorkingTaskStatus.RUNNING,
                 startedAtMs = call.startedAtWallMs.takeIf { it > 0L },
             )
@@ -980,7 +981,7 @@ internal class WorkingPanelView(
         }
 
         // Keep the FULL list for header/badge/share counts (M10);
-        // renderActivity caps rendered rows + shows a "+আরো" row.
+        // renderActivity caps rendered rows + shows a "+more" row.
         tasks = merged.values.sortedWith(
             compareByDescending<WorkingTask> {
                 it.status == WorkingTaskStatus.RUNNING
@@ -1025,7 +1026,7 @@ internal class WorkingPanelView(
                 listOfNotNull(
                     step.detail.takeIf { it.isNotBlank() },
                     step.error?.takeIf { it.isNotBlank() }
-                        ?.let { "সমস্যা: $it" },
+                        ?.let { "Problem: $it" },
                 ).joinToString("\n"),
                 MAX_DETAIL_CHARS,
             ),
@@ -1037,7 +1038,7 @@ internal class WorkingPanelView(
         title = WorkingPanelData.toolLabelBn(name),
         subtitle = summary.takeIf { it.isNotBlank() }
             ?.let { ActivityStep.capText(it, MAX_SUBTITLE_CHARS) }
-            ?: "টুল কল",
+            ?: "Tool call",
         status = when (status) {
             ToolCallStatus.PENDING -> WorkingTaskStatus.QUEUED
             ToolCallStatus.RUNNING -> WorkingTaskStatus.RUNNING
@@ -1106,19 +1107,20 @@ internal class WorkingPanelView(
             contentColumn.addView(
                 emptyState(
                     icon = "○",
-                    title = "আজ এখনো কোনো কাজ হয়নি",
+                    title = "No tasks yet today",
                     body = if (dataLoaded) {
-                        "সহকারীকে কোনো কাজ দিলে এখানে ধাপে ধাপে দেখা যাবে — " +
-                            "কোনটা চলছে, কোনটা শেষ, কোনটা ব্যর্থ হলো।"
+                        "Give the assistant a task and it will show here " +
+                            "step by step — what is running, what is done, " +
+                            "and what failed."
                     } else {
-                        "কাজের তথ্য লোড হচ্ছে…"
+                        "Loading task information…"
                     },
                 ),
             )
             return
         }
         // Whole-batch stop: one tap stops the counted sub-tasks,
-        // with confirmation — per-slice "থামান" alone meant 50
+        // with confirmation — per-slice "Stop" alone meant 50
         // taps in 50-agent mode. Pass-5 M6: snapshot the exact
         // qualified ids the button counts; confirm stops exactly
         // those, never a batch another chat started meanwhile.
@@ -1128,8 +1130,8 @@ internal class WorkingPanelView(
                 actionButton(
                     // Sub-tasks, honestly: the main agent job, live
                     // call and tool steps keep running (pass-5 M6).
-                    text = "সব উপ-কাজ থামান (" +
-                        WorkingPanelData.bnNumber(stoppableIds.size) + "টি)",
+                    text = "Stop all sub-tasks (" +
+                        WorkingPanelData.bnNumber(stoppableIds.size) + ")",
                     filled = false,
                 ) { confirmStopAll(stoppableIds) },
             )
@@ -1139,8 +1141,7 @@ internal class WorkingPanelView(
             if (budget <= 0) break
             contentColumn.addView(
                 sectionHeader(
-                    group.labelBn + " • " +
-                        WorkingPanelData.bnNumber(rows.size) + "টি কাজ",
+                    group.labelBn + " • " + countLabel(rows.size, "task"),
                 ),
             )
             for (task in rows.take(budget)) {
@@ -1152,14 +1153,14 @@ internal class WorkingPanelView(
             val hidden = tasks.size - activityRowLimit
             contentColumn.addView(
                 noteText(
-                    "+আরো " + WorkingPanelData.bnNumber(hidden) +
-                        "টি কাজ আছে — দেখতে ট্যাপ করুন।",
+                    "+ " + countLabel(hidden, "more task") +
+                        " — tap to see.",
                 ).apply {
                     isClickable = true
                     isFocusable = true
                     minHeight = dp(48)
                     gravity = Gravity.CENTER_VERTICAL
-                    contentDescription = "আরো কাজ দেখান"
+                    contentDescription = "Show more tasks"
                     setOnClickListener {
                         activityRowLimit += SHOW_MORE_STEP
                         renderContent(keepScroll = true)
@@ -1172,15 +1173,17 @@ internal class WorkingPanelView(
     private fun confirmStopAll(stoppableIds: List<String>) {
         if (activity.isFinishing || activity.isDestroyed) return
         AlertDialog.Builder(context)
-            .setTitle("সব উপ-কাজ থামাবেন?")
+            .setTitle("Stop all sub-tasks?")
             .setMessage(
-                "চলমান ও অপেক্ষমাণ " +
-                    WorkingPanelData.bnNumber(stoppableIds.size) +
-                    "টি উপ-কাজ থামানো হবে। মূল এজেন্ট, লাইভ কল ও " +
-                    "শেষ হওয়া কাজ চলতে/থাকবে।",
+                countLabel(
+                    stoppableIds.size,
+                    "running or waiting sub-task",
+                ) + " will be stopped. The main agent, live call " +
+                    "and finished tasks will keep running or stay " +
+                    "as they are.",
             )
-            .setNegativeButton("বাতিল", null)
-            .setPositiveButton("সব থামান") { _, _ ->
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Stop all") { _, _ ->
                 // Exactly the counted snapshot (pass-5 M6): slices
                 // that finished meanwhile simply refuse; a batch
                 // started after the dialog opened is untouched.
@@ -1190,10 +1193,9 @@ internal class WorkingPanelView(
                 }
                 toast(
                     if (stopped > 0) {
-                        WorkingPanelData.bnNumber(stopped) +
-                            "টি উপ-কাজ থামানো হচ্ছে…"
+                        countLabel(stopped, "sub-task") + " stopping…"
                     } else {
-                        "এই উপ-কাজগুলো আর চলছে না।"
+                        "These sub-tasks are no longer running."
                     },
                 )
                 // Re-render soon so the button/rows reflect the
@@ -1232,17 +1234,17 @@ internal class WorkingPanelView(
             if (task.subtitle.isNotBlank()) append(task.subtitle)
             if (task.status == WorkingTaskStatus.RUNNING) {
                 if (isNotEmpty()) append(" • ")
-                append("চলছে")
+                append("Running")
                 task.startedAtMs?.let { started ->
                     append(" ")
                     append(WorkingPanelData.formatElapsedBn(nowMs - started))
                 }
             } else if (task.status == WorkingTaskStatus.FAILED) {
                 if (isNotEmpty()) append(" • ")
-                append("ব্যর্থ")
+                append("Failed")
             } else if (task.status == WorkingTaskStatus.QUEUED) {
                 if (isNotEmpty()) append(" • ")
-                append("অপেক্ষায়")
+                append("Queued")
             }
         }
         if (subtitle.isNotBlank()) {
@@ -1288,7 +1290,7 @@ internal class WorkingPanelView(
         )
 
         val timeText = when {
-            task.status == WorkingTaskStatus.RUNNING -> "এখন"
+            task.status == WorkingTaskStatus.RUNNING -> "Now"
             task.sortTimeMs != null ->
                 WorkingPanelData.formatClockBn(task.sortTimeMs!!)
             else -> ""
@@ -1311,7 +1313,7 @@ internal class WorkingPanelView(
         ) {
             row.addView(
                 TextView(context).apply {
-                    text = "থামান"
+                    text = "Stop"
                     textSize = 12f
                     setTextColor(color(R.color.error))
                     // Pass-4 L9: >=48dp touch target inside the
@@ -1322,7 +1324,7 @@ internal class WorkingPanelView(
                     setPadding(dp(8), dp(4), dp(4), dp(4))
                     isClickable = true
                     isFocusable = true
-                    contentDescription = task.title + " থামান"
+                    contentDescription = "Stop " + task.title
                     setOnClickListener {
                         isEnabled = false
                         isClickable = false
@@ -1331,8 +1333,8 @@ internal class WorkingPanelView(
                             task.id.removePrefix("slice-"),
                         )
                         toast(
-                            if (stopped) "থামানো হচ্ছে…"
-                            else "এই কাজটি আর চলছে না।",
+                            if (stopped) "Stopping…"
+                            else "This task is no longer running.",
                         )
                     }
                 },
@@ -1443,7 +1445,7 @@ internal class WorkingPanelView(
                 // POST_NOTIFICATIONS does not exist before API 33:
                 // checkSelfPermission reports DENIED there even though
                 // no runtime grant is needed, which painted the row
-                // red ("দেওয়া হয়নি") next to its own "লাগে না" note.
+                // red ("Not granted") next to its own "not needed" note.
                 val granted = if (
                     permission == "android.permission.POST_NOTIFICATIONS" &&
                     Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
@@ -1466,10 +1468,10 @@ internal class WorkingPanelView(
                 val note = when {
                     permission == "android.permission.POST_NOTIFICATIONS" &&
                         granted && !notificationsEnabled ->
-                        "অনুমতি আছে, কিন্তু নোটিফিকেশন বন্ধ করা"
+                        "Permission granted, but notifications are turned off"
                     permission == "android.permission.POST_NOTIFICATIONS" &&
                         Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ->
-                        "এই ফোনে আলাদা অনুমতি লাগে না"
+                        "No separate permission is needed on this phone"
                     else -> null
                 }
                 PermissionRow(permission, granted, runtime, note)
@@ -1486,18 +1488,18 @@ internal class WorkingPanelView(
         contentColumn.addView(
             infoCard(
                 icon = "🛡",
-                title = "${WorkingPanelData.bnNumber(grantedCount)}/" +
-                    "${WorkingPanelData.bnNumber(rows.size)}টি অনুমতি দেওয়া আছে",
-                body = "যেসব অনুমতি আপনি নিজে দেন বা বন্ধ করতে পারেন, সেগুলো " +
-                    "আগে দেখানো হয়েছে। যেকোনো সারিতে ট্যাপ করলে অ্যাপ সেটিংস খুলবে।",
+                title = WorkingPanelData.bnNumber(grantedCount) +
+                    " of " + countLabel(rows.size, "permission") + " granted",
+                body = "Permissions you can grant or turn off yourself " +
+                    "are shown first. Tap any row to open app settings.",
             ),
         )
         if (rows.isEmpty()) {
             contentColumn.addView(
                 emptyState(
                     icon = "🛡",
-                    title = "কোনো অনুমতির তথ্য পাওয়া যায়নি",
-                    body = "অ্যাপের অনুমতির তালিকা পড়া যায়নি।",
+                    title = "No permission information found",
+                    body = "The app's permission list could not be read.",
                 ),
             )
             return
@@ -1541,9 +1543,9 @@ internal class WorkingPanelView(
             view.addView(
                 chip(
                     text = when {
-                        row.granted && row.runtime -> "দেওয়া আছে"
-                        row.granted -> "ইনস্টলেই দেওয়া"
-                        else -> "দেওয়া হয়নি"
+                        row.granted && row.runtime -> "Granted"
+                        row.granted -> "Granted at install"
+                        else -> "Not granted"
                     },
                     textColorRes = if (row.granted) R.color.success else R.color.error,
                 ),
@@ -1551,13 +1553,14 @@ internal class WorkingPanelView(
             view.isClickable = true
             view.isFocusable = true
             view.contentDescription =
-                "${label.titleBn}: ${if (row.granted) "দেওয়া আছে" else "দেওয়া হয়নি"}। " +
-                    "সেটিংস খুলতে ট্যাপ করুন"
+                "${label.titleBn}: " +
+                    "${if (row.granted) "Granted" else "Not granted"}. " +
+                    "Tap to open settings"
             view.setOnClickListener { openAppSettings() }
             contentColumn.addView(view)
         }
         contentColumn.addView(
-            actionButton("অ্যাপ সেটিংস খুলুন", filled = false) { openAppSettings() },
+            actionButton("Open app settings", filled = false) { openAppSettings() },
         )
     }
 
@@ -1567,7 +1570,7 @@ internal class WorkingPanelView(
             Uri.fromParts("package", context.packageName, null),
         )
         runCatching { activity.startActivity(intent) }
-            .onFailure { toast("সেটিংস খোলা যায়নি") }
+            .onFailure { toast("Could not open settings") }
     }
 
     // --------------------------------------------------------------- Browser
@@ -1578,9 +1581,10 @@ internal class WorkingPanelView(
             contentColumn.addView(
                 emptyState(
                     icon = "🖥",
-                    title = "ব্রাউজার এখনো খোলা হয়নি",
-                    body = "ব্রাউজার ট্যাব খুললে এখানে দেখা যাবে কোন পেজ খোলা আছে, " +
-                        "কে চালাচ্ছে — আপনি নাকি সহকারী।",
+                    title = "Browser not opened yet",
+                    body = "When you open the browser tab, you will see " +
+                        "here which page is open and who is controlling " +
+                        "it — you or the assistant.",
                 ),
             )
         } else {
@@ -1606,75 +1610,76 @@ internal class WorkingPanelView(
                     // Pass-5 L6: cap page-controlled title/URL.
                     title = state.title?.takeIf { it.isNotBlank() }
                         ?.let { ActivityStep.capText(it, MAX_TITLE_CHARS) }
-                        ?: if (url != null) "পেজ খোলা আছে" else "কোনো পেজ খোলা নেই",
+                        ?: if (url != null) "Page open" else "No page open",
                     body = url?.let {
                         ActivityStep.capText(it, MAX_SUBTITLE_CHARS)
-                    } ?: "এখনো কোনো ওয়েবসাইট খোলা হয়নি।",
+                    } ?: "No website has been opened yet.",
                 ),
             )
             contentColumn.addView(
                 infoRow(
-                    "কে চালাচ্ছে",
+                    "Who is controlling",
                     if (state.paused) {
-                        "আপনি — সহকারীর ব্রাউজার কাজ থামানো আছে"
+                        "You — the assistant's browser actions are paused"
                     } else {
-                        "সহকারী চালাতে পারবে"
+                        "The assistant can control it"
                     },
                 ),
             )
             contentColumn.addView(
                 infoRow(
-                    "পিছনে / সামনে",
-                    "${if (state.canGoBack) "পিছনে যাওয়া যাবে" else "পিছনে যাওয়া যাবে না"} • " +
-                        if (state.canGoForward) "সামনে যাওয়া যাবে" else "সামনে যাওয়া যাবে না",
+                    "Back / forward",
+                    "${if (state.canGoBack) "Can go back" else "Cannot go back"} • " +
+                        if (state.canGoForward) "Can go forward" else "Cannot go forward",
                 ),
             )
             contentColumn.addView(
                 infoRow(
-                    "ব্রাউজার অ্যাকশন",
-                    "ব্যবহৃত " +
+                    "Browser actions",
+                    "Used " +
                         WorkingPanelData.bnNumber(state.actionsUsed.coerceAtLeast(0)) +
-                        "টি, বাকি " +
+                        ", " +
                         WorkingPanelData.bnNumber(
                             state.actionsRemaining.coerceAtLeast(0),
-                        ) + "টি",
+                        ) + " remaining",
                 ),
             )
         }
 
         val cookies = cookieStatus
-        contentColumn.addView(sectionHeader("সেভ করা লগইন (কুকি)"))
+        contentColumn.addView(sectionHeader("Saved logins (cookies)"))
         when {
             !dataLoaded -> contentColumn.addView(
-                infoRow("অবস্থা", "লোড হচ্ছে…"),
+                infoRow("Status", "Loading…"),
             )
             cookies == null || cookies.count == 0 -> contentColumn.addView(
                 infoRow(
-                    "অবস্থা",
-                    "কোনো লগইন সেভ করা নেই — ব্রাউজার ট্যাব থেকে কুকি ইমপোর্ট করা যাবে",
+                    "Status",
+                    "No logins saved — cookies can be imported from " +
+                        "the browser tab",
                 ),
             )
             else -> {
                 contentColumn.addView(
                     infoRow(
-                        "সেভ করা কুকি",
-                        "${WorkingPanelData.bnNumber(cookies.count)}টি, " +
-                            "${WorkingPanelData.bnNumber(cookies.domains.size)}টি সাইটের",
+                        "Saved cookies",
+                        countLabel(cookies.count, "cookie") + ", from " +
+                            countLabel(cookies.domains.size, "site"),
                     ),
                 )
                 if (cookies.domains.isNotEmpty()) {
                     contentColumn.addView(
                         infoRow(
-                            "সাইটগুলো",
+                            "Sites",
                             ActivityStep.capText(
                                 cookies.domains.take(MAX_COOKIE_DOMAINS)
                                     .joinToString(", "),
                                 MAX_SUBTITLE_CHARS,
                             ) +
                                 if (cookies.domains.size > MAX_COOKIE_DOMAINS) {
-                                    " …আরো " + WorkingPanelData.bnNumber(
+                                    " …and " + WorkingPanelData.bnNumber(
                                         cookies.domains.size - MAX_COOKIE_DOMAINS,
-                                    ) + "টি"
+                                    ) + " more"
                                 } else {
                                     ""
                                 },
@@ -1686,24 +1691,24 @@ internal class WorkingPanelView(
                     val expiryMs = expirySec * 1_000L
                     contentColumn.addView(
                         infoRow(
-                            "সবচেয়ে আগে মেয়াদ শেষ",
+                            "Earliest expiry",
                             if (expiryMs > nowMs) {
                                 WorkingPanelData.formatDateBn(expiryMs, nowMs)
                             } else {
-                                "মেয়াদ শেষ হয়ে গেছে"
+                                "Already expired"
                             },
                         ),
                     )
                 }
                 contentColumn.addView(
-                    noteText("কুকির মান এখানে কখনো দেখানো হয় না — শুধু সংখ্যা আর সাইটের নাম।"),
+                    noteText("Cookie values are never shown here — only counts and site names."),
                 )
             }
         }
 
         hooks.onOpenBrowserTab?.let { open ->
             contentColumn.addView(
-                actionButton("ব্রাউজার ট্যাবে যান", filled = true) {
+                actionButton("Go to browser tab", filled = true) {
                     dismissSheet()
                     open()
                 },
@@ -1718,11 +1723,12 @@ internal class WorkingPanelView(
             contentColumn.addView(
                 emptyState(
                     icon = "○",
-                    title = if (dataLoaded) "এখনো কোনো চ্যাট নেই" else "লোড হচ্ছে…",
+                    title = if (dataLoaded) "No chats yet" else "Loading…",
                     body = if (dataLoaded) {
-                        "নতুন চ্যাট শুরু করলে আগের সব চ্যাট এখানে পাওয়া যাবে।"
+                        "When you start a new chat, all your previous " +
+                            "chats will be available here."
                     } else {
-                        "চ্যাটের ইতিহাস লোড হচ্ছে…"
+                        "Loading chat history…"
                     },
                 ),
             )
@@ -1741,8 +1747,7 @@ internal class WorkingPanelView(
             if (rows.isEmpty() || budget <= 0) continue
             contentColumn.addView(
                 sectionHeader(
-                    group.labelBn + " • " +
-                        WorkingPanelData.bnNumber(rows.size) + "টি চ্যাট",
+                    group.labelBn + " • " + countLabel(rows.size, "chat"),
                 ),
             )
             for (session in rows.take(budget)) {
@@ -1753,11 +1758,9 @@ internal class WorkingPanelView(
         if (sessions.size > MAX_HISTORY_ROWS) {
             contentColumn.addView(
                 noteText(
-                    "+আরো " +
-                        WorkingPanelData.bnNumber(
-                            sessions.size - MAX_HISTORY_ROWS,
-                        ) + "টি চ্যাট আছে — সবচেয়ে নতুনগুলো " +
-                        "দেখানো হচ্ছে।",
+                    "+ " + countLabel(
+                        sessions.size - MAX_HISTORY_ROWS, "more chat",
+                    ) + " — showing the newest ones.",
                 ),
             )
         }
@@ -1781,7 +1784,7 @@ internal class WorkingPanelView(
             TextView(context).apply {
                 text = session.title.takeIf { it.isNotBlank() }
                     ?.let { ActivityStep.capText(it, MAX_TITLE_CHARS) }
-                    ?: "নতুন চ্যাট"
+                    ?: "New chat"
                 textSize = 14f
                 setTextColor(
                     color(
@@ -1797,11 +1800,10 @@ internal class WorkingPanelView(
             append(modeLabelBn(session.mode))
             if (session.messageCount > 0) {
                 append(" • ")
-                append(WorkingPanelData.bnNumber(session.messageCount))
-                append("টি বার্তা")
+                append(countLabel(session.messageCount, "message"))
             }
-            if (session.isRunning) append(" • কাজ চলছে")
-            else if (session.id == currentId) append(" • এখন খোলা আছে")
+            if (session.isRunning) append(" • Task running")
+            else if (session.id == currentId) append(" • Open now")
             if (session.lastMessagePreview.isNotBlank()) {
                 append("\n")
                 // Pass-5 L6: preview is message-controlled text.
@@ -1838,7 +1840,7 @@ internal class WorkingPanelView(
         row.isFocusable = true
         row.contentDescription =
             ActivityStep.capText(
-                session.title.ifBlank { "নতুন চ্যাট" }, MAX_TITLE_CHARS,
+                session.title.ifBlank { "New chat" }, MAX_TITLE_CHARS,
             ) + ", " +
                 WorkingPanelData.relativeBn(session.updatedAtMs, nowMs)
         row.setOnClickListener {
@@ -1847,7 +1849,7 @@ internal class WorkingPanelView(
                 dismissSheet()
                 hook(session.id)
             } else {
-                toast("চ্যাট খোলার সুবিধা এখনো এই প্যানেলে যুক্ত হয়নি")
+                toast("Opening chats is not connected in this panel yet")
             }
         }
         return row
@@ -1861,10 +1863,10 @@ internal class WorkingPanelView(
     }
 
     private fun modeLabelBn(mode: AgentMode): String = when (mode) {
-        AgentMode.CODER -> "ওয়েব বিল্ডার"
-        AgentMode.GENERAL -> "সাধারণ সহকারী"
-        AgentMode.IMAGE -> "ছবি বানানো"
-        AgentMode.SEARCH -> "ওয়েব সার্চ"
+        AgentMode.CODER -> "Web builder"
+        AgentMode.GENERAL -> "General assistant"
+        AgentMode.IMAGE -> "Image creation"
+        AgentMode.SEARCH -> "Web search"
     }
 
     // -------------------------------------------------------------- Identity
@@ -1879,29 +1881,29 @@ internal class WorkingPanelView(
                 title = name,
                 body = if (hasCustom) {
                     val updated = AvatarStore.lastUpdatedAtMs(context)
-                    "নিজের বেছে নেওয়া ছবি ব্যবহার হচ্ছে" +
+                    "Using your chosen picture" +
                         if (updated > 0L) {
-                            " • বদলানো হয়েছে " + WorkingPanelData.relativeBn(
+                            " • Changed " + WorkingPanelData.relativeBn(
                                 updated, System.currentTimeMillis(),
                             )
                         } else {
                             ""
                         }
                 } else {
-                    "ডিফল্ট ছবি ব্যবহার হচ্ছে — নামের প্রথম অক্ষর দিয়ে তৈরি"
+                    "Using the default picture — made from the first letter of the name"
                 },
             ),
         )
         contentColumn.addView(
-            actionButton("অ্যাভাটার বদলান", filled = false) { onEditAvatar() },
+            actionButton("Change avatar", filled = false) { onEditAvatar() },
         )
         contentColumn.addView(
-            actionButton("সহকারীর নাম বদলান", filled = false) {
+            actionButton("Change assistant name", filled = false) {
                 showRenameDialog()
             },
         )
 
-        contentColumn.addView(sectionHeader("সাইন ইন"))
+        contentColumn.addView(sectionHeader("Sign-in"))
         val authState = runCatching { WorkingPanel.auth(context).state.value }
             .getOrNull()
         val prefs = Prefs.get(context)
@@ -1910,27 +1912,27 @@ internal class WorkingPanelView(
                 val user = authState.user
                 contentColumn.addView(
                     infoRow(
-                        "অবস্থা",
-                        "সাইন ইন করা আছে" +
+                        "Status",
+                        "Signed in" +
                             (user.displayName?.takeIf { it.isNotBlank() }
                                 ?.let { " — $it" } ?: ""),
                     ),
                 )
                 user.email?.takeIf { it.isNotBlank() }?.let { email ->
-                    contentColumn.addView(infoRow("ইমেইল", maskEmail(email)))
+                    contentColumn.addView(infoRow("Email", maskEmail(email)))
                 }
                 hooks.onSignOutClick?.let { signOut ->
                     contentColumn.addView(
-                        actionButton("সাইন আউট", filled = false) { signOut() },
+                        actionButton("Sign out", filled = false) { signOut() },
                     )
                 }
             }
             is AuthState.SignedOut -> {
-                contentColumn.addView(infoRow("অবস্থা", "সাইন ইন করা নেই"))
+                contentColumn.addView(infoRow("Status", "Not signed in"))
                 if (prefs.isSignedIn) {
                     contentColumn.addView(
                         infoRow(
-                            "সেভ করা অ্যাকাউন্ট",
+                            "Saved account",
                             prefs.accountDisplayName.ifBlank {
                                 maskEmail(prefs.accountEmail)
                             },
@@ -1940,13 +1942,15 @@ internal class WorkingPanelView(
                 val signIn = hooks.onSignInClick
                 if (signIn != null) {
                     contentColumn.addView(
-                        actionButton("সাইন ইন করুন", filled = true) { signIn() },
+                        actionButton("Sign in", filled = true) { signIn() },
                     )
                 } else {
                     contentColumn.addView(
                         noteText(
-                            "সাইন ইন এই প্যানেল থেকে এখনো যুক্ত হয়নি। সাইন ইন ছাড়াও " +
-                                "নিজের কী ও ফ্রি মডেল দিয়ে অ্যাপ চলবে।",
+                            "Sign-in is not connected from this panel " +
+                                "yet. The app will still work without " +
+                                "signing in, using your own keys and " +
+                                "free models.",
                         ),
                     )
                 }
@@ -1954,39 +1958,40 @@ internal class WorkingPanelView(
             is AuthState.NotConfigured -> {
                 contentColumn.addView(
                     infoRow(
-                        "অবস্থা",
-                        "এই বিল্ডে Google সাইন ইন সেটআপ করা নেই",
+                        "Status",
+                        "Google sign-in is not set up in this build",
                     ),
                 )
                 contentColumn.addView(
                     noteText(
-                        "সাইন ইন ছাড়াও অ্যাপ চলবে — নিজের কী ও ফ্রি মডেল ব্যবহার করা যাবে।",
+                        "The app will still work without signing in — " +
+                            "you can use your own keys and free models.",
                     ),
                 )
             }
             null -> contentColumn.addView(
-                infoRow("অবস্থা", "সাইন ইন অবস্থা পড়া যায়নি"),
+                infoRow("Status", "Could not read sign-in status"),
             )
         }
 
-        contentColumn.addView(sectionHeader("অ্যাপ"))
+        contentColumn.addView(sectionHeader("App"))
         val version = runCatching {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
         }.getOrNull()
         contentColumn.addView(
             infoRow(
-                "সংস্করণ",
-                version?.let { WorkingPanelData.bnDigits(it) } ?: "জানা নেই",
+                "Version",
+                version?.let { WorkingPanelData.bnDigits(it) } ?: "Unknown",
             ),
         )
         contentColumn.addView(
             infoRow(
-                "নোটিফিকেশন অনুমতি",
+                "Notification permission",
                 if (NotificationPermission.isGranted(context)) {
-                    "দেওয়া আছে"
+                    "Granted"
                 } else {
-                    "দেওয়া হয়নি"
+                    "Not granted"
                 },
             ),
         )
@@ -2181,6 +2186,11 @@ internal class WorkingPanelView(
     private fun dismissSheet() {
         onCloseRequest?.invoke()
     }
+
+    /** "1 task" / "3 tasks" with English digits. */
+    private fun countLabel(count: Int, singular: String): String =
+        WorkingPanelData.bnNumber(count) + " " +
+            if (count == 1) singular else singular + "s"
 
     private fun toast(message: String) {
         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()

@@ -41,7 +41,7 @@ interface LiveCallListener {
     /** User said কল শেষ করো / end call: the service should hang up. */
     fun onEndCallRequested() {}
     fun onPhase(phase: LiveCallPhase) {}
-    /** Honest, user-facing Bengali problem message. */
+    /** Honest, user-facing problem message. */
     fun onError(messageBn: String) {}
     /**
      * Focus suspension started/ended (pass-5 M2): the service mirrors
@@ -228,7 +228,7 @@ class LiveCall(
                 // Fatal, not a zombie ERROR call holding the mic FGS
                 // forever (pass-2 H2): tell the user and hang up.
                 failFatally(
-                    "এই ফোনে ভয়েস চেনার সার্ভিস পাওয়া যাচ্ছে না — লিখে কথা বলুন।"
+                    "No voice recognition service is available on this phone — please type instead."
                 )
                 return@post
             }
@@ -295,18 +295,18 @@ class LiveCall(
                     routeHeldSinceMs = 0L
                     routeHoldWarned = false
                     listener.onError(
-                        "হেডসেট খোলা থাকায় আগের উত্তরটা আর বলা হলো না — " +
-                            "আনমিউট করে আবার বলুন।"
+                        "The previous reply was not spoken because the headset was removed — " +
+                            "unmute and say it again."
                     )
                     completeSpeech(dropHeld = true)
                     mainHandler.postDelayed(this, IDLE_CHECK_MS)
                 }
                 routeAction == VoiceCommands.RouteHoldAction.WARN -> {
                     routeHoldWarned = true
-                    val msg = "হেডসেট খোলা আছে — আনমিউট না করলে " +
-                        "উত্তরটা একটু পর বাদ যাবে।"
+                    val msg = "The headset is removed — unless you unmute, " +
+                        "the reply will be dropped shortly."
                     listener.onError(msg)
-                    listener.onCallStatus("লাইভ কল মিউট", msg)
+                    listener.onCallStatus("Live call muted", msg)
                     mainHandler.postDelayed(this, IDLE_CHECK_MS)
                 }
                 focusSuspended &&
@@ -316,7 +316,7 @@ class LiveCall(
                     // focus never came back, end honestly instead of
                     // holding mic FGS + wake lock deaf for hours.
                     failFatally(
-                        "অন্য কলের জন্য অনেকক্ষণ থেমে থাকায় লাইভ কল শেষ করা হলো।"
+                        "The live call was ended because it was paused too long for another call."
                     )
                 }
                 focusSuspended &&
@@ -326,24 +326,24 @@ class LiveCall(
                     // or a tap (service re-requests focus), resumes.
                     if (!focusTimeoutNotified) {
                         focusTimeoutNotified = true
-                        val msg = "অন্য কলের জন্য লাইভ কল থেমে আছে — " +
-                            "ওই কল শেষ হলে আবার চলবে, অথবা ট্যাপ করে আবার শুরু করুন।"
+                        val msg = "Live call paused for another call — " +
+                            "it will resume when that call ends, or tap to restart."
                         listener.onError(msg)
-                        listener.onCallStatus("লাইভ কল থেমে আছে", msg)
+                        listener.onCallStatus("Live call paused", msg)
                     }
                     mainHandler.postDelayed(this, IDLE_CHECK_MS)
                 }
                 !bridgeBusy && !focusSuspended &&
                     now - lastActivityMs > idleTimeout ->
                     failFatally(
-                        "অনেকক্ষণ কোনো কথা শোনা যায়নি — লাইভ কল শেষ করা হলো।"
+                        "No speech was heard for a long time — the live call was ended."
                     )
                 !bridgeBusy && !focusSuspended && !idleWarned &&
                     now - lastActivityMs > idleTimeout - IDLE_WARN_BEFORE_MS -> {
                     // Pass-4 L11: warn before the idle end, not after.
                     idleWarned = true
                     listener.onError(
-                        "কিছু শোনা যাচ্ছে না — একটু পর লাইভ কল শেষ হয়ে যাবে। বলুন, অথবা ট্যাপ করুন।"
+                        "Nothing is being heard — the live call will end shortly. Speak, or tap."
                     )
                     mainHandler.postDelayed(this, IDLE_CHECK_MS)
                 }
@@ -403,7 +403,7 @@ class LiveCall(
                     return@launch
                 }
                 this@LiveCall.transport = null
-                listener.onError("লাইভ সংযোগ হয়নি — ট্যাপ করে বলুন মোডে কথা চলবে।")
+                listener.onError("Live connection failed — the conversation will continue in tap-to-talk mode.")
                 callActive = false
                 start()
             }
@@ -433,7 +433,7 @@ class LiveCall(
             touchActivity()
             idleWarned = false
             if (muted) {
-                listener.onError("মিউট আছে — আগে আনমিউট করুন।")
+                listener.onError("Muted — unmute first.")
                 acted = false
                 return@post
             }
@@ -507,8 +507,8 @@ class LiveCall(
                 val held = currentSpeech
                 if (routeStale && held != null && speechWaiter != null) {
                     listener.onError(
-                        "অনেকক্ষণ মিউট থাকায় আগের উত্তরটা আর বলা হলো না — " +
-                            "আবার বলুন।"
+                        "The previous reply was not spoken because you were muted for a long time — " +
+                            "please say it again."
                     )
                     completeSpeech(dropHeld = true)
                 } else if (held != null && speechWaiter != null &&
@@ -555,11 +555,11 @@ class LiveCall(
                 // Pass-5 M2: panel line at suspension START (not only
                 // the 5-min notice), notification status, and the
                 // UiState flag via the service.
-                val msg = "অন্য কলের জন্য লাইভ কল থেমে আছে — " +
-                    "ওই কল শেষ হলে আবার চলবে, অথবা ট্যাপ করে আবার শুরু করুন।"
+                val msg = "Live call paused for another call — " +
+                    "it will resume when that call ends, or tap to restart."
                 listener.onFocusSuspendedChanged(true)
                 listener.onError(msg)
-                listener.onCallStatus("লাইভ কল থেমে আছে", msg)
+                listener.onCallStatus("Live call paused", msg)
             }
             restartSeq++
             recognizer?.cancel()
@@ -649,13 +649,13 @@ class LiveCall(
                 setPhase(LiveCallPhase.IDLE)
             }
             val msg = if (routeHeld) {
-                "হেডসেট খুলে গেছে — শব্দ বন্ধ ও মিউট করা হলো। " +
-                    "আনমিউট করলে উত্তরটা আবার বলব।"
+                "Headset removed — sound stopped and muted. " +
+                    "Unmute and I will repeat the reply."
             } else {
-                "হেডসেট খুলে গেছে — মিউট করা হলো।"
+                "Headset removed — muted."
             }
             listener.onError(msg)
-            listener.onCallStatus("লাইভ কল মিউট", msg)
+            listener.onCallStatus("Live call muted", msg)
         }
     }
 
@@ -873,7 +873,7 @@ class LiveCall(
                     // Panel only, marked not-run (pass-4 L6): never a
                     // chat bubble for work that did not run.
                     listener.onTranscript(
-                        "কাজের সারি ভরা — এটি চালু হয়নি, আবার বলুন: $text",
+                        "Work queue is full — this did not run; say it again: $text",
                         isFinal = true,
                     )
                 }
@@ -1010,7 +1010,7 @@ class LiveCall(
     }
 
     private fun onTtsInitFailed() {
-        listener.onError("ভয়েসে উত্তর বলা যাচ্ছে না — উত্তর লেখা আকারে দেখুন।")
+        listener.onError("The reply cannot be spoken — read it as text instead.")
         // Do not stick in SPEAKING with a queued reply that can never
         // play, and drop the dead engine so the next ensureTts()
         // retries instead of reusing it forever. Completing the waiter
@@ -1101,7 +1101,7 @@ class LiveCall(
             tts?.shutdown()
             tts = null
             ttsReady = false
-            listener.onError("ভয়েসে উত্তর বলা যাচ্ছে না — উত্তর লেখা আকারে দেখুন।")
+            listener.onError("The reply cannot be spoken — read it as text instead.")
             completeSpeech(dropHeld = true)
         }
     }
@@ -1174,7 +1174,7 @@ class LiveCall(
         // must not re-speak it.
         if (lastQueuedId != null) speechInterrupted = false
         if (lastQueuedId == null) {
-            listener.onError("ভয়েসে উত্তর বলা যাচ্ছে না — উত্তর লেখা আকারে দেখুন।")
+            listener.onError("The reply cannot be spoken — read it as text instead.")
             completeSpeech(dropHeld = true)
         }
         // Keep the command channel open while speaking (থামো barges in);
@@ -1200,10 +1200,10 @@ class LiveCall(
         if (ttsErrorReported.add(language)) {
             listener.onError(
                 if (language == VoiceLanguage.BENGALI) {
-                    "বাংলা ভয়েস এই ফোনে নেই — উত্তর লেখা আকারে দেখুন, " +
-                        "অথবা সেটিংস থেকে বাংলা TTS ডাউনলোড করুন।"
+                    "No Bengali voice on this phone — read the reply as text, " +
+                        "or download a Bengali TTS voice in Settings."
                 } else {
-                    "ইংরেজি ভয়েস এই ফোনে নেই — উত্তর লেখা আকারে দেখুন।"
+                    "No English voice on this phone — read the reply as text instead."
                 }
             )
         }
@@ -1223,7 +1223,7 @@ class LiveCall(
         // was deliberately dropped (stop/barge-in/timeout already told).
         if (!dropHeld && failedChunks > 0 && callActive && !released) {
             listener.onError(
-                "উত্তরের একটা অংশ বলা যায়নি — পুরোটা চ্যাটে আছে।"
+                "Part of the reply could not be spoken — the full reply is in the chat."
             )
         }
         failedChunks = 0
@@ -1276,7 +1276,7 @@ class LiveCall(
             // not stop/repeat/end the call. Surfaced marked not-run;
             // the same words after speech ends work normally.
             listener.onTranscript(
-                "শোনা গেছে কিন্তু চালু হয়নি (নিজের কথার প্রতিধ্বনি মনে হয়েছে): $text",
+                "Heard but not run (sounded like an echo of my own voice): $text",
                 isFinal = true,
             )
             ensureListeningDelayed()
@@ -1303,7 +1303,7 @@ class LiveCall(
             // request sharing words with the summary was silently lost
             // and the user could not tell it never ran.
             listener.onTranscript(
-                "শোনা গেছে কিন্তু চালু হয়নি (নিজের কথার প্রতিধ্বনি মনে হয়েছে): $text",
+                "Heard but not run (sounded like an echo of my own voice): $text",
                 isFinal = true,
             )
             ensureListeningDelayed()
@@ -1318,7 +1318,7 @@ class LiveCall(
             // bridge listener (pass-4 L6); no second panel line.
             VoiceSubmitResult.QUEUE_FULL -> Unit
             VoiceSubmitResult.IGNORED_DUPLICATE -> listener.onTranscript(
-                "একই কথা দুবার শোনা গেছে — একবারই চালু হয়েছে।",
+                "The same thing was heard twice — it ran only once.",
                 isFinal = true,
             )
             else -> Unit
@@ -1381,7 +1381,7 @@ class LiveCall(
                 if (bridgeBusy) {
                     ensureListeningDelayed(errorBackoffMs())
                 } else {
-                    failFatally("কথা বলতে মাইক্রোফোনের অনুমতি লাগবে।")
+                    failFatally("Microphone permission is needed to talk.")
                 }
             }
             SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
@@ -1393,7 +1393,7 @@ class LiveCall(
                     ensureListeningDelayed(errorBackoffMs())
                 } else {
                     failFatally(
-                        "এই ফোনে বাংলা ভয়েস চেনা যাচ্ছে না — লিখে কথা বলুন।"
+                        "Bengali voice recognition is not available on this phone — please type instead."
                     )
                 }
             }
@@ -1411,7 +1411,7 @@ class LiveCall(
                         // tap; the idle watchdog ends a forgotten call.
                         restartSeq++
                         setPhase(LiveCallPhase.IDLE)
-                        listener.onError("শুনতে পাচ্ছি না — ট্যাপ করে আবার বলুন।")
+                        listener.onError("I cannot hear you — tap and speak again.")
                     }
                     else -> ensureListeningDelayed()
                 }
@@ -1428,7 +1428,7 @@ class LiveCall(
                 bumpConsecutiveErrors()
                 if (!bridgeBusy && consecutiveErrors > MAX_NETWORK_ERRORS) {
                     failFatally(
-                        "ইন্টারনেট সংযোগে সমস্যা — ভয়েস চেনা যাচ্ছে না, কল শেষ করা হলো।"
+                        "Internet connection problem — voice cannot be recognized, so the call was ended."
                     )
                 } else {
                     ensureListeningDelayed(errorBackoffMs())
@@ -1441,7 +1441,7 @@ class LiveCall(
                 bumpConsecutiveErrors()
                 if (!bridgeBusy && consecutiveErrors > MAX_CONSECUTIVE_ERRORS) {
                     failFatally(
-                        "ভয়েসে সমস্যা হচ্ছে — কল শেষ করা হলো, আবার চেষ্টা করুন।"
+                        "Voice problem — the call was ended; please try again."
                     )
                 } else {
                     ensureListeningDelayed(errorBackoffMs())

@@ -37,8 +37,8 @@ import org.json.JSONObject
 data class AgentJob(
     val jobId: String,
     val chatId: String? = null,
-    /** Short Bengali label for the progress notification, e.g. the task title. */
-    val label: String = "কাজ চলছে…",
+    /** Short label for the progress notification, e.g. the task title. */
+    val label: String = "Working…",
     /**
      * P5-BG-03: per-send id binding this job to its [PendingTurnStore]
      * entry. Carried in the checkpoint/queue so a resume can verify it
@@ -293,7 +293,7 @@ object AgentCheckpoint {
         val checkpoint = Checkpoint(
             jobId = jobId,
             chatId = prefs.getString("chatId", null),
-            label = prefs.getString("label", "কাজ চলছে…") ?: "কাজ চলছে…",
+            label = prefs.getString("label", "Working…") ?: "Working…",
             state = prefs.getString("state", STATE_INTERRUPTED) ?: STATE_INTERRUPTED,
             updatedAtMs = prefs.getLong("updatedAtMs", 0L),
             sendId = prefs.getString("sendId", null)?.takeIf { it.isNotBlank() }
@@ -526,8 +526,8 @@ object AgentCheckpoint {
                         chatId = obj.optString("chatId").takeIf {
                             it.isNotBlank() && it != "null"
                         },
-                        label = obj.optString("label", "কাজ চলছে…")
-                            .takeIf { it.isNotBlank() } ?: "কাজ চলছে…",
+                        label = obj.optString("label", "Working…")
+                            .takeIf { it.isNotBlank() } ?: "Working…",
                         sendId = obj.optString("sendId").takeIf {
                             it.isNotBlank() && it != "null"
                         }
@@ -1263,8 +1263,8 @@ class AgentWorkService : Service() {
                 this, Notifications.ID_QUEUE_FULL,
                 Notifications.agentDoneNotification(
                     this, evicted.job.jobId, evicted.job.chatId,
-                    "অনেক কাজ জমে আছে",
-                    "সবচেয়ে পুরোনো অপেক্ষমাণ কাজটি বাদ দেওয়া হয়েছে — দরকার হলে আবার পাঠান।",
+                    "Too many queued tasks",
+                    "The oldest waiting task was dropped — send it again if needed.",
                     onlyAlertOnce = true
                 )
             )
@@ -1558,8 +1558,8 @@ class AgentWorkService : Service() {
                     this, Notifications.ID_QUEUE_FULL,
                     Notifications.agentDoneNotification(
                         this, job.jobId, job.chatId,
-                        "অনেক কাজ জমে আছে",
-                        "এই কাজটি নেওয়া যায়নি — চলমান কাজ শেষ হলে আবার পাঠান।",
+                        "Too many queued tasks",
+                        "This task could not be accepted — send it again when the running task finishes.",
                         onlyAlertOnce = true
                     )
                 )
@@ -1786,7 +1786,7 @@ class AgentWorkService : Service() {
         val launched = scope.launch(start = CoroutineStart.LAZY) {
             val outcome = if (runner == null) {
                 AgentTurnOutcome.Failed(
-                    "সহকারী এখনো তৈরি হয়নি — অ্যাপ খুলে আবার চেষ্টা করুন।"
+                    "The assistant is not ready yet — open the app and try again."
                 )
             } else {
                 try {
@@ -1975,7 +1975,12 @@ class AgentWorkService : Service() {
                     this, next, AgentCheckpoint.STATE_RUNNING, remaining
                 )
                 Notifications.notifySafe(
-                    this, Notifications.doneId(job.jobId), outcomeNotification
+                    this, Notifications.doneId(job.jobId), outcomeNotification,
+                    // Done/failed only: a needs-input prompt must
+                    // alert even while that chat is on screen.
+                    suppressIfForegroundChatId =
+                        if (outcome is AgentTurnOutcome.NeedsInput) null
+                        else job.chatId,
                 )
                 runTurn(next, checkpointSaved = true)
                 refillDeferredPromptsLocked(excludeJobId = job.jobId)
@@ -2014,7 +2019,12 @@ class AgentWorkService : Service() {
         }
         // Tail state is persisted; now the outcome alert (P5-BG-12).
         Notifications.notifySafe(
-            this, Notifications.doneId(job.jobId), outcomeNotification
+            this, Notifications.doneId(job.jobId), outcomeNotification,
+            // Done/failed only: a needs-input prompt must alert
+            // even while that chat is on screen.
+            suppressIfForegroundChatId =
+                if (outcome is AgentTurnOutcome.NeedsInput) null
+                else job.chatId,
         )
         // P5-BG-09: refill the prompt cap for remaining deferred jobs.
         refillDeferredPromptsLocked(excludeJobId = job.jobId)
@@ -2461,7 +2471,7 @@ class AgentWorkService : Service() {
         return AgentJob(
             jobId = jobId,
             chatId = intent.getStringExtra(EXTRA_CHAT_ID),
-            label = intent.getStringExtra(EXTRA_LABEL) ?: "কাজ চলছে…",
+            label = intent.getStringExtra(EXTRA_LABEL) ?: "Working…",
             // P5-BG-03: bind the job to its pending-turn send.
             sendId = intent.getStringExtra(EXTRA_SEND_ID)
                 ?.takeIf { it.isNotBlank() }

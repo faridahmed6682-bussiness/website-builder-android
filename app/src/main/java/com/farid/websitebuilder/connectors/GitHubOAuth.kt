@@ -77,7 +77,7 @@ class GitHubDeviceCode internal constructor(
 
     /** Bengali instruction line for the connect dialog. Contains no secret. */
     val instructionBn: String
-        get() = "ব্রাউজারে $verificationUri খুলে এই কোডটি বসান: $userCode"
+        get() = "Open $verificationUri in your browser and enter this code: $userCode"
 
     override fun toString(): String =
         "GitHubDeviceCode(userCode=$userCode, verificationUri=$verificationUri, " +
@@ -201,8 +201,8 @@ class GitHubOAuth(
             }
             throw GitHubOAuthException(
                 "no_client_id",
-                "GitHub OAuth Client ID সেট করা নেই। সেটিংসে Client ID বসান, " +
-                    "অথবা Personal Access Token দিয়ে যুক্ত হোন।",
+                "GitHub OAuth Client ID is not set. Enter a Client ID in Settings, " +
+                    "or connect with a Personal Access Token.",
             )
         }
         // Starting a flow supersedes any earlier in-flight one (M2), and
@@ -232,7 +232,7 @@ class GitHubOAuth(
         ) {
             throw fail(
                 "bad_response",
-                "GitHub থেকে কোড পাওয়া যায়নি। আবার চেষ্টা করুন।",
+                "Could not get a code from GitHub. Please try again.",
                 generation,
             )
         }
@@ -274,7 +274,7 @@ class GitHubOAuth(
         // Poll with the client id that issued the code, not whatever is
         // configured now (M2).
         val clientId = device.clientId.ifBlank { clientId() }
-            ?: throw GitHubOAuthException("no_client_id", "GitHub OAuth Client ID সেট করা নেই।")
+            ?: throw GitHubOAuthException("no_client_id", "GitHub OAuth Client ID is not set.")
         var intervalSec = device.intervalSec.coerceIn(1L, 60L)
         try {
             while (true) {
@@ -285,7 +285,7 @@ class GitHubOAuth(
                 if (remainingMs <= 0) {
                     throw fail(
                         "expired_token",
-                        "কোডটির মেয়াদ শেষ হয়ে গেছে। নতুন কোড নিয়ে আবার চেষ্টা করুন।",
+                        "The code has expired. Get a new code and try again.",
                         device.generation,
                     )
                 }
@@ -295,7 +295,7 @@ class GitHubOAuth(
                 if (System.currentTimeMillis() >= device.expiresAtMs) {
                     throw fail(
                         "expired_token",
-                        "কোডটির মেয়াদ শেষ হয়ে গেছে। নতুন কোড নিয়ে আবার চেষ্টা করুন।",
+                        "The code has expired. Get a new code and try again.",
                         device.generation,
                     )
                 }
@@ -333,7 +333,7 @@ class GitHubOAuth(
                     ) {
                         throw fail(
                             "bad_response",
-                            "GitHub অপ্রত্যাশিত টোকেন দিয়েছে। আবার চেষ্টা করুন।",
+                            "GitHub returned an unexpected token. Please try again.",
                             device.generation,
                         )
                     }
@@ -378,17 +378,17 @@ class GitHubOAuth(
                     }
                     "expired_token" -> throw fail(
                         error,
-                        "কোডটির মেয়াদ শেষ হয়ে গেছে। নতুন কোড নিয়ে আবার চেষ্টা করুন।",
+                        "The code has expired. Get a new code and try again.",
                         device.generation,
                     )
                     "access_denied" -> throw fail(
                         error,
-                        "GitHub-এ অনুমতি দেওয়া হয়নি, তাই যুক্ত হওয়া যায়নি।",
+                        "Permission was not granted on GitHub, so connecting failed.",
                         device.generation,
                     )
                     else -> throw fail(
                         error ?: "bad_response",
-                        "GitHub যুক্ত হতে পারেনি। আবার চেষ্টা করুন।" +
+                        "Could not connect to GitHub. Please try again." +
                             errorDescriptionSuffix(json.str("error_description")),
                         device.generation,
                     )
@@ -432,7 +432,7 @@ class GitHubOAuth(
         if (token.isBlank()) {
             throw fail(
                 "empty_token",
-                "টোকেন খালি — GitHub থেকে বানানো টোকেনটি বসান।",
+                "Token is empty — paste the token created on GitHub.",
                 generation,
             )
         }
@@ -443,8 +443,8 @@ class GitHubOAuth(
         if (!isValidGitHubCredentialFormat(token)) {
             throw fail(
                 "pat_malformed",
-                "টোকেনটির আকার ঠিক মনে হচ্ছে না — GitHub থেকে হুবহু কপি করে বসান, " +
-                    "মাঝখানে ফাঁক বা অন্য অক্ষর থাকলে চলবে না।",
+                "The token format does not look right — copy it exactly from GitHub, " +
+                    "with no spaces or other characters in between.",
                 generation,
             )
         }
@@ -456,16 +456,16 @@ class GitHubOAuth(
             throw fail(
                 if (e.isAuthError) "pat_invalid" else "pat_check_failed",
                 if (e.isAuthError) {
-                    "টোকেনটি GitHub গ্রহণ করেনি। টোকেন ঠিক আছে কিনা ও মেয়াদ শেষ হয়েছে কিনা দেখুন।"
+                    "GitHub did not accept the token. Check that the token is correct and has not expired."
                 } else {
-                    "টোকেন যাচাই করা যায়নি (ইন্টারনেট বা GitHub-এর সমস্যা হতে পারে)। আবার চেষ্টা করুন।"
+                    "The token could not be verified (it may be an internet or GitHub problem). Please try again."
                 },
                 generation,
             )
         } catch (e: IOException) {
             throw fail(
                 "network",
-                "ইন্টারনেট সংযোগ পাওয়া যাচ্ছে না। সংযোগ ঠিক করে আবার চেষ্টা করুন।",
+                "No internet connection. Fix the connection and try again.",
                 generation,
             )
         } catch (e: IllegalArgumentException) {
@@ -473,7 +473,7 @@ class GitHubOAuth(
             // validation errors embed the credential itself.
             throw fail(
                 "pat_malformed",
-                "টোকেনটির আকার ঠিক মনে হচ্ছে না — GitHub থেকে হুবহু কপি করে বসান।",
+                "The token format does not look right — copy it exactly from GitHub.",
                 generation,
             )
         }
@@ -540,13 +540,13 @@ class GitHubOAuth(
         val snapshotGeneration = store.generation(Connectors.GITHUB.id)
         val clientId = clientId() ?: throw fail(
             "no_client_id",
-            "GitHub OAuth Client ID সেট করা নেই। আবার যুক্ত হোন।",
+            "GitHub OAuth Client ID is not set. Please reconnect.",
             generation,
         )
         val refreshToken = store.refreshTokenFor(Connectors.GITHUB.id)
             ?: throw fail(
                 "no_refresh_token",
-                "GitHub সংযোগের মেয়াদ শেষ। আবার যুক্ত হোন।",
+                "The GitHub connection expired. Please reconnect.",
                 generation,
             )
         val json = postForm(
@@ -583,13 +583,13 @@ class GitHubOAuth(
                 }
                 throw fail(
                     error,
-                    "GitHub সংযোগের মেয়াদ শেষ হয়ে গেছে। আবার যুক্ত হোন।",
+                    "The GitHub connection has expired. Please reconnect.",
                     generation,
                 )
             }
             throw fail(
                 error,
-                "GitHub সংযোগ নবায়ন করা যায়নি। আবার যুক্ত হোন।" +
+                "The GitHub connection could not be renewed. Please reconnect." +
                     errorDescriptionSuffix(json.str("error_description")),
                 generation,
             )
@@ -597,13 +597,13 @@ class GitHubOAuth(
         val accessToken = json.str("access_token")?.takeIf { it.isNotBlank() }
             ?: throw fail(
                 "bad_response",
-                "GitHub সংযোগ নবায়ন করা যায়নি। আবার যুক্ত হোন।",
+                "The GitHub connection could not be renewed. Please reconnect.",
                 generation,
             )
         if (!isValidGitHubCredentialFormat(accessToken)) {
             throw fail(
                 "bad_response",
-                "GitHub অপ্রত্যাশিত টোকেন দিয়েছে। আবার যুক্ত হোন।",
+                "GitHub returned an unexpected token. Please reconnect.",
                 generation,
             )
         }
@@ -615,7 +615,7 @@ class GitHubOAuth(
         ) {
             throw fail(
                 "bad_response",
-                "GitHub অপ্রত্যাশিত টোকেন দিয়েছে। আবার যুক্ত হোন।",
+                "GitHub returned an unexpected token. Please reconnect.",
                 generation,
             )
         }
@@ -665,13 +665,13 @@ class GitHubOAuth(
         if (!before.connected) {
             throw fail(
                 "not_connected",
-                "GitHub যুক্ত নেই — আগে যুক্ত করুন।",
+                "GitHub is not connected — connect it first.",
             )
         }
         if (before.expiredButRefreshable) refreshAccessToken()
         val generation = store.generation(Connectors.GITHUB.id)
         val token = store.tokenFor(Connectors.GITHUB.id)
-            ?: throw fail("not_connected", "GitHub যুক্ত নেই — আগে যুক্ত করুন।")
+            ?: throw fail("not_connected", "GitHub is not connected — connect it first.")
         val user = try {
             GitHubClient(tokenProvider = { token }, http = http).me()
         } catch (e: CancellationException) {
@@ -680,34 +680,34 @@ class GitHubOAuth(
             if (e.isAuthError) {
                 store.markUnverified(
                     Connectors.GITHUB.id,
-                    "টোকেনটি GitHub গ্রহণ করেনি — আবার যুক্ত করুন",
+                    "GitHub did not accept the token — please reconnect",
                     expectedGeneration = generation,
                 )
                 throw fail(
                     "token_rejected",
-                    "টোকেনটি GitHub গ্রহণ করেনি। আবার যুক্ত করুন।",
+                    "GitHub did not accept the token. Please reconnect.",
                 )
             }
             throw fail(
                 "verify_failed",
-                "যাচাই করা যায়নি (ইন্টারনেট বা GitHub-এর সমস্যা হতে পারে)। আবার চেষ্টা করুন।",
+                "Could not verify (it may be an internet or GitHub problem). Please try again.",
             )
         } catch (e: Exception) {
             throw fail(
                 "verify_failed",
-                "যাচাই করা যায়নি। আবার চেষ্টা করুন।",
+                "Could not verify. Please try again.",
             )
         }
         if (gitHubScopesAllowRepoWrite(user.oauthScopes) == false) {
             store.markUnverified(
                 Connectors.GITHUB.id,
-                "টোকেনে repo অনুমতি নেই — repo অনুমতিসহ আবার যুক্ত করুন",
+                "The token has no repo permission — reconnect with repo permission",
                 expectedGeneration = generation,
             )
             throw fail(
                 "insufficient_scope",
-                "এই টোকেনে রিপোজিটরিতে লেখার অনুমতি (repo scope) নেই। " +
-                    "repo অনুমতিসহ নতুন টোকেন বানিয়ে আবার যুক্ত করুন।",
+                "This token does not have permission to write to repositories (repo scope). " +
+                    "Create a new token with repo permission and reconnect.",
             )
         }
         val marked = store.markVerified(
@@ -740,7 +740,7 @@ class GitHubOAuth(
         if (!isValidGitHubCredentialFormat(accessToken)) {
             throw fail(
                 "bad_response",
-                "GitHub অপ্রত্যাশিত টোকেন দিয়েছে। আবার যুক্ত হওয়ার চেষ্টা করুন।",
+                "GitHub returned an unexpected token. Please try connecting again.",
                 generation,
             )
         }
@@ -755,7 +755,7 @@ class GitHubOAuth(
             if (e.isAuthError) {
                 throw fail(
                     "token_rejected",
-                    "GitHub টোকেনটি গ্রহণ করেনি। আবার যুক্ত হওয়ার চেষ্টা করুন।",
+                    "GitHub did not accept the token. Please try connecting again.",
                     generation,
                 )
             }
@@ -832,7 +832,7 @@ class GitHubOAuth(
     private fun superseded(): GitHubOAuthException =
         GitHubOAuthException(
             "superseded",
-            "যুক্ত হওয়ার চেষ্টাটি বাতিল করা হয়েছে।",
+            "The connection attempt was cancelled.",
         )
 
     /** Block a credential GitHub says has no repo write scope (M1). */
@@ -843,9 +843,9 @@ class GitHubOAuth(
         if (gitHubScopesAllowRepoWrite(scopes) == false) {
             throw fail(
                 "insufficient_scope",
-                "এই টোকেনে রিপোজিটরিতে লেখার অনুমতি (repo scope) নেই। " +
-                    "শুধু public_repo থাকলে প্রাইভেট রিপোতে কাজ হবে না; " +
-                    "repo অনুমতিসহ নতুন টোকেন বানিয়ে আবার চেষ্টা করুন।",
+                "This token does not have permission to write to repositories (repo scope). " +
+                    "With only public_repo, private repositories will not work; " +
+                    "create a new token with repo permission and try again.",
                 generation,
             )
         }
@@ -902,9 +902,9 @@ class GitHubOAuth(
         description: String? = null,
     ): String = when (error) {
         "incorrect_client_credentials", "unauthorized_client" ->
-            "Client ID ঠিক নেই, অথবা OAuth App-এ Device Flow চালু করা নেই। " +
-                "GitHub OAuth App সেটিংসে “Enable Device Flow” চালু করে আবার চেষ্টা করুন।"
-        else -> "GitHub থেকে কোড পাওয়া যায়নি। আবার চেষ্টা করুন।" +
+            "The Client ID is wrong, or Device Flow is not enabled on the OAuth App. " +
+                "Enable “Enable Device Flow” in the GitHub OAuth App settings and try again."
+        else -> "Could not get a code from GitHub. Please try again." +
             errorDescriptionSuffix(description)
     }
 
@@ -956,7 +956,7 @@ class GitHubOAuth(
                 } else {
                     throw GitHubOAuthException(
                         "http_${response.code}",
-                        "GitHub-এর সঙ্গে যোগাযোগ করা যায়নি (HTTP ${response.code})। আবার চেষ্টা করুন।",
+                        "Could not reach GitHub (HTTP ${response.code}). Please try again.",
                     )
                 }
             }
@@ -965,7 +965,7 @@ class GitHubOAuth(
                 (generation == null ||
                     connectGeneration.get() == generation)
             ) {
-                setFailedState(e.message ?: "GitHub যুক্ত হতে পারেনি।")
+                setFailedState(e.message ?: "Could not connect to GitHub.")
             }
             throw e
         } catch (e: IOException) {
@@ -974,7 +974,7 @@ class GitHubOAuth(
             }
             val wrapped = GitHubOAuthException(
                 "network",
-                "ইন্টারনেট সংযোগ পাওয়া যাচ্ছে না। সংযোগ ঠিক করে আবার চেষ্টা করুন।",
+                "No internet connection. Fix the connection and try again.",
             )
             if (reportFailure &&
                 (generation == null ||

@@ -108,6 +108,19 @@ class Prefs internal constructor(private val prefs: SharedPreferences) {
         get() = string(KEY_ASSISTANT_NAME)
         set(value) = putString(KEY_ASSISTANT_NAME, value)
 
+    /**
+     * User-set standing custom instruction (parity I): injected
+     * into every non-casual turn's system prompt by App ->
+     * AgentEngineConfig, subordinate to the base rules. Blank =
+     * none. Capped at write time so a paste cannot bloat every
+     * prompt; the engine caps/redacts again at compose time.
+     */
+    var customInstruction: String
+        get() = string(KEY_CUSTOM_INSTRUCTION)
+        set(value) = putString(
+            KEY_CUSTOM_INSTRUCTION, value.trim().take(2_000),
+        )
+
     // -- Session / UI state -------------------------------------------------
 
     var activeSessionId: String
@@ -141,6 +154,7 @@ class Prefs internal constructor(private val prefs: SharedPreferences) {
         private const val KEY_AGENT_MODE = "agent_mode"
         private const val KEY_FREE_LANES = "free_lanes_enabled"
         private const val KEY_ASSISTANT_NAME = "assistant_name"
+        private const val KEY_CUSTOM_INSTRUCTION = "custom_instruction"
         private const val KEY_ACTIVE_SESSION = "active_session_id"
         private const val KEY_UNSENT_DRAFT = "unsent_draft"
         private const val KEY_LAST_TAB = "last_tab"

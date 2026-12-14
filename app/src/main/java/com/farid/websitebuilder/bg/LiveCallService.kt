@@ -198,7 +198,7 @@ class LiveCallService : Service() {
                     // Pass-4 L10: thinking tap gets visible feedback
                     // instead of silently doing nothing.
                     _state.value.phase == LiveCallPhase.THINKING -> {
-                        callStatusText = "কাজ চলছে — শেষ হলে বলছি। থামাতে বলুন: থামো।"
+                        callStatusText = "Working — I will speak when it finishes. To stop, say: থামো"
                         Notifications.notifyForegroundSafe(
                             this, Notifications.ID_LIVE_CALL,
                             callNotification(),
@@ -493,7 +493,7 @@ class LiveCallService : Service() {
                     focusSuspended = _state.value.focusSuspended,
                     incomingIsSuspensionNotice =
                         text == FOCUS_SUSPENDED_TEXT ||
-                            text.startsWith("অন্য কলের জন্য লাইভ কল থেমে আছে"),
+                            text.startsWith("Live call paused for another call"),
                 )
             ) {
                 callStatusText = text.takeIf { it.isNotBlank() }
@@ -850,7 +850,7 @@ class LiveCallService : Service() {
         private const val WAKE_LOCK_TIMEOUT_MS = 60 * 60 * 1000L
         private const val FOCUS_RETRY_MS = 30_000L
         private const val FOCUS_SUSPENDED_TEXT =
-            "অন্য কলের জন্য লাইভ কল থেমে আছে — ওই কল শেষ হলে আবার চলবে।"
+            "Live call paused for another call — it will resume when that call ends."
         /** BG-10: generous call ceiling. */
         private const val CALL_WATCHDOG_MS = 6L * 60 * 60 * 1000
 

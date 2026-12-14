@@ -37,17 +37,17 @@ import com.farid.websitebuilder.agents.SliceStatus
  */
 
 enum class ActivityStepStatus(val labelBn: String) {
-    QUEUED("অপেক্ষায়"),
-    RUNNING("চলছে"),
-    DONE("শেষ"),
-    FAILED("ব্যর্থ"),
-    CANCELLED("বন্ধ করা হয়েছে"),
+    QUEUED("Queued"),
+    RUNNING("Running"),
+    DONE("Done"),
+    FAILED("Failed"),
+    CANCELLED("Cancelled"),
 }
 
 data class ActivityStep(
     val id: String,
     val title: String,
-    /** Bengali role/agent label, e.g. "কোডার" or "কোডার • S2". */
+    /** Role/agent label, e.g. "Coder" or "Coder • S2". */
     val agentLabel: String? = null,
     val status: ActivityStepStatus = ActivityStepStatus.QUEUED,
     /** Expandable detail: last action while running, summary when done. */
@@ -85,11 +85,10 @@ data class ActivityStep(
                 // never truncate the disclosure away.
                 if (state.trainsOnPrompts) TRAINS_LABEL_BN else null,
                 state.summary?.takeIf { it.isNotBlank() },
-                state.currentTool?.takeIf { it.isNotBlank() }?.let { "টুল: $it" },
+                state.currentTool?.takeIf { it.isNotBlank() }?.let { "Tool: $it" },
                 state.detail.takeIf { it.isNotBlank() },
                 if (state.filesTotal > 0) {
-                    "ফাইল: " + WorkingPanelData.bnNumber(state.filesDone) + "/" +
-                        WorkingPanelData.bnNumber(state.filesTotal)
+                    "Files: " + state.filesDone + "/" + state.filesTotal
                 } else {
                     null
                 },
@@ -103,7 +102,7 @@ data class ActivityStep(
 
         /** Trains-on-prompts disclosure (pass-5 M3), shared wording. */
         const val TRAINS_LABEL_BN =
-            "⚠ প্রম্পটে প্রশিক্ষণ নিতে পারে এমন লেন"
+            "⚠ Lane may train on prompts"
 
         /**
          * Cap without splitting a grapheme cluster at the cut
@@ -130,7 +129,7 @@ data class ActivityStep(
 }
 
 /**
- * Header ("কাজের অগ্রগতি" + "x/y শেষ" + progress bar) over the checklist.
+ * Header ("Work progress" + "x/y done" + progress bar) over the checklist.
  * Safe to embed inside a scrolling chat column: the inner list is
  * capped at 360dp and scrolls on its own past that (nested
  * scrolling), so a 50-agent feed never binds every row at once.
@@ -164,7 +163,7 @@ class ActivityFeedView @JvmOverloads constructor(
             gravity = android.view.Gravity.CENTER_VERTICAL
         }
         titleView = TextView(context).apply {
-            text = "কাজের অগ্রগতি"
+            text = "Work progress"
             textSize = 14f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(color(R.color.text_primary))
@@ -194,7 +193,7 @@ class ActivityFeedView @JvmOverloads constructor(
         addView(progressBar)
 
         emptyView = TextView(context).apply {
-            text = "এখনো কোনো কাজ শুরু হয়নি"
+            text = "No work has started yet"
             textSize = 12f
             setTextColor(color(R.color.text_hint))
             setPadding(0, dp(6), 0, dp(6))
@@ -265,7 +264,7 @@ class ActivityFeedView @JvmOverloads constructor(
         progressBar.visibility = if (steps.isEmpty()) GONE else VISIBLE
         emptyView.visibility = if (steps.isEmpty()) VISIBLE else GONE
         listView.visibility = if (steps.isEmpty()) GONE else VISIBLE
-        contentDescription = "কাজের অগ্রগতি: ${progressLabel.text}"
+        contentDescription = "Work progress: ${progressLabel.text}"
     }
 
     private fun color(resId: Int): Int = ContextCompat.getColor(context, resId)
@@ -439,19 +438,19 @@ class ActivityFeedAdapter :
                 step.agentLabel?.let { append(it).append(": ") }
                 append(step.title).append(", ").append(step.status.labelBn)
                 step.elapsedMs(nowMs)?.let {
-                    append(", ").append(WorkingPanelData.formatElapsedBn(it))
+                    append(", ").append(formatElapsed(it))
                 }
                 if (step.hasExpandable) {
-                    append(if (expanded) ", বিস্তারিত খোলা" else ", বিস্তারিত দেখতে ট্যাপ করুন")
+                    append(if (expanded) ", details expanded" else ", tap to see details")
                 }
             }
         }
 
-        /** Status + elapsed line, e.g. "চলছে • 0:12" / "শেষ • 1:05". */
+        /** Status + elapsed line, e.g. "Running • 0:12" / "Done • 1:05". */
         fun bindMeta(step: ActivityStep) {
             val elapsed = step.elapsedMs(nowMs)
             metaView.text = if (elapsed != null && step.status != ActivityStepStatus.QUEUED) {
-                step.status.labelBn + " • " + WorkingPanelData.formatElapsedBn(elapsed)
+                step.status.labelBn + " • " + formatElapsed(elapsed)
             } else {
                 step.status.labelBn
             }
@@ -483,10 +482,21 @@ class ActivityFeedAdapter :
     }
 }
 
+/** Elapsed "0:12" / "1:05:09" for a running row. */
+private fun formatElapsed(elapsedMs: Long): String {
+    val totalSeconds = (elapsedMs / 1_000L).coerceAtLeast(0L)
+    val hours = totalSeconds / 3_600L
+    val minutes = (totalSeconds % 3_600L) / 60L
+    val seconds = totalSeconds % 60L
+    val mm = if (minutes < 10 && hours > 0) "0$minutes" else minutes.toString()
+    val ss = if (seconds < 10) "0$seconds" else seconds.toString()
+    return if (hours > 0) "$hours:$mm:$ss" else "$minutes:$ss"
+}
+
 /**
  * Header progress label (pass-5 L8): cancelled is mentioned whenever
  * any row was cancelled, not only when nothing finished — a stopped
- * batch must not read as plain "x/y শেষ".
+ * batch must not read as plain "x/y done".
  */
 internal fun activityProgressLabelBn(
     done: Int,
@@ -497,16 +507,16 @@ internal fun activityProgressLabelBn(
 ): String {
     if (total <= 0) return ""
     return buildString {
-        append(WorkingPanelData.bnNumber(done)).append("/")
-            .append(WorkingPanelData.bnNumber(total)).append(" শেষ")
+        append(done).append("/")
+            .append(total).append(" done")
         if (failed > 0) {
-            append(", ").append(WorkingPanelData.bnNumber(failed))
-                .append("টি ব্যর্থ")
+            append(", ").append(failed)
+                .append(" failed")
         }
         if (cancelled > 0) {
-            append(", ").append(WorkingPanelData.bnNumber(cancelled))
-                .append("টি বন্ধ")
+            append(", ").append(cancelled)
+                .append(" cancelled")
         }
-        if (running) append(" — চলছে…")
+        if (running) append(" — running…")
     }
 }

@@ -31,6 +31,7 @@ import com.farid.websitebuilder.chat.SessionStore
 import com.farid.websitebuilder.chat.TurnRequest
 import com.farid.websitebuilder.keys.KeyPool
 import com.farid.websitebuilder.keys.KeyStore
+import com.farid.websitebuilder.net.Providers
 import com.farid.websitebuilder.net.Router
 import com.farid.websitebuilder.net.TaskClass
 import com.farid.websitebuilder.ui.MainActivity
@@ -151,16 +152,16 @@ class App : Application() {
                 ) {
                     val parts = mutableListOf<String>()
                     if (restore.skippedDocCount > 0) {
-                        parts += "${restore.skippedDocCount}টি চ্যাট " +
-                            "পড়া যায়নি বলে বাদ গেছে"
+                        parts += "${restore.skippedDocCount} chat(s) " +
+                            "were skipped because they could not be read"
                     }
                     if (restore.truncated) {
-                        parts += "চ্যাট অনেক বেশি বলে সবগুলো " +
-                            "আনা যায়নি"
+                        parts += "Too many chats, so not all of them " +
+                            "could be brought in"
                     }
                     if (restore.failures.isNotEmpty()) {
-                        parts += "${restore.failures.size}টি চ্যাট " +
-                            "আনতে সমস্যা হয়েছে"
+                        parts += "${restore.failures.size} chat(s) " +
+                            "had problems being brought in"
                     }
                     runCatching {
                         Notifications.notifySafe(
@@ -168,10 +169,10 @@ class App : Application() {
                             Notifications.doneId("cloud-restore"),
                             Notifications.agentDoneNotification(
                                 this@App, "cloud-restore", null,
-                                "চ্যাট ফিরিয়ে আনা আংশিক হয়েছে",
-                                parts.joinToString("। ") +
-                                    "। আবার সাইন ইন করলে আবার " +
-                                    "চেষ্টা হবে।",
+                                "Chats only partly restored",
+                                parts.joinToString(". ") +
+                                    ". Sign in again and it will " +
+                                    "be retried.",
                                 onlyAlertOnce = true,
                             ),
                         )
@@ -442,7 +443,7 @@ class App : Application() {
                     AgentCheckpoint.load(this)?.jobId == jobId,
                 removeJobId = jobId,
             )
-            val message = "আগের কাজটি মাঝপথে থেমে গেছে — বার্তাটি আবার পাঠান।"
+            val message = "The previous task stopped partway — please send the message again."
             chatId?.let {
                 broadcastAgentEvent(it, type = "error", text = message)
                 broadcastAgentEvent(it, type = "done")
@@ -453,6 +454,9 @@ class App : Application() {
                     this, jobId, chatId,
                     getString(R.string.notif_agent_failed_title), message,
                 ),
+                // The error was just broadcast into that chat; if
+                // it is on screen, do not buzz over it as well.
+                suppressIfForegroundChatId = chatId,
             )
             return
         }
@@ -468,7 +472,7 @@ class App : Application() {
         // text is verified above; if the FGS start is refused the
         // promoted slot is what the retry tap finds.
         runCatching { AgentCheckpoint.promoteQueued(this, jobId) }
-        broadcastAgentEvent(chatId, type = "status", text = "আগের কাজ আবার শুরু হচ্ছে…")
+        broadcastAgentEvent(chatId, type = "status", text = "Restarting the previous task…")
         val started = AgentWorkService.start(
             this,
             AgentJob(jobId, chatId, checkpoint.label, checkpoint.sendId),
@@ -498,7 +502,7 @@ class App : Application() {
                 intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
                 broadcastAgentEvent(
                     chatId, type = "error",
-                    text = "কাজ আবার শুরু করা যায়নি — অ্যাপ খোলা রেখে আবার চেষ্টা করুন।",
+                    text = "The task could not be restarted — keep the app open and try again.",
                 )
                 broadcastAgentEvent(chatId, type = "done")
             }
@@ -549,7 +553,7 @@ class App : Application() {
             pendingTurns.pollTurn(it, job.sendId)
         }
         if (sessionId != null && polled is PendingTurnQueue.Poll.Dropped) {
-            val message = "অনেকগুলো বার্তা একসাথে এসেছে — বার্তাটি আবার পাঠান।"
+            val message = "Too many messages arrived at once — please send the message again."
             broadcastAgentEvent(sessionId, type = "error", text = message)
             broadcastAgentEvent(sessionId, type = "done")
             return AgentTurnOutcome.Failed(message)
@@ -568,7 +572,7 @@ class App : Application() {
         if (sessionId == null || pending == null) {
             // No persisted turn either (pre-fix checkpoint, over-cap text,
             // or user stopped it): fail honestly, invent nothing.
-            val message = "বার্তাটি পাওয়া যায়নি — চ্যাট খুলে আবার পাঠান।"
+            val message = "The message was not found — open the chat and send it again."
             sessionId?.let {
                 broadcastAgentEvent(it, type = "error", text = message)
                 broadcastAgentEvent(it, type = "done")
@@ -581,7 +585,7 @@ class App : Application() {
         // the mode buttons have not written it yet.
         runCatching { Prefs.get(this).agentMode = mode }
         progress(job.label)
-        val engine = newEngine(sessionId, mode)
+        val engine = newEngine(sessionId, mode, userText = pending.text)
         registerActiveEngine(sessionId, engine, EngineKind.TYPED)
         val result = try {
             engine.runTurn(
@@ -604,7 +608,7 @@ class App : Application() {
             // Timeout-cancel keeps the persisted turn; allow its resume
             // tap to re-run it (user-stop clears the turn in the service).
             handledResumeJobs.release(job.jobId)
-            broadcastAgentEvent(sessionId, type = "status", text = "থামানো হয়েছে")
+            broadcastAgentEvent(sessionId, type = "status", text = "Stopped")
             broadcastAgentEvent(sessionId, type = "done")
             // Partial turn is persisted locally; sync it too.
             runCatching { chatSync.markDirty(sessionId) }
@@ -614,7 +618,7 @@ class App : Application() {
             // Non-cancellation failure: surface an error bubble and
             // still sync whatever persisted, instead of propagating
             // with no chat feedback (audit M1 sibling / L2).
-            val message = "কাজটি হয়নি — আবার চেষ্টা করুন।"
+            val message = "The task did not succeed — please try again."
             broadcastAgentEvent(sessionId, type = "error", text = message)
             broadcastAgentEvent(sessionId, type = "done")
             runCatching { chatSync.markDirty(sessionId) }
@@ -642,7 +646,7 @@ class App : Application() {
             }
             result.finishReason == "error" -> {
                 val message = result.text.ifBlank {
-                    "কাজটি হয়নি — আবার চেষ্টা করুন।"
+                    "The task did not succeed — please try again."
                 }
                 broadcastAgentEvent(
                     sessionId, type = "error", text = message,
@@ -699,7 +703,7 @@ class App : Application() {
             }
             AgentEvent.Type.TOOL_STARTED, AgentEvent.Type.TOOL_FINISHED -> {
                 val call = event.toolCall
-                val title = event.text.ifBlank { call?.name ?: "কাজ চলছে…" }
+                val title = event.text.ifBlank { call?.name ?: "Working…" }
                 progress(title)
                 broadcastAgentEvent(
                     sessionId, type = "tool", text = title, title = title,
@@ -739,7 +743,9 @@ class App : Application() {
     ): LiveCallReply {
         val sessionId = callSessionId()
         val mode = Prefs.get(this).agentMode
-        val engine = newEngine(sessionId, mode, spoken = true)
+        val engine = newEngine(
+            sessionId, mode, spoken = true, userText = spoken,
+        )
         registerActiveEngine(sessionId, engine, EngineKind.LIVE)
         try {
             val result = engine.runTurn(
@@ -852,6 +858,7 @@ class App : Application() {
         sessionId: String,
         mode: AgentMode,
         spoken: Boolean = false,
+        userText: String = "",
     ): AgentEngine {
         val freeLanes = freeLanePolicy(
             toggleOn = Prefs.get(this).freeLanesEnabled,
@@ -863,14 +870,29 @@ class App : Application() {
             sessions = sessionStore,
             sessionId = sessionId,
             config = AgentEngineConfig(
+                // Site routing: the cheap chain serves chat / the
+                // tool loop (general, spoken, search); Hydrogen is
+                // only for planning / coding / review. CODER mode
+                // picks the toolset, not the tier — the prompt
+                // decides, so "hi" in the default coder mode is
+                // casual chat (cheap), a build ask is CODING, and
+                // a plan/review ask is PLANNING.
                 taskClass = when {
                     spoken -> TaskClass.CHAT
-                    mode == AgentMode.CODER -> TaskClass.CODING
                     mode == AgentMode.SEARCH -> TaskClass.CHEAP
+                    mode == AgentMode.CODER ->
+                        Providers.classifyPrompt(userText)
                     else -> TaskClass.CHAT
                 },
                 preferFree = freeLanes.preferFree,
                 allowKeyless = freeLanes.allowKeyless,
+                // Parity I: persona + standing custom
+                // instruction ride every non-casual turn; the
+                // engine composes them (and this chat's memory
+                // notes from workspaceStore) into the system
+                // prompt. Blank prefs inject nothing.
+                assistantName = Prefs.get(this).assistantName,
+                customInstruction = Prefs.get(this).customInstruction,
             ),
             workspaceStore = workspaceStore,
         )
@@ -1632,5 +1654,5 @@ internal fun capBroadcastText(text: String, maxChars: Int = 100_000): String =
     if (text.length <= maxChars) {
         text
     } else {
-        text.take(maxChars) + "\n\n[পুরো উত্তর চ্যাটে সংরক্ষিত আছে]"
+        text.take(maxChars) + "\n\n[Full reply saved in chat]"
     }

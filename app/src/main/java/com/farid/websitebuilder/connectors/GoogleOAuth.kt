@@ -376,13 +376,13 @@ class GoogleOAuth(
         val clientId = config.clientId(def.id)
             ?: throw GoogleAuthException(
                 "no_client_id", needsReconnect = false,
-                def.name + "-এর Client ID কনফিগ করা নেই।",
+                def.name + "'s Client ID is not configured.",
             )
         if (googleRedirectUri(clientId, def.id) == null) {
             throw GoogleAuthException(
                 "bad_client_id", needsReconnect = false,
-                def.name + "-এর Client ID ঠিক ফরম্যাটে নেই " +
-                    "(.apps.googleusercontent.com দিয়ে শেষ হওয়া Android client ID লাগবে)।",
+                def.name + "'s Client ID is not in the right format " +
+                    "(an Android client ID ending in .apps.googleusercontent.com is needed).",
             )
         }
         // Pass-4 M3: capture the connect generation alongside the
@@ -393,14 +393,14 @@ class GoogleOAuth(
         val refreshToken = store.refreshTokenFor(def.id)
             ?: throw GoogleAuthException(
                 "no_refresh_token", needsReconnect = true,
-                def.name + " আবার যুক্ত করুন — সংরক্ষিত refresh token নেই, " +
-                    "তাই মেয়াদ শেষ হলে নিজে থেকে নবায়ন করা যাচ্ছে না।",
+                def.name + ": reconnect — there is no saved refresh token, " +
+                    "so it cannot renew itself when it expires.",
             )
         val tokenEndpoint = def.tokenEndpoint
             ?.takeIf { Http.isAllowedUrl(it) }
             ?: throw GoogleAuthException(
                 "no_token_endpoint", needsReconnect = false,
-                def.name + "-এর token endpoint নেই।",
+                def.name + " has no token endpoint.",
             )
 
         // Refresh grant only: no redirect_uri, no scope, no secret.
@@ -420,8 +420,8 @@ class GoogleOAuth(
             // Network failure: keep the credential, retry later.
             throw GoogleAuthException(
                 "network", needsReconnect = false,
-                "ইন্টারনেট সংযোগ পাওয়া যাচ্ছে না — " + def.name +
-                    "-এর টোকেন নবায়ন করা যায়নি।",
+                "No internet connection — " + def.name +
+                    "'s token could not be renewed.",
             )
         }
 
@@ -448,7 +448,7 @@ class GoogleOAuth(
                 // next call uses it. Never hand out the stale token.
                 throw GoogleAuthException(
                     "stale_refresh", needsReconnect = false,
-                    def.name + "-এর সংযোগ বদলে গেছে — আবার চেষ্টা করুন।",
+                    def.name + "'s connection changed — try again.",
                 )
             }
             // Pass-4 M2: refresh preserves verified (store-side), but
@@ -462,8 +462,8 @@ class GoogleOAuth(
             // refreshScopeNarrowed.
             if (refreshScopeNarrowed(def.scopes, grantedScope)) {
                 val reason = def.name +
-                    "-এর অনুমতি কমে গেছে — বিচ্ছিন্ন করে আবার যুক্ত করুন, " +
-                    "সব অনুমতিতে টিক দিন।"
+                    "'s permissions were reduced — disconnect and reconnect, " +
+                    "and allow all permissions."
                 store.markUnverified(
                     def.id,
                     reason,
@@ -486,22 +486,22 @@ class GoogleOAuth(
                 if (!store.disconnectIfGeneration(def.id, generation)) {
                     throw GoogleAuthException(
                         "stale_refresh", needsReconnect = false,
-                        def.name + "-এর সংযোগ বদলে গেছে — আবার চেষ্টা করুন।",
+                        def.name + "'s connection changed — try again.",
                     )
                 }
                 throw GoogleAuthException(
                     errorCode ?: "invalid_grant", needsReconnect = true,
-                    def.name + "-এর অনুমতির মেয়াদ শেষ বা বাতিল হয়েছে — আবার যুক্ত করুন।",
+                    def.name + "'s permission expired or was revoked — reconnect.",
                 )
             }
             RefreshFailure.CONFIG -> throw GoogleAuthException(
                 errorCode ?: "invalid_client", needsReconnect = false,
-                def.name + "-এর Client ID/API কনফিগ Google গ্রহণ করেনি — " +
-                    "Client ID ও Cloud Console-এ API চালু আছে কিনা দেখুন।",
+                def.name + "'s Client ID/API config was not accepted by Google — " +
+                    "check the Client ID and that the API is enabled in Cloud Console.",
             )
             RefreshFailure.TRANSIENT -> throw GoogleAuthException(
                 errorCode ?: "http_$httpCode", needsReconnect = false,
-                def.name + "-এর টোকেন নবায়ন করা যায়নি (HTTP $httpCode) — পরে আবার চেষ্টা করুন।",
+                def.name + "'s token could not be renewed (HTTP $httpCode) — try again later.",
             )
         }
     }
@@ -667,7 +667,7 @@ class GoogleApiClient(
             throw results.first().exceptionOrNull()
                 ?: GoogleAuthException(
                     "network", needsReconnect = false,
-                    "Gmail পড়া যায়নি — পরে আবার চেষ্টা করুন।",
+                    "Gmail could not be read — try again later.",
                 )
         }
         return results.mapIndexed { index, result ->
@@ -675,7 +675,7 @@ class GoogleApiClient(
                 GmailMessageSummary(
                     id = ids[index],
                     from = "",
-                    subject = "(বার্তাটি পড়া যায়নি)",
+                    subject = "(message could not be read)",
                     date = "",
                     snippet = "",
                 )
@@ -740,7 +740,7 @@ class GoogleApiClient(
             val event = entry.asObjectOrNull() ?: return@mapNotNull null
             CalendarEventSummary(
                 id = event.str("id").orEmpty(),
-                summary = event.str("summary").orEmpty().ifBlank { "(শিরোনাম নেই)" },
+                summary = event.str("summary").orEmpty().ifBlank { "(no title)" },
                 start = event.obj("start")?.let {
                     it.str("dateTime") ?: it.str("date")
                 }.orEmpty(),
@@ -818,19 +818,19 @@ class GoogleApiClient(
             // Pass-5 L3: honest size failure, not a fake network one.
             throw GoogleAuthException(
                 "response_too_large", needsReconnect = false,
-                def.name + "-এর উত্তর অনেক বড় — এই বার্তাটি অ্যাপে পড়া যাচ্ছে না।",
+                def.name + "'s response is too large — this message cannot be read in the app.",
             )
         } catch (e: IOException) {
             throw GoogleAuthException(
                 "network", needsReconnect = false,
-                "ইন্টারনেট সংযোগ পাওয়া যাচ্ছে না — " + def.name + " পড়া যায়নি।",
+                "No internet connection — " + def.name + " could not be read.",
             )
         }
         if (code in 200..299 && json != null) return@withContext json
         throw mapApiError(def, code, json)
         }
 
-    /** Map a Google API error to a fixed Bengali message (no reflection). */
+    /** Map a Google API error to a fixed English message (no reflection). */
     private fun mapApiError(
         def: ConnectorDef,
         httpCode: Int,
@@ -844,31 +844,31 @@ class GoogleApiClient(
             reason == "accessNotConfigured" || status == "SERVICE_DISABLED" ->
                 GoogleAuthException(
                     "api_not_enabled", needsReconnect = false,
-                    def.name + "-এর API Google Cloud Console-এ চালু করা নেই — " +
-                        "API Enable করে আবার চেষ্টা করুন।",
+                    def.name + "'s API is not enabled in Google Cloud Console — " +
+                        "enable the API and try again.",
                 )
             reason == "insufficientPermissions" || status == "PERMISSION_DENIED" ->
                 GoogleAuthException(
                     "insufficient_scope", needsReconnect = true,
-                    def.name + "-এর অনুমতি যথেষ্ট নয় — বিচ্ছিন্ন করে আবার যুক্ত করুন, " +
-                        "সব অনুমতিতে টিক দিন।",
+                    def.name + "'s permissions are not enough — disconnect and reconnect, " +
+                        "and allow all permissions.",
                 )
             httpCode == 401 -> GoogleAuthException(
                 "unauthorized", needsReconnect = true,
-                def.name + "-এর সংযোগের মেয়াদ শেষ — আবার যুক্ত করুন।",
+                def.name + "'s connection expired — reconnect.",
             )
             httpCode == 403 -> GoogleAuthException(
                 "forbidden", needsReconnect = false,
-                def.name + " এখন পড়া যাচ্ছে না (অনুমতি/কোটা) — " +
-                    "Cloud Console-এ API ও অনুমতি দেখুন।",
+                def.name + " cannot be read right now (permission/quota) — " +
+                    "check the API and permissions in Cloud Console.",
             )
             httpCode == 429 || httpCode >= 500 -> GoogleAuthException(
                 "http_$httpCode", needsReconnect = false,
-                def.name + " এখন সাড়া দিচ্ছে না (HTTP $httpCode) — পরে আবার চেষ্টা করুন।",
+                def.name + " is not responding right now (HTTP $httpCode) — try again later.",
             )
             else -> GoogleAuthException(
                 "http_$httpCode", needsReconnect = false,
-                def.name + " পড়া যায়নি (HTTP $httpCode)।",
+                def.name + " could not be read (HTTP $httpCode).",
             )
         }
     }
@@ -1253,16 +1253,16 @@ class GoogleToolExecutor(
 /**
  * Single result-to-toast mapping for an OAuth callback (pass-4 L1),
  * shared by the fragment path and MainActivity's redirect path so a
- * connected-but-unverified result is never prefixed "সংযোগ ব্যর্থ:".
+ * connected-but-unverified result is never prefixed "Connection failed:".
  * Pure; unit-tested.
  */
 internal fun connectorOAuthResultToastBn(result: Result<ConnectorDef>): String =
     result.fold(
-        onSuccess = { it.name + " সংযুক্ত হয়েছে ✓" },
+        onSuccess = { it.name + " connected ✓" },
         onFailure = {
             val message = it.message.orEmpty()
-            if ("যাচাই হয়নি" in message) message
-            else "সংযোগ ব্যর্থ: " + message
+            if ("not verified" in message) message
+            else "Connection failed: " + message
         },
     )
 

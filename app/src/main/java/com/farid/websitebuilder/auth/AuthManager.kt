@@ -3,6 +3,8 @@ package com.farid.websitebuilder.auth
 import android.content.Context
 import android.content.Intent
 import com.farid.websitebuilder.bg.PushTokenRegistrar
+import com.farid.websitebuilder.connectors.ConnectorScopeResult
+import com.farid.websitebuilder.connectors.ConnectorStore
 import com.farid.websitebuilder.keys.AccountScopeResult
 import com.farid.websitebuilder.keys.KeyPool
 import com.farid.websitebuilder.keys.KeyStore
@@ -256,6 +258,10 @@ class AuthManager(context: Context) {
                         runCatching {
                             KeyStore(appContext).noteSignedOut(outgoingUid)
                         }
+                        runCatching {
+                            ConnectorStore(appContext)
+                                .noteSignedOut(outgoingUid)
+                        }
                     }
                 }
             }
@@ -385,7 +391,8 @@ class AuthManager(context: Context) {
     }
 
     /**
-     * Bind pairing + on-device keys to [uid] (audits M1/M2/H2).
+     * Bind pairing + on-device keys + connector tokens to [uid]
+     * (audits M1/M2/H2, slice C).
      * The uid is validated against FirebaseAuth — an arbitrary uid
      * from a future caller can no longer quarantine the pool.
      * Failures are returned (never swallowed) and published to
@@ -413,7 +420,8 @@ class AuthManager(context: Context) {
             // changes clear lastScopedUid, so claim/quarantine
             // still runs whenever the account actually changes.
             if (uid == lastScopedUid && lastScopeBound &&
-                keyScopeBlockedHash() == null
+                keyScopeBlockedHash() == null &&
+                ConnectorStore.connectorScopeBlockedHash() == null
             ) {
                 return AccountScopeResult(AccountScopeResult.Outcome.BOUND)
             }
@@ -433,22 +441,35 @@ class AuthManager(context: Context) {
                 // Prune only true orphans; quarantined state survives.
                 runCatching { KeyPool(appContext, store).prune() }
             }
+            // Slice C: connector tokens scope exactly like keys —
+            // another account's connections quarantine (never
+            // delete), this account's restore, unbound are claimed.
+            // A failure blocks connector token use in-process
+            // (ConnectorStore) and is disclosed in the notice.
+            val connectorResult = runCatching {
+                ConnectorStore(appContext).scopeToAccount(uid)
+            }.getOrElse {
+                ConnectorScopeResult(ConnectorScopeResult.Outcome.FAILED)
+            }
             val site = SiteClient(appContext)
             var pairingResetNoted = false
             val pairingNote = when {
                 pairing == PairingScopeResult.FAILED ->
-                    "সাইটের সংযোগ এই অ্যাকাউন্টের সঙ্গে যুক্ত করা যায়নি।"
+                    "The site connection could not be linked to this account."
                 site.pairingStorageIsMemoryOnly ->
-                    "সাইটের সংযোগ শুধু এখনকার জন্য রাখা যাচ্ছে — " +
-                        "অ্যাপ বন্ধ হলে আবার সাইন ইন করতে হবে।"
+                    "The site connection can only be kept for now — " +
+                        "you will need to sign in again after closing the app."
                 site.pairingStorageWasReset -> {
                     pairingResetNoted = true
-                    "সাইটের সংরক্ষিত সংযোগ পড়া যায়নি, আবার সাইন ইন করুন।"
+                    "The saved site connection could not be read; sign in again."
                 }
                 else -> null
             }
-            val notice = listOfNotNull(result.noticeBn(), pairingNote)
-                .joinToString(" ").ifBlank { null }
+            val notice = listOfNotNull(
+                result.noticeBn(),
+                connectorResult.noticeBn(),
+                pairingNote,
+            ).joinToString(" ").ifBlank { null }
             publishScopeNotice(uid, notice)
             // Pass-5 M2/M8: the reset warning has been published —
             // acknowledge it so it does not re-nag on every scope
@@ -458,7 +479,7 @@ class AuthManager(context: Context) {
                 runCatching { site.acknowledgePairingStorageReset() }
             }
             lastScopedUid = uid
-            lastScopeBound = result.isBound &&
+            lastScopeBound = result.isBound && connectorResult.isBound &&
                 pairing != PairingScopeResult.FAILED
             if (pairing == PairingScopeResult.FAILED) {
                 AccountScopeResult(AccountScopeResult.Outcome.FAILED)
@@ -538,9 +559,9 @@ class AuthManager(context: Context) {
      * Sign out of Firebase, clear the Google account-picker session,
      * and forget the site pairing HERE (audit M2) — not in one
      * Activity caller, so every sign-out path is safe. On-device
-     * keys stay bound to this account; a different account's
-     * sign-in quarantines (never deletes) them (see
-     * [scopeAccountNow]).
+     * keys and connector connections stay bound to this account; a
+     * different account's sign-in quarantines (never deletes) them
+     * (see [scopeAccountNow]).
      */
     suspend fun signOut() {
         // Push device doc out FIRST, while Firestore rules still
@@ -584,6 +605,10 @@ class AuthManager(context: Context) {
                         }
                         runCatching {
                             KeyStore(appContext)
+                                .noteSignedOut(outgoingUid)
+                        }
+                        runCatching {
+                            ConnectorStore(appContext)
                                 .noteSignedOut(outgoingUid)
                         }
                         lastScopedUid = null
@@ -660,6 +685,10 @@ class AuthManager(context: Context) {
                         runCatching {
                             KeyStore(appContext).noteSignedOut(outgoingUid)
                         }
+                        runCatching {
+                            ConnectorStore(appContext)
+                                .noteSignedOut(outgoingUid)
+                        }
                     }
                 }
             }
@@ -670,7 +699,8 @@ class AuthManager(context: Context) {
         // re-scope on every WorkingPanel refresh blocked key use
         // process-wide each time.
         if (user.uid == lastScopedUid && lastScopeBound &&
-            keyScopeBlockedHash() == null
+            keyScopeBlockedHash() == null &&
+            ConnectorStore.connectorScopeBlockedHash() == null
         ) {
             _state.value = AuthState.SignedIn(user)
             return

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- কাজের অগ্রগতির একেকটি ধাপ (সাব-এজেন্ট চেকলিস্টের সারি):
-     বামে অবস্থার আইকন (✓ সবুজ / ঘূর্ণায়মান স্পিনার / ✕ লাল / ○ অপেক্ষা),
-     মাঝে শিরোনাম + এজেন্টের নাম, ডানে অবস্থা ও সময়, নিচে খোলা যায় এমন বিস্তারিত। -->
+<!-- One step of work progress (subagent checklist row): status icon at
+     left, title + agent name in the middle, status and time at right,
+     expandable detail below. -->
 <com.google.android.material.card.MaterialCardView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
@@ -31,7 +31,7 @@
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <!-- অবস্থার আইকন: টিক/ক্রস টেক্সট অথবা চলমান স্পিনার -->
+            <!-- Status icon: tick/cross text or running spinner -->
             <FrameLayout
                 android:id="@+id/flStepIcon"
                 android:layout_width="28dp"
@@ -84,7 +84,7 @@
                     android:visibility="gone" />
             </LinearLayout>
 
-            <!-- অবস্থা + কতক্ষণ লাগল/লাগছে -->
+            <!-- Status + elapsed time -->
             <TextView
                 android:id="@+id/tvStepMeta"
                 android:layout_width="wrap_content"
@@ -109,7 +109,7 @@
                 android:visibility="gone" />
         </LinearLayout>
 
-        <!-- ট্যাপ করলে খোলে এমন বিস্তারিত -->
+        <!-- Detail, expands on tap -->
         <TextView
             android:id="@+id/tvStepDetail"
             android:layout_width="match_parent"

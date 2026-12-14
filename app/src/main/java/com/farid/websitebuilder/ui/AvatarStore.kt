@@ -71,7 +71,7 @@ import kotlin.math.roundToInt
  *     android:layout_height="36dp"
  *     android:layout_marginStart="2dp"
  *     android:layout_marginEnd="8dp"
- *     android:contentDescription="সহকারীর ছবি — বদলাতে ট্যাপ করুন" />
+ *     android:contentDescription="Assistant photo — tap to change" />
  * ```
  * `ui/MainActivity.kt` (field, so the result launcher registers before
  * STARTED; then wire in `onCreate`, refresh in `onResume`):
@@ -114,7 +114,7 @@ object AvatarStore {
     /** Default notification large-icon edge length. */
     const val NOTIFICATION_ICON_PX = 256
 
-    const val DEFAULT_NAME_BN = "সহকারী"
+    const val DEFAULT_NAME_BN = "Assistant"
 
     private const val PREFS_NAME = "agent_avatar"
     private const val KEY_PATH = "agent_avatar_path"
@@ -130,7 +130,7 @@ object AvatarStore {
         0x0D4D,
     )
 
-    /** Import failure with a Bengali, user-showable message. */
+    /** Import failure with a user-showable message. */
     class AvatarImportException(messageBn: String) : Exception(messageBn)
 
     data class ImportResult(
@@ -229,11 +229,11 @@ object AvatarStore {
         val appContext = context.applicationContext
         val scheme = uri.scheme?.lowercase(Locale.ROOT)
         if (scheme != "content" && scheme != "file" && scheme != "android.resource") {
-            throw AvatarImportException("এই ছবিটি খোলা যায়নি — গ্যালারি থেকে একটি ছবি বেছে নিন।")
+            throw AvatarImportException("This photo couldn't be opened — please choose a photo from the gallery.")
         }
         val mime = runCatching { appContext.contentResolver.getType(uri) }.getOrNull()
         if (mime != null && !mime.startsWith("image/") && mime != "application/octet-stream") {
-            throw AvatarImportException("এটি ছবি নয় — একটি ছবি বেছে নিন।")
+            throw AvatarImportException("This isn't a photo — please choose a photo.")
         }
 
         val orientation = readExifOrientation(appContext, uri)
@@ -243,7 +243,7 @@ object AvatarStore {
             throw e
         } catch (e: Exception) {
             // SecurityException (grant revoked), FileNotFound, provider died…
-            throw AvatarImportException("ছবিটি খোলা যায়নি — অন্য ছবি বেছে নিন।")
+            throw AvatarImportException("The photo couldn't be opened — please choose another photo.")
         }
         val upright = applyOrientation(decoded, orientation)
         val square = try {
@@ -268,14 +268,14 @@ object AvatarStore {
         val dir = avatarDir(appContext)
         if (!dir.exists() && !dir.mkdirs()) {
             flattened.recycle()
-            throw AvatarImportException("ছবিটি সেভ করা যায়নি — আবার চেষ্টা করুন।")
+            throw AvatarImportException("The photo couldn't be saved — please try again.")
         }
         val tmp = File(dir, TMP_NAME)
         val dest = File(dir, FILE_NAME)
         try {
             FileOutputStream(tmp).use { out ->
                 if (!flattened.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)) {
-                    throw AvatarImportException("ছবিটি সেভ করা যায়নি — আবার চেষ্টা করুন।")
+                    throw AvatarImportException("The photo couldn't be saved — please try again.")
                 }
                 out.flush()
                 runCatching { out.fd.sync() }
@@ -284,12 +284,12 @@ object AvatarStore {
             val check = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(tmp.absolutePath, check)
             if (check.outWidth <= 0 || check.outHeight <= 0 || tmp.length() == 0L) {
-                throw AvatarImportException("ছবিটি সেভ করা যায়নি — আবার চেষ্টা করুন।")
+                throw AvatarImportException("The photo couldn't be saved — please try again.")
             }
             synchronized(lock) {
                 // Same-directory rename replaces atomically on Android/Linux.
                 if (!tmp.renameTo(dest)) {
-                    throw AvatarImportException("ছবিটি সেভ করা যায়নি — আবার চেষ্টা করুন।")
+                    throw AvatarImportException("The photo couldn't be saved — please try again.")
                 }
                 // commit(), not apply(): we are on a background thread and
                 // the path must survive an immediate process kill.
@@ -306,7 +306,7 @@ object AvatarStore {
             tmp.delete()
             if (cachedBitmap !== flattened) flattened.recycle()
             if (e is AvatarImportException) throw e
-            throw AvatarImportException("ছবিটি সেভ করা যায়নি — আবার চেষ্টা করুন।")
+            throw AvatarImportException("The photo couldn't be saved — please try again.")
         }
         return ImportResult(dest, flattened.width, flattened.height, dest.length())
     }
@@ -418,7 +418,7 @@ object AvatarStore {
 
     /**
      * First grapheme cluster of [name] (so Bengali "মিলি" → "মি", not a
-     * broken half-letter), upper-cased for Latin names. Blank → "স".
+     * broken half-letter), upper-cased for Latin names. Blank → "A".
      */
     fun initialFor(name: String?): String {
         val trimmed = name?.trim().orEmpty()
@@ -631,15 +631,15 @@ object AvatarStore {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         resolver.openInputStream(uri)?.use { input ->
             BitmapFactory.decodeStream(input, null, bounds)
-        } ?: throw AvatarImportException("ছবিটি খোলা যায়নি — অন্য ছবি বেছে নিন।")
+        } ?: throw AvatarImportException("The photo couldn't be opened — please choose another photo.")
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
             throw AvatarImportException(
-                "ছবিটি পড়া যায়নি — অন্য ছবি বেছে নিন। (JPG/PNG ছবি সবচেয়ে ভালো চলবে।)",
+                "The photo couldn't be read — please choose another photo. (JPG/PNG photos work best.)",
             )
         }
         val pixels = bounds.outWidth.toLong() * bounds.outHeight.toLong()
         if (pixels > 500_000_000L) {
-            throw AvatarImportException("ছবিটি অনেক বড় — ছোট একটি ছবি বেছে নিন।")
+            throw AvatarImportException("The photo is too large — please choose a smaller photo.")
         }
         // Power-of-two sampling: decoded longest edge lands in (512, 2048],
         // so a 200MP photo never allocates its full bitmap on a 4GB phone.
@@ -655,7 +655,7 @@ object AvatarStore {
             BitmapFactory.decodeStream(input, null, options)
         }
         return decoded ?: throw AvatarImportException(
-            "ছবিটি পড়া যায়নি — অন্য ছবি বেছে নিন। (JPG/PNG ছবি সবচেয়ে ভালো চলবে।)",
+            "The photo couldn't be read — please choose another photo. (JPG/PNG photos work best.)",
         )
     }
 
@@ -683,7 +683,7 @@ object AvatarStore {
     private fun centreCropSquare(bitmap: Bitmap): Bitmap {
         val side = min(bitmap.width, bitmap.height)
         if (side < MIN_SIDE_PX) {
-            throw AvatarImportException("ছবিটি খুব ছোট — বড় একটি ছবি বেছে নিন।")
+            throw AvatarImportException("The photo is too small — please choose a larger photo.")
         }
         val target = min(side, MAX_DIM_PX)
         val x = (bitmap.width - side) / 2

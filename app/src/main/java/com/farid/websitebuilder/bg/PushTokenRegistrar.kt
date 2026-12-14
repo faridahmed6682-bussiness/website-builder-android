@@ -28,7 +28,7 @@ import kotlin.coroutines.resume
  * same device re-registering overwrites one doc instead of stacking docs.
  *
  * Upload target: Firestore `nexus_users/{uid}/devices/{tokenHash}` (same
- * root as the rest of the app's sync, auth/FirestoreSync), written only
+ * root as the rest of the app's sync), written only
  * while a Firebase user is signed in. When nobody is signed in the token
  * stays on-device; an auth-state listener installed by
  * [registerCurrentToken] uploads it as soon as a sign-in completes in

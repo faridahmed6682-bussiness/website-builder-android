@@ -372,12 +372,14 @@ class ChatAdapter(
                 (child.layoutParams as? LinearLayout.LayoutParams)?.gravity = align
             }
 
-            tvRole.text = when (item.role) {
-                ChatItem.Role.USER -> "আপনি"
-                ChatItem.Role.ASSISTANT -> "সহকারী"
-                ChatItem.Role.SYSTEM -> "সিস্টেম"
-                ChatItem.Role.ERROR -> "সমস্যা"
-            }
+            tvRole.text = ctx.getString(
+                when (item.role) {
+                    ChatItem.Role.USER -> R.string.call_you
+                    ChatItem.Role.ASSISTANT -> R.string.call_assistant
+                    ChatItem.Role.SYSTEM -> R.string.role_system
+                    ChatItem.Role.ERROR -> R.string.role_error
+                }
+            )
             tvMessage.text = item.text
             // Chip-only bubble (blank reply text, training lane): no
             // empty text line above the label.
@@ -456,12 +458,17 @@ class ChatAdapter(
             tvTitle.text = item.title
             tvDetail.text = item.detail
             tvDetail.visibility = if (item.detail.isBlank()) View.GONE else View.VISIBLE
-            val (icon, label, color) = when (item.status) {
-                ChatItem.ToolStatus.RUNNING -> Triple("…", "চলছে", R.color.warning)
-                ChatItem.ToolStatus.DONE -> Triple("✓", "হয়েছে", R.color.success)
-                ChatItem.ToolStatus.FAILED -> Triple("✕", "হয়নি", R.color.error)
-                ChatItem.ToolStatus.INFO -> Triple("•", "", R.color.info)
+            val (icon, labelRes, color) = when (item.status) {
+                ChatItem.ToolStatus.RUNNING ->
+                    Triple("…", R.string.status_running, R.color.warning)
+                ChatItem.ToolStatus.DONE ->
+                    Triple("✓", R.string.status_done, R.color.success)
+                ChatItem.ToolStatus.FAILED ->
+                    Triple("✕", R.string.status_failed, R.color.error)
+                ChatItem.ToolStatus.INFO -> Triple("•", 0, R.color.info)
             }
+            val label =
+                if (labelRes == 0) "" else itemView.context.getString(labelRes)
             tvIcon.text = icon
             tvIcon.setTextColor(ContextCompat.getColor(ctx, color))
             tvStatus.text = label

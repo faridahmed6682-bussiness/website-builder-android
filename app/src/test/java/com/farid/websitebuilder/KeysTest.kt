@@ -1,6 +1,5 @@
 package com.farid.websitebuilder
 
-import com.farid.websitebuilder.auth.FirestoreSyncRules
 import com.farid.websitebuilder.auth.SiteClient
 import com.farid.websitebuilder.auth.SiteJson
 import com.farid.websitebuilder.keys.AccountScopeResult
@@ -689,45 +688,6 @@ class KeysCodecHardeningTest {
 }
 
 class AuthSliceRulesTest {
-
-    @Test
-    fun `firestore uid validation rejects path escapes`() {
-        assertTrue(FirestoreSyncRules.isValidUid("abcXYZ_123-xyz"))
-        assertFalse(FirestoreSyncRules.isValidUid("a/b/c"))
-        assertFalse(FirestoreSyncRules.isValidUid("../other"))
-        assertFalse(FirestoreSyncRules.isValidUid(""))
-        assertFalse(FirestoreSyncRules.isValidUid(null))
-        assertFalse(FirestoreSyncRules.isValidUid("a".repeat(129)))
-        assertFalse(FirestoreSyncRules.isValidUid("uid with spaces"))
-    }
-
-    @Test
-    fun `future stamps clamp to now plus small skew`() {
-        val now = 1_000_000L
-        assertEquals(now, FirestoreSyncRules.clampStamp(now, now))
-        assertEquals(
-            now + FirestoreSyncRules.MAX_SKEW_MS,
-            FirestoreSyncRules.clampStamp(now + 86_400_000L, now),
-        )
-        assertEquals(0L, FirestoreSyncRules.clampStamp(-5L, now))
-    }
-
-    @Test
-    fun `extras and chain overrides are capped and sanitised`() {
-        val extras = FirestoreSyncRules.sanitizeExtras(
-            mapOf(
-                "ok_field" to "v",
-                "__reserved__" to "x",
-                "bad-key" to "x",
-                "nested" to mapOf("a" to 1),
-            ),
-        )
-        assertEquals(setOf("ok_field"), extras.keys)
-        val chain = FirestoreSyncRules.sanitizeChainOverrides(
-            mapOf("a" to "b", "__x__" to "y", "" to "z"),
-        )
-        assertEquals(mapOf("a" to "b"), chain)
-    }
 
     @Test
     fun `pairing cookie parsing is strict`() {

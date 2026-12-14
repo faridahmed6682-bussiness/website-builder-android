@@ -247,8 +247,8 @@ class UiRestPass5Test {
         val label = activityProgressLabelBn(
             done = 2, total = 5, running = false, failed = 1, cancelled = 2,
         )
-        assertTrue(label.contains("ব্যর্থ"))
-        assertTrue(label.contains("বন্ধ"))
+        assertTrue(label.contains("1 failed"))
+        assertTrue(label.contains("2 cancelled"))
         assertEquals(
             "",
             activityProgressLabelBn(0, 0, running = false, failed = 0, cancelled = 0),
@@ -290,7 +290,7 @@ class UiRestPass5Test {
             needsConfig = false,
             gitHubClientIdSet = true,
         )
-        assertTrue(line.contains("workflow অনুমতি দেওয়া আছে"))
+        assertTrue(line.contains("workflow permission granted"))
     }
 
     @Test

@@ -13,10 +13,13 @@ import org.junit.Test
 class AvatarStoreTest {
 
     @Test
-    fun `blank name falls back to the Bengali default initial`() {
-        assertEquals("স", AvatarStore.initialFor(null))
-        assertEquals("স", AvatarStore.initialFor(""))
-        assertEquals("স", AvatarStore.initialFor("   "))
+    fun `blank name falls back to the English default initial`() {
+        // Default name is "Assistant" (English UI).
+        assertEquals("A", AvatarStore.initialFor(null))
+        assertEquals("A", AvatarStore.initialFor(""))
+        assertEquals("A", AvatarStore.initialFor("   "))
+        assertEquals("A", AvatarStore.initialFor("Assistant"))
+        // A Bengali name still yields its own initial.
         assertEquals("স", AvatarStore.initialFor("সহকারী"))
     }
 
@@ -69,7 +72,7 @@ class AvatarStoreTest {
         // Blank and the default name agree, so header/notification match.
         assertEquals(
             AvatarStore.gradientColorsFor(null).toList(),
-            AvatarStore.gradientColorsFor("সহকারী").toList(),
+            AvatarStore.gradientColorsFor("Assistant").toList(),
         )
     }
 }

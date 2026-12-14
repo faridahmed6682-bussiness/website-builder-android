@@ -1,10 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- মূল স্ক্রিন (360px, ডার্ক, বাংলা-প্রথম):
-     উপরে বার (ডানদিকে শুধু 📞 কল আইকন; ট্যাপে ফুল-স্ক্রিন কল স্ক্রিন
-     ui/CallPanel খোলে) → ট্যাব (চ্যাট/প্রিভিউ/ফাইল/ব্রাউজার/কী/কানেক্টর)
-     → পেজ → মোড বাছাই → কম্পোজার (মাইক + লেখা + পাঠান)।
-     বড় লাইভ কল প্যানেল ডিফল্টে লুকানো (gone) — জায়গা নেয় না।
-     বামে ড্রয়ারে সেশন তালিকা। -->
+<!-- Main screen (360px): top bar (phone icon at right opens the full-screen
+     ui/CallPanel) -> tabs (Chat/Preview/Files/Browser/Keys/Connectors)
+     -> page -> mode picker -> composer (mic + text + Send).
+     The large live-call panel is hidden (gone) by default.
+     Session list lives in the start drawer. -->
 <androidx.drawerlayout.widget.DrawerLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:id="@+id/drawerLayout"
@@ -17,10 +16,10 @@
         android:layout_height="match_parent"
         android:orientation="vertical">
 
-        <!-- উপরের বার -->
+        <!-- Top bar -->
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="52dp"
+            android:layout_height="56dp"
             android:gravity="center_vertical"
             android:orientation="horizontal"
             android:paddingStart="6dp"
@@ -37,10 +36,9 @@
                 android:textColor="@color/text_primary"
                 android:textSize="20sp" />
 
-            <!-- সহকারীর অ্যাভাটার: ট্যাপে "কাজ চলছে" প্যানেল (WorkingPanel)
-                 খোলে; চেপে ধরলে সরাসরি ছবি বদলানোর ডায়ালগ, প্যানেলের
-                 ব্যাজ থেকেও বদলানো যায়। 48dp টাচ টার্গেট, প্যাডিংয়ে
-                 দেখতে 40dp বৃত্ত। -->
+            <!-- Assistant avatar: tap opens the WorkingPanel; long-press changes
+                 the picture directly (also changeable from the panel badge).
+                 48dp touch target, 40dp circle via padding. -->
             <com.farid.websitebuilder.ui.AvatarView
                 android:id="@+id/avatarHeader"
                 android:layout_width="48dp"
@@ -58,7 +56,7 @@
                 android:maxLines="1"
                 android:text="@string/app_name"
                 android:textColor="@color/text_primary"
-                android:textSize="17sp"
+                android:textSize="16sp"
                 android:textStyle="bold" />
 
             <TextView
@@ -71,10 +69,10 @@
                 android:textColor="@color/text_secondary"
                 android:textSize="11sp" />
 
-            <!-- লাইভ কলের একমাত্র প্রবেশ: শুধু আইকন, কোনো বড় বোতাম/প্যানেল নয়।
-                 ট্যাপে কল শুরু + কল স্ক্রিন (ui/CallPanel) খোলে; কল চললে
-                 ট্যাপে চলমান কল স্ক্রিন আবার খোলে। কল চলার সময়
-                 contentDescription বদলে call_open_panel হয় (CallPanel)। -->
+            <!-- Only live-call entry: icon only, no large button/panel. Tap starts
+                 the call and opens ui/CallPanel; during a call, tap reopens
+                 the call screen. contentDescription becomes call_open_panel
+                 during a call (CallPanel). -->
             <Button
                 android:id="@+id/btnCallTop"
                 android:layout_width="48dp"
@@ -87,10 +85,9 @@
                 android:textSize="18sp" />
         </LinearLayout>
 
-        <!-- লাইভ কল প্যানেল: ডিফল্টে লুকানো, স্ক্রিনে জায়গা নেয় না।
-             ভিউ-ট্রি রাখা আছে শুধু MainActivity/CallPanel-এর
-             status/timer/transcript/dot ওয়্যারিংয়ের জন্য; কল UI হলো
-             উপরের 📞 আইকন → ফুল-স্ক্রিন CallPanel। -->
+        <!-- Live-call panel: hidden by default, takes no screen space. The view
+             tree is kept only for MainActivity/CallPanel status/timer/
+             transcript/dot wiring; call UI is the phone icon -> CallPanel. -->
         <include
             android:id="@+id/liveCallPanel"
             layout="@layout/panel_live_call"
@@ -101,12 +98,15 @@
         <com.google.android.material.tabs.TabLayout
             android:id="@+id/tabLayout"
             android:layout_width="match_parent"
-            android:layout_height="46dp"
+            android:layout_height="44dp"
             android:background="@color/surface"
+            android:elevation="1dp"
             app:tabGravity="start"
             app:tabIndicatorColor="@color/primary"
+            app:tabIndicatorHeight="2dp"
             app:tabMode="scrollable"
-            app:tabSelectedTextColor="@color/text_primary"
+            app:tabRippleColor="@color/ripple"
+            app:tabSelectedTextColor="@color/primary"
             app:tabTextColor="@color/text_secondary" />
 
         <FrameLayout
@@ -114,7 +114,7 @@
             android:layout_height="0dp"
             android:layout_weight="1">
 
-            <!-- চ্যাট পেজ -->
+            <!-- Chat page -->
             <FrameLayout
                 android:id="@+id/pageChat"
                 android:layout_width="match_parent"
@@ -157,8 +157,8 @@
                 </LinearLayout>
             </FrameLayout>
 
-            <!-- বাকি পেজ: সংশ্লিষ্ট ফ্র্যাগমেন্ট এখানে বসে (MainActivity)।
-                 ফ্র্যাগমেন্ট না থাকলে প্লেসহোল্ডার লেখা দেখা যায়। -->
+            <!-- Other pages: the matching fragment sits here (MainActivity).
+                 Placeholder text shows when no fragment is attached. -->
             <FrameLayout
                 android:id="@+id/containerPreview"
                 android:layout_width="match_parent"
@@ -257,7 +257,12 @@
             </FrameLayout>
         </FrameLayout>
 
-        <!-- মোড বাছাই (শুধু চ্যাট ট্যাবে) -->
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/divider" />
+
+        <!-- Mode picker (chat tab only) -->
         <HorizontalScrollView
             android:id="@+id/modeScroll"
             android:layout_width="match_parent"
@@ -275,6 +280,7 @@
 
                 <Button
                     android:id="@+id/btnModeCoder"
+                    style="@style/Widget.WebsiteBuilder.Button.ModeChip"
                     android:layout_width="wrap_content"
                     android:layout_height="48dp"
                     android:minWidth="0dp"
@@ -286,6 +292,7 @@
 
                 <Button
                     android:id="@+id/btnModeGeneral"
+                    style="@style/Widget.WebsiteBuilder.Button.ModeChip"
                     android:layout_width="wrap_content"
                     android:layout_height="48dp"
                     android:layout_marginStart="8dp"
@@ -298,6 +305,7 @@
 
                 <Button
                     android:id="@+id/btnModeImage"
+                    style="@style/Widget.WebsiteBuilder.Button.ModeChip"
                     android:layout_width="wrap_content"
                     android:layout_height="48dp"
                     android:layout_marginStart="8dp"
@@ -310,6 +318,7 @@
 
                 <Button
                     android:id="@+id/btnModeSearch"
+                    style="@style/Widget.WebsiteBuilder.Button.ModeChip"
                     android:layout_width="wrap_content"
                     android:layout_height="48dp"
                     android:layout_marginStart="8dp"
@@ -322,7 +331,7 @@
             </LinearLayout>
         </HorizontalScrollView>
 
-        <!-- সংযুক্ত ছবি/ফাইলের চিপ (কম্পোজারের উপরে, শুধু কিছু যোগ করলে) -->
+        <!-- Attached image/file chips (above the composer, only when attached) -->
         <HorizontalScrollView
             android:id="@+id/attachmentScroll"
             android:layout_width="match_parent"
@@ -340,22 +349,25 @@
                 android:orientation="horizontal" />
         </HorizontalScrollView>
 
-        <!-- কম্পোজার: + (ছবি/ফাইল) + মাইক + লেখা + পাঠান (শুধু চ্যাট ট্যাবে) -->
+        <!-- Composer: + (image/file) + mic + text + Send (chat tab only) -->
         <LinearLayout
             android:id="@+id/composerRow"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:background="@color/surface"
+            android:elevation="2dp"
             android:gravity="bottom"
             android:orientation="horizontal"
             android:paddingStart="10dp"
             android:paddingEnd="10dp"
-            android:paddingTop="6dp"
+            android:paddingTop="8dp"
             android:paddingBottom="10dp">
 
             <Button
                 android:id="@+id/btnAttach"
+                style="@style/Widget.WebsiteBuilder.Button.Icon"
                 android:layout_width="48dp"
-                android:layout_height="52dp"
+                android:layout_height="48dp"
                 android:contentDescription="@string/attach_file"
                 android:minWidth="0dp"
                 android:text="＋"
@@ -363,8 +375,9 @@
 
             <Button
                 android:id="@+id/btnMic"
+                style="@style/Widget.WebsiteBuilder.Button.Icon"
                 android:layout_width="48dp"
-                android:layout_height="52dp"
+                android:layout_height="48dp"
                 android:layout_marginStart="4dp"
                 android:contentDescription="@string/voice_input"
                 android:minWidth="0dp"
@@ -377,13 +390,13 @@
                 android:layout_height="wrap_content"
                 android:layout_marginStart="8dp"
                 android:layout_weight="1"
-                android:background="@color/surface_container"
+                android:background="@color/surface_container_low"
                 android:gravity="center_vertical"
                 android:hint="@string/composer_hint"
                 android:inputType="textMultiLine|textCapSentences"
                 android:lineSpacingExtra="4sp"
                 android:maxLines="5"
-                android:minHeight="52dp"
+                android:minHeight="48dp"
                 android:paddingStart="12dp"
                 android:paddingEnd="12dp"
                 android:paddingTop="10dp"
@@ -394,10 +407,11 @@
 
             <Button
                 android:id="@+id/btnSend"
+                style="@style/Widget.WebsiteBuilder.Button"
                 android:layout_width="wrap_content"
-                android:layout_height="52dp"
+                android:layout_height="48dp"
                 android:layout_marginStart="8dp"
-                android:minWidth="64dp"
+                android:minWidth="72dp"
                 android:ellipsize="end"
                 android:maxLines="1"
                 android:text="@string/send"
@@ -405,7 +419,7 @@
         </LinearLayout>
     </LinearLayout>
 
-    <!-- ড্রয়ার: সেশন তালিকা -->
+    <!-- Drawer: session list -->
     <LinearLayout
         android:id="@+id/drawerPanel"
         android:layout_width="280dp"
@@ -433,6 +447,7 @@
 
         <Button
             android:id="@+id/btnNewChat"
+            style="@style/Widget.WebsiteBuilder.Button"
             android:layout_width="match_parent"
             android:layout_height="48dp"
             android:layout_marginTop="16dp"

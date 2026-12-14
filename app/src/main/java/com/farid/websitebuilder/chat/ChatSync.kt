@@ -53,7 +53,7 @@ import kotlin.coroutines.resumeWithException
  * Per-chat Firestore sync (local-first) for signed-in users.
  *
  * Cloud layout — the `nexus_users/{uid}` doc itself is never written
- * (site invariant, same as auth/FirestoreSync); everything lives under it:
+ * (site invariant); everything lives under it:
  *
  * ```
  * nexus_users/{uid}/chats/{chatId}                 main doc (commit marker)
@@ -71,7 +71,7 @@ import kotlin.coroutines.resumeWithException
  * truncated with an explicit marker in the cloud copy only — the full
  * text stays in the local [SessionStore].
  *
- * Conventions mirror auth/FirestoreSync: `ownerUid` + `schemaVersion`
+ * Conventions: `ownerUid` + `schemaVersion`
  * + `updatedAtMs` on every doc, a doc stamped for another uid reads as
  * not-found, merge-write on the main doc, 15 s timeouts, and graceful
  * failure everywhere — unconfigured Firebase, signed-out, offline and
@@ -1803,7 +1803,7 @@ class ChatSync(
         if (!snapshot.exists()) return null
         val data = snapshot.data ?: return null
         // A doc stamped for another uid is treated as not-found,
-        // exactly like FirestoreSync / the server.
+        // exactly like the server.
         return ChatSyncCodec.mainDocFromMap(data, uid, expectedChatId = chatId)
     }
 
@@ -2283,7 +2283,6 @@ private fun plainMessage(error: Throwable): String =
 /**
  * Await a Play Services [Task] without the
  * kotlinx-coroutines-play-services dependency (not in the build).
- * Same helper as auth/FirestoreSync (private there).
  */
 private suspend fun <T> Task<T>.awaitTask(): T =
     suspendCancellableCoroutine { cont ->

@@ -41,30 +41,30 @@ import java.util.concurrent.atomic.AtomicInteger
  * dependency — same style as connectors/ConnectorsUi.kt).
  *
  * Layout, top to bottom:
- *  - brand header (ওয়েবসাইট বিল্ডার) + search field. Search filters the
+ *  - brand header (Website Builder) + search field. Search filters the
  *    spaces list and the side-chat list live (title / preview / space
  *    name / description, case-insensitive).
  *  - Connectors row → [SideMenuCallbacks.onOpenConnectors] (the host
  *    selects its connectors tab).
- *  - স্পেস / প্রজেক্ট (Spaces/Projects): persisted locally by
+ *  - Spaces / Projects: persisted locally by
  *    [SpaceStore] (SharedPreferences + JSON via core/Json). Tap selects
  *    a space (persisted) and filters the chat list to chats whose
- *    `Session.projectId` equals the space id; "সব চ্যাট" clears the
- *    filter. Long-press: open / rename / delete. "নতুন স্পেস তৈরি
- *    করুন" opens a Bengali create dialog (name + optional description,
+ *    `Session.projectId` equals the space id; "All chats" clears the
+ *    filter. Long-press: open / rename / delete. "Create a new
+ *    space" opens a create dialog (name + optional description,
  *    blank/duplicate names refused inline).
- *  - চ্যানেল (Channels): a WhatsApp row showing the honest connection
+ *  - Channels: a WhatsApp row showing the honest connection
  *    state from [whatsAppStatusProvider] / [SideMenuView.setWhatsAppStatus].
  *    Default is NOT_CONNECTED — there is no WhatsApp integration in the
  *    app yet, so nothing here pretends otherwise. Tap →
  *    [SideMenuCallbacks.onWhatsApp]; without a hook it explains the
  *    not-connected state in a dialog.
- *  - সাইড চ্যাট (Side chats): sessions from [SessionStore.listSessions]
+ *  - Side chats: sessions from [SessionStore.listSessions]
  *    (or [sessionsProvider] when the host merges its own UI cache),
  *    newest first, running chats marked, current chat highlighted
  *    ([currentSessionIdProvider], default `Prefs.activeSessionId`).
  *    Long-press deletes only when the host supplies
- *    [SideMenuCallbacks.onDeleteChat]. "নতুন চ্যাট শুরু করুন" row below.
+ *    [SideMenuCallbacks.onDeleteChat]. "Start a new chat" row below.
  *  - Bottom bar, always visible: settings gear (left) +
  *    new-chat compose pill (right). New chat receives the selected
  *    space (or null) so the host can create the session inside it.
@@ -283,7 +283,7 @@ class SpaceStore(context: Context) {
     fun selectedSpace(): SideMenuSpace? =
         selectedSpaceId()?.let { getSpace(it) }
 
-    /** Persist the selection; null clears it ("সব চ্যাট"). */
+    /** Persist the selection; null clears it ("All chats"). */
     fun selectSpace(spaceId: String?) = synchronized(lock) {
         val editor = prefs.edit()
         if (spaceId.isNullOrBlank()) {
@@ -525,11 +525,11 @@ class SideMenuView(
             orientation = VERTICAL
         }
         brandText.addView(
-            label("ওয়েবসাইট বিল্ডার", 17f, COLOR_TEXT_PRIMARY, bold = true)
+            label("Website Builder", 17f, COLOR_TEXT_PRIMARY, bold = true)
         )
         brandText.addView(
             label(
-                "বাংলায় বলুন, সাইট তৈরি হয়ে যাবে",
+                "Just describe it — your site will be built",
                 11f,
                 COLOR_TEXT_SECONDARY,
             )
@@ -556,7 +556,7 @@ class SideMenuView(
             }
         )
         searchInput = EditText(context).apply {
-            hint = "চ্যাট ও স্পেস খুঁজুন…"
+            hint = "Search chats and spaces…"
             setHintTextColor(COLOR_TEXT_HINT)
             setTextColor(COLOR_TEXT_PRIMARY)
             textSize = 14f
@@ -566,7 +566,7 @@ class SideMenuView(
                 InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             imeOptions = EditorInfo.IME_ACTION_SEARCH
             setPaddingRelative(dp(8), dp(10), dp(4), dp(10))
-            contentDescription = "চ্যাট ও স্পেস খুঁজুন"
+            contentDescription = "Search chats and spaces"
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(
                     s: CharSequence?, start: Int, count: Int, after: Int,
@@ -598,7 +598,7 @@ class SideMenuView(
         clearSearchButton = label("✕", 15f, COLOR_TEXT_SECONDARY).apply {
             gravity = Gravity.CENTER
             visibility = GONE
-            contentDescription = "খোঁজা মুছুন"
+            contentDescription = "Clear search"
             background = pressedBackground(radiusDp = 20)
             isClickable = true
             isFocusable = true
@@ -618,8 +618,8 @@ class SideMenuView(
         val connectors = actionRow(
             glyph = "🔌",
             glyphBackground = rounded(COLOR_PRIMARY_CONTAINER, 10),
-            title = "কানেক্টর",
-            subtitle = "GitHub, Gmail, Drive ও আরো সার্ভিস যুক্ত করুন",
+            title = "Connectors",
+            subtitle = "Connect GitHub, Gmail, Drive and more",
             trailing = "›",
             selected = false,
         ) {
@@ -627,7 +627,7 @@ class SideMenuView(
             if (hook != null) {
                 hook()
             } else {
-                toast("কানেক্টর পেজ এখনো এই মেনুর সঙ্গে যুক্ত হয়নি।")
+                toast("The Connectors page is not linked to this menu yet.")
             }
         }
         connectorsRow = connectors
@@ -670,7 +670,7 @@ class SideMenuView(
             background = pressedBackground(radiusDp = 12)
             isClickable = true
             isFocusable = true
-            contentDescription = "সেটিংস"
+            contentDescription = "Settings"
             minimumHeight = dp(48)
             setPaddingRelative(dp(10), 0, dp(10), 0)
             setOnClickListener {
@@ -678,13 +678,13 @@ class SideMenuView(
                 if (hook != null) {
                     hook()
                 } else {
-                    toast("সেটিংস পেজ এখনো এই মেনুর সঙ্গে যুক্ত হয়নি।")
+                    toast("The Settings page is not linked to this menu yet.")
                 }
             }
         }
         settingsRow.addView(label("⚙", 19f, COLOR_TEXT_SECONDARY))
         settingsRow.addView(
-            label("সেটিংস", 14f, COLOR_TEXT_PRIMARY).apply {
+            label("Settings", 14f, COLOR_TEXT_PRIMARY).apply {
                 setPaddingRelative(dp(8), 0, 0, 0)
             }
         )
@@ -692,7 +692,7 @@ class SideMenuView(
             settingsRow,
             LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
         )
-        val compose = label("✎  নতুন চ্যাট", 14f, COLOR_ON_PRIMARY, bold = true)
+        val compose = label("✎  New chat", 14f, COLOR_ON_PRIMARY, bold = true)
             .apply {
                 gravity = Gravity.CENTER
                 background = StateListDrawable().apply {
@@ -707,7 +707,7 @@ class SideMenuView(
                 }
                 isClickable = true
                 isFocusable = true
-                contentDescription = "নতুন চ্যাট শুরু করুন"
+                contentDescription = "Start a new chat"
                 minimumHeight = dp(48)
                 setPaddingRelative(dp(16), 0, dp(16), 0)
                 setOnClickListener { requestNewChat() }
@@ -900,7 +900,7 @@ class SideMenuView(
         renderSections()
     }
 
-    /** Open the Bengali create-space dialog (also used by the row). */
+    /** Open the create-space dialog (also used by the row). */
     fun showCreateSpaceDialog() {
         showSpaceDialog(existing = null)
     }
@@ -960,7 +960,7 @@ class SideMenuView(
             visibleSessions.isEmpty()
         ) {
             scrollContent.addView(
-                hintLabel("“$query” দিয়ে কিছু পাওয়া যায়নি।"),
+                hintLabel("Nothing found for “$query”."),
                 sectionParams(topDp = 10),
             )
         }
@@ -972,15 +972,13 @@ class SideMenuView(
     ) {
         scrollContent.addView(
             sectionHeader(
-                title = "স্পেস / প্রজেক্ট",
+                title = "Spaces / Projects",
                 trailing = if (spaces.isEmpty()) {
                     null
                 } else {
                     // While searching show the visible count.
-                    bnNumber(
-                        if (query.isEmpty()) spaces.size
-                        else visibleSpaces.size,
-                    ) + "টি"
+                    (if (query.isEmpty()) spaces.size
+                    else visibleSpaces.size).toString()
                 },
             ),
             sectionParams(topDp = 8),
@@ -988,8 +986,8 @@ class SideMenuView(
         if (visibleSpaces.isEmpty() && query.isEmpty()) {
             scrollContent.addView(
                 hintLabel(
-                    "এখনো কোনো স্পেস নেই। কাজ অনুযায়ী চ্যাট গুছিয়ে রাখতে " +
-                        "একটি স্পেস তৈরি করুন।"
+                    "No spaces yet. Create a space to organize " +
+                        "chats by task."
                 ),
                 sectionParams(topDp = 2),
             )
@@ -998,8 +996,9 @@ class SideMenuView(
             val chatCount = sessions.count { it.projectId == space.id }
             val subtitle = when {
                 space.description.isNotBlank() -> space.description
-                chatCount > 0 -> bnNumber(chatCount) + "টি চ্যাট"
-                else -> "এখনো কোনো চ্যাট নেই"
+                chatCount == 1 -> "1 chat"
+                chatCount > 0 -> "$chatCount chats"
+                else -> "No chats yet"
             }
             val row = actionRow(
                 glyph = spaceInitial(space.name),
@@ -1011,7 +1010,7 @@ class SideMenuView(
                 selected = space.id == selectedSpaceId,
             ) {
                 // Tapping the selected space again clears the filter
-                // ("সব চ্যাট"); the only way back used to be the small
+                // ("All chats"); the only way back used to be the small
                 // trailing label in the chats header.
                 if (space.id == selectedSpaceId) {
                     selectSpaceCached(null)
@@ -1029,8 +1028,8 @@ class SideMenuView(
         if (visibleSpaces.size > MAX_SPACE_ROWS) {
             scrollContent.addView(
                 hintLabel(
-                    "আরো " + bnNumber(visibleSpaces.size - MAX_SPACE_ROWS) +
-                        "টি স্পেস আছে — খুঁজে বের করুন।",
+                    "${visibleSpaces.size - MAX_SPACE_ROWS} more spaces — " +
+                        "search to find them.",
                 ),
                 sectionParams(topDp = 2),
             )
@@ -1043,8 +1042,8 @@ class SideMenuView(
                         COLOR_SURFACE_CONTAINER_HIGH, 10,
                     ),
                     glyphColor = COLOR_PRIMARY,
-                    title = "নতুন স্পেস তৈরি করুন",
-                    subtitle = "প্রজেক্ট অনুযায়ী চ্যাট আলাদা রাখুন",
+                    title = "Create a new space",
+                    subtitle = "Keep chats separate by project",
                     trailing = null,
                 selected = false,
                     titleColor = COLOR_PRIMARY,
@@ -1061,7 +1060,7 @@ class SideMenuView(
             return
         }
         scrollContent.addView(
-            sectionHeader(title = "চ্যানেল", trailing = null),
+            sectionHeader(title = "Channels", trailing = null),
             sectionParams(topDp = 16),
         )
         val status = whatsAppStatusOverride
@@ -1070,11 +1069,11 @@ class SideMenuView(
         val subtitle = when {
             whatsAppDetail.isNotBlank() -> whatsAppDetail
             status == WhatsAppStatus.CONNECTED ->
-                "সংযুক্ত আছে — WhatsApp থেকে বার্তা আসবে"
-            status == WhatsAppStatus.CONNECTING -> "সংযোগ হচ্ছে…"
+                "Connected — messages will arrive from WhatsApp"
+            status == WhatsAppStatus.CONNECTING -> "Connecting…"
             status == WhatsAppStatus.UNAVAILABLE ->
-                "এখন ব্যবহার করা যাচ্ছে না"
-            else -> "সংযুক্ত নয় — ট্যাপ করে বিস্তারিত দেখুন"
+                "Not available right now"
+            else -> "Not connected — tap for details"
         }
         val dotColor = when (status) {
             WhatsAppStatus.CONNECTED -> COLOR_SUCCESS
@@ -1110,14 +1109,14 @@ class SideMenuView(
         scrollContent.addView(
             sectionHeader(
                 title = if (selectedSpace == null) {
-                    "সাইড চ্যাট"
+                    "Side chats"
                 } else {
-                    "সাইড চ্যাট · ${selectedSpace.name}"
+                    "Side chats · ${selectedSpace.name}"
                 },
                 trailing = if (selectedSpace == null) {
                     null
                 } else {
-                    "সব চ্যাট"
+                    "All chats"
                 },
                 onTrailingClick = if (selectedSpace == null) {
                     null
@@ -1129,17 +1128,17 @@ class SideMenuView(
         )
         when {
             sessionsLoadFailed -> scrollContent.addView(
-                hintLabel("চ্যাটের তালিকা পড়া যায়নি। আবার মেনু খুলুন।"),
+                hintLabel("Couldn't load the chat list. Open the menu again."),
                 sectionParams(topDp = 2),
             )
             visibleSessions.isEmpty() && query.isEmpty() ->
                 scrollContent.addView(
                     hintLabel(
                         if (selectedSpace == null) {
-                            "এখনো কোনো চ্যাট নেই — নতুন চ্যাট শুরু করুন।"
+                            "No chats yet — start a new chat."
                         } else {
-                            "এই স্পেসে এখনো কোনো চ্যাট নেই — " +
-                                "নতুন চ্যাট শুরু করুন।"
+                            "No chats in this space yet — " +
+                                "start a new chat."
                         }
                     ),
                     sectionParams(topDp = 2),
@@ -1151,18 +1150,19 @@ class SideMenuView(
         for (session in visibleSessions.take(chatRowLimit)) {
             val isCurrent = session.id == currentId
             val subtitle = when {
-                session.isRunning -> "● কাজ চলছে…"
+                session.isRunning -> "● Working…"
                 session.lastMessagePreview.isNotBlank() ->
                     session.lastMessagePreview
-                isCurrent -> "এখন খোলা আছে"
+                isCurrent -> "Currently open"
                 session.messageCount > 0 ->
-                    bnNumber(session.messageCount) + "টি বার্তা"
-                else -> "খালি চ্যাট"
+                    if (session.messageCount == 1) "1 message"
+                    else "${session.messageCount} messages"
+                else -> "Empty chat"
             }
             val row = actionRow(
                 glyph = "💬",
                 glyphBackground = rounded(COLOR_SURFACE_CONTAINER, 10),
-                title = session.title.ifBlank { "নতুন চ্যাট" },
+                title = session.title.ifBlank { "New chat" },
                 subtitle = subtitle,
                 trailing = relativeTime(session.updatedAtMs),
                 trailingSizeSp = 10f,
@@ -1174,7 +1174,7 @@ class SideMenuView(
                 if (hook != null) {
                     hook(session)
                 } else {
-                    toast("চ্যাট খোলার সংযোগ এখনো এই মেনুতে যুক্ত হয়নি।")
+                    toast("Opening chats is not linked to this menu yet.")
                 }
             }
             if (callbacks.onDeleteChat != null) {
@@ -1192,8 +1192,9 @@ class SideMenuView(
                     glyph = "…",
                     glyphBackground = rounded(COLOR_SURFACE_CONTAINER, 10),
                     glyphColor = COLOR_PRIMARY,
-                    title = "আরো দেখুন",
-                    subtitle = "আরো " + bnNumber(remaining) + "টি চ্যাট আছে",
+                    title = "Show more",
+                    subtitle = if (remaining == 1) "1 more chat"
+                        else "$remaining more chats",
                     trailing = null,
                     selected = false,
                     titleColor = COLOR_PRIMARY,
@@ -1212,11 +1213,11 @@ class SideMenuView(
                         COLOR_SURFACE_CONTAINER_HIGH, 10,
                     ),
                     glyphColor = COLOR_PRIMARY,
-                    title = "নতুন চ্যাট শুরু করুন",
+                    title = "Start a new chat",
                     subtitle = if (selectedSpace == null) {
-                        "নতুন ওয়েবসাইট বা কাজ শুরু করুন"
+                        "Start a new website or task"
                     } else {
-                        "“${selectedSpace.name}” স্পেসে নতুন চ্যাট"
+                        "New chat in “${selectedSpace.name}”"
                     },
                     trailing = null,
                 selected = false,
@@ -1234,32 +1235,32 @@ class SideMenuView(
         if (hook != null) {
             hook(selectedSpace())
         } else {
-            toast("নতুন চ্যাটের সংযোগ এখনো এই মেনুতে যুক্ত হয়নি।")
+            toast("Starting a new chat is not linked to this menu yet.")
         }
     }
 
     private fun showWhatsAppNotConnectedDialog(status: WhatsAppStatus) {
         val message = when (status) {
             WhatsAppStatus.CONNECTED ->
-                "WhatsApp সংযুক্ত আছে।"
+                "WhatsApp is connected."
             WhatsAppStatus.CONNECTING ->
-                "WhatsApp সংযোগের চেষ্টা চলছে। একটু অপেক্ষা করুন।"
+                "Connecting to WhatsApp. Please wait a moment."
             WhatsAppStatus.UNAVAILABLE ->
-                "WhatsApp চ্যানেল এখন ব্যবহার করা যাচ্ছে না।"
+                "The WhatsApp channel is not available right now."
             WhatsAppStatus.NOT_CONNECTED ->
-                "WhatsApp এখনো এই অ্যাপের সঙ্গে সংযুক্ত নয়। " +
-                    "সংযোগের সুবিধা এলে এখান থেকেই যুক্ত করা যাবে — " +
-                    "ততদিন কোনো বার্তা WhatsApp দিয়ে আসবে না।"
+                "WhatsApp is not connected to this app yet. " +
+                    "You'll be able to connect it here once that feature arrives — " +
+                    "until then, no messages will come through WhatsApp."
         }
         AlertDialog.Builder(context)
-            .setTitle("WhatsApp চ্যানেল")
+            .setTitle("WhatsApp channel")
             .setMessage(message)
-            .setPositiveButton("ঠিক আছে", null)
+            .setPositiveButton("OK", null)
             .safeShow()
     }
 
     private fun showSpaceOptions(space: SideMenuSpace) {
-        val options = arrayOf("খুলুন", "নাম বদলান", "স্পেস মুছুন")
+        val options = arrayOf("Open", "Rename", "Delete space")
         AlertDialog.Builder(context)
             .setTitle(space.name)
             .setItems(options) { _, which ->
@@ -1277,15 +1278,15 @@ class SideMenuView(
 
     private fun confirmDeleteSpace(space: SideMenuSpace) {
         AlertDialog.Builder(context)
-            .setTitle("স্পেস মুছবেন?")
+            .setTitle("Delete space?")
             .setMessage(
-                "“${space.name}” স্পেসটি মুছে যাবে। " +
-                    "এর চ্যাটগুলো মুছবে না — সেগুলো সব চ্যাটের তালিকায় থাকবে।"
+                "“${space.name}” will be deleted. " +
+                    "Its chats won't be deleted — they'll stay in the All chats list."
             )
-            .setNegativeButton("বাতিল", null)
-            .setPositiveButton("মুছুন") { _, _ ->
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Delete") { _, _ ->
                 if (spaceStore.deleteSpace(space.id)) {
-                    toast("স্পেস মুছে ফেলা হয়েছে।")
+                    toast("Space deleted.")
                     applySpaceMutation(
                         spacesAfterDelete(spaces, space.id),
                         if (cachedSelectedSpaceId == space.id) {
@@ -1297,27 +1298,27 @@ class SideMenuView(
                     refresh()
                     callbacks.onSpaceDeleted?.invoke(space)
                 } else {
-                    toast("স্পেস মোছা যায়নি।")
+                    toast("Couldn't delete the space.")
                 }
             }
             .safeShow()
     }
 
     private fun confirmDeleteChat(session: Session) {
-        val title = session.title.ifBlank { "নতুন চ্যাট" }
+        val title = session.title.ifBlank { "New chat" }
         AlertDialog.Builder(context)
-            .setTitle("চ্যাট মুছবেন?")
-            .setMessage("“$title” চ্যাটটি মুছে যাবে।")
-            .setNegativeButton("বাতিল", null)
-            .setPositiveButton("মুছুন") { _, _ ->
+            .setTitle("Delete chat?")
+            .setMessage("“$title” will be deleted.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Delete") { _, _ ->
                 val deleted = runCatching {
                     callbacks.onDeleteChat?.invoke(session) == true
                 }.getOrDefault(false)
                 if (deleted) {
-                    toast("চ্যাট মুছে ফেলা হয়েছে।")
+                    toast("Chat deleted.")
                     refresh()
                 } else {
-                    toast("চ্যাট মোছা যায়নি।")
+                    toast("Couldn't delete the chat.")
                 }
             }
             .safeShow()
@@ -1333,7 +1334,7 @@ class SideMenuView(
             filters = arrayOf(
                 InputFilter.LengthFilter(SpaceStore.MAX_NAME_CHARS),
             )
-            hint = "স্পেসের নাম (যেমন: আমার দোকান)"
+            hint = "Space name (e.g. My shop)"
             setText(existing?.name.orEmpty())
             setSelection(text.length)
             setSingleLine(true)
@@ -1344,7 +1345,7 @@ class SideMenuView(
             filters = arrayOf(
                 InputFilter.LengthFilter(SpaceStore.MAX_DESCRIPTION_CHARS),
             )
-            hint = "ছোট বিবরণ (ঐচ্ছিক)"
+            hint = "Short description (optional)"
             setText(existing?.description.orEmpty())
             setSingleLine(true)
             inputType = InputType.TYPE_CLASS_TEXT or
@@ -1365,18 +1366,18 @@ class SideMenuView(
         val dialog = AlertDialog.Builder(context)
             .setTitle(
                 if (existing == null) {
-                    "নতুন স্পেস তৈরি করুন"
+                    "Create a new space"
                 } else {
-                    "স্পেসের নাম বদলান"
+                    "Rename space"
                 }
             )
             .setMessage(
-                "স্পেস দিয়ে প্রজেক্ট অনুযায়ী চ্যাট গুছিয়ে রাখা যায়।"
+                "Spaces help you organize chats by project."
             )
             .setView(form)
-            .setNegativeButton("বাতিল", null)
+            .setNegativeButton("Cancel", null)
             .setPositiveButton(
-                if (existing == null) "তৈরি করুন" else "সেভ করুন",
+                if (existing == null) "Create" else "Save",
                 null,
             )
             .create()
@@ -1393,12 +1394,12 @@ class SideMenuView(
                     }
                     when {
                         name.isBlank() -> {
-                            errorLabel.text = "স্পেসের একটা নাম দিন।"
+                            errorLabel.text = "Please enter a name for the space."
                             errorLabel.visibility = VISIBLE
                         }
                         duplicate -> {
                             errorLabel.text =
-                                "এই নামে আগেই একটি স্পেস আছে। অন্য নাম দিন।"
+                                "A space with this name already exists. Please choose another name."
                             errorLabel.visibility = VISIBLE
                         }
                         existing == null -> {
@@ -1406,11 +1407,11 @@ class SideMenuView(
                                 spaceStore.createSpace(name, description)
                             if (created == null) {
                                 errorLabel.text =
-                                    "স্পেস তৈরি করা যায়নি। আবার চেষ্টা করুন।"
+                                    "Couldn't create the space. Please try again."
                                 errorLabel.visibility = VISIBLE
                             } else {
                                 dialog.dismiss()
-                                toast("“${created.name}” স্পেস তৈরি হয়েছে।")
+                                toast("“${created.name}” space created.")
                                 // createSpace also selects it.
                                 applySpaceMutation(
                                     spacesAfterCreate(spaces, created),
@@ -1426,11 +1427,11 @@ class SideMenuView(
                             )
                             if (renamed == null) {
                                 errorLabel.text =
-                                    "নাম বদলানো যায়নি। আবার চেষ্টা করুন।"
+                                    "Couldn't rename it. Please try again."
                                 errorLabel.visibility = VISIBLE
                             } else {
                                 dialog.dismiss()
-                                toast("স্পেসের নাম বদলানো হয়েছে।")
+                                toast("Space renamed.")
                                 applySpaceMutation(
                                     spacesAfterRename(spaces, renamed),
                                     cachedSelectedSpaceId,
@@ -1662,7 +1663,7 @@ class SideMenuView(
     // ------------------------------------------------------------ helpers
 
     private fun spaceInitial(name: String): String =
-        if (name.isBlank()) "স্পে" else AvatarStore.initialFor(name)
+        if (name.isBlank()) "S" else AvatarStore.initialFor(name)
 
     private fun spaceColor(spaceId: String): Int {
         val palette = intArrayOf(
@@ -1679,12 +1680,22 @@ class SideMenuView(
     private fun relativeTime(epochMs: Long): String {
         if (epochMs <= 0L) return ""
         val now = System.currentTimeMillis()
-        // Calendar-day logic + Bengali date shared with WorkingPanel:
-        // 24-48h ago is not always "গতকাল", future reads "এখনই".
-        return if (now - epochMs < 60_000L) {
-            "এখনই"
-        } else {
-            WorkingPanelData.relativeBn(epochMs, now)
+        val diffMs = (now - epochMs).coerceAtLeast(0L)
+        return when {
+            diffMs < 60_000L -> "Just now"
+            diffMs < 3_600_000L -> {
+                val mins = diffMs / 60_000L
+                if (mins == 1L) "1 min ago" else "$mins min ago"
+            }
+            diffMs < 86_400_000L -> {
+                val hours = diffMs / 3_600_000L
+                if (hours == 1L) "1 hr ago" else "$hours hr ago"
+            }
+            diffMs < 172_800_000L -> "Yesterday"
+            else -> java.text.SimpleDateFormat(
+                if (diffMs < 31_536_000_000L) "d MMM" else "d MMM yyyy",
+                Locale.US,
+            ).format(java.util.Date(epochMs))
         }
     }
 
@@ -1693,12 +1704,6 @@ class SideMenuView(
         const val MAX_SPACE_ROWS = 100
     }
 
-    private fun bnNumber(value: Int): String {
-        val digits = charArrayOf('০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯')
-        return value.toString().map { ch ->
-            if (ch in '0'..'9') digits[ch - '0'] else ch
-        }.joinToString("")
-    }
 }
 
 /** Cached spaces after a create (pass-5 L7). Pure; unit-tested. */

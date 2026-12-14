@@ -165,12 +165,16 @@ object Providers {
     private fun groq(model: String) = ModelRef(GROQ.id, model)
     private fun openRouter(model: String) = ModelRef(OPENROUTER.id, model)
 
-    /** Tool loop + casual chat: Flash-Lites first, Hydrogen last/never. */
+    /**
+     * Tool loop + casual chat (site CHEAP_SEED parity): Flash-Lites
+     * first, then Groq's fast free model, then the OpenRouter free
+     * fallbacks with the auto-router as floor. Hydrogen and the
+     * coding-tier 3.8/3.6 Flash are NEVER here — a plain "hi" must
+     * not burn Hydrogen quota (site llmClient chatChain rule).
+     */
     fun cheapChain(): List<ModelRef> = listOf(
         gemini("gemini-3.5-flash-lite"),
         gemini("gemini-3.1-flash-lite"),
-        gemini("gemini-3.8-flash"),
-        gemini("gemini-3.6-flash"),
         groq("openai/gpt-oss-20b"),
         openRouter("google/gemma-4-31b-it:free"),
         openRouter("google/gemma-4-26b-a4b-it:free"),
@@ -227,6 +231,200 @@ object Providers {
             ModelRef(AI_HORDE.id, "", supportsTools = false),
         )
     }
+
+    // ---- Turn routing (site parity: llmClient.classifyTask +
+    // intentGate casual rules) ----
+    // The mode buttons pick the TOOLSET; this picks the model tier
+    // for a CODER-mode turn, so "hi" in the default coder mode is
+    // casual chat on the cheap chain, not a Hydrogen coding call.
+    // Hydrogen is reserved for planning / coding / review work.
+
+    private val GREETING_RE = Regex(
+        "^(hi+|hello+|hey+|helo+|yo+|hola|salam|assalamu\\s*alaikum|" +
+            "nomoshkar|namaste|good\\s*(morning|afternoon|evening|night)|" +
+            "thanks?|thank\\s*you|thx|ok|okay|bye|goodbye|হাই|হ্যালো|হেলো|" +
+            "সালাম|আসসালামু\\s*আলাইকুম|নমস্কার|কেমন\\s*আছো|কেমন\\s*আছেন|" +
+            "কি\\s*খবর|কী\\s*খবর|ভালো\\s*আছো|ধন্যবাদ|" +
+            "শুভ\\s*(সকাল|দুপুর|সন্ধ্যা|রাত্রি)|ঠিক\\s*আছে|ওকে)$",
+        RegexOption.IGNORE_CASE,
+    )
+    private val CASUAL_QUESTION_RE = Regex(
+        "^(who are you|what can you do|how are you|what is your name|" +
+            "what'?s up|তুমি কে|আপনি কে|কি করতে পারো|কী করতে পারো|" +
+            "তুমি কি পারো|পরিচয় দাও|তুমি কেমন আছো)",
+        RegexOption.IGNORE_CASE,
+    )
+    private val EXPLAIN_RE = Regex(
+        "(^|\\b)(explain|what is|what are|what does|what do|how does|" +
+            "how do|how is|how are|tell me about|describe|" +
+            "what'?s the difference|difference between)\\b|" +
+            "(ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|কীভাবে কাজ করে|কিভাবে কাজ করে|" +
+            "কী জিনিস|কি জিনিস)",
+        RegexOption.IGNORE_CASE,
+    )
+    private val OWN_CODE_RE = Regex(
+        "\\b(this|my|that|the)\\s+(code|file|script|function|component|repo)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    /** Build/change verbs: their presence keeps a turn coding work. */
+    private val BUILD_CHANGE_RE = Regex(
+        "(build|make|create|fix|repair|debug|deploy|publish|write|edit|" +
+            "change|update|add|remove|delete|generate|design|improve|" +
+            "refactor|move|rename|copy|convert|clone|import|export|push|" +
+            "install|upload|download|run|test|implement|modify|upgrade|" +
+            "compile|বানাও|বানান|তৈরি\\s*করো|তৈরি\\s*কর|ঠিক\\s*করো|" +
+            "ঠিক\\s*কর|যোগ\\s*করো|মুছে|সরাও|পরিবর্তন|লিখো|এডিট)",
+        RegexOption.IGNORE_CASE,
+    )
+    /** Explicit plan/review ask (no build verb): planning chain. */
+    private val PLAN_REVIEW_RE = Regex(
+        "(\\bplan\\b|planning|\\breview\\b|architecture|roadmap|" +
+            "পরিকল্পনা|রিভিউ|পর্যালোচনা|আর্কিটেকচার)",
+        RegexOption.IGNORE_CASE,
+    )
+    private val CODING_RE = Regex(
+        "(build|make|create|website|web\\s?site|web\\s?app|\\bapp\\b|" +
+            "\\bpage\\b|landing|shop|store|dashboard|portfolio|game|code|" +
+            "coding|fix|bug|error|debug|deploy|html|css|javascript|" +
+            "typescript|react|component|function|api|database|firebase|" +
+            "button|form|layout|design|clone|import|repo|github|preview|" +
+            "edit|change|update|add|remove|style|responsive|pwa|install|" +
+            "বানাও|বানান|তৈরি\\s*করো|তৈরি\\s*কর|ঠিক\\s*করো|ঠিক\\s*কর|" +
+            "সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড)",
+        RegexOption.IGNORE_CASE,
+    )
+    private val REASONING_RE = Regex(
+        "(why|compare|versus|vs\\.?|analyse|analyze|reason|think|decide|" +
+            "which is better|pros and cons|trade-?off|proof|calculate|" +
+            "math|research|strategy|should i|what if|evaluate|" +
+            "কেন|তুলনা|কোনটা ভালো|হিসাব করো)",
+        RegexOption.IGNORE_CASE,
+    )
+    private val DEBUG_RE = Regex(
+        "(debug|bug|error|crash|ভুল|সমস্যা)",
+        RegexOption.IGNORE_CASE,
+    )
+    private val URL_OR_CODE_RE = Regex(
+        "https?://|```|[a-z0-9_-]+\\.(tsx?|jsx?|html|css|json|py|md)\\b|" +
+            "[/\\\\][\\w.-]+",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * Model tier for one user prompt (site classifyTask + intent
+     * gate): greeting / casual / pure explanation -> [TaskClass.CHAT]
+     * (cheap chain, never Hydrogen); explicit plan/review or
+     * reasoning -> [TaskClass.PLANNING]; build/code work ->
+     * [TaskClass.CODING]; anything else is chat on the cheap chain
+     * (tools stay available — only the model tier differs, so a
+     * misread costs quality, never capability).
+     */
+    fun classifyPrompt(prompt: String): TaskClass {
+        val trimmed = prompt.trim()
+        if (trimmed.isEmpty()) return TaskClass.CHAT
+        val clean = trimmed.lowercase()
+            .replace(Regex("[!?.।,~`'\"]+"), "").trim()
+        if (GREETING_RE.matches(clean)) return TaskClass.CHAT
+        // Combined greeting, e.g. "আসসালামু আলাইকুম, কেমন আছো?"
+        val segments = trimmed.split(Regex("[,،;]+"))
+            .map {
+                it.lowercase().replace(Regex("[!?.।~`'\"]+"), "").trim()
+            }
+            .filter { it.isNotEmpty() }
+        if (segments.size > 1 && segments.all {
+                GREETING_RE.matches(it) || CASUAL_QUESTION_RE.containsMatchIn(it)
+            }
+        ) {
+            return TaskClass.CHAT
+        }
+        if (CASUAL_QUESTION_RE.containsMatchIn(clean) &&
+            clean.split(Regex("\\s+")).size <= 8
+        ) {
+            return TaskClass.CHAT
+        }
+        // Pure explanation (site STEP 7): cheap direct answer, unless
+        // a build/change verb or the user's own code keeps it work.
+        if (EXPLAIN_RE.containsMatchIn(trimmed) &&
+            !BUILD_CHANGE_RE.containsMatchIn(trimmed) &&
+            !OWN_CODE_RE.containsMatchIn(trimmed) &&
+            !URL_OR_CODE_RE.containsMatchIn(trimmed)
+        ) {
+            return TaskClass.CHAT
+        }
+        // Plan/review first when no build verb: "plan a website" and
+        // "review my code" are Hydrogen planning work, not coding.
+        if (PLAN_REVIEW_RE.containsMatchIn(trimmed) &&
+            !BUILD_CHANGE_RE.containsMatchIn(trimmed)
+        ) {
+            return TaskClass.PLANNING
+        }
+        // Reasoning/compare with no build or debug verb is planning
+        // work even when it names coding topics ("which is better,
+        // react or plain html"); a debug/error ask stays coding.
+        if (REASONING_RE.containsMatchIn(trimmed) &&
+            !BUILD_CHANGE_RE.containsMatchIn(trimmed) &&
+            !DEBUG_RE.containsMatchIn(trimmed)
+        ) {
+            return TaskClass.PLANNING
+        }
+        if (URL_OR_CODE_RE.containsMatchIn(trimmed) ||
+            CODING_RE.containsMatchIn(trimmed)
+        ) {
+            return TaskClass.CODING
+        }
+        return TaskClass.CHAT
+    }
+
+    /**
+     * Display name for a model, matching the site's catalog labels
+     * (secretsManager PROVIDER_CATALOG / apiOrchestrator curated
+     * list): "Gemini 3.5 Flash Lite", "Gemini 4 Hydrogen",
+     * "OpenRouter Free Auto-Router", "GPT-OSS 120B", … Unknown ids
+     * (discovery lanes) are prettified, never shown as a raw
+     * `provider/model-id` slug.
+     */
+    fun modelLabel(providerId: String, model: String): String {
+        val bare = bareModelId(providerId, model.trim())
+        MODEL_LABELS[bare]?.let { return it }
+        MODEL_LABELS[bare.removeSuffix(":free")]?.let {
+            return "$it (:free)"
+        }
+        if (bare.isBlank()) {
+            return byId(providerId)?.displayName ?: providerId
+        }
+        val free = bare.endsWith(":free")
+        val pretty = bare.removeSuffix(":free")
+            .substringAfterLast('/')
+            .split('-', '_')
+            .filter { it.isNotEmpty() }
+            .joinToString(" ") { word ->
+                when {
+                    word.equals("gpt", true) -> "GPT"
+                    word.equals("oss", true) -> "OSS"
+                    word.equals("ai", true) -> "AI"
+                    word.any { it.isDigit() } -> word.uppercase()
+                    else -> word.replaceFirstChar { it.uppercase() }
+                }
+            }
+        return if (free) "$pretty (:free)" else pretty
+    }
+
+    private val MODEL_LABELS = mapOf(
+        "gemini-3.5-flash-lite" to "Gemini 3.5 Flash Lite",
+        "gemini-3.8-flash" to "Gemini 3.8 Flash",
+        "gemini-3.6-flash" to "Gemini 3.6 Flash",
+        "gemini-3.1-flash-lite" to "Gemini 3.1 Flash Lite",
+        "gemini-3.1-pro" to "Gemini 3.1 Pro",
+        "gemini-4-hydrogen" to "Gemini 4 Hydrogen",
+        "openrouter/free" to "OpenRouter Free Auto-Router",
+        "kilo-auto/free" to "Kilo Free Auto-Router",
+        "openai/gpt-oss-120b" to "GPT-OSS 120B",
+        "openai/gpt-oss-20b" to "GPT-OSS 20B",
+        "google/gemma-4-31b-it" to "Gemma 4 31B",
+        "google/gemma-4-26b-a4b-it" to "Gemma 4 26B",
+        "nvidia/nemotron-3-ultra-550b-a55b" to "Nemotron 3 Ultra 550B",
+        "openai-fast" to "Pollinations OpenAI Fast (free)",
+    )
 
     /** Gemini wants bare ids: strip `google/` or `gemini/` prefixes (R8 §1.1). */
     fun bareModelId(providerId: String, model: String): String =

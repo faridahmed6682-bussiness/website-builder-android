@@ -16,13 +16,21 @@
   শেষ হলে বা উত্তরের দরকার হলে নোটিফিকেশন আসে।
 - **ইন-অ্যাপ ব্রাউজার** — সহকারী নিজে ওয়েবসাইট ঘেঁটে কাজ করে; চাইলে
   নিজে চালিয়েও নিতে পারবেন।
-- **এক-ট্যাপ কানেক্টর** — GitHub, Gmail, Calendar, Drive, Facebook Page,
-  Supabase, Railway, Stripe, Sentry, Figma ইত্যাদি।
+- **কানেক্টর** — GitHub যুক্ত হয় ডিভাইস-কোড দিয়ে (একবার OAuth App
+  Client ID বসাতে হয়) অথবা PAT বসিয়ে; Gmail/Calendar/Drive শুধু পড়ার
+  জন্য, নিজের Google Cloud Android Client ID বসিয়ে যুক্ত করতে হয়।
+  Facebook Page, Supabase, Railway, Stripe, Sentry, Figma এখনো আসছে —
+  কার্ডে কারণ দেখায়, এখন যুক্ত করা যায় না। WhatsApp শুধু wa.me শেয়ার
+  শর্টকাট (বার্তা আসে না)। সংযোগ সাইন-ইন অ্যাকাউন্টের সঙ্গে বাঁধা:
+  অন্য অ্যাকাউন্টে সাইন ইন করলে আগের সংযোগ মুছে না গিয়ে আলাদা করে
+  রাখা হয়, ওই অ্যাকাউন্টে ফিরলেই আবার পাওয়া যায়।
 - **কী ও ফ্রি মডেল** — নিজের Gemini/Groq/OpenRouter কী (কী ট্যাব) অথবা
   কী-ছাড়া ফ্রি মডেল; হালকা কাজ ফোন থেকেই সরাসরি চলে, ভারী যাচাই/MCP
   কাজ যায় Render সার্ভারে (অ্যাপ খুললেই সার্ভার জাগানো হয়)।
-- **সাইন ইন** — Firebase Auth (Google) + Firestore, ওয়েবসাইটের একই
-  প্রজেক্ট; প্রতি-চ্যাট অবস্থা অ্যাপ বন্ধ করে খুললেও থাকে।
+- **সাইন ইন** — Firebase Auth (Google), ওয়েবসাইটের একই প্রজেক্ট;
+  সাইন ইন থাকলে চ্যাট Firestore-এ সিঙ্ক হয়। অ্যাপের সেটিংস/পছন্দ
+  সিঙ্ক হয় না — সেগুলো শুধু এই ফোনেই থাকে। প্রতি-চ্যাট অবস্থা অ্যাপ
+  বন্ধ করে খুললেও থাকে।
 
 ## ইনস্টল
 
@@ -122,13 +130,22 @@ Bengali-first Android app: the mobile version of the website-builder agent.
   off; a notification arrives when done or when input is needed.
 - **In-app browser** — the agent browses and acts on websites itself; you
   can take over manually.
-- **One-tap connectors** — GitHub, Gmail, Calendar, Drive, Facebook Page,
-  Supabase, Railway, Stripe, Sentry, Figma, and more.
+- **Connectors** — GitHub connects via device code (needs a one-time
+  OAuth App Client ID) or a pasted PAT; Gmail/Calendar/Drive are
+  read-only and need your own Google Cloud Android Client ID.
+  Facebook Page, Supabase, Railway, Stripe, Sentry and Figma are
+  coming soon — their cards say why and cannot be connected yet.
+  WhatsApp is only a wa.me share shortcut (no receiving). Connections
+  are bound to the signed-in account: signing in with a different
+  account quarantines (never deletes) the previous account's
+  connections, and they return when that account signs in again.
 - **Keys + free models** — your own Gemini/Groq/OpenRouter keys (Keys tab)
   or keyless free models; light work runs phone-direct, heavy verify/MCP
   goes to the Render server (woken when the app opens).
-- **Sign-in** — Firebase Auth (Google) + Firestore, same project as the
-  website; per-chat state survives closing and reopening the app.
+- **Sign-in** — Firebase Auth (Google), same project as the website;
+  chats sync to Firestore while signed in. App settings/preferences
+  do not sync — they stay on this phone only. Per-chat state survives
+  closing and reopening the app.
 
 ## Install
 

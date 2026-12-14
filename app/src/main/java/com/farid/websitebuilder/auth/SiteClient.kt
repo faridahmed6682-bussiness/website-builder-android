@@ -543,7 +543,7 @@ class SiteClient internal constructor(
             // first stream's cancel target (audit M7).
             trySend(
                 SiteChatEvent.Error(
-                    "আগের উত্তর এখনো চলছে — শেষ হলে আবার পাঠান।",
+                    "The previous reply is still running — send again when it finishes.",
                 ),
             )
             close()

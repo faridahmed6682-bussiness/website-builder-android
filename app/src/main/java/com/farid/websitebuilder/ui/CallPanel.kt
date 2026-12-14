@@ -40,33 +40,36 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 
 /**
- * আধুনিক কল স্ক্রিন (full-screen-ish overlay) + চ্যাট হেডারে কল বোতাম।
+ * Modern call screen (full-screen-ish overlay) + call button in the
+ * chat header.
  *
- * MainActivity-তে মাত্র দুই লাইন hook লাগে (onCreate-এ, setupBackPress()
- * এর পরে — Back callback LIFO, তাই কল স্ক্রিনের minimize-কে সবার শেষে
- * register করতে হয়, নইলে MainActivity-র back handler আগে জিতে যায়):
+ * MainActivity needs only a two-line hook (in onCreate, after
+ * setupBackPress() — back callbacks are LIFO, so the call screen's
+ * minimize must register last, or MainActivity's back handler wins):
  *
  *     private var callPanel: CallPanel? = null
  *     callPanel = CallPanel.install(this) { startCall() }
  *
- * তারপর সব এখানেই হয়:
- *  - হেডারে শুধু 📞 আইকন (activity_main.xml-এর btnCallTop; বড়
- *    পিন-প্যানেল লুকানো থাকে); কল না চললে ট্যাপে [onStartCall]
- *    (MainActivity.startCall — অনুমতি + সেশন সেখানেই), কল চললে
- *    ট্যাপে কল স্ক্রিন আবার খোলে।
- *  - [LiveCallService.state] inCall হলেই কল স্ক্রিন নিজে খোলে;
- *    "ছোট করুন"/Back-এ ছোট হয়, কল চলতে থাকে, নোটিফিকেশন ও
- *    📞 আইকন তখন ভরসা। কল শেষে স্ক্রিন বন্ধ হয়ে আইকনেই ফেরে।
- *    নতুন কলে আবার খোলে।
- *  - অবস্থা (শুনছি/ভাবছে/বলছি/মিউট), টাইমার, ট্রান্সক্রিপ্ট
- *    (ACTION_CALL_STATE broadcast), মিউট, স্পিকার, ট্যাপ-টু-টক, কল শেষ।
- *  - কল শুরুতে স্পিকার নিজে চালু হয় (সহকারী-কলের স্বাভাবিক রুট;
- *    MODE_IN_COMMUNICATION-এর ডিফল্ট ইয়ারপিসে TTS প্রায় শোনাই যায় না),
- *    কল শেষে আগের রুটে ফিরে যায়। স্পিকার বোতামে যেকোনো সময় বদলানো যায়।
+ * Everything else happens here:
+ *  - Header shows only a 📞 icon (btnCallTop in activity_main.xml; the
+ *    big pinned panel stays hidden); with no call running, a tap calls
+ *    [onStartCall] (MainActivity.startCall — permission + session live
+ *    there); during a call, a tap reopens the call screen.
+ *  - The call screen opens by itself once [LiveCallService.state] is
+ *    inCall; Minimize/Back shrinks it while the call continues, with
+ *    the notification and 📞 icon as the way back. When the call ends
+ *    the screen closes back to the icon; a new call reopens it.
+ *  - Status (listening/thinking/speaking/muted), timer, transcript
+ *    (ACTION_CALL_STATE broadcast), mute, speaker, tap-to-talk, end call.
+ *  - The speaker turns on by itself at call start (the natural route
+ *    for an assistant call; TTS is barely audible on the default
+ *    MODE_IN_COMMUNICATION earpiece) and the prior route is restored
+ *    at call end. The speaker button can change it at any time.
  *
- * কোনো নতুন permission লাগে না: স্পিকার রুট বদলাতে MODIFY_AUDIO_SETTINGS
- * manifest-এ আগেই আছে। কল নিজে চালায় bg/LiveCallService (mic FGS +
- * CallStyle নোটিফিকেশন) — এই ক্লাস শুধু তার মুখ।
+ * No new permission is needed: MODIFY_AUDIO_SETTINGS for changing the
+ * speaker route is already in the manifest. The call itself is run by
+ * bg/LiveCallService (mic FGS + CallStyle notification) — this class
+ * is only its face.
  */
 class CallPanel private constructor(
     private val activity: AppCompatActivity,
@@ -145,7 +148,7 @@ class CallPanel private constructor(
 
     val isShowing: Boolean get() = ::overlay.isInitialized && overlay.visibility == View.VISIBLE
 
-    /** কল স্ক্রিন খোলা (কল না চললেও খোলা যায় — অবস্থা সত্যিটাই বলবে)। */
+    /** Open the call screen (may open with no call running — status tells the truth). */
     fun show() {
         minimizedForStartedAt = 0L
         persistedMinimizedFor = 0L
@@ -163,7 +166,7 @@ class CallPanel private constructor(
         if (::nameText.isInitialized) nameText.text = name
     }
 
-    /** ছোট করা: কল চলতে থাকে, 📞 আইকন + নোটিফিকেশন থাকে। */
+    /** Minimize: the call continues; the 📞 icon + notification remain. */
     fun minimize() {
         if (lastState.inCall) {
             minimizedForStartedAt = lastState.startedAtWallMs
@@ -317,10 +320,11 @@ class CallPanel private constructor(
     }
 
     /**
-     * হেডারের ডানদিকে 📞 আইকন: activity_main.xml-এর btnCallTop থাকলে
-     * সেটাই ব্যবহার হয় (দ্বিতীয় আইকন বসে না); না থাকলে tvStatus-এর
-     * ঠিক আগে নিজে বসিয়ে নেয়। হেডার না পেলে বোতাম ছাড়াই চলবে —
-     * ক্র্যাশ নয়। বড় পিন-প্যানেল লুকানো থাকে, এই আইকনই একমাত্র প্রবেশ।
+     * 📞 icon at the right of the header: if activity_main.xml has
+     * btnCallTop it is used as-is (no second icon); otherwise one is
+     * inserted just before tvStatus. No header means no button — never
+     * a crash. The big pinned panel stays hidden; this icon is the
+     * only entry point.
      */
     private fun installHeaderButton() {
         activity.findViewById<Button>(R.id.btnCallTop)?.let { existing ->
@@ -364,7 +368,7 @@ class CallPanel private constructor(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(color(R.color.surface), color(R.color.primary_container)),
             )
-            // নিচের চ্যাটে ট্যাপ যেন না পড়ে।
+            // Keep taps from falling through to the chat below.
             isClickable = true
             isFocusable = true
         }
@@ -380,7 +384,7 @@ class CallPanel private constructor(
             insets
         }
 
-        // উপরের সারি: ছোট করুন | লাইভ কল | (ভারসাম্যের ফাঁকা জায়গা)
+        // Top row: Minimize | Live call | (balancing spacer)
         val topRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -400,7 +404,7 @@ class CallPanel private constructor(
             ViewGroup.LayoutParams.WRAP_CONTENT, dp(48),
         ))
         topRow.addView(TextView(activity).apply {
-            text = "লাইভ কল"
+            text = "Live call"
             textSize = 14f
             setTextColor(color(R.color.text_secondary))
             gravity = Gravity.CENTER
@@ -412,7 +416,7 @@ class CallPanel private constructor(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
         ))
 
-        // অ্যাভাটার + পালস রিং
+        // Avatar + pulse ring
         val avatarFrame = FrameLayout(activity)
         ring = View(activity).apply {
             background = ringDrawable(color(R.color.tertiary))
@@ -422,7 +426,7 @@ class CallPanel private constructor(
             gravity = Gravity.CENTER
         })
         // The real avatar (user-chosen photo or generated default)
-        // and assistant name — this used to be a hardcoded "স" glyph
+        // and assistant name — this used to be a hardcoded initial glyph
         // on a gradient, ignoring avatar set/change entirely.
         avatarView = AvatarView.create(activity, sizeDp = 112f).apply {
             contentDescription = activity.getString(R.string.call_assistant)
@@ -480,7 +484,7 @@ class CallPanel private constructor(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
         ))
 
-        // ট্যাপ-টু-টক বড় বোতাম
+        // Big tap-to-talk button
         tapButton = Button(activity).apply {
             textSize = 15f
             minWidth = 0
@@ -493,7 +497,7 @@ class CallPanel private constructor(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(56),
         ).apply { bottomMargin = dp(22) })
 
-        // মিউট | স্পিকার | কল শেষ
+        // Mute | Speaker | End call
         val controls = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -520,7 +524,7 @@ class CallPanel private constructor(
         }
         endButton = end.first
         end.first.apply {
-            rotation = 135f // হ্যান্ডসেট নামানো ভঙ্গি
+            rotation = 135f // handset-down pose
             background = oval(color(R.color.error))
             contentDescription = activity.getString(R.string.call_end)
         }
@@ -531,7 +535,7 @@ class CallPanel private constructor(
         return root
     }
 
-    /** গোল বোতাম + নিচে লেবেলের কলাম। */
+    /** Round button with a label below it. */
     private fun controlColumn(
         glyph: String,
         label: String,
@@ -578,7 +582,7 @@ class CallPanel private constructor(
             // for a new call after panel recreate.
             val transcriptFromOtherCall =
                 persistedStartedAt != state.startedAtWallMs
-            // নতুন কল: স্পিকার নিজে চালু (একবারই, তারপর ব্যবহারকারীর হাতে)।
+            // New call: speaker on by itself (once; then it is the user's).
             // Headset already routing the call: leave it alone (M11).
             if (speakerAutoForStartedAt != state.startedAtWallMs) {
                 speakerAutoForStartedAt = state.startedAtWallMs
@@ -643,11 +647,11 @@ class CallPanel private constructor(
         statusText.text = when {
             !state.inCall -> activity.getString(R.string.call_idle_status)
             // Pass-5 M2: suspension explained on the panel at once,
-            // not IDLE -> "কথা বলতে ট্যাপ করুন" with no reason.
+            // not IDLE -> "Tap to talk" with no reason.
             // (Hardcoded like other panel lines; a strings.xml entry
             // is on the wiring list.)
             state.focusSuspended ->
-                "অন্য কলের জন্য থেমে আছে — ওই কল শেষ হলে আবার চলবে"
+                "Paused for another call — it will resume when that call ends"
             state.muted && state.phase == LiveCallPhase.THINKING ->
                 activity.getString(R.string.call_muted_status)
             state.phase == LiveCallPhase.SPEAKING ->
@@ -695,7 +699,7 @@ class CallPanel private constructor(
             // Pass-5 M2/M3: suspended/muted tap is a recovery action,
             // label it as such even while a turn is thinking.
             state.focusSuspended ->
-                "🎤  ট্যাপ করে আবার শুরু করুন"
+                "🎤  Tap to resume"
             state.muted ->
                 "🎤  ${activity.getString(R.string.call_unmute)}"
             state.phase == LiveCallPhase.THINKING ->
@@ -745,7 +749,7 @@ class CallPanel private constructor(
         }
     }
 
-    /** মিনি-বারের অবস্থা-বিন্দু পর্যায় অনুযায়ী রঙিন করা। */
+    /** Tint the mini-bar status dot by phase. */
     private fun tintStripDot(state: LiveCallUiState) {
         if (!stripDotLookedUp) {
             stripDotLookedUp = true
@@ -904,7 +908,7 @@ class CallPanel private constructor(
         }
     }
 
-    /** True হলে রুট সত্যিই বদলেছে। Off = back to the prior route. */
+    /** True when the route really changed. Off = back to the prior route. */
     private fun setSpeaker(on: Boolean): Boolean {
         val manager = audioManager ?: return false
         snapshotRoute()
@@ -945,7 +949,7 @@ class CallPanel private constructor(
                 true
             }
         } catch (_: SecurityException) {
-            false // MODIFY_AUDIO_SETTINGS না থাকলে রুট ডিফল্টই থাকবে
+            false // without MODIFY_AUDIO_SETTINGS the route stays default
         }
     }
 
@@ -1025,9 +1029,9 @@ class CallPanel private constructor(
         private var persistedPriorSpeakerphoneOn = false
 
         /**
-         * হেডার কল বোতাম + কল স্ক্রিন বসানো। MainActivity.onCreate-এ
-         * setupLiveCallPanel()-এর পরে একবার ডাকলেই হবে; [onStartCall]
-         * হলো MainActivity-র নিজের startCall() (অনুমতি/সেশনসহ)।
+         * Install the header call button + call screen. Call once in
+         * MainActivity.onCreate after setupLiveCallPanel(); [onStartCall]
+         * is MainActivity's own startCall() (permission/session included).
          */
         fun install(
             activity: AppCompatActivity,

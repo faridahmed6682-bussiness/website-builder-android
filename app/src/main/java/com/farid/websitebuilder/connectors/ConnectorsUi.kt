@@ -58,7 +58,7 @@ import java.util.Base64
  * otherwise, pass-2 L2) with authorization-code + PKCE, and are marked
  * verified only after a real read-only API call answers (pass-2 H1).
  * Connectors with no working consumer/exchange yet (Facebook, the PAT
- * services) show an honest "এখনো আসছে" state and never start a flow
+ * services) show an honest "Coming soon" state and never start a flow
  * that cannot succeed; WhatsApp is a wa.me share shortcut only.
  *
  * The stored token is never displayed anywhere in this UI.
@@ -124,7 +124,7 @@ fun createConnectorsView(
     if (ConnectorStore.consumeWipeNotice(context)) {
         Toast.makeText(
             context,
-            "সংরক্ষিত সংযোগগুলো পড়া যায়নি বলে মুছে গেছে — দরকারি সার্ভিস আবার যুক্ত করুন।",
+            "Saved connections could not be read and were deleted — reconnect the services you need.",
             Toast.LENGTH_LONG,
         ).show()
     }
@@ -137,13 +137,20 @@ fun createConnectorsView(
         maybeReplayPendingDisconnect(context, store, config, scope, ::render)
         list.removeAllViews()
         list.addView(TextView(context).apply {
-            text = "কানেক্টর"
+            text = "Connectors"
             textSize = 22f
             setTypeface(typeface, Typeface.BOLD)
         })
         list.addView(TextView(context).apply {
-            text = "যুক্ত ও যাচাই হওয়া সার্ভিসগুলো এজেন্ট ব্যবহার করতে পারবে। " +
-                "টোকেন এই ফোনেই এনক্রিপ্ট করে রাখা হয়, কোথাও দেখানো হয় না। " +
+            text = "The agent can use connected and verified services. " +
+                "Tokens are encrypted and stored on this phone only; they are never shown anywhere. " +
+                // Slice C disclosure: connections belong to the
+                // signed-in Firebase account, not the device.
+                "Connections are tied to the signed-in account: if you sign in with " +
+                "another account, the previous account's connections are kept separately " +
+                "instead of being deleted, and they will be available again when you return to that account. " +
+                "If you connect while signed out, the connection will be linked to the next " +
+                "account you sign in with. " +
                 GOOGLE_CONTENT_DISCLOSURE_BN
             textSize = 13f
             setPadding(0, dp(context, 4), 0, dp(context, 12))
@@ -272,9 +279,9 @@ private fun connectorCard(
         // strings are one-lined (pass-5 L2).
         card.addView(TextView(context).apply {
             text = if (status.grantedScopes.isEmpty()) {
-                "অনুমতি: অজানা — আবার যাচাই করে জানুন"
+                "Permissions: unknown — verify again to check"
             } else {
-                "অনুমতি: " + status.grantedScopes.joinToString(", ") {
+                "Permissions: " + status.grantedScopes.joinToString(", ") {
                     oneLineGitHubText(it, 60)
                 }
             }
@@ -308,24 +315,24 @@ private fun connectorCard(
     }
     val legacyNotice = when {
         legacyExcess.isNotEmpty() && isGitHub ->
-            "⚠ পুরনো বেশি অনুমতির সংযোগ (" +
+            "⚠ Old connection with excess permissions (" +
                 legacyExcess.joinToString(", ") {
                     oneLineGitHubText(it.substringAfterLast('/'), 60)
                 } +
-                ") — নিরাপত্তার জন্য বিচ্ছিন্ন করে আবার যুক্ত করুন; " +
-                "সাধারণ কাজে repo, read:user-ই যথেষ্ট।"
+                ") — for safety, disconnect and reconnect; " +
+                "repo, read:user are enough for normal work."
         legacyExcess.isNotEmpty() ->
-            "⚠ পুরনো বেশি অনুমতির সংযোগ (" +
+            "⚠ Old connection with excess permissions (" +
                 legacyExcess.joinToString(", ") {
                     oneLineGitHubText(it.substringAfterLast('/'), 60)
                 } +
-                ") — নিরাপত্তার জন্য বিচ্ছিন্ন করে আবার যুক্ত করুন, এখন শুধু পড়ার অনুমতি লাগবে।"
+                ") — for safety, disconnect and reconnect; only read permission is needed now."
         status.connected && !def.available ->
-            "⚠ পুরনো টোকেন সংরক্ষিত আছে, কিন্তু এই সার্ভিসের টুল এখনো আসেনি — " +
-                "ব্যবহার হয় না; বিচ্ছিন্ন করে মুছে ফেলাই ভালো।"
+            "⚠ An old token is stored, but this service's tools are not available yet — " +
+                "it is not used; it is best to disconnect and delete it."
         def.isGoogle && config.hasConflictingLegacyGoogleClientIds() ->
-            "⚠ পুরনো আলাদা আলাদা Google Client ID পাওয়া গেছে — একটি shared " +
-                "Client ID সংরক্ষণ করুন, না হলে কোনো সংযোগ কাজ নাও করতে পারে।"
+            "⚠ Old, differing Google Client IDs were found — save one shared " +
+                "Client ID, otherwise some connections may not work."
         else -> null
     }
     if (legacyNotice != null) {
@@ -342,7 +349,7 @@ private fun connectorCard(
     val buttons = mutableListOf<AppCompatButton>()
 
     // An expired connection must offer reconnect (the status line says
-    // "আবার যুক্ত করুন"), not only disconnect.
+    // "Reconnect"), not only disconnect.
     fun connect() {
         if (!connectorDialogMayOpen(
                 connectorDialogLastOpenedAt, "connect:" + def.id,
@@ -374,13 +381,13 @@ private fun connectorCard(
         text = when {
             // A legacy stored token on a now-unavailable connector can
             // still be disconnected; it just cannot be (re)connected.
-            status.connected && !needsReconnect -> "বিচ্ছিন্ন করুন"
-            !def.available -> "এখনো আসছে"
-            def.isShareOnly -> "WhatsApp-এ পাঠান"
-            needsReconnect -> "আবার যুক্ত করুন"
-            isGitHub -> "এক ক্লিকে যুক্ত করুন"
-            needsConfig -> "কনফিগ করুন"
-            else -> "যুক্ত করুন"
+            status.connected && !needsReconnect -> "Disconnect"
+            !def.available -> "Coming soon"
+            def.isShareOnly -> "Send via WhatsApp"
+            needsReconnect -> "Reconnect"
+            isGitHub -> "One-click connect"
+            needsConfig -> "Configure"
+            else -> "Connect"
         }
         setOnClickListener {
             if (status.connected && !needsReconnect) {
@@ -397,7 +404,7 @@ private fun connectorCard(
     buttons.add(mainButton)
     if (needsReconnect && status.connected) {
         buttons.add(AppCompatButton(context).apply {
-            text = "বিচ্ছিন্ন করুন"
+            text = "Disconnect"
             isEnabled = "disconnect:" + def.id !in connectorUiInFlight
             setOnClickListener {
                 confirmDisconnect(context, def, store, config, scope, this, rerender)
@@ -409,7 +416,7 @@ private fun connectorCard(
     // without disconnecting; tools stay unadvertised until it passes.
     if (def.isGoogle && status.connected && !status.verified && !needsReconnect) {
         buttons.add(AppCompatButton(context).apply {
-            text = "আবার যাচাই করুন"
+            text = "Verify again"
             // Pass-5 L5 (ui-rest): in-flight guard outside the
             // view tree; a rerender twin must not start a second
             // verify coroutine.
@@ -433,28 +440,28 @@ private fun connectorCard(
                         val label = GoogleApiClient(context).verify(def)
                         when {
                             store.markVerified(def.id, label, generation) ->
-                                toast(context, def.name + " যাচাই হয়েছে ✓")
+                                toast(context, def.name + " verified ✓")
                             !generationStillCurrent(
                                 generation, store.generation(def.id),
                             ) -> toast(
                                 context,
-                                def.name + "-এর সংযোগ বদলে গেছে — কার্ড থেকে অবস্থা দেখুন",
+                                def.name + " connection changed — check the status on the card",
                             )
                             else -> toast(
                                 context,
-                                def.name + " যাচাই সংরক্ষণ করা যায়নি — আবার চেষ্টা করুন",
+                                def.name + " verification could not be saved — try again",
                             )
                         }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        val reason = e.message ?: "যাচাই করা যায়নি"
+                        val reason = e.message ?: "Could not verify"
                         if (store.markUnverified(def.id, reason, generation)) {
-                            toast(context, def.name + " যাচাই হয়নি — " + reason)
+                            toast(context, def.name + " verification failed — " + reason)
                         } else {
                             toast(
                                 context,
-                                def.name + "-এর সংযোগ বদলে গেছে — কার্ড থেকে অবস্থা দেখুন",
+                                def.name + " connection changed — check the status on the card",
                             )
                         }
                     } finally {
@@ -475,7 +482,7 @@ private fun connectorCard(
             status.expiredButRefreshable)
     ) {
         buttons.add(AppCompatButton(context).apply {
-            text = "আবার যাচাই করুন"
+            text = "Verify again"
             isEnabled = "verify:" + def.id !in connectorUiInFlight
             setOnClickListener {
                 if (!tryAcquireConnectorUiAction(
@@ -491,7 +498,7 @@ private fun connectorCard(
                             .reverify()
                         toast(
                             context,
-                            "GitHub যাচাই হয়েছে ✓" +
+                            "GitHub verified ✓" +
                                 (verified.accountLabel?.let { " (" + oneLineGitHubText(it, 100) + ")" }
                                     ?: ""),
                         )
@@ -500,8 +507,8 @@ private fun connectorCard(
                     } catch (e: Exception) {
                         toast(
                             context,
-                            "GitHub যাচাই হয়নি — " + oneLineGitHubText(
-                                e.message ?: "যাচাই করা যায়নি", 300,
+                            "GitHub verification failed — " + oneLineGitHubText(
+                                e.message ?: "Could not verify", 300,
                             ),
                         )
                     } finally {
@@ -526,7 +533,7 @@ private fun connectorCard(
     ) {
         buttons.add(AppCompatButton(context).apply {
             // Shorter label: the long one ellipsised at 360dp (L4).
-            text = "Workflow যোগ করুন"
+            text = "Add workflow"
             setOnClickListener {
                 if (!connectorDialogMayOpen(
                         connectorDialogLastOpenedAt, "workflow:" + def.id,
@@ -536,36 +543,36 @@ private fun connectorCard(
                     return@setOnClickListener
                 }
                 AlertDialog.Builder(context)
-                    .setTitle("Workflow অনুমতি যোগ করবেন?")
+                    .setTitle("Add workflow permission?")
                     .setMessage(
-                        "এই অনুমতি (workflow scope) থাকলে টোকেন দিয়ে " +
-                            "CI workflow ফাইল (.github/workflows) পুশ " +
-                            "করা যায় — সেই workflow Actions secrets " +
-                            "নিয়ে চলতে পারে। শুধু workflow ফাইল " +
-                            "পুশ/বদলাতে চাইলে যোগ করুন; সাধারণ " +
-                            "repo কাজে লাগে না।" +
+                        "With this permission (workflow scope), the token can " +
+                            "push CI workflow files (.github/workflows) — " +
+                            "and that workflow can run with Actions secrets. " +
+                            "Add it only if you want to push or change workflow files; " +
+                            "it is not needed for normal " +
+                            "repo work." +
                             if (status.connected) {
                                 // Pass-5 L4: say plainly that the
                                 // current credential — a PAT
                                 // included — is replaced by a broad
                                 // OAuth token.
-                                "\n\nআবার সাইন-ইন হবে এবং বর্তমান " +
-                                    "সংযোগটি (টোকেন/PAT থাকলে সেটিসহ) " +
-                                    "বদলে repo, read:user, workflow " +
-                                    "অনুমতির OAuth টোকেন বসবে। " +
-                                    "ভিন্ন GitHub অ্যাকাউন্টে সাইন-ইন " +
-                                    "করলে সংযোগ সেই অ্যাকাউন্টের হয়ে যাবে।"
+                                "\n\nYou will sign in again and the current " +
+                                    "connection (including any token/PAT) " +
+                                    "will be replaced with an OAuth token with repo, read:user, workflow " +
+                                    "permissions. " +
+                                    "If you sign in with a different GitHub account, " +
+                                    "the connection will belong to that account."
                             } else {
                                 ""
                             },
                     )
-                    .setPositiveButton("যোগ করুন") { _, _ ->
+                    .setPositiveButton("Add") { _, _ ->
                         showGitHubDeviceFlow(
                             context, store, config, scope,
                             scopes = GitHubOAuth.WORKFLOW_SCOPES,
                         )
                     }
-                    .setNegativeButton("বাতিল", null)
+                    .setNegativeButton("Cancel", null)
                     .show()
             }
         })
@@ -576,7 +583,7 @@ private fun connectorCard(
     // Changing it while connected asks to disconnect first.
     if (def.isOAuth && def.available) {
         buttons.add(AppCompatButton(context).apply {
-            text = if (needsConfig) "Client ID বসান" else "Client ID বদলান"
+            text = if (needsConfig) "Set Client ID" else "Change Client ID"
             setOnClickListener {
                 showClientIdDialog(context, def, store, config, scope, rerender)
             }
@@ -587,11 +594,11 @@ private fun connectorCard(
         // Disconnect when refresh permanently fails — reconnect
         // and PAT fallback stay one tap away.
         buttons.add(AppCompatButton(context).apply {
-            text = "আবার যুক্ত করুন"
+            text = "Reconnect"
             setOnClickListener { connect() }
         })
         buttons.add(AppCompatButton(context).apply {
-            text = "টোকেন দিয়ে"
+            text = "Use token"
             setOnClickListener { showPatDialog(context, def, store, config, scope) }
         })
     }
@@ -599,11 +606,11 @@ private fun connectorCard(
         // Fallbacks stay one tap away: PAT paste, and the one-time
         // OAuth App Client ID that enables the one-click flow.
         buttons.add(AppCompatButton(context).apply {
-            text = "টোকেন দিয়ে"
+            text = "Use token"
             setOnClickListener { showPatDialog(context, def, store, config, scope) }
         })
         buttons.add(AppCompatButton(context).apply {
-            text = if (gitHubClientIdSet) "Client ID বদলান" else "Client ID বসান"
+            text = if (gitHubClientIdSet) "Change Client ID" else "Set Client ID"
             setOnClickListener {
                 showClientIdDialog(context, def, store, config, scope, rerender)
             }
@@ -651,28 +658,28 @@ internal fun statusLineBn(
     googleAccountMismatch: Boolean = false,
 ): String = when {
     def.isShareOnly ->
-        "শর্টকাট মাত্র — WhatsApp খুলে নিজে পাঠাতে হবে; বার্তা গ্রহণ/এজেন্ট চ্যানেল নেই"
+        "Shortcut only — WhatsApp will open and you send it yourself; no message receiving/agent channel"
     status.expiredButRefreshable -> buildString {
-        append("✓ যুক্ত আছে — টোকেনের মেয়াদ শেষ হলে নিজে থেকে নবায়ন হবে")
+        append("✓ Connected — the token will renew automatically when it expires")
         status.accountLabel?.let {
             append(" (").append(oneLineGitHubText(it, 100)).append(")")
         }
         if (!status.verified) {
-            append(" — ⚠ যাচাই হয়নি")
+            append(" — ⚠ not verified")
             status.verifyErrorBn?.let {
                 append(": ").append(oneLineGitHubText(it, 300))
             }
-            append(" (এজেন্ট টুল বন্ধ আছে)")
+            append(" (agent tools are disabled)")
         }
         if ("workflow" in status.grantedScopes) {
-            append(" — ⚠ workflow অনুমতি দেওয়া আছে")
+            append(" — ⚠ workflow permission granted")
         }
-        if (googleAccountMismatch) append(" — ⚠ অন্য Google সংযোগে ভিন্ন অ্যাকাউন্ট")
+        if (googleAccountMismatch) append(" — ⚠ different account in another Google connection")
     }
     status.connected && status.expired ->
-        "⚠ সংযোগের মেয়াদ শেষ — আবার যুক্ত করুন"
+        "⚠ Connection expired — reconnect"
     status.connected -> buildString {
-        append("✓ যুক্ত আছে")
+        append("✓ Connected")
         if (!status.accountLabel.isNullOrBlank()) {
             append(" (")
                 .append(oneLineGitHubText(status.accountLabel, 100))
@@ -680,43 +687,43 @@ internal fun statusLineBn(
         } else if (def.id == Connectors.GOOGLE_DRIVE.id) {
             // drive.file exposes no identity (pass-3 L5): say so instead
             // of implying the account is known/matching.
-            append(" (অ্যাকাউন্ট অজানা — Drive এই অনুমতিতে অ্যাকাউন্ট দেখায় না)")
+            append(" (account unknown — Drive does not show the account with this permission)")
         }
         if (!status.verified) {
-            append(" — ⚠ টোকেন যাচাই হয়নি")
+            append(" — ⚠ token not verified")
             status.verifyErrorBn?.let {
                 append(": ").append(oneLineGitHubText(it, 300))
             }
             if (def.isGoogle || def.id == Connectors.GITHUB.id) {
-                append(" (এজেন্ট টুল বন্ধ আছে)")
+                append(" (agent tools are disabled)")
             }
         }
-        if (!def.available) append(" — এই সার্ভিসের টুল এখনো আসেনি")
+        if (!def.available) append(" — this service's tools are not available yet")
         // Pass-5 L4: a granted workflow scope must stay visible;
         // it is excluded from the excess-scope warning by design,
         // so without this badge it persisted invisibly.
         if ("workflow" in status.grantedScopes) {
-            append(" — ⚠ workflow অনুমতি দেওয়া আছে")
+            append(" — ⚠ workflow permission granted")
         }
-        if (googleAccountMismatch) append(" — ⚠ অন্য Google সংযোগে ভিন্ন অ্যাকাউন্ট")
+        if (googleAccountMismatch) append(" — ⚠ different account in another Google connection")
     }
     !def.available -> "⏳ " + def.unavailableReasonBn
     needsConfig ->
-        "⚙ কনফিগ দরকার: আগে OAuth Client ID বসাতে হবে, তারপর সাইন-ইন করা যাবে"
+        "⚙ Configuration needed: enter an OAuth Client ID first, then you can sign in"
     def.id == Connectors.GITHUB.id && gitHubClientIdSet ->
-        "যুক্ত নয় — এক ক্লিকে GitHub সাইন-ইন করে যুক্ত করুন"
+        "Not connected — connect with one-click GitHub sign-in"
     def.id == Connectors.GITHUB.id ->
-        "যুক্ত নয় — এক ক্লিকের জন্য একবার Client ID লাগবে, অথবা টোকেন দিয়ে এখনই যুক্ত করুন"
-    def.isOAuth -> "যুক্ত নয় — সাইন-ইন করে যুক্ত করুন"
-    else -> "যুক্ত নয় — টোকেন দিয়ে যুক্ত করুন"
+        "Not connected — one-click connect needs a one-time Client ID, or connect now with a token"
+    def.isOAuth -> "Not connected — sign in to connect"
+    else -> "Not connected — connect with a token"
 }
 
 /** Honest unavailable state: reason + what is needed, no dead flow. */
 private fun showUnavailableDialog(context: Context, def: ConnectorDef) {
     AlertDialog.Builder(context)
-        .setTitle(def.name + " — এখনো আসছে")
+        .setTitle(def.name + " — coming soon")
         .setMessage(def.unavailableReasonBn + "\n\n" + def.tokenHelpBn)
-        .setPositiveButton("বুঝেছি", null)
+        .setPositiveButton("Got it", null)
         .show()
 }
 
@@ -727,12 +734,12 @@ private fun showUnavailableDialog(context: Context, def: ConnectorDef) {
  */
 private fun showWhatsAppShareDialog(context: Context, def: ConnectorDef) {
     val phoneInput = EditText(context).apply {
-        hint = "নম্বর (দেশের কোডসহ, যেমন +8801…; খালি রাখলে WhatsApp জিজ্ঞেস করবে)"
+        hint = "Number (with country code, e.g. +8801…; leave blank and WhatsApp will ask)"
         inputType = InputType.TYPE_CLASS_PHONE
         setSingleLine(true)
     }
     val messageInput = EditText(context).apply {
-        hint = "বার্তা লিখুন"
+        hint = "Write a message"
         inputType = InputType.TYPE_CLASS_TEXT or
             InputType.TYPE_TEXT_FLAG_MULTI_LINE or
             InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
@@ -749,20 +756,20 @@ private fun showWhatsAppShareDialog(context: Context, def: ConnectorDef) {
         addView(messageInput)
     }
     AlertDialog.Builder(context)
-        .setTitle("WhatsApp-এ পাঠান")
+        .setTitle("Send via WhatsApp")
         .setView(container)
-        .setPositiveButton("WhatsApp খুলুন") { _, _ ->
+        .setPositiveButton("Open WhatsApp") { _, _ ->
             val url = whatsAppShareUrl(
                 phoneInput.text?.toString(),
                 messageInput.text?.toString().orEmpty(),
             )
             if (url == null) {
-                toast(context, "নম্বর/বার্তা ঠিক নেই — দেশের কোডসহ নম্বর (01 দিয়ে শুরু নয়) অথবা বার্তা দিন")
+                toast(context, "Invalid number/message — enter a number with country code (not starting with 01) or a message")
             } else {
                 openUrl(context, url)
             }
         }
-        .setNegativeButton("বাতিল", null)
+        .setNegativeButton("Cancel", null)
         .show()
 }
 
@@ -777,20 +784,20 @@ private fun showGitHubConnectOptions(
     rerender: () -> Unit,
 ) {
     AlertDialog.Builder(context)
-        .setTitle("GitHub যুক্ত করুন")
+        .setTitle("Connect GitHub")
         .setMessage(
-            "এক ক্লিকে সাইন-ইন করে যুক্ত করতে একবার GitHub OAuth App-এর " +
-                "Client ID বসাতে হবে (Device Flow চালু করে)। তারপর থেকে " +
-                "শুধু কোড দেখে অনুমতি দিলেই যুক্ত হবে।\n\n" +
-                "অথবা এখনই Personal Access Token দিয়ে যুক্ত করতে পারেন।",
+            "To connect with one-click sign-in, you need to enter a GitHub OAuth App " +
+                "Client ID once (with Device Flow enabled). After that, " +
+                "just approve with the code and you will be connected.\n\n" +
+                "Or connect now with a Personal Access Token.",
         )
-        .setPositiveButton("Client ID বসান") { _, _ ->
+        .setPositiveButton("Set Client ID") { _, _ ->
             showClientIdDialog(context, def, store, config, scope, rerender)
         }
-        .setNeutralButton("টোকেন দিয়ে যুক্ত করুন") { _, _ ->
+        .setNeutralButton("Connect with token") { _, _ ->
             showPatDialog(context, def, store, config, scope)
         }
-        .setNegativeButton("বাতিল", null)
+        .setNegativeButton("Cancel", null)
         .show()
 }
 
@@ -811,12 +818,12 @@ private fun showGitHubDeviceFlow(
     // outside the view tree (rerender twins cannot stack polls
     // that supersede each other with error toasts).
     if (!tryAcquireConnectorUiAction(connectorUiInFlight, "device-flow")) {
-        toast(context, "GitHub সাইন-ইন ইতিমধ্যে চলছে — আগের জানালাটি শেষ করুন")
+        toast(context, "GitHub sign-in is already in progress — finish the previous window")
         return
     }
     val oauth = GitHubOAuth(context, store, config)
     val codeText = TextView(context).apply {
-        text = "কোড আসছে…"
+        text = "Getting code…"
         textSize = 28f
         setTypeface(typeface, Typeface.BOLD)
         gravity = Gravity.CENTER
@@ -828,27 +835,27 @@ private fun showGitHubDeviceFlow(
         orientation = LinearLayout.VERTICAL
         setPadding(dp(context, 20), dp(context, 8), dp(context, 20), 0)
         addView(TextView(context).apply {
-            text = "GitHub-এর পেজ খুললে এই কোডটি বসিয়ে অনুমতি দিন। " +
-                "অনুমতি দিলেই এখানে নিজে নিজে যুক্ত হয়ে যাবে।"
+            text = "When the GitHub page opens, enter this code and approve. " +
+                "Once you approve, the connection will complete here automatically."
             textSize = 13f
         })
         addView(codeText)
         addView(AppCompatButton(context).apply {
-            text = "কোড কপি করুন"
+            text = "Copy code"
             setOnClickListener {
                 val code = userCode ?: return@setOnClickListener
                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE)
                     as? ClipboardManager
                 clipboard?.setPrimaryClip(ClipData.newPlainText("GitHub code", code))
-                Toast.makeText(context, "কোড কপি হয়েছে", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Code copied", Toast.LENGTH_SHORT).show()
             }
         })
     }
     val dialog = AlertDialog.Builder(context)
-        .setTitle("GitHub — এক ক্লিকে যুক্ত করুন")
+        .setTitle("GitHub — one-click connect")
         .setView(container)
-        .setPositiveButton("GitHub পেজ খুলুন", null)
-        .setNegativeButton("বাতিল", null)
+        .setPositiveButton("Open GitHub page", null)
+        .setNegativeButton("Cancel", null)
         .create()
     val job = scope.launch {
         try {
@@ -862,7 +869,7 @@ private fun showGitHubDeviceFlow(
             dialog.dismiss()
             toast(
                 context,
-                "GitHub যুক্ত হয়েছে ✓" +
+                "GitHub connected ✓" +
                     (status.accountLabel?.let { " (" + oneLineGitHubText(it, 100) + ")" } ?: ""),
             )
         } catch (e: CancellationException) {
@@ -872,8 +879,8 @@ private fun showGitHubDeviceFlow(
             dialog.dismiss()
             toast(
                 context,
-                "যুক্ত করা যায়নি: " + oneLineGitHubText(
-                    e.message ?: "যুক্ত করা যায়নি", 300,
+                "Could not connect: " + oneLineGitHubText(
+                    e.message ?: "Could not connect", 300,
                 ),
             )
         } finally {
@@ -883,7 +890,7 @@ private fun showGitHubDeviceFlow(
     dialog.setOnShowListener {
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             verificationUrl?.let { openUrl(context, it) }
-                ?: toast(context, "কোড এখনো আসেনি, একটু অপেক্ষা করুন")
+                ?: toast(context, "The code has not arrived yet; please wait a moment")
         }
         dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
             job.cancel()
@@ -923,21 +930,21 @@ private fun confirmDisconnect(
         otherId != def.id && store.status(otherId).connected
     }
     AlertDialog.Builder(context)
-        .setTitle(def.name + " বিচ্ছিন্ন করবেন?")
+        .setTitle(def.name + " — disconnect?")
         .setMessage(
             buildString {
-                append("সংরক্ষিত টোকেন এই ফোন থেকে মুছে যাবে। ")
+                append("The stored token will be deleted from this phone. ")
                 if (def.isGoogle) {
-                    append("Google অ্যাকাউন্ট থেকেও অনুমতি তুলে নেওয়ার চেষ্টা করা হবে। ")
+                    append("An attempt will also be made to revoke permission from the Google account. ")
                     if (otherGoogleConnected) {
-                        append("অন্য Google সংযোগও এতে প্রভাবিত হতে পারে — " +
-                            "দরকার হলে সেগুলো আবার যুক্ত করুন। ")
+                        append("Other Google connections may also be affected — " +
+                            "reconnect them if needed. ")
                     }
                 }
-                append("আবার যুক্ত করতে নতুন করে টোকেন/সাইন-ইন লাগবে।")
+                append("Reconnecting will require a new token/sign-in.")
             },
         )
-        .setPositiveButton("বিচ্ছিন্ন করুন") { _, _ ->
+        .setPositiveButton("Disconnect") { _, _ ->
             if (!tryAcquireConnectorUiAction(
                     connectorUiInFlight, "disconnect:" + def.id,
                 )
@@ -970,7 +977,7 @@ private fun confirmDisconnect(
                 if (def.isGoogle) {
                     store.markUnverified(
                         def.id,
-                        "বিচ্ছিন্ন করা হচ্ছে — আবার যুক্ত বা যাচাই করুন",
+                        "Disconnecting — reconnect or verify again",
                         expectedGeneration = generation,
                     )
                 }
@@ -1022,7 +1029,7 @@ private fun confirmDisconnect(
                         if (otherId != def.id && store.status(otherId).connected) {
                             store.markUnverified(
                                 otherId,
-                                def.name + " বাতিল হয়েছে — এই সংযোগও প্রভাবিত হতে পারে, আবার যাচাই করুন",
+                                def.name + " was revoked — this connection may also be affected; verify again",
                                 expectedGeneration = siblingGenerations[otherId],
                             )
                         }
@@ -1032,17 +1039,17 @@ private fun confirmDisconnect(
                     context,
                     when {
                         connectionChanged ->
-                            def.name + "-এর সংযোগ বদলে গেছে — কার্ড থেকে অবস্থা দেখুন"
+                            def.name + " connection changed — check the status on the card"
                         !erased ->
-                            def.name + " বিচ্ছিন্ন করা যায়নি — আবার চেষ্টা করুন"
+                            def.name + " could not be disconnected — try again"
                         def.isGoogle && revoked ->
-                            def.name + " বিচ্ছিন্ন হয়েছে — Google অ্যাকাউন্ট থেকেও " +
-                                "অনুমতি তুলে নেওয়া হয়েছে"
+                            def.name + " disconnected — permission was also revoked from the Google " +
+                                "account"
                         def.isGoogle ->
-                            def.name + " এই ফোন থেকে বিচ্ছিন্ন হয়েছে, কিন্তু Google " +
-                                "থেকে অনুমতি তোলা যায়নি — Google অ্যাকাউন্টের " +
-                                "Third-party access থেকে নিজে তুলে নিন"
-                        else -> def.name + " বিচ্ছিন্ন হয়েছে"
+                            def.name + " disconnected from this phone, but permission could not be revoked from Google " +
+                                "— remove it yourself under " +
+                                "Third-party access in your Google account"
+                        else -> def.name + " disconnected"
                     },
                 )
               } finally {
@@ -1051,7 +1058,7 @@ private fun confirmDisconnect(
               }
             }
         }
-        .setNegativeButton("বাতিল", null)
+        .setNegativeButton("Cancel", null)
         .create()
         .apply {
             setOnDismissListener {
@@ -1082,7 +1089,7 @@ private fun showPatDialog(
         return
     }
     val input = EditText(context).apply {
-        hint = "টোকেন পেস্ট করুন"
+        hint = "Paste token"
         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or
             InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         // A token must never be offered to autofill/password managers.
@@ -1093,13 +1100,13 @@ private fun showPatDialog(
         orientation = LinearLayout.VERTICAL
         setPadding(dp(context, 20), dp(context, 8), dp(context, 20), 0)
         addView(TextView(context).apply {
-            text = def.tokenHelpBn + "\n\nটোকেন বানানোর সময় নির্দেশনা: " +
+            text = def.tokenHelpBn + "\n\nWhen creating the token, grant: " +
                 // Align with device-flow DEFAULT_SCOPES: workflow
                 // is opt-in only (needed solely to push workflow
                 // files), never demanded up front (github M4).
                 if (def.id == Connectors.GITHUB.id) {
-                    "repo, read:user (workflow শুধু workflow ফাইল " +
-                        "পুশ করতে চাইলে আলাদা করে দিন)"
+                    "repo, read:user (add workflow separately only if you want to push workflow " +
+                        "files)"
                 } else {
                     def.scopes.joinToString(", ")
                 }
@@ -1108,7 +1115,7 @@ private fun showPatDialog(
         addView(input)
         def.tokenHelpUrl?.let { url ->
             addView(AppCompatButton(context).apply {
-                text = "টোকেন বানানোর পেজ খুলুন"
+                text = "Open token creation page"
                 gravity = Gravity.START
                 setOnClickListener { openUrl(context, url) }
             })
@@ -1116,13 +1123,13 @@ private fun showPatDialog(
     }
 
     AlertDialog.Builder(context)
-        .setTitle("${def.name} যুক্ত করুন")
+        .setTitle("Connect ${def.name}")
         .setView(container)
-        .setPositiveButton("যুক্ত করুন") { _, _ ->
+        .setPositiveButton("Connect") { _, _ ->
             val token = input.text?.toString()?.trim().orEmpty()
             input.text?.clear()
             if (token.isEmpty()) {
-                Toast.makeText(context, "টোকেন খালি — কিছু পেস্ট করুন", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Token is empty — paste something", Toast.LENGTH_SHORT).show()
                 return@setPositiveButton
             }
             if (!tryAcquireConnectorUiAction(
@@ -1139,20 +1146,20 @@ private fun showPatDialog(
                             .connectWithPat(token)
                         toast(
                             context,
-                            "GitHub যুক্ত হয়েছে ✓" +
+                            "GitHub connected ✓" +
                                 (status.accountLabel?.let { " (" + oneLineGitHubText(it, 100) + ")" } ?: ""),
                         )
                     } else {
                         store.saveToken(def.id, token, verified = false)
-                        toast(context, "${def.name} যুক্ত হয়েছে (টোকেন যাচাই হয়নি)")
+                        toast(context, "${def.name} connected (token not verified)")
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     toast(
                         context,
-                        "যুক্ত করা যায়নি: " + oneLineGitHubText(
-                            e.message ?: "যুক্ত করা যায়নি", 300,
+                        "Could not connect: " + oneLineGitHubText(
+                            e.message ?: "Could not connect", 300,
                         ),
                     )
                 } finally {
@@ -1160,7 +1167,7 @@ private fun showPatDialog(
                 }
             }
         }
-        .setNegativeButton("বাতিল", null)
+        .setNegativeButton("Cancel", null)
         .show()
 }
 
@@ -1197,12 +1204,12 @@ private fun showClientIdDialog(
         addView(TextView(context).apply {
             text = if (def.id == Connectors.GITHUB.id) {
                 // Device flow: no redirect URI is used at all.
-                "এক ক্লিকে যুক্ত করার জন্য একবার GitHub OAuth App বানাতে হবে:\n" +
+                "For one-click connect, create a GitHub OAuth App once:\n" +
                     "GitHub → Settings → Developer settings → OAuth Apps → New OAuth App।\n" +
-                    "Homepage URL যেকোনো (যেমন https://github.com), " +
-                    "Authorization callback URL-ও যেকোনো দিন — ডিভাইস ফ্লোতে লাগে না।\n" +
-                    "অ্যাপ তৈরি হলে “Enable Device Flow” চালু করে তার Client ID এখানে বসান।\n" +
-                    "Client Secret এখানে লাগবে না, দেবেনও না।"
+                    "Use any Homepage URL (e.g. https://github.com), " +
+                    "and any Authorization callback URL — it is not used in the device flow.\n" +
+                    "After creating the app, enable “Enable Device Flow” and enter its Client ID here.\n" +
+                    "The Client Secret is not needed here; do not enter it."
             } else {
                 def.tokenHelpBn +
                 if (def.isGoogle) {
@@ -1211,10 +1218,10 @@ private fun showClientIdDialog(
                     // the client ID. Showing websitebuilder://oauth/<id>
                     // here (the old text) sent users to register a URI
                     // Google can never accept.
-                    "\n\nClient Secret এখানে লাগবে না, দেবেনও না।"
+                    "\n\nThe Client Secret is not needed here; do not enter it."
                 } else {
-                    "\n\nRedirect URI হিসেবে বসান: " + def.redirectUri +
-                        "\nClient Secret এখানে লাগবে না, দেবেনও না।"
+                    "\n\nUse this Redirect URI: " + def.redirectUri +
+                        "\nThe Client Secret is not needed here; do not enter it."
                 }
             }
             textSize = 13f
@@ -1222,7 +1229,7 @@ private fun showClientIdDialog(
         addView(input)
         def.tokenHelpUrl?.let { url ->
             addView(AppCompatButton(context).apply {
-                text = "Client ID বানানোর পেজ খুলুন"
+                text = "Open Client ID creation page"
                 gravity = Gravity.START
                 setOnClickListener {
                     openUrl(
@@ -1262,7 +1269,7 @@ private fun showClientIdDialog(
             config.setClientId(def.id, rawValue)
         }
         if (!clientIdSaved) {
-            toast(context, "Client ID সংরক্ষণ করা যায়নি — আবার চেষ্টা করুন")
+            toast(context, "Client ID could not be saved — try again")
             return false
         }
         rerender()
@@ -1271,23 +1278,23 @@ private fun showClientIdDialog(
         toast(
             context,
             when {
-                saved == null -> "Client ID মোছা হয়েছে"
+                saved == null -> "Client ID deleted"
                 // Pass-2 H2: warn immediately when this build's manifest
                 // scheme cannot deliver the redirect for the saved id.
                 def.isGoogle && !googleRedirectResolvesToThisApp(context, def, saved) ->
-                    "Client ID সংরক্ষিত, কিন্তু এই অ্যাপ বিল্ডের সঙ্গে তা মেলে না — " +
-                        "সাইন-ইন শেষে অ্যাপে ফিরতে পারবে না। অ্যাপ বানানোর সময় " +
-                        "দেওয়া GOOGLE_OAUTH_CLIENT_ID-ই এখানে বসাতে হবে।"
-                else -> "Client ID সংরক্ষিত — এখন যুক্ত করুন চাপুন"
+                    "Client ID saved, but it does not match this app build — " +
+                        "sign-in will not be able to return to the app. Enter the " +
+                        "GOOGLE_OAUTH_CLIENT_ID used when building the app."
+                else -> "Client ID saved — now tap Connect"
             },
         )
         return true
     }
 
     AlertDialog.Builder(context)
-        .setTitle(def.name + " — কনফিগ")
+        .setTitle(def.name + " — configuration")
         .setView(container)
-        .setPositiveButton("সংরক্ষণ করুন") { _, _ ->
+        .setPositiveButton("Save") { _, _ ->
             val rawValue = input.text?.toString()
             input.text?.clear()
             // Pass-3 M1: validate FIRST — a typo must never cost the
@@ -1318,19 +1325,19 @@ private fun showClientIdDialog(
                 save(rawValue)
             } else {
                 AlertDialog.Builder(context)
-                    .setTitle("Client ID বদলালে সংযোগ বিচ্ছিন্ন হবে")
+                    .setTitle("Changing the Client ID will disconnect connections")
                     .setMessage(
-                        "সংরক্ষিত টোকেন পুরনো Client ID-এর সঙ্গে বাঁধা। নতুন ID " +
-                            "সংরক্ষণ হলে " +
+                        "Stored tokens are tied to the old Client ID. When the new ID " +
+                            "is saved, " +
                             (if (def.isGoogle) {
-                                "Google থেকে অনুমতি তুলে "
+                                "permission will be revoked from Google and "
                             } else {
-                                "সংরক্ষিত টোকেন মুছে "
+                                "the stored token will be deleted and "
                             }) +
                             affected.joinToString(", ") { it.name } +
-                            " বিচ্ছিন্ন হয়ে যাবে, তারপর আবার যুক্ত করতে হবে।",
+                            " will be disconnected; you will then need to reconnect.",
                     )
-                    .setPositiveButton("বিচ্ছিন্ন করে সংরক্ষণ করুন") { _, _ ->
+                    .setPositiveButton("Disconnect and save") { _, _ ->
                         // Pass-5 M1 (ui-rest): in-process flow-active
                         // token. render() replays the marker on every
                         // render and this flow itself renders
@@ -1344,7 +1351,7 @@ private fun showClientIdDialog(
                         if (!pendingFlowActive.compareAndSet(false, true)) {
                             toast(
                                 context,
-                                "আগের Client ID বদল এখনো চলছে — শেষ হলে আবার চেষ্টা করুন",
+                                "A previous Client ID change is still in progress — try again when it finishes",
                             )
                             return@setPositiveButton
                         }
@@ -1385,7 +1392,7 @@ private fun showClientIdDialog(
                             ) {
                                 toast(
                                     context,
-                                    "সংরক্ষণ শুরু করা যায়নি — আবার চেষ্টা করুন",
+                                    "Could not start saving — try again",
                                 )
                                 return@launch
                             }
@@ -1402,7 +1409,7 @@ private fun showClientIdDialog(
                                 if (victim.isGoogle) {
                                     store.markUnverified(
                                         victim.id,
-                                        "Client ID বদলেছে — আবার যুক্ত করুন",
+                                        "Client ID changed — reconnect",
                                         expectedGeneration = generations[victim.id],
                                     )
                                 }
@@ -1444,7 +1451,7 @@ private fun showClientIdDialog(
                                     if (victim.isGoogle) {
                                         store.markUnverified(
                                             victim.id,
-                                            "Client ID বদলেছে — আবার যুক্ত করুন",
+                                            "Client ID changed — reconnect",
                                             expectedGeneration =
                                                 generations[victim.id],
                                         )
@@ -1544,12 +1551,12 @@ private fun showClientIdDialog(
                                 context,
                                 when {
                                     eraseFailed ->
-                                        "কিছু সংযোগ বিচ্ছিন্ন করা যায়নি — নিজে থেকে আবার চেষ্টা হবে, কার্ড থেকেও করা যাবে"
+                                        "Some connections could not be disconnected — this will retry automatically, or you can do it from the card"
                                     revokeFailed ->
-                                        "সংযোগ বিচ্ছিন্ন হয়েছে, কিন্তু Google থেকে অনুমতি " +
-                                            "তোলা যায়নি — Google অ্যাকাউন্টের Third-party " +
-                                            "access থেকে নিজে তুলে নিন"
-                                    else -> "পুরনো সংযোগ বিচ্ছিন্ন হয়েছে — নতুন Client ID দিয়ে আবার যুক্ত করুন"
+                                        "Disconnected, but permission could not be revoked from Google " +
+                                            "— remove it yourself under Third-party " +
+                                            "access in your Google account"
+                                    else -> "Old connection disconnected — reconnect with the new Client ID"
                                 },
                             )
                         }
@@ -1559,11 +1566,11 @@ private fun showClientIdDialog(
                             pendingFlowActive.set(false)
                         }
                     }
-                    .setNegativeButton("বাতিল", null)
+                    .setNegativeButton("Cancel", null)
                     .show()
             }
         }
-        .setNegativeButton("বাতিল", null)
+        .setNegativeButton("Cancel", null)
         .show()
 }
 
@@ -1776,11 +1783,11 @@ private fun maybeReplayPendingDisconnect(
                 toast(
                     context,
                     if (eraseFailed) {
-                        "আগের Client ID বদলের কিছু সংযোগ বিচ্ছিন্ন করা " +
-                            "যায়নি — নিজে থেকে আবার চেষ্টা হবে"
+                        "Some connections from the previous Client ID change could not be " +
+                            "disconnected — this will retry automatically"
                     } else {
-                        "আগের Client ID বদলের পুরনো সংযোগ বিচ্ছিন্ন " +
-                            "হয়েছে — নতুন Client ID দিয়ে আবার যুক্ত করুন"
+                        "Old connections from the previous Client ID change have been " +
+                            "disconnected — reconnect with the new Client ID"
                     },
                 )
                 rerender()
@@ -1825,7 +1832,7 @@ private fun openUrl(context: Context, url: String) {
         }
         context.startActivity(intent)
     } catch (e: ActivityNotFoundException) {
-        Toast.makeText(context, "ব্রাউজার পাওয়া যায়নি", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "No browser found", Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -1866,7 +1873,7 @@ object ConnectorOAuth {
                 if (def.unavailableReasonBn.isNotBlank()) {
                     def.unavailableReasonBn
                 } else {
-                    def.name + " এভাবে যুক্ত করা যায় না"
+                    def.name + " cannot be connected this way"
                 },
             )
             return
@@ -1885,10 +1892,10 @@ object ConnectorOAuth {
             Toast.makeText(
                 context,
                 if (def.isGoogle && clientId != null) {
-                    "Client ID ঠিক ফরম্যাটে নেই — Android client ID " +
-                        "(.apps.googleusercontent.com দিয়ে শেষ) বসান"
+                    "Client ID format is incorrect — enter an Android client ID " +
+                        "(ending in .apps.googleusercontent.com)"
                 } else {
-                    "আগে Client ID কনফিগ করুন"
+                    "Configure the Client ID first"
                 },
                 Toast.LENGTH_LONG,
             ).show()
@@ -1897,14 +1904,14 @@ object ConnectorOAuth {
         // Pass-2 H2: runtime id vs build-time manifest scheme. If this
         // build cannot receive the redirect (placeholder or different
         // id baked in), Google would dead-end in the browser with no
-        // error anywhere. Refuse here, in Bengali, before leaving.
+        // error anywhere. Refuse here, before leaving.
         if (def.isGoogle && !googleRedirectResolvesToThisApp(context, def, clientId)) {
             Toast.makeText(
                 context,
-                "এই Client ID এই অ্যাপ বিল্ডের সঙ্গে মেলে না — সাইন-ইন শেষে " +
-                    "অ্যাপে ফিরতে পারবে না। অ্যাপ বানানোর সময় দেওয়া " +
-                    "GOOGLE_OAUTH_CLIENT_ID-ই এখানে বসাতে হবে, অথবা সেই ID দিয়ে " +
-                    "অ্যাপ আবার বানাতে হবে।",
+                "This Client ID does not match this app build — after sign-in, " +
+                    "it will not be able to return to the app. Enter the " +
+                    "GOOGLE_OAUTH_CLIENT_ID used when building the app, or rebuild the app with that ID" +
+                    ".",
                 Toast.LENGTH_LONG,
             ).show()
             return
@@ -1925,7 +1932,7 @@ object ConnectorOAuth {
         ) {
             Toast.makeText(
                 context,
-                "সাইন-ইন শুরু করা যায়নি — আবার চেষ্টা করুন",
+                "Could not start sign-in — try again",
                 Toast.LENGTH_LONG,
             ).show()
             return
@@ -1959,7 +1966,7 @@ object ConnectorOAuth {
             // Pass-3 L3: no browser opened, so the handshake must not
             // stay valid for its full 10-minute window.
             store.clearOAuthHandshake(def.id)
-            Toast.makeText(context, "ব্রাউজার পাওয়া যায়নি", Toast.LENGTH_LONG).show()
+            Toast.makeText(context, "No browser found", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -1969,7 +1976,7 @@ object ConnectorOAuth {
      * state nonce matches (pass-2 L1), granted scopes are checked
      * (M2), and Google connectors are marked verified only after a real
      * read-only API call answers (H1). Provider error text is mapped to
-     * fixed Bengali strings, never reflected into the UI.
+     * fixed English strings, never reflected into the UI.
      */
     suspend fun handleCallback(
         context: Context,
@@ -1979,12 +1986,12 @@ object ConnectorOAuth {
     ): Result<ConnectorDef> = withContext(Dispatchers.IO) {
         try {
             val connectorId = uri.lastPathSegment
-                ?: throw IllegalArgumentException("Redirect URI-তে connector id নেই")
+                ?: throw IllegalArgumentException("No connector id in the redirect URI")
             val def = Connectors.byId(connectorId)
-                ?: throw IllegalArgumentException("অজানা connector")
+                ?: throw IllegalArgumentException("Unknown connector")
             if (!def.available || !def.isOAuth) {
                 throw IllegalStateException(
-                    def.name + " এখন যুক্ত করা যাবে না — " + def.unavailableReasonBn,
+                    def.name + " cannot be connected yet — " + def.unavailableReasonBn,
                 )
             }
             // Peek first, consume only on a matching state: any app or
@@ -1993,7 +2000,7 @@ object ConnectorOAuth {
             // in-progress sign-in (pass-2 L1). A matching state is
             // single-use whatever happens next.
             val pending = store.peekOAuthHandshake(def.id)
-                ?: throw IllegalStateException("চলমান সাইন-ইন পাওয়া যায়নি — আবার চেষ্টা করুন")
+                ?: throw IllegalStateException("No sign-in in progress found — try again")
             val givenState = uri.getQueryParameter("state").orEmpty()
             require(
                 MessageDigest.isEqual(
@@ -2001,10 +2008,10 @@ object ConnectorOAuth {
                     pending.state.toByteArray(Charsets.UTF_8),
                 ),
             ) {
-                "State মেলেনি — নিরাপত্তার জন্য বাতিল করা হলো"
+                "State did not match — cancelled for security"
             }
             val handshake = store.consumeOAuthHandshake(def.id, expectedState = pending.state)
-                ?: throw IllegalStateException("চলমান সাইন-ইন পাওয়া যায়নি — আবার চেষ্টা করুন")
+                ?: throw IllegalStateException("No sign-in in progress found — try again")
             // Pass-5 M4: the generation pinned at LAUNCH, not one
             // captured here — a disconnect/reconnect/client-ID
             // change between launch and callback bumps it, and this
@@ -2017,32 +2024,32 @@ object ConnectorOAuth {
                 ?: store.generation(def.id)
             if (!generationStillCurrent(generation, store.generation(def.id))) {
                 throw IllegalStateException(
-                    "সংযোগ বদলে গেছে — কার্ড থেকে আবার যুক্ত করুন",
+                    "Connection changed — reconnect from the card",
                 )
             }
             val verifier = handshake.codeVerifier
             uri.getQueryParameter("error")?.let { providerError ->
                 throw IllegalStateException(
                     if (providerError == "access_denied") {
-                        "সাইন-ইন বাতিল করা হয়েছে — অনুমতি না দিলে যুক্ত হবে না"
+                        "Sign-in was cancelled — it cannot connect without permission"
                     } else {
-                        "সাইন-ইন ব্যর্থ হয়েছে — আবার চেষ্টা করুন"
+                        "Sign-in failed — try again"
                     },
                 )
             }
             val code = uri.getQueryParameter("code")
-                ?: throw IllegalStateException("Redirect-এ authorization code নেই")
+                ?: throw IllegalStateException("No authorization code in the redirect")
             // Pinned at launch; config edits mid-flow cannot break the
             // exchange or mix a new client_id with an old redirect (M3).
             val clientId = handshake.clientId ?: config.clientId(def.id)
-                ?: throw IllegalStateException("Client ID কনফিগ করা নেই")
+                ?: throw IllegalStateException("Client ID is not configured")
             val tokenEndpoint = def.tokenEndpoint
                 ?.takeIf { Http.isAllowedUrl(it) }
-                ?: throw IllegalStateException(def.name + "-এর token endpoint নেই")
+                ?: throw IllegalStateException(def.name + " has no token endpoint")
             // Must repeat the authorization request's redirect_uri
             // byte-for-byte; the handshake pinned it at launch time.
             val redirectUri = handshake.redirectUri ?: def.redirectUriFor(clientId)
-                ?: throw IllegalStateException("Client ID ঠিক ফরম্যাটে নেই")
+                ?: throw IllegalStateException("Client ID format is incorrect")
 
             val form = FormBody.Builder()
                 .add("client_id", clientId)
@@ -2072,13 +2079,13 @@ object ConnectorOAuth {
                 val json = runCatching { MiniJson.parse(text).asObjectOrNull() }.getOrNull()
                 if (!response.isSuccessful) {
                     throw IllegalStateException(
-                        "Token নেওয়া যায়নি (HTTP " + response.code + ") — " +
-                            "Client ID ও Cloud Console সেটআপ দেখে আবার চেষ্টা করুন",
+                        "Could not obtain token (HTTP " + response.code + ") — " +
+                            "check the Client ID and Cloud Console setup and try again",
                     )
                 }
                 val accessToken = json?.str("access_token")?.takeIf { it.isNotBlank() }
                     ?: throw IllegalStateException(
-                        "Token পাওয়া যায়নি — আবার সাইন-ইন করে চেষ্টা করুন",
+                        "No token received — sign in again and try again",
                     )
                 // Granular consent: the user may have unchecked scopes.
                 // A partial grant is a failed connect, not a verified
@@ -2087,8 +2094,8 @@ object ConnectorOAuth {
                 val missing = missingGrantedScopes(def.scopes, grantedScope)
                 if (missing.isNotEmpty()) {
                     throw IllegalStateException(
-                        "সব অনুমতিতে টিক দেওয়া হয়নি — আবার যুক্ত করুন এবং " +
-                            "সব অনুমতি দিন",
+                        "Not all permissions were checked — reconnect and " +
+                            "grant all permissions",
                     )
                 }
                 ensureActive()
@@ -2122,7 +2129,7 @@ object ConnectorOAuth {
                 )
                 if (!saved) {
                     throw IllegalStateException(
-                        "সংযোগ বদলে গেছে — কার্ড থেকে অবস্থা দেখে আবার চেষ্টা করুন",
+                        "Connection changed — check the status on the card and try again",
                     )
                 }
             }
@@ -2157,19 +2164,19 @@ object ConnectorOAuth {
                             def.id, previousRefreshToken!!, savedGeneration,
                         )
                     ) {
-                        val reason = "refresh token সংরক্ষণ করা যায়নি — আবার যুক্ত করুন"
+                        val reason = "refresh token could not be saved — reconnect"
                         store.markUnverified(def.id, reason, savedGeneration)
                         throw IllegalStateException(
-                            def.name + " সংযুক্ত হয়েছে, কিন্তু যাচাই হয়নি — " + reason +
-                                "। কানেক্টর কার্ড থেকে ‘আবার যাচাই করুন’ চাপুন।",
+                            def.name + " connected, but verification failed — " + reason +
+                                ". Tap ‘Verify again’ on the connector card.",
                         )
                     }
                     if (!store.markVerified(def.id, label, savedGeneration)) {
-                        val reason = "যাচাইয়ের ফল সংরক্ষণ করা যায়নি"
+                        val reason = "Verification result could not be saved"
                         store.markUnverified(def.id, reason, savedGeneration)
                         throw IllegalStateException(
-                            def.name + " সংযুক্ত হয়েছে, কিন্তু যাচাই হয়নি — " + reason +
-                                "। কানেক্টর কার্ড থেকে ‘আবার যাচাই করুন’ চাপুন।",
+                            def.name + " connected, but verification failed — " + reason +
+                                ". Tap ‘Verify again’ on the connector card.",
                         )
                     }
                 } catch (e: CancellationException) {
@@ -2177,11 +2184,11 @@ object ConnectorOAuth {
                 } catch (e: IllegalStateException) {
                     throw e
                 } catch (e: Exception) {
-                    val reason = e.message ?: "যাচাই করা যায়নি"
+                    val reason = e.message ?: "Could not verify"
                     store.markUnverified(def.id, reason, savedGeneration)
                     throw IllegalStateException(
-                        def.name + " সংযুক্ত হয়েছে, কিন্তু যাচাই হয়নি — " + reason +
-                            "। কানেক্টর কার্ড থেকে ‘আবার যাচাই করুন’ চাপুন।",
+                        def.name + " connected, but verification failed — " + reason +
+                            ". Tap ‘Verify again’ on the connector card.",
                     )
                 }
             }

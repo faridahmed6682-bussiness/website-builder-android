@@ -38,6 +38,7 @@ object ToolDefs {
     const val BROWSE_TYPE = "browse_type"
     const val BROWSE_BACK = "browse_back"
     const val BROWSE_RELOAD = "browse_reload"
+    const val BROWSE_SCROLL = "browse_scroll"
 
     const val GITHUB_LIST_REPOS = "github_list_repos"
     const val GITHUB_CREATE_REPO = "github_create_repo"
@@ -68,6 +69,12 @@ object ToolDefs {
     const val WEB_SEARCH = "web_search"
     const val WEB_FETCH = "web_fetch"
 
+    // Bundled skills (assets/skills/*/SKILL.md, skills/ package).
+    // Advertised only when the engine wires the skill store +
+    // dispatch (includeSkills), so advertised == dispatchable.
+    const val READ_SKILL = "read_skill"
+    const val LIST_SKILLS = "list_skills"
+
     /** Tools [AgentEngine] executes itself against the project sandbox. */
     val LOCAL_FILE_TOOLS: Set<String> = setOf(
         READ_FILE, WRITE_FILE, EDIT_FILE, LIST_FILES, SEARCH_FILES, DELETE_FILE,
@@ -95,7 +102,14 @@ object ToolDefs {
     val BROWSER_TOOLS: Set<String> = setOf(
         BROWSE_NAVIGATE, BROWSE_SNAPSHOT, BROWSE_READ_TEXT,
         BROWSE_CLICK, BROWSE_TYPE, BROWSE_BACK, BROWSE_RELOAD,
+        BROWSE_SCROLL,
     )
+
+    /**
+     * Bundled-skill tools: read-only APK content, no confirmation,
+     * not private data, not side-effecting.
+     */
+    val SKILL_TOOLS: Set<String> = setOf(READ_SKILL, LIST_SKILLS)
 
     /** Synthetic name echoed for blank/unknown/unadvertised calls. */
     const val UNKNOWN_TOOL = "unknown_tool"
@@ -104,9 +118,9 @@ object ToolDefs {
     val ALL_TOOL_NAMES: Set<String> = setOf(
         READ_FILE, WRITE_FILE, EDIT_FILE, LIST_FILES, SEARCH_FILES, DELETE_FILE,
         BROWSE_NAVIGATE, BROWSE_SNAPSHOT, BROWSE_READ_TEXT, BROWSE_CLICK,
-        BROWSE_TYPE, BROWSE_BACK, BROWSE_RELOAD,
+        BROWSE_TYPE, BROWSE_BACK, BROWSE_RELOAD, BROWSE_SCROLL,
         DELEGATE_SLICES, ASK_QUESTION, WEB_SEARCH, WEB_FETCH,
-    ) + GITHUB_TOOLS + GOOGLE_TOOLS
+    ) + GITHUB_TOOLS + GOOGLE_TOOLS + SKILL_TOOLS
 
     val READ_ONLY_FILE_TOOLS: Set<String> = setOf(READ_FILE, LIST_FILES, SEARCH_FILES)
 
@@ -122,7 +136,12 @@ object ToolDefs {
      * Browser tools that only look at the current page. Navigate /
      * back / reload issue GETs in the signed-in browser (logout /
      * confirm / exfiltration links), so they are actuation, not
-     * read, and are CODER-only behind confirmation (H2).
+     * read, and stay behind confirmation (H2). Scroll is also
+     * actuation-adjacent (it can trigger lazy-load GETs), so it is
+     * not a read tool either — IMAGE/SEARCH never get it — but it
+     * needs no confirmation: it only moves the viewport of a page
+     * whose snapshot/read text are already ungated, and gating
+     * every scroll would make ordinary reading unusable.
      */
     val BROWSER_READ_TOOLS: Set<String> = setOf(
         BROWSE_SNAPSHOT, BROWSE_READ_TEXT,
@@ -150,14 +169,20 @@ object ToolDefs {
     /**
      * The advertised/dispatchable tool names for one turn: mode gates
      * the set (audit C2), handler availability gates the groups.
-     * CODER gets everything wired; GENERAL/IMAGE are read-only (no
-     * file/GitHub writes, no delegate, no browser navigation or
-     * actuation); SEARCH is web + browser-read only. [AgentEngine]
+     * CODER gets everything wired; GENERAL is read-only for files
+     * and GitHub (no writes, no delegate) but gets the full browser
+     * set — a general chat must be able to open and act on a page
+     * the user asked about, with [requiresConfirmation] still
+     * gating every navigate/click/type/back/reload; IMAGE stays
+     * read-only; SEARCH is web + browser-read only. [AgentEngine]
      * enforces this same set at dispatch, so advertised ==
      * dispatchable. [googleToolNames] is the connected subset of
      * [GOOGLE_TOOLS] (CODER and GENERAL only; never IMAGE or
      * SEARCH, whose contracts do not need private mail/files, and
-     * never subagents).
+     * never subagents). [includeSkills] advertises the bundled
+     * skill tools (CODER and GENERAL) once the engine wires the
+     * skill store dispatch; default off keeps advertised ==
+     * dispatchable until then.
      */
     fun allowedNames(
         mode: AgentMode,
@@ -167,6 +192,7 @@ object ToolDefs {
         includeGitHub: Boolean,
         includeAskQuestion: Boolean,
         googleToolNames: Set<String> = emptySet(),
+        includeSkills: Boolean = false,
     ): Set<String> {
         val googleNames = googleToolNames intersect GOOGLE_TOOLS
         val names = LinkedHashSet<String>()
@@ -178,12 +204,14 @@ object ToolDefs {
                 if (includeGitHub) names.addAll(GITHUB_TOOLS)
                 names.addAll(googleNames)
                 if (includeDelegate) names.add(DELEGATE_SLICES)
+                if (includeSkills) names.addAll(SKILL_TOOLS)
             }
             AgentMode.GENERAL -> {
                 names.addAll(READ_ONLY_FILE_TOOLS)
-                if (includeBrowser) names.addAll(BROWSER_READ_TOOLS)
+                if (includeBrowser) names.addAll(BROWSER_TOOLS)
                 if (includeGitHub) names.addAll(GITHUB_READ_TOOLS)
                 names.addAll(googleNames)
+                if (includeSkills) names.addAll(SKILL_TOOLS)
             }
             AgentMode.IMAGE -> {
                 names.addAll(READ_ONLY_FILE_TOOLS)
@@ -417,6 +445,7 @@ object ToolDefs {
         BROWSE_TYPE to setOf("ref", "text", "submit"),
         BROWSE_BACK to emptySet(),
         BROWSE_RELOAD to emptySet(),
+        BROWSE_SCROLL to setOf("direction", "pages"),
         GITHUB_LIST_REPOS to setOf("page", "per_page"),
         GITHUB_CREATE_REPO to setOf("name", "description"),
         GITHUB_READ_FILE to setOf("owner", "repo", "path", "ref"),
@@ -440,6 +469,8 @@ object ToolDefs {
         ASK_QUESTION to setOf("question", "options"),
         WEB_SEARCH to setOf("query", "max_results"),
         WEB_FETCH to setOf("url"),
+        READ_SKILL to setOf("name"),
+        LIST_SKILLS to emptySet(),
     )
 
     /**
@@ -457,6 +488,7 @@ object ToolDefs {
         includeAskQuestion: Boolean = true,
         allowedNames: Set<String>? = null,
         googleTools: List<ToolDef> = emptyList(),
+        includeSkills: Boolean = false,
     ): List<ToolDef> = buildList {
         addAll(fileTools())
         if (includeBrowser) addAll(browserTools())
@@ -473,7 +505,38 @@ object ToolDefs {
             add(webSearch())
             add(webFetch())
         }
+        if (includeSkills) addAll(skillTools())
     }.filter { allowedNames == null || it.name in allowedNames }
+
+    /**
+     * Bundled skill playbooks (assets/skills). The system prompt
+     * names the top trigger matches for a request; the model loads
+     * the full playbook with [READ_SKILL] before acting.
+     * frontend-design is mandatory before the first frontend write.
+     */
+    fun skillTools(): List<ToolDef> = listOf(
+        tool(
+            LIST_SKILLS,
+            "List the bundled skill playbooks (frontend-design, " +
+                "code-review, testing, security, accessibility) " +
+                "with one-line descriptions.",
+            props(),
+        ),
+        tool(
+            READ_SKILL,
+            "Read one bundled skill playbook in full and follow it. " +
+                "Call this before acting when the system prompt " +
+                "names a matching skill; frontend-design must be " +
+                "read before the first frontend file write.",
+            props(
+                "name" to str(
+                    "Skill name, e.g. \"frontend-design\".",
+                    100,
+                ),
+            ),
+            required = listOf("name"),
+        ),
+    )
 
     fun fileTools(): List<ToolDef> = listOf(
         tool(
@@ -587,6 +650,21 @@ object ToolDefs {
         ),
         tool(BROWSE_BACK, "Go back in the in-app browser tab.", props()),
         tool(BROWSE_RELOAD, "Reload the current page in the in-app browser tab.", props()),
+        tool(
+            BROWSE_SCROLL,
+            "Scroll the current browser page by whole viewports and " +
+                "report the new position. Use it to reveal content " +
+                "below the fold, then take a fresh browse_snapshot / " +
+                "browse_read_text.",
+            props(
+                "direction" to mapOf(
+                    "type" to "string",
+                    "enum" to listOf("down", "up"),
+                    "description" to "Scroll direction. Default down.",
+                ),
+                "pages" to int("Viewports to scroll, 1-5. Default 1.", 1, 5),
+            ),
+        ),
     )
 
     /**

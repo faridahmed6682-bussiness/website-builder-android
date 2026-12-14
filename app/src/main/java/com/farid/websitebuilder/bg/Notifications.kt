@@ -14,6 +14,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
 import androidx.core.content.ContextCompat
 import com.farid.websitebuilder.R
+import com.farid.websitebuilder.ui.AvatarStore
 
 /**
  * Notification channels + builders for background work (R5 §7).
@@ -42,6 +43,17 @@ import com.farid.websitebuilder.R
  * straight to the launcher activity (no trampoline receiver/service,
  * which Android 12+ blocks). Small icons use the dedicated white-alpha
  * stat icon (BG-13), never stock android.R.drawable glyphs.
+ *
+ * The assistant's avatar + custom name ([AvatarStore]) ride on the
+ * private (unlocked) version of every builder here — large icon, or
+ * the CallStyle person's icon/name for the live call. The
+ * `setPublicVersion(...)` lock-screen builders deliberately get
+ * neither: they stay generic, matching VISIBILITY_PRIVATE (audit A5).
+ *
+ * Terminal done/failed alerts can be suppressed while the user is
+ * already watching that chat ([foregroundChatId] +
+ * [notifySafe]'s `suppressIfForegroundChatId]); needs-input, resume
+ * and queue-full alerts never opt in — they still need a tap.
  */
 object Notifications {
 
@@ -96,6 +108,17 @@ object Notifications {
 
     private const val CHANNEL_PREFS = "notification_channels"
     private const val KEY_ALERT_CHANNELS_CREATED = "alert_channels_created"
+    /** One-time English rename of the needs-input channel (see below). */
+    private const val KEY_NEEDS_INPUT_RENAMED = "agent_needs_input_renamed"
+
+    /**
+     * Chat currently on screen in the foreground (activity resumed +
+     * chat tab showing), maintained by MainActivity; null whenever
+     * the user is anywhere else. Process-local on purpose: a dead
+     * process has nobody watching, so the default must not suppress.
+     */
+    @Volatile
+    var foregroundChatId: String? = null
 
     @Volatile
     private var channelsEnsured = false
@@ -116,7 +139,16 @@ object Notifications {
                 return
             }
             if (!alertCreated) {
-                prefs.edit().putBoolean(KEY_ALERT_CHANNELS_CREATED, true).commit()
+                // Fresh creation already carries the English
+                // needs-input name/description; no rename needed.
+                prefs.edit()
+                    .putBoolean(KEY_ALERT_CHANNELS_CREATED, true)
+                    .putBoolean(KEY_NEEDS_INPUT_RENAMED, true)
+                    .commit()
+            } else if (!prefs.getBoolean(KEY_NEEDS_INPUT_RENAMED, false) &&
+                renameNeedsInputChannelIfPresent(context)
+            ) {
+                prefs.edit().putBoolean(KEY_NEEDS_INPUT_RENAMED, true).commit()
             }
             channelsEnsured = true
         }
@@ -132,7 +164,10 @@ object Notifications {
         synchronized(this) {
             if (!createChannels(context, includeAlertChannels = true)) return
             context.getSharedPreferences(CHANNEL_PREFS, Context.MODE_PRIVATE)
-                .edit().putBoolean(KEY_ALERT_CHANNELS_CREATED, true).commit()
+                .edit()
+                .putBoolean(KEY_ALERT_CHANNELS_CREATED, true)
+                .putBoolean(KEY_NEEDS_INPUT_RENAMED, true)
+                .commit()
             channelsEnsured = true
         }
     }
@@ -145,6 +180,41 @@ object Notifications {
      */
     fun ensureFgsChannels(context: Context) {
         createChannels(context, includeAlertChannels = false)
+    }
+
+    /**
+     * One-time rename for existing installs: the needs-input channel
+     * was first created with a hardcoded Bengali name/description,
+     * and alert channels are not re-created on later runs
+     * (P3-BG-09), so the English string resources alone would never
+     * reach those installs. Re-creating an existing channel updates
+     * only its name/description — importance, sound and every other
+     * user setting stay as the user left them. A channel the user
+     * deleted is absent here and is deliberately NOT resurrected;
+     * [ensureAlertChannels] remains the explicit way back.
+     *
+     * False only when no NotificationManager was available, so the
+     * caller leaves the rename flag unset and retries next process.
+     */
+    private fun renameNeedsInputChannelIfPresent(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
+        val manager = context.getSystemService(NotificationManager::class.java)
+            ?: return false
+        val existing = manager.getNotificationChannel(CHANNEL_AGENT_NEEDS_INPUT)
+            ?: return true // Deleted by the user: that choice stands.
+        manager.createNotificationChannel(
+            NotificationChannel(
+                CHANNEL_AGENT_NEEDS_INPUT,
+                context.getString(R.string.channel_agent_needs_input_name),
+                // Importance of an existing channel cannot change;
+                // pass its current value so nothing is even asked to.
+                existing.importance
+            ).apply {
+                description =
+                    context.getString(R.string.channel_agent_needs_input_desc)
+            }
+        )
+        return true
     }
 
     /** False when no NotificationManager was available (nothing created). */
@@ -190,15 +260,17 @@ object Notifications {
         // BG-07: dedicated HIGH channel so a question the agent is
         // blocked on can actually heads-up. New channel id (importance
         // of an existing channel is locked after first creation).
-        // Literal Bengali name/desc: no string resource exists for this
-        // channel yet (same pattern as resumeNotification literals).
+        // Existing installs keep their first-created name/description
+        // until renameNeedsInputChannelIfPresent re-creates the
+        // channel once with these resources.
         manager.createNotificationChannel(
             NotificationChannel(
                 CHANNEL_AGENT_NEEDS_INPUT,
-                "জরুরি প্রশ্ন",
+                context.getString(R.string.channel_agent_needs_input_name),
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "সহকারী আপনার উত্তরের জন্য অপেক্ষা করলে জানানো হয়"
+                description =
+                    context.getString(R.string.channel_agent_needs_input_desc)
             }
         )
         return true
@@ -234,9 +306,25 @@ object Notifications {
     /**
      * Post if allowed; silently no-op when the user denied
      * notifications. Returns whether the post was handed to the
-     * system (false = permission/channel would have dropped it).
+     * system (false = permission/channel would have dropped it, or
+     * the post was suppressed as already-on-screen).
+     *
+     * [suppressIfForegroundChatId] is for terminal done/failed
+     * alerts only: when it equals [foregroundChatId] the user is
+     * watching that chat's result land, so the alert is skipped
+     * instead of buzzing over it. A different chat finishing still
+     * alerts, and actionable prompts (needs-input / resume /
+     * queue-full) never pass it.
      */
-    fun notifySafe(context: Context, id: Int, notification: Notification): Boolean {
+    fun notifySafe(
+        context: Context,
+        id: Int,
+        notification: Notification,
+        suppressIfForegroundChatId: String? = null
+    ): Boolean {
+        if (!suppressIfForegroundChatId.isNullOrBlank() &&
+            suppressIfForegroundChatId == foregroundChatId
+        ) return false
         val channelId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             notification.channelId
         } else {
@@ -271,9 +359,13 @@ object Notifications {
         NotificationManagerCompat.from(context).cancel(id)
     }
 
+    /** Custom assistant name for private notification versions. */
+    private fun assistantName(context: Context): String =
+        AvatarStore.assistantDisplayName(context).take(40)
+
     /**
-     * Content intent straight to the launcher activity. Resolved via the
-     * package manager so bg/ never compiles against the ui/ slice.
+     * Content intent straight to the launcher activity, resolved via
+     * the package manager (no compile dependency on the activity).
      */
     fun openAppPendingIntent(
         context: Context,
@@ -336,9 +428,17 @@ object Notifications {
         stopPendingIntent: PendingIntent
     ): Notification {
         ensureChannels(context)
+        val name = assistantName(context)
         return NotificationCompat.Builder(context, CHANNEL_AGENT_WORK)
             .setSmallIcon(R.drawable.ic_stat_notification)
-            .setContentTitle(context.getString(R.string.notif_agent_working_title))
+            .setLargeIcon(AvatarStore.notificationLargeIcon(context, name = name))
+            .setContentTitle(
+                if (name == AvatarStore.DEFAULT_NAME_BN) {
+                    context.getString(R.string.notif_agent_working_title)
+                } else {
+                    "$name is working"
+                }
+            )
             .setContentText(statusText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -394,8 +494,11 @@ object Notifications {
     ): Notification {
         ensureChannels(context)
         val channel = if (needsInput) CHANNEL_AGENT_NEEDS_INPUT else CHANNEL_AGENT_DONE
+        val name = assistantName(context)
         val builder = NotificationCompat.Builder(context, channel)
             .setSmallIcon(R.drawable.ic_stat_notification)
+            .setLargeIcon(AvatarStore.notificationLargeIcon(context, name = name))
+            .setSubText(name)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
@@ -452,11 +555,23 @@ object Notifications {
         clearCheckpointOnDismiss: Boolean = true
     ): Notification {
         ensureChannels(context)
+        val name = assistantName(context)
         val builder = NotificationCompat.Builder(context, CHANNEL_AGENT_DONE)
             .setSmallIcon(R.drawable.ic_stat_notification)
-            .setContentTitle("কাজ থামানো হয়েছে")
-            .setContentText("চালিয়ে যেতে ট্যাপ করুন")
+            .setLargeIcon(AvatarStore.notificationLargeIcon(context, name = name))
+            .setSubText(name)
+            .setContentTitle("Work paused")
+            .setContentText("Tap to resume")
             .setAutoCancel(true)
+            // Avatar/name stay off the lock screen (audit A5): the
+            // public version is the generic prompt only.
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                NotificationCompat.Builder(context, CHANNEL_AGENT_DONE)
+                    .setSmallIcon(R.drawable.ic_stat_notification)
+                    .setContentTitle("Work paused")
+                    .build()
+            )
             // Re-posts (boot + dismiss-triggered re-prompt of the
             // remaining queue, P3-BG-10) replace in place without
             // alerting again. The terminal done/failed alert uses a
@@ -497,8 +612,12 @@ object Notifications {
         statusTextOverride: String? = null
     ): Notification {
         ensureChannels(context)
+        // CallStyle shows the person on the lock screen by design
+        // (it is the caller), so the custom name + avatar belong
+        // here; there is no separate public version to keep generic.
         val person = Person.Builder()
-            .setName(context.getString(R.string.call_assistant))
+            .setName(assistantName(context))
+            .setIcon(AvatarStore.personIcon(context))
             .setImportant(true)
             .build()
         // Backgroundে কল স্ক্রিন দেখা যায় না — নোটিফিকেশনই অবস্থা বলবে:

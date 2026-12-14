@@ -2216,6 +2216,77 @@ class BrowserController(initialWebView: WebView) {
     }
 
     /**
+     * Scroll the page by whole viewports (agent browse_scroll).
+     * Viewport-only: no navigation, no input. Same charge / epoch /
+     * page-gate discipline as snapshot/readText, so it can never run
+     * on a private/LAN or cleartext page the user left open, and a
+     * result read across an account switch is dropped. The JS is a
+     * fixed template with only a clamped integer interpolated, so
+     * model input can never become page script. Returns a short
+     * position report ("Scrolled down 1 page(s); now at 42% ...")
+     * so the model knows when it has hit the bottom instead of
+     * scrolling forever.
+     */
+    suspend fun scroll(direction: String, pages: Int): Result<String> {
+        return trackedAgentAction { scrollInternal(direction, pages) }
+    }
+
+    private suspend fun scrollInternal(
+        direction: String,
+        pages: Int,
+    ): Result<String> {
+        chargeAction()?.let { return Result.failure(it) }
+        val epoch = sessionEpoch.get()
+        val sign = when (direction.trim().lowercase()) {
+            "down", "" -> 1
+            "up" -> -1
+            else -> return Result.failure(
+                BrowserError.PageError(
+                    "browse_scroll direction must be \"down\" or \"up\"."
+                )
+            )
+        }
+        val clampedPages = pages.coerceIn(1, 5)
+        val deltaPages = sign * clampedPages
+        // Fixed template; deltaPages is a clamped Int, never raw input.
+        val js = "(function(){var d=" + deltaPages + ";" +
+            "var h=window.innerHeight||document.documentElement.clientHeight||600;" +
+            "window.scrollBy({top:Math.round(h*0.9*d),behavior:'instant'});" +
+            "var el=document.scrollingElement||document.documentElement;" +
+            "var max=Math.max(0,(el.scrollHeight||0)-h);" +
+            "var y=window.scrollY||el.scrollTop||0;" +
+            "var pct=max>0?Math.round(100*Math.min(y,max)/max):100;" +
+            "return pct+'|'+(y>=max-2?'bottom':'more')+'|'+(y<=2?'top':'above');" +
+            "})()"
+        val reply = evalFixed(js).getOrElse { return Result.failure(it) }
+            ?: return Result.failure(
+                BrowserError.PageError("Scroll failed (page not ready?).")
+            )
+        gateCurrentPageResolved()?.let { return Result.failure(it) }
+        if (!sessionEpochCurrent(epoch)) {
+            return Result.failure(
+                BrowserError.PageError(
+                    "Browser session changed; take a new snapshot " +
+                        "to see the current page."
+                )
+            )
+        }
+        val parts = reply.split('|')
+        val pct = parts.getOrNull(0)?.toIntOrNull()?.coerceIn(0, 100)
+        val edge = when {
+            parts.getOrNull(1) == "bottom" -> " (bottom of page)"
+            parts.getOrNull(2) == "top" -> " (top of page)"
+            else -> ""
+        }
+        val dirWord = if (sign > 0) "down" else "up"
+        return Result.success(
+            "Scrolled $dirWord $clampedPages page(s)" +
+                (pct?.let { "; now at $it% of the page" } ?: "") + edge +
+                ". Take a fresh browse_snapshot or browse_read_text."
+        )
+    }
+
+    /**
      * Viewport screenshot as a downscaled bitmap (max width [SCREENSHOT_MAX_WIDTH]).
      * Caller owns the bitmap and should recycle it after encoding.
      */

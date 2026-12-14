@@ -19,7 +19,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.farid.websitebuilder.R
+import com.farid.websitebuilder.chat.ChatWorkspaceStore
 import com.farid.websitebuilder.core.Attachment
+import com.farid.websitebuilder.core.Json
 import java.io.File
 import java.io.IOException
 import java.util.UUID
@@ -37,12 +39,15 @@ import kotlinx.coroutines.withContext
  * grant access to exactly the files the user picks — no storage or
  * media permission is ever requested.
  *
- * Flow: a picked file is copied at once into `cacheDir/pending-attachments`
- * (so the pick survives the picker closing and needs no lingering URI
- * grant), shown as a chip, and on send copied into the current chat's
- * project folder under `attachments/`. The turn prompt then references
- * those project-relative paths, so the agent can `read_file` them or use
- * them as website assets.
+ * Flow: a picked file is copied at once into the chat's private
+ * workspace pending dir
+ * (`filesDir/chat-workspaces/<stem>/pending-attachments/`, so the pick
+ * survives the picker closing, process death and phone restart, and
+ * needs no lingering URI grant), recorded in that dir's
+ * `manifest.json`, shown as a chip, and on send copied into the
+ * current chat's project folder under `attachments/`. The turn prompt
+ * then references those project-relative paths, so the agent can
+ * `read_file` them or use them as website assets.
  *
  * Per-chat ownership: pending files are bucketed by chat id
  * ([AttachmentBuckets]), exactly like the composer text drafts.
@@ -54,8 +59,10 @@ import kotlinx.coroutines.withContext
  * copy is rolled back and the chips stay in their chat for a resend,
  * rather than firing a turn into a chat the user is no longer looking
  * at). [discardChat] drops a deleted chat's pending files.
- * In-memory only, like the text drafts: process death loses unsent
- * chips (the cached copies are swept as orphans on next launch).
+ * Durable per chat: every bucket change rewrites the chat's pending
+ * manifest, and [switchChat] restores chips from it on launch /
+ * chat switch (validated like a fresh pick). Deleting the chat
+ * deletes its workspace, pending dir included.
  *
  * Vision honesty: the on-device wire ([com.farid.websitebuilder.net]
  * chat messages are text-only) has no image part yet, so an attached
@@ -95,6 +102,17 @@ class AttachmentPicker(
     /** Chats deleted this process: late async work must not resurrect them. */
     private val discardedChatIds = mutableSetOf<String>()
 
+    /** Chats whose pending manifest was already restored this process. */
+    private val loadedChatIds = mutableSetOf<String>()
+
+    /** Chats with a manifest restore in flight (pick/send wait). */
+    private val loadingChatIds = mutableSetOf<String>()
+
+    /** Serialises manifest writes; sequence guards stale snapshots. */
+    private val manifestLock = Any()
+    private val manifestSeqByChat = mutableMapOf<String, Long>()
+    private val manifestWrittenSeqByChat = mutableMapOf<String, Long>()
+
     private var chatVisible = true
 
     /** Chat whose send-copy is running (one at a time), or null. */
@@ -111,9 +129,12 @@ class AttachmentPicker(
 
     fun hasPendingFor(chatId: String): Boolean = buckets.hasPending(chatId)
 
-    /** True while a pick for the visible chat is still importing. */
+    /** True while a pick for the visible chat is still importing,
+     *  or its persisted chips are still restoring (sending now would
+     *  silently leave the restored files behind). */
     val isImportingCurrentChat: Boolean
-        get() = buckets.currentChatId in importingChatIds
+        get() = buckets.currentChatId in importingChatIds ||
+            buckets.currentChatId in loadingChatIds
 
     private val photoLauncher = activity.registerForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(MAX_ATTACHMENTS),
@@ -124,11 +145,14 @@ class AttachmentPicker(
     ) { uris -> onPicked(uris) }
 
     init {
-        // Orphans from a killed process: chips did not survive, so the
-        // cached copies are useless. Only stale ones — a fresh pick in
-        // a recreated activity must not be wiped under its own chip.
+        // Legacy orphans: pre-workspace builds copied picks into the
+        // cache dir with in-memory chips only, so those copies have
+        // no manifest and are useless. Only stale ones — a fresh pick
+        // in a recreated activity must not be wiped under its chip.
+        // (Workspace pending dirs are NOT swept here: their chips
+        // restore from the manifest on chat open.)
         activity.lifecycleScope.launch(Dispatchers.IO) {
-            val dir = pendingDir()
+            val dir = legacyPendingDir()
             // 1h, not 24h: repeated process kills otherwise pile up
             // 20MB per dead session. A live recreated activity's fresh
             // pick is minutes old at most, so 1h cannot wipe it.
@@ -140,26 +164,28 @@ class AttachmentPicker(
         renderChips()
     }
 
-    /** Bengali chooser behind the composer "+" button. */
+    /** Chooser behind the composer "+" button. */
     fun showChooser() {
         val chatId = buckets.currentChatId
         if (chatId.isBlank() || chatId in discardedChatIds) {
-            onToast("একটু অপেক্ষা করুন — চ্যাট তৈরি হচ্ছে।")
+            onToast("Please wait — the chat is being prepared.")
             return
         }
-        if (preparingChatId == chatId || chatId in importingChatIds) {
-            onToast("একটু অপেক্ষা করুন — ফাইল তৈরি হচ্ছে।")
+        if (preparingChatId == chatId || chatId in importingChatIds ||
+            chatId in loadingChatIds
+        ) {
+            onToast("Please wait — the file is being prepared.")
             return
         }
         if (buckets.peek(chatId).size >= MAX_ATTACHMENTS) {
-            onToast("একবারে সর্বোচ্চ " + WorkingPanelData.bnNumber(MAX_ATTACHMENTS) +
-                "টি ফাইল যোগ করা যায়।")
+            onToast("You can add up to " + MAX_ATTACHMENTS +
+                " files at a time.")
             return
         }
         if (activity.isFinishing || activity.isDestroyed) return
         AlertDialog.Builder(activity)
-            .setTitle("কী যোগ করবেন?")
-            .setItems(arrayOf("🖼  ছবি যোগ করুন", "📄  ফাইল যোগ করুন")) { _, which ->
+            .setTitle("What would you like to add?")
+            .setItems(arrayOf("🖼  Add a photo", "📄  Add a file")) { _, which ->
                 try {
                     if (which == 0) {
                         photoLauncher.launch(
@@ -171,12 +197,12 @@ class AttachmentPicker(
                         fileLauncher.launch(arrayOf("*/*"))
                     }
                 } catch (_: ActivityNotFoundException) {
-                    onToast("এই ফোনে ফাইল বাছাইয়ের অ্যাপ পাওয়া যায়নি।")
+                    onToast("No file picker app was found on this phone.")
                 } catch (_: IllegalStateException) {
-                    onToast("এই ফোনে ফাইল বাছাইয়ের অ্যাপ পাওয়া যায়নি।")
+                    onToast("No file picker app was found on this phone.")
                 }
             }
-            .setNegativeButton("বাতিল", null)
+            .setNegativeButton("Cancel", null)
             .show()
     }
 
@@ -198,6 +224,8 @@ class AttachmentPicker(
         if (chatId.isBlank()) return
         buckets.switchTo(chatId)
         renderChips()
+        // Restore persisted chips (launch / first open this process).
+        restorePendingFromDisk(chatId)
     }
 
     /**
@@ -209,10 +237,36 @@ class AttachmentPicker(
     fun discardChat(chatId: String) {
         if (chatId.isBlank()) return
         discardedChatIds.add(chatId)
+        loadedChatIds.remove(chatId)
+        // Invalidate queued manifest writes so a late snapshot cannot
+        // recreate the manifest (and resurrect chips) after delete.
+        synchronized(manifestLock) {
+            val seq = (manifestSeqByChat[chatId] ?: 0L) + 1L
+            manifestSeqByChat[chatId] = seq
+            manifestWrittenSeqByChat[chatId] = seq
+        }
         val inFlight = if (preparingChatId == chatId) preparingItems else emptyList()
         buckets.discard(chatId)
             .filter { it !in inFlight }
             .forEach { safeDeletePending(it.file) }
+        // Manifest + any unreferenced pending copies go too (the
+        // workspace delete removes the whole dir; this covers the
+        // window before it and discard-without-delete callers).
+        val inFlightPaths = inFlight.map { it.file.absolutePath }.toSet()
+        activity.lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+                val dir = pendingDirFor(chatId, create = false)
+                if (dir.isDirectory) {
+                    dir.listFiles()?.forEach { file ->
+                        if (file.isFile &&
+                            file.absolutePath !in inFlightPaths
+                        ) {
+                            runCatching { file.delete() }
+                        }
+                    }
+                }
+            }
+        }
         if (buckets.currentChatId == chatId) renderChips()
     }
 
@@ -263,6 +317,9 @@ class AttachmentPicker(
             restored++
         }
         if (restored > 0) {
+            // Durable again: a kill after a refused send must not
+            // lose the chips a second time.
+            persistManifest(chatId)
             renderChips()
             // Thumbnails decode off the main thread, then chips repaint
             // if this chat is still the visible one.
@@ -306,11 +363,13 @@ class AttachmentPicker(
         val snapshot = buckets.peek(chatId).toList()
         // Importing/preparing check FIRST: an empty bucket with a
         // first file still importing must not send without it.
-        if (preparingChatId != null || chatId in importingChatIds) {
+        if (preparingChatId != null || chatId in importingChatIds ||
+            chatId in loadingChatIds
+        ) {
             // Also covers send tapped while a pick is still importing:
             // sending only the older chips would silently leave the
             // new file behind for a turn the user did not plan.
-            onError("একটু অপেক্ষা করুন — ফাইল তৈরি হচ্ছে।")
+            onError("Please wait — the file is being prepared.")
             return
         }
         if (snapshot.isEmpty()) {
@@ -318,7 +377,7 @@ class AttachmentPicker(
             return
         }
         if (projectRoot == null) {
-            onError("চ্যাটের ফোল্ডার পাওয়া যায়নি — আবার চেষ্টা করুন।")
+            onError("The chat folder wasn't found — please try again.")
             return
         }
         preparingChatId = chatId
@@ -337,14 +396,14 @@ class AttachmentPicker(
                     if (chatId in discardedChatIds) {
                         snapshot.forEach { runCatching { it.file.delete() } }
                     }
-                    onError("ফাইলটি চ্যাটে রাখা যায়নি — আবার চেষ্টা করুন।")
+                    onError("The file couldn't be added to the chat — please try again.")
                 }
                 chatId in discardedChatIds -> {
                     withContext(Dispatchers.IO) {
                         stored.forEach { runCatching { File(it.first.uri).delete() } }
                         snapshot.forEach { runCatching { it.file.delete() } }
                     }
-                    onError("চ্যাটটি মুছে গেছে — ফাইল পাঠানো হয়নি।")
+                    onError("The chat was deleted — the file was not sent.")
                 }
                 buckets.currentChatId != chatId -> {
                     // Switched away mid-copy: roll the project copies
@@ -356,8 +415,8 @@ class AttachmentPicker(
                             .forEach { runCatching { File(it.first.uri).delete() } }
                     }
                     onError(
-                        "চ্যাট বদলে গেছে — ফাইলগুলো আগের চ্যাটেই আছে, " +
-                            "সেখানে ফিরে আবার পাঠান।"
+                        "The chat changed — the files are still in the previous chat; " +
+                            "go back there and send again."
                     )
                 }
                 else -> {
@@ -368,6 +427,7 @@ class AttachmentPicker(
                     snapshot.filter { it.file.absolutePath !in storedPaths }
                         .forEach { runCatching { it.file.delete() } }
                     buckets.removeFrom(chatId, snapshot)
+                    persistManifest(chatId)
                     renderChips()
                     onReady(promptNote(stored), displayNote(stored), stored.map { it.first })
                 }
@@ -395,28 +455,31 @@ class AttachmentPicker(
                 val countBefore = bucketNow.size
                 val totalBefore = bucketNow.sumOf { it.attachment.sizeBytes }
                 val outcome = withContext(Dispatchers.IO) {
-                    runCatching { importOne(uri, countBefore, totalBefore) }
+                    runCatching {
+                        importOne(uri, chatId, countBefore, totalBefore)
+                    }
                 }
                 outcome.onSuccess { item ->
                     if (item == null) {
                         skipped++
                         if (firstError == null) {
-                            firstError = "একবারে সর্বোচ্চ " +
-                                WorkingPanelData.bnNumber(MAX_ATTACHMENTS) +
-                                "টি ফাইল, মোট " + formatSize(MAX_TOTAL_BYTES) +
-                                " পর্যন্ত যোগ করা যায়।"
+                            firstError = "You can add up to " +
+                                MAX_ATTACHMENTS +
+                                " files at a time, " + formatSize(MAX_TOTAL_BYTES) +
+                                " in total."
                         }
                     } else if (chatId in discardedChatIds) {
                         // Chat deleted mid-import: no bucket to land in.
                         runCatching { item.file.delete() }
                     } else {
                         buckets.forChat(chatId).add(item)
+                        persistManifest(chatId)
                     }
                 }.onFailure { error ->
                     skipped++
                     if (firstError == null) {
                         firstError = (error as? AttachmentException)?.message
-                            ?: "ফাইলটি যোগ করা যায়নি।"
+                            ?: "The file couldn't be added."
                     }
                 }
             }
@@ -428,7 +491,7 @@ class AttachmentPicker(
                 onToast(
                     if (skipped == 1) firstError!!
                     else firstError + " (" +
-                        WorkingPanelData.bnNumber(skipped) + "টি ফাইল বাদ গেছে)"
+                        skipped + if (skipped == 1) " file was skipped)" else " files were skipped)"
                 )
             }
         }
@@ -440,7 +503,12 @@ class AttachmentPicker(
      * shows the cap message); throws [AttachmentException] with a
      * Bengali reason for a refused file.
      */
-    private fun importOne(uri: Uri, countBefore: Int, totalBefore: Long): Pending? {
+    private fun importOne(
+        uri: Uri,
+        chatId: String,
+        countBefore: Int,
+        totalBefore: Long,
+    ): Pending? {
         if (countBefore >= MAX_ATTACHMENTS) return null
         val resolver = activity.contentResolver
         var displayName = ""
@@ -463,24 +531,28 @@ class AttachmentPicker(
             ?: mimeForExtension(safeName.substringAfterLast('.', "").lowercase())
         if (isBlockedName(rawBase) || isBlockedName(safeName) || mime in BLOCKED_MIMES) {
             throw AttachmentException(
-                "“$safeName” যোগ করা যাবে না — চাবি/গোপন ফাইল বা অ্যাপ ফাইল পাঠানো যায় না।"
+                "“$safeName” can't be added — key/secret files and app files can't be sent."
             )
         }
         if (declaredSize > MAX_FILE_BYTES) {
             throw AttachmentException(
-                "“$safeName” অনেক বড় (${formatSize(declaredSize)}) — " +
-                    "সর্বোচ্চ ${formatSize(MAX_FILE_BYTES)}।"
+                "“$safeName” is too large (${formatSize(declaredSize)}) — " +
+                    "maximum ${formatSize(MAX_FILE_BYTES)}."
             )
         }
         val totalSoFar = totalBefore
         if (declaredSize > 0 && totalSoFar + declaredSize > MAX_TOTAL_BYTES) return null
 
         val id = UUID.randomUUID().toString()
-        val dest = File(pendingDir(), "$id-$safeName")
+        val dest = try {
+            File(pendingDirFor(chatId), "$id-$safeName")
+        } catch (e: Exception) {
+            throw AttachmentException("“$safeName” couldn't be added.")
+        }
         var copied = 0L
         try {
             val input = resolver.openInputStream(uri)
-                ?: throw AttachmentException("“$safeName” খোলা যায়নি।")
+                ?: throw AttachmentException("“$safeName” couldn't be opened.")
             input.use { stream ->
                 dest.outputStream().use { out ->
                     val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
@@ -491,7 +563,7 @@ class AttachmentPicker(
                         // Declared size can lie; the stream is the truth.
                         if (copied > MAX_FILE_BYTES) {
                             throw AttachmentException(
-                                "“$safeName” অনেক বড় — সর্বোচ্চ ${formatSize(MAX_FILE_BYTES)}।"
+                                "“$safeName” is too large — maximum ${formatSize(MAX_FILE_BYTES)}."
                             )
                         }
                         out.write(buffer, 0, read)
@@ -501,11 +573,11 @@ class AttachmentPicker(
         } catch (e: Exception) {
             runCatching { dest.delete() }
             if (e is AttachmentException) throw e
-            throw AttachmentException("“$safeName” যোগ করা যায়নি।")
+            throw AttachmentException("“$safeName” couldn't be added.")
         }
         if (copied == 0L) {
             runCatching { dest.delete() }
-            throw AttachmentException("“$safeName” খালি ফাইল — যোগ করা যায়নি।")
+            throw AttachmentException("“$safeName” is an empty file — it couldn't be added.")
         }
         if (totalSoFar + copied > MAX_TOTAL_BYTES) {
             runCatching { dest.delete() }
@@ -527,8 +599,182 @@ class AttachmentPicker(
         )
     }
 
-    private fun pendingDir(): File =
-        File(activity.cacheDir, "pending-attachments").apply { mkdirs() }
+    /** Pre-workspace cache location; only swept / recognised now. */
+    private fun legacyPendingDir(): File =
+        File(activity.cacheDir, PENDING_DIR_NAME).apply { mkdirs() }
+
+    /**
+     * This chat's durable pending dir inside its private workspace
+     * (`filesDir/chat-workspaces/<stem>/pending-attachments/`):
+     * survives process death, deleted with the chat, never inside
+     * the project folder the model's file tools can reach.
+     */
+    private fun pendingDirFor(chatId: String, create: Boolean = true): File {
+        val store = ChatWorkspaceStore(activity.applicationContext)
+        val dir = File(store.metaDir(chatId), PENDING_DIR_NAME)
+        if (create) {
+            dir.mkdirs()
+            if (!dir.isDirectory) {
+                throw IOException("pending attachments dir unavailable")
+            }
+        }
+        return dir
+    }
+
+    // ------------------------------------------------------- manifest
+
+    /**
+     * Rewrite [chatId]'s pending manifest from its bucket snapshot.
+     * Sequence-guarded: an older snapshot finishing after a newer
+     * one is dropped, never overwriting it. Fire-and-forget on IO;
+     * the snapshot is captured on the calling (main) thread.
+     */
+    private fun persistManifest(chatId: String) {
+        if (chatId.isBlank() || chatId in discardedChatIds) return
+        val snapshot = buckets.peek(chatId).map { it.attachment }
+        val seq = synchronized(manifestLock) {
+            val next = (manifestSeqByChat[chatId] ?: 0L) + 1L
+            manifestSeqByChat[chatId] = next
+            next
+        }
+        activity.lifecycleScope.launch(Dispatchers.IO) {
+            synchronized(manifestLock) {
+                if (seq <= (manifestWrittenSeqByChat[chatId] ?: 0L)) {
+                    return@launch
+                }
+                if (chatId in discardedChatIds) return@launch
+                runCatching { writeManifest(chatId, snapshot) }
+                    .onSuccess {
+                        manifestWrittenSeqByChat[chatId] = seq
+                    }
+            }
+        }
+    }
+
+    /** Atomic manifest write: temp file + fsync + rename. */
+    private fun writeManifest(chatId: String, items: List<Attachment>) {
+        val dir = pendingDirFor(chatId)
+        val temp = File(dir, ".manifest-${UUID.randomUUID()}.tmp")
+        try {
+            java.io.FileOutputStream(temp).use { out ->
+                out.write(encodePendingManifest(items).toByteArray())
+                out.channel.force(true)
+            }
+            val dest = File(dir, MANIFEST_NAME)
+            if (!temp.renameTo(dest)) {
+                throw IOException("pending manifest rename failed")
+            }
+        } catch (e: Exception) {
+            runCatching { temp.delete() }
+            throw e
+        }
+    }
+
+    /**
+     * Restore [chatId]'s persisted chips once per process (launch /
+     * first open). Entries are re-validated like a fresh pick and
+     * must live in this chat's pending dir or its project
+     * `attachments/` (a refused-send restore) — a tampered manifest
+     * cannot point a chip (whose remove deletes the file) elsewhere.
+     */
+    private fun restorePendingFromDisk(chatId: String) {
+        if (chatId.isBlank() || chatId in discardedChatIds ||
+            chatId in loadedChatIds || chatId in loadingChatIds
+        ) {
+            return
+        }
+        loadingChatIds.add(chatId)
+        activity.lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { readManifest(chatId) }
+            }
+            loadingChatIds.remove(chatId)
+            val attachments = result.getOrNull() ?: return@launch
+            if (chatId in discardedChatIds) return@launch
+            loadedChatIds.add(chatId)
+            if (attachments.isEmpty()) {
+                renderChips()
+                return@launch
+            }
+            val restored = restorePending(chatId, attachments)
+            // Prune entries validation dropped — unless the bucket
+            // filled up, where skipped entries may still be valid
+            // next launch and must stay in the manifest.
+            if (restored < attachments.size &&
+                buckets.peek(chatId).size < MAX_ATTACHMENTS
+            ) {
+                persistManifest(chatId)
+            }
+            renderChips()
+        }
+    }
+
+    /** Read + validate the manifest; also sweeps stale orphans. */
+    private fun readManifest(chatId: String): List<Attachment> {
+        val dir = pendingDirFor(chatId, create = false)
+        if (!dir.isDirectory) return emptyList()
+        val manifest = File(dir, MANIFEST_NAME)
+        val decoded = if (manifest.isFile &&
+            manifest.length() in 1..MAX_MANIFEST_BYTES
+        ) {
+            decodePendingManifest(manifest.readText())
+        } else {
+            emptyList()
+        }
+        val store = ChatWorkspaceStore(activity.applicationContext)
+        val pendingCanonical = dir.canonicalFile
+        val projectAttachments = runCatching {
+            File(store.projectDir(chatId), "attachments").canonicalFile
+        }.getOrNull()
+        val valid = mutableListOf<Attachment>()
+        var total = 0L
+        for (attachment in decoded) {
+            if (valid.size >= MAX_ATTACHMENTS) break
+            if (valid.any { it.id == attachment.id }) continue
+            if (isBlockedName(attachment.name)) continue
+            val file = File(attachment.uri)
+            val canonical = runCatching { file.canonicalFile }
+                .getOrNull() ?: continue
+            val parent = canonical.parentFile ?: continue
+            if (parent != pendingCanonical &&
+                parent != projectAttachments
+            ) {
+                continue
+            }
+            if (isBlockedName(canonical.name)) continue
+            if (!canonical.isFile) continue
+            val size = canonical.length()
+            if (size <= 0L || size > MAX_FILE_BYTES) continue
+            // Manifest written only after a complete copy: a size
+            // mismatch means truncation/tampering, never restore it.
+            if (attachment.sizeBytes > 0L &&
+                attachment.sizeBytes != size
+            ) {
+                continue
+            }
+            if (total + size > MAX_TOTAL_BYTES) continue
+            total += size
+            valid.add(
+                attachment.copy(
+                    uri = canonical.absolutePath,
+                    sizeBytes = size,
+                ),
+            )
+        }
+        // Orphans (kill between copy and manifest write, stale temp
+        // files): sweep only old ones, never a live import's file.
+        val referenced = valid.map { it.uri }.toSet()
+        val cutoff = System.currentTimeMillis() - STALE_PENDING_MS
+        dir.listFiles()?.forEach { file ->
+            if (file.isFile && file.name != MANIFEST_NAME &&
+                file.absolutePath !in referenced &&
+                file.lastModified() < cutoff
+            ) {
+                runCatching { file.delete() }
+            }
+        }
+        return valid
+    }
 
     // ------------------------------------------------------------ sending
 
@@ -710,7 +956,7 @@ class AttachmentPicker(
             minWidth = 0
             minimumWidth = 0
             setPadding(dp(10), dp(10), dp(10), dp(10))
-            contentDescription = "সংযুক্তি সরান: " + item.attachment.name
+            contentDescription = "Remove attachment: " + item.attachment.name
             setTextColor(ContextCompat.getColor(ctx, R.color.text_secondary))
             background = null
             layoutParams = LinearLayout.LayoutParams(
@@ -721,11 +967,13 @@ class AttachmentPicker(
                 // Chips only render for the visible chat, so this
                 // removes from that chat's bucket — never another's.
                 if (preparingChatId == buckets.currentChatId) {
-                    onToast("একটু অপেক্ষা করুন — ফাইল তৈরি হচ্ছে।")
+                    onToast("Please wait — the file is being prepared.")
                     return@setOnClickListener
                 }
-                buckets.removeFrom(buckets.currentChatId, listOf(item))
+                val chatId = buckets.currentChatId
+                buckets.removeFrom(chatId, listOf(item))
                 safeDeletePending(item.file)
+                persistManifest(chatId)
                 renderChips()
             }
         })
@@ -773,13 +1021,20 @@ class AttachmentPicker(
         }.getOrNull()
     }
 
-    /** True only for our pending cache or a project attachments/ dir. */
+    /** True only for a workspace pending dir, the legacy pending
+     *  cache, or a project attachments/ dir. */
     private fun isOwnedAttachmentPath(file: File): Boolean = runCatching {
         val canonical = file.canonicalFile
-        val pending = pendingDir().canonicalFile
-        if (canonical.parentFile == pending) return@runCatching true
-        val parent = canonical.parentFile
-        parent?.name == "attachments" &&
+        val parent = canonical.parentFile ?: return@runCatching false
+        if (parent == legacyPendingDir().canonicalFile) {
+            return@runCatching true
+        }
+        if (parent.name == PENDING_DIR_NAME &&
+            parent.parentFile?.parentFile?.name == "chat-workspaces"
+        ) {
+            return@runCatching true
+        }
+        parent.name == "attachments" &&
             canonical.path.contains(File.separator + "projects" + File.separator)
     }.getOrDefault(false)
 
@@ -798,6 +1053,54 @@ class AttachmentPicker(
         const val MAX_FILE_BYTES = 10L * 1024 * 1024
         const val MAX_TOTAL_BYTES = 20L * 1024 * 1024
         private const val STALE_PENDING_MS = 60L * 60 * 1000
+        private const val PENDING_DIR_NAME = "pending-attachments"
+        private const val MANIFEST_NAME = "manifest.json"
+        private const val MAX_MANIFEST_BYTES = 64L * 1024
+
+        /** Pending manifest JSON (pure, unit-tested round trip). */
+        internal fun encodePendingManifest(
+            items: List<Attachment>,
+        ): String = Json.stringify(
+            linkedMapOf<String, Any?>(
+                "version" to 1,
+                "items" to items.map { attachment ->
+                    linkedMapOf<String, Any?>(
+                        "id" to attachment.id,
+                        "name" to attachment.name,
+                        "mimeType" to attachment.mimeType,
+                        "path" to attachment.uri,
+                        "sizeBytes" to attachment.sizeBytes,
+                    )
+                },
+            ),
+        )
+
+        /** Parse a manifest; malformed input reads as no chips. */
+        internal fun decodePendingManifest(
+            json: String,
+        ): List<Attachment> {
+            val root = Json.parseObjectOrNull(json) ?: return emptyList()
+            val items = root["items"] as? List<*> ?: return emptyList()
+            return items.mapNotNull { item ->
+                val map = item as? Map<*, *> ?: return@mapNotNull null
+                val id = map["id"] as? String ?: return@mapNotNull null
+                val name = map["name"] as? String
+                    ?: return@mapNotNull null
+                val path = map["path"] as? String
+                    ?: return@mapNotNull null
+                if (id.isBlank() || name.isBlank() || path.isBlank()) {
+                    return@mapNotNull null
+                }
+                Attachment(
+                    id = id,
+                    name = name,
+                    mimeType = map["mimeType"] as? String ?: "",
+                    uri = path,
+                    sizeBytes = (map["sizeBytes"] as? Number)
+                        ?.toLong() ?: 0L,
+                )
+            }.take(MAX_ATTACHMENTS)
+        }
         private const val THUMB_PX = 96
         private const val THUMB_MAX_PX = 192
         private const val MAX_THUMB_PIXELS = 50_000_000L
@@ -907,16 +1210,14 @@ class AttachmentPicker(
         }
 
         internal fun formatSize(bytes: Long): String =
-            WorkingPanelData.bnDigits(
-                when {
-                    bytes < 1024 -> "$bytes B"
-                    bytes < 1024 * 1024 -> "${bytes / 1024} KB"
-                    else -> String.format(
-                        java.util.Locale.US, "%.1f MB",
-                        bytes / (1024.0 * 1024.0),
-                    )
-                },
-            )
+            when {
+                bytes < 1024 -> "$bytes B"
+                bytes < 1024 * 1024 -> "${bytes / 1024} KB"
+                else -> String.format(
+                    java.util.Locale.US, "%.1f MB",
+                    bytes / (1024.0 * 1024.0),
+                )
+            }
 
         private fun mimeForExtension(ext: String): String = when (ext) {
             "jpg", "jpeg" -> "image/jpeg"

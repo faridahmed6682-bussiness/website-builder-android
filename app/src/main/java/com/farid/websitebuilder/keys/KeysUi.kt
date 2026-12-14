@@ -39,7 +39,7 @@ import com.farid.websitebuilder.net.Http
 import okhttp3.Request
 
 /**
- * Keys screen (slice S3): Bengali fragment/dialog UI, built in code so
+ * Keys screen (slice S3): English fragment/dialog UI, built in code so
  * this slice needs no layout resources.
  *
  * Add (bulk paste, provider auto-detected by prefix), list masked,
@@ -414,20 +414,20 @@ private class KeysPanel(
             setPadding(pad, pad, pad, pad)
         }
 
-        column.addView(text(context, "API কী", 20f, bold = true))
+        column.addView(text(context, "API Keys", 20f, bold = true))
         column.addView(
             text(
                 context,
-                "কীগুলো শুধু এই ফোনেই এনক্রিপ্ট করে রাখা হয়। " +
-                    "পুরো কী কখনো দেখানো হয় না — শুধু provider-এর prefix দেখা যায়।",
+                "Keys are stored encrypted only on this phone. " +
+                    "The full key is never shown — only the provider prefix is visible.",
                 14f,
             )
         )
 
         bulkInput = EditText(context).apply {
-            hint = "কী পেস্ট করুন — এক লাইনে একটা করে\n" +
+            hint = "Paste keys — one per line\n" +
                 "Gemini (AIza… / AQ.…), Groq (gsk_…), OpenRouter (sk-or-…) " +
-                "নিজে নিজে চেনা হবে"
+                "\u2014 detected automatically"
             // Masked while pasting (M6): full keys must not sit in
             // plaintext for shoulder-surfing / accessibility readers.
             inputType = InputType.TYPE_CLASS_TEXT or
@@ -441,7 +441,7 @@ private class KeysPanel(
         column.addView(bulkInput, matchWrap(topMargin = dp(12)))
 
         groupInput = EditText(context).apply {
-            hint = "Gmail / গ্রুপের নাম (ঐচ্ছিক) — যেমন: gmail1"
+            hint = "Gmail / group name (optional) — e.g. gmail1"
             inputType = InputType.TYPE_CLASS_TEXT or
                 InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
@@ -453,7 +453,7 @@ private class KeysPanel(
                 context,
                 android.R.layout.simple_spinner_dropdown_item,
                 listOf(
-                    "Provider: অটো (prefix দেখে চিনবে)",
+                    "Provider: Auto (detected from prefix)",
                     "Provider: Gemini",
                     "Provider: Groq",
                     "Provider: OpenRouter",
@@ -464,7 +464,7 @@ private class KeysPanel(
         column.addView(providerSpinner, matchWrap(topMargin = dp(8)))
 
         addButton = Button(context).apply {
-            text = "কী যোগ করুন"
+            text = "Add keys"
             setOnClickListener { onAddClicked() }
         }
         column.addView(addButton, matchWrap(topMargin = dp(8)))
@@ -472,11 +472,11 @@ private class KeysPanel(
         column.addView(
             text(
                 context,
-                "খেয়াল রাখুন: Groq আর OpenRouter-এ বেশি কী মানেই বেশি quota নয় — " +
-                    "ওদের দৈনিক লিমিট সব কী মিলিয়ে একটাই। Gemini-তে আলাদা " +
-                    "project/Gmail-এর কী আলাদা quota পায়, তাই গ্রুপের নাম দিলে ভালো। " +
-                    "যোগ করার পর clipboard পরিষ্কার করা হয়, তবে keyboard-এর " +
-                    "clipboard history-তে কী থেকে যেতে পারে।",
+                "Note: with Groq and OpenRouter, more keys do not mean more quota — " +
+                    "their daily limit is shared across all keys. With Gemini, keys from " +
+                    "different projects/Gmails get separate quota, so adding a group name helps. " +
+                    "The clipboard is cleared after adding, but the key may remain in " +
+                    "your keyboard's clipboard history.",
                 12f,
             ),
             matchWrap(topMargin = dp(8)),
@@ -486,7 +486,7 @@ private class KeysPanel(
         column.addView(statusText, matchWrap(topMargin = dp(12)))
 
         column.addView(
-            text(context, "রাখা কীগুলো", 16f, bold = true),
+            text(context, "Saved keys", 16f, bold = true),
             matchWrap(topMargin = dp(16)),
         )
         listContainer = LinearLayout(context).apply {
@@ -497,7 +497,7 @@ private class KeysPanel(
         // Manual quarantine purge (audit M9): other accounts' saved
         // keys must be deletable without signing back in as them.
         purgeButton = Button(context).apply {
-            text = "অন্য অ্যাকাউন্টের রাখা কী মুছুন"
+            text = "Delete saved keys from other accounts"
             isEnabled = false
             setOnClickListener { onPurgeClicked() }
         }
@@ -518,14 +518,14 @@ private class KeysPanel(
                 when {
                     store.storageIsMemoryOnly || pool.storageIsMemoryOnly ->
                         showStatus(
-                            "এনক্রিপ্ট করা সংরক্ষণ কাজ করছে না — এখন কী " +
-                                "যোগ করলে অ্যাপ বন্ধ হলেই হারিয়ে যাবে। " +
-                                "অ্যাপ আবার চালু করে চেষ্টা করুন।",
+                            "Encrypted storage is not working — keys added now " +
+                                "will be lost when the app closes. " +
+                                "Restart the app and try again.",
                         )
                     store.storageWasReset || pool.storageWasReset ->
                         showStatus(
-                            "সংরক্ষিত কী পড়া যায়নি বলে নতুন করে শুরু " +
-                                "করা হয়েছে — কীগুলো আবার যোগ করুন।",
+                            "Saved keys could not be read, so storage was started " +
+                                "fresh — please add your keys again.",
                         )
                 }
                 // Capture the account the first refresh renders
@@ -541,7 +541,7 @@ private class KeysPanel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                showStatus("কী সংরক্ষণ খোলা যায়নি। অ্যাপ আবার চালু করুন।")
+                showStatus("Could not open key storage. Restart the app.")
             }
         }
     }
@@ -604,12 +604,12 @@ private class KeysPanel(
 
     private fun onAddClicked() {
         if (!ready) {
-            showStatus("একটু অপেক্ষা করুন, কী সংরক্ষণ খুলছে।")
+            showStatus("Please wait a moment — key storage is opening.")
             return
         }
         val pasted = bulkInput.text.toString()
         if (pasted.isBlank()) {
-            showStatus("আগে কী পেস্ট করুন।")
+            showStatus("Paste a key first.")
             return
         }
         val defaultProvider = when (providerSpinner.selectedItemPosition) {
@@ -640,9 +640,9 @@ private class KeysPanel(
                 if (memoryOnly) {
                     restoreIntoBox(pasted)
                     showStatus(
-                        "এনক্রিপ্ট করা সংরক্ষণ কাজ করছে না বলে কী যোগ করা " +
-                            "যাচ্ছে না — যোগ করলে হারিয়ে যেত। " +
-                            "অ্যাপ আবার চালু করুন।",
+                        "Keys cannot be added because encrypted storage is " +
+                            "not working — they would be lost. " +
+                            "Restart the app.",
                     )
                     return@launch
                 }
@@ -670,39 +670,39 @@ private class KeysPanel(
                     restoreIntoBox(remainder.joinToString("\n"))
                 }
                 val parts = mutableListOf<String>()
-                if (result.added > 0) parts += "যোগ হয়েছে ${result.added}টি"
-                if (result.exists > 0) parts += "আগে থেকেই ছিল ${result.exists}টি"
+                if (result.added > 0) parts += "Added: ${result.added}"
+                if (result.exists > 0) parts += "Already saved: ${result.exists}"
                 if (result.unrecognized > 0) {
-                    parts += "চেনা যায়নি ${result.unrecognized}টি " +
-                        "(provider বেছে দিয়ে আবার চেষ্টা করুন)"
+                    parts += "Not recognized: ${result.unrecognized} " +
+                        "(choose a provider and try again)"
                 }
                 val storageFailed = result.results.count {
                     it is AddKeyResult.Invalid && it.reason == "storage"
                 }
                 if (storageFailed > 0) {
-                    parts += "সংরক্ষণ নিশ্চিত হয়নি ${storageFailed}টি " +
-                        "(অ্যাপ বন্ধ হলে হারাতে পারে)"
+                    parts += "Storage not confirmed: $storageFailed " +
+                        "(may be lost when the app closes)"
                 }
                 if (result.invalid - storageFailed > 0) {
-                    parts += "ভুল/অসম্পূর্ণ ${result.invalid - storageFailed}টি"
+                    parts += "Invalid/incomplete: ${result.invalid - storageFailed}"
                 }
                 if (result.truncated > 0) {
-                    parts += "একবারে সর্বোচ্চ ${KeyCodec.MAX_BULK_TOKENS}টি — " +
-                        "${result.truncated}টি নেওয়া হয়নি, বাকিগুলো " +
-                        "বাক্সে ফিরিয়ে দেওয়া হয়েছে"
+                    parts += "Maximum ${KeyCodec.MAX_BULK_TOKENS} at a time — " +
+                        "${result.truncated} not taken; the rest were " +
+                        "put back in the box"
                 }
                 if (remainder.isNotEmpty()) {
-                    parts += "না-নেওয়া কীগুলো বাক্সে ও clipboard-এ রাখা হয়েছে"
+                    parts += "Keys that were not taken were kept in the box and clipboard"
                 }
                 if (result.inputTruncated) {
-                    parts += "পেস্ট অনেক বড় ছিল, শেষের অংশ নেওয়া হয়নি"
+                    parts += "The paste was very large; the end was not taken"
                 }
                 if (result.prefixOverrides > 0 && defaultProvider != null) {
-                    parts += "${result.prefixOverrides}টি কী prefix দেখে " +
-                        "${defaultProvider.displayName} নয়, নিজের provider-এ রাখা হয়েছে"
+                    parts += "${result.prefixOverrides} key(s) were saved under their " +
+                        "own provider based on prefix, not ${defaultProvider.displayName}"
                 }
                 showStatus(
-                    if (parts.isEmpty()) "কিছু যোগ হয়নি।"
+                    if (parts.isEmpty()) "Nothing was added."
                     else parts.joinToString(" • ")
                 )
                 refresh()
@@ -713,7 +713,7 @@ private class KeysPanel(
                 // the paste (masked box) so the user can retry, and
                 // leave the clipboard untouched.
                 restoreIntoBox(pasted)
-                showStatus("কী যোগ করা যায়নি। আবার চেষ্টা করুন।")
+                showStatus("Could not add keys. Try again.")
             } finally {
                 setAddInputsEnabled(ready)
             }
@@ -752,7 +752,7 @@ private class KeysPanel(
                 throw e
             } catch (e: Exception) {
                 if (generation == refreshGeneration) {
-                    showStatus("কী তালিকা পড়া যায়নি। আবার খুলুন।")
+                    showStatus("Could not read the key list. Reopen this screen.")
                 }
                 return@launch
             }
@@ -772,14 +772,14 @@ private class KeysPanel(
                     if (!resetWarningShown) {
                         resetWarningShown = true
                         showStatus(
-                            "এনক্রিপ্ট করা সংরক্ষণ কাজ করছে না — কী যোগ " +
-                                "করলে অ্যাপ বন্ধ হলেই হারিয়ে যাবে।",
+                            "Encrypted storage is not working — keys added " +
+                                "now will be lost when the app closes.",
                         )
                     }
                 }
                 storeReset || poolReset -> {
                     showStatus(
-                        "সংরক্ষিত কী পড়া যায়নি — তালিকা অসম্পূর্ণ হতে পারে।",
+                        "Saved keys could not be read — the list may be incomplete.",
                     )
                     if (storeReset) store.acknowledgeStorageReset()
                     if (poolReset) pool.acknowledgeStorageReset()
@@ -788,9 +788,9 @@ private class KeysPanel(
                 else -> resetWarningShown = false
             }
             purgeButton.text = if (quarantined > 0) {
-                "অন্য অ্যাকাউন্টের রাখা কী মুছুন ($quarantined" + "টি)"
+                "Delete saved keys from other accounts ($quarantined)"
             } else {
-                "অন্য অ্যাকাউন্টের রাখা কী মুছুন"
+                "Delete saved keys from other accounts"
             }
             purgeButton.isEnabled = quarantined > 0
             val context = listContainer.context
@@ -799,7 +799,7 @@ private class KeysPanel(
                 listContainer.addView(
                     text(
                         context,
-                        "এখনো কোনো কী রাখা হয়নি। উপরে পেস্ট করে যোগ করুন।",
+                        "No keys saved yet. Paste keys above to add them.",
                         14f,
                     ),
                     matchWrap(topMargin = dp(8)),
@@ -824,7 +824,7 @@ private class KeysPanel(
             append(key.provider.displayName)
             append("  ")
             append(key.masked)
-            if (key.group.isNotBlank()) append("  •  গ্রুপ: ").append(key.group)
+            if (key.group.isNotBlank()) append("  •  Group: ").append(key.group)
             if (key.label.isNotBlank()) append("  •  ").append(key.label)
         }
         row.addView(text(context, title, 15f, bold = true))
@@ -835,14 +835,14 @@ private class KeysPanel(
         }
         val testing = key.id in testingIds
         val testButton = Button(context).apply {
-            text = if (testing) "টেস্ট হচ্ছে…" else "টেস্ট করুন"
+            text = if (testing) "Testing…" else "Test"
             isEnabled = !testing
             setOnClickListener { onTestClicked(status, this) }
         }
         buttons.addView(testButton, wrapWrap())
         if (key.disabled) {
             val enableButton = Button(context).apply {
-                text = "চালু করুন"
+                text = "Enable"
                 isEnabled = !testing
                 setOnClickListener {
                     scope.launch {
@@ -861,15 +861,15 @@ private class KeysPanel(
                             showStatus(
                                 if (stillDisabled == false) {
                                     "${key.provider.displayName} ${key.masked} " +
-                                        "আবার চালু করা হলো।"
+                                        "enabled again."
                                 } else {
-                                    "চালু করা যায়নি। আবার চেষ্টা করুন।"
+                                    "Could not enable it. Try again."
                                 },
                             )
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            showStatus("চালু করা যায়নি। আবার চেষ্টা করুন।")
+                            showStatus("Could not enable it. Try again.")
                         }
                         refresh()
                     }
@@ -878,7 +878,7 @@ private class KeysPanel(
             buttons.addView(enableButton, wrapWrap())
         }
         val deleteButton = Button(context).apply {
-            text = "মুছুন"
+            text = "Delete"
             isEnabled = !testing
             setOnClickListener { onDeleteClicked(status) }
         }
@@ -889,40 +889,40 @@ private class KeysPanel(
 
     private fun statusLine(status: KeyStatus, nowMs: Long): String {
         val state = when {
-            status.key.disabled -> "অবস্থা: বন্ধ (ভুল কী অথবা নিজে বন্ধ করেছেন)"
+            status.key.disabled -> "Status: Disabled (invalid key or disabled by you)"
             status.isParked(nowMs) -> {
                 // Date included (pass-5 L5): an RPD park until
                 // Pacific midnight read as "today HH:mm" otherwise.
                 val until = SimpleDateFormat(
                     "d MMM HH:mm",
-                    Locale.getDefault(),
+                    Locale.US,
                 ).format(Date(status.cooldownUntilMs))
                 val kind = when (status.limitKind) {
-                    KeyLimitKind.RPD -> "দৈনিক লিমিট শেষ"
-                    KeyLimitKind.RPM -> "মিনিটের লিমিট"
-                    else -> "সাময়িক সমস্যা"
+                    KeyLimitKind.RPD -> "daily limit reached"
+                    KeyLimitKind.RPM -> "per-minute limit"
+                    else -> "temporary problem"
                 }
-                "অবস্থা: অপেক্ষায় ($kind, $until পর্যন্ত)"
+                "Status: Waiting ($kind, until $until)"
             }
-            else -> "অবস্থা: সক্রিয়"
+            else -> "Status: Active"
         }
-        return "$state  •  আজ ব্যবহার: ${status.usesToday} বার"
+        return "$state  •  Uses today: ${status.usesToday}"
     }
 
     private fun onTestClicked(status: KeyStatus, button: Button) {
         val key = status.key
         if (!KeyTester.canTest(key.provider)) {
-            showStatus("Custom কী-র টেস্টের ঠিকানা জানা নেই, তাই টেস্ট করা যাবে না।")
+            showStatus("The test address for a custom key is unknown, so it cannot be tested.")
             return
         }
         if (!testingIds.add(key.id)) return // already testing (L9)
         button.isEnabled = false
-        button.text = "টেস্ট হচ্ছে…"
+        button.text = "Testing…"
         scope.launch {
             try {
                 val value = withContext(Dispatchers.IO) { store.keyValue(key.id) }
                 if (value == null) {
-                    showStatus("কীটি পাওয়া যাচ্ছে না। তালিকা আবার খুলুন।")
+                    showStatus("Key not found. Reopen the list.")
                     return@launch
                 }
                 val result = KeyTester.test(key.provider, value)
@@ -934,7 +934,7 @@ private class KeysPanel(
                     store.existsAnywhere(key.id) == true
                 }
                 if (!stillExists) {
-                    showStatus("কীটি মুছে ফেলা হয়েছে, টেস্টের ফল রাখা হয়নি।")
+                    showStatus("The key was deleted, so the test result was not saved.")
                     return@launch
                 }
                 if (code != 0) {
@@ -952,7 +952,7 @@ private class KeysPanel(
                             App.clearRouterKeyDisabledOnly(key.id)
                         }
                         showStatus(
-                            "✅ ${key.provider.displayName} ${key.masked} — কী ঠিক আছে।",
+                            "✅ ${key.provider.displayName} ${key.masked} — key is working.",
                         )
                     }
                     // Gemini reports a bad key as 400 API_KEY_INVALID,
@@ -966,8 +966,8 @@ private class KeysPanel(
                         }
                         showStatus(
                             "❌ ${key.provider.displayName} ${key.masked} — " +
-                                "কীটি গ্রহণ করা হয়নি (HTTP $code), " +
-                                "বন্ধ করে দেওয়া হলো।",
+                                "key was not accepted (HTTP $code) and " +
+                                "has been disabled.",
                         )
                     }
                     code == 403 -> {
@@ -984,11 +984,11 @@ private class KeysPanel(
                         showStatus(
                             if (leaked) {
                                 "❌ ${key.provider.displayName} ${key.masked} — " +
-                                    "কীটি ফাঁস/ব্লক হয়েছে বলে বন্ধ করে দেওয়া হলো।"
+                                    "key has been disabled because it appears leaked/blocked."
                             } else {
                                 "❌ ${key.provider.displayName} ${key.masked} — " +
-                                    "অনুমতি মেলেনি (HTTP 403), " +
-                                    "কিছুক্ষণ অপেক্ষায় রাখা হলো।"
+                                    "permission denied (HTTP 403); " +
+                                    "paused for a while.",
                             },
                         )
                     }
@@ -1003,14 +1003,14 @@ private class KeysPanel(
                         }
                         showStatus(
                             "⚠️ ${key.provider.displayName} ${key.masked} — " +
-                                "কী ঠিক থাকতে পারে, কিন্তু এখন লিমিটে " +
-                                "আটকে আছে (HTTP 429)।",
+                                "key may be fine, but it is currently " +
+                                "rate-limited (HTTP 429).",
                         )
                     }
                     code == 0 -> {
                         showStatus(
-                            "ইন্টারনেটে পৌঁছানো যাচ্ছে না। " +
-                                "সংযোগ দেখে আবার টেস্ট করুন।",
+                            "Could not reach the internet. " +
+                                "Check your connection and test again.",
                         )
                     }
                     else -> {
@@ -1018,15 +1018,15 @@ private class KeysPanel(
                         // proof the key is bad: do not park it (L2).
                         showStatus(
                             "⚠️ ${key.provider.displayName} ${key.masked} — " +
-                                "টেস্টে সমস্যা হয়েছে (HTTP $code)। " +
-                                "কী বন্ধ করা হয়নি।",
+                                "test problem (HTTP $code). " +
+                                "The key was not disabled.",
                         )
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                showStatus("টেস্ট করা যায়নি। আবার চেষ্টা করুন।")
+                showStatus("Could not run the test. Try again.")
             } finally {
                 testingIds.remove(key.id)
                 refresh()
@@ -1037,13 +1037,13 @@ private class KeysPanel(
     private fun onPurgeClicked() {
         if (!ready) return
         AlertDialog.Builder(listContainer.context)
-            .setTitle("অন্য অ্যাকাউন্টের কী মুছবেন?")
+            .setTitle("Delete keys from other accounts?")
             .setMessage(
-                "অন্য অ্যাকাউন্টের জন্য আলাদা করে রাখা সব কী মুছে " +
-                    "ফেলা হবে। ওই অ্যাকাউন্টে আবার সাইন ইন করলেও " +
-                    "সেগুলো আর ফিরবে না।"
+                "All keys kept separately for other accounts will be " +
+                    "deleted. Even if you sign in to those accounts again, " +
+                    "they will not come back."
             )
-            .setPositiveButton("মুছুন") { _, _ ->
+            .setPositiveButton("Delete") { _, _ ->
                 scope.launch {
                     try {
                         val deleted = withContext(Dispatchers.IO) {
@@ -1052,34 +1052,34 @@ private class KeysPanel(
                         showStatus(
                             when {
                                 deleted > 0 ->
-                                    "অন্য অ্যাকাউন্টের $deleted" +
-                                        "টি রাখা কী মুছে ফেলা হলো।"
+                                    "Saved keys from other accounts deleted: " +
+                                        "$deleted."
                                 deleted == 0 ->
-                                    "অন্য অ্যাকাউন্টের রাখা কোনো কী নেই।"
-                                else -> "মুছা যায়নি। আবার চেষ্টা করুন।"
+                                    "There are no saved keys from other accounts."
+                                else -> "Could not delete. Try again."
                             },
                         )
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        showStatus("মুছা যায়নি। আবার চেষ্টা করুন।")
+                        showStatus("Could not delete. Try again.")
                     }
                     refresh()
                 }
             }
-            .setNegativeButton("না", null)
+            .setNegativeButton("No", null)
             .show()
     }
 
     private fun onDeleteClicked(status: KeyStatus) {
         val key = status.key
         AlertDialog.Builder(listContainer.context)
-            .setTitle("কী মুছবেন?")
+            .setTitle("Delete this key?")
             .setMessage(
-                "${key.provider.displayName} ${key.masked} মুছে ফেলা হবে। " +
-                    "এটা ফেরত আনা যাবে না।"
+                "${key.provider.displayName} ${key.masked} will be deleted. " +
+                    "This cannot be undone."
             )
-            .setPositiveButton("মুছুন") { _, _ ->
+            .setPositiveButton("Delete") { _, _ ->
                 scope.launch {
                     try {
                         val (deleted, stillThere) =
@@ -1095,23 +1095,23 @@ private class KeysPanel(
                             when {
                                 deleted && !stillThere ->
                                     "${key.provider.displayName} ${key.masked} " +
-                                        "মুছে ফেলা হলো।"
+                                        "deleted."
                                 !stillThere ->
                                     "${key.provider.displayName} ${key.masked} " +
-                                        "মুছে ফেলা হলো, তবে সংরক্ষণ " +
-                                        "নিশ্চিত হয়নি।"
-                                else -> "মুছা যায়নি। আবার চেষ্টা করুন।"
+                                        "deleted, but storage was " +
+                                        "not confirmed."
+                                else -> "Could not delete. Try again."
                             },
                         )
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        showStatus("মুছা যায়নি। আবার চেষ্টা করুন।")
+                        showStatus("Could not delete. Try again.")
                     }
                     refresh()
                 }
             }
-            .setNegativeButton("না", null)
+            .setNegativeButton("No", null)
             .show()
     }
 

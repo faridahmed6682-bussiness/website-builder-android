@@ -32,7 +32,7 @@ import kotlin.coroutines.resume
  * by the time the user sends the first message the servers are usually
  * already up. Nothing here blocks the chat: the ping loop runs on its
  * own IO scope, carries no keys/tokens, and the UI only observes
- * [RenderWake.state] to show a small Bengali chip.
+ * [RenderWake.state] to show a small chip.
  *
  * "Ready" means the instance answered at all with a non-5xx status:
  * a 404/401/403 from the worker's `/internal/health` still proves the
@@ -78,7 +78,7 @@ import kotlin.coroutines.resume
  * )
  * lifecycleScope.launch {
  *     RenderWake.state.collect { s ->
- *         val text = s.chipTextBn
+ *         val text = s.chipText
  *         wakeChip.text = text ?: ""
  *         wakeChip.visibility = if (text == null) View.GONE else View.VISIBLE
  *         if (s is RenderWakeState.Ready) {
@@ -91,12 +91,15 @@ import kotlin.coroutines.resume
  */
 sealed interface RenderWakeState {
 
-    /** Bengali chip label, or null to hide the chip. */
-    val chipTextBn: String?
+    /** Chip label, or null to hide the chip. */
+    val chipText: String?
+
+    /** Legacy alias for [chipText]. */
+    val chipTextBn: String? get() = chipText
 
     /** Never started, or stopped. Chip hidden. */
     data object Idle : RenderWakeState {
-        override val chipTextBn: String? = null
+        override val chipText: String? = null
     }
 
     /** Pinging; [attempt] is the 1-based round, flags fill in as each side answers. */
@@ -106,11 +109,11 @@ sealed interface RenderWakeState {
         val apiReady: Boolean,
         val workerReady: Boolean,
     ) : RenderWakeState {
-        override val chipTextBn: String
+        override val chipText: String
             get() = if (elapsedMs < 10_000) {
-                "সার্ভার জাগছে…"
+                "Server waking up…"
             } else {
-                "সার্ভার জাগছে… ${bnDigits(elapsedMs / 1000)} সে"
+                "Server waking up… ${elapsedMs / 1000}s"
             }
     }
 
@@ -120,7 +123,7 @@ sealed interface RenderWakeState {
         val apiCode: Int?,
         val workerCode: Int?,
     ) : RenderWakeState {
-        override val chipTextBn: String = "সার্ভার প্রস্তুত ✓"
+        override val chipText: String = "Server ready ✓"
     }
 
     /**
@@ -135,13 +138,9 @@ sealed interface RenderWakeState {
         val lastApiCode: Int?,
         val lastWorkerCode: Int?,
     ) : RenderWakeState {
-        override val chipTextBn: String = "সার্ভার ধীর — চ্যাট ব্যবহার করা যাবে"
+        override val chipText: String = "Server slow — chat can still be used"
     }
 }
-
-private fun bnDigits(value: Long): String =
-    value.toString().map { c -> if (c in '0'..'9') '০' + (c - '0') else c }
-        .joinToString("")
 
 /**
  * The retry loop, separated from the [RenderWake] singleton so unit

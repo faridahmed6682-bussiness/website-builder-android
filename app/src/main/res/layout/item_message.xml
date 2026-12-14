@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- চ্যাট বার্তার বাবল। ডান/বাম সাজানো, রং আর অপশন বোতাম ChatAdapter বসায়। -->
+<!-- Chat message bubble. Alignment, colours and option buttons are set by ChatAdapter. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
-    android:paddingStart="12dp"
-    android:paddingEnd="12dp"
-    android:paddingTop="4dp"
+    android:paddingStart="16dp"
+    android:paddingEnd="16dp"
+    android:paddingTop="5dp"
     android:paddingBottom="4dp">
 
     <TextView
@@ -22,10 +22,10 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:paddingStart="12dp"
-        android:paddingEnd="12dp"
-        android:paddingTop="9dp"
-        android:paddingBottom="9dp">
+        android:paddingStart="14dp"
+        android:paddingEnd="14dp"
+        android:paddingTop="10dp"
+        android:paddingBottom="10dp">
 
         <TextView
             android:id="@+id/tvMessage"
@@ -36,8 +36,8 @@
             android:textIsSelectable="true"
             android:textSize="14sp" />
 
-        <!-- ফ্রি লেন প্রশিক্ষণে লেখা ব্যবহার করতে পারে — সৎ লেবেল চিপ
-             (ChatAdapter trainsOnPrompts হলে দেখায়, নইলে gone)। -->
+        <!-- Free lanes may train on prompts - honest label chip
+             (ChatAdapter shows it when trainsOnPrompts, else gone). -->
         <TextView
             android:id="@+id/tvTrainLabel"
             android:layout_width="wrap_content"
@@ -47,12 +47,12 @@
             android:paddingEnd="8dp"
             android:paddingTop="4dp"
             android:paddingBottom="4dp"
-            android:text="সতর্কতা: ফ্রি লেনে আপনার লেখা (prompt) প্রশিক্ষণে ব্যবহৃত হতে পারে"
+            android:text="@string/free_lane_train_warning"
             android:textColor="@color/on_primary_container"
             android:textSize="11sp"
             android:visibility="gone" />
 
-        <!-- প্রশ্নের অপশন বোতামগুলো এখানে যোগ হয় (ChatAdapter)। -->
+        <!-- Question option buttons are added here (ChatAdapter). -->
         <LinearLayout
             android:id="@+id/optionsContainer"
             android:layout_width="match_parent"

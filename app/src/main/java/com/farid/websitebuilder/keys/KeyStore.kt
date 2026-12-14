@@ -117,7 +117,7 @@ data class BulkAddResult(
  * Audit H2: a different account's keys are QUARANTINED, never
  * deleted — they move to `q:<uidHash>:<id>` rows and are restored
  * automatically when that account signs in again. Callers MUST
- * surface [noticeBn] (AuthManager publishes it; MainActivity should
+ * surface [notice] (AuthManager publishes it; MainActivity should
  * toast it — see wiring note in AuthManager) so the move is never
  * silent.
  */
@@ -146,50 +146,53 @@ data class AccountScopeResult(
 
     val isBound: Boolean get() = outcome == Outcome.BOUND
 
-    /** Bengali user notice, or null when nothing worth saying happened. */
-    fun noticeBn(): String? = when {
+    /** User notice, or null when nothing worth saying happened. */
+    fun notice(): String? = when {
         outcome == Outcome.FAILED ->
-            "কীগুলো এই অ্যাকাউন্টের সঙ্গে যুক্ত করা যায়নি — " +
-                "নিরাপত্তার জন্য কী ব্যবহার বন্ধ রাখা হয়েছে। " +
-                "আবার সাইন ইন করে চেষ্টা করুন।"
+            "Keys could not be linked to this account — " +
+                "key use has been disabled for safety. " +
+                "Sign in again and try again."
         quarantined > 0 || restored > 0 || claimedUnbound > 0 ||
             corruptDropped > 0 || quarantineEvicted > 0 ||
             restoreSkipped > 0 -> buildString {
             if (quarantined > 0) {
                 append(
-                    "আগের অ্যাকাউন্টের ${quarantined}টি কী মুছে ফেলা হয়নি — " +
-                        "আলাদা করে রাখা হয়েছে, ওই অ্যাকাউন্টে আবার " +
-                        "সাইন ইন করলেই ফিরে আসবে। ",
+                    "Previous account keys kept separately (not deleted): " +
+                        "$quarantined — they will return when you sign in to that " +
+                        "account again. ",
                 )
             }
-            if (restored > 0) append("আপনার আগের ${restored}টি কী ফিরিয়ে আনা হয়েছে। ")
+            if (restored > 0) append("Your previous keys have been restored: $restored. ")
             if (claimedUnbound > 0) {
                 append(
-                    "সাইন আউট অবস্থায় যোগ করা ${claimedUnbound}টি কী " +
-                        "এই অ্যাকাউন্টের সঙ্গে যুক্ত করা হয়েছে। ",
+                    "Keys added while signed out have been linked to " +
+                        "this account: $claimedUnbound. ",
                 )
             }
             if (restoreSkipped > 0) {
                 append(
-                    "সীমা পূর্ণ থাকায় ${restoreSkipped}টি কী এখনো " +
-                        "আলাদা রাখা আছে। ",
+                    "Keys still kept separately because the limit is " +
+                        "full: $restoreSkipped. ",
                 )
             }
             if (quarantineEvicted > 0) {
                 append(
-                    "জায়গার সীমার জন্য সবচেয়ে পুরোনো আলাদা-রাখা " +
-                        "${quarantineEvicted}টি কী মুছে ফেলা হয়েছে। ",
+                    "Oldest separately-kept keys deleted to make room: " +
+                        "$quarantineEvicted. ",
                 )
             }
             if (corruptDropped > 0) {
                 append(
-                    "পড়া যায়নি এমন ${corruptDropped}টি কী মুছে ফেলা " +
-                        "হয়নি — আলাদা করে রাখা হয়েছে।",
+                    "Unreadable keys were not deleted — they are kept " +
+                        "separately: $corruptDropped.",
                 )
             }
         }.trim()
         else -> null
     }
+
+    /** Legacy alias for [notice]. */
+    fun noticeBn(): String? = notice()
 }
 
 /**

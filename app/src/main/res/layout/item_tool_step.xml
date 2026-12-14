@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- টুল ধাপের কার্ড: সহকারী কী করছে তা এক লাইনে দেখায় (চলছে/হয়েছে/হয়নি)। -->
+<!-- Tool-step card: one line showing what the assistant is doing (running/done/failed). -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"

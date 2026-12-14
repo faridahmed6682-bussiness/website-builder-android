@@ -321,7 +321,7 @@ class ResumeCheckWorker(
                 AgentCheckpoint.STATE_NEEDS_INPUT ->
                     Notifications.agentDoneNotification(
                         context, jobId, chatId,
-                        "একটি প্রশ্ন আছে", "উত্তর দিতে ট্যাপ করুন",
+                        "There is a question", "Tap to answer",
                         needsInput = true,
                         clearCheckpointOnDismiss = true,
                         checkpointUpdatedAtMs = updatedAtMs,

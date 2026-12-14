@@ -6,7 +6,7 @@ import java.util.TimeZone
 /**
  * Pure data + formatting for the "is working" panel ([WorkingPanel]).
  *
- * No Android types on purpose: day grouping, Bengali clock/relative-time
+ * No Android types on purpose: day grouping, English clock/relative-time
  * text, tool-name labels, permission labels and the share summary are all
  * plain functions over epoch-ms values, so they can be compiled and unit
  * tested on the JVM without the Android SDK (same pattern as core/Models).
@@ -20,12 +20,12 @@ import java.util.TimeZone
 
 /** Lifecycle of one row in the panel's Activity list. */
 enum class WorkingTaskStatus(val labelBn: String) {
-    QUEUED("অপেক্ষায়"),
-    RUNNING("চলছে"),
-    DONE("শেষ"),
-    FAILED("ব্যর্থ"),
-    CANCELLED("বন্ধ করা হয়েছে"),
-    INFO("তথ্য"),
+    QUEUED("Queued"),
+    RUNNING("Running"),
+    DONE("Done"),
+    FAILED("Failed"),
+    CANCELLED("Cancelled"),
+    INFO("Info"),
 }
 
 /**
@@ -54,9 +54,9 @@ data class WorkingTask(
 
 /** Day buckets for the Activity (and History) lists, newest first. */
 enum class WorkingDayGroup(val labelBn: String) {
-    TODAY("আজ"),
-    YESTERDAY("গতকাল"),
-    EARLIER("আগের কাজ"),
+    TODAY("Today"),
+    YESTERDAY("Yesterday"),
+    EARLIER("Earlier"),
 }
 
 object WorkingPanelData {
@@ -137,15 +137,20 @@ object WorkingPanelData {
     ): List<WorkingTask> =
         tasks.filter { dayGroupOf(it.sortTimeMs, nowMs, timeZone) == WorkingDayGroup.TODAY }
 
-    // ------------------------------------------------------------ Bengali text
+    // ------------------------------------------------------------- English text
+    // The bn* / *Bn names below are legacy API kept for callers in
+    // other files; every value they produce is English now.
 
-    private val BN_DIGITS = charArrayOf('০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯')
-
-    /** Convert ASCII digits in [text] to Bengali digits; other chars pass through. */
+    /**
+     * Normalize any Bengali digits in [text] to English (ASCII)
+     * digits; all other chars pass through unchanged.
+     */
     fun bnDigits(text: String): String {
         val out = StringBuilder(text.length)
         for (ch in text) {
-            out.append(if (ch in '0'..'9') BN_DIGITS[ch - '0'] else ch)
+            out.append(
+                if (ch in '\u09E6'..'\u09EF') '0' + (ch - '\u09E6') else ch,
+            )
         }
         return out.toString()
     }
@@ -154,10 +159,7 @@ object WorkingPanelData {
 
     fun bnNumber(value: Long): String = bnDigits(value.toString())
 
-    /**
-     * Wall-clock time in Bengali digits, e.g. "২:৩৫ PM". AM/PM stays Latin
-     * because that is how phone clocks in Bangladesh normally show it.
-     */
+    /** Wall-clock time in English digits, e.g. "2:35 PM". */
     fun formatClockBn(
         timestampMs: Long,
         timeZone: TimeZone = TimeZone.getDefault(),
@@ -173,15 +175,15 @@ object WorkingPanelData {
         }
         val suffix = if (hour24 < 12) "AM" else "PM"
         val minuteText = if (minute < 10) "0$minute" else minute.toString()
-        return bnDigits("$hour12:$minuteText") + " " + suffix
+        return "$hour12:$minuteText $suffix"
     }
 
-    private val MONTHS_BN = arrayOf(
-        "জানুয়ারি", "ফেব্রুয়ারি", "মার্চ", "এপ্রিল", "মে", "জুন",
-        "জুলাই", "আগস্ট", "সেপ্টেম্বর", "অক্টোবর", "নভেম্বর", "ডিসেম্বর",
+    private val MONTHS_EN = arrayOf(
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
     )
 
-    /** e.g. "১৪ ডিসেম্বর" (year appended only when it is not the current year). */
+    /** e.g. "December 14" (year appended only when it is not the current year). */
     fun formatDateBn(
         timestampMs: Long,
         nowMs: Long,
@@ -191,18 +193,18 @@ object WorkingPanelData {
         cal.timeInMillis = timestampMs
         val nowCal = Calendar.getInstance(timeZone)
         nowCal.timeInMillis = nowMs
-        val base = "${bnNumber(cal.get(Calendar.DAY_OF_MONTH))} " +
-            MONTHS_BN[cal.get(Calendar.MONTH)]
+        val base = MONTHS_EN[cal.get(Calendar.MONTH)] + " " +
+            bnNumber(cal.get(Calendar.DAY_OF_MONTH))
         return if (cal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR)) {
             base
         } else {
-            base + " " + bnNumber(cal.get(Calendar.YEAR))
+            base + ", " + bnNumber(cal.get(Calendar.YEAR))
         }
     }
 
     /**
-     * Short relative label for history/activity rows: "এইমাত্র",
-     * "৫ মিনিট আগে", "২ ঘণ্টা আগে", "গতকাল ৯:১০ PM", "১২ ডিসেম্বর".
+     * Short relative label for history/activity rows: "Just now",
+     * "5 minutes ago", "2 hours ago", "Yesterday 9:10 PM", "December 12".
      */
     fun relativeBn(
         timestampMs: Long,
@@ -210,18 +212,21 @@ object WorkingPanelData {
         timeZone: TimeZone = TimeZone.getDefault(),
     ): String {
         val diffMs = (nowMs - timestampMs).coerceAtLeast(0L)
+        val minutes = diffMs / 60_000L
+        val hours = diffMs / 3_600_000L
         return when {
-            diffMs < 60_000L -> "এইমাত্র"
-            diffMs < 3_600_000L -> "${bnNumber(diffMs / 60_000L)} মিনিট আগে"
+            diffMs < 60_000L -> "Just now"
+            diffMs < 3_600_000L ->
+                "${bnNumber(minutes)} ${if (minutes == 1L) "minute" else "minutes"} ago"
             dayGroupOf(timestampMs, nowMs, timeZone) == WorkingDayGroup.TODAY ->
-                "${bnNumber(diffMs / 3_600_000L)} ঘণ্টা আগে"
+                "${bnNumber(hours)} ${if (hours == 1L) "hour" else "hours"} ago"
             dayGroupOf(timestampMs, nowMs, timeZone) == WorkingDayGroup.YESTERDAY ->
-                "গতকাল ${formatClockBn(timestampMs, timeZone)}"
+                "Yesterday ${formatClockBn(timestampMs, timeZone)}"
             else -> formatDateBn(timestampMs, nowMs, timeZone)
         }
     }
 
-    /** Elapsed "০:১২" / "১:০৫:০৯" for a running row, Bengali digits. */
+    /** Elapsed "0:12" / "1:05:09" for a running row, English digits. */
     fun formatElapsedBn(elapsedMs: Long): String {
         val totalSeconds = (elapsedMs / 1_000L).coerceAtLeast(0L)
         val hours = totalSeconds / 3_600L
@@ -229,82 +234,83 @@ object WorkingPanelData {
         val seconds = totalSeconds % 60L
         val mm = if (minutes < 10 && hours > 0) "0$minutes" else minutes.toString()
         val ss = if (seconds < 10) "0$seconds" else seconds.toString()
-        return bnDigits(if (hours > 0) "$hours:$mm:$ss" else "$minutes:$ss")
+        return if (hours > 0) "$hours:$mm:$ss" else "$minutes:$ss"
     }
 
     // -------------------------------------------------------------- tool names
 
     /**
-     * Bengali label for an agent tool name (chat/ToolDefs). Unknown tools
+     * English label for an agent tool name (chat/ToolDefs). Unknown tools
      * fall back to the raw name with underscores spaced out — never hidden.
      */
     fun toolLabelBn(toolName: String): String = when (toolName.trim().lowercase()) {
-        "write_file" -> "ফাইল লেখা"
-        "edit_file" -> "ফাইল বদলানো"
-        "read_file" -> "ফাইল পড়া"
-        "list_files" -> "ফাইলের তালিকা দেখা"
-        "delete_file" -> "ফাইল মোছা"
-        "grep", "search_files" -> "ফাইলে খোঁজা"
-        "delegate_slices" -> "টিমকে কাজ ভাগ করে দেওয়া"
-        "ask_question" -> "আপনাকে প্রশ্ন করা"
-        "browse_navigate" -> "ব্রাউজারে পেজ খোলা"
-        "browse_click" -> "ব্রাউজারে ক্লিক"
-        "browse_type" -> "ব্রাউজারে লেখা"
-        "browse_snapshot" -> "পেজ দেখা"
-        "browse_read_text" -> "পেজের লেখা পড়া"
-        "browse_back" -> "ব্রাউজারে পিছনে যাওয়া"
-        "browse_reload" -> "পেজ রিফ্রেশ"
-        "web_fetch" -> "ওয়েবপেজ পড়া"
-        "web_search" -> "ওয়েব সার্চ"
-        else -> toolName.replace('_', ' ').trim().ifBlank { "কাজ" }
+        "write_file" -> "Write file"
+        "edit_file" -> "Edit file"
+        "read_file" -> "Read file"
+        "list_files" -> "List files"
+        "delete_file" -> "Delete file"
+        "grep", "search_files" -> "Search files"
+        "delegate_slices" -> "Delegate tasks to team"
+        "ask_question" -> "Ask you a question"
+        "browse_navigate" -> "Open page in browser"
+        "browse_click" -> "Click in browser"
+        "browse_type" -> "Type in browser"
+        "browse_snapshot" -> "View page"
+        "browse_read_text" -> "Read page text"
+        "browse_back" -> "Go back in browser"
+        "browse_reload" -> "Reload page"
+        "browse_scroll" -> "Scroll page"
+        "web_fetch" -> "Read web page"
+        "web_search" -> "Web search"
+        else -> toolName.replace('_', ' ').trim().ifBlank { "Task" }
     }
 
     // ------------------------------------------------------------- permissions
 
-    /** Bengali name + one-line purpose for a manifest permission. */
+    /** English name + one-line purpose for a manifest permission. */
     data class PermissionLabel(val titleBn: String, val purposeBn: String)
 
     fun permissionLabelBn(permission: String): PermissionLabel = when (permission) {
         "android.permission.INTERNET" -> PermissionLabel(
-            "ইন্টারনেট",
-            "মডেল, সার্ভার ও ওয়েবসাইটের সঙ্গে যোগাযোগের জন্য",
+            "Internet",
+            "To communicate with models, servers and websites",
         )
         "android.permission.RECORD_AUDIO" -> PermissionLabel(
-            "মাইক্রোফোন",
-            "লাইভ কল ও ভয়েসে কথা বলার জন্য",
+            "Microphone",
+            "For live calls and voice conversations",
         )
         "android.permission.POST_NOTIFICATIONS" -> PermissionLabel(
-            "নোটিফিকেশন",
-            "কাজ শেষ হলে বা উত্তরের দরকার হলে জানানোর জন্য",
+            "Notifications",
+            "To let you know when work finishes or needs your reply",
         )
         "android.permission.FOREGROUND_SERVICE" -> PermissionLabel(
-            "ব্যাকগ্রাউন্ডে কাজ",
-            "অ্যাপ বন্ধ থাকলেও চলমান কাজ শেষ করার জন্য",
+            "Background work",
+            "To finish running work even if the app is closed",
         )
         "android.permission.FOREGROUND_SERVICE_DATA_SYNC" -> PermissionLabel(
-            "ব্যাকগ্রাউন্ডে কাজ (ডেটা)",
-            "চলমান বিল্ড/সিঙ্ক ব্যাকগ্রাউন্ডে চালিয়ে যাওয়ার জন্য",
+            "Background work (data)",
+            "To keep builds/sync running in the background",
         )
         "android.permission.FOREGROUND_SERVICE_MICROPHONE" -> PermissionLabel(
-            "ব্যাকগ্রাউন্ডে লাইভ কল",
-            "স্ক্রিন বন্ধ থাকলেও লাইভ কল চালু রাখার জন্য",
+            "Background live call",
+            "To keep a live call going while the screen is off",
         )
         "android.permission.MODIFY_AUDIO_SETTINGS" -> PermissionLabel(
-            "অডিও সেটিংস",
-            "কলের স্পিকার/মাইক ঠিকমতো চালানোর জন্য",
+            "Audio settings",
+            "To run the call speaker/microphone correctly",
         )
         "android.permission.WAKE_LOCK" -> PermissionLabel(
-            "স্ক্রিন/প্রসেসর জাগিয়ে রাখা",
-            "লম্বা কাজের মাঝখানে ফোন ঘুমিয়ে কাজ না থামানোর জন্য",
+            "Keep screen/processor awake",
+            "So the phone does not sleep and stop long-running work",
         )
         "android.permission.RECEIVE_BOOT_COMPLETED" -> PermissionLabel(
-            "ফোন চালু হলে শুরু",
-            "রিস্টার্টের পর অসমাপ্ত কাজের খবর দেওয়ার জন্য",
+            "Start when phone turns on",
+            "To report unfinished work after a restart",
         )
         else -> PermissionLabel(
             permission.substringAfterLast('.').replace('_', ' ').lowercase()
                 .replaceFirstChar { it.uppercase() },
-            "অ্যাপের কাজের জন্য দরকারি অনুমতি",
+            "Permission needed for the app to work",
         )
     }
 
@@ -325,15 +331,20 @@ object WorkingPanelData {
         val running = today.count { it.status == WorkingTaskStatus.RUNNING }
         val failed = today.count { it.status == WorkingTaskStatus.FAILED }
         val builder = StringBuilder()
-        builder.append(sanitizeShareText(assistantName)).append(" — আজকের কাজ\n")
+        builder.append(sanitizeShareText(assistantName)).append(" — Today's tasks\n")
         if (today.isEmpty()) {
-            builder.append("আজ এখনো কোনো কাজ হয়নি।")
+            builder.append("No tasks yet today.")
             return builder.toString()
         }
-        builder.append("মোট ").append(bnNumber(today.size)).append("টি কাজ")
-        builder.append(", শেষ ").append(bnNumber(done)).append("টি")
-        if (running > 0) builder.append(", চলছে ").append(bnNumber(running)).append("টি")
-        if (failed > 0) builder.append(", ব্যর্থ ").append(bnNumber(failed)).append("টি")
+        builder.append("Total ").append(bnNumber(today.size))
+            .append(if (today.size == 1) " task" else " tasks")
+        builder.append(", ").append(bnNumber(done)).append(" done")
+        if (running > 0) {
+            builder.append(", ").append(bnNumber(running)).append(" running")
+        }
+        if (failed > 0) {
+            builder.append(", ").append(bnNumber(failed)).append(" failed")
+        }
         builder.append("\n")
         for (task in today.take(MAX_SHARE_TASKS)) {
             val mark = when (task.status) {
@@ -348,9 +359,9 @@ object WorkingPanelData {
                 .append(sanitizeShareText(task.title)).append('\n')
         }
         if (today.size > MAX_SHARE_TASKS) {
-            builder.append("…আরো ")
-                .append(bnNumber(today.size - MAX_SHARE_TASKS))
-                .append("টি কাজ")
+            val more = today.size - MAX_SHARE_TASKS
+            builder.append("…and ").append(bnNumber(more))
+                .append(if (more == 1) " more task" else " more tasks")
         }
         return builder.toString().trimEnd()
     }
@@ -363,7 +374,7 @@ object WorkingPanelData {
             .joinToString(" ") { token ->
                 if (token.contains('/') || token.contains('\\')) "…" else token
             }
-            .ifBlank { "কাজ" }
+            .ifBlank { "Task" }
 
     private const val DAY_MS = 86_400_000L
     private const val MAX_SHARE_TASKS = 12

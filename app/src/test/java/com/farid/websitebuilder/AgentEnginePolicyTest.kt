@@ -20,9 +20,11 @@ import com.farid.websitebuilder.core.ToolCall
 import com.farid.websitebuilder.core.ToolCallStatus
 import com.farid.websitebuilder.net.KeyEntry
 import com.farid.websitebuilder.net.KeySource
+import com.farid.websitebuilder.net.ModelRef
 import com.farid.websitebuilder.net.OpenAiCompatClient
 import com.farid.websitebuilder.net.Providers
 import com.farid.websitebuilder.net.Router
+import com.farid.websitebuilder.net.TaskClass
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -69,13 +71,29 @@ class AgentEnginePolicyTest {
         assertFalse(ToolDefs.DELETE_FILE in names)
         assertFalse(ToolDefs.WRITE_FILE in names)
         assertFalse(ToolDefs.BROWSE_CLICK in names)
+        assertFalse(ToolDefs.BROWSE_SCROLL in names)
         assertFalse(ToolDefs.DELEGATE_SLICES in names)
         assertTrue(names.none { it.startsWith("github_") })
     }
 
     @Test
-    fun generalAndImageModesAreReadOnly() {
-        for (mode in listOf(AgentMode.GENERAL, AgentMode.IMAGE)) {
+    fun generalModeBrowsesButImageModeIsReadOnly() {
+        // GENERAL: files/GitHub stay read-only, but the full browser
+        // set is advertised (confirmation still gates actuation —
+        // see confirmationPolicyCoversDestructiveOnly).
+        val generalNames = ToolDefs.allowedNames(
+            AgentMode.GENERAL,
+            includeBrowser = true,
+            includeDelegate = true,
+            includeWebSearch = true,
+            includeGitHub = true,
+            includeAskQuestion = true,
+        )
+        assertTrue(ToolDefs.BROWSER_TOOLS.all { it in generalNames })
+        assertFalse(ToolDefs.WRITE_FILE in generalNames)
+        assertFalse(ToolDefs.GITHUB_WRITE_FILE in generalNames)
+        assertFalse(ToolDefs.DELEGATE_SLICES in generalNames)
+        for (mode in listOf(AgentMode.IMAGE)) {
             val names = ToolDefs.allowedNames(
                 mode,
                 includeBrowser = true,
@@ -93,6 +111,7 @@ class AgentEnginePolicyTest {
             assertFalse(ToolDefs.GITHUB_CREATE_ISSUE in names)
             assertFalse(ToolDefs.BROWSE_TYPE in names)
             assertFalse(ToolDefs.BROWSE_NAVIGATE in names)
+            assertFalse(ToolDefs.BROWSE_SCROLL in names)
             assertFalse(ToolDefs.DELEGATE_SLICES in names)
         }
         // Google private-data tools: GENERAL yes, IMAGE no (H2).
@@ -205,6 +224,24 @@ class AgentEnginePolicyTest {
                 args("""{"url":"https://example.com/"}"""),
             ),
         )
+        for (actuation in listOf(
+            ToolDefs.BROWSE_BACK, ToolDefs.BROWSE_RELOAD,
+        )) {
+            assertTrue(
+                actuation,
+                ToolDefs.requiresConfirmation(actuation, args("{}")),
+            )
+        }
+        // Scroll only moves the viewport: ungated like snapshot,
+        // but not a read tool (IMAGE/SEARCH never get it).
+        assertFalse(
+            ToolDefs.requiresConfirmation(
+                ToolDefs.BROWSE_SCROLL,
+                args("""{"direction":"down","pages":1}"""),
+            ),
+        )
+        assertFalse(ToolDefs.BROWSE_SCROLL in ToolDefs.BROWSER_READ_TOOLS)
+        assertTrue(ToolDefs.BROWSE_SCROLL in ToolDefs.BROWSER_TOOLS)
         // Long-query fetch is an exfiltration channel (H2).
         assertTrue(
             ToolDefs.requiresConfirmation(
@@ -1246,6 +1283,147 @@ class AgentEnginePolicyTest {
             assertTrue(wireBody.contains("call-40"))
             assertTrue(wireBody.contains("result-40"))
             assertTrue(wireBody.contains("call-1"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // ------------------------------------------------ parity fix J
+
+    @Test
+    fun casualGreetingGateAndTruncationHelper() {
+        for (greeting in listOf(
+            "hi", "Hi!", "hello", "আসসালামু আলাইকুম, কেমন আছো?",
+            "thanks", "ধন্যবাদ", "who are you?", "তুমি কে?",
+        )) {
+            assertTrue(greeting, AgentEngine.isCasualGreeting(greeting))
+        }
+        for (task in listOf(
+            "hi, build a shop", "hello fix this bug", "build a website",
+            "yes", "explain how to build a website", "",
+        )) {
+            assertFalse(task, AgentEngine.isCasualGreeting(task))
+        }
+        // Bare confirmation mid-task is not small talk.
+        assertFalse(
+            AgentEngine.isCasualGreeting("ok", continuingTask = true),
+        )
+        assertTrue(AgentEngine.isCasualGreeting("ok"))
+        // Cap is 6k total, note included, omitted count honest.
+        assertEquals(6_000, AgentEngineConfig().maxToolResultChars)
+        val big = "a".repeat(20_000)
+        val cut = AgentEngine.truncateToolResult(big, 6_000)
+        assertTrue(cut.length <= 6_000)
+        assertTrue(cut.contains("[truncated:"))
+        assertTrue(cut.contains("more chars omitted"))
+        assertEquals("short", AgentEngine.truncateToolResult("short", 6_000))
+    }
+
+    @Test
+    fun runTurnHiNeverCallsHydrogenOrTools() {
+        val script = ConcurrentLinkedQueue<String>()
+        script.add(sseText("hello!"))
+        val bodies = ArrayList<String>()
+        val dir = Files.createTempDirectory("agent-hi-test").toFile()
+        try {
+            val engine = AgentEngine(
+                router = scriptedRouter(script, bodies),
+                files = ProjectFiles(dir),
+                config = AgentEngineConfig(
+                    allowKeyless = false,
+                    // Worst case caller routing: CODING + explicit
+                    // Hydrogen pick. The gate must still win.
+                    taskClass = TaskClass.CODING,
+                    explicitModel = ModelRef(
+                        Providers.GEMINI.id, "gemini-4-hydrogen",
+                    ),
+                ),
+            )
+            val result = runBlocking {
+                engine.runTurn(
+                    TurnRequest(
+                        sessionId = "s-hi", userText = "hi",
+                        persist = false,
+                    ),
+                )
+            }
+            assertEquals("stop", result.finishReason)
+            assertEquals(1, bodies.size)
+            val body = bodies.single()
+            assertFalse(body.contains("hydrogen"))
+            assertFalse(body.contains("write_file"))
+            assertFalse(body.contains("\"tools\""))
+            assertTrue(body.contains("flash-lite"))
+            assertTrue(script.isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun runTurnThreeFailuresEscalateAndBigResultTruncates() {
+        val script = ConcurrentLinkedQueue<String>()
+        for (i in 1..3) {
+            script.add(
+                sseTool(
+                    "f$i", ToolDefs.READ_FILE,
+                    "{\"path\":\"missing-$i.txt\"}",
+                ),
+            )
+        }
+        script.add(sseText("gave up honestly"))
+        val bodies = ArrayList<String>()
+        val dir = Files.createTempDirectory("agent-esc-test").toFile()
+        try {
+            val engine = AgentEngine(
+                router = scriptedRouter(script, bodies),
+                files = ProjectFiles(dir),
+                config = AgentEngineConfig(
+                    allowKeyless = false,
+                    taskClass = TaskClass.CHAT,
+                ),
+            )
+            val result = runBlocking {
+                engine.runTurn(
+                    TurnRequest(
+                        sessionId = "s-esc", userText = "read them",
+                        persist = false,
+                    ),
+                )
+            }
+            assertEquals("stop", result.finishReason)
+            assertEquals(4, bodies.size)
+            // Cheap until the third failure, Hydrogen after it,
+            // with the change-approach note on the wire.
+            assertTrue(bodies[0].contains("flash-lite"))
+            assertTrue(bodies[3].contains("gemini-4-hydrogen"))
+            assertTrue(bodies[3].contains("3 tool calls failed"))
+            assertTrue(bodies[3].contains("escalated"))
+
+            // Big tool result: 6k cap + truncation note on the wire.
+            File(dir, "big.txt").writeText(
+                "a".repeat(20_000) + "TAILMARKER",
+            )
+            script.add(
+                sseTool(
+                    "b1", ToolDefs.READ_FILE,
+                    "{\"path\":\"big.txt\"}",
+                ),
+            )
+            script.add(sseText("done"))
+            bodies.clear()
+            runBlocking {
+                engine.runTurn(
+                    TurnRequest(
+                        sessionId = "s-esc", userText = "read big",
+                        persist = false,
+                    ),
+                )
+            }
+            assertEquals(2, bodies.size)
+            assertTrue(bodies[1].contains("[truncated:"))
+            assertFalse(bodies[1].contains("TAILMARKER"))
+            assertTrue(script.isEmpty())
         } finally {
             dir.deleteRecursively()
         }

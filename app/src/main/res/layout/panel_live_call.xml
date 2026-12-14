@@ -1,11 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- লাইভ কল প্যানেল: ডিফল্টে লুকানো (gone) — স্ক্রিনে কোনো জায়গা নেয় না।
-     কলের একমাত্র প্রবেশ উপরের বারের 📞 আইকন (btnCallTop); ট্যাপে
-     ui/CallPanel-এর ফুল-স্ক্রিন কল স্ক্রিন খোলে, কল শেষে/ছোট করলে
-     আবার শুধু আইকনটাই থাকে (ব্যাকগ্রাউন্ড সার্ভিস + নোটিফিকেশন চলতে থাকে)।
-     এই ভিউ-ট্রি রাখা শুধু MainActivity/CallPanel-এর status/timer/
-     transcript/dot ওয়্যারিংয়ের জন্য। ID ও টাইপ (Button/TextView)
-     MainActivity-র findViewById চুক্তি — বদলানো যাবে না। -->
+<!-- Live-call panel: hidden (gone) by default, takes no screen space.
+     The only call entry is the top-bar phone icon (btnCallTop); tap opens
+     ui/CallPanel full-screen. This view tree is kept only for
+     MainActivity/CallPanel status/timer/transcript/dot wiring.
+     IDs and types (Button/TextView) are a MainActivity contract. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/panelLiveCall"
     android:layout_width="match_parent"
@@ -24,8 +22,8 @@
         android:gravity="center_vertical"
         android:orientation="horizontal">
 
-        <!-- অবস্থার বিন্দু: CallPanel পর্যায় অনুযায়ী রং বদলায়
-             (শুনছে=সবুজ, বলছে=ইন্ডিগো, ভাবছে=হলুদ, বন্ধ=ধূসর) -->
+        <!-- Status dot: CallPanel recolours by phase
+                 (listening=green, speaking=indigo, thinking=amber, off=grey) -->
         <View
             android:id="@+id/viewCallDot"
             android:layout_width="10dp"
@@ -87,6 +85,7 @@
 
         <Button
             android:id="@+id/btnCallToggle"
+            style="@style/Widget.WebsiteBuilder.Button"
             android:layout_width="0dp"
             android:layout_height="48dp"
             android:layout_weight="1.2"
@@ -99,6 +98,7 @@
 
         <Button
             android:id="@+id/btnCallMute"
+            style="@style/Widget.WebsiteBuilder.Button.Tonal"
             android:layout_width="0dp"
             android:layout_height="48dp"
             android:layout_marginStart="8dp"
@@ -113,6 +113,7 @@
 
         <Button
             android:id="@+id/btnCallPtt"
+            style="@style/Widget.WebsiteBuilder.Button.Tonal"
             android:layout_width="0dp"
             android:layout_height="48dp"
             android:layout_marginStart="8dp"

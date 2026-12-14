@@ -39,11 +39,12 @@ import kotlin.math.sqrt
  * panel: amber while [isWorking], emerald otherwise. It is off by default
  * so the chat header stays clean.
  *
- * Bengali strings are kept in this file (not res/values/strings.xml) so this
+ * UI strings are kept in this file (not res/values/strings.xml) so this
  * slice touches no shared resource file; move them to strings.xml during
- * integration if desired: avatar_title "সহকারীর ছবি",
- * avatar_pick "ছবি বেছে নিন", avatar_reset "ডিফল্ট ছবিতে ফিরুন",
- * avatar_saved "সহকারীর ছবি সেভ হয়েছে", avatar_reset_done "ডিফল্ট ছবি ফিরে এসেছে".
+ * integration if desired: avatar_title "Assistant photo",
+ * avatar_pick "Choose a photo", avatar_reset "Restore default photo",
+ * avatar_saved "Assistant photo saved",
+ * avatar_reset_done "Default photo restored".
  *
  * Integration hooks (header / working panel / notifications) are documented
  * in [AvatarStore]'s KDoc — this slice deliberately does not edit
@@ -113,7 +114,7 @@ class AvatarView @JvmOverloads constructor(
 
     init {
         if (contentDescription.isNullOrBlank()) {
-            contentDescription = "সহকারীর ছবি"
+            contentDescription = "Assistant photo"
         }
         // First frame: cached photo if we have it, default otherwise;
         // refresh() then loads from disk off the main thread if needed.
@@ -332,14 +333,14 @@ class AvatarView @JvmOverloads constructor(
 }
 
 /**
- * Bengali avatar dialog + import glue. Hosts either use
+ * Avatar dialog + import glue. Hosts either use
  * [AvatarPickerController] (recommended; owns the activity-result launcher)
  * or call [showDialog] / [importPicked] from their own result handling.
  */
 object AvatarUi {
 
     /**
-     * "সহকারীর ছবি" dialog: preview, [onPickRequested] for choosing a photo,
+     * "Assistant photo" dialog: preview, [onPickRequested] for choosing a photo,
      * reset-to-default when a custom photo exists, and close. After a reset,
      * [onChanged] fires so every visible [AvatarView] can [AvatarView.refresh].
      */
@@ -364,23 +365,23 @@ object AvatarUi {
         }
         val hasCustom = AvatarStore.hasCustomAvatar(activity)
         val builder = AlertDialog.Builder(activity)
-            .setTitle("সহকারীর ছবি")
+            .setTitle("Assistant photo")
             .setView(container)
             .setMessage(
                 if (hasCustom) {
-                    "নতুন ছবি বেছে নিলে আগেরটি বদলে যাবে। ছবিটি শুধু এই ফোনেই থাকবে।"
+                    "Choosing a new photo will replace the current one. The photo stays only on this phone."
                 } else {
-                    "গ্যালারি থেকে একটি ছবি বেছে নিন। ছবিটি শুধু এই ফোনেই থাকবে, " +
-                        "কোনো অনুমতি লাগবে না।"
+                    "Choose a photo from the gallery. The photo stays only on this phone, " +
+                        "and no permission is needed."
                 },
             )
-            .setPositiveButton("ছবি বেছে নিন") { _, _ -> onPickRequested() }
-            .setNegativeButton("বন্ধ করুন", null)
+            .setPositiveButton("Choose a photo") { _, _ -> onPickRequested() }
+            .setNegativeButton("Close", null)
         if (hasCustom) {
-            builder.setNeutralButton("ডিফল্ট ছবিতে ফিরুন") { _, _ ->
+            builder.setNeutralButton("Restore default photo") { _, _ ->
                 AvatarStore.clearAvatarAsync(activity) {
                     Toast.makeText(
-                        activity, "ডিফল্ট ছবি ফিরে এসেছে", Toast.LENGTH_SHORT,
+                        activity, "Default photo restored", Toast.LENGTH_SHORT,
                     ).show()
                     onChanged()
                 }
@@ -394,22 +395,22 @@ object AvatarUi {
     }
 
     /**
-     * Import a picked [uri] off the main thread; Bengali Toast on success /
+     * Import a picked [uri] off the main thread; Toast on success /
      * failure, [onChanged] after a successful save. A null [uri] (picker
      * returned nothing) is reported, not crashed on.
      */
     fun importPicked(activity: Activity, uri: Uri?, onChanged: () -> Unit) {
         if (uri == null) {
-            Toast.makeText(activity, "কোনো ছবি বেছে নেওয়া হয়নি।", Toast.LENGTH_SHORT).show()
+            Toast.makeText(activity, "No photo was chosen.", Toast.LENGTH_SHORT).show()
             return
         }
         AvatarStore.importFromUriAsync(activity, uri) { result ->
             result.onSuccess {
-                Toast.makeText(activity, "সহকারীর ছবি সেভ হয়েছে", Toast.LENGTH_SHORT).show()
+                Toast.makeText(activity, "Assistant photo saved", Toast.LENGTH_SHORT).show()
                 onChanged()
             }.onFailure { error ->
                 val message = (error as? AvatarStore.AvatarImportException)?.message
-                    ?: "ছবিটি সেভ করা যায়নি — আবার চেষ্টা করুন।"
+                    ?: "The photo couldn't be saved — please try again."
                 Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
             }
         }
@@ -426,7 +427,7 @@ object AvatarUi {
  * // header avatar click: avatarPicker.showDialog()
  * ```
  * Cancellation is silent (user backed out); an invalid image shows the
- * Bengali reason from [AvatarStore] and keeps the previous avatar.
+ * reason from [AvatarStore] and keeps the previous avatar.
  */
 class AvatarPickerController(
     private val activity: ComponentActivity,
@@ -452,26 +453,26 @@ class AvatarPickerController(
             } catch (_: ActivityNotFoundException) {
                 Toast.makeText(
                     activity,
-                    "এই ফোনে ছবি বাছাইয়ের অ্যাপ পাওয়া যায়নি।",
+                    "No photo picker app was found on this phone.",
                     Toast.LENGTH_LONG,
                 ).show()
             } catch (_: IllegalStateException) {
                 Toast.makeText(
                     activity,
-                    "এই ফোনে ছবি বাছাইয়ের অ্যাপ পাওয়া যায়নি।",
+                    "No photo picker app was found on this phone.",
                     Toast.LENGTH_LONG,
                 ).show()
             }
         } catch (_: IllegalStateException) {
             Toast.makeText(
                 activity,
-                "এই ফোনে ছবি বাছাইয়ের অ্যাপ পাওয়া যায়নি।",
+                "No photo picker app was found on this phone.",
                 Toast.LENGTH_LONG,
             ).show()
         }
     }
 
-    /** Bengali dialog: preview + pick / reset-to-default / close. */
+    /** Dialog: preview + pick / reset-to-default / close. */
     fun showDialog() = AvatarUi.showDialog(activity, ::launchPicker, onChanged)
 }
 
