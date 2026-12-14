@@ -77,10 +77,12 @@ class AgentEnginePolicyTest {
     }
 
     @Test
-    fun generalModeBrowsesButImageModeIsReadOnly() {
-        // GENERAL: files/GitHub stay read-only, but the full browser
-        // set is advertised (actuation never cards, owner order —
-        // see confirmationPolicyCoversDestructiveOnly).
+    fun generalModeIsFullAgentButImageModeIsReadOnly() {
+        // Slice B: GENERAL is a full agent — same wired toolset
+        // as CODER (file writes, delegate, GitHub writes, extra
+        // build tools). Fences are unchanged: delete/secret/exfil
+        // still confirm (confirmationPolicyCoversDestructiveOnly)
+        // and the GitHub fence still refuses secret/non-owned.
         val generalNames = ToolDefs.allowedNames(
             AgentMode.GENERAL,
             includeBrowser = true,
@@ -88,11 +90,33 @@ class AgentEnginePolicyTest {
             includeWebSearch = true,
             includeGitHub = true,
             includeAskQuestion = true,
+            googleToolNames = ToolDefs.GOOGLE_TOOLS,
+            includeSkills = true,
+            includeMemoryTools = true,
+            includeVersionTools = true,
         )
+        assertEquals(ToolDefs.ALL_TOOL_NAMES, generalNames)
         assertTrue(ToolDefs.BROWSER_TOOLS.all { it in generalNames })
-        assertFalse(ToolDefs.WRITE_FILE in generalNames)
-        assertFalse(ToolDefs.GITHUB_WRITE_FILE in generalNames)
-        assertFalse(ToolDefs.DELEGATE_SLICES in generalNames)
+        assertTrue(ToolDefs.WRITE_FILE in generalNames)
+        assertTrue(ToolDefs.EDIT_FILE in generalNames)
+        assertTrue(ToolDefs.DELETE_FILE in generalNames)
+        assertTrue(ToolDefs.GITHUB_WRITE_TOOLS.all { it in generalNames })
+        assertTrue(ToolDefs.DELEGATE_SLICES in generalNames)
+        assertTrue(
+            ToolDefs.EXTRA_BUILD_TOOLS.all { it in generalNames },
+        )
+        // Unwired groups stay unwired in GENERAL too.
+        val bareGeneral = ToolDefs.allowedNames(
+            AgentMode.GENERAL,
+            includeBrowser = false,
+            includeDelegate = false,
+            includeWebSearch = false,
+            includeGitHub = false,
+            includeAskQuestion = false,
+        )
+        assertFalse(ToolDefs.DELEGATE_SLICES in bareGeneral)
+        assertTrue(bareGeneral.none { it.startsWith("github_") })
+        assertTrue(ToolDefs.WRITE_FILE in bareGeneral)
         for (mode in listOf(AgentMode.IMAGE)) {
             val names = ToolDefs.allowedNames(
                 mode,
@@ -1729,7 +1753,9 @@ class AgentEnginePolicyTest {
                 )
             }
             assertEquals("stop", result.finishReason)
-            assertEquals(3, result.toolCalls.size)
+            // 3 model calls + the finish-time auto verify_build
+            // (Slice B: index.html was written since last verify).
+            assertEquals(4, result.toolCalls.size)
             assertEquals(
                 ToolCallStatus.CANCELLED, result.toolCalls[0].status,
             )
@@ -1738,6 +1764,12 @@ class AgentEnginePolicyTest {
             )
             assertEquals(
                 ToolCallStatus.SUCCEEDED, result.toolCalls[2].status,
+            )
+            assertEquals(
+                ToolDefs.VERIFY_BUILD, result.toolCalls[3].name,
+            )
+            assertEquals(
+                ToolCallStatus.SUCCEEDED, result.toolCalls[3].status,
             )
             assertTrue(bodies[1].contains("PLAN-FIRST"))
             assertTrue(

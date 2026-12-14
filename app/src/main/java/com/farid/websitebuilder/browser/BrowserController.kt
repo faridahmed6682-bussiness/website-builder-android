@@ -2626,6 +2626,155 @@ class BrowserController(initialWebView: WebView) {
     }
 
     /**
+     * Press one whitelisted key on the focused element
+     * (browse_press_key). Synthetic KeyboardEvents alone do not
+     * run default actions, so the fixed JS also performs the
+     * native default: Enter submits/clicks, Tab moves focus,
+     * Backspace/Delete edit, arrows/Home/End/Page keys move the
+     * caret or scroll. Password/OTP fields refuse editing keys.
+     */
+    suspend fun pressKey(key: String): Result<String> {
+        return trackedAgentAction { pressKeyInternal(key) }
+    }
+
+    private suspend fun pressKeyInternal(key: String): Result<String> {
+        chargeAction()?.let { return Result.failure(it) }
+        if (key !in PRESS_KEYS) {
+            return Result.failure(
+                BrowserError.PageError(
+                    "browse_press_key key must be one of: " +
+                        PRESS_KEYS.joinToString(", ") + "."
+                )
+            )
+        }
+        ensureCurrentSiteApproved("press a key on")
+            ?.let { return Result.failure(it) }
+        val epoch = sessionEpoch.get()
+        val js = fillTemplate(
+            JS_PRESS_KEY,
+            mapOf("__KEY__" to quoteJs(key)),
+        )
+        if (paused) return Result.failure(BrowserError.Paused())
+        val reply = evalFixed(js).getOrElse { return Result.failure(it) }
+            ?: return Result.failure(
+                BrowserError.PageError(
+                    "Key press failed (page not ready?)."
+                )
+            )
+        gateCurrentPageResolved()?.let { return Result.failure(it) }
+        if (!sessionEpochCurrent(epoch)) {
+            return Result.failure(
+                BrowserError.PageError(
+                    "Browser session changed during the key press; " +
+                        "take a new snapshot to see the current page."
+                )
+            )
+        }
+        val result = interpretReply(reply, key)
+        if (result.isSuccess) delay(SETTLE_MS)
+        return result
+    }
+
+    /**
+     * Find text on the page (browse_find): match count + short
+     * contexts, first match scrolled into view. Read-only; same
+     * charge/epoch/page-gate discipline as snapshot/readText.
+     */
+    suspend fun findText(text: String): Result<String> {
+        return trackedAgentAction { findTextInternal(text) }
+    }
+
+    private suspend fun findTextInternal(text: String): Result<String> {
+        chargeAction()?.let { return Result.failure(it) }
+        val query = text.trim()
+        if (query.isEmpty() || query.length > 200) {
+            return Result.failure(
+                BrowserError.PageError(
+                    "browse_find text must be 1-200 chars."
+                )
+            )
+        }
+        ensureCurrentSiteApproved("read")
+            ?.let { return Result.failure(it) }
+        val epoch = sessionEpoch.get()
+        val js = fillTemplate(
+            JS_FIND,
+            mapOf("__TEXT__" to quoteJs(query)),
+        )
+        val reply = evalFixed(js).getOrElse { return Result.failure(it) }
+            ?: return Result.failure(
+                BrowserError.PageError("Find failed (page not ready?).")
+            )
+        gateCurrentPageResolved()?.let { return Result.failure(it) }
+        if (!sessionEpochCurrent(epoch)) {
+            return Result.failure(
+                BrowserError.PageError(
+                    "Browser session changed; find on the current " +
+                        "page again."
+                )
+            )
+        }
+        return Result.success(reply.take(MAX_FIND_CHARS))
+    }
+
+    /**
+     * Hover the snapshotted element (browse_hover): mouseover /
+     * mouseenter / mousemove without a click, fingerprint-checked
+     * like click so a swapped element is never hovered.
+     */
+    suspend fun hover(ref: String): Result<String> {
+        return trackedAgentAction { hoverInternal(ref) }
+    }
+
+    private suspend fun hoverInternal(ref: String): Result<String> {
+        chargeAction()?.let { return Result.failure(it) }
+        if (!REF_PATTERN.matches(ref)) {
+            return Result.failure(BrowserError.ElementNotFound(ref))
+        }
+        if (snapshotGeneration != generation) {
+            return Result.failure(BrowserError.StaleRef(ref))
+        }
+        ensureCurrentSiteApproved("hover on")
+            ?.let { return Result.failure(it) }
+        val gen = generation
+        val probe = probeElement(ref).getOrElse {
+            return Result.failure(it)
+        }
+        if (paused) return Result.failure(BrowserError.Paused())
+        if (generation != gen) {
+            return Result.failure(BrowserError.StaleRef(ref))
+        }
+        showCursorAt(ref, probe.fingerprint)
+        if (paused) return Result.failure(BrowserError.Paused())
+        if (generation != gen) {
+            return Result.failure(BrowserError.StaleRef(ref))
+        }
+        val epoch = sessionEpoch.get()
+        val js = fillTemplate(
+            JS_HOVER,
+            mapOf(
+                "__REF__" to quoteJs(ref),
+                "__FP__" to quoteJs(probe.fingerprint),
+            ),
+        )
+        val reply = evalFixed(js).getOrElse { return Result.failure(it) }
+            ?: return Result.failure(
+                BrowserError.PageError("Hover failed (page not ready?).")
+            )
+        if (!sessionEpochCurrent(epoch)) {
+            return Result.failure(
+                BrowserError.PageError(
+                    "Browser session changed during the hover; " +
+                        "take a new snapshot to see the current page."
+                )
+            )
+        }
+        val result = interpretReply(reply, ref)
+        if (result.isSuccess) delay(SETTLE_MS)
+        return result
+    }
+
+    /**
      * Viewport screenshot as a downscaled bitmap (max width [SCREENSHOT_MAX_WIDTH]).
      * Caller owns the bitmap and should recycle it after encoding.
      */
@@ -3327,6 +3476,14 @@ class BrowserController(initialWebView: WebView) {
         const val BUDGET_WINDOW_MS = 10 * 60 * 1000L
         const val MAX_SNAPSHOT_CHARS = 8_000
         const val MAX_TEXT_CHARS = 8_000
+        const val MAX_FIND_CHARS = 4_000
+
+        /** Keys browse_press_key accepts (schema enum, same set). */
+        val PRESS_KEYS: Set<String> = linkedSetOf(
+            "Enter", "Escape", "Tab", "Backspace", "Delete",
+            "Space", "ArrowUp", "ArrowDown", "ArrowLeft",
+            "ArrowRight", "Home", "End", "PageUp", "PageDown",
+        )
         const val SCREENSHOT_MAX_WIDTH = 720
         private const val LOAD_TIMEOUT_MS = 30_000L
         private const val EVAL_TIMEOUT_MS = 10_000L
@@ -5253,6 +5410,207 @@ class BrowserController(initialWebView: WebView) {
                 }
               }
               return 'ok typed into '+(ref||'focused field');
+            })()
+        """.trimIndent()
+
+        internal val JS_HOVER = JS_WB_PROBE_FN + """
+            (function(){
+              var ref=__REF__;
+              var els=document.querySelectorAll('[data-wb-ref="'+ref+'"]');
+              if(!els.length)return 'notfound';
+              if(els.length>1)return 'err duplicate ref on page; take a new snapshot';
+              var el=els[0];
+              if(wbProbe(el).fp!==__FP__){
+                return 'err element changed since it was checked; take a new snapshot';
+              }
+              el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
+              var r=el.getBoundingClientRect();
+              if(r.width<1||r.height<1)return 'err element is not visible';
+              var cx=r.left+r.width/2,cy=r.top+r.height/2;
+              var opts={bubbles:true,cancelable:true,clientX:cx,clientY:cy,button:0};
+              try{el.dispatchEvent(new PointerEvent('pointerover',opts));}catch(e){}
+              el.dispatchEvent(new MouseEvent('mouseover',opts));
+              el.dispatchEvent(new MouseEvent('mouseenter',
+                {bubbles:false,cancelable:true,clientX:cx,clientY:cy}));
+              try{el.dispatchEvent(new PointerEvent('pointermove',opts));}catch(e){}
+              el.dispatchEvent(new MouseEvent('mousemove',opts));
+              return 'ok hovered '+ref;
+            })()
+        """.trimIndent()
+
+        internal val JS_PRESS_KEY = """
+            (function(){
+              var key=__KEY__;
+              var el=document.activeElement||document.body;
+              var tag=(el.tagName||'').toLowerCase();
+              var type=(el.getAttribute&&el.getAttribute('type')||'').toLowerCase();
+              var ac=(el.getAttribute&&el.getAttribute('autocomplete')||'').toLowerCase();
+              var editable=el.isContentEditable||
+                tag==='textarea'||
+                (tag==='input'&&['text','search','email','url','tel','number',''].indexOf(type)>=0);
+              var sensitive=type==='password'||
+                /(^|\s)(current-password|new-password|one-time-code|cc-[a-z-]+)(\s|$)/.test(ac);
+              function kd(k){
+                var code=k==='Space'?'Space':k;
+                var ev=new KeyboardEvent('keydown',
+                  {key:k==='Space'?' ':k,code:code,bubbles:true,cancelable:true});
+                var notPrevented=el.dispatchEvent(ev);
+                el.dispatchEvent(new KeyboardEvent('keyup',
+                  {key:k==='Space'?' ':k,code:code,bubbles:true}));
+                return notPrevented;
+              }
+              if((key==='Backspace'||key==='Delete')&&sensitive){
+                return 'err refusing to edit a password/OTP/payment field; the user must do it themselves';
+              }
+              var proceed=kd(key);
+              if(!proceed)return 'ok pressed '+key+' (page handled it)';
+              function insertText(t){
+                if(el.isContentEditable){
+                  document.execCommand('insertText',false,t);
+                }else if(typeof el.setRangeText==='function'){
+                  var a=el.selectionStart==null?el.value.length:el.selectionStart;
+                  var b=el.selectionEnd==null?a:el.selectionEnd;
+                  el.setRangeText(t,a,b,'end');
+                  el.dispatchEvent(new Event('input',{bubbles:true}));
+                }
+              }
+              function deleteRange(backward){
+                if(el.isContentEditable){
+                  document.execCommand(backward?'delete':'forwardDelete',false,null);
+                  return;
+                }
+                if(typeof el.setRangeText!=='function')return;
+                var a=el.selectionStart,b=el.selectionEnd;
+                if(a==null)return;
+                if(a===b){
+                  if(backward&&a>0)a=a-1;
+                  else if(!backward&&b<el.value.length)b=b+1;
+                  else return;
+                }
+                el.setRangeText('',a,b,'end');
+                el.dispatchEvent(new Event('input',{bubbles:true}));
+              }
+              if(key==='Enter'){
+                if(tag==='button'||tag==='a'||
+                   (el.getAttribute&&el.getAttribute('role')==='button')){
+                  el.click();
+                }else if(tag==='textarea'||el.isContentEditable){
+                  insertText('\n');
+                }else if(tag==='input'&&el.form){
+                  if(el.form.requestSubmit)el.form.requestSubmit();
+                  else el.form.submit();
+                }
+              }else if(key==='Escape'){
+                if(el.blur)el.blur();
+              }else if(key==='Tab'){
+                var sel='a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),'+
+                  'select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"]),'+
+                  '[contenteditable="true"]';
+                var nodes=Array.prototype.slice.call(document.querySelectorAll(sel))
+                  .filter(function(n){
+                    var r=n.getBoundingClientRect();
+                    return r.width>0&&r.height>0;
+                  });
+                if(nodes.length){
+                  var i=nodes.indexOf(el);
+                  nodes[(i+1)%nodes.length].focus();
+                }
+              }else if(key==='Backspace'){
+                if(editable)deleteRange(true);
+              }else if(key==='Delete'){
+                if(editable)deleteRange(false);
+              }else if(key==='Space'){
+                if(tag==='button'||(tag==='input'&&
+                   (type==='checkbox'||type==='radio'||type==='submit'||type==='button'))){
+                  el.click();
+                }else if(editable){
+                  insertText(' ');
+                }else{
+                  window.scrollBy(0,Math.round(window.innerHeight*0.9));
+                }
+              }else if(key==='ArrowLeft'||key==='ArrowRight'){
+                if(editable&&typeof el.setSelectionRange==='function'&&
+                   el.selectionStart!=null){
+                  var pos=el.selectionStart+(key==='ArrowLeft'?-1:1);
+                  pos=Math.max(0,Math.min(el.value.length,pos));
+                  try{el.setSelectionRange(pos,pos);}catch(e){}
+                }else{
+                  window.scrollBy(key==='ArrowLeft'?-120:120,0);
+                }
+              }else if(key==='ArrowUp'||key==='ArrowDown'){
+                if(!editable||tag==='input'){
+                  window.scrollBy(0,key==='ArrowUp'?-120:120);
+                }
+              }else if(key==='Home'||key==='End'){
+                if(editable&&typeof el.setSelectionRange==='function'){
+                  var p=key==='Home'?0:el.value.length;
+                  try{el.setSelectionRange(p,p);}catch(e){}
+                }else{
+                  window.scrollTo(0,key==='Home'?0:document.body.scrollHeight);
+                }
+              }else if(key==='PageUp'||key==='PageDown'){
+                window.scrollBy(0,Math.round(window.innerHeight*0.9)*
+                  (key==='PageUp'?-1:1));
+              }
+              var now=document.activeElement;
+              var where=now&&now!==document.body?
+                ' focused='+(now.tagName||'').toLowerCase()+
+                (now.id?'#'+String(now.id).substring(0,40):''):'';
+              return 'ok pressed '+key+where;
+            })()
+        """.trimIndent()
+
+        internal val JS_FIND = """
+            (function(){
+              var q=__TEXT__;
+              var needle=q.toLowerCase();
+              var count=0;var contexts=[];var first=null;var nodes=0;
+              function clean(v){
+                return String(v||'')
+                  .replace(/[\u0000-\u001f\u007f]+/g,' ')
+                  .replace(/\s+/g,' ').trim();
+              }
+              var walker=document.createTreeWalker(
+                document.body,NodeFilter.SHOW_TEXT,null);
+              var node;
+              while((node=walker.nextNode())&&nodes<5000){
+                nodes++;
+                var parent=node.parentElement;
+                if(!parent)continue;
+                var ptag=parent.tagName;
+                if(ptag==='SCRIPT'||ptag==='STYLE'||ptag==='NOSCRIPT'||
+                   ptag==='TEXTAREA')continue;
+                var text=node.nodeValue||'';
+                if(!text.trim())continue;
+                var lower=text.toLowerCase();
+                var idx=lower.indexOf(needle);
+                if(idx<0)continue;
+                var style=window.getComputedStyle(parent);
+                if(style.display==='none'||style.visibility==='hidden')continue;
+                while(idx>=0&&count<999){
+                  count++;
+                  if(!first)first=parent;
+                  if(contexts.length<5){
+                    var from=Math.max(0,idx-60);
+                    var to=Math.min(text.length,idx+needle.length+60);
+                    contexts.push(clean(
+                      (from>0?'...':'')+text.substring(from,to)+
+                      (to<text.length?'...':'')));
+                  }
+                  idx=lower.indexOf(needle,idx+Math.max(1,needle.length));
+                }
+              }
+              if(!count)return 'No matches for "'+q+'" on this page.';
+              if(first&&first.scrollIntoView){
+                first.scrollIntoView({block:'center',behavior:'instant'});
+              }
+              var out=count+' match(es) for "'+q+'"'+
+                (count>=999?' (capped)':'')+
+                '; first match scrolled into view:';
+              for(var i=0;i<contexts.length;i++){
+                out+='\n- '+contexts[i].substring(0,200);
+              }
+              return out;
             })()
         """.trimIndent()
     }

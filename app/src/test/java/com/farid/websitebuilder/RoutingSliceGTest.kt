@@ -16,13 +16,19 @@ import org.junit.Test
 class RoutingSliceGTest {
 
     @Test
-    fun cheapAndChatChainsNeverContainHydrogenOrCodingFlash() {
+    fun cheapAndChatChainsOverflowToFlashAfterLiteNeverHydrogen() {
         for (task in listOf(TaskClass.CHEAP, TaskClass.CHAT)) {
             val chain = Providers.chainFor(task)
-            assertEquals("gemini-3.5-flash-lite", chain.first().model)
+            // Flash-Lites first; 3.8/3.6 Flash are overflow only,
+            // after both Lites; Hydrogen never enters cheap/chat.
+            assertEquals(
+                listOf(
+                    "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
+                    "gemini-3.8-flash", "gemini-3.6-flash",
+                ),
+                chain.take(4).map { it.model },
+            )
             assertFalse(chain.any { it.model.contains("hydrogen") })
-            assertFalse(chain.any { it.model == "gemini-3.8-flash" })
-            assertFalse(chain.any { it.model == "gemini-3.6-flash" })
             // Free fallbacks preserved, auto-router floor last.
             assertEquals("openrouter/free", chain.last().model)
         }
@@ -78,21 +84,28 @@ class RoutingSliceGTest {
         // 24 server free lanes first, in site registry order,
         // reached through the site-free proxy (keys stay on
         // Render); local Kilo is demoted behind them.
+        // Registry (coding) order: agnes is priority 30, third —
+        // not behind inferencenet.
         val serverLanes = listOf(
-            "zai", "freeai", "sensenova", "requesty", "sambanova",
-            "routeway", "bazaarlink", "novita", "cloudflare",
-            "inferencenet", "agnes", "kilo", "tokenharbor", "xkiro",
-            "uncloseai", "pollinations", "aihorde", "nara", "sealion",
-            "longcat", "nscale", "publicai", "bytez", "morph",
+            "zai", "freeai", "agnes", "sensenova", "requesty",
+            "sambanova", "routeway", "bazaarlink", "novita",
+            "cloudflare", "inferencenet", "kilo", "tokenharbor",
+            "xkiro", "uncloseai", "pollinations", "aihorde", "nara",
+            "sealion", "longcat", "nscale", "publicai", "bytez",
+            "morph",
         )
         assertEquals(24, serverLanes.size)
         assertEquals(
             serverLanes, Providers.serverFreeLanes.map { it.first },
         )
-        // Chat-only server lanes: no native tool calling.
+        // Chat-only server lanes: no native tool calling. The
+        // discovery lanes nara/longcat/nscale/publicai/morph are
+        // fenced chat-only on the site (tools unverified).
         val chatOnly = setOf(
-            "uncloseai", "pollinations", "aihorde", "sealion", "bytez",
+            "uncloseai", "pollinations", "aihorde", "nara", "sealion",
+            "longcat", "nscale", "publicai", "bytez", "morph",
         )
+        assertEquals(chatOnly, Providers.chatOnlyServerLanes)
 
         // Coding/planning: Hydrogen own-key leads, but the
         // tool-capable server lanes stay as fallback — no usable
@@ -118,37 +131,64 @@ class RoutingSliceGTest {
             )
         }
 
-        // Chat/cheap: all 24 server lanes in site order (chat-only
-        // ones flagged supportsTools=false), then the local
-        // chat-only lanes, then demoted local Kilo last.
-        for (task in listOf(TaskClass.CHEAP, TaskClass.CHAT)) {
-            val free = Providers.freeChain(task)
-            assertEquals(
-                serverLanes.map { "free:$it" } + listOf(
-                    "", "openai-fast", "",
-                    "kilo-auto/free", "openrouter/free",
+        // CHEAP (tool loop): all 24 server lanes in registry
+        // order (chat-only flagged supportsTools=false), then the
+        // direct local lanes as proxy-independent fallback.
+        val cheap = Providers.freeChain(TaskClass.CHEAP)
+        assertEquals(
+            serverLanes.map { "free:$it" } + listOf(
+                "", "openai-fast", "",
+                "kilo-auto/free", "openrouter/free",
+            ),
+            cheap.map { it.model },
+        )
+        assertEquals(
+            List(serverLanes.size) { Providers.SITE_FREE.id } +
+                listOf(
+                    Providers.UNCLOSEAI.id,
+                    Providers.POLLINATIONS.id,
+                    Providers.AI_HORDE.id,
+                    Providers.KILO.id, Providers.KILO.id,
                 ),
-                free.map { it.model },
-            )
-            assertEquals(
-                List(serverLanes.size) { Providers.SITE_FREE.id } +
-                    listOf(
-                        Providers.UNCLOSEAI.id,
-                        Providers.POLLINATIONS.id,
-                        Providers.AI_HORDE.id,
-                        Providers.KILO.id, Providers.KILO.id,
-                    ),
-                free.map { it.providerId },
-            )
-            assertEquals(
-                serverLanes.map { it !in chatOnly } +
-                    listOf(false, false, false, true, true),
-                free.map { it.supportsTools },
-            )
-            // Kilo (local) is never first any more.
-            assertEquals(Providers.SITE_FREE.id, free.first().providerId)
-            assertEquals("free:zai", free.first().model)
-        }
+            cheap.map { it.providerId },
+        )
+        assertEquals(
+            serverLanes.map { it !in chatOnly } +
+                listOf(false, false, false, true, true),
+            cheap.map { it.supportsTools },
+        )
+
+        // CHAT: exactly the 24 server lanes, once each (local
+        // duplicates deduped out), in site chat ranking —
+        // chatPriority demotes Kilo to 85 (behind pollinations,
+        // ahead of aihorde) and puts the caution lanes
+        // nara/tokenharbor/xkiro last, in that order.
+        val chatLanes = listOf(
+            "zai", "freeai", "agnes", "sensenova", "requesty",
+            "sambanova", "routeway", "bazaarlink", "novita",
+            "cloudflare", "inferencenet", "uncloseai",
+            "pollinations", "kilo", "aihorde", "sealion",
+            "longcat", "nscale", "publicai", "bytez", "morph",
+            "nara", "tokenharbor", "xkiro",
+        )
+        val chat = Providers.freeChain(TaskClass.CHAT)
+        assertEquals(chatLanes.map { "free:$it" }, chat.map { it.model })
+        assertEquals(
+            List(chatLanes.size) { Providers.SITE_FREE.id },
+            chat.map { it.providerId },
+        )
+        assertEquals(
+            chatLanes.map { it !in chatOnly },
+            chat.map { it.supportsTools },
+        )
+        assertEquals(
+            listOf("free:nara", "free:tokenharbor", "free:xkiro"),
+            chat.takeLast(3).map { it.model },
+        )
+        // No lane appears twice in the chat chain.
+        assertEquals(chat.size, chat.distinct().size)
+        assertEquals("free:zai", chat.first().model)
+        assertEquals("free:agnes", chat[2].model)
     }
 
     @Test

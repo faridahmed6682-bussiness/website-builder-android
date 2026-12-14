@@ -39,18 +39,57 @@ class ModelSelectorTest {
 
         val free = choices.filter { it.kind == ModelChoiceKind.FREE }
         assertEquals(Providers.freeChain(TaskClass.CHAT), free.map { it.ref })
-        // All server free providers shown, site order, Kilo not first.
-        assertTrue(free.size >= 24)
+        // All 24 server free providers shown once each (local
+        // duplicates deduped), site chat ranking: Agnes third,
+        // caution lanes nara/tokenharbor/xkiro last, Kilo demoted.
+        assertEquals(24, free.size)
         assertEquals("free:zai", free.first().ref?.model)
-        assertTrue(free.first().ref?.providerId != Providers.KILO.id)
+        assertEquals("free:agnes", free[2].ref?.model)
+        assertEquals(
+            listOf("free:nara", "free:tokenharbor", "free:xkiro"),
+            free.takeLast(3).map { it.ref?.model },
+        )
+        assertTrue(free.all { it.ref?.providerId == Providers.SITE_FREE.id })
+        // Caution + chat-only lanes are labelled in the selector.
+        val agnes = free.first { it.ref?.model == "free:agnes" }
+        assertTrue(agnes.detail.contains("caution lane"))
+        for (lane in listOf("nara", "longcat", "nscale", "publicai", "morph")) {
+            val row = free.first { it.ref?.model == "free:$lane" }
+            assertEquals(lane, false, row.ref?.supportsTools)
+            assertTrue(lane, row.detail.contains("chat only, no tools"))
+        }
 
         val own = choices.filter { it.kind == ModelChoiceKind.OWN }
         val chainOwn = (
-            Providers.codingChain() +
+            Providers.siteGeminiModels() +
+                Providers.codingChain() +
                 Providers.planningChain() +
                 Providers.cheapChain()
             ).distinct()
         assertEquals(chainOwn.toSet(), own.map { it.ref }.toSet())
+        // Every site Gemini model is selectable, in site order,
+        // including the two no task chain uses; the non-callable
+        // paid gemini-3.1-pro is not offered.
+        val geminiOwn = own.filter { it.ref?.providerId == Providers.GEMINI.id }
+        assertEquals(
+            listOf(
+                "gemini-4-hydrogen", "gemini-3.8-flash",
+                "gemini-3.6-flash", "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite", "gemini-2.5-flash-lite",
+                "gemma-3-27b-it",
+            ),
+            geminiOwn.map { it.ref?.model },
+        )
+        assertEquals(
+            listOf(
+                "Gemini 4 Hydrogen", "Gemini 3.8 Flash",
+                "Gemini 3.6 Flash", "Gemini 3.5 Flash Lite",
+                "Gemini 3.1 Flash Lite", "Gemini 2.5 Flash Lite",
+                "Gemma 3 27B",
+            ),
+            geminiOwn.map { it.title },
+        )
+        assertFalse(own.any { it.ref?.model == "gemini-3.1-pro" })
         for (provider in Providers.ownKey) {
             assertTrue(own.any { it.ref?.providerId == provider.id })
         }
@@ -72,13 +111,18 @@ class ModelSelectorTest {
 
     @Test
     fun chatPinOnlyForFreeAndOwnRows() {
-        val kilo = ModelCatalog.chatPin(Providers.KILO.id, "kilo-auto/free")
-        assertEquals(Providers.KILO.id, kilo?.providerId)
-        assertEquals("kilo-auto/free", kilo?.model)
-        // Discovery lane: blank model is a real pin, not Auto.
-        val horde = ModelCatalog.chatPin(Providers.AI_HORDE.id, "")
-        assertEquals(Providers.AI_HORDE.id, horde?.providerId)
-        assertEquals("", horde?.model)
+        // Server-lane pins are the free pins now: the duplicate
+        // local Kilo/AI Horde rows were deduped out of the chat
+        // chain, so a stored local pin routes as Auto (stale).
+        val kilo = ModelCatalog.chatPin(Providers.SITE_FREE.id, "free:kilo")
+        assertEquals(Providers.SITE_FREE.id, kilo?.providerId)
+        assertEquals("free:kilo", kilo?.model)
+        val horde = ModelCatalog.chatPin(Providers.SITE_FREE.id, "free:aihorde")
+        assertEquals(Providers.SITE_FREE.id, horde?.providerId)
+        assertEquals("free:aihorde", horde?.model)
+        assertEquals(false, horde?.supportsTools)
+        assertNull(ModelCatalog.chatPin(Providers.KILO.id, "kilo-auto/free"))
+        assertNull(ModelCatalog.chatPin(Providers.AI_HORDE.id, ""))
 
         val hydrogen = ModelCatalog.chatPin(
             Providers.GEMINI.id, "gemini-4-hydrogen",

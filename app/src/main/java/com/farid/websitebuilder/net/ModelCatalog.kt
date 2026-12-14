@@ -52,7 +52,16 @@ object ModelCatalog {
                 },
             )
             if (ref.model.isBlank()) notes += "model auto-discovered"
-            if (provider?.trainsOnPrompts == true) {
+            val lane = ref.model.removePrefix("free:")
+            if (ref.providerId == Providers.SITE_FREE.id &&
+                lane in Providers.cautionServerLanes
+            ) {
+                // Agnes/Kilo/TokenHarbor/xKiro/Nara: caution lanes,
+                // chat-ranked last where the site demotes them.
+                notes += "caution lane, may train on prompts"
+            } else if (provider?.trainsOnPrompts == true &&
+                ref.providerId != Providers.SITE_FREE.id
+            ) {
                 notes += "may train on prompts"
             }
             if (provider?.supportsTools == false || !ref.supportsTools) {
@@ -70,11 +79,15 @@ object ModelCatalog {
         }
 
     private fun ownChoices(): List<ModelChoice> {
-        // Union of every own-key task chain, grouped Gemini, Groq,
-        // OpenRouter; first chain appearance orders each group
-        // (Hydrogen first for Gemini, 120B before 20B for Groq).
+        // All site Gemini models first (owner order: every Gemini
+        // model the site lists, incl. 2.5 Flash-Lite and Gemma 3
+        // 27B which no task chain uses), then the union of every
+        // own-key task chain, grouped Gemini, Groq, OpenRouter;
+        // first appearance orders each group (Hydrogen first for
+        // Gemini, 120B before 20B for Groq).
         val union = (
-            Providers.codingChain() +
+            Providers.siteGeminiModels() +
+                Providers.codingChain() +
                 Providers.planningChain() +
                 Providers.cheapChain()
             ).distinctBy { it.providerId to it.model }

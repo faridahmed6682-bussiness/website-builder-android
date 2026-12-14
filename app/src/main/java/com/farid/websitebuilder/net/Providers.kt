@@ -183,21 +183,39 @@ object Providers {
      * proxy with its pairing header (injected in Wiring). Model
      * ids are `free:<laneId>`; the server walks lanes in registry
      * priority order with fallback.
+     *
+     * FLAG (2026-12-15): the site does not serve this /api/free
+     * proxy endpoint yet, so these lanes currently fail over to
+     * the own-key / local-Kilo candidates behind them. Kept as-is
+     * (do not break): once the endpoint lands, no app change is
+     * needed for the 24 lanes to light up.
      */
     val SITE_FREE = ProviderConfig(
         id = "site-free",
         displayName = "Server free lanes",
         baseUrl = "https://website-builder-agent-1vp3.onrender.com/api/free",
         keyless = true,
-        trainsOnPrompts = true, // server walk may land on Kilo/Agnes
+        // Server walk may land on a caution lane (Agnes/Kilo/
+        // TokenHarbor/xKiro/Nara): label every such turn.
+        trainsOnPrompts = true,
         priority = 40,
-        notes = "18+ server free providers via site proxy; keys on Render only.",
+        notes = "24 server free providers via site proxy; keys on Render only.",
     )
 
-    /** Site registry order (freeProviders.ts priority). */
+    /**
+     * Site registry order (freeProviders.ts priority = coding
+     * order): zai 10, freeai 20, agnes 30 (train caution — it
+     * sits third, NOT behind inferencenet), sensenova 35,
+     * requesty 40, sambanova 45, routeway 46, bazaarlink 47,
+     * novita 48, cloudflare 50, inferencenet 52, kilo 60,
+     * tokenharbor 61, xkiro 62, uncloseai 70, pollinations 80,
+     * aihorde 90, nara 96, sealion 97, longcat 98, nscale 99,
+     * publicai 100, bytez 101, morph 102.
+     */
     val serverFreeLanes: List<Pair<String, String>> = listOf(
         "zai" to "Z.ai (free)",
         "freeai" to "FreeAI (free)",
+        "agnes" to "Agnes AI (free)",
         "sensenova" to "SenseNova (free)",
         "requesty" to "Requesty (free)",
         "sambanova" to "SambaNova (free)",
@@ -206,7 +224,6 @@ object Providers {
         "novita" to "Novita (free)",
         "cloudflare" to "Cloudflare (free)",
         "inferencenet" to "Inference.net (free)",
-        "agnes" to "Agnes AI (free)",
         "kilo" to "Kilo Gateway (free)",
         "tokenharbor" to "TokenHarbor (free)",
         "xkiro" to "xKiro (free)",
@@ -220,6 +237,52 @@ object Providers {
         "publicai" to "PublicAI (free)",
         "bytez" to "Bytez (free)",
         "morph" to "Morph (free)",
+    )
+
+    /** Site registry priority per server lane (coding order). */
+    private val serverLanePriority: Map<String, Int> = mapOf(
+        "zai" to 10, "freeai" to 20, "agnes" to 30,
+        "sensenova" to 35, "requesty" to 40, "sambanova" to 45,
+        "routeway" to 46, "bazaarlink" to 47, "novita" to 48,
+        "cloudflare" to 50, "inferencenet" to 52, "kilo" to 60,
+        "tokenharbor" to 61, "xkiro" to 62, "uncloseai" to 70,
+        "pollinations" to 80, "aihorde" to 90, "nara" to 96,
+        "sealion" to 97, "longcat" to 98, "nscale" to 99,
+        "publicai" to 100, "bytez" to 101, "morph" to 102,
+    )
+
+    /**
+     * Site chatPriority overrides (freeProviders.ts): casual chat
+     * ranks Kilo at 85 and pushes the caution lanes nara /
+     * tokenharbor / xkiro to 103–105, i.e. last for chat even
+     * though tokenharbor/xkiro are tool-capable coding lanes.
+     * Lanes absent here chat-rank at their registry priority.
+     */
+    private val serverLaneChatPriority: Map<String, Int> = mapOf(
+        "kilo" to 85, "nara" to 103, "tokenharbor" to 104,
+        "xkiro" to 105,
+    )
+
+    /**
+     * Chat-only server lanes (site fence = chat): no native tool
+     * calling, so they never enter a tool/coding/planning chain
+     * and Router skips them on tool turns. nara/longcat/nscale/
+     * publicai/morph are discovery lanes whose tools are
+     * unverified on the site — fenced chat-only there, so here.
+     */
+    val chatOnlyServerLanes: Set<String> = setOf(
+        "uncloseai", "pollinations", "aihorde", "nara", "sealion",
+        "longcat", "nscale", "publicai", "bytez", "morph",
+    )
+
+    /**
+     * Caution server lanes: may train on prompts / caution-labelled
+     * on the site (agnes + kilo static train caution; tokenharbor,
+     * xkiro, nara caution). Selector labels them; chat ranking
+     * puts nara/tokenharbor/xkiro last (see chatPriority above).
+     */
+    val cautionServerLanes: Set<String> = setOf(
+        "agnes", "kilo", "tokenharbor", "xkiro", "nara",
     )
 
     val ownKey: List<ProviderConfig> = listOf(GEMINI, GROQ, OPENROUTER)
@@ -240,15 +303,20 @@ object Providers {
     private fun openRouter(model: String) = ModelRef(OPENROUTER.id, model)
 
     /**
-     * Tool loop + casual chat (site CHEAP_SEED parity): Flash-Lites
-     * first, then Groq's fast free model, then the OpenRouter free
-     * fallbacks with the auto-router as floor. Hydrogen and the
-     * coding-tier 3.8/3.6 Flash are NEVER here — a plain "hi" must
-     * not burn Hydrogen quota (site llmClient chatChain rule).
+     * Tool loop + casual chat (site CHEAP_SEED parity, plus the
+     * owner overflow): Flash-Lites first; only when both Lites are
+     * parked/exhausted does the chain overflow to the coding-tier
+     * 3.8/3.6 Flash (still free, still tool-capable) before Groq's
+     * fast free model and the OpenRouter free fallbacks with the
+     * auto-router as floor. Hydrogen is NEVER here — a plain "hi"
+     * must not burn Hydrogen quota (site llmClient chatChain rule),
+     * and the Lites' bigger quota is always spent first.
      */
     fun cheapChain(): List<ModelRef> = listOf(
         gemini("gemini-3.5-flash-lite"),
         gemini("gemini-3.1-flash-lite"),
+        gemini("gemini-3.8-flash"),
+        gemini("gemini-3.6-flash"),
         groq("openai/gpt-oss-20b"),
         openRouter("google/gemma-4-31b-it:free"),
         openRouter("google/gemma-4-26b-a4b-it:free"),
@@ -279,6 +347,27 @@ object Providers {
         gemini("gemini-3.8-flash"),
         groq("openai/gpt-oss-120b"),
         openRouter("openrouter/free"),
+    )
+
+    /**
+     * Every callable free Gemini model the site lists
+     * (modelChain.ts CONFIGURED_FREE_MODELS, verified live):
+     * Hydrogen, 3.8/3.6 Flash, 3.5/3.1 Flash-Lite, 2.5 Flash-Lite
+     * (where still served) and Gemma 3 27B. The header selector
+     * lists all of these (owner order: all site Gemini models +
+     * Auto); the task chains above use only the first five.
+     * Deliberately absent, as on the site: gemini-3.1-pro (no such
+     * callable free id — only the paid -pro-preview), retired
+     * 2.5 Pro/Flash, 3.7/3.5 Flash, and the paid Argon/Neon/Carbon.
+     */
+    fun siteGeminiModels(): List<ModelRef> = listOf(
+        gemini("gemini-4-hydrogen"),
+        gemini("gemini-3.8-flash"),
+        gemini("gemini-3.6-flash"),
+        gemini("gemini-3.5-flash-lite"),
+        gemini("gemini-3.1-flash-lite"),
+        gemini("gemini-2.5-flash-lite"),
+        gemini("gemma-3-27b-it"),
     )
 
     /**
@@ -338,28 +427,46 @@ object Providers {
      * on private-tool turns (unless the owner turned free lanes
      * first on, or pinned it) and the turn stays labelled. The
      * chat-only lanes never enter coding/planning: they cannot run
-     * the tool loop. Empty model = discovery.
+     * the tool loop.
+     *
+     * Ranking follows the site: CODING/PLANNING and the CHEAP tool
+     * loop walk the registry (coding) order; casual CHAT walks the
+     * site chat ranking (chatPriority ?? priority), which demotes
+     * Kilo to 85 and puts the caution lanes nara/tokenharbor/xkiro
+     * last. The CHAT chain is exactly the 24 server lanes, once
+     * each: the local keyless copies (UncloseAI/Pollinations/AI
+     * Horde/Kilo) duplicated free:uncloseai etc. there and are
+     * deduped out. They stay behind the CHEAP tool loop and local
+     * Kilo behind coding/planning, where a direct lane must
+     * survive even if the site proxy is unreachable (see the
+     * SITE_FREE flag above).
      */
     fun freeChain(task: TaskClass): List<ModelRef> {
-        // Site order first (server lanes), Kilo demoted behind them:
-        // it trains on prompts and was always picked first locally.
-        val chatOnly = setOf("uncloseai", "pollinations", "aihorde", "sealion", "bytez")
-        val server = serverFreeLanes.map { (lane, _) ->
-            ModelRef(SITE_FREE.id, "free:$lane", supportsTools = lane !in chatOnly)
-        }
-        val serverTool = server.filter { it.supportsTools }
+        fun serverRef(lane: String) = ModelRef(
+            SITE_FREE.id, "free:$lane",
+            supportsTools = lane !in chatOnlyServerLanes,
+        )
+        val registryOrder = serverFreeLanes.map { serverRef(it.first) }
+        val chatOrder = serverFreeLanes
+            .sortedBy { (lane, _) ->
+                serverLaneChatPriority[lane]
+                    ?: serverLanePriority.getValue(lane)
+            }
+            .map { serverRef(it.first) }
         return when (task) {
-            TaskClass.CODING, TaskClass.PLANNING -> serverTool + listOf(
-                ModelRef(KILO.id, "kilo-auto/free"),
-                ModelRef(KILO.id, "openrouter/free"),
-            )
-            TaskClass.CHEAP, TaskClass.CHAT -> server + listOf(
+            TaskClass.CODING, TaskClass.PLANNING ->
+                registryOrder.filter { it.supportsTools } + listOf(
+                    ModelRef(KILO.id, "kilo-auto/free"),
+                    ModelRef(KILO.id, "openrouter/free"),
+                )
+            TaskClass.CHEAP -> registryOrder + listOf(
                 ModelRef(UNCLOSEAI.id, "", supportsTools = false),
                 ModelRef(POLLINATIONS.id, "openai-fast", supportsTools = false),
                 ModelRef(AI_HORDE.id, "", supportsTools = false),
                 ModelRef(KILO.id, "kilo-auto/free"),
                 ModelRef(KILO.id, "openrouter/free"),
             )
+            TaskClass.CHAT -> chatOrder
         }
     }
 
@@ -884,6 +991,8 @@ object Providers {
         "gemini-3.8-flash" to "Gemini 3.8 Flash",
         "gemini-3.6-flash" to "Gemini 3.6 Flash",
         "gemini-3.1-flash-lite" to "Gemini 3.1 Flash Lite",
+        "gemini-2.5-flash-lite" to "Gemini 2.5 Flash Lite",
+        "gemma-3-27b-it" to "Gemma 3 27B",
         "gemini-3.1-pro" to "Gemini 3.1 Pro",
         "gemini-4-hydrogen" to "Gemini 4 Hydrogen",
         "gemini-4-live" to "Gemini 4 Live",

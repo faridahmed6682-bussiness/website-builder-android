@@ -5,7 +5,10 @@ import com.farid.websitebuilder.net.Http
 import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.util.Base64
+import java.util.zip.ZipInputStream
 import okhttp3.OkHttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -137,6 +140,35 @@ data class GhRelease(
     val firstApkDownloadUrl: String?
         get() = apkAssets.firstOrNull { !it.downloadUrl.isNullOrBlank() }?.downloadUrl
 }
+
+/** One github_code_search hit (text-match fragments capped). */
+data class GhCodeSearchItem(
+    val repoFullName: String,
+    val path: String,
+    val htmlUrl: String?,
+    val fragments: List<String>,
+)
+
+data class GhCodeSearchResult(
+    val totalCount: Int,
+    val incomplete: Boolean,
+    val items: List<GhCodeSearchItem>,
+)
+
+/** One file extracted from a repo zipball, ready to write locally. */
+class GhImportFile(
+    val path: String,
+    val bytes: ByteArray,
+)
+
+/** Zipball extraction outcome: kept files + why the rest were skipped. */
+class GhImportBundle(
+    val files: List<GhImportFile>,
+    val skippedSecret: Int,
+    val skippedTooLarge: Int,
+    val skippedUnsafe: Int,
+    val skippedExamples: List<String>,
+)
 
 private const val MAX_APK_BYTES = 500L * 1024 * 1024
 private val APK_CONTENT_TYPES: Set<String> = setOf(
@@ -862,6 +894,158 @@ class GitHubWork(
     }
 
     /**
+     * POST /repos/{owner}/{repo}/releases — create a release (and
+     * its tag when missing). Ownership fencing is the tool layer's
+     * job (requireOwnedOrConfirmed); secret-material scanning of
+     * every publishable string happens here too, like createRepo.
+     * No asset upload: that needs the uploads host + a project
+     * file, deliberately out of this tool.
+     */
+    suspend fun createRelease(
+        owner: String,
+        repo: String,
+        tag: String,
+        name: String? = null,
+        body: String? = null,
+        targetCommitish: String? = null,
+        draft: Boolean = false,
+        prerelease: Boolean = false,
+    ): GhRelease {
+        requireValidGitRefName(tag, "tag")
+        if (!targetCommitish.isNullOrBlank()) {
+            requireValidGitRefName(
+                targetCommitish, "target_commitish",
+                allowQualified = true,
+            )
+        }
+        require((name?.length ?: 0) <= 256) {
+            "Release name is too long (max 256 chars)"
+        }
+        require((body?.length ?: 0) <= 65_536) {
+            "Release body is too long (max 65536 chars)"
+        }
+        requireNoSecretMaterial(tag, "the release tag")
+        name?.let { requireNoSecretMaterial(it, "the release name") }
+        body?.let { requireNoSecretMaterial(it, "the release body") }
+        val payload = mutableMapOf<String, Any?>(
+            "tag_name" to tag,
+            "name" to (name?.takeIf { it.isNotBlank() } ?: tag),
+            "draft" to draft,
+            "prerelease" to prerelease,
+            "generate_release_notes" to false,
+        )
+        if (!body.isNullOrBlank()) payload["body"] = body
+        if (!targetCommitish.isNullOrBlank()) {
+            payload["target_commitish"] = targetCommitish
+        }
+        return parseRelease(
+            request(
+                "POST", "${repoPath(owner, repo)}/releases", payload,
+            ).asObjectOrNull(),
+        ) ?: throw GitHubException(0, "Unexpected GitHub release response")
+    }
+
+    /**
+     * GET /search/code — code search across GitHub (or one repo
+     * when [repoFullName] is "owner/repo"). Text-match fragments
+     * ride the text-match Accept header. Secret-path hits are
+     * filtered by the tool layer before anything is shown.
+     */
+    suspend fun codeSearch(
+        query: String,
+        repoFullName: String? = null,
+        perPage: Int = 20,
+    ): GhCodeSearchResult {
+        val trimmed = query.trim()
+        require(trimmed.isNotEmpty() && trimmed.length <= 256) {
+            "Code search query must be 1-256 chars"
+        }
+        requireNoSecretMaterial(trimmed, "the code search query")
+        var q = trimmed
+        if (!repoFullName.isNullOrBlank()) {
+            val parts = repoFullName.trim().split('/')
+            require(
+                parts.size == 2 &&
+                    OWNER_OR_REPO.matches(parts[0]) &&
+                    REPO.matches(parts[1]),
+            ) { "repo must be owner/repo" }
+            q += " repo:${parts[0]}/${parts[1]}"
+        }
+        val result = requestWithHeaders(
+            "GET",
+            "/search/code?q=${q.urlQuery()}" +
+                "&per_page=${perPage.coerceIn(1, 50)}",
+            accept = "application/vnd.github.text-match+json",
+        )
+        val json = result.body.asObjectOrNull()
+            ?: return GhCodeSearchResult(0, false, emptyList())
+        val items = json["items"].asArray().mapNotNull { item ->
+            val obj = item.asObjectOrNull() ?: return@mapNotNull null
+            val path = obj.str("path")?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            val repoName = obj.obj("repository")
+                ?.str("full_name")?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            GhCodeSearchItem(
+                repoFullName = repoName,
+                path = path,
+                htmlUrl = safeGitHubUrl(obj.str("html_url")),
+                fragments = obj["text_matches"].asArray()
+                    .mapNotNull {
+                        it.asObjectOrNull()?.str("fragment")
+                            ?.take(300)
+                    }
+                    .take(2),
+            )
+        }
+        return GhCodeSearchResult(
+            totalCount = (json.long("total_count") ?: items.size.toLong())
+                .coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
+            incomplete = json.bool("incomplete_results") ?: false,
+            items = items,
+        )
+    }
+
+    /**
+     * GET /repos/{owner}/{repo}/zipball[/{ref}] as raw bytes,
+     * capped at [MAX_ZIPBALL_BYTES]. Extraction + fencing is
+     * [parseGitHubZipball]; writing is the caller's project sink.
+     */
+    suspend fun downloadZipball(
+        owner: String,
+        repo: String,
+        ref: String? = null,
+    ): ByteArray {
+        if (!ref.isNullOrBlank()) {
+            requireValidGitRefName(ref, "ref", allowQualified = true)
+        }
+        val pin = currentCoroutineContext()[GitHubCredentialPin]
+        val credential = pin?.let {
+            if (!it.isCurrent()) {
+                throw GitHubException(
+                    401,
+                    "GitHub credential changed during the operation; " +
+                        "nothing further was sent. Retry the tool call.",
+                )
+            }
+            it.token
+        } ?: tokenProvider()?.takeIf { it.isNotBlank() }
+            ?: throw GitHubException(
+                401, "GitHub is not connected (no token stored)",
+            )
+        val refPart = if (ref.isNullOrBlank()) {
+            ""
+        } else {
+            "/" + ref.urlPath()
+        }
+        return gitHubApiDownloadBytes(
+            http, baseUrl, credential,
+            "${repoPath(owner, repo)}/zipball$refPart",
+            MAX_ZIPBALL_BYTES,
+        )
+    }
+
+    /**
      * Download URL of the newest published (non-draft) release's first APK
      * asset, or null when no release carries an APK. This is the URL to
      * hand to a downloader/browser for installing the built app.
@@ -1041,6 +1225,7 @@ class GitHubWork(
         method: String,
         path: String,
         body: Any? = null,
+        accept: String = "application/vnd.github+json",
     ): GitHubHttpResult {
         // Pass-5 M2: credential pin — see GitHubClient.
         val pin = currentCoroutineContext()[GitHubCredentialPin]
@@ -1055,7 +1240,9 @@ class GitHubWork(
             it.token
         } ?: tokenProvider()?.takeIf { it.isNotBlank() }
             ?: throw GitHubException(401, "GitHub is not connected (no token stored)")
-        return gitHubApiRequest(http, baseUrl, token, method, path, body)
+        return gitHubApiRequest(
+            http, baseUrl, token, method, path, body, accept,
+        )
     }
 
     private fun decodeUtf8OrNull(bytes: ByteArray): String? = try {
@@ -1101,6 +1288,7 @@ class GitHubWork(
 
     companion object {
         private const val MAX_WRITE_BYTES = 512_000
+        const val MAX_ZIPBALL_BYTES = 25 * 1024 * 1024
         private const val MAX_ISSUE_PAGES = 5
         private const val MAX_PAGE = 1_000_000
         private val OWNER_OR_REPO = Regex("[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?")
@@ -1108,4 +1296,147 @@ class GitHubWork(
         private val REPO_NAME = Regex("[A-Za-z0-9_.-]{1,100}")
         private val VALID_STATES = setOf("open", "closed", "all")
     }
+}
+
+/** Import caps: a phone project, not a mirror of a monorepo. */
+internal const val MAX_IMPORT_FILES = 500
+internal const val MAX_IMPORT_FILE_BYTES = 2 * 1024 * 1024
+internal const val MAX_IMPORT_TOTAL_BYTES = 50L * 1024 * 1024
+private const val MAX_IMPORT_ENTRIES_SCANNED = 4_000
+
+/**
+ * Extract a GitHub zipball in memory with the import fence:
+ * the single top-level `owner-repo-<sha>/` folder is stripped;
+ * `.git/`, secret/credential paths ([isSecretRepoPath]), env
+ * templates carrying real values, text files containing
+ * token-shaped material, traversal/absolute/backslash names,
+ * duplicates and oversized entries are skipped and counted —
+ * never written. Caps bound entry count, kept files, per-file
+ * and total bytes, so a zip bomb fails as "skipped", not OOM:
+ * each entry is read with a hard cap before it is kept.
+ */
+internal fun parseGitHubZipball(bytes: ByteArray): GhImportBundle {
+    data class Raw(val name: String, val data: ByteArray?, val tooLarge: Boolean)
+    val raw = ArrayList<Raw>()
+    var scanned = 0
+    ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
+        while (true) {
+            val entry = zip.nextEntry ?: break
+            if (++scanned > MAX_IMPORT_ENTRIES_SCANNED) break
+            val name = entry.name
+            if (entry.isDirectory || name.endsWith("/")) continue
+            // Read with cap+1: an entry claiming a small size in
+            // its header can still inflate past it.
+            val out = ByteArrayOutputStream()
+            val buffer = ByteArray(64 * 1024)
+            var total = 0L
+            var tooLarge = false
+            while (true) {
+                val read = zip.read(buffer)
+                if (read < 0) break
+                total += read
+                if (total > MAX_IMPORT_FILE_BYTES) {
+                    tooLarge = true
+                    break
+                }
+                out.write(buffer, 0, read)
+            }
+            raw.add(
+                Raw(
+                    name,
+                    if (tooLarge) null else out.toByteArray(),
+                    tooLarge,
+                ),
+            )
+        }
+    }
+    // Strip the zipball root folder only when every file shares
+    // it; a hand-made zip without one keeps its paths as-is.
+    val roots = raw.map { it.name.substringBefore('/') }.toSet()
+    val stripRoot = roots.size == 1 &&
+        raw.all { '/' in it.name.removeSuffix("/") }
+    val files = ArrayList<GhImportFile>()
+    val seen = HashSet<String>()
+    var skippedSecret = 0
+    var skippedTooLarge = 0
+    var skippedUnsafe = 0
+    val examples = ArrayList<String>()
+    var totalKept = 0L
+    fun noteSkip(kind: String, path: String) {
+        if (examples.size < 8) {
+            examples.add("$kind: ${oneLineGitHubText(path, 120)}")
+        }
+    }
+    for (entry in raw) {
+        val path = if (stripRoot) {
+            entry.name.substringAfter('/')
+        } else {
+            entry.name
+        }
+        if (path.isBlank()) continue
+        val segments = path.split('/')
+        if ('\\' in path || path.startsWith("/") ||
+            segments.any {
+                it.isEmpty() || it == "." || it == ".." ||
+                    it.any { c -> c.code < 0x20 || c.code == 0x7f }
+            } || segments.first() == "__MACOSX"
+        ) {
+            skippedUnsafe++
+            noteSkip("unsafe path", path)
+            continue
+        }
+        if (entry.tooLarge || entry.data == null) {
+            skippedTooLarge++
+            noteSkip("too large", path)
+            continue
+        }
+        if (segments.any { it == ".git" } || isSecretRepoPath(path)) {
+            skippedSecret++
+            noteSkip("secret path", path)
+            continue
+        }
+        // Text fence: env templates with real values and any
+        // token-shaped material never land in the project.
+        val text = decodeUtf8OrNullImport(entry.data)
+        if (text != null &&
+            ((isEnvTemplatePath(path) &&
+                envTemplateHasRealValues(text)) ||
+                containsSecretMaterial(text))
+        ) {
+            skippedSecret++
+            noteSkip("secret content", path)
+            continue
+        }
+        if (!seen.add(path.lowercase())) {
+            skippedUnsafe++
+            noteSkip("duplicate path", path)
+            continue
+        }
+        if (files.size >= MAX_IMPORT_FILES ||
+            totalKept + entry.data.size > MAX_IMPORT_TOTAL_BYTES
+        ) {
+            skippedTooLarge++
+            noteSkip("import cap reached", path)
+            continue
+        }
+        totalKept += entry.data.size
+        files.add(GhImportFile(path, entry.data))
+    }
+    return GhImportBundle(
+        files = files,
+        skippedSecret = skippedSecret,
+        skippedTooLarge = skippedTooLarge,
+        skippedUnsafe = skippedUnsafe,
+        skippedExamples = examples,
+    )
+}
+
+private fun decodeUtf8OrNullImport(bytes: ByteArray): String? = try {
+    Charsets.UTF_8.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPORT)
+        .onUnmappableCharacter(CodingErrorAction.REPORT)
+        .decode(ByteBuffer.wrap(bytes))
+        .toString()
+} catch (e: Exception) {
+    null
 }

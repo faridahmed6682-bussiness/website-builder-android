@@ -55,6 +55,7 @@ import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.chat.WebSearchHandler
 import com.farid.websitebuilder.chat.WorkspaceActivityEntry
 import com.farid.websitebuilder.chat.WorkspaceSubagent
+import com.farid.websitebuilder.connectors.GitHubImportSink
 import com.farid.websitebuilder.connectors.GitHubToolExecutor
 import com.farid.websitebuilder.connectors.GoogleToolExecutor
 import com.farid.websitebuilder.auth.AuthManager
@@ -81,6 +82,8 @@ import com.farid.websitebuilder.net.Router
 import com.farid.websitebuilder.net.TaskClass
 import com.farid.websitebuilder.skills.SkillStore
 import com.farid.websitebuilder.ui.PreviewConsoleLog
+import android.graphics.Bitmap
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.net.InetAddress
@@ -1454,7 +1457,9 @@ object Wiring {
         // surfacing (which creates the controller) was unreachable.
         // The handler surfaces first, waits for registration, and
         // only then reports honestly if no controller appears.
-        browser = browserHandler(),
+        browser = browserHandler(
+            projectFiles = ProjectFiles.forProject(context, sessionId),
+        ),
         delegate = delegateHandler(context, router, sessionId, config.preferFree, config.allowKeyless),
         questions = questionHandler(),
         webSearch = webSearchHandler(context, preferFree = config.preferFree),
@@ -1466,7 +1471,10 @@ object Wiring {
         // GitHub connector tools: advertised only while connected
         // (engine checks isAvailable per turn; executor re-checks and
         // fences secret files/material at call time).
-        github = GitHubToolExecutor(context),
+        github = GitHubToolExecutor(
+            context,
+            importSink = githubImportSink(context, sessionId),
+        ),
         // Destructive/external tools need the user's explicit OK
         // in the app. Delegating handler reads the registered
         // confirmer per call (audit L4): a background turn started
@@ -1598,6 +1606,87 @@ object Wiring {
             null
         }
 
+    /**
+     * github_import sink: write the fenced zipball files into this
+     * chat's project sandbox. Existing files are kept unless the
+     * call said overwrite=true; every write goes through
+     * [ProjectFiles.writeBytes] (secret/symlink/quota guards), and
+     * per-file failures are counted, not fatal to the rest.
+     */
+    fun githubImportSink(
+        context: Context,
+        sessionId: String,
+    ): GitHubImportSink = GitHubImportSink { files, destPath, overwrite ->
+        val project = ProjectFiles.forProject(context, sessionId)
+        val dest = destPath?.trim()?.trim('/')?.takeIf {
+            it.isNotEmpty() && it != "."
+        }
+        if (dest != null &&
+            (ToolDefs.isSecretPath(dest) ||
+                ProjectFiles.isSecretPath(dest))
+        ) {
+            throw IllegalArgumentException(
+                "Refusing to import into a secret path: $dest",
+            )
+        }
+        withContext(Dispatchers.IO) {
+            if (dest != null) {
+                val destFile = project.resolve(dest)
+                if (destFile.exists() && !destFile.isDirectory) {
+                    throw IllegalArgumentException(
+                        "Import destination $dest is a file, " +
+                            "not a folder.",
+                    )
+                }
+            }
+            var written = 0
+            var keptExisting = 0
+            var failed = 0
+            val failures = ArrayList<String>()
+            for (file in files) {
+                val target = if (dest == null) {
+                    file.path
+                } else {
+                    "$dest/${file.path}"
+                }
+                if (!overwrite && project.exists(target)) {
+                    keptExisting++
+                    continue
+                }
+                try {
+                    project.writeBytes(target, file.bytes)
+                    written++
+                } catch (e: Exception) {
+                    failed++
+                    if (failures.size < 5) {
+                        failures.add(
+                            "${file.path}: " +
+                                (e.message ?: e.javaClass.simpleName)
+                                    .take(120),
+                        )
+                    }
+                }
+            }
+            buildString {
+                append(
+                    "Wrote $written file(s) to " +
+                        (dest ?: "the project root") + ".",
+                )
+                if (keptExisting > 0) {
+                    append(
+                        " Kept $keptExisting existing file(s) " +
+                            "(pass overwrite=true to replace).",
+                    )
+                }
+                if (failed > 0) {
+                    append(" $failed file(s) failed: ")
+                    append(failures.joinToString("; "))
+                    append('.')
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------------ browser
 
     /**
@@ -1616,6 +1705,7 @@ object Wiring {
      */
     fun browserHandler(
         controllerWaitMs: Long = BROWSER_CONTROLLER_WAIT_MS,
+        projectFiles: ProjectFiles? = null,
     ): BrowserToolHandler {
         val surfacedThisTurn = AtomicBoolean(false)
         // True once a surface actually showed (or was already
@@ -1712,12 +1802,69 @@ object Wiring {
                 }
                 ToolDefs.BROWSE_BACK ->
                     "Went back to " + (controller.back().getOrThrow() ?: "(previous page)")
+                ToolDefs.BROWSE_FORWARD ->
+                    "Went forward to " + (controller.forward().getOrThrow() ?: "(next page)")
                 ToolDefs.BROWSE_RELOAD ->
                     "Reloaded " + (controller.reload().getOrThrow() ?: "(current page)")
                 ToolDefs.BROWSE_SCROLL -> controller.scroll(
                     direction = args.optString("direction", "down"),
                     pages = args.optInt("pages", 1),
                 ).getOrThrow()
+                ToolDefs.BROWSE_PRESS_KEY ->
+                    controller.pressKey(
+                        args.requireString("key"),
+                    ).getOrThrow() +
+                        "\nTake a fresh browse_snapshot; the page " +
+                        "may have changed."
+                ToolDefs.BROWSE_FIND -> controller.findText(
+                    args.requireString("text"),
+                ).getOrThrow()
+                ToolDefs.BROWSE_HOVER -> {
+                    val ref = args.requireString("ref")
+                    controller.hover(ref).getOrThrow() +
+                        "\nTake a fresh browse_snapshot to see " +
+                        "what the hover revealed."
+                }
+                ToolDefs.BROWSE_SCREENSHOT -> {
+                    val project = projectFiles
+                        ?: throw IllegalStateException(
+                            "browse_screenshot needs a project to " +
+                                "save into; none is wired here.",
+                        )
+                    val path = args.optString("path")
+                        .takeIf { it.isNotBlank() }
+                        ?: "public/browser-screenshot-" +
+                            System.currentTimeMillis() + ".png"
+                    require(path.lowercase().endsWith(".png")) {
+                        "browse_screenshot path must end in .png."
+                    }
+                    require(!ToolDefs.isSensitivePath(path)) {
+                        "Refusing to save a screenshot over a " +
+                            "sensitive path: $path"
+                    }
+                    val bitmap = controller.screenshot().getOrThrow()
+                    try {
+                        val bytes = ByteArrayOutputStream().use { out ->
+                            check(
+                                bitmap.compress(
+                                    Bitmap.CompressFormat.PNG, 100, out,
+                                ),
+                            ) { "Screenshot PNG encoding failed." }
+                            out.toByteArray()
+                        }
+                        val info = withContext(Dispatchers.IO) {
+                            project.writeBytes(path, bytes)
+                        }
+                        "Screenshot saved to ${info.path} " +
+                            "(${bitmap.width}x${bitmap.height}, " +
+                            "${info.sizeBytes} bytes). The image " +
+                            "itself is not returned to you; use " +
+                            "browse_snapshot / browse_read_text " +
+                            "to see the page."
+                    } finally {
+                        bitmap.recycle()
+                    }
+                }
                 else -> throw IllegalArgumentException("Unknown browser tool: $toolName")
                 }
             }
@@ -3286,7 +3433,12 @@ object Wiring {
                 .map { it.id }
                 .filter { it.isNotBlank() }
                 .toMutableSet()
-            val normalizedCalls = routed.result.toolCalls.mapIndexed { index, call ->
+            val normalizedCalls = routed.result.toolCalls.mapIndexed { index, rawCall ->
+                // Site aliases canonicalise before echo + dispatch,
+                // exactly like the main engine.
+                val call = rawCall.copy(
+                    name = ExtraBuildTools.canonical(rawCall.name),
+                )
                 var id = call.id.ifBlank { "call-$index-${call.name}" }
                 if (!seenCallIds.add(id)) {
                     var suffix = 2
@@ -3382,6 +3534,13 @@ object Wiring {
         appContext: Context? = null,
         preferFree: Boolean = false,
     ): String {
+        // Canonicalise site aliases BEFORE the role allowlist:
+        // `multi_replace_file_content` is the coder's
+        // multi_replace, `move` stays forbidden as move_file.
+        @Suppress("NAME_SHADOWING")
+        val call = call.copy(
+            name = ExtraBuildTools.canonical(call.name),
+        )
         val allowed = context.isToolAllowed(call.name) ||
             (call.name == ToolDefs.SEARCH_FILES && context.isToolAllowed("grep"))
         if (!allowed) {
@@ -3389,8 +3548,13 @@ object Wiring {
                 "Tool ${call.name} is not allowed for role ${context.role.id}.",
             )
         }
-        val args = Json.parseOrNull(call.argumentsJson)?.asObject()
+        val parsedArgs = Json.parseOrNull(call.argumentsJson)?.asObject()
             ?: throw IllegalArgumentException("Tool arguments were not a JSON object.")
+        val args = com.farid.websitebuilder.skills.SkillTools
+            .normalizeArgs(
+                call.name,
+                ExtraBuildTools.normalizeArgs(call.name, parsedArgs),
+            )
         return when (call.name) {
             ToolDefs.READ_FILE -> {
                 val path = args.requireString("path")

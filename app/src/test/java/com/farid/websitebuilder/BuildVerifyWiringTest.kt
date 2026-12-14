@@ -392,4 +392,232 @@ class BuildVerifyWiringTest {
             dir.deleteRecursively()
         }
     }
+
+    // ------------------------------------------------ Slice B auto-verify
+
+    @Test
+    fun siteMutationClassifierScopesAutoVerify() {
+        assertTrue(
+            AgentEngine.isSiteMutation(
+                ToolDefs.WRITE_FILE,
+                """{"path":"index.html","content":"x"}""",
+            ),
+        )
+        assertTrue(
+            AgentEngine.isSiteMutation(
+                ToolDefs.EDIT_FILE,
+                """{"path":"src/App.tsx"}""",
+            ),
+        )
+        assertTrue(
+            AgentEngine.isSiteMutation(
+                ToolDefs.DELEGATE_SLICES, """{"goal":"build"}""",
+            ),
+        )
+        // Non-site writes and asset generation never trigger a
+        // scaffold check.
+        assertFalse(
+            AgentEngine.isSiteMutation(
+                ToolDefs.WRITE_FILE,
+                """{"path":"notes/readme.md","content":"x"}""",
+            ),
+        )
+        assertFalse(
+            AgentEngine.isSiteMutation(
+                "generate_image", """{"prompt":"a shop"}""",
+            ),
+        )
+        assertFalse(
+            AgentEngine.isSiteMutation(
+                ToolDefs.READ_FILE, """{"path":"index.html"}""",
+            ),
+        )
+        // Gate: CODER/GENERAL only, only with unverified writes.
+        assertTrue(
+            AgentEngine.shouldAutoVerify(AgentMode.GENERAL, true),
+        )
+        assertTrue(
+            AgentEngine.shouldAutoVerify(AgentMode.CODER, true),
+        )
+        assertFalse(
+            AgentEngine.shouldAutoVerify(AgentMode.IMAGE, true),
+        )
+        assertFalse(
+            AgentEngine.shouldAutoVerify(AgentMode.CODER, false),
+        )
+    }
+
+    @Test
+    fun autoVerifyOnFinishFailsThenRepairRoundPasses() {
+        val script = ConcurrentLinkedQueue<String>()
+        // Write a page referencing a missing app.js, then try to
+        // finish without verifying: the engine must run
+        // verify_build itself, feed the FAIL back, and only
+        // finish after the repair write re-verifies PASS.
+        script.add(
+            sseTool(
+                "c1", ToolDefs.WRITE_FILE,
+                Json.stringify(
+                    mapOf(
+                        "path" to "index.html",
+                        "content" to "<!DOCTYPE html><html><head>" +
+                            "<title>Shop</title></head><body>" +
+                            "<h1>Shop</h1>" +
+                            "<script src=\"app.js\"></script>" +
+                            "</body></html>",
+                    ),
+                ),
+            ),
+        )
+        script.add(sseText("Done."))
+        script.add(
+            sseTool(
+                "c2", ToolDefs.WRITE_FILE,
+                Json.stringify(
+                    mapOf(
+                        "path" to "app.js",
+                        "content" to "console.log('hi');",
+                    ),
+                ),
+            ),
+        )
+        script.add(sseText("Fixed and done."))
+        val bodies = mutableListOf<String>()
+        val dir = Files.createTempDirectory("auto-verify-test").toFile()
+        try {
+            val engine = AgentEngine(
+                router = scriptedRouter(script, bodies),
+                files = ProjectFiles(dir),
+                config = AgentEngineConfig(allowKeyless = false),
+            )
+            val result = runBlocking {
+                engine.runTurn(
+                    TurnRequest(
+                        sessionId = "s-auto-verify",
+                        userText = "Build a shop website",
+                        mode = AgentMode.GENERAL,
+                        persist = false,
+                    ),
+                )
+            }
+            assertEquals("stop", result.finishReason)
+            assertTrue(script.isEmpty())
+            // write, auto-verify FAIL, repair write, auto-verify PASS.
+            assertEquals(
+                listOf(
+                    ToolDefs.WRITE_FILE, ToolDefs.VERIFY_BUILD,
+                    ToolDefs.WRITE_FILE, ToolDefs.VERIFY_BUILD,
+                ),
+                result.toolCalls.map { it.name },
+            )
+            assertTrue(
+                result.toolCalls[1].resultJson.orEmpty()
+                    .contains("verify_build: FAIL"),
+            )
+            assertTrue(
+                result.toolCalls[1].resultJson.orEmpty()
+                    .contains("HTML_REF_MISSING"),
+            )
+            assertTrue(
+                result.toolCalls[3].resultJson.orEmpty()
+                    .contains("verify_build: PASS"),
+            )
+            // The FAIL findings reached the model as a repair note.
+            assertTrue(
+                bodies[2].contains("ran verify_build itself"),
+            )
+            assertTrue(bodies[2].contains("HTML_REF_MISSING"))
+            // Final text states the auto-check result honestly.
+            assertTrue(result.text.contains("Auto verify_build: PASS"))
+            assertTrue(File(dir, "app.js").exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun autoVerifyPassFinishesWithoutExtraRoundAndNonSiteSkips() {
+        // Site write that already passes: one auto-verify, no
+        // extra model round.
+        val script = ConcurrentLinkedQueue<String>()
+        script.add(
+            sseTool(
+                "c1", ToolDefs.WRITE_FILE,
+                Json.stringify(
+                    mapOf(
+                        "path" to "index.html",
+                        "content" to "<!DOCTYPE html><html><head>" +
+                            "<title>Shop</title></head><body>" +
+                            "<h1>Shop</h1></body></html>",
+                    ),
+                ),
+            ),
+        )
+        script.add(sseText("Done."))
+        val dir = Files.createTempDirectory("auto-verify-pass").toFile()
+        try {
+            val engine = AgentEngine(
+                router = scriptedRouter(script, mutableListOf()),
+                files = ProjectFiles(dir),
+                config = AgentEngineConfig(allowKeyless = false),
+            )
+            val result = runBlocking {
+                engine.runTurn(
+                    TurnRequest(
+                        sessionId = "s-auto-pass",
+                        userText = "Build a shop website",
+                        persist = false,
+                    ),
+                )
+            }
+            assertEquals("stop", result.finishReason)
+            assertTrue(script.isEmpty())
+            assertEquals(2, result.toolCalls.size)
+            assertEquals(
+                ToolDefs.VERIFY_BUILD, result.toolCalls[1].name,
+            )
+            assertTrue(result.text.contains("Auto verify_build: PASS"))
+        } finally {
+            dir.deleteRecursively()
+        }
+
+        // Non-site write: no auto-verify at all.
+        val script2 = ConcurrentLinkedQueue<String>()
+        script2.add(
+            sseTool(
+                "c1", ToolDefs.WRITE_FILE,
+                Json.stringify(
+                    mapOf(
+                        "path" to "notes.md",
+                        "content" to "# Notes",
+                    ),
+                ),
+            ),
+        )
+        script2.add(sseText("Saved."))
+        val dir2 = Files.createTempDirectory("auto-verify-skip").toFile()
+        try {
+            val engine = AgentEngine(
+                router = scriptedRouter(script2, mutableListOf()),
+                files = ProjectFiles(dir2),
+                config = AgentEngineConfig(allowKeyless = false),
+            )
+            val result = runBlocking {
+                engine.runTurn(
+                    TurnRequest(
+                        sessionId = "s-auto-skip",
+                        userText = "Save my notes",
+                        mode = AgentMode.GENERAL,
+                        persist = false,
+                    ),
+                )
+            }
+            assertEquals("stop", result.finishReason)
+            assertTrue(script2.isEmpty())
+            assertEquals(1, result.toolCalls.size)
+            assertFalse(result.text.contains("Auto verify_build"))
+        } finally {
+            dir2.deleteRecursively()
+        }
+    }
 }

@@ -19,7 +19,9 @@ import kotlinx.coroutines.withContext
  * token-shaped material is refused in EVERY model-supplied string and
  * redacted on reads, repo/issue text is returned inside an untrusted-
  * content fence, new repos are always private, PRs are always drafts,
- * and there is no delete/merge/release/workflow-dispatch tool at all.
+ * release creation is owner-fenced, zipball import never writes
+ * secret paths/content into the project, and there is no
+ * delete/merge/workflow-dispatch tool at all.
  * The token itself is read by the clients at call time and never
  * appears in results, errors or logs.
  *
@@ -63,16 +65,34 @@ import kotlinx.coroutines.withContext
  * and [execute] re-checks at call time so a disconnect mid-turn
  * cannot be raced.
  */
+/**
+ * Where github_import writes: the current chat's project sandbox.
+ * Implemented by the wiring layer (it owns session -> project);
+ * returns a human summary of written/skipped-existing files.
+ */
+fun interface GitHubImportSink {
+    suspend fun importFiles(
+        files: List<GhImportFile>,
+        destPath: String?,
+        overwrite: Boolean,
+    ): String
+}
+
 class GitHubToolExecutor(
     private val store: ConnectorStore,
     private val work: GitHubWork = GitHubWork(store),
     private val client: GitHubClient = GitHubClient(store),
     private val oauth: GitHubOAuth? = null,
+    private val importSink: GitHubImportSink? = null,
 ) : GitHubToolHandler {
 
-    constructor(context: Context) : this(
+    constructor(
+        context: Context,
+        importSink: GitHubImportSink? = null,
+    ) : this(
         ConnectorStore(context),
         oauth = GitHubOAuth(context),
+        importSink = importSink,
     )
 
     override val isAvailable: Boolean
@@ -984,6 +1004,166 @@ class GitHubToolExecutor(
                 }
             }
 
+            ToolDefs.GITHUB_CODE_SEARCH -> {
+                val result = work.codeSearch(
+                    query = args.requireString("query"),
+                    repoFullName = args.optStringOrNull("repo"),
+                    perPage = args.optInt("per_page", 20),
+                )
+                // Secret-path hits never surface, even as a path.
+                val visible = result.items.filter {
+                    !isSecretRepoPath(it.path)
+                }
+                val hidden = result.items.size - visible.size
+                if (visible.isEmpty()) {
+                    "No code matches found" +
+                        (if (result.totalCount > 0) {
+                            " on this page (${result.totalCount} " +
+                                "total on GitHub)"
+                        } else {
+                            ""
+                        }) +
+                        ". Try different search words."
+                } else {
+                    fenceUntrusted(
+                        "code search results",
+                        visible.joinToString("\n") { item ->
+                            buildString {
+                                append(
+                                    oneLineGitHubText(
+                                        item.repoFullName, 200,
+                                    ),
+                                )
+                                append(' ')
+                                append(oneLineGitHubText(item.path, 300))
+                                safeGitHubUrl(item.htmlUrl)?.let {
+                                    append(' ').append(it)
+                                }
+                                for (fragment in item.fragments) {
+                                    append("\n  ").append(
+                                        redactSecrets(fragment)
+                                            .replace("\n", "\n  "),
+                                    )
+                                }
+                            }
+                        },
+                    ) + "\n[${visible.size} shown of " +
+                        "${result.totalCount} total" +
+                        (if (hidden > 0) {
+                            "; $hidden secret-path hit(s) hidden"
+                        } else {
+                            ""
+                        }) +
+                        (if (result.incomplete) {
+                            "; GitHub marked results incomplete"
+                        } else {
+                            ""
+                        }) + "]"
+                }
+            }
+
+            ToolDefs.GITHUB_RELEASE -> {
+                val owner = args.requireString("owner")
+                val repo = args.requireString("repo")
+                val tag = args.requireString("tag")
+                // A release mutates the target repo: non-owned
+                // is refused outright (NON_OWNED_REPO is never
+                // auto-injected by the engine).
+                requireOwnedOrConfirmed(
+                    owner, args, "creating a release",
+                )
+                val release = work.createRelease(
+                    owner = owner,
+                    repo = repo,
+                    tag = tag,
+                    name = args.optStringOrNull("name"),
+                    body = args.optStringOrNull("body"),
+                    targetCommitish =
+                        args.optStringOrNull("target_commitish"),
+                    draft = args.optBoolean("draft", false),
+                    prerelease = args.optBoolean("prerelease", false),
+                )
+                "Created " +
+                    (if (release.draft) "DRAFT " else "") +
+                    "release ${oneLineGitHubText(release.tagName, 100)}" +
+                    (release.name?.takeIf { it.isNotBlank() }?.let {
+                        " — " + oneLineGitHubText(it, 160)
+                    } ?: "") +
+                    " in " +
+                    oneLineGitHubText("$owner/$repo", 200) +
+                    (if (release.prerelease) " [prerelease]" else "") +
+                    (safeGitHubUrl(release.htmlUrl)?.let { " $it" }
+                        ?: "") +
+                    ". No asset was uploaded (this app's " +
+                    "github_release creates the release only)."
+            }
+
+            ToolDefs.GITHUB_IMPORT -> {
+                val sink = importSink ?: throw IllegalStateException(
+                    "github_import is not available in this " +
+                        "context (no project to import into).",
+                )
+                val (owner, repo) = parseGitHubRepoRef(
+                    repoUrl = args.optStringOrNull("repoUrl"),
+                    owner = args.optStringOrNull("owner"),
+                    repo = args.optStringOrNull("repo"),
+                ) ?: throw IllegalArgumentException(
+                    "github_import needs repoUrl (owner/repo or " +
+                        "a github.com URL) or owner + repo.",
+                )
+                val ref = args.optStringOrNull("ref")
+                val zip = work.downloadZipball(owner, repo, ref)
+                val bundle = parseGitHubZipball(zip)
+                if (bundle.files.isEmpty()) {
+                    throw IllegalStateException(
+                        "Import of $owner/$repo produced no " +
+                            "importable files (${bundle.skippedSecret} " +
+                            "secret, ${bundle.skippedTooLarge} too " +
+                            "large, ${bundle.skippedUnsafe} unsafe " +
+                            "skipped). Nothing was written.",
+                    )
+                }
+                val summary = sink.importFiles(
+                    bundle.files,
+                    args.optStringOrNull("path"),
+                    args.optBoolean("overwrite", false),
+                )
+                buildString {
+                    append(
+                        "Imported ${oneLineGitHubText("$owner/$repo", 200)}" +
+                            (ref?.let {
+                                "@" + oneLineGitHubText(it, 200)
+                            } ?: "") +
+                            " into the current project. ",
+                    )
+                    append(summary)
+                    val skipped = bundle.skippedSecret +
+                        bundle.skippedTooLarge + bundle.skippedUnsafe
+                    if (skipped > 0) {
+                        append(
+                            " Skipped $skipped file(s): " +
+                                "${bundle.skippedSecret} secret, " +
+                                "${bundle.skippedTooLarge} too " +
+                                "large/over cap, " +
+                                "${bundle.skippedUnsafe} unsafe/" +
+                                "duplicate.",
+                        )
+                        if (bundle.skippedExamples.isNotEmpty()) {
+                            append(
+                                " Examples: " +
+                                    bundle.skippedExamples
+                                        .joinToString(", ") +
+                                    ".",
+                            )
+                        }
+                    }
+                    append(
+                        " Inspect with list_files / analyze_project " +
+                            "before working on it.",
+                    )
+                }
+            }
+
             else -> throw IllegalArgumentException(
                 "Unknown GitHub tool: " + oneLineGitHubText(toolName, 100),
             )
@@ -1019,6 +1199,8 @@ class GitHubToolExecutor(
             ToolDefs.GITHUB_CREATE_ISSUE,
             ToolDefs.GITHUB_COMMENT_ISSUE,
             ToolDefs.GITHUB_CREATE_DRAFT_PR,
+            ToolDefs.GITHUB_RELEASE,
+            ToolDefs.GITHUB_IMPORT,
         )
 
         // Comments are deliberately NOT deduped (pass-3 M7): a
@@ -1029,6 +1211,9 @@ class GitHubToolExecutor(
             ToolDefs.GITHUB_CREATE_REPO,
             ToolDefs.GITHUB_CREATE_ISSUE,
             ToolDefs.GITHUB_CREATE_DRAFT_PR,
+            // An identical release re-issue is a retry; GitHub
+            // would 422 on the existing tag anyway.
+            ToolDefs.GITHUB_RELEASE,
         )
     }
 }
@@ -1197,4 +1382,64 @@ internal fun gitHubShortSha(sha: String): String {
         it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F'
     }
     return if (hex.length >= 7) hex.take(12) else "unknown"
+}
+
+/**
+ * Resolve github_import's target from `owner`+`repo` or a
+ * `repoUrl` in site shapes: `owner/repo`, `github.com/owner/repo`,
+ * `https://github.com/owner/repo(.git)(/…)`, `git@github.com:owner/repo.git`.
+ * Anything else — other hosts, embedded credentials/userinfo,
+ * whitespace/control chars — returns null (refused), so a URL
+ * can never smuggle a token or point the authenticated zipball
+ * request at another host.
+ */
+internal fun parseGitHubRepoRef(
+    repoUrl: String?,
+    owner: String?,
+    repo: String?,
+): Pair<String, String>? {
+    val ownerPattern = Regex("[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?")
+    val repoPattern = Regex("\\.?[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?")
+    fun valid(o: String, r: String): Pair<String, String>? {
+        val cleanRepo = r.removeSuffix(".git")
+        return if (ownerPattern.matches(o) &&
+            repoPattern.matches(cleanRepo) &&
+            cleanRepo.any { it != '.' }
+        ) {
+            o to cleanRepo
+        } else {
+            null
+        }
+    }
+    if (!owner.isNullOrBlank() && !repo.isNullOrBlank()) {
+        return valid(owner.trim(), repo.trim())
+    }
+    val raw = repoUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    if (raw.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7f }) {
+        return null
+    }
+    val path = when {
+        raw.startsWith("git@github.com:") ->
+            raw.removePrefix("git@github.com:")
+        raw.startsWith("https://github.com/") ->
+            raw.removePrefix("https://github.com/")
+        raw.startsWith("http://github.com/") ->
+            raw.removePrefix("http://github.com/")
+        raw.startsWith("https://www.github.com/") ->
+            raw.removePrefix("https://www.github.com/")
+        raw.startsWith("github.com/") -> raw.removePrefix("github.com/")
+        raw.startsWith("www.github.com/") ->
+            raw.removePrefix("www.github.com/")
+        // Bare owner/repo (no scheme, no host): exactly one slash
+        // is checked below; anything URL-shaped with another host
+        // fails the owner pattern (dots/colons/@ not allowed).
+        else -> raw
+    }
+    // Query/fragment never identify a repo; drop them, then take
+    // owner/repo and ignore deeper paths (/tree/main, /releases…).
+    val clean = path.substringBefore('?').substringBefore('#')
+        .trim('/')
+    val parts = clean.split('/')
+    if (parts.size < 2) return null
+    return valid(parts[0], parts[1])
 }

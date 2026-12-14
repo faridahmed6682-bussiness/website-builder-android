@@ -1391,6 +1391,12 @@ class AgentEngine(
             // so the model must stop and report honestly instead
             // of rewriting forever.
             var failingVerifyRounds = 0
+            // Slice B auto-verify: site writes since the last
+            // verify_build/run_check that actually ran. When the
+            // model tries to finish with this set, the engine
+            // runs BuildVerify itself (see the no-tool-calls
+            // branch) instead of trusting an unverified "done".
+            var writesSinceVerify = false
             // Whole-round retries spent this turn (stream-end /
             // all-candidates recovery below). At most ONE fresh
             // walk per failed round — parks from the failed walk
@@ -1851,6 +1857,167 @@ class AgentEngine(
                 }
 
                 if (result.toolCalls.isEmpty()) {
+                    // Slice B auto-verify on finish: site writes
+                    // since the last verify must not finish on the
+                    // model's word alone. Run the same
+                    // deterministic BuildVerify check verify_build
+                    // dispatches (captured preview console errors
+                    // included), record it as a visible tool call,
+                    // and share the existing repair-round budget:
+                    // PASS finishes with the result stated; FAIL
+                    // feeds the findings back for a repair round
+                    // while budget/rounds/time remain, else the
+                    // turn finishes with the FAIL reported
+                    // honestly — never as a clean "done".
+                    if (!casualDirect && shouldAutoVerify(
+                            request.mode, writesSinceVerify,
+                        )
+                    ) {
+                        writesSinceVerify = false
+                        val verifyRound = failingVerifyRounds + 1
+                        val startedAtMs = System.currentTimeMillis()
+                        val running = ToolCall(
+                            id = "call-auto-verify-" +
+                                UUID.randomUUID().toString(),
+                            name = ToolDefs.VERIFY_BUILD,
+                            argumentsJson = Json.stringify(
+                                mapOf("round" to verifyRound),
+                            ),
+                            status = ToolCallStatus.RUNNING,
+                            summary = "Auto verify_build " +
+                                "(writes since last check)",
+                            startedAtMs = startedAtMs,
+                        )
+                        emit(
+                            AgentEvent(
+                                AgentEvent.Type.TOOL_STARTED,
+                                sessionId = request.sessionId,
+                                turnId = turnId,
+                                text = running.summary,
+                                toolCall = running,
+                            ),
+                        )
+                        val report = withContext(Dispatchers.IO) {
+                            val console = runCatching {
+                                previewConsoleEntries(files.root)
+                            }.getOrDefault(emptyList())
+                            BuildVerify.verifyProject(files, console)
+                        }
+                        val resultText = BuildVerify.toolResult(
+                            report,
+                            round = verifyRound,
+                            toolName = ToolDefs.VERIFY_BUILD,
+                        )
+                        val finished = running.copy(
+                            status = ToolCallStatus.SUCCEEDED,
+                            resultJson = Json.stringify(
+                                mapOf(
+                                    "result" to truncateToolResult(
+                                        AgentToolPolicy
+                                            .redactSecrets(resultText),
+                                        MAX_STORED_RESULT_CHARS,
+                                    ),
+                                ),
+                            ),
+                            summary = "Auto " +
+                                report.summary(ToolDefs.VERIFY_BUILD),
+                            finishedAtMs =
+                                System.currentTimeMillis(),
+                        )
+                        executed.add(finished)
+                        executedCallCount++
+                        emit(
+                            AgentEvent(
+                                AgentEvent.Type.TOOL_FINISHED,
+                                sessionId = request.sessionId,
+                                turnId = turnId,
+                                text = finished.summary,
+                                toolCall = finished,
+                            ),
+                        )
+                        if (report.ok) {
+                            failingVerifyRounds = 0
+                            val note = "\n\n[Auto " +
+                                report.summary(
+                                    ToolDefs.VERIFY_BUILD,
+                                ) +
+                                " — static check, not a bundler " +
+                                "build.]"
+                            appendVisible(note)
+                            emit(
+                                AgentEvent.textDelta(
+                                    request.sessionId, turnId, note,
+                                ),
+                            )
+                        } else {
+                            failingVerifyRounds++
+                            val canRepair =
+                                failingVerifyRounds <
+                                    BuildVerify.MAX_REPAIR_ROUNDS &&
+                                    round < config.maxRounds &&
+                                    !deadlineExceeded()
+                            if (canRepair) {
+                                if (result.content.isNotBlank()) {
+                                    wire.add(
+                                        WireMessage.assistant(
+                                            AgentToolPolicy
+                                                .redactSecrets(
+                                                    result.content
+                                                        .takeLast(
+                                                            MAX_ASSISTANT_ECHO_CHARS,
+                                                        ),
+                                                ),
+                                        ),
+                                    )
+                                }
+                                wire.add(
+                                    WireMessage.user(
+                                        "[System note: you tried to " +
+                                            "finish with site writes " +
+                                            "that had not been " +
+                                            "verified, so the app ran " +
+                                            "verify_build itself. It " +
+                                            "FAILED — fix ONLY the " +
+                                            "listed errors, then " +
+                                            "finish; do not claim " +
+                                            "done while errors " +
+                                            "remain.]\n" +
+                                            truncateToolResult(
+                                                AgentToolPolicy
+                                                    .redactSecrets(
+                                                        resultText,
+                                                    ),
+                                                config
+                                                    .maxToolResultChars,
+                                            ),
+                                    ),
+                                )
+                                emit(
+                                    AgentEvent.status(
+                                        request.sessionId, turnId,
+                                        "Auto verify_build failed " +
+                                            "— repairing…",
+                                    ),
+                                )
+                                continue
+                            }
+                            val note = "\n\n[Auto " +
+                                report.summary(
+                                    ToolDefs.VERIFY_BUILD,
+                                ) +
+                                " — errors remain and no " +
+                                "repair round is left this turn, " +
+                                "so this is NOT verified done. " +
+                                "Send another message to " +
+                                "continue fixing.]"
+                            appendVisible(note)
+                            emit(
+                                AgentEvent.textDelta(
+                                    request.sessionId, turnId, note,
+                                ),
+                            )
+                        }
+                    }
                     if (routed.toolsDropped && tools.isNotEmpty()) {
                         // Bare retry without tools (net M7): this
                         // text is NOT a tool round's final answer —
@@ -2237,6 +2404,9 @@ class AgentEngine(
                             record.toolCall.status ==
                             ToolCallStatus.SUCCEEDED
                         ) {
+                            // A verify that ran covers every write
+                            // before it, PASS or FAIL (Slice B).
+                            writesSinceVerify = false
                             when {
                                 record.resultText.startsWith(
                                     "${call.name}: PASS",
@@ -2245,6 +2415,14 @@ class AgentEngine(
                                     "${call.name}: FAIL",
                                 ) -> failingVerifyRounds++
                             }
+                        } else if (
+                            record.toolCall.status ==
+                            ToolCallStatus.SUCCEEDED &&
+                            isSiteMutation(
+                                call.name, call.argumentsJson,
+                            )
+                        ) {
+                            writesSinceVerify = true
                         }
                         if (consecutiveToolFailures >= 3 &&
                             !escalationNoted
@@ -2773,6 +2951,13 @@ class AgentEngine(
         /** Engine-counted repair round for verify tools (1-3). */
         verifyRound: Int = 1,
     ): ToolOutcome {
+        // Site-name aliases (ExtraBuildTools.ALIASES) canonicalise
+        // BEFORE the allowlist gate below: the advertised set only
+        // carries canonical names, so checking the raw alias first
+        // made every aliased call dead ("not available in this
+        // mode") even though dispatch implements it.
+        @Suppress("NAME_SHADOWING")
+        val call = call.copy(name = ExtraBuildTools.canonical(call.name))
         val callId = call.id.ifBlank { "call-" + UUID.randomUUID().toString() }
         val startedAt = System.currentTimeMillis()
         // Stored record keeps the ORIGINAL name (L2): the wire
@@ -2816,10 +3001,18 @@ class AgentEngine(
         fun remainingTurnMs(): Long = config.maxTurnDurationMs -
             (System.currentTimeMillis() - turnStartedAtMs)
         val rawResultText: String = try {
-            val args = Json.parseOrNull(call.argumentsJson)?.asObject()
+            val parsedArgs = Json.parseOrNull(call.argumentsJson)
+                ?.asObject()
                 ?: throw ProjectFileException(
                     "Tool arguments were not a JSON object.",
                 )
+            // Site-spelled argument keys (SourcePath, SkillName…)
+            // rename to the advertised keys before validation and
+            // every gate that reads them.
+            val args = SkillTools.normalizeArgs(
+                call.name,
+                ExtraBuildTools.normalizeArgs(call.name, parsedArgs),
+            )
             if (args.entries.containsKey(MALFORMED_ARGS_KEY)) {
                 throw ProjectFileException(
                     "Tool arguments were not valid JSON; re-issue the " +
@@ -3301,6 +3494,8 @@ class AgentEngine(
         in ToolDefs.VERSION_TOOLS -> 30_000L
         in ToolDefs.VERIFY_TOOLS -> 30_000L
         in ToolDefs.BROWSER_TOOLS -> 90_000L
+        // Zipball download + extraction of a whole repo.
+        ToolDefs.GITHUB_IMPORT -> 180_000L
         in ToolDefs.GITHUB_TOOLS -> 120_000L
         in ToolDefs.GOOGLE_TOOLS -> 90_000L
         ToolDefs.DELEGATE_SLICES -> 20L * 60L * 1_000L
@@ -3990,7 +4185,8 @@ class AgentEngine(
         is JsonValue.Str -> JsonValue.Str(
             when {
                 key in PAYLOAD_ARG_KEYS -> "***"
-                key == "url" -> stripUrlSecrets(value.value)
+                key == "url" || key == "repoUrl" ->
+                    stripUrlSecrets(value.value)
                 else -> AgentToolPolicy.redactSecrets(value.value)
             },
         )
@@ -4246,7 +4442,13 @@ class AgentEngine(
                         // and replays private results in modes
                         // that no longer offer that tool. Fold it
                         // to a text note without its result.
-                        if (call.name !in allowedToolNames) {
+                        // Stored records keep the original (possibly
+                        // site-alias) name; echo the canonical one
+                        // or an aliased call's result is dropped
+                        // from history as "not advertised".
+                        val echoName =
+                            ExtraBuildTools.canonical(call.name)
+                        if (echoName !in allowedToolNames) {
                             omittedNames.add(
                                 call.name.take(MAX_STORED_NAME_CHARS),
                             )
@@ -4265,10 +4467,10 @@ class AgentEngine(
                         val rawArgs = call.argumentsJson.takeIf {
                             Json.parseOrNull(it)?.asObject() != null
                         } ?: "{}"
-                        val args = redactArgumentsForStorage(call.name, rawArgs)
+                        val args = redactArgumentsForStorage(echoName, rawArgs)
                         paired.add(
                             WireToolCall(
-                                id, call.name, args,
+                                id, echoName, args,
                                 extraContentJson = call.extraContentJson
                                     ?.takeIf { it.length <= 16_384 },
                             ) to resultText,
@@ -4379,8 +4581,15 @@ class AgentEngine(
         // request on either, which would turn one bad call into a
         // dead turn. Execution still answers under the same id with
         // an error result, preserving pairing (audit H5/M8).
-        val name = if (call.name in allowedToolNames) {
-            call.name
+        // Canonicalise site aliases BEFORE the allowlist check:
+        // `move`/`multi_replace_file_content`/
+        // `generate_image_pollinations` dispatch to the canonical
+        // tool when (and only when) that tool is advertised this
+        // turn; otherwise they sanitise to unknown_tool exactly
+        // like any other unadvertised name.
+        val canonicalName = ExtraBuildTools.canonical(call.name)
+        val name = if (canonicalName in allowedToolNames) {
+            canonicalName
         } else {
             ToolDefs.UNKNOWN_TOOL
         }
@@ -4396,7 +4605,7 @@ class AgentEngine(
             id, name, args,
             // Signature belongs to the real call; a sanitised
             // unknown_tool echo must not carry it.
-            extraContentJson = if (name == call.name) {
+            extraContentJson = if (name != ToolDefs.UNKNOWN_TOOL) {
                 call.extraContentJson?.takeIf { it.length <= 16_384 }
             } else {
                 null
@@ -4830,11 +5039,13 @@ class AgentEngine(
 
         /**
          * Mode actually run for one prompt: a build/code ask in
-         * GENERAL upgrades to CODER. GENERAL's toolset is read-only
-         * for files, so "build a shop website" there could never
-         * write a file — the model could only refuse or pretend.
-         * IMAGE/SEARCH keep their explicit capability contract;
-         * casual/general prompts stay GENERAL.
+         * GENERAL upgrades to CODER for coding-tier routing,
+         * scaffold seeding and the plan-first gate. GENERAL
+         * itself now has the full agent toolset (Slice B), so
+         * non-build work there (writes, delegate, GitHub) runs
+         * as GENERAL on the chat/free lanes. IMAGE/SEARCH keep
+         * their explicit capability contract; casual/general
+         * prompts stay GENERAL.
          */
         fun effectiveMode(mode: AgentMode, userText: String): AgentMode =
             if (mode == AgentMode.GENERAL &&
@@ -4955,6 +5166,83 @@ class AgentEngine(
                 "- When a fix works, state the error and the fix in " +
                 "your summary so it is on record for later turns."
 
+        /**
+         * Backend ask-once / Firebase-default (Slice B, site
+         * parity): front-end only until the user asks for a
+         * backend; when a request implies one, ask exactly once,
+         * then Firebase is the default stack. Heading kept so
+         * composeSystemPrompt dedupes against a base prompt that
+         * already carries this section.
+         */
+        const val BACKEND_SECTION: String =
+            "Backend (ask once, Firebase default):\n" +
+                "- Front-end only by default: do not add backend, " +
+                "auth, database or server code unless the user " +
+                "explicitly asks for a backend / saved data / " +
+                "login in this chat.\n" +
+                "- If the request implies a backend the user has " +
+                "not asked for (accounts, orders or data saved " +
+                "across devices, an admin panel over real data), " +
+                "ask ONCE with ask_question (Firebase backend vs " +
+                "front-end only with local/demo data), then follow " +
+                "the answer for the rest of the chat — never ask " +
+                "again and never stall the build on it. If you " +
+                "cannot ask, build the front-end with clearly " +
+                "labelled local/demo data and say a backend can " +
+                "be added later.\n" +
+                "- When a backend is wanted and no stack is named, " +
+                "Firebase is the default (Auth + Firestore, " +
+                "Storage for files); no custom server unless " +
+                "explicitly asked. Use placeholders for the user's " +
+                "own Firebase config, deny-by-default security " +
+                "rules scoped per user, and never invent " +
+                "credentials or ask the user to paste secret keys " +
+                "in chat.\n" +
+                "- Never fake a backend: localStorage/demo data is " +
+                "labelled demo, never claimed as saved to a server."
+
+        /** Similar-site rule (Slice B, site parity). */
+        const val SIMILAR_SITE_SECTION: String =
+            "Similar-site rule:\n" +
+                "- \"Like X / similar to / clone of\" means match " +
+                "the purpose, layout structure, sections, flow " +
+                "and features with your own original " +
+                "implementation.\n" +
+                "- If the reference is the user's own project, " +
+                "repo or files, read/analyze it first and mirror " +
+                "its structure and flow same-to-same where asked. " +
+                "An external site is inspected only when the user " +
+                "explicitly told you to browse it this turn; " +
+                "otherwise build from their description.\n" +
+                "- Never copy another brand's logo, images, " +
+                "copyrighted text, credentials or private data; " +
+                "use original or generated placeholders and a " +
+                "different brand name unless it is the user's own.\n" +
+                "- In the summary, say what you matched and what " +
+                "intentionally differs."
+
+        /** Bug-fix flow (Slice B, site parity). */
+        const val BUG_FIX_SECTION: String =
+            "Bug-fix flow:\n" +
+                "- Locate before editing: read the exact error, " +
+                "search/read the relevant files (analyze_project " +
+                "on an existing project) and identify the root " +
+                "cause first. Do not rewrite whole files for a " +
+                "small bug.\n" +
+                "- Apply the smallest fix that addresses the root " +
+                "cause, preserve the existing design, features " +
+                "and data, and check similar code paths for the " +
+                "same bug.\n" +
+                "- After the fix, verify (verify_build for site " +
+                "files), fix only the listed errors within the " +
+                "repair cap, and re-read the changed lines. If " +
+                "you cannot reproduce or verify, say so honestly " +
+                "and ask for the exact error/screenshot only when " +
+                "genuinely blocked.\n" +
+                "- Summarise cause, fix and verification result. " +
+                "Never claim \"fixed\" while verification still " +
+                "fails or did not run."
+
         /** Plan-first note, build turns only (gate enforces it). */
         const val PLAN_FIRST_SECTION: String =
             "Plan-first (this is a build turn):\n" +
@@ -4993,6 +5281,82 @@ class AgentEngine(
             ExtraBuildTools.DELETE_DIR,
             ExtraBuildTools.GENERATE_IMAGE,
         )
+
+        /**
+         * Tools whose success can change site files and therefore
+         * arms the finish-time auto-verify (Slice B). Deliberately
+         * narrower than [PLAN_GATED_WRITE_TOOLS]: generate_image
+         * only adds an asset, and a note/README write is not a
+         * site build — neither should trigger a scaffold check.
+         * delegate_slices always counts (coder slices write site
+         * files); the file tools count only for site-shaped paths
+         * ([isSiteMutation]).
+         */
+        val SITE_MUTATION_TOOLS: Set<String> = setOf(
+            ToolDefs.WRITE_FILE, ToolDefs.EDIT_FILE,
+            ToolDefs.DELETE_FILE, ToolDefs.DELEGATE_SLICES,
+            ExtraBuildTools.MULTI_REPLACE,
+            ExtraBuildTools.MOVE_FILE,
+            ExtraBuildTools.DELETE_DIR,
+        )
+
+        private val SITE_FILE_EXTENSIONS: Set<String> = setOf(
+            "html", "htm", "css", "scss", "sass", "ts", "tsx",
+            "js", "jsx", "mjs", "cjs", "json", "svg",
+        )
+
+        /**
+         * True when a succeeded [name] call mutated site files:
+         * any delegate_slices, or a file mutation whose target
+         * (path / source / destination, either spelling) is a
+         * site file or lives under src/ or public/. Pure; an
+         * unparseable argument blob counts as a mutation for
+         * delegate only (fail-safe: never invent a verify for a
+         * call we cannot read).
+         */
+        fun isSiteMutation(
+            name: String,
+            argumentsJson: String,
+        ): Boolean {
+            if (name == ToolDefs.DELEGATE_SLICES) return true
+            if (name !in SITE_MUTATION_TOOLS) return false
+            val args = Json.parseOrNull(argumentsJson)
+                ?.asObject() ?: return false
+            val paths = listOf(
+                "path", "TargetFile", "source_path", "SourcePath",
+                "destination_path", "DestinationPath",
+            ).map { args.optString(it) }.filter { it.isNotBlank() }
+            if (paths.isEmpty()) {
+                // delete_dir with no readable path: assume the
+                // project tree changed rather than skip the check.
+                return name == ExtraBuildTools.DELETE_DIR
+            }
+            return paths.any { raw ->
+                val path = raw.trim().replace('\\', '/')
+                    .removePrefix("./").lowercase()
+                val ext = path.substringAfterLast('.', "")
+                ext in SITE_FILE_EXTENSIONS ||
+                    path.startsWith("src/") ||
+                    path.startsWith("public/") ||
+                    path == "src" || path == "public"
+            }
+        }
+
+        /**
+         * Finish-time auto-verify gate (Slice B): run the
+         * deterministic BuildVerify check when the model tries
+         * to finish with site writes since the last verify, in a
+         * mode that advertises verify_build. The repair-round
+         * cap is the existing shared budget
+         * ([BuildVerify.MAX_REPAIR_ROUNDS] failing rounds); at
+         * the cap the turn finishes with the FAIL reported
+         * honestly instead of looping.
+         */
+        fun shouldAutoVerify(
+            mode: AgentMode,
+            writesSinceVerify: Boolean,
+        ): Boolean = writesSinceVerify &&
+            (mode == AgentMode.CODER || mode == AgentMode.GENERAL)
 
         /** Fail-safe cap: after this many refusals writes proceed. */
         const val MAX_PLAN_FIRST_BLOCKS: Int = 2
@@ -5126,6 +5490,17 @@ class AgentEngine(
             if (!base.contains("Lessons:")) {
                 sections.add(LESSONS_SECTION)
             }
+            // Slice B flow sections, deduped by heading like
+            // verify/lessons above.
+            if (!base.contains("Backend (ask once")) {
+                sections.add(BACKEND_SECTION)
+            }
+            if (!base.contains("Similar-site rule:")) {
+                sections.add(SIMILAR_SITE_SECTION)
+            }
+            if (!base.contains("Bug-fix flow:")) {
+                sections.add(BUG_FIX_SECTION)
+            }
             if (buildTurn) sections.add(PLAN_FIRST_SECTION)
             return sections.joinToString("\n\n")
         }
@@ -5202,7 +5577,10 @@ class AgentEngine(
             - Finish with a short summary of what changed and what the
               user should check next.
         """.trimIndent() + "\n\n" + VERIFY_THEN_FIX_SECTION +
-            "\n\n" + LESSONS_SECTION
+            "\n\n" + LESSONS_SECTION +
+            "\n\n" + BACKEND_SECTION +
+            "\n\n" + SIMILAR_SITE_SECTION +
+            "\n\n" + BUG_FIX_SECTION
     }
 }
 
@@ -5465,6 +5843,12 @@ object AgentToolPolicy {
                 ToolDefs.GITHUB_CREATE_ISSUE,
                 ToolDefs.GITHUB_COMMENT_ISSUE,
                 ToolDefs.GITHUB_CREATE_DRAFT_PR,
+                // Release creation mutates the target repo, so it
+                // is non-owned-fenced like the other writes.
+                // github_import is NOT: it only reads the source
+                // repo (any owner, like github_read_file) and
+                // writes into the local project.
+                ToolDefs.GITHUB_RELEASE,
             ) && args.optString("owner").isNotBlank()
         ) {
             flags.add(GitHubConfirmationFlags.NON_OWNED_REPO)
@@ -5615,11 +5999,12 @@ object AgentToolPolicy {
     private val IDENTIFYING_ONLY_TOOLS = setOf(
         ToolDefs.GITHUB_CREATE_ISSUE, ToolDefs.GITHUB_CREATE_DRAFT_PR,
         ToolDefs.GITHUB_COMMENT_ISSUE, ToolDefs.GITHUB_CREATE_REPO,
-        ToolDefs.GITHUB_CREATE_BRANCH,
+        ToolDefs.GITHUB_CREATE_BRANCH, ToolDefs.GITHUB_RELEASE,
     )
     private val IDENTIFYING_FIELDS = setOf(
         "owner", "repo", "path", "branch", "head", "base", "title",
-        "name", "new_branch", "from_branch", "issue_number",
+        "name", "new_branch", "from_branch", "issue_number", "tag",
+        "target_commitish", "draft", "prerelease",
     )
 
     private fun normalizeTitle(title: String): String =
@@ -5699,10 +6084,12 @@ object AgentToolPolicy {
         // Extra build / memory / version tools.
         "source_path", "destination_path", "prompt", "aspect_ratio",
         "category", "context", "detail", "label", "id", "direction",
+        "key", "tag", "target_commitish", "repoUrl",
     )
     private val BOOLEAN_FIELDS = setOf(
         "recursive", "is_regex", "replace_all", "submit",
         "overwrite", "force", "pinned", "include_lessons",
+        "draft", "prerelease",
     )
     private val INT_BOUNDS: Map<String, IntRange> = mapOf(
         "round" to 1..BuildVerify.MAX_REPAIR_ROUNDS,
@@ -5738,19 +6125,27 @@ object AgentToolPolicy {
         "prompt" to ExtraBuildTools.MAX_IMAGE_PROMPT_CHARS,
         "aspect_ratio" to 8, "category" to 60, "context" to 500,
         "detail" to 1_000, "label" to ProjectVersions.MAX_LABEL_CHARS,
-        "id" to 64,
+        "id" to 64, "key" to 32, "tag" to 255,
+        "target_commitish" to 255, "repoUrl" to 512,
     )
     /** Identifying fields that must never carry control chars. */
     private val NO_CONTROL_FIELDS = setOf(
         "path", "owner", "repo", "name", "branch", "new_branch",
         "from_branch", "head", "base", "ref", "url", "state",
         "status", "message_id", "source_path", "destination_path",
-        "aspect_ratio", "id",
+        "aspect_ratio", "id", "key", "tag", "target_commitish",
     )
     private const val MAX_PAYLOAD_CHARS = 2_000_000
     /** GitHub handler caps, mirrored so validation fails early (M10). */
     private const val MAX_GITHUB_CONTENT_CHARS = 512_000
     private const val MAX_GITHUB_BODY_CHARS = 65_536
+
+    /** Keys browse_press_key accepts (schema enum, same set). */
+    val BROWSER_PRESS_KEYS: Set<String> = linkedSetOf(
+        "Enter", "Escape", "Tab", "Backspace", "Delete", "Space",
+        "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home",
+        "End", "PageUp", "PageDown",
+    )
 
     /** Per-tool max_results bounds, matching advertised schemas (M5). */
     private val MAX_RESULTS_BOUNDS: Map<String, IntRange> = mapOf(
@@ -5793,6 +6188,11 @@ object AgentToolPolicy {
             listOf("owner", "repo", "title", "head"),
         ToolDefs.GITHUB_ACTIONS_RUNS to listOf("owner", "repo"),
         ToolDefs.GITHUB_LIST_RELEASES to listOf("owner", "repo"),
+        ToolDefs.BROWSE_PRESS_KEY to listOf("key"),
+        ToolDefs.BROWSE_FIND to listOf("text"),
+        ToolDefs.BROWSE_HOVER to listOf("ref"),
+        ToolDefs.GITHUB_CODE_SEARCH to listOf("query"),
+        ToolDefs.GITHUB_RELEASE to listOf("owner", "repo", "tag"),
         ToolDefs.GMAIL_READ_MESSAGE to listOf("message_id"),
         ToolDefs.DELEGATE_SLICES to listOf("goal", "slices"),
         ToolDefs.ASK_QUESTION to listOf("question"),
@@ -5830,11 +6230,13 @@ object AgentToolPolicy {
      * `recursive:"true"` must not quietly become false on a delete).
      * Returns the error message, or null when valid.
      */
-    fun validateArguments(name: String, args: JsonValue.Obj): String? {
+    fun validateArguments(rawName: String, args: JsonValue.Obj): String? {
+        // Site aliases validate as their canonical tool.
+        val name = ExtraBuildTools.canonical(rawName)
         // Unknown names are invalid here too (pass-4 L2), not
         // silently valid if dispatch order ever changes.
         val allowed = ToolDefs.ARG_KEYS[name]
-            ?: return "Unknown tool: $name."
+            ?: return "Unknown tool: $rawName."
         for (key in args.entries.keys) {
             if (key !in allowed) {
                 return "Unknown argument '$key' for $name. " +
@@ -5920,6 +6322,34 @@ object AgentToolPolicy {
                 ) {
                     return "Argument direction for $name must be " +
                         "\"down\" or \"up\"."
+                }
+            }
+            ToolDefs.BROWSE_PRESS_KEY -> {
+                val key = args["key"]?.asStringOrNull()
+                if (key == null || key !in BROWSER_PRESS_KEYS) {
+                    return "Argument key for $name must be one of: " +
+                        BROWSER_PRESS_KEYS.joinToString(", ") + "."
+                }
+            }
+            ToolDefs.GITHUB_CODE_SEARCH -> {
+                val perPage = args["per_page"]?.asIntOrNull()
+                if (args.entries.containsKey("per_page") &&
+                    (perPage == null || perPage !in 1..50)
+                ) {
+                    return "Argument per_page for $name must be " +
+                        "between 1 and 50."
+                }
+            }
+            ToolDefs.GITHUB_IMPORT -> {
+                // repoUrl OR owner+repo: one of the two shapes.
+                val hasUrl = args.optString("repoUrl").isNotBlank()
+                val hasOwnerRepo =
+                    args.optString("owner").isNotBlank() &&
+                        args.optString("repo").isNotBlank()
+                if (!hasUrl && !hasOwnerRepo) {
+                    return "github_import needs repoUrl " +
+                        "(owner/repo or a github.com URL) or " +
+                        "owner + repo."
                 }
             }
             ToolDefs.SEARCH_FILES -> {

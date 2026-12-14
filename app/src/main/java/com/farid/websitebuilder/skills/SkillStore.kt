@@ -349,6 +349,43 @@ class SkillStore(
  */
 object SkillTools {
 
+    /**
+     * Rename site/alternate argument spellings to the advertised
+     * keys BEFORE the engine's strict argument validation (which
+     * only knows `name`/`query`): a `SkillName` call otherwise
+     * died as "unknown argument" before dispatch could accept it.
+     * The advertised key wins when both are present.
+     */
+    fun normalizeArgs(
+        toolName: String,
+        args: JsonValue.Obj,
+    ): JsonValue.Obj {
+        val aliases = when (toolName) {
+            ToolDefs.READ_SKILL -> mapOf(
+                "SkillName" to "name", "skillName" to "name",
+                "skill" to "name", "skill_name" to "name",
+                "id" to "name", "path" to "name",
+            )
+            ToolDefs.LIST_SKILLS -> mapOf(
+                "q" to "query", "search" to "query",
+                "keyword" to "query",
+            )
+            else -> return args
+        }
+        if (args.entries.keys.none { it in aliases }) return args
+        val out = LinkedHashMap<String, JsonValue>()
+        // Advertised keys first so they win over an alias that
+        // appears earlier in the model's object.
+        for ((key, value) in args.entries) {
+            if (key !in aliases) out[key] = value
+        }
+        for ((key, value) in args.entries) {
+            val canonicalKey = aliases[key] ?: continue
+            if (canonicalKey !in out) out[canonicalKey] = value
+        }
+        return JsonValue.Obj(out)
+    }
+
     fun execute(
         store: SkillStore,
         toolName: String,
@@ -357,11 +394,23 @@ object SkillTools {
         ToolDefs.LIST_SKILLS -> store.listText(
             firstString(args, "query", "q", "search", "keyword"),
         )
-        ToolDefs.READ_SKILL -> store.readText(
-            firstString(
-                args, "name", "skill", "skill_name", "id", "path",
-            ),
-        )
+        ToolDefs.READ_SKILL -> {
+            // Site spelling is `SkillName`; site-habituated models
+            // also call read_skill("list") to enumerate the catalog
+            // instead of list_skills — answer with the listing
+            // rather than "unknown skill 'list'".
+            val requested = firstString(
+                args, "name", "SkillName", "skillName", "skill",
+                "skill_name", "id", "path",
+            )
+            if (requested.trim().lowercase() in
+                setOf("list", "list_skills", "all")
+            ) {
+                store.listText()
+            } else {
+                store.readText(requested)
+            }
+        }
         else -> throw IllegalArgumentException(
             "Unknown skill tool: $toolName",
         )
@@ -370,7 +419,8 @@ object SkillTools {
     /**
      * First non-blank string among [keys]. The advertised schema
      * is `name`/`query`, but subagent slices and site-habituated
-     * models also send `skill`/`id`/`path` / `q`/`search`; those
+     * models also send `SkillName`/`skill`/`id`/`path` /
+     * `q`/`search`; those
      * calls reached dispatch and then failed as a blank name.
      * A one-element array (`{"name":["testing"]}`) unwraps too.
      */

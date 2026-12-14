@@ -801,11 +801,12 @@ internal suspend fun gitHubApiRequest(
     method: String,
     path: String,
     body: Any? = null,
+    accept: String = "application/vnd.github+json",
 ): GitHubHttpResult {
     var attempt = 0
     while (true) {
         try {
-            return gitHubApiRequestOnce(http, baseUrl, token, method, path, body)
+            return gitHubApiRequestOnce(http, baseUrl, token, method, path, body, accept)
         } catch (e: GitHubException) {
             val waitSec = e.retryAfterSec ?: e.rateLimitResetEpochSec?.let {
                 it - System.currentTimeMillis() / 1_000L
@@ -830,6 +831,7 @@ private suspend fun gitHubApiRequestOnce(
     method: String,
     path: String,
     body: Any?,
+    accept: String,
 ): GitHubHttpResult = withContext(Dispatchers.IO) {
     // Pass-4 M4: a malformed stored token must never reach the
     // Authorization header — OkHttp's validation exception embeds
@@ -844,7 +846,7 @@ private suspend fun gitHubApiRequestOnce(
     val builder = Request.Builder()
         .url(baseUrl + path)
         .header("Authorization", "Bearer $token")
-        .header("Accept", "application/vnd.github+json")
+        .header("Accept", accept)
         .header("X-GitHub-Api-Version", "2022-11-28")
         .header("User-Agent", Http.USER_AGENT)
     if (body != null) {
@@ -929,6 +931,97 @@ private suspend fun gitHubApiRequestOnce(
                 redactSecrets(e.message ?: e.javaClass.simpleName).take(200),
         )
     }
+    }
+}
+
+
+/**
+ * Binary GET (repo zipball) with a hard byte cap. GitHub answers
+ * the zipball endpoint with a redirect to codeload.github.com;
+ * OkHttp follows it and strips the Authorization header when the
+ * host changes, so the credential only ever reaches api.github.com.
+ * Errors map like [gitHubApiRequest] (detail redacted/capped).
+ */
+internal suspend fun gitHubApiDownloadBytes(
+    http: OkHttpClient,
+    baseUrl: String,
+    credential: String,
+    path: String,
+    maxBytes: Int,
+): ByteArray = withContext(Dispatchers.IO) {
+    if (!isValidGitHubHeaderToken(credential)) {
+        throw GitHubException(
+            401,
+            "Stored GitHub credential is malformed. Tell the user " +
+                "to reconnect GitHub from the menu \u2192 Connectors.",
+        )
+    }
+    val request = Request.Builder()
+        .url(baseUrl + path)
+        .header("Authorization", "Bearer $credential")
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("User-Agent", Http.USER_AGENT)
+        .get()
+        .build()
+    val call = http.newCall(request)
+    withCallCancellation({ call.cancel() }) {
+        try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) {
+                    val detail = gitHubErrorDetail(readBodyCapped(response))
+                    throw GitHubException(
+                        statusCode = response.code,
+                        message = detail
+                            ?: "GitHub request failed (HTTP ${response.code})",
+                        rateLimitResetEpochSec =
+                            response.header("X-RateLimit-Reset")
+                                ?.toLongOrNull(),
+                        retryAfterSec = parseRetryAfterSec(
+                            response.header("Retry-After"),
+                            System.currentTimeMillis(),
+                        ),
+                        rateLimitRemaining =
+                            response.header("X-RateLimit-Remaining")
+                                ?.toIntOrNull(),
+                    )
+                }
+                val stream = response.body?.byteStream()
+                    ?: throw GitHubException(0, "Empty GitHub download")
+                val out = ByteArrayOutputStream()
+                val buffer = ByteArray(64 * 1024)
+                var total = 0L
+                stream.use { input ->
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        total += read
+                        if (total > maxBytes) {
+                            throw GitHubException(
+                                0,
+                                "Download too large (over " +
+                                    "${maxBytes / (1024 * 1024)} MB); " +
+                                    "import a smaller repo or a " +
+                                    "subfolder via github_read_file.",
+                            )
+                        }
+                        out.write(buffer, 0, read)
+                    }
+                }
+                out.toByteArray()
+            }
+        } catch (e: IOException) {
+            if (e is GitHubException) throw e
+            if (!currentCoroutineContext().job.isActive) {
+                throw CancellationException("GitHub request cancelled")
+            }
+            throw GitHubException(
+                0,
+                "Network error talking to GitHub: " +
+                    redactSecrets(e.message ?: e.javaClass.simpleName)
+                        .take(200),
+            )
+        }
     }
 }
 

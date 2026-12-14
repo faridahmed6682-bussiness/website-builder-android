@@ -617,8 +617,10 @@ class App : Application() {
             return AgentTurnOutcome.Failed(message)
         }
 
-        // A build ask in GENERAL runs as CODER (GENERAL tools are
-        // read-only; the build could never write a file there).
+        // A build ask in GENERAL runs as CODER for routing /
+        // scaffold / plan-first (GENERAL itself now has the full
+        // agent toolset, Slice B; the upgrade is tiering, not
+        // capability).
         val mode = AgentEngine.effectiveMode(
             agentModeOf(pending.mode), pending.text,
         )
@@ -1048,15 +1050,17 @@ class App : Application() {
             ?: AgentEngine.DEFAULT_SYSTEM_PROMPT) + scaffoldSuffix
     }
 
-    /** Honest capability notes for modes with no on-device backend yet. */
+    /** Mode capability notes appended to the default prompt. */
     private fun systemPromptFor(mode: String): String? =
         systemPromptFor(agentModeOf(mode))
 
     private fun systemPromptFor(mode: AgentMode): String? = when (mode) {
+        // Slice B: generate_image IS advertised in IMAGE mode
+        // (ExtraBuildTools.allowedNames) — the old "not available"
+        // note contradicted the toolset and made the model refuse
+        // work it could do.
         AgentMode.IMAGE -> AgentEngine.DEFAULT_SYSTEM_PROMPT +
-            "\n\nImage generation is not available in this app yet. Say so " +
-            "honestly in the user's language; offer a detailed image " +
-            "prompt or description instead. Never claim an image was made."
+            IMAGE_MODE_PROMPT_SUFFIX
         AgentMode.SEARCH -> AgentEngine.DEFAULT_SYSTEM_PROMPT +
             "\n\nSearch mode: use web_search/web_fetch. web_search " +
             "is Google Search grounding only when its result says so " +
@@ -1820,6 +1824,26 @@ internal class PendingTurnQueue(
         const val SEND_ID_RETENTION_MS = 5L * 60L * 1_000L
     }
 }
+
+/**
+ * IMAGE-mode prompt suffix (Slice B). Must agree with the
+ * advertised toolset: IMAGE gets `generate_image`
+ * (ExtraBuildTools.allowedNames) plus read/plan tools, so the
+ * model is told to use it — never to claim generation is
+ * unavailable, and never to claim success without a successful
+ * tool result.
+ */
+internal const val IMAGE_MODE_PROMPT_SUFFIX: String =
+    "\n\nImage mode: generate_image IS available in this app. " +
+        "When the user asks for an image, call generate_image " +
+        "with a detailed prompt (subject, style, colours, " +
+        "composition) instead of only describing one; it saves " +
+        "the image into the project — tell the user the saved " +
+        "path from the tool result and offer a variation. " +
+        "Never say image generation is unavailable, and never " +
+        "claim an image was made unless generate_image " +
+        "succeeded; if it fails, say so honestly in the user's " +
+        "language and offer a detailed prompt instead."
 
 /**
  * Model tier for a SPOKEN turn. Spoken used to be forced to CHAT, so

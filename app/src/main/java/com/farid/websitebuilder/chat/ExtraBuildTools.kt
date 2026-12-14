@@ -105,6 +105,99 @@ object ExtraBuildTools {
 
     fun canonical(name: String): String = ALIASES[name] ?: name
 
+    /**
+     * Site (PascalCase) argument spellings -> canonical keys, per
+     * tool. An aliased call usually carries aliased arguments too;
+     * [normalizeArgs] renames them BEFORE the engine's argument
+     * validation / confirmation gates, which only know the
+     * canonical schema — otherwise `move` + `SourcePath` died as
+     * "unknown argument" even after the name was canonicalised.
+     */
+    private val ARG_ALIASES: Map<String, Map<String, String>> = mapOf(
+        ANALYZE_PROJECT to mapOf("TargetDirectory" to "path"),
+        READ_MULTIPLE_FILES to mapOf("FilePaths" to "paths"),
+        MULTI_REPLACE to mapOf(
+            "TargetFile" to "path",
+            "ReplacementChunks" to "replacements",
+        ),
+        MOVE_FILE to mapOf(
+            "SourcePath" to "source_path",
+            "DestinationPath" to "destination_path",
+        ),
+        DELETE_DIR to mapOf(
+            "DirectoryPath" to "path",
+            "Force" to "force",
+        ),
+        GENERATE_IMAGE to mapOf(
+            "Prompt" to "prompt",
+            "ImageName" to "path",
+            "AspectRatio" to "aspect_ratio",
+        ),
+        PLAN to mapOf("goal" to "title"),
+    )
+
+    /** Nested site spellings inside one multi_replace chunk. */
+    private val CHUNK_ARG_ALIASES: Map<String, String> = mapOf(
+        "TargetContent" to "old_text",
+        "ReplacementContent" to "new_text",
+        "AllowMultiple" to "replace_all",
+    )
+
+    /**
+     * Rename site-spelled argument keys to canonical ones for
+     * [name] (alias or canonical). A canonical key already present
+     * wins and the site spelling is dropped, so a call carrying
+     * both can never smuggle a second target past the gates that
+     * read the canonical key. Non-extra tools pass through
+     * unchanged. Unknown keys are kept (validation refuses them).
+     */
+    fun normalizeArgs(name: String, args: JsonValue.Obj): JsonValue.Obj {
+        val tool = canonical(name)
+        val aliases = ARG_ALIASES[tool] ?: return args
+        if (args.entries.keys.none { it in aliases }) return args
+        val out = LinkedHashMap<String, JsonValue>()
+        // Canonical keys first so they win over an alias that
+        // appears earlier in the model's object.
+        for ((key, value) in args.entries) {
+            if (key !in aliases) out[key] = value
+        }
+        for ((key, value) in args.entries) {
+            val canonicalKey = aliases[key] ?: continue
+            if (canonicalKey !in out) out[canonicalKey] = value
+        }
+        if (tool == MULTI_REPLACE) {
+            val chunks = out["replacements"]?.asArray()?.items
+            if (chunks != null) {
+                out["replacements"] = JsonValue.Arr(
+                    chunks.map { item ->
+                        val obj = item.asObject() ?: return@map item
+                        if (obj.entries.keys.none {
+                                it in CHUNK_ARG_ALIASES
+                            }
+                        ) {
+                            item
+                        } else {
+                            val chunkOut =
+                                LinkedHashMap<String, JsonValue>()
+                            for ((k, v) in obj.entries) {
+                                if (k !in CHUNK_ARG_ALIASES) {
+                                    chunkOut[k] = v
+                                }
+                            }
+                            for ((k, v) in obj.entries) {
+                                val ck = CHUNK_ARG_ALIASES[k]
+                                    ?: continue
+                                if (ck !in chunkOut) chunkOut[ck] = v
+                            }
+                            JsonValue.Obj(chunkOut)
+                        }
+                    },
+                )
+            }
+        }
+        return JsonValue.Obj(out)
+    }
+
     /** Pure reads of project files (private-data reads, no writes). */
     val READ_ONLY_TOOLS: Set<String> = setOf(ANALYZE_PROJECT, READ_MULTIPLE_FILES)
 
@@ -168,13 +261,14 @@ object ExtraBuildTools {
 
     /**
      * Names to advertise per mode (merge into ToolDefs.allowedNames).
-     * CODER gets everything; GENERAL reads + plans but never writes;
-     * IMAGE may generate (its whole point) plus read/plan; SEARCH
-     * gets only `plan` (no private project reads).
+     * CODER and GENERAL get everything (Slice B parity: GENERAL is
+     * a full agent, not read-only — confirmation/fence policy in
+     * [requiresConfirmation] is unchanged); IMAGE may generate
+     * (its whole point) plus read/plan; SEARCH gets only `plan`
+     * (no private project reads).
      */
     fun allowedNames(mode: AgentMode): Set<String> = when (mode) {
-        AgentMode.CODER -> NAMES
-        AgentMode.GENERAL -> READ_ONLY_TOOLS + PLAN
+        AgentMode.CODER, AgentMode.GENERAL -> NAMES
         AgentMode.IMAGE -> READ_ONLY_TOOLS + setOf(GENERATE_IMAGE, PLAN)
         AgentMode.SEARCH -> setOf(PLAN)
     }

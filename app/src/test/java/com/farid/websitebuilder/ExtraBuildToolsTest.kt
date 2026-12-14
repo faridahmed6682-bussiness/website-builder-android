@@ -111,12 +111,13 @@ class ExtraBuildToolsTest {
             ExtraBuildTools.NAMES,
             ExtraBuildTools.allowedNames(AgentMode.CODER),
         )
+        // Slice B: GENERAL is a full agent, same extra tools as
+        // CODER (confirmation policy below is unchanged).
         val general = ExtraBuildTools.allowedNames(AgentMode.GENERAL)
-        assertTrue(ExtraBuildTools.ANALYZE_PROJECT in general)
-        assertTrue(ExtraBuildTools.PLAN in general)
-        assertFalse(ExtraBuildTools.MULTI_REPLACE in general)
-        assertFalse(ExtraBuildTools.DELETE_DIR in general)
-        assertFalse(ExtraBuildTools.GENERATE_IMAGE in general)
+        assertEquals(ExtraBuildTools.NAMES, general)
+        assertTrue(ExtraBuildTools.MULTI_REPLACE in general)
+        assertTrue(ExtraBuildTools.DELETE_DIR in general)
+        assertTrue(ExtraBuildTools.GENERATE_IMAGE in general)
         val image = ExtraBuildTools.allowedNames(AgentMode.IMAGE)
         assertTrue(ExtraBuildTools.GENERATE_IMAGE in image)
         assertFalse(ExtraBuildTools.MOVE_FILE in image)

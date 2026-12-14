@@ -620,9 +620,9 @@ class RouterGatingTest {
         val harness = Harness(
             mapOf(Providers.GEMINI.id to listOf(geminiKey(1))),
         )
-        // Both Gemini cheap models 500, then the server lane serves.
-        harness.transport.enqueue(500, errorJson("boom"))
-        harness.transport.enqueue(500, errorJson("boom"))
+        // All four Gemini cheap models 500 (both Flash-Lites,
+        // then the 3.8/3.6 Flash overflow), then the server lane.
+        repeat(4) { harness.transport.enqueue(500, errorJson("boom")) }
         harness.transport.enqueue(200, sseReply("server free fallback"))
         val result = harness.chat(
             tools = listOf(ToolDef("write_file", "write")),
@@ -918,28 +918,27 @@ class RouterFallbackTest {
             mapOf(Providers.GEMINI.id to listOf(geminiKey(1), geminiKey(2))),
         )
         // Pass-3 H1: 5xx parks the model and skips its other keys.
-        // The cheap chain's Gemini tier is the two Flash-Lites
-        // (3.8/3.6 Flash are coding-tier, never cheap), and no
-        // Groq/OpenRouter keys are configured, so exhaustion is
-        // 2 sends — not 2 keys x 2 models, and no keyless lane is
-        // touched with allowKeyless = false.
-        repeat(2) { harness.transport.enqueue(503, errorJson("still boom")) }
+        // The cheap chain's Gemini tier is the two Flash-Lites,
+        // then the 3.8/3.6 Flash overflow, and no Groq/OpenRouter
+        // keys are configured, so exhaustion is 4 sends — not
+        // 2 keys x 4 models, and no keyless lane is touched with
+        // allowKeyless = false.
+        repeat(4) { harness.transport.enqueue(503, errorJson("still boom")) }
 
         val e = assertThrows(NoProviderAvailableException::class.java) {
             harness.chat(allowKeyless = false)
         }
-        assertEquals(2, e.attempts)
+        assertEquals(4, e.attempts)
         assertEquals(503, e.lastError?.httpStatus)
         assertTrue(e.message!!.contains("HTTP 503"))
-        assertEquals(2, harness.transport.requests.size)
-        assertTrue(
-            harness.transport.requests[0].body
-                .contains("gemini-3.5-flash-lite"),
+        assertEquals(4, harness.transport.requests.size)
+        val sentModels = listOf(
+            "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
+            "gemini-3.8-flash", "gemini-3.6-flash",
         )
-        assertTrue(
-            harness.transport.requests[1].body
-                .contains("gemini-3.1-flash-lite"),
-        )
+        for ((request, model) in harness.transport.requests.zip(sentModels)) {
+            assertTrue(model, request.body.contains(model))
+        }
         assertTrue(
             harness.transport.requests.all {
                 it.url.contains("generativelanguage.googleapis.com")

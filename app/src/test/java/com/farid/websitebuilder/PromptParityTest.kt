@@ -2,11 +2,13 @@ package com.farid.websitebuilder
 
 import com.farid.websitebuilder.chat.AgentEngine
 import com.farid.websitebuilder.chat.AgentEngineConfig
+import com.farid.websitebuilder.chat.ExtraBuildTools
 import com.farid.websitebuilder.chat.ProjectFiles
 import com.farid.websitebuilder.chat.ToolConfirmationHandler
 import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.chat.TurnRequest
 import com.farid.websitebuilder.core.AgentMode
+import com.farid.websitebuilder.core.IMAGE_MODE_PROMPT_SUFFIX
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.net.KeyEntry
 import com.farid.websitebuilder.net.KeySource
@@ -71,6 +73,69 @@ class PromptParityTest {
     }
 
     @Test
+    fun composeCarriesSliceBFlowSectionsExactlyOnce() {
+        // Backend ask-once/Firebase-default, similar-site rule
+        // and bug-fix flow ride every composed prompt (and the
+        // default base), deduped by heading.
+        for (base in listOf(
+            AgentEngine.DEFAULT_SYSTEM_PROMPT,
+            "Base rules.",
+        )) {
+            val prompt = AgentEngine.composeSystemPrompt(base = base)
+            assertEquals(
+                1, prompt.split("Backend (ask once").size - 1,
+            )
+            assertEquals(
+                1, prompt.split("Similar-site rule:").size - 1,
+            )
+            assertEquals(1, prompt.split("Bug-fix flow:").size - 1)
+            // Ask once, front-end default, Firebase default, no
+            // faked backend / pasted secrets.
+            assertTrue(prompt.contains("ask ONCE"))
+            assertTrue(prompt.contains("Front-end only by default"))
+            assertTrue(prompt.contains("Firebase is the default"))
+            assertTrue(prompt.contains("Never fake a backend"))
+            // Similar-site: original implementation, no copied
+            // brand assets, own reference read first.
+            assertTrue(prompt.contains("original"))
+            assertTrue(prompt.contains("Never copy another brand"))
+            // Bug-fix: root cause first, smallest fix, verify,
+            // never claim fixed unverified.
+            assertTrue(prompt.contains("root"))
+            assertTrue(prompt.contains("smallest fix"))
+            assertTrue(prompt.contains("Never claim \"fixed\""))
+        }
+    }
+
+    @Test
+    fun imageModePromptAgreesWithGenerateImageTool() {
+        // Slice B contradiction fix: IMAGE advertises
+        // generate_image, so the mode prompt must tell the model
+        // to call it — not that generation is unavailable.
+        assertTrue(
+            ExtraBuildTools.GENERATE_IMAGE in
+                ExtraBuildTools.allowedNames(AgentMode.IMAGE),
+        )
+        assertTrue(
+            IMAGE_MODE_PROMPT_SUFFIX.contains("generate_image IS available"),
+        )
+        assertTrue(
+            IMAGE_MODE_PROMPT_SUFFIX.contains("call generate_image"),
+        )
+        assertFalse(
+            IMAGE_MODE_PROMPT_SUFFIX.contains(
+                "Image generation is not available",
+            ),
+        )
+        // Still honest: no success claim without a tool result.
+        assertTrue(
+            IMAGE_MODE_PROMPT_SUFFIX.contains(
+                "never claim an image was made unless",
+            ),
+        )
+    }
+
+    @Test
     fun composeRedactsSecretsAndCapsStandingText() {
         val fakeToken = "ghp_" + "A".repeat(24)
         val prompt = AgentEngine.composeSystemPrompt(
@@ -80,7 +145,10 @@ class PromptParityTest {
             memoryContext = "note $fakeToken " + "z".repeat(9_000),
         )
         assertFalse(prompt.contains(fakeToken))
-        assertTrue(prompt.length < 8_000)
+        // Standing text is capped (persona/custom/memory above);
+        // the bound includes the fixed verify/lessons + Slice B
+        // backend/similar-site/bug-fix sections.
+        assertTrue(prompt.length < 11_000)
     }
 
     @Test

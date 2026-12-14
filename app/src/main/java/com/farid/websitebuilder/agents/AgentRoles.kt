@@ -111,6 +111,23 @@ object AgentTools {
         "github_create_draft_pull_request",
         "github_actions_runs",
         "github_list_releases",
+        "github_code_search",
+        "github_release",
+        "github_import",
+        // Browser actuation/perception: coordinator only.
+        "browse_navigate",
+        "browse_snapshot",
+        "browse_read_text",
+        "browse_click",
+        "browse_type",
+        "browse_back",
+        "browse_forward",
+        "browse_reload",
+        "browse_scroll",
+        "browse_press_key",
+        "browse_find",
+        "browse_hover",
+        "browse_screenshot",
     )
 }
 

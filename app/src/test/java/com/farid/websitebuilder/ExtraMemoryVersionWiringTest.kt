@@ -81,16 +81,9 @@ class ExtraMemoryVersionWiringTest {
         assertEquals(ToolDefs.ALL_TOOL_NAMES, coder)
 
         val general = allowed(AgentMode.GENERAL)
-        // Reads + plan only from extra tools; no file mutation.
-        assertTrue(ExtraBuildTools.ANALYZE_PROJECT in general)
-        assertTrue(ExtraBuildTools.READ_MULTIPLE_FILES in general)
-        assertTrue(ExtraBuildTools.PLAN in general)
-        for (name in listOf(
-            ExtraBuildTools.MULTI_REPLACE, ExtraBuildTools.MOVE_FILE,
-            ExtraBuildTools.DELETE_DIR, ExtraBuildTools.GENERATE_IMAGE,
-        )) {
-            assertFalse(name, name in general)
-        }
+        // Slice B: GENERAL is a full agent, identical to CODER.
+        assertEquals(coder, general)
+        assertTrue(ToolDefs.EXTRA_BUILD_TOOLS.all { it in general })
         assertTrue(ToolDefs.MEMORY_TOOLS.all { it in general })
         assertTrue(ToolDefs.VERSION_TOOLS.all { it in general })
 
@@ -512,6 +505,23 @@ class ExtraMemoryVersionWiringTest {
             "c9", "delete_dir", """{"path":"keep"}""",
         ))
         script.add(sseText("done"))
+        // Slice B auto-verify: package.json was written/moved
+        // since the last verify and there is no index.html, so
+        // finishing triggers verify_build FAIL + a repair round.
+        // The repair write adds the missing page, then the
+        // re-check passes and the turn finishes.
+        script.add(sseTool(
+            "c10", "write_file",
+            Json.stringify(
+                mapOf(
+                    "path" to "index.html",
+                    "content" to "<!DOCTYPE html><html><head>" +
+                        "<title>Shop</title></head><body>" +
+                        "<h1>Shop</h1></body></html>",
+                ),
+            ),
+        ))
+        script.add(sseText("done"))
         val bodies = mutableListOf<String>()
         val dir = Files.createTempDirectory("b3-wiring-test").toFile()
         val memoryDir =
@@ -557,10 +567,22 @@ class ExtraMemoryVersionWiringTest {
                 assertTrue(name, bodies.first().contains(name))
             }
             val calls = result.toolCalls
-            assertEquals(9, calls.size)
+            // 9 model calls + auto verify FAIL + repair write +
+            // auto verify PASS (Slice B).
+            assertEquals(12, calls.size)
+            assertEquals("verify_build", calls[9].name)
+            assertTrue(
+                calls[9].resultJson.orEmpty()
+                    .contains("verify_build: FAIL"),
+            )
+            assertEquals("verify_build", calls[11].name)
+            assertTrue(
+                calls[11].resultJson.orEmpty()
+                    .contains("verify_build: PASS"),
+            )
             // No card spent on build writes: all ran (no
             // confirmer is wired at all in this engine).
-            for (call in calls.dropLast(1)) {
+            for (call in calls.take(8)) {
                 assertEquals(
                     call.name,
                     ToolCallStatus.SUCCEEDED,
@@ -582,7 +604,7 @@ class ExtraMemoryVersionWiringTest {
             // Delete denied without approval; folder intact.
             assertEquals(
                 ToolCallStatus.CANCELLED,
-                calls.last().status,
+                calls[8].status,
             )
             assertTrue(File(dir, "keep/a.txt").exists())
             // Replacement payload stubbed in stored arguments.

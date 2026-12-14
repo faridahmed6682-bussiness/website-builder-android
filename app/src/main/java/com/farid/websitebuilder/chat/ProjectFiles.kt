@@ -367,9 +367,16 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
      * is allowed. Writing anywhere inside `.git/` is always refused,
      * new file or not, so hooks/config can never be planted.
      */
-    fun write(path: String, content: String): ProjectFileInfo = synchronized(lock) {
+    fun write(path: String, content: String): ProjectFileInfo =
+        writeBytes(path, content.toByteArray(Charsets.UTF_8))
+
+    /**
+     * Binary twin of [write] (screenshots, zipball import): same
+     * secret/symlink/quota/atomic-rename guards, same per-file cap.
+     */
+    fun writeBytes(path: String, bytes: ByteArray): ProjectFileInfo =
+        synchronized(lock) {
         requireLiveRoot()
-        val bytes = content.toByteArray(Charsets.UTF_8)
         if (bytes.size > MAX_WRITE_BYTES) {
             throw ProjectFileException(
                 "Content is ${bytes.size} bytes (limit $MAX_WRITE_BYTES); split the file.",
