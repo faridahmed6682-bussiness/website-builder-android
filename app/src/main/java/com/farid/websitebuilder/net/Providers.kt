@@ -433,13 +433,15 @@ object Providers {
      * loop walk the registry (coding) order; casual CHAT walks the
      * site chat ranking (chatPriority ?? priority), which demotes
      * Kilo to 85 and puts the caution lanes nara/tokenharbor/xkiro
-     * last. The CHAT chain is exactly the 24 server lanes, once
-     * each: the local keyless copies (UncloseAI/Pollinations/AI
-     * Horde/Kilo) duplicated free:uncloseai etc. there and are
-     * deduped out. They stay behind the CHEAP tool loop and local
-     * Kilo behind coding/planning, where a direct lane must
-     * survive even if the site proxy is unreachable (see the
-     * SITE_FREE flag above).
+     * last among the server lanes. The direct local keyless lanes
+     * (UncloseAI/Pollinations/AI Horde/Kilo) sit at the END of
+     * both CHEAP and CHAT as proxy-independent fallback: they are
+     * the same lanes as free:uncloseai etc. but a different
+     * endpoint, so a dead site proxy (see the SITE_FREE flag
+     * above) must not leave casual chat with no keyless lane at
+     * all. Dedupe is by lane identity in the model selector
+     * ([laneIdentity] / ModelCatalog), so the duplicates never
+     * show as two rows there; routing keeps both endpoints.
      */
     fun freeChain(task: TaskClass): List<ModelRef> {
         fun serverRef(lane: String) = ModelRef(
@@ -453,21 +455,43 @@ object Providers {
                     ?: serverLanePriority.getValue(lane)
             }
             .map { serverRef(it.first) }
+        // Direct local lanes, last: same lanes as the server
+        // copies above but reachable when the site proxy is not.
+        val localFallback = listOf(
+            ModelRef(UNCLOSEAI.id, "", supportsTools = false),
+            ModelRef(POLLINATIONS.id, "openai-fast", supportsTools = false),
+            ModelRef(AI_HORDE.id, "", supportsTools = false),
+            ModelRef(KILO.id, "kilo-auto/free"),
+            ModelRef(KILO.id, "openrouter/free"),
+        )
         return when (task) {
             TaskClass.CODING, TaskClass.PLANNING ->
                 registryOrder.filter { it.supportsTools } + listOf(
                     ModelRef(KILO.id, "kilo-auto/free"),
                     ModelRef(KILO.id, "openrouter/free"),
                 )
-            TaskClass.CHEAP -> registryOrder + listOf(
-                ModelRef(UNCLOSEAI.id, "", supportsTools = false),
-                ModelRef(POLLINATIONS.id, "openai-fast", supportsTools = false),
-                ModelRef(AI_HORDE.id, "", supportsTools = false),
-                ModelRef(KILO.id, "kilo-auto/free"),
-                ModelRef(KILO.id, "openrouter/free"),
-            )
-            TaskClass.CHAT -> chatOrder
-        }
+            TaskClass.CHEAP -> registryOrder + localFallback
+            TaskClass.CHAT -> chatOrder + localFallback
+        }.distinctBy { it.providerId to it.model }
+    }
+
+    /**
+     * Lane identity for selector dedupe: a server lane
+     * (`free:kilo` via the site proxy) and its direct local copy
+     * (Kilo provider) are ONE lane to the user, so the header
+     * selector shows it once (the server row, first in the CHAT
+     * chain) even though routing keeps both endpoints as
+     * fallback. Non-lane refs identify by provider+model.
+     */
+    fun laneIdentity(ref: ModelRef): String = when {
+        ref.providerId == SITE_FREE.id &&
+            ref.model.startsWith("free:") ->
+            "lane:" + ref.model.removePrefix("free:")
+        ref.providerId == UNCLOSEAI.id -> "lane:uncloseai"
+        ref.providerId == POLLINATIONS.id -> "lane:pollinations"
+        ref.providerId == AI_HORDE.id -> "lane:aihorde"
+        ref.providerId == KILO.id -> "lane:kilo"
+        else -> ref.providerId + ":" + ref.model
     }
 
     // ---- Turn routing (site parity: llmClient.classifyTask +

@@ -1,6 +1,7 @@
 package com.farid.websitebuilder.connectors
 
 import android.content.Context
+import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.net.Http
 import java.net.URLEncoder
 import java.nio.ByteBuffer
@@ -168,6 +169,8 @@ class GhImportBundle(
     val skippedTooLarge: Int,
     val skippedUnsafe: Int,
     val skippedExamples: List<String>,
+    /** Sensitive/executable-config paths refused by the fence. */
+    val skippedSensitive: Int = 0,
 )
 
 private const val MAX_APK_BYTES = 500L * 1024 * 1024
@@ -1307,26 +1310,131 @@ private const val MAX_IMPORT_ENTRIES_SCANNED = 4_000
 /**
  * Extract a GitHub zipball in memory with the import fence:
  * the single top-level `owner-repo-<sha>/` folder is stripped;
- * `.git/`, secret/credential paths ([isSecretRepoPath]), env
- * templates carrying real values, text files containing
- * token-shaped material, traversal/absolute/backslash names,
- * duplicates and oversized entries are skipped and counted —
- * never written. Caps bound entry count, kept files, per-file
- * and total bytes, so a zip bomb fails as "skipped", not OOM:
- * each entry is read with a hard cap before it is kept.
+ * `.git/`, secret/credential paths ([isSecretRepoPath]),
+ * sensitive/executable-config paths
+ * ([ToolDefs.requiresPathConfirmation] — CI workflows, shell
+ * scripts, Docker/Gradle/hooks; ordinary website config such as
+ * package.json/vite.config is kept, exactly like a local build
+ * write), env templates carrying real values, text files
+ * containing token-shaped material, traversal/absolute/
+ * backslash names, duplicates and oversized entries are
+ * skipped and counted — never written.
+ *
+ * Streaming caps (audit): file-count, per-file and total-byte
+ * caps are applied DURING the scan, not after retaining every
+ * entry. An entry is read only when it can still be kept, and
+ * only up to min(per-file cap, remaining total cap); anything
+ * past a cap is counted and its bytes are never retained, so
+ * retained memory stays bounded by the caps themselves
+ * (500 files / 50 MB) however hostile the zip. Entries past
+ * the scan cap are likewise counted (as too-large/cap skips)
+ * without reading their data, instead of silently vanishing.
+ * Path fences run on both the full entry name and the
+ * root-stripped provisional path (union, fail closed), because
+ * whether the single root folder is stripped is only known at
+ * the end; kept files carry their full name until then.
  */
 internal fun parseGitHubZipball(bytes: ByteArray): GhImportBundle {
-    data class Raw(val name: String, val data: ByteArray?, val tooLarge: Boolean)
-    val raw = ArrayList<Raw>()
+    // Kept candidates only, already inside every cap.
+    val kept = ArrayList<GhImportFile>()
+    val seen = HashSet<String>()
+    val roots = HashSet<String>()
+    var allHaveSlash = true
+    var sawFile = false
     var scanned = 0
+    var skippedSecret = 0
+    var skippedTooLarge = 0
+    var skippedUnsafe = 0
+    var skippedSensitive = 0
+    var totalKept = 0L
+    val examples = ArrayList<String>()
+    fun noteSkip(kind: String, path: String) {
+        if (examples.size < 8) {
+            examples.add("$kind: ${oneLineGitHubText(path, 120)}")
+        }
+    }
     ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
         while (true) {
             val entry = zip.nextEntry ?: break
-            if (++scanned > MAX_IMPORT_ENTRIES_SCANNED) break
             val name = entry.name
             if (entry.isDirectory || name.endsWith("/")) continue
-            // Read with cap+1: an entry claiming a small size in
-            // its header can still inflate past it.
+            if (++scanned > MAX_IMPORT_ENTRIES_SCANNED) {
+                // Past the scan cap: count it, never read or
+                // retain its data (nextEntry skips the bytes).
+                skippedTooLarge++
+                noteSkip("import scan cap reached", name)
+                continue
+            }
+            sawFile = true
+            roots.add(name.substringBefore('/'))
+            if ('/' !in name.removeSuffix("/")) allHaveSlash = false
+            // Provisional root-stripped path for fence checks;
+            // the final strip decision happens after the scan.
+            val path = name.substringAfter('/', name)
+            if (path.isBlank()) continue
+            val segments = path.split('/')
+            val fullSegments = name.split('/')
+            if ('\\' in name || name.startsWith("/") ||
+                fullSegments.any {
+                    it.isEmpty() || it == "." || it == ".." ||
+                        it.any { c -> c.code < 0x20 || c.code == 0x7f }
+                } || segments.first() == "__MACOSX" ||
+                fullSegments.first() == "__MACOSX"
+            ) {
+                skippedUnsafe++
+                noteSkip("unsafe path", path)
+                continue
+            }
+            if (fullSegments.any { it == ".git" } ||
+                isSecretRepoPath(path) || isSecretRepoPath(name)
+            ) {
+                skippedSecret++
+                noteSkip("secret path", path)
+                continue
+            }
+            // Sensitive/executable-config fence: an import must
+            // not plant CI workflows, scripts or build hooks
+            // the user never confirmed (website-build config
+            // stays, per requiresPathConfirmation). Env
+            // templates are exempt here: the content fence
+            // below decides (placeholder template kept, real
+            // values skipped as secret).
+            if (!isEnvTemplatePath(path) &&
+                (ToolDefs.requiresPathConfirmation(path) ||
+                    ToolDefs.requiresPathConfirmation(name))
+            ) {
+                skippedSensitive++
+                noteSkip("sensitive/executable-config path", path)
+                continue
+            }
+            // Duplicate key is the full name lowercased: with a
+            // single root that is equivalent to the stripped
+            // path, and without one the full name IS the path.
+            // Checked here (no reading a duplicate's data) but
+            // only recorded once a file is actually kept, so a
+            // too-large/secret first copy does not block a later
+            // importable copy of the same path.
+            if (name.lowercase() in seen) {
+                skippedUnsafe++
+                noteSkip("duplicate path", path)
+                continue
+            }
+            // Caps during scan: no room left = counted, unread.
+            val remainingTotal = MAX_IMPORT_TOTAL_BYTES - totalKept
+            if (kept.size >= MAX_IMPORT_FILES || remainingTotal <= 0L) {
+                skippedTooLarge++
+                noteSkip("import cap reached", path)
+                continue
+            }
+            // Read at most the smaller of the per-file cap and
+            // the remaining total cap (+1 to detect overflow):
+            // an entry claiming a small size in its header can
+            // still inflate past it, and a file that fits the
+            // per-file cap but not the remaining total is a cap
+            // skip, with the remainder left for smaller files.
+            val readCap = minOf(
+                MAX_IMPORT_FILE_BYTES.toLong(), remainingTotal,
+            )
             val out = ByteArrayOutputStream()
             val buffer = ByteArray(64 * 1024)
             var total = 0L
@@ -1335,92 +1443,43 @@ internal fun parseGitHubZipball(bytes: ByteArray): GhImportBundle {
                 val read = zip.read(buffer)
                 if (read < 0) break
                 total += read
-                if (total > MAX_IMPORT_FILE_BYTES) {
+                if (total > readCap) {
                     tooLarge = true
                     break
                 }
                 out.write(buffer, 0, read)
             }
-            raw.add(
-                Raw(
-                    name,
-                    if (tooLarge) null else out.toByteArray(),
-                    tooLarge,
-                ),
-            )
+            if (tooLarge) {
+                skippedTooLarge++
+                noteSkip("too large", path)
+                continue
+            }
+            val data = out.toByteArray()
+            // Text fence: env templates with real values and any
+            // token-shaped material never land in the project.
+            val text = decodeUtf8OrNullImport(data)
+            if (text != null &&
+                ((isEnvTemplatePath(path) &&
+                    envTemplateHasRealValues(text)) ||
+                    containsSecretMaterial(text))
+            ) {
+                skippedSecret++
+                noteSkip("secret content", path)
+                continue
+            }
+            seen.add(name.lowercase())
+            totalKept += data.size
+            kept.add(GhImportFile(name, data))
         }
     }
-    // Strip the zipball root folder only when every file shares
-    // it; a hand-made zip without one keeps its paths as-is.
-    val roots = raw.map { it.name.substringBefore('/') }.toSet()
-    val stripRoot = roots.size == 1 &&
-        raw.all { '/' in it.name.removeSuffix("/") }
-    val files = ArrayList<GhImportFile>()
-    val seen = HashSet<String>()
-    var skippedSecret = 0
-    var skippedTooLarge = 0
-    var skippedUnsafe = 0
-    val examples = ArrayList<String>()
-    var totalKept = 0L
-    fun noteSkip(kind: String, path: String) {
-        if (examples.size < 8) {
-            examples.add("$kind: ${oneLineGitHubText(path, 120)}")
-        }
-    }
-    for (entry in raw) {
-        val path = if (stripRoot) {
-            entry.name.substringAfter('/')
-        } else {
-            entry.name
-        }
-        if (path.isBlank()) continue
-        val segments = path.split('/')
-        if ('\\' in path || path.startsWith("/") ||
-            segments.any {
-                it.isEmpty() || it == "." || it == ".." ||
-                    it.any { c -> c.code < 0x20 || c.code == 0x7f }
-            } || segments.first() == "__MACOSX"
-        ) {
-            skippedUnsafe++
-            noteSkip("unsafe path", path)
-            continue
-        }
-        if (entry.tooLarge || entry.data == null) {
-            skippedTooLarge++
-            noteSkip("too large", path)
-            continue
-        }
-        if (segments.any { it == ".git" } || isSecretRepoPath(path)) {
-            skippedSecret++
-            noteSkip("secret path", path)
-            continue
-        }
-        // Text fence: env templates with real values and any
-        // token-shaped material never land in the project.
-        val text = decodeUtf8OrNullImport(entry.data)
-        if (text != null &&
-            ((isEnvTemplatePath(path) &&
-                envTemplateHasRealValues(text)) ||
-                containsSecretMaterial(text))
-        ) {
-            skippedSecret++
-            noteSkip("secret content", path)
-            continue
-        }
-        if (!seen.add(path.lowercase())) {
-            skippedUnsafe++
-            noteSkip("duplicate path", path)
-            continue
-        }
-        if (files.size >= MAX_IMPORT_FILES ||
-            totalKept + entry.data.size > MAX_IMPORT_TOTAL_BYTES
-        ) {
-            skippedTooLarge++
-            noteSkip("import cap reached", path)
-            continue
-        }
-        totalKept += entry.data.size
-        files.add(GhImportFile(path, entry.data))
+    // Strip the zipball root folder only when every scanned
+    // file shares it; a hand-made zip without one keeps its
+    // paths as-is.
+    val stripRoot = sawFile && roots.size == 1 && allHaveSlash
+    val files = if (stripRoot) {
+        kept.map { GhImportFile(it.path.substringAfter('/'), it.bytes) }
+    } else {
+        kept
     }
     return GhImportBundle(
         files = files,
@@ -1428,6 +1487,7 @@ internal fun parseGitHubZipball(bytes: ByteArray): GhImportBundle {
         skippedTooLarge = skippedTooLarge,
         skippedUnsafe = skippedUnsafe,
         skippedExamples = examples,
+        skippedSensitive = skippedSensitive,
     )
 }
 

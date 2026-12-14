@@ -3,7 +3,9 @@ package com.farid.websitebuilder
 import com.farid.websitebuilder.agents.AgentRole
 import com.farid.websitebuilder.agents.isToolAllowed
 import com.farid.websitebuilder.browser.BrowserController
+import com.farid.websitebuilder.chat.AgentEngine
 import com.farid.websitebuilder.chat.AgentToolPolicy
+import com.farid.websitebuilder.chat.BuildReport
 import com.farid.websitebuilder.chat.ExtraBuildTools
 import com.farid.websitebuilder.chat.ProjectFiles
 import com.farid.websitebuilder.chat.ToolDefs
@@ -198,22 +200,27 @@ class SliceAToolsTest {
         }
         val general = ToolDefs.allowedNames(
             AgentMode.GENERAL,
-            includeBrowser = true, includeDelegate = false,
+            includeBrowser = true, includeDelegate = true,
             includeWebSearch = true, includeGitHub = true,
             includeAskQuestion = true, includeSkills = true,
         )
-        // Code search is a GitHub read; release/import are writes.
+        // Slice B parity: GENERAL is a full agent, identical to
+        // CODER — github_release/github_import included. Their
+        // fences (non-owned refusal, import overwrite card +
+        // sensitive-path refusal) are what gate them, not mode.
+        assertEquals(coder, general)
         assertTrue(ToolDefs.GITHUB_CODE_SEARCH in general)
-        assertFalse(ToolDefs.GITHUB_RELEASE in general)
-        assertFalse(ToolDefs.GITHUB_IMPORT in general)
+        assertTrue(ToolDefs.GITHUB_RELEASE in general)
+        assertTrue(ToolDefs.GITHUB_IMPORT in general)
         assertTrue(ToolDefs.GITHUB_CODE_SEARCH in ToolDefs.GITHUB_READ_TOOLS)
         assertTrue(ToolDefs.GITHUB_RELEASE in ToolDefs.GITHUB_WRITE_TOOLS)
         assertTrue(ToolDefs.GITHUB_IMPORT in ToolDefs.GITHUB_WRITE_TOOLS)
         assertTrue(ToolDefs.GITHUB_RELEASE in ToolDefs.SIDE_EFFECTING_TOOLS)
         assertTrue(ToolDefs.GITHUB_IMPORT in ToolDefs.SIDE_EFFECTING_TOOLS)
 
-        // IMAGE/SEARCH get browser reads (find/screenshot), never
-        // actuation (press/hover/forward).
+        // IMAGE/SEARCH get browser reads (find), never actuation
+        // (press/hover/forward) and never screenshot: it writes
+        // a PNG into the project, so it is not read-only.
         for (mode in listOf(AgentMode.IMAGE, AgentMode.SEARCH)) {
             val names = ToolDefs.allowedNames(
                 mode,
@@ -222,12 +229,20 @@ class SliceAToolsTest {
                 includeAskQuestion = false,
             )
             assertTrue(ToolDefs.BROWSE_FIND in names)
-            assertTrue(ToolDefs.BROWSE_SCREENSHOT in names)
+            assertFalse(ToolDefs.BROWSE_SCREENSHOT in names)
             assertFalse(ToolDefs.BROWSE_PRESS_KEY in names)
             assertFalse(ToolDefs.BROWSE_HOVER in names)
             assertFalse(ToolDefs.BROWSE_FORWARD in names)
         }
+        assertFalse(
+            ToolDefs.BROWSE_SCREENSHOT in ToolDefs.BROWSER_READ_TOOLS,
+        )
+        assertTrue(
+            ToolDefs.BROWSE_SCREENSHOT in ToolDefs.SIDE_EFFECTING_TOOLS,
+        )
         assertTrue(ToolDefs.BROWSE_FIND in ToolDefs.PRIVATE_READ_TOOLS)
+        // Screenshot still reads the live page, so it arms the
+        // exfiltration gate like the other page reads.
         assertTrue(
             ToolDefs.BROWSE_SCREENSHOT in ToolDefs.PRIVATE_READ_TOOLS,
         )
@@ -531,5 +546,245 @@ class SliceAToolsTest {
         assertEquals(
             "/repos/o/r/zipball/main", seen.single().url.encodedPath,
         )
+    }
+
+    // ------------------------------------------- audit blockers
+
+    @Test
+    fun githubImportOverwriteAndSensitiveDestCard() {
+        // Plain import keeping existing files: no card.
+        assertFalse(
+            ToolDefs.requiresConfirmation(
+                ToolDefs.GITHUB_IMPORT,
+                args("""{"repoUrl":"o/r"}"""),
+            ),
+        )
+        // Overwriting existing project files with a foreign
+        // repo: card first.
+        assertTrue(
+            ToolDefs.requiresConfirmation(
+                ToolDefs.GITHUB_IMPORT,
+                args("""{"repoUrl":"o/r","overwrite":true}"""),
+            ),
+        )
+        // Sensitive/executable destination: card first.
+        assertTrue(
+            ToolDefs.requiresConfirmation(
+                ToolDefs.GITHUB_IMPORT,
+                args(
+                    """{"repoUrl":"o/r",""" +
+                        """"path":".github/workflows"}""",
+                ),
+            ),
+        )
+        assertFalse(
+            ToolDefs.requiresConfirmation(
+                ToolDefs.GITHUB_IMPORT,
+                args("""{"repoUrl":"o/r","path":"imported"}"""),
+            ),
+        )
+        // A successful import arms finish-time auto-verify.
+        assertTrue(
+            AgentEngine.isSiteMutation(
+                ToolDefs.GITHUB_IMPORT, """{"repoUrl":"o/r"}""",
+            ),
+        )
+        assertTrue(
+            ToolDefs.GITHUB_IMPORT in AgentEngine.SITE_MUTATION_TOOLS,
+        )
+    }
+
+    @Test
+    fun zipballRefusesSensitiveExecutablePaths() {
+        val bundle = parseGitHubZipball(
+            zipOf(
+                listOf(
+                    "o-r-abc/src/App.tsx" to "export {}",
+                    "o-r-abc/package.json" to "{}",
+                    "o-r-abc/vite.config.ts" to "export default {}",
+                    "o-r-abc/.env.example" to "API_KEY=\n",
+                    "o-r-abc/.github/workflows/ci.yml" to "on: push",
+                    "o-r-abc/scripts/deploy.py" to "print(1)",
+                    "o-r-abc/run.sh" to "echo hi",
+                    "o-r-abc/Dockerfile" to "FROM scratch",
+                    "o-r-abc/.husky/pre-commit" to "npm test",
+                ),
+            ),
+        )
+        // Website config + placeholder env template are kept;
+        // CI/scripts/Docker/hooks are refused, counted apart
+        // from secret paths.
+        assertEquals(
+            listOf(
+                "src/App.tsx", "package.json", "vite.config.ts",
+                ".env.example",
+            ),
+            bundle.files.map { it.path },
+        )
+        assertEquals(5, bundle.skippedSensitive)
+        assertEquals(0, bundle.skippedSecret)
+    }
+
+    @Test
+    fun zipballCapsApplyDuringScanAndCountPastScanCap() {
+        // Per-file cap: oversized entry skipped, the next small
+        // file still imports (nothing retained past the cap).
+        val big = "a".repeat(2 * 1024 * 1024 + 1)
+        val capped = parseGitHubZipball(
+            zipOf(
+                listOf(
+                    "o-r-abc/big.txt" to big,
+                    "o-r-abc/small.txt" to "hi",
+                ),
+            ),
+        )
+        assertEquals(
+            listOf("small.txt"), capped.files.map { it.path },
+        )
+        assertEquals(1, capped.skippedTooLarge)
+
+        // File-count cap + scan cap: 4,005 entries keep the
+        // first 500; the rest are counted, including the 5
+        // past the 4,000-entry scan cap.
+        val many = (0 until 4_005).map { i ->
+            "o-r-abc/f%04d.txt".format(i) to "x"
+        }
+        val bundle = parseGitHubZipball(zipOf(many))
+        assertEquals(500, bundle.files.size)
+        assertEquals(4_005 - 500, bundle.skippedTooLarge)
+    }
+
+    @Test
+    fun screenshotOverwriteCardsFreshPathDoesNot() {
+        assertFalse(
+            ToolDefs.requiresConfirmation(
+                ToolDefs.BROWSE_SCREENSHOT, args("""{}"""),
+            ),
+        )
+        assertFalse(
+            ToolDefs.requiresConfirmation(
+                ToolDefs.BROWSE_SCREENSHOT,
+                args("""{"path":"public/new.png"}"""),
+                writeTargetExists = false,
+            ),
+        )
+        assertTrue(
+            ToolDefs.requiresConfirmation(
+                ToolDefs.BROWSE_SCREENSHOT,
+                args("""{"path":"public/logo.png"}"""),
+                writeTargetExists = true,
+            ),
+        )
+        assertTrue(
+            ToolDefs.requiresConfirmation(
+                ToolDefs.BROWSE_SCREENSHOT,
+                args("""{"path":"package.json"}"""),
+            ),
+        )
+    }
+
+    @Test
+    fun browseFindDoesNotScrollAndPressKeyChecksFocus() {
+        assertFalse(BrowserController.JS_FIND.contains("scrollIntoView"))
+        assertTrue(
+            BrowserController.JS_PRESS_KEY
+                .contains("no element is focused"),
+        )
+    }
+
+    @Test
+    fun codeSearchQueryCountsInExfilBudget() {
+        val query = "x".repeat(50)
+        val call = args("""{"query":"$query"}""")
+        assertEquals(
+            50,
+            ToolDefs.outboundChars(ToolDefs.GITHUB_CODE_SEARCH, call),
+        )
+        // Per-call threshold like web_search (>80).
+        val long = args("""{"query":"${"x".repeat(81)}"}""")
+        assertTrue(
+            ToolDefs.isExfilRisk(ToolDefs.GITHUB_CODE_SEARCH, long),
+        )
+        assertTrue(
+            ToolDefs.requiresConfirmation(
+                ToolDefs.GITHUB_CODE_SEARCH, long,
+                privateDataRead = true,
+            ),
+        )
+        // Chunked short queries gate on the cumulative budget.
+        assertFalse(
+            ToolDefs.isExfilRisk(ToolDefs.GITHUB_CODE_SEARCH, call),
+        )
+        assertTrue(
+            ToolDefs.isExfilRisk(
+                ToolDefs.GITHUB_CODE_SEARCH, call,
+                outboundCharsBefore = 40,
+            ),
+        )
+        // No private read, ordinary query: no card.
+        assertFalse(
+            ToolDefs.requiresConfirmation(
+                ToolDefs.GITHUB_CODE_SEARCH, call,
+            ),
+        )
+    }
+
+    @Test
+    fun aliasSpellingsShareOneLoopSignature() {
+        assertEquals(
+            AgentToolPolicy.loopSignature(
+                "move_file",
+                """{"source_path":"a.txt",""" +
+                    """"destination_path":"b.txt"}""",
+            ),
+            AgentToolPolicy.loopSignature(
+                "move",
+                """{"SourcePath":"a.txt",""" +
+                    """"DestinationPath":"b.txt"}""",
+            ),
+        )
+        assertEquals(
+            AgentToolPolicy.loopSignature(
+                "multi_replace",
+                """{"path":"src/App.tsx","replacements":""" +
+                    """[{"old_text":"a","new_text":"b"}]}""",
+            ),
+            AgentToolPolicy.loopSignature(
+                "multi_replace_file_content",
+                """{"TargetFile":"src/App.tsx",""" +
+                    """"ReplacementChunks":[{"TargetContent":"a",""" +
+                    """"ReplacementContent":"b"}]}""",
+            ),
+        )
+        assertEquals(
+            AgentToolPolicy.loopSignature(
+                ToolDefs.READ_SKILL, """{"name":"frontend-design"}""",
+            ),
+            AgentToolPolicy.loopSignature(
+                ToolDefs.READ_SKILL,
+                """{"SkillName":"frontend-design"}""",
+            ),
+        )
+        assertEquals(
+            AgentToolPolicy.canonicalSignature(
+                "move_file", """{"source_path":"a.txt"}""",
+            ),
+            AgentToolPolicy.canonicalSignature(
+                "move", """{"SourcePath":"a.txt"}""",
+            ),
+        )
+    }
+
+    @Test
+    fun autoVerifyCrashIsHonestFailNotPass() {
+        val crashed = AgentEngine.runAutoVerify {
+            throw IllegalStateException("boom")
+        }
+        assertFalse(crashed.ok)
+        assertEquals("VERIFY_CRASHED", crashed.errors.single().code)
+        val passed = AgentEngine.runAutoVerify {
+            BuildReport("react", 3, emptyList())
+        }
+        assertTrue(passed.ok)
     }
 }

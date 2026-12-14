@@ -38,10 +38,21 @@ class ModelSelectorTest {
         assertEquals(refs.size, refs.distinct().size)
 
         val free = choices.filter { it.kind == ModelChoiceKind.FREE }
-        assertEquals(Providers.freeChain(TaskClass.CHAT), free.map { it.ref })
-        // All 24 server free providers shown once each (local
-        // duplicates deduped), site chat ranking: Agnes third,
-        // caution lanes nara/tokenharbor/xkiro last, Kilo demoted.
+        // Selector dedupes by lane identity: the CHAT chain's
+        // direct local fallback copies (UncloseAI/Pollinations/
+        // AI Horde/Kilo at the end, for routing when the site
+        // proxy is dead) do not show as duplicate rows.
+        assertEquals(
+            Providers.freeChain(TaskClass.CHAT)
+                .distinctBy { Providers.laneIdentity(it) },
+            free.map { it.ref },
+        )
+        assertTrue(
+            Providers.freeChain(TaskClass.CHAT).size > free.size,
+        )
+        // All 24 server free providers shown once each, site
+        // chat ranking: Agnes third, caution lanes
+        // nara/tokenharbor/xkiro last, Kilo demoted.
         assertEquals(24, free.size)
         assertEquals("free:zai", free.first().ref?.model)
         assertEquals("free:agnes", free[2].ref?.model)
@@ -111,9 +122,10 @@ class ModelSelectorTest {
 
     @Test
     fun chatPinOnlyForFreeAndOwnRows() {
-        // Server-lane pins are the free pins now: the duplicate
-        // local Kilo/AI Horde rows were deduped out of the chat
-        // chain, so a stored local pin routes as Auto (stale).
+        // Server-lane pins are the free pins: the local Kilo/AI
+        // Horde copies live in the chat chain only as routing
+        // fallback and are deduped out of the selector by lane
+        // identity, so a stored local pin routes as Auto (stale).
         val kilo = ModelCatalog.chatPin(Providers.SITE_FREE.id, "free:kilo")
         assertEquals(Providers.SITE_FREE.id, kilo?.providerId)
         assertEquals("free:kilo", kilo?.model)

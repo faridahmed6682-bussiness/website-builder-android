@@ -42,7 +42,13 @@ object ModelCatalog {
     )
 
     private fun freeChoices(): List<ModelChoice> =
-        Providers.freeChain(TaskClass.CHAT).map { ref ->
+        // Dedupe by lane identity: the CHAT chain ends with
+        // direct local copies of server lanes (proxy-independent
+        // fallback for routing), but the selector shows each
+        // lane once — the server row, which comes first.
+        Providers.freeChain(TaskClass.CHAT)
+            .distinctBy { Providers.laneIdentity(it) }
+            .map { ref ->
             val provider = Providers.byId(ref.providerId)
             val notes = mutableListOf(
                 if (ref.providerId == Providers.SITE_FREE.id) {

@@ -158,11 +158,14 @@ class RoutingSliceGTest {
             cheap.map { it.supportsTools },
         )
 
-        // CHAT: exactly the 24 server lanes, once each (local
-        // duplicates deduped out), in site chat ranking —
+        // CHAT: the 24 server lanes in site chat ranking —
         // chatPriority demotes Kilo to 85 (behind pollinations,
         // ahead of aihorde) and puts the caution lanes
-        // nara/tokenharbor/xkiro last, in that order.
+        // nara/tokenharbor/xkiro last among server lanes — then
+        // the direct local lanes as proxy-independent fallback
+        // (same lanes, different endpoint: a dead site proxy
+        // must not leave casual chat keyless-dead). Selector
+        // dedupe by lane identity is ModelSelectorTest's side.
         val chatLanes = listOf(
             "zai", "freeai", "agnes", "sensenova", "requesty",
             "sambanova", "routeway", "bazaarlink", "novita",
@@ -172,21 +175,42 @@ class RoutingSliceGTest {
             "nara", "tokenharbor", "xkiro",
         )
         val chat = Providers.freeChain(TaskClass.CHAT)
-        assertEquals(chatLanes.map { "free:$it" }, chat.map { it.model })
         assertEquals(
-            List(chatLanes.size) { Providers.SITE_FREE.id },
+            chatLanes.map { "free:$it" } + listOf(
+                "", "openai-fast", "",
+                "kilo-auto/free", "openrouter/free",
+            ),
+            chat.map { it.model },
+        )
+        assertEquals(
+            List(chatLanes.size) { Providers.SITE_FREE.id } +
+                listOf(
+                    Providers.UNCLOSEAI.id,
+                    Providers.POLLINATIONS.id,
+                    Providers.AI_HORDE.id,
+                    Providers.KILO.id, Providers.KILO.id,
+                ),
             chat.map { it.providerId },
         )
         assertEquals(
-            chatLanes.map { it !in chatOnly },
+            chatLanes.map { it !in chatOnly } +
+                listOf(false, false, false, true, true),
             chat.map { it.supportsTools },
         )
         assertEquals(
             listOf("free:nara", "free:tokenharbor", "free:xkiro"),
-            chat.takeLast(3).map { it.model },
+            chat.subList(chatLanes.size - 3, chatLanes.size)
+                .map { it.model },
         )
-        // No lane appears twice in the chat chain.
-        assertEquals(chat.size, chat.distinct().size)
+        // Local Kilo is at the very end, behind every server lane.
+        assertEquals("openrouter/free", chat.last().model)
+        assertEquals(Providers.KILO.id, chat.last().providerId)
+        // No provider+model endpoint appears twice; lane
+        // duplicates exist only as server-vs-local endpoints.
+        assertEquals(
+            chat.size,
+            chat.distinctBy { it.providerId to it.model }.size,
+        )
         assertEquals("free:zai", chat.first().model)
         assertEquals("free:agnes", chat[2].model)
     }

@@ -20,8 +20,9 @@ import kotlinx.coroutines.withContext
  * redacted on reads, repo/issue text is returned inside an untrusted-
  * content fence, new repos are always private, PRs are always drafts,
  * release creation is owner-fenced, zipball import never writes
- * secret paths/content into the project, and there is no
- * delete/merge/workflow-dispatch tool at all.
+ * secret or sensitive/executable-config paths/content into the
+ * project (overwrite imports card in the engine first), and
+ * there is no delete/merge/workflow-dispatch tool at all.
  * The token itself is read by the clients at call time and never
  * appears in results, errors or logs.
  *
@@ -1118,7 +1119,9 @@ class GitHubToolExecutor(
                     throw IllegalStateException(
                         "Import of $owner/$repo produced no " +
                             "importable files (${bundle.skippedSecret} " +
-                            "secret, ${bundle.skippedTooLarge} too " +
+                            "secret, ${bundle.skippedSensitive} " +
+                            "sensitive/executable-config, " +
+                            "${bundle.skippedTooLarge} too " +
                             "large, ${bundle.skippedUnsafe} unsafe " +
                             "skipped). Nothing was written.",
                     )
@@ -1138,11 +1141,14 @@ class GitHubToolExecutor(
                     )
                     append(summary)
                     val skipped = bundle.skippedSecret +
+                        bundle.skippedSensitive +
                         bundle.skippedTooLarge + bundle.skippedUnsafe
                     if (skipped > 0) {
                         append(
                             " Skipped $skipped file(s): " +
                                 "${bundle.skippedSecret} secret, " +
+                                "${bundle.skippedSensitive} " +
+                                "sensitive/executable-config, " +
                                 "${bundle.skippedTooLarge} too " +
                                 "large/over cap, " +
                                 "${bundle.skippedUnsafe} unsafe/" +

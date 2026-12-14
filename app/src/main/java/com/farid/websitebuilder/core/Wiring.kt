@@ -57,6 +57,8 @@ import com.farid.websitebuilder.chat.WorkspaceActivityEntry
 import com.farid.websitebuilder.chat.WorkspaceSubagent
 import com.farid.websitebuilder.connectors.GitHubImportSink
 import com.farid.websitebuilder.connectors.GitHubToolExecutor
+import com.farid.websitebuilder.connectors.envTemplateHasRealValues
+import com.farid.websitebuilder.connectors.isEnvTemplatePath
 import com.farid.websitebuilder.connectors.GoogleToolExecutor
 import com.farid.websitebuilder.auth.AuthManager
 import com.farid.websitebuilder.auth.SiteClient
@@ -1609,9 +1611,19 @@ object Wiring {
     /**
      * github_import sink: write the fenced zipball files into this
      * chat's project sandbox. Existing files are kept unless the
-     * call said overwrite=true; every write goes through
+     * call said overwrite=true (the engine cards that first —
+     * ToolDefs.requiresConfirmation); every write goes through
      * [ProjectFiles.writeBytes] (secret/symlink/quota guards), and
      * per-file failures are counted, not fatal to the rest.
+     *
+     * Defence in depth behind parseGitHubZipball's fence: a
+     * sensitive/executable-config target (lexical or canonical,
+     * so a symlinked folder cannot launder `.github/workflows`)
+     * is refused and counted here too, even when overwrite was
+     * confirmed — approval to replace project files is never
+     * approval to plant CI/scripts/hooks. Ordinary website
+     * config (package.json/vite.config) and placeholder env
+     * templates pass, exactly as in the parser.
      */
     fun githubImportSink(
         context: Context,
@@ -1623,10 +1635,12 @@ object Wiring {
         }
         if (dest != null &&
             (ToolDefs.isSecretPath(dest) ||
-                ProjectFiles.isSecretPath(dest))
+                ProjectFiles.isSecretPath(dest) ||
+                ToolDefs.requiresPathConfirmation(dest))
         ) {
             throw IllegalArgumentException(
-                "Refusing to import into a secret path: $dest",
+                "Refusing to import into a sensitive/" +
+                    "executable-config path: $dest",
             )
         }
         withContext(Dispatchers.IO) {
@@ -1641,13 +1655,37 @@ object Wiring {
             }
             var written = 0
             var keptExisting = 0
+            var refusedSensitive = 0
             var failed = 0
             val failures = ArrayList<String>()
+            val refused = ArrayList<String>()
             for (file in files) {
                 val target = if (dest == null) {
                     file.path
                 } else {
                     "$dest/${file.path}"
+                }
+                // Env templates: placeholder-only passes (the
+                // parser already content-fenced it; re-check so
+                // this sink is safe on its own), real values
+                // refuse like any secret.
+                val envTemplate = isEnvTemplatePath(target)
+                val canonical = runCatching {
+                    project.relative(project.resolve(target))
+                }.getOrNull()
+                val sensitive = if (envTemplate) {
+                    envTemplateHasRealValues(
+                        String(file.bytes, Charsets.UTF_8),
+                    )
+                } else {
+                    ToolDefs.requiresPathConfirmation(target) ||
+                        canonical == null ||
+                        ToolDefs.requiresPathConfirmation(canonical)
+                }
+                if (sensitive) {
+                    refusedSensitive++
+                    if (refused.size < 5) refused.add(file.path)
+                    continue
                 }
                 if (!overwrite && project.exists(target)) {
                     keptExisting++
@@ -1675,7 +1713,15 @@ object Wiring {
                 if (keptExisting > 0) {
                     append(
                         " Kept $keptExisting existing file(s) " +
-                            "(pass overwrite=true to replace).",
+                            "(overwrite=true replaces them, " +
+                            "after user confirmation).",
+                    )
+                }
+                if (refusedSensitive > 0) {
+                    append(
+                        " Refused $refusedSensitive sensitive/" +
+                            "executable-config file(s): " +
+                            refused.joinToString(", ") + ".",
                     )
                 }
                 if (failed > 0) {

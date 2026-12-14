@@ -1901,7 +1901,12 @@ class AgentEngine(
                             val console = runCatching {
                                 previewConsoleEntries(files.root)
                             }.getOrDefault(emptyList())
-                            BuildVerify.verifyProject(files, console)
+                            // A verifier crash must finish as an
+                            // honest FAIL, never kill the turn or
+                            // read as verified-done.
+                            runAutoVerify {
+                                BuildVerify.verifyProject(files, console)
+                            }
                         }
                         val resultText = BuildVerify.toolResult(
                             report,
@@ -3083,7 +3088,14 @@ class AgentEngine(
             // timeout, dismissal or handler failure all deny, and
             // the denial is a normal tool result so pairing and
             // history stay intact. Read tools never reach here.
-            val writeTargetExists = if (call.name == ToolDefs.WRITE_FILE) {
+            // Screenshot with an explicit path is a file write:
+            // probe it like write_file so replacing an existing
+            // file cards (a default timestamped path never does).
+            val writeTargetExists = if (
+                call.name == ToolDefs.WRITE_FILE ||
+                (call.name == ToolDefs.BROWSE_SCREENSHOT &&
+                    args.optString("path").isNotBlank())
+            ) {
                 withContext(Dispatchers.IO) {
                     // Fail closed (H1): a probe error classifies
                     // the write as an overwrite, never a create.
@@ -3282,7 +3294,11 @@ class AgentEngine(
                 // probed before the card; if the target appeared
                 // during the wait, this is now an overwrite the
                 // user did not approve as such.
-                if (call.name == ToolDefs.WRITE_FILE && !writeTargetExists) {
+                if ((call.name == ToolDefs.WRITE_FILE ||
+                        call.name == ToolDefs.BROWSE_SCREENSHOT) &&
+                    !writeTargetExists &&
+                    args.optString("path").isNotBlank()
+                ) {
                     val nowExists = withContext(Dispatchers.IO) {
                         runCatching {
                             files.exists(args.optString("path"))
@@ -3658,6 +3674,48 @@ class AgentEngine(
             ToolDefs.WEB_SEARCH -> "Search the web for a " +
                 args.optString("query").length + "-char query: \"" +
                 field("query", 160) + "\""
+            ToolDefs.GITHUB_CODE_SEARCH ->
+                "Search GitHub code for a " +
+                    args.optString("query").length +
+                    "-char query: \"" + field("query", 160) + "\"" +
+                    field("repo", 120).takeIf { it.isNotBlank() }
+                        ?.let { " in $it" }.orEmpty()
+            ToolDefs.BROWSE_SCREENSHOT ->
+                (if (writeTargetExists) {
+                    "Overwrite existing file "
+                } else {
+                    "Save screenshot to "
+                }) + field("path") +
+                    " with a PNG of the current browser page" +
+                    if (ToolDefs.isSensitivePath(
+                            args.optString("path"),
+                        )
+                    ) {
+                        " — sensitive path"
+                    } else {
+                        ""
+                    }
+            ToolDefs.GITHUB_IMPORT -> {
+                val source = field("repoUrl", 200).ifBlank {
+                    listOf(field("owner", 100), field("repo", 100))
+                        .filter { it.isNotBlank() }
+                        .joinToString("/")
+                }
+                "Import GitHub repo " + source +
+                    field("ref", 120).takeIf { it.isNotBlank() }
+                        ?.let { "@$it" }.orEmpty() +
+                    " into " +
+                    field("path").ifBlank { "the project root" } +
+                    if (args["overwrite"]?.asBooleanOrNull() == true) {
+                        ", REPLACING existing project files with " +
+                            "the same paths"
+                    } else {
+                        " (existing files kept)"
+                    } +
+                    ". Secret and sensitive/executable-config " +
+                    "files in the repo are refused/skipped " +
+                    "either way."
+            }
             ToolDefs.DELEGATE_SLICES -> {
                 val slices = args["slices"]?.asArray()?.items ?: emptyList()
                 // Per-slice caps sized from the REAL total
@@ -5289,12 +5347,14 @@ class AgentEngine(
          * only adds an asset, and a note/README write is not a
          * site build — neither should trigger a scaffold check.
          * delegate_slices always counts (coder slices write site
-         * files); the file tools count only for site-shaped paths
-         * ([isSiteMutation]).
+         * files) and github_import always counts (a whole repo
+         * just landed in the project); the file tools count only
+         * for site-shaped paths ([isSiteMutation]).
          */
         val SITE_MUTATION_TOOLS: Set<String> = setOf(
             ToolDefs.WRITE_FILE, ToolDefs.EDIT_FILE,
             ToolDefs.DELETE_FILE, ToolDefs.DELEGATE_SLICES,
+            ToolDefs.GITHUB_IMPORT,
             ExtraBuildTools.MULTI_REPLACE,
             ExtraBuildTools.MOVE_FILE,
             ExtraBuildTools.DELETE_DIR,
@@ -5319,6 +5379,10 @@ class AgentEngine(
             argumentsJson: String,
         ): Boolean {
             if (name == ToolDefs.DELEGATE_SLICES) return true
+            // An import rewrites the project wholesale; the
+            // finish-time auto-verify must run on what landed,
+            // whatever folder it landed in.
+            if (name == ToolDefs.GITHUB_IMPORT) return true
             if (name !in SITE_MUTATION_TOOLS) return false
             val args = Json.parseOrNull(argumentsJson)
                 ?.asObject() ?: return false
@@ -5357,6 +5421,38 @@ class AgentEngine(
             writesSinceVerify: Boolean,
         ): Boolean = writesSinceVerify &&
             (mode == AgentMode.CODER || mode == AgentMode.GENERAL)
+
+        /**
+         * Run the auto-verify check fail-safe: a verifier
+         * exception becomes an honest FAIL report (repair loop /
+         * not-verified-done finish), never a crashed turn and
+         * never a PASS. Cancellation still propagates.
+         */
+        fun runAutoVerify(block: () -> BuildReport): BuildReport =
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                BuildReport(
+                    kind = "unknown",
+                    filesChecked = 0,
+                    findings = listOf(
+                        BuildFinding(
+                            severity = BuildSeverity.ERROR,
+                            code = "VERIFY_CRASHED",
+                            path = null,
+                            line = null,
+                            message = "verify_build itself failed: " +
+                                (e.message
+                                    ?: e.javaClass.simpleName),
+                            fix = "Re-run verify_build; if it " +
+                                "keeps failing, report the site " +
+                                "as unverified instead of done.",
+                        ),
+                    ),
+                )
+            }
 
         /** Fail-safe cap: after this many refusals writes proceed. */
         const val MAX_PLAN_FIRST_BLOCKS: Int = 2
@@ -5882,11 +5978,22 @@ object AgentToolPolicy {
      * no longer evade duplicate detection.
      */
     fun canonicalSignature(name: String, argumentsJson: String): String {
+        // Site aliases sign as their canonical tool with
+        // canonical argument keys, exactly as dispatch runs
+        // them: `move` + SourcePath and `move_file` +
+        // source_path are ONE call to the loop guard, not two.
+        @Suppress("NAME_SHADOWING")
+        val name = ExtraBuildTools.canonical(name)
         val parsed = Json.parseOrNull(argumentsJson)
         val canonical = if (parsed == null) {
             argumentsJson.trim()
         } else {
-            Json.stringify(canonicalValue(parsed))
+            val normalized = parsed.asObject()?.let { obj ->
+                SkillTools.normalizeArgs(
+                    name, ExtraBuildTools.normalizeArgs(name, obj),
+                )
+            } ?: parsed
+            Json.stringify(canonicalValue(normalized))
         }
         val digest = java.security.MessageDigest.getInstance("SHA-256")
             .digest((name + "\n" + canonical).toByteArray(Charsets.UTF_8))
@@ -5910,7 +6017,17 @@ object AgentToolPolicy {
      * are not blocked as duplicates.
      */
     fun loopSignature(name: String, argumentsJson: String): String {
+        // Canonicalise alias name + argument keys first (see
+        // canonicalSignature): alternating spellings of the
+        // same side-effecting call must not evade the guard.
+        @Suppress("NAME_SHADOWING")
+        val name = ExtraBuildTools.canonical(name)
         val parsed = Json.parseOrNull(argumentsJson)?.asObject()
+            ?.let { obj ->
+                SkillTools.normalizeArgs(
+                    name, ExtraBuildTools.normalizeArgs(name, obj),
+                )
+            }
             ?: return canonicalSignature(name, argumentsJson)
         val normalized = if (name in IDENTIFYING_ONLY_TOOLS) {
             // Identifying fields + body hash (pass-4 M2): a

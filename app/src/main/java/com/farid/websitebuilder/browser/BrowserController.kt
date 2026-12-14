@@ -2632,6 +2632,10 @@ class BrowserController(initialWebView: WebView) {
      * native default: Enter submits/clicks, Tab moves focus,
      * Backspace/Delete edit, arrows/Home/End/Page keys move the
      * caret or scroll. Password/OTP fields refuse editing keys.
+     * Focus check: with nothing focused (body), Enter/Backspace/
+     * Delete refuse instead of claiming a press that did
+     * nothing — click/type into a field first; scroll keys and
+     * Tab still work and the result notes the missing focus.
      */
     suspend fun pressKey(key: String): Result<String> {
         return trackedAgentAction { pressKeyInternal(key) }
@@ -2677,8 +2681,10 @@ class BrowserController(initialWebView: WebView) {
 
     /**
      * Find text on the page (browse_find): match count + short
-     * contexts, first match scrolled into view. Read-only; same
-     * charge/epoch/page-gate discipline as snapshot/readText.
+     * contexts. Read-only — it does NOT scroll (scrolling is
+     * actuation: it can trigger lazy-load GETs, which is why
+     * browse_scroll is not a read tool); same charge/epoch/
+     * page-gate discipline as snapshot/readText.
      */
     suspend fun findText(text: String): Result<String> {
         return trackedAgentAction { findTextInternal(text) }
@@ -5462,6 +5468,15 @@ class BrowserController(initialWebView: WebView) {
               if((key==='Backspace'||key==='Delete')&&sensitive){
                 return 'err refusing to edit a password/OTP/payment field; the user must do it themselves';
               }
+              var focused=el&&el!==document.body&&
+                el!==document.documentElement;
+              if(!focused&&(key==='Enter'||key==='Backspace'||
+                   key==='Delete')){
+                return 'err no element is focused, so '+key+
+                  ' would do nothing; browse_click or '+
+                  'browse_type into a field first, then press '+
+                  'the key';
+              }
               var proceed=kd(key);
               if(!proceed)return 'ok pressed '+key+' (page handled it)';
               function insertText(t){
@@ -5553,9 +5568,11 @@ class BrowserController(initialWebView: WebView) {
                   (key==='PageUp'?-1:1));
               }
               var now=document.activeElement;
-              var where=now&&now!==document.body?
+              var where=now&&now!==document.body&&
+                now!==document.documentElement?
                 ' focused='+(now.tagName||'').toLowerCase()+
-                (now.id?'#'+String(now.id).substring(0,40):''):'';
+                (now.id?'#'+String(now.id).substring(0,40):''):
+                ' (no element focused)';
               return 'ok pressed '+key+where;
             })()
         """.trimIndent()
@@ -5564,7 +5581,7 @@ class BrowserController(initialWebView: WebView) {
             (function(){
               var q=__TEXT__;
               var needle=q.toLowerCase();
-              var count=0;var contexts=[];var first=null;var nodes=0;
+              var count=0;var contexts=[];var nodes=0;
               function clean(v){
                 return String(v||'')
                   .replace(/[\u0000-\u001f\u007f]+/g,' ')
@@ -5589,7 +5606,6 @@ class BrowserController(initialWebView: WebView) {
                 if(style.display==='none'||style.visibility==='hidden')continue;
                 while(idx>=0&&count<999){
                   count++;
-                  if(!first)first=parent;
                   if(contexts.length<5){
                     var from=Math.max(0,idx-60);
                     var to=Math.min(text.length,idx+needle.length+60);
@@ -5601,12 +5617,8 @@ class BrowserController(initialWebView: WebView) {
                 }
               }
               if(!count)return 'No matches for "'+q+'" on this page.';
-              if(first&&first.scrollIntoView){
-                first.scrollIntoView({block:'center',behavior:'instant'});
-              }
               var out=count+' match(es) for "'+q+'"'+
-                (count>=999?' (capped)':'')+
-                '; first match scrolled into view:';
+                (count>=999?' (capped)':'')+':';
               for(var i=0;i<contexts.length;i++){
                 out+='\n- '+contexts[i].substring(0,200);
               }

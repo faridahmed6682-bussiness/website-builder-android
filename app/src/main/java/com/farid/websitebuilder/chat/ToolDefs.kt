@@ -221,10 +221,15 @@ object ToolDefs {
      * needs no confirmation: it only moves the viewport of a page
      * whose snapshot/read text are already ungated, and gating
      * every scroll would make ordinary reading unusable.
+     * [BROWSE_SCREENSHOT] is NOT a read tool: it writes a PNG into
+     * the project (and can overwrite an existing file), so
+     * IMAGE/SEARCH never get it; CODER/GENERAL keep it behind the
+     * overwrite/sensitive-path confirmation in
+     * [requiresConfirmation]. It stays in [PRIVATE_READ_TOOLS]
+     * because it reads the live page.
      */
     val BROWSER_READ_TOOLS: Set<String> = setOf(
         BROWSE_SNAPSHOT, BROWSE_READ_TEXT, BROWSE_FIND,
-        BROWSE_SCREENSHOT,
     )
 
     /**
@@ -494,7 +499,12 @@ object ToolDefs {
                 urlTailLength(url) +
                     (urlHostLength(url) - 24).coerceAtLeast(0)
             }
-            WEB_SEARCH -> args.optString("query").length
+            // Code-search query leaves the device to GitHub
+            // exactly like a web-search query: count it in the
+            // same exfiltration budget, or chunked private text
+            // rides out as search terms after a private read.
+            WEB_SEARCH, GITHUB_CODE_SEARCH ->
+                args.optString("query").length
             // Typed text leaves the device into the signed-in
             // page (form fields, search boxes, chat inputs):
             // after a private read it is an exfiltration channel
@@ -524,7 +534,8 @@ object ToolDefs {
                 urlTailLength(url) > 40 || urlHostLength(url) > 48 ||
                     url.length > 160
             }
-            WEB_SEARCH -> args.optString("query").length > 80
+            WEB_SEARCH, GITHUB_CODE_SEARCH ->
+                args.optString("query").length > 80
             BROWSE_TYPE -> args.optString("text").length > 80
             else -> ExtraBuildTools.isExfilRisk(
                 name, args, outboundCharsBefore,
@@ -618,8 +629,17 @@ object ToolDefs {
      * ([outboundChars] is 0 for them); the GitHub fence still
      * refuses secret files/token-shaped content and any write
      * to a non-owned repo (no auto-confirmation flag).
-     * [writeTargetExists] is kept for call-site compatibility;
-     * an overwrite alone no longer gates.
+     * Two local-write exceptions card despite the owner order,
+     * because their payload is not the build the user asked for:
+     * [GITHUB_IMPORT] with overwrite=true (a whole foreign repo
+     * replacing existing project files) or into a sensitive /
+     * executable-config destination, and [BROWSE_SCREENSHOT]
+     * overwriting an existing file ([writeTargetExists], probed
+     * by the engine) or landing on a sensitive path. Sensitive /
+     * executable-config files INSIDE an import bundle are not
+     * carded one by one — they are refused/skipped by the import
+     * fence (parseGitHubZipball + the wiring sink), so approval
+     * of an overwrite can never plant them.
      */
     fun requiresConfirmation(
         name: String,
@@ -692,13 +712,34 @@ object ToolDefs {
             BROWSE_CLICK, BROWSE_TYPE, BROWSE_NAVIGATE,
             BROWSE_BACK, BROWSE_FORWARD, BROWSE_RELOAD,
             BROWSE_PRESS_KEY, BROWSE_HOVER -> false
+            // Screenshot writes a file: a fresh timestamped PNG
+            // runs straight through, replacing an existing file
+            // or landing on a sensitive path cards (the wiring
+            // sink also refuses sensitive paths outright).
+            BROWSE_SCREENSHOT -> writeTargetExists ||
+                (args.optString("path").isNotBlank() &&
+                    isSensitivePath(args.optString("path")))
             // Path-carried data gates too, not just a long query
             // (pass-4 H2): a >160-char tail or >512-char URL is
             // not an ordinary page fetch.
             WEB_FETCH -> urlQueryLength(args.optString("url")) > 64 ||
                 urlTailLength(args.optString("url")) > 160 ||
                 args.optString("url").length > 512
-            WEB_SEARCH -> args.optString("query").length > 200
+            WEB_SEARCH, GITHUB_CODE_SEARCH ->
+                args.optString("query").length > 200
+            // Import is a local bulk write of foreign content,
+            // not a GitHub write: overwriting existing project
+            // files, or importing into a sensitive/executable
+            // destination, needs the user's OK first. A plain
+            // import that keeps existing files runs straight
+            // through; sensitive/executable files inside the
+            // bundle are refused by the import fence either way.
+            GITHUB_IMPORT ->
+                args.optBoolean("overwrite", false) ||
+                    (args.optString("path").isNotBlank() &&
+                        requiresPathConfirmation(
+                            args.optString("path"),
+                        ))
             // Owner order: GitHub write/build work never blocks
             // on a permission card (background write failed
             // waiting for a confirmation nobody could give,
@@ -1056,7 +1097,10 @@ object ToolDefs {
                 "element): Enter, Escape, Tab, Backspace, Delete, " +
                 "Space, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, " +
                 "Home, End, PageUp or PageDown. Enter submits the " +
-                "focused form; Tab moves focus to the next field.",
+                "focused form; Tab moves focus to the next field. " +
+                "Enter/Backspace/Delete need a focused element " +
+                "(click/type into a field first) and refuse " +
+                "without one.",
             props(
                 "key" to mapOf(
                     "type" to "string",
@@ -1074,8 +1118,9 @@ object ToolDefs {
         tool(
             BROWSE_FIND,
             "Find text on the current browser page: reports how " +
-                "many matches, short context around the first few, " +
-                "and scrolls the first match into view.",
+                "many matches and short context around the first " +
+                "few. Read-only — it does not scroll the page " +
+                "(use browse_scroll for that).",
             props(
                 "text" to str("Text to find on the page.", 200),
             ),
@@ -1368,11 +1413,16 @@ object ToolDefs {
             GITHUB_IMPORT,
             "Import a GitHub repo into the current project: " +
                 "downloads its zipball and writes the files into " +
-                "the project (secret/credential files and .git " +
-                "are never imported; large/binary files over the " +
-                "per-file cap are skipped and reported). Existing " +
-                "project files are kept unless overwrite=true. " +
-                "Then inspect/work with the file tools.",
+                "the project (secret/credential files, .git and " +
+                "sensitive/executable-config files such as CI " +
+                "workflows and shell scripts are never imported " +
+                "and are reported as skipped; ordinary website " +
+                "config like package.json/vite.config is kept; " +
+                "files over the import caps are skipped and " +
+                "reported). Existing project files are kept " +
+                "unless overwrite=true, which asks the user to " +
+                "confirm first. Then inspect/work with the " +
+                "file tools.",
             props(
                 "repoUrl" to str(
                     "GitHub repo URL or owner/repo, e.g. " +
