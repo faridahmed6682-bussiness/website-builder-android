@@ -16,6 +16,7 @@ import com.farid.websitebuilder.bg.AgentTurnOutcome
 import com.farid.websitebuilder.bg.AgentTurnRunner
 import com.farid.websitebuilder.bg.AgentWorkService
 import com.farid.websitebuilder.bg.LiveCallBridge
+import com.farid.websitebuilder.bg.LiveKeyLease
 import com.farid.websitebuilder.bg.LiveCallListener
 import com.farid.websitebuilder.bg.LiveCallReply
 import com.farid.websitebuilder.bg.LiveCallPhase
@@ -31,6 +32,7 @@ import com.farid.websitebuilder.chat.ChatWorkspaceStore
 import com.farid.websitebuilder.chat.SessionStore
 import com.farid.websitebuilder.chat.TurnRequest
 import com.farid.websitebuilder.keys.KeyPool
+import com.farid.websitebuilder.keys.KeyProvider
 import com.farid.websitebuilder.keys.KeyStore
 import com.farid.websitebuilder.net.ModelCatalog
 import com.farid.websitebuilder.net.Providers
@@ -209,6 +211,30 @@ class App : Application() {
         }
         LiveCallBridge.richReplyProvider = { spoken, progress ->
             liveReplyRich(spoken, progress)
+        }
+        LiveCallBridge.liveModelOrderProvider = {
+            ModelCatalog.liveCallOrder(
+                Prefs.get(this).pinnedModelProvider,
+                Prefs.get(this).pinnedModelId,
+            ).map { it.model }
+        }
+        LiveCallBridge.liveKeyProvider = { excludeIds ->
+            keyPool.acquire(KeyProvider.GEMINI, excludeIds)?.let { lease ->
+                LiveKeyLease(
+                    id = lease.id,
+                    value = lease.value,
+                    isStillValid = { keyPool.leaseStillValid(lease) },
+                    recordSuccess = {
+                        keyPool.recordSuccess(lease.id, lease.acquiredAtMs)
+                    },
+                    recordFailure = { code ->
+                        keyPool.recordFailure(
+                            lease.id, code,
+                            callStartedMs = lease.acquiredAtMs,
+                        )
+                    },
+                )
+            }
         }
         LiveCallBridge.listener = object : LiveCallListener {
             override fun onTranscript(text: String, isFinal: Boolean) {

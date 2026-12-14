@@ -609,9 +609,10 @@ object Notifications {
         endPendingIntent: PendingIntent,
         phase: LiveCallPhase = LiveCallPhase.LISTENING,
         /** Bridge detail (activity / spoken summary); wins over [phase] text. */
-        statusTextOverride: String? = null
+        statusTextOverride: String? = null,
+        talkPendingIntent: PendingIntent? = null
     ): Notification {
-        ensureChannels(context)
+        ensureFgsChannels(context)
         // CallStyle shows the person on the lock screen by design
         // (it is the caller), so the custom name + avatar belong
         // here; there is no separate public version to keep generic.
@@ -647,11 +648,21 @@ object Notifications {
             .setUsesChronometer(true)
             .setContentIntent(openAppPendingIntent(context, 1104, openLiveCall = true))
             .setStyle(NotificationCompat.CallStyle.forOngoingCall(person, endPendingIntent))
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .addAction(
                 R.drawable.ic_stat_notification,
                 context.getString(if (muted) R.string.call_unmute else R.string.call_mute),
                 mutePendingIntent
             )
+            .apply {
+                if (talkPendingIntent != null) {
+                    addAction(
+                        R.drawable.ic_stat_notification,
+                        "Talk / Resume",
+                        talkPendingIntent,
+                    )
+                }
+            }
             .build()
     }
 }

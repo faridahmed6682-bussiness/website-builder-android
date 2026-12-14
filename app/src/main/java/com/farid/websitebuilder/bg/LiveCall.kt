@@ -65,6 +65,9 @@ interface GeminiLiveTransport {
     suspend fun start(listener: LiveCallListener)
     suspend fun sendAudio(pcm16: ByteArray)
     suspend fun stop()
+    fun setMuted(value: Boolean) {}
+    fun setSuspended(value: Boolean) {}
+    fun interrupt() {}
 }
 
 /**
@@ -209,6 +212,12 @@ class LiveCall(
     /** Index into VoiceCommands.recognitionLanguageChain (STT fallback). */
     private var recognitionLanguageIndex = 0
     private var lastSpokenText: String? = null
+    /** Last partial transcript: DONE-stop often yields NO_MATCH with no
+     *  final on OEM recognizers; the partial must not be lost. */
+    private var lastPartialText: String = ""
+    private var finalizing = false
+    private var recognizerSessionSeq = 0
+    private var zeroPartialErrors = 0
 
     private val bengali: Locale = Locale.forLanguageTag("bn-BD")
 
@@ -474,14 +483,18 @@ class LiveCall(
             ensureBridge()
             when (phase) {
                 LiveCallPhase.LISTENING -> {
-                    if (recognizerActive) {
+                    if (transport != null) {
+                        transport?.interrupt()
+                        setPhase(LiveCallPhase.LISTENING)
+                    } else if (recognizerActive) {
+                        finalizing = true
                         recognizer?.stopListening()
+                    } else if (lastPartialText.isNotBlank()) {
+                        val partial = lastPartialText; lastPartialText = ""
+                        handleFinalTranscript(partial)
                     } else {
-                        // Restart gap: cancel the pending restart and
-                        // finalize to IDLE instead of losing the tap
-                        // while listening silently resumes (M10).
                         restartSeq++
-                        setPhase(LiveCallPhase.IDLE)
+                        startListening()
                     }
                 }
                 LiveCallPhase.SPEAKING -> {
@@ -506,6 +519,7 @@ class LiveCall(
     }
 
     fun setMuted(value: Boolean) {
+        transport?.setMuted(value)
         post {
             muted = value
             touchActivity()
@@ -587,6 +601,7 @@ class LiveCall(
                 listener.onCallStatus("Live call paused", msg)
             }
             restartSeq++
+            transport?.setSuspended(true)
             recognizer?.cancel()
             recognizerActive = false
             tts?.stop()
@@ -698,6 +713,7 @@ class LiveCall(
             }
             focusSuspended = false
             focusTimeoutNotified = false
+            transport?.setSuspended(false)
             listener.onFocusSuspendedChanged(false)
             ducked = false
             duckSeq++
@@ -968,6 +984,26 @@ class LiveCall(
         try {
             ensureRecognizer().startListening(intent)
             recognizerActive = true
+            // Session watchdog: a recognizer that never calls back
+            // wedged LISTENING forever (DONE did nothing). Recreate
+            // and restart, submitting any partial first.
+            val session = ++recognizerSessionSeq
+            mainHandler.postDelayed({
+                if (session == recognizerSessionSeq && recognizerActive &&
+                    callActive && !muted && !focusSuspended
+                ) {
+                    recognizerActive = false
+                    runCatching { recognizer?.destroy() }
+                    recognizer = null
+                    val partial = lastPartialText
+                    if (finalizing && partial.isNotBlank()) {
+                        finalizing = false; lastPartialText = ""
+                        handleFinalTranscript(partial)
+                    } else {
+                        ensureListeningDelayed()
+                    }
+                }
+            }, RECOGNIZER_SESSION_TIMEOUT_MS)
             // Mic open is not the phase while thinking/speaking: the panel
             // keeps showing THINKING/SPEAKING, commands still get heard.
             if (phase != LiveCallPhase.THINKING && phase != LiveCallPhase.SPEAKING) {
@@ -1530,17 +1566,48 @@ class LiveCall(
 
         override fun onError(error: Int) {
             recognizerActive = false
+            recognizerSessionSeq++
+            val resolved = VoiceCommands.resolveFinal(
+                final = "", lastPartial = lastPartialText,
+                finalizing = finalizing, error = error,
+            )
+            if (resolved != null) {
+                finalizing = false; lastPartialText = ""; zeroPartialErrors = 0
+                handleFinalTranscript(resolved)
+                return
+            }
+            finalizing = false
+            if (lastPartialText.isBlank()) zeroPartialErrors++ else zeroPartialErrors = 0
+            lastPartialText = ""
+            // Missing bn pack often surfaces as NO_MATCH/CLIENT, not
+            // LANGUAGE_*: advance chain after repeated zero-partial.
+            if (zeroPartialErrors >= 2) {
+                val chain = VoiceCommands.recognitionLanguageChain(
+                    Locale.getDefault().toLanguageTag(),
+                )
+                if (recognitionLanguageIndex < chain.lastIndex) {
+                    recognitionLanguageIndex++
+                    zeroPartialErrors = 0
+                    consecutiveErrors = 0
+                }
+            }
             onRecognitionError(error)
         }
 
         override fun onResults(results: Bundle?) {
             recognizerActive = false
+            recognizerSessionSeq++
+            finalizing = false
             val text = results
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.firstOrNull()?.trim().orEmpty()
-            if (text.isEmpty()) {
+            if (text.isEmpty() && lastPartialText.isNotBlank()) {
+                val partial = lastPartialText; lastPartialText = ""
+                handleFinalTranscript(partial)
+            } else if (text.isEmpty()) {
                 onRecognitionError(SpeechRecognizer.ERROR_NO_MATCH)
             } else {
+                lastPartialText = ""
                 handleFinalTranscript(text)
             }
         }
@@ -1554,6 +1621,7 @@ class LiveCall(
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.firstOrNull()?.trim().orEmpty()
             if (text.isEmpty()) return
+            lastPartialText = text
             // Pass-5 L8: talking without a final is activity — partials
             // never touched the idle clock, so a long spoken sentence
             // could idle-end mid-utterance. (Muted/suspended partials
@@ -1629,6 +1697,7 @@ class LiveCall(
         /** Under the 4000-char TextToSpeech input limit, with margin. */
         const val MAX_TTS_CHUNK_CHARS = 3_900
         const val RESTART_DELAY_MS = 350L
+        const val RECOGNIZER_SESSION_TIMEOUT_MS = 30_000L
         const val BUSY_RETRY_DELAY_MS = 800L
         const val MAX_RETRY_DELAY_MS = 4_000L
         const val MAX_CONSECUTIVE_ERRORS = 5

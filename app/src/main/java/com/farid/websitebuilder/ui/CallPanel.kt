@@ -197,8 +197,8 @@ class CallPanel private constructor(
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM,
-            ),
+                Gravity.TOP,
+            ).apply { topMargin = dp(104) },
         )
         activity.onBackPressedDispatcher.addCallback(activity, backCallback)
         ContextCompat.registerReceiver(
@@ -428,26 +428,26 @@ class CallPanel private constructor(
             background = ringDrawable(color(R.color.tertiary))
             alpha = 0f
         }
-        avatarFrame.addView(ring, FrameLayout.LayoutParams(dp(92), dp(92)).apply {
+        avatarFrame.addView(ring, FrameLayout.LayoutParams(dp(54), dp(54)).apply {
             gravity = Gravity.CENTER
         })
         // The real avatar (user-chosen photo or generated default)
         // and assistant name — this used to be a hardcoded initial glyph
         // on a gradient, ignoring avatar set/change entirely.
-        avatarView = AvatarView.create(activity, sizeDp = 68f).apply {
+        avatarView = AvatarView.create(activity, sizeDp = 44f, showStatusDot = true).apply {
             contentDescription = activity.getString(R.string.call_assistant)
         }
         avatarFrame.addView(
             avatarView,
-            FrameLayout.LayoutParams(dp(68), dp(68)).apply {
+            FrameLayout.LayoutParams(dp(44), dp(44)).apply {
                 gravity = Gravity.CENTER
             },
         )
-        root.addView(avatarFrame, LinearLayout.LayoutParams(dp(100), dp(100)))
+        root.addView(avatarFrame, LinearLayout.LayoutParams(dp(56), dp(56)))
 
         nameText = TextView(activity).apply {
             text = AvatarStore.assistantDisplayName(activity)
-            textSize = 20f
+            textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             maxLines = 1
@@ -476,7 +476,7 @@ class CallPanel private constructor(
         transcriptText = TextView(activity).apply {
             textSize = 13f
             gravity = Gravity.CENTER
-            maxLines = 3
+            maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             setLineSpacing(0f, 1.25f)
             setTextColor(color(R.color.text_secondary))
@@ -496,8 +496,8 @@ class CallPanel private constructor(
             setOnClickListener { onTapToTalk() }
         }
         root.addView(tapButton, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(52),
-        ).apply { topMargin = dp(14); bottomMargin = dp(14) })
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(40),
+        ).apply { topMargin = dp(8); bottomMargin = dp(8) })
 
         // Mute | Speaker | End call
         val controls = LinearLayout(activity).apply {
@@ -563,7 +563,7 @@ class CallPanel private constructor(
         val column = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            addView(button, LinearLayout.LayoutParams(dp(64), dp(64)))
+            addView(button, LinearLayout.LayoutParams(dp(48), dp(48)))
             addView(labelView, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -644,6 +644,11 @@ class CallPanel private constructor(
             )
         }
         tintStripDot(state)
+        if (::avatarView.isInitialized) {
+            avatarView.isWorking = state.inCall &&
+                (state.phase == LiveCallPhase.THINKING ||
+                    state.phase == LiveCallPhase.SPEAKING)
+        }
         if (!isShowing) return
 
         statusText.text = when {

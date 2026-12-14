@@ -699,6 +699,24 @@ object VoiceCommands {
      * LiveCall walks this chain before giving up, and says so on the
      * panel when it leaves Bengali.
      */
+    /**
+     * DONE-stop final resolution: OEM recognizers often answer a manual
+     * stop with NO_MATCH/SPEECH_TIMEOUT/CLIENT and no final, losing the
+     * spoken words. Submit the last partial once in that case.
+     * Error codes: NO_MATCH=7, SPEECH_TIMEOUT=6, CLIENT=5.
+     */
+    fun resolveFinal(
+        final: String,
+        lastPartial: String,
+        finalizing: Boolean,
+        error: Int,
+    ): String? {
+        if (final.isNotBlank()) return final.trim()
+        if (!finalizing) return null
+        if (error !in setOf(5, 6, 7)) return null
+        return lastPartial.trim().takeIf { it.isNotBlank() }
+    }
+
     fun recognitionLanguageChain(defaultTag: String): List<String> =
         listOf("bn-BD", "bn", defaultTag.trim())
             .filter { it.isNotBlank() }

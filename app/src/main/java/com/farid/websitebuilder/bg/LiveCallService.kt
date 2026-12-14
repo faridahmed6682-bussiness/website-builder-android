@@ -46,6 +46,14 @@ object LiveCallBridge {
 
     @Volatile
     var listener: LiveCallListener? = null
+
+    /** Own-Gemini-key lease for Gemini Live (core wires KeyPool). */
+    @Volatile
+    var liveKeyProvider: ((Set<String>) -> LiveKeyLease?)? = null
+
+    /** Pinned live model order (gemini-4-live first by default). */
+    @Volatile
+    var liveModelOrderProvider: (() -> List<String>)? = null
 }
 
 /** UI-observable live-call state (panel + notification stay in sync). */
@@ -64,7 +72,8 @@ data class LiveCallUiState(
      * callActive latch never cleared after a refused start — every
      * later phone tap only reopened the panel.
      */
-    val lastEndedAtWallMs: Long = 0L
+    val lastEndedAtWallMs: Long = 0L,
+    val statusText: String? = null,
 )
 
 /**
@@ -340,18 +349,35 @@ class LiveCallService : Service() {
             liveCall = call
             _state.value = LiveCallUiState(
                 inCall = true, muted = false,
-                phase = LiveCallPhase.LISTENING, startedAtWallMs = startedAtWallMs
+                phase = LiveCallPhase.IDLE, startedAtWallMs = startedAtWallMs
             )
             startCallWatchdog(gen)
             // Calling models in owner order (gemini-4-live first,
             // gemini-3.8-live fallback; Providers.liveCallChain).
             // Realtime transport is not built yet, so this falls back
             // honestly to tap-to-talk and says so on the panel.
-            call.startWithTransport(
-                UnavailableGeminiLiveTransport(
-                    Providers.liveCallChain().map { it.model },
-                ),
-            )
+            val models = LiveCallBridge.liveModelOrderProvider?.invoke()
+                ?.takeIf { it.isNotEmpty() }
+                ?: Providers.liveCallChain().map { it.model }
+            val keyProvider = LiveCallBridge.liveKeyProvider
+            if (keyProvider != null) {
+                call.startWithTransport(
+                    GeminiLiveClient(
+                        context = this,
+                        models = models,
+                        keyProvider = keyProvider,
+                        agentRunner = { request ->
+                            val rich = LiveCallBridge.richReplyProvider
+                            if (rich != null) rich(request) {}.text
+                            else LiveCallBridge.replyProvider
+                                ?.invoke(request) {}
+                                ?: "Assistant is not ready yet."
+                        },
+                    ),
+                )
+            } else {
+                call.startWithTransport(UnavailableGeminiLiveTransport(models))
+            }
             replayPendingSetupEvents(gen)
         } catch (_: RuntimeException) {
             // BG-19: setup threw after promotion — tear down fully
@@ -400,8 +426,19 @@ class LiveCallService : Service() {
         ) {
             _state.value = _state.value.copy(focusSuspended = suspended)
         }
-        if (!suspended && callStatusText == FOCUS_SUSPENDED_TEXT) {
+        if (!suspended &&
+            callStatusText?.startsWith("Live call paused for another call") == true
+        ) {
             callStatusText = null
+            if (_state.value.inCall) {
+                _state.value = _state.value.copy(statusText = null)
+            }
+        }
+        if (suspended && _state.value.inCall &&
+            (_state.value.phase == LiveCallPhase.LISTENING ||
+                _state.value.phase == LiveCallPhase.SPEAKING)
+        ) {
+            _state.value = _state.value.copy(phase = LiveCallPhase.IDLE)
         }
     }
 
@@ -533,6 +570,9 @@ class LiveCallService : Service() {
                 )
             ) {
                 callStatusText = text.takeIf { it.isNotBlank() }
+                if (_state.value.inCall) {
+                    _state.value = _state.value.copy(statusText = callStatusText)
+                }
             }
             if (_state.value.inCall) {
                 Notifications.notifyForegroundSafe(
@@ -554,7 +594,12 @@ class LiveCallService : Service() {
 
         override fun onPhase(phase: LiveCallPhase) {
             if (!isCurrentCall(gen)) return
-            _state.value = _state.value.copy(phase = phase)
+            _state.value = _state.value.copy(
+                phase = if (_state.value.focusSuspended &&
+                    (phase == LiveCallPhase.LISTENING ||
+                        phase == LiveCallPhase.SPEAKING)
+                ) LiveCallPhase.IDLE else phase,
+            )
             // Backgroundে নোটিফিকেশনই কল স্ক্রিন: পর্যায় বদলালে তার
             // লেখাও বদলাক (আগে সবসময় "শুনছি" দেখাত)। inCall গার্ড:
             // কল শেষের IDLE যেন সরানো নোটিফিকেশন ফিরিয়ে না আনে।
@@ -595,6 +640,7 @@ class LiveCallService : Service() {
         else System.currentTimeMillis(),
         mutePendingIntent = servicePendingIntent(ACTION_TOGGLE_MUTE, 1301),
         endPendingIntent = servicePendingIntent(ACTION_END, 1302),
+        talkPendingIntent = servicePendingIntent(ACTION_TAP_TO_TALK, 1303),
         phase = _state.value.phase,
         statusTextOverride = callStatusText
     )
@@ -784,6 +830,9 @@ class LiveCallService : Service() {
                 focusLostPermanently = true
                 focusAwaitingGain = true
                 showFocusSuspendedStatus()
+                focusRetryGeneration = gen
+                mainHandler.removeCallbacks(focusRetry)
+                mainHandler.postDelayed(focusRetry, FOCUS_RETRY_MS)
             }
             else -> {
                 focusLostPermanently = true
@@ -884,7 +933,7 @@ class LiveCallService : Service() {
         const val ACTION_TOGGLE_MUTE = "com.farid.websitebuilder.bg.CALL_TOGGLE_MUTE"
         const val ACTION_TAP_TO_TALK = "com.farid.websitebuilder.bg.CALL_TAP_TO_TALK"
         private const val WAKE_LOCK_TIMEOUT_MS = 60 * 60 * 1000L
-        private const val FOCUS_RETRY_MS = 30_000L
+        private const val FOCUS_RETRY_MS = 3_000L
         private const val FOCUS_SUSPENDED_TEXT =
             "Live call paused for another call — it will resume when that call ends."
         /** BG-10: generous call ceiling. */
