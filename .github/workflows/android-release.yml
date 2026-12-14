@@ -541,7 +541,7 @@ jobs:
           # visibility (library ones included) but only our own
           # components are hard-asserted, so a library update cannot
           # redden CI without a real change to our surface.
-          if ! "$aapt2" dump xmltree dist/website-builder-release.apk AndroidManifest.xml > app/build/packaged-manifest.txt 2>&1; then
+          if ! "$aapt2" dump xmltree --file AndroidManifest.xml dist/website-builder-release.apk > app/build/packaged-manifest.txt 2>&1; then
             cat app/build/packaged-manifest.txt
             echo "::error title=Manifest::aapt2 dump xmltree failed; cannot verify the packaged manifest. Refusing to publish."
             exit 1
