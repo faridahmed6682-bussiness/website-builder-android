@@ -37,7 +37,11 @@ class BootReceiver : BroadcastReceiver() {
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_MY_PACKAGE_REPLACED -> {
                 val posted = runCatching {
-                    ResumeCheckWorker.postResumePrompts(context.applicationContext)
+                    // Boot/update: the process that owned any running
+                    // turn is gone (P4-BG-01 owner-dead variant).
+                    ResumeCheckWorker.postResumePrompts(
+                        context.applicationContext, ownerDead = true
+                    )
                 }.isSuccess
                 if (!posted) enqueueResumeCheck(context)
             }
@@ -104,7 +108,6 @@ class CheckpointDismissReceiver : BroadcastReceiver() {
                 checkpoint.jobId == jobId &&
                 (promptedAtMs == 0L || checkpoint.updatedAtMs <= promptedAtMs)
             if (checkpointCleared) {
-                AgentCheckpoint.clear(appContext)
                 checkpoint?.chatId?.let { dismissedChatIds.add(it) }
                 changed = true
             }
@@ -112,11 +115,16 @@ class CheckpointDismissReceiver : BroadcastReceiver() {
             val queuedRemoved = queuedEntry != null &&
                 (promptedAtMs == 0L || queuedEntry.updatedAtMs <= promptedAtMs)
             if (queuedRemoved) {
-                AgentCheckpoint.removeQueued(appContext, jobId)
                 queuedEntry?.job?.chatId?.let { dismissedChatIds.add(it) }
                 changed = true
             }
             if (!changed) return@runCatching
+            // P4-BG-06: slot + queue entry in ONE commit.
+            AgentCheckpoint.clearCheckpointAndQueued(
+                appContext,
+                clearCheckpoint = checkpointCleared,
+                removeJobId = if (queuedRemoved) jobId else null
+            )
             // P3-BG-10: dismissing is a permanent "no" for this job,
             // so its persisted turn text goes too — unless another
             // remaining checkpoint/queue entry for the same chat
@@ -137,6 +145,9 @@ class CheckpointDismissReceiver : BroadcastReceiver() {
             // P3-BG-10: surface the next queued jobs past the prompt
             // cap now that one prompt is gone, instead of waiting for
             // the next boot/update (where the 48h expiry may win).
+            // P4-BG-01: LIVE variant — dismissing a prompt while a
+            // turn runs must never flip that turn's checkpoint to
+            // interrupted or prompt for the running/queued jobs.
             ResumeCheckWorker.postResumePrompts(appContext)
         }
     }
@@ -188,51 +199,99 @@ class ResumeCheckWorker(
 
     companion object {
         /**
-         * Post resume / needs-input prompts for the checkpoint plus any
-         * persisted queued or deferred jobs (BG-05). Shared by the boot
-         * receiver (direct, BG-16) and this worker. Expired entries
-         * are dropped by [AgentCheckpoint.load] / [AgentCheckpoint.loadQueue].
+         * Post resume / needs-input prompts for the checkpoint plus
+         * any persisted queued or deferred jobs (BG-05).
+         *
+         * P4-BG-01: two variants. [ownerDead] = true only when the
+         * process/turn that owned a `running` checkpoint is known
+         * gone (boot, app update, FGS timeout): a running checkpoint
+         * is converted to interrupted and queued jobs are prompted.
+         * The default LIVE variant (dismiss re-prompt, resume-check
+         * worker, process start) never converts a checkpoint whose
+         * turn is still running in this process and never prompts
+         * for the running job or for queued jobs that will run
+         * automatically behind it — the old unconditional conversion
+         * flipped a live turn to interrupted and posted a spurious
+         * resume prompt for it whenever any old prompt was dismissed
+         * mid-turn. Deferred needs-input/interrupted outcomes are
+         * finished jobs and are prompted in both variants.
          */
-        fun postResumePrompts(context: Context) {
+        fun postResumePrompts(context: Context, ownerDead: Boolean = false) {
             var checkpoint = AgentCheckpoint.load(context)
             val queued = AgentCheckpoint.loadQueue(context)
             if (checkpoint == null && queued.isEmpty()) return
+            val serviceState = AgentWorkService.state.value
+            val turnRunning = serviceState.running
 
-            // Boot/update means the process that owned a `running` turn is
-            // gone: surface it as interrupted (persisted, so the resume tap
-            // and the next launch agree) instead of leaving a stale `running`.
             if (checkpoint != null &&
                 checkpoint.state == AgentCheckpoint.STATE_RUNNING
             ) {
-                AgentCheckpoint.save(
-                    context,
-                    AgentJob(checkpoint.jobId, checkpoint.chatId, checkpoint.label),
-                    AgentCheckpoint.STATE_INTERRUPTED,
-                )
-                // Reload so the prompt carries the post-save
-                // updatedAtMs (P3-BG-10 dismiss guard).
-                checkpoint = AgentCheckpoint.load(context) ?: checkpoint
+                if (turnRunning && !ownerDead &&
+                    checkpoint.jobId == serviceState.jobId
+                ) {
+                    // Live turn owns this checkpoint: leave it (and
+                    // its state) entirely alone.
+                    checkpoint = null
+                } else {
+                    // Owner is gone (boot/update/timeout, or a worker
+                    // after process death): surface as interrupted,
+                    // persisted so the resume tap and the next launch
+                    // agree, instead of leaving a stale `running`.
+                    AgentCheckpoint.save(
+                        context,
+                        AgentJob(checkpoint.jobId, checkpoint.chatId, checkpoint.label),
+                        AgentCheckpoint.STATE_INTERRUPTED,
+                    )
+                    // Reload so the prompt carries the post-save
+                    // updatedAtMs (P3-BG-10 dismiss guard).
+                    checkpoint = AgentCheckpoint.load(context) ?: checkpoint
+                }
             }
 
             val prompted = mutableSetOf<String>()
-            if (checkpoint != null) {
+            if (turnRunning && !ownerDead) {
+                // Never prompt for the job that is running right now.
+                serviceState.jobId?.let { prompted.add(it) }
+            }
+            if (checkpoint != null && prompted.add(checkpoint.jobId)) {
                 postPrompt(
                     context, checkpoint.jobId, checkpoint.chatId,
                     checkpoint.state, checkpoint.updatedAtMs
                 )
-                prompted.add(checkpoint.jobId)
             }
-            // Queued/deferred jobs that never held the checkpoint slot:
-            // offer each one too (capped so a long queue cannot spam;
-            // dismissing/resuming one re-prompts the rest, P3-BG-10).
+            // Queued/deferred jobs that never held the checkpoint
+            // slot: offer each one too (capped so a long queue cannot
+            // spam; dismissing one re-prompts the rest, P3-BG-10, and
+            // a resume tap promotes its entry out of the queue via
+            // AgentCheckpoint.promoteQueued, P4-BG-02). Still-queued
+            // jobs behind a live turn run automatically — prompting
+            // them mid-turn would be a dead tap, so the live variant
+            // skips them until the turn ends.
             for (entry in queued) {
                 if (prompted.size >= MAX_PROMPTS) break
+                if (entry.state == AgentCheckpoint.STATE_QUEUED &&
+                    turnRunning && !ownerDead
+                ) continue
                 if (!prompted.add(entry.job.jobId)) continue
                 postPrompt(
                     context, entry.job.jobId, entry.job.chatId,
                     entry.state, entry.updatedAtMs
                 )
             }
+        }
+
+        /**
+         * P4-BG-02/11: process-start surfacing for App wiring —
+         * replaces a running-only check. An already-interrupted
+         * checkpoint (e.g. its boot prompt was dropped because
+         * notifications were denied or the channel deleted) and
+         * persisted queued/deferred jobs are re-offered when the
+         * user opens the app, not only at the next boot/update.
+         * Live variant: a turn already running in this process is
+         * never converted or prompted.
+         */
+        fun surfaceAtProcessStart(context: Context) {
+            postResumePrompts(context, ownerDead = false)
         }
 
         private const val MAX_PROMPTS = 3
@@ -256,7 +315,10 @@ class ResumeCheckWorker(
                         "একটি প্রশ্ন আছে", "উত্তর দিতে ট্যাপ করুন",
                         needsInput = true,
                         clearCheckpointOnDismiss = true,
-                        checkpointUpdatedAtMs = updatedAtMs
+                        checkpointUpdatedAtMs = updatedAtMs,
+                        // P4-BG-01: re-posts (dismiss re-prompt) must
+                        // not re-heads-up still-visible HIGH prompts.
+                        onlyAlertOnce = true
                     )
                 else ->
                     Notifications.resumeNotification(

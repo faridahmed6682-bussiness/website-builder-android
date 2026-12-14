@@ -122,6 +122,24 @@ class CooldownStore {
     }
 
     /**
+     * Pass-4 H1: re-enabling a key must also clear its per-model
+     * quota parks (`quota:<keyId>:<provider>:<model>`), or the key
+     * stays unusable for every model it was quota-parked on.
+     */
+    fun reEnableKey(keyId: String) {
+        reEnable(keyId)
+        val prefix = "quota:$keyId:"
+        for ((id, e) in entries) {
+            if (!id.startsWith(prefix)) continue
+            synchronized(e) {
+                e.disabled = false
+                e.cooldownUntilMs = 0L
+                e.cooldownSetMs = 0L
+            }
+        }
+    }
+
+    /**
      * Evict entries that carry no live state (L7): not disabled, not
      * parked, and idle past a day. Deleted keys and rotated discovery
      * model ids must not accumulate for the process lifetime.
@@ -164,7 +182,12 @@ class CooldownStore {
         // Clamp restored values (L7): a corrupt/hostile snapshot must
         // not park a key for years or poison the counters.
         val nowMs = System.currentTimeMillis()
-        snapshot.forEach { (id, fields) ->
+        // Pass-4 L7: cap entry count / id length so a corrupt or
+        // hostile snapshot cannot allocate unbounded state.
+        snapshot.entries.take(MAX_RESTORED_ENTRIES).forEach { (id, fields) ->
+            if (id.isBlank() || id.length > MAX_RESTORED_ID_CHARS) {
+                return@forEach
+            }
             val e = entry(id)
             synchronized(e) {
                 e.disabled = fields["disabled"] as? Boolean ?: false
@@ -175,13 +198,16 @@ class CooldownStore {
                     ?.toLong() ?: 0L).coerceIn(0L, nowMs)
                 e.usesToday = ((fields["usesToday"] as? Number)?.toInt() ?: 0)
                     .coerceIn(0, MAX_RESTORED_USES)
-                e.dayBucket = fields["dayBucket"] as? String ?: ""
+                e.dayBucket = (fields["dayBucket"] as? String ?: "").take(32)
                 e.lastUsedMs = ((fields["lastUsedMs"] as? Number)?.toLong() ?: 0L)
                     .coerceIn(0L, nowMs)
                 e.recentUsesMs.clear()
+                // Sorted (pass-4 L7): window pruning in
+                // tryReserve/reserveLanePacing assumes head = oldest.
                 (fields["recentUsesMs"] as? List<*>)?.asSequence()
                     ?.mapNotNull { (it as? Number)?.toLong() }
                     ?.filter { it in (nowMs - 60 * 60_000L)..nowMs }
+                    ?.sorted()
                     ?.take(MAX_RESTORED_RECENT_USES)
                     ?.forEach { e.recentUsesMs.addLast(it) }
                 e.pruned = false
@@ -194,6 +220,8 @@ class CooldownStore {
         const val MAX_RESTORED_PARK_MS = 7 * 24 * 60 * 60_000L
         const val MAX_RESTORED_USES = 1_000_000
         const val MAX_RESTORED_RECENT_USES = 1_000
+        const val MAX_RESTORED_ENTRIES = 10_000
+        const val MAX_RESTORED_ID_CHARS = 512
     }
 }
 
@@ -221,6 +249,8 @@ data class RoutedResult(
 class NoProviderAvailableException(
     val attempts: Int,
     val lastError: ApiException?,
+    /** A trains-on-prompts lane was actually sent the prompt. */
+    val trainsOnPrompts: Boolean = false,
 ) : Exception(
     "No provider available after $attempts attempt(s)" +
         (lastError?.let { ": ${it.message}" } ?: " (all keys/lanes parked or none configured)"),
@@ -232,8 +262,11 @@ class NoProviderAvailableException(
  * does not silently restart on another model (the UI would show the text
  * twice); the caller decides whether to retry the whole turn.
  */
-class PartialStreamException(val causeError: ApiException) :
-    Exception("Stream failed mid-reply: ${causeError.message}", causeError)
+class PartialStreamException(
+    val causeError: ApiException,
+    /** A trains-on-prompts lane was actually sent the prompt. */
+    val trainsOnPrompts: Boolean = false,
+) : Exception("Stream failed mid-reply: ${causeError.message}", causeError)
 
 // ----------------------------------------------------------------- router
 
@@ -242,7 +275,87 @@ class Router(
     private val cooldowns: CooldownStore = CooldownStore(),
     private val clientFor: (ProviderConfig) -> OpenAiCompatClient = { OpenAiCompatClient(it) },
     private val clock: () -> Long = { System.currentTimeMillis() },
+    /**
+     * Pass-4 M4 persistence hook: invoked (with a fresh
+     * [snapshotCooldowns]) after parks/budgets-visible state
+     * changes — recordFailure/recordSuccess, discovery parks and
+     * [reEnableKey]. The caller persists it (debounced/async on
+     * its side); a throwing hook never breaks a turn. Reserve-time
+     * counter bumps are visible in the next hook call / snapshot.
+     */
+    private val onCooldownsChanged:
+        ((Map<String, Map<String, Any>>) -> Unit)? = null,
 ) {
+    /**
+     * Pass-4 H1: the user re-enabled a key in Keys UI (or a health
+     * check / key test succeeded). Clears the key's disabled flag
+     * and cooldown AND every `quota:<keyId>:*` per-model park, so
+     * the pool offering the key again actually reaches a send.
+     * Integration must call this from KeysUi re-enable and the
+     * health auto re-enable path (App owns the Router singleton).
+     */
+    fun reEnableKey(keyId: String) {
+        cooldowns.reEnableKey(keyId)
+        notifyCooldownsChanged()
+    }
+
+    /**
+     * Pass-4 M4: plain-data snapshot for caller persistence.
+     * `disabled` is deliberately NOT persisted: KeyPool owns key
+     * disable state, and restoring Router's copy without
+     * reconciliation would resurrect re-enabled keys as dead
+     * (H1 made permanent across restarts).
+     */
+    fun snapshotCooldowns(): Map<String, Map<String, Any>> {
+        cooldowns.prune(clock())
+        return cooldowns.snapshot().mapValues { (_, fields) ->
+            fields - "disabled"
+        }
+    }
+
+    /** Restore a [snapshotCooldowns] map (values are clamped). */
+    fun restoreCooldowns(snapshot: Map<String, Map<String, Any>>) {
+        cooldowns.restore(snapshot)
+    }
+
+    /** JSON form of [snapshotCooldowns] for DataStore/file storage. */
+    fun snapshotCooldownsJson(): String =
+        MiniJson.stringify(snapshotCooldowns())
+
+    /**
+     * Restore from [snapshotCooldownsJson]. A corrupt payload is
+     * ignored (returns false) rather than crashing app start.
+     */
+    fun restoreCooldownsJson(json: String): Boolean {
+        val root = try {
+            MiniJson.parse(json) as? Map<*, *> ?: return false
+        } catch (e: IllegalArgumentException) {
+            return false
+        }
+        val snapshot = mutableMapOf<String, Map<String, Any>>()
+        for ((id, fields) in root) {
+            val fieldMap = fields as? Map<*, *> ?: continue
+            val converted = mutableMapOf<String, Any>()
+            for ((name, value) in fieldMap) {
+                if (name is String && value != null) {
+                    converted[name] = value
+                }
+            }
+            if (id is String) snapshot[id] = converted
+        }
+        restoreCooldowns(snapshot)
+        return true
+    }
+
+    private fun notifyCooldownsChanged() {
+        val hook = onCooldownsChanged ?: return
+        try {
+            hook(snapshotCooldowns())
+        } catch (e: Exception) {
+            // Persistence must never break a chat turn.
+        }
+    }
+
     /** Discovery cache: providerId -> (expiresAtMs, ordered modelIds). */
     private val discoveryCache = ConcurrentHashMap<String, Pair<Long, List<String>>>()
 
@@ -285,6 +398,13 @@ class Router(
         deadlineMs: Long? = null,
         idleDeadlineMs: Long = DEFAULT_IDLE_DEADLINE_MS,
         totalDeadlineMs: Long? = null,
+        // Pass-4 M2: explicit opt-in to a queued lane's first-byte
+        // allowance past [totalDeadlineMs] for ONE attempt (the
+        // extension latches once activity arrives; see
+        // streamWithDeadline). Default false preserves the caller
+        // total as a hard cap; no-total callers keep the legacy
+        // extension against the task default.
+        allowFirstByteExtension: Boolean = false,
         onDelta: (String) -> Unit = {},
         onReasoningDelta: ((String) -> Unit)? = null,
         onAttempt: (providerId: String, model: String) -> Unit = { _, _ -> },
@@ -319,6 +439,11 @@ class Router(
         }
         var attempts = 0
         var lastError: ApiException? = null
+        // OR-accumulate across attempts: a trains lane that was sent
+        // the prompt and failed still trained on it, even when a
+        // non-trains fallback serves the turn. Set only at actual
+        // send time — discovery/models-list sends no prompt.
+        var trainsAttempted = false
         // Pass-3 M4: abort only when transport fails across several
         // DISTINCT providers (network down), never because one
         // provider's keys each hit its own DNS/TLS/edge fault.
@@ -376,12 +501,40 @@ class Router(
                     orderedKeys(keysSnapshot(provider.id), clock())
                 }
                 if (keys.isEmpty()) continue
+                // Pass-4 M6: do not discover for a lane/key set that
+                // cannot send anyway, and never discover with a
+                // parked/disabled key (its 401 would fail-cache the
+                // lane for healthy keys too).
+                val discoveryNow = clock()
+                val usableKeys = keys.filter { key ->
+                    key == null ||
+                        !cooldowns.isParked(key.id, discoveryNow)
+                }
+                if (candidate.model.isBlank()) {
+                    if (provider.keyless &&
+                        cooldowns.isParked(laneId(provider.id), discoveryNow)
+                    ) {
+                        continue
+                    }
+                    if (!provider.keyless && usableKeys.isEmpty()) continue
+                    // Pass-4 L8: a discovery fetch that would consume
+                    // the last attempt leaves nothing to send with.
+                    val cached = discoveryCache[provider.id]
+                    val cacheLive = cached != null &&
+                        cached.first > discoveryNow
+                    if (!cacheLive && attempts + 2 > maxAttempts) continue
+                }
+                val discoveryKey = usableKeys.firstOrNull()
+                    ?: keys.firstOrNull()
                 val model = resolveModel(
                     provider = provider,
                     candidate = candidate,
                     deadlineMs = deadline,
-                    apiKey = keys.firstOrNull()?.secret,
-                    stateId = keys.firstOrNull()?.id ?: laneId(provider.id),
+                    apiKey = discoveryKey?.secret,
+                    stateId = discoveryKey?.id ?: laneId(provider.id),
+                    onTransportFailure = {
+                        transportFailedProviders.add(provider.id)
+                    },
                 ) {
                     attempts++ // discovery is a real provider call (L12)
                 } ?: continue
@@ -435,7 +588,20 @@ class Router(
                         var toolRetryUsed = false
                         while (true) {
                             attempts++
-                            onAttempt(provider.id, model)
+                            try {
+                                onAttempt(provider.id, model)
+                            } catch (e: Exception) {
+                                // Pass-4 L8: a throwing caller
+                                // callback must not leak the
+                                // reservation it never used.
+                                if (key != null) {
+                                    refundDaily(provider, key, reservedAtMs)
+                                    refundRpm(key, reservedAtMs)
+                                }
+                                throw e
+                            }
+                            trainsAttempted = trainsAttempted ||
+                                provider.trainsOnPrompts
                             val lastActivityMs = AtomicLong(clock())
                             val sawDelta = AtomicBoolean(false)
                             try {
@@ -460,7 +626,8 @@ class Router(
                                     idleMs = idleMs,
                                     totalDeadlineMs = deadline,
                                     allowFirstByteExtension =
-                                        callerTotalMs == null,
+                                        callerTotalMs == null ||
+                                            allowFirstByteExtension,
                                     lastActivityMs = lastActivityMs,
                                     sawDelta = sawDelta,
                                     onDelta = {
@@ -520,7 +687,8 @@ class Router(
                                     keyId = key?.id,
                                     attempts = attempts,
                                     usedKeylessLane = provider.keyless,
-                                    trainsOnPrompts = provider.trainsOnPrompts,
+                                    trainsOnPrompts = trainsAttempted ||
+                                        provider.trainsOnPrompts,
                                     toolsDropped = toolsDropped,
                                 )
                             } catch (e: CancellationException) {
@@ -571,9 +739,12 @@ class Router(
                                     // Pass-3 M11: a local build bug
                                     // fails identically on every
                                     // candidate. Abort now, park
-                                    // nothing, refund the reservation.
+                                    // nothing, refund the reservation
+                                    // (pass-4 L8: RPM slot too, or 15
+                                    // local failures RPM-block the key).
                                     if (key != null) {
                                         refundDaily(provider, key, reservedAtMs)
+                                        refundRpm(key, reservedAtMs)
                                     }
                                     throw e
                                 }
@@ -593,7 +764,7 @@ class Router(
                                 // duplicate visible text.
                                 val emptyReply = syntheticEmptyReply
                                 if (emitted && !emptyReply) {
-                                    throw PartialStreamException(e)
+                                    throw PartialStreamException(e, trainsAttempted)
                                 }
                                 // Pass-3 H1/M4/M9: model/provider/
                                 // account-shaped failures skip this
@@ -606,6 +777,15 @@ class Router(
                                 // the next key/lane model.
                                 skipCandidate = emptyReply ||
                                     isTransport ||
+                                    // Pass-4 M1: an idle-deadline kill
+                                    // is model/provider-shaped (the
+                                    // stream stalled), not key-shaped:
+                                    // do not walk this model's other
+                                    // keys burning the remaining total.
+                                    // No park (recordFailure already
+                                    // skipped local deadlines).
+                                    (e.isLocalDeadline &&
+                                        clock() < deadline) ||
                                     e.isModelFault ||
                                     e.httpStatus == 402 ||
                                     e.httpStatus == 408 ||
@@ -633,7 +813,7 @@ class Router(
                 }
             }
         }
-        throw NoProviderAvailableException(attempts, lastError)
+        throw NoProviderAvailableException(attempts, lastError, trainsAttempted)
     }
 
     /**
@@ -641,10 +821,11 @@ class Router(
      * activity (content/reasoning/tool-call delta or SSE keepalive,
      * pass-3 M3) arrives for [idleMs] — first byte gets the
      * provider's read-timeout allowance — or the total cap passes.
-     * [allowFirstByteExtension] (only when the caller set no total)
-     * lets a queued lane's first-byte wait run past the default
-     * total; once activity starts the total cap binds again. A local
-     * deadline throws a marked [ApiException] never parked for.
+     * [allowFirstByteExtension] lets a queued lane's first-byte
+     * wait run past the total; if first activity lands inside that
+     * extension the total latches to firstActivity + idle (pass-4
+     * M2) instead of snapping back. A local deadline throws a
+     * marked [ApiException] never parked for.
      */
     private suspend fun streamWithDeadline(
         provider: ProviderConfig,
@@ -678,16 +859,32 @@ class Router(
                 onActivity = { markActivity() },
             )
         }
+        // Pass-4 M2: once first activity arrives inside the
+        // first-byte extension (past the total), latch an extended
+        // total of firstActivity + idle instead of snapping back
+        // to the already-passed total and killing the stream at
+        // the next poll slice.
+        var latchedTotalMs: Long? = null
         try {
             while (true) {
                 val nowMs = clock()
                 val idleLimit = if (sawDelta.get()) idleMs else firstByteIdleMs
-                val effectiveTotalMs = if (allowFirstByteExtension &&
-                    !sawDelta.get()
-                ) {
-                    maxOf(totalDeadlineMs, attemptStartMs + firstByteIdleMs)
-                } else {
-                    totalDeadlineMs
+                val effectiveTotalMs = when {
+                    !allowFirstByteExtension -> totalDeadlineMs
+                    !sawDelta.get() -> maxOf(
+                        totalDeadlineMs,
+                        attemptStartMs + firstByteIdleMs,
+                    )
+                    else -> latchedTotalMs ?: run {
+                        val firstActivityMs = lastActivityMs.get()
+                        val latched = if (firstActivityMs > totalDeadlineMs) {
+                            firstActivityMs + idleMs
+                        } else {
+                            totalDeadlineMs
+                        }
+                        latchedTotalMs = latched
+                        latched
+                    }
                 }
                 val remaining = minOf(
                     effectiveTotalMs - nowMs,
@@ -746,7 +943,15 @@ class Router(
         } else {
             ordered
         }
-        return withExplicit.distinctBy { it.providerId to it.model }
+        // Pass-4 L4: normalize Gemini ids so google/gemini-x and
+        // gemini-x are ONE candidate with one park identity.
+        return withExplicit
+            .map { ref ->
+                ref.copy(
+                    model = Providers.bareModelId(ref.providerId, ref.model),
+                )
+            }
+            .distinctBy { it.providerId to it.model }
     }
 
     /**
@@ -766,6 +971,7 @@ class Router(
         deadlineMs: Long,
         apiKey: String?,
         stateId: String,
+        onTransportFailure: () -> Unit = {},
         onFetch: () -> Unit,
     ): String? {
         if (candidate.model.isNotBlank()) return candidate.model
@@ -777,16 +983,32 @@ class Router(
         // Too little budget left to discover AND send: skip without
         // counting or caching anything (pass-3 M8).
         if (remainingMs < MIN_DISCOVERY_REMAINING_MS) return null
+        // Pass-4 M6: keyless discovery takes a concurrency slot
+        // (not pacing: min-interval would then block the send it
+        // just resolved for) so parallel turns cannot stampede
+        // GET /models on a 1-concurrent lane.
+        val slotTaken = provider.keyless && tryAcquireLaneSlot(provider)
+        if (provider.keyless && !slotTaken) return null
         onFetch()
         val models = try {
             withTimeoutOrNull(
                 minOf(remainingMs, DISCOVERY_TIMEOUT_MS),
             ) {
                 clientFor(provider).listModelsSuspend(apiKey)
-            } ?: return null // deadline: no park, no cache poisoning
+            } ?: run {
+                if (slotTaken) releaseLane(provider.id)
+                return null // deadline: no park, no cache poisoning
+            }
         } catch (e: CancellationException) {
+            if (slotTaken) releaseLane(provider.id)
             throw e
         } catch (e: ApiException) {
+            if (slotTaken) releaseLane(provider.id)
+            if (e.httpStatus == null && !e.isLocalDeadline) {
+                // Pass-4 M6: discovery transport failure counts
+                // toward the distinct-provider abort, like a send.
+                onTransportFailure()
+            }
             if (e.isLocalRequest) return null // local config bug: no park
             val failNow = clock()
             val failCacheMs = when {
@@ -815,17 +1037,32 @@ class Router(
                 }
                 else -> park(stateId, failNow + LANE_5XX_PARK_MS)
             }
+            notifyCooldownsChanged()
             return null
         } catch (e: Exception) {
+            if (slotTaken) releaseLane(provider.id)
+            onTransportFailure()
             discoveryCache[provider.id] =
                 (clock() + LANE_5XX_PARK_MS) to emptyList()
             park(stateId, clock() + LANE_5XX_PARK_MS)
+            notifyCooldownsChanged()
             return null
         }
+        if (slotTaken) releaseLane(provider.id)
         // Prefer free-marked ids when the catalog marks them.
         // Embedding models are excluded in pickDiscovered (L7).
         val ordered = models.sortedBy { if (it.endsWith(":free")) 0 else 1 }
-        discoveryCache[provider.id] = (clock() + DISCOVERY_OK_CACHE_MS) to ordered
+        // Pass-4 M5: an empty/unusable catalog is a short fail,
+        // not a 1 h success — the lane may recover in seconds.
+        val hasUsable = ordered.any { model ->
+            !model.contains("embed", ignoreCase = true) &&
+                Providers.isFreeModel(provider.id, model)
+        }
+        discoveryCache[provider.id] = if (hasUsable) {
+            (clock() + DISCOVERY_OK_CACHE_MS) to ordered
+        } else {
+            (clock() + LANE_5XX_PARK_MS) to ordered
+        }
         return pickDiscovered(provider, ordered)
     }
 
@@ -857,7 +1094,7 @@ class Router(
         // Roll the Pacific day first (L12) or ordering is stale after
         // midnight until each key is next reserved.
         val stats = keys.associate { key ->
-            val e = cooldowns.entry(key.id)
+            val e = freshEntry(key.id)
             key.id to synchronized(e) {
                 rollDay(e, nowMs)
                 e.usesToday to e.lastUsedMs
@@ -919,7 +1156,7 @@ class Router(
                 val (budgetId, cap) = budgetSpec
                 // Fresh-entry loop for the prune race (pass-3 L4).
                 while (true) {
-                    val budget = cooldowns.entry(budgetId)
+                    val budget = freshEntry(budgetId)
                     val reserved = synchronized(budget) {
                         if (budget.pruned) {
                             null
@@ -1015,6 +1252,16 @@ class Router(
         }
     }
 
+    /** Concurrency slot only, no pacing accounting (pass-4 M6). */
+    private fun tryAcquireLaneSlot(provider: ProviderConfig): Boolean {
+        val counter = laneInFlight.getOrPut(provider.id) { AtomicInteger(0) }
+        synchronized(counter) {
+            if (counter.get() >= provider.maxConcurrent) return false
+            counter.incrementAndGet()
+            return true
+        }
+    }
+
     private fun releaseLane(providerId: String) {
         laneInFlight[providerId]?.let { counter ->
             synchronized(counter) {
@@ -1031,7 +1278,7 @@ class Router(
      */
     private fun refundDaily(provider: ProviderConfig, key: KeyEntry, reservedAtMs: Long) {
         val reservedDay = pacificDay(reservedAtMs)
-        val keyEntry = cooldowns.entry(key.id)
+        val keyEntry = freshEntry(key.id)
         synchronized(keyEntry) {
             if (keyEntry.dayBucket == reservedDay && keyEntry.usesToday > 0) {
                 keyEntry.usesToday--
@@ -1044,6 +1291,27 @@ class Router(
                 budget.usesToday--
             }
         }
+    }
+
+    /** Give back one RPM slot reserved at [reservedAtMs] (pass-4 L8). */
+    private fun refundRpm(key: KeyEntry, reservedAtMs: Long) {
+        val entry = freshEntry(key.id)
+        synchronized(entry) {
+            entry.recentUsesMs.remove(reservedAtMs)
+        }
+    }
+
+    /**
+     * Entry that is not a prune orphan (pass-4 L7): if prune()
+     * evicted the instance we grabbed, fetch the live replacement
+     * instead of writing the update into the void.
+     */
+    private fun freshEntry(id: String): CooldownStore.Entry {
+        var entry = cooldowns.entry(id)
+        while (synchronized(entry) { entry.pruned }) {
+            entry = cooldowns.entry(id)
+        }
+        return entry
     }
 
     private fun rollDay(entry: CooldownStore.Entry, nowMs: Long) {
@@ -1066,7 +1334,7 @@ class Router(
         // pacing in tryReserveLane; nothing left to count here.
         val now = clock()
         for (id in listOf(stateId, quotaId, modelId)) {
-            val entry = cooldowns.entry(id)
+            val entry = freshEntry(id)
             synchronized(entry) {
                 // Clear only parks that predate this attempt: a park
                 // set by a concurrent turn while this request was in
@@ -1079,6 +1347,7 @@ class Router(
                 if (id == stateId) entry.lastUsedMs = now
             }
         }
+        notifyCooldownsChanged()
     }
 
     private fun recordFailure(
@@ -1090,11 +1359,27 @@ class Router(
         park: Boolean = true,
     ) {
         val now = clock()
-        val entry = cooldowns.entry(stateId)
+        val entry = freshEntry(stateId)
         synchronized(entry) { entry.lastUsedMs = now }
         // Reasoning-only reply: no park (see chat()). A local
         // deadline/request is our own fault, not the provider's.
         if (!park || error.isLocalDeadline || error.isLocalRequest) return
+        try {
+            recordFailurePark(provider, candidate, resolvedModel, stateId, error, entry, now)
+        } finally {
+            notifyCooldownsChanged()
+        }
+    }
+
+    private fun recordFailurePark(
+        provider: ProviderConfig,
+        candidate: ModelRef,
+        resolvedModel: String,
+        stateId: String,
+        error: ApiException,
+        entry: CooldownStore.Entry,
+        now: Long,
+    ) {
 
         when {
             error.httpStatus == 401 || error.isInvalidKey -> {
@@ -1124,10 +1409,11 @@ class Router(
                         nextPacificMidnightMs(now),
                     )
                 } else if (provider.keyless) {
-                    park(
-                        quotaParkId(stateId, provider.id, resolvedModel),
-                        nextUtcMidnightMs(now),
-                    )
+                    // Pass-4 M3: keyless limits are per-IP/account,
+                    // not per-model — park the LANE (stateId is the
+                    // lane id) so its other models are not sent
+                    // straight into the same limit.
+                    park(stateId, nextUtcMidnightMs(now))
                 } else {
                     park(providerParkId(provider.id), nextUtcMidnightMs(now))
                 }
@@ -1144,9 +1430,12 @@ class Router(
                 } else {
                     retryAfterMs.coerceIn(65_000L, MAX_RETRY_AFTER_MS)
                 }
-                if (!provider.keyless &&
-                    provider.id != Providers.GEMINI.id
-                ) {
+                if (provider.keyless) {
+                    // Pass-4 M3: as daily above — lane park, not
+                    // per-model quota park (Kilo's second model
+                    // must not be sent into the same 429).
+                    park(stateId, now + parkMs)
+                } else if (provider.id != Providers.GEMINI.id) {
                     // Pass-3 M9: Groq/OpenRouter per-minute limits
                     // are account-wide; park the provider for the
                     // window instead of walking its other models

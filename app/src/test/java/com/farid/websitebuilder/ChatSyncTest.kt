@@ -594,4 +594,82 @@ class ChatSyncTest {
         assertEquals(1, reopened.pruneTombstones(1_000L, emptySet()))
         assertEquals(0L, ChatSyncLocalState(dir).get("chat-1").deletedAtMs)
     }
+
+    @Test
+    fun futureCloudStampsClampAndPinnedNotesRoundTrip() {
+        val future = System.currentTimeMillis() + 365L * 24 * 60 * 60 * 1000
+        val snapshot = ChatSnapshot(
+            session = Session(
+                id = "local-chat-1", createdAtMs = future,
+                updatedAtMs = future, messageCount = 0,
+            ),
+            updatedAtMs = future,
+            memoryNotes = listOf(
+                ChatMemoryNote(
+                    id = "n-1", text = "keep", pinned = true,
+                    createdAtMs = future, updatedAtMs = future,
+                ),
+            ),
+            workspaceUi = ChatUiState(draft = "d", updatedAtMs = future),
+        )
+        val doc = ChatSyncCodec.mainDocToMap(
+            uid = "uid-1", snapshot = snapshot, chunkCount = 0,
+            contentHash = "", truncatedMessageCount = 0,
+            droppedOlderMessageCount = 0,
+        )
+        val restored = ChatSyncCodec.mainDocFromMap(doc, "uid-1")!!
+        val cap = System.currentTimeMillis() + 11L * 60 * 1000
+        assertTrue(restored.updatedAtMs <= cap)
+        assertTrue(restored.session.createdAtMs <= cap)
+        assertTrue(restored.workspaceUi!!.updatedAtMs <= cap)
+        assertTrue(restored.memoryNotes[0].updatedAtMs <= cap)
+        assertTrue(restored.memoryNotes[0].pinned)
+    }
+
+    @Test
+    fun staleExtraChunksIgnoredAndSidecarSemanticCorruptionThrowsTwice() {
+        val good = ChatSyncCodec.chunkMessages(
+            listOf(message("m-1", "hi")),
+        ).chunks
+        val chunks = listOf(
+            ChatSyncCodec.ChunkData(0, "local-chat-1", 500L, good[0]),
+            // Stale leftover from a longer history (pass 4 M10).
+            ChatSyncCodec.ChunkData(7, "local-chat-1", 100L, "[]"),
+        )
+        assertEquals(
+            good,
+            ChatSyncCodec.assembleChunks(
+                1, ChatSyncCodec.contentHash(good),
+                "local-chat-1", 500L, chunks,
+            ),
+        )
+        val dir = File(tmp.root, "chat-sync-m1")
+        dir.mkdirs()
+        File(dir, "state.json").writeText("""{"chat-1":"nope"}""")
+        repeat(2) {
+            try {
+                ChatSyncLocalState(dir).get("chat-1")
+                fail("semantic corruption must keep throwing")
+            } catch (expected: IOException) {
+            }
+        }
+        assertTrue(File(dir, "state.json").isFile)
+    }
+
+    @Test
+    fun refusedOwnershipIsTypedNotSubstring() {
+        val outcome: com.farid.websitebuilder.chat.ChatSyncOutcome =
+            com.farid.websitebuilder.chat.ChatSyncOutcome.RefusedOwnership(
+                "chat-1", "any wording at all", signedOut = true,
+            )
+        assertTrue(
+            outcome is
+                com.farid.websitebuilder.chat.ChatSyncOutcome.RefusedOwnership,
+        )
+        assertFalse(
+            outcome is
+                com.farid.websitebuilder.chat.ChatSyncOutcome.Unavailable,
+        )
+    }
+
 }

@@ -815,4 +815,79 @@ class CoreJsonTest {
         }
         assertNull(Json.parseOrNull(oversized))
     }
+
+    // -- pass-4 L8 edges ----------------------------------------------------
+
+    @Test
+    fun unicodeEscapeRejectsNonAsciiHexDigits() {
+        // Arabic-Indic digits used to parse via digitToIntOrNull(16).
+        assertNull(Json.parseOrNull("\"\\u\u0661\u0662\u0663\u0664\""))
+        assertEquals(
+            "\u1234",
+            (Json.parse("\"\\u1234\"") as JsonValue.Str).value,
+        )
+    }
+
+    @Test
+    fun duplicateConvertedKeysRejectedEverywhere() {
+        val colliding = mapOf<Any, String>(1 to "a", "1" to "b")
+        assertThrowsIllegalArgument { Json.stringify(colliding) }
+        assertThrowsIllegalArgument { Json.fromPlain(colliding) }
+    }
+
+    @Test
+    fun depthCapAlignedAcrossShapes() {
+        fun nestedLists(depth: Int): Any {
+            var value: Any = 1
+            repeat(depth) { value = listOf(value) }
+            return value
+        }
+        // 256 containers pass in every shape; 257 fail in every shape.
+        val atCapText = "[".repeat(256) + "1" + "]".repeat(256)
+        val overCapText = "[".repeat(257) + "1" + "]".repeat(257)
+        assertTrue(Json.parseOrNull(atCapText) is JsonValue.Arr)
+        assertNull(Json.parseOrNull(overCapText))
+        assertNull(Json.parseOrNull("[".repeat(257) + "]".repeat(257)))
+        Json.stringify(nestedLists(256))
+        assertThrowsIllegalArgument { Json.stringify(nestedLists(257)) }
+        Json.fromPlain(nestedLists(256))
+        assertThrowsIllegalArgument { Json.fromPlain(nestedLists(257)) }
+        Json.stringify(Json.parse(atCapText))
+        Json.parse(atCapText).toPlain()
+    }
+
+    @Test
+    fun rawLoneSurrogateSanitisedAtParse() {
+        val parsed = Json.parse("\"\uD83D\"") as JsonValue.Str
+        assertEquals("\uFFFD", parsed.value)
+        // Round-trip is identity now.
+        assertEquals("\"\uFFFD\"", Json.stringify(parsed))
+        val pair = Json.parse("\"\uD83D\uDE00\"") as JsonValue.Str
+        assertEquals("\uD83D\uDE00", pair.value)
+    }
+
+    @Test
+    fun nanMapAccessorsReturnDefault() {
+        val map = mapOf<String, Any?>("n" to Double.NaN)
+        assertEquals(7L, map.long("n", 7L))
+        assertEquals(7, map.int("n", 7))
+        assertEquals(1.5, map.double("n", 1.5), 0.0)
+        // Truncation documented: 1.9 -> 1.
+        assertEquals(1L, JsonValue.Num("1.9").longValue)
+        assertEquals(-1L, JsonValue.Num("-1.9").longValue)
+    }
+
+    @Test
+    fun selfReferencingArrayReportsCycle() {
+        val array = arrayOfNulls<Any>(1)
+        array[0] = array
+        try {
+            Json.stringify(array)
+            fail("expected cycle rejection")
+        } catch (expected: IllegalArgumentException) {
+            assertTrue(
+                expected.message!!.contains("Cyclic"),
+            )
+        }
+    }
 }

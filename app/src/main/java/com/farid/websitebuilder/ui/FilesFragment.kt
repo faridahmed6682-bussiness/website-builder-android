@@ -2,6 +2,8 @@ package com.farid.websitebuilder.ui
 
 import android.app.AlertDialog
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
@@ -81,6 +83,10 @@ class FilesFragment : Fragment() {
     private var originalContent: String = ""
     private var editorDraft: String? = null
     private var loadingEditor = false
+    // True while a save write is in flight (pass-4 M6): typing
+    // during the write must not re-enable Save and race a second
+    // temp+rename against the first.
+    private var saving = false
     // Bumped on every open/close/root switch so a slow background read
     // can never overwrite a newer editor (or another chat's editor).
     private var loadGeneration = 0
@@ -273,6 +279,18 @@ class FilesFragment : Fragment() {
             stashDraftAndCloseEditor()
         }
         rootDir = newRoot
+        // Pass-4 L7: expanded paths from other chats/projects must
+        // not accumulate forever (or resurrect when a path is
+        // reused by different content).
+        val newRootPath = newRoot?.canonicalPath
+        if (newRootPath == null) {
+            expandedDirs.clear()
+        } else {
+            expandedDirs.retainAll {
+                it == newRootPath ||
+                    it.startsWith(newRootPath + File.separator)
+            }
+        }
         pathView?.text = rootDir?.let { "প্রজেক্ট: ${it.name}" }
             ?: "প্রজেক্ট ফোল্ডার পাওয়া যায়নি"
         rebuildRows()
@@ -409,6 +427,10 @@ class FilesFragment : Fragment() {
         if (dirPath in ancestors) return
         val children = dir.listFiles()
             ?.filter {
+                // Pass-4 L7: abandon a superseded walk inside the
+                // per-child canonical filter, not only at entry —
+                // one huge directory otherwise pays full cost.
+                if (generation != treeGeneration) return@filter false
                 // Same heavy/VCS dirs the agent's list_files skips
                 // (node_modules alone would fill MAX_ROWS and hide the
                 // project's own files); dist/ stays visible so a built
@@ -423,6 +445,7 @@ class FilesFragment : Fragment() {
             )
             ?: return
         for (child in children) {
+            if (generation != treeGeneration) return
             if (out.size >= MAX_ROWS) {
                 truncated[0] = true
                 return
@@ -463,7 +486,7 @@ class FilesFragment : Fragment() {
             if (!expandedDirs.remove(path)) expandedDirs.add(path)
             rebuildRows()
         } else if (isProtectedEnvFile(file)) {
-            toast("এটি সুরক্ষিত .env ফাইল — এখানে খোলা বা সম্পাদনা করা যাবে না।")
+            toast("এটি সুরক্ষিত গোপন ফাইল — এখানে খোলা বা সম্পাদনা করা যাবে না।")
         } else {
             confirmDiscardIfDirty { openInEditor(file) }
         }
@@ -536,7 +559,7 @@ class FilesFragment : Fragment() {
             return
         }
         if (isProtectedEnvFile(file)) {
-            toast("এটি সুরক্ষিত .env ফাইল — এখানে খোলা বা সম্পাদনা করা যাবে না।")
+            toast("এটি সুরক্ষিত গোপন ফাইল — এখানে খোলা বা সম্পাদনা করা যাবে না।")
             return
         }
         if (!isTextFile(file)) {
@@ -559,7 +582,10 @@ class FilesFragment : Fragment() {
                 ) {
                     return@post
                 }
-                if (content == null) {
+                if (isProtectedEnvFile(file)) {
+                    // Swapped for a symlink to a secret while reading.
+                    toast("এটি সুরক্ষিত গোপন ফাইল — এখানে খোলা বা সম্পাদনা করা যাবে না।")
+                } else if (content == null) {
                     toast("ফাইলটি পড়া গেল না (UTF-8 টেক্সট নয় বা অনেক বড়)।")
                 } else {
                     // A draft stashed on chat switch comes back; if the
@@ -615,6 +641,7 @@ class FilesFragment : Fragment() {
     }
 
     private fun saveEditingFile() {
+        if (saving) return
         val file = editingFile ?: return
         val content = editor?.text?.toString() ?: return
         if (!isInsideRoot(file)) {
@@ -622,13 +649,14 @@ class FilesFragment : Fragment() {
             return
         }
         if (isProtectedEnvFile(file)) {
-            toast("এটি সুরক্ষিত .env ফাইল — এখানে সংরক্ষণ করা যাবে না।")
+            toast("এটি সুরক্ষিত গোপন ফাইল — এখানে সংরক্ষণ করা যাবে না।")
             return
         }
         if (content.toByteArray(Charsets.UTF_8).size > MAX_SAVE_BYTES) {
             toast("ফাইলটি অনেক বড় হয়ে গেছে, সংরক্ষণ করা যাবে না।")
             return
         }
+        saving = true
         btnSave?.isEnabled = false
         Thread {
             val ok = try {
@@ -637,7 +665,10 @@ class FilesFragment : Fragment() {
             } catch (_: Exception) {
                 false
             }
-            view?.post {
+            // Main looper, not view.post: a destroyed view would
+            // never run the runnable and `saving` would stick.
+            Handler(Looper.getMainLooper()).post {
+                saving = false
                 // The editor may have been closed / switched to another
                 // file while saving; only the still-open same file gets
                 // its baseline updated.
@@ -672,7 +703,12 @@ class FilesFragment : Fragment() {
             }
             if (file.canExecute()) temp.setExecutable(true, false)
             if (!temp.renameTo(file)) {
-                // Rename can fail on some filesystems; fall back to direct write.
+                // Rename can fail on some filesystems; fall back to
+                // direct write — but never through a symlink that
+                // now points at a protected secret (pass-4 H1).
+                if (isProtectedEnvFile(file)) {
+                    throw IllegalStateException("protected target")
+                }
                 file.writeText(content, Charsets.UTF_8)
                 temp.delete()
             }
@@ -686,7 +722,9 @@ class FilesFragment : Fragment() {
     private fun stashDraftAndCloseEditor() {
         val file = editingFile
         val draft = editor?.text?.toString() ?: editorDraft
-        if (file != null && draft != null && draft != originalContent) {
+        if (file != null && draft != null && draft != originalContent &&
+            !isProtectedEnvFile(file)
+        ) {
             draftStash[file.canonicalPath] = originalContent to draft
             trimDraftStash()
         }
@@ -730,7 +768,7 @@ class FilesFragment : Fragment() {
         editingFile != null && editor?.text?.toString() != originalContent
 
     private fun updateSaveEnabled() {
-        btnSave?.isEnabled = isDirty()
+        btnSave?.isEnabled = isDirty() && !saving
         val file = editingFile ?: return
         val draftLength = editor?.text?.length ?: 0
         editorTitle?.text = relativePath(file) + if (
@@ -766,15 +804,44 @@ class FilesFragment : Fragment() {
         name.startsWith(".") && ".tmp-" in name
 
     /**
-     * .env-style files hold secrets (API keys etc.): never editable or
-     * viewable here, whatever their extension — .env, .env.local,
-     * .env.production, .env-example, foo.env, .envrc.
+     * Secret files are never editable or viewable here, whatever
+     * their extension — .env-style names, key material,
+     * credentials/secret/token files, and anything under .git/.
+     * Canonical (pass-4 H1): a symlink with an innocent text name
+     * (`notes.txt -> .env`) is protected exactly like its target,
+     * in the tree row, the editor, the draft stash and saved
+     * state. `.gitignore` / `.github/` stay editable.
      */
     private fun isProtectedEnvFile(file: File): Boolean {
-        val name = file.name.lowercase()
-        return name == ".env" || name == ".envrc" ||
+        if (isProtectedName(file.name)) return true
+        val canonical = runCatching { file.canonicalFile }.getOrNull()
+            ?: return true
+        if (isProtectedName(canonical.name)) return true
+        val rootPath = rootDir?.canonicalPath ?: return false
+        val path = canonical.path
+        if (!path.startsWith(rootPath + File.separator)) return false
+        val segments = path.removePrefix(rootPath + File.separator)
+            .split(File.separatorChar)
+        return segments.any { segment ->
+            segment.equals(".git", ignoreCase = true) ||
+                isProtectedName(segment)
+        }
+    }
+
+    private fun isProtectedName(rawName: String): Boolean {
+        val name = rawName.lowercase()
+        if (name == ".env" || name == ".envrc" ||
             name.startsWith(".env.") || name.startsWith(".env-") ||
-            name.endsWith(".env")
+            name.endsWith(".env") || ".env." in name
+        ) {
+            return true
+        }
+        if (name in PROTECTED_FILENAMES) return true
+        if (name.startsWith("service-account")) return true
+        if (name.substringBefore('.') in PROTECTED_BASE_NAMES) return true
+        if ("private" in name && "key" in name) return true
+        val ext = name.substringAfterLast('.', "")
+        return ext in PROTECTED_EXTENSIONS
     }
 
     private fun isTextFile(file: File): Boolean {
@@ -871,6 +938,18 @@ class FilesFragment : Fragment() {
         private const val MAX_STASH_ENTRIES = 5
         private const val MAX_STASH_CHARS = 1_000_000
         private val SKIPPED_UI_DIRS = setOf(".git", "node_modules", ".gradle")
+        private val PROTECTED_FILENAMES = setOf(
+            "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+            "credentials.json", ".npmrc", ".pypirc", ".netrc",
+            "auth.json", "env.json", "secrets.json", "secrets.yaml",
+            "secrets.yml", "keystore",
+        )
+        private val PROTECTED_BASE_NAMES = setOf(
+            "secret", "secrets", "token", "tokens", "credentials",
+        )
+        private val PROTECTED_EXTENSIONS = setOf(
+            "key", "pem", "p12", "pfx", "jks", "keystore",
+        )
 
         // NOTE: no "env" extension / ".env" filename here on purpose —
         // .env files are protected (see isProtectedEnvFile), not editable.

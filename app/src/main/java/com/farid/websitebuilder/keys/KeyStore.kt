@@ -129,6 +129,12 @@ data class AccountScopeResult(
     val restored: Int = 0,
     /** Unbound (signed-out / legacy) keys claimed by this account. */
     val claimedUnbound: Int = 0,
+    /** Undecodable rows dropped during scoping (audit M9). */
+    val corruptDropped: Int = 0,
+    /** Oldest quarantined rows evicted over the total cap (M9). */
+    val quarantineEvicted: Int = 0,
+    /** This account's keys left quarantined over the provider cap (M9). */
+    val restoreSkipped: Int = 0,
 ) {
     enum class Outcome {
         /** Bound to this account (quarantine/restore may have run). */
@@ -146,7 +152,9 @@ data class AccountScopeResult(
             "কীগুলো এই অ্যাকাউন্টের সঙ্গে যুক্ত করা যায়নি — " +
                 "নিরাপত্তার জন্য কী ব্যবহার বন্ধ রাখা হয়েছে। " +
                 "আবার সাইন ইন করে চেষ্টা করুন।"
-        quarantined > 0 || restored > 0 || claimedUnbound > 0 -> buildString {
+        quarantined > 0 || restored > 0 || claimedUnbound > 0 ||
+            corruptDropped > 0 || quarantineEvicted > 0 ||
+            restoreSkipped > 0 -> buildString {
             if (quarantined > 0) {
                 append(
                     "আগের অ্যাকাউন্টের ${quarantined}টি কী মুছে ফেলা হয়নি — " +
@@ -158,8 +166,23 @@ data class AccountScopeResult(
             if (claimedUnbound > 0) {
                 append(
                     "সাইন আউট অবস্থায় যোগ করা ${claimedUnbound}টি কী " +
-                        "এই অ্যাকাউন্টের সঙ্গে যুক্ত করা হয়েছে।",
+                        "এই অ্যাকাউন্টের সঙ্গে যুক্ত করা হয়েছে। ",
                 )
+            }
+            if (restoreSkipped > 0) {
+                append(
+                    "সীমা পূর্ণ থাকায় ${restoreSkipped}টি কী এখনো " +
+                        "আলাদা রাখা আছে। ",
+                )
+            }
+            if (quarantineEvicted > 0) {
+                append(
+                    "জায়গার সীমার জন্য সবচেয়ে পুরোনো আলাদা-রাখা " +
+                        "${quarantineEvicted}টি কী মুছে ফেলা হয়েছে। ",
+                )
+            }
+            if (corruptDropped > 0) {
+                append("পড়া যায়নি এমন ${corruptDropped}টি নষ্ট কী বাদ দেওয়া হয়েছে।")
             }
         }.trim()
         else -> null
@@ -179,6 +202,11 @@ data class AccountScopeResult(
 private val encryptedPrefsCache = HashMap<String, SharedPreferences>()
 private val encryptedPrefsResetFiles = HashSet<String>()
 private val encryptedPrefsMemoryFiles = HashSet<String>()
+private val encryptedPrefsReadFailedFiles = HashSet<String>()
+private val encryptedPrefsLastRetryMs = HashMap<String, Long>()
+
+/** Minimum gap between ESP re-creation attempts for a broken file. */
+private const val ESP_RETRY_INTERVAL_MS = 30_000L
 
 /** True when [fileName] had to be reset / fell back to memory (M3). */
 internal fun encryptedPrefsWasReset(fileName: String): Boolean =
@@ -194,7 +222,19 @@ internal fun encryptedPrefsIsMemoryOnly(fileName: String): Boolean =
 
 /** Record a read-time decrypt failure as a reset so UI can warn (M3). */
 internal fun encryptedPrefsMarkReset(fileName: String) {
-    synchronized(encryptedPrefsCache) { encryptedPrefsResetFiles += fileName }
+    synchronized(encryptedPrefsCache) {
+        encryptedPrefsResetFiles += fileName
+        // A read-time decrypt failure may be transient (keystore
+        // busy/locked): the next access after the retry interval
+        // re-creates the ESP instance instead of reading-as-empty
+        // for the life of the process (audit M6).
+        encryptedPrefsReadFailedFiles += fileName
+    }
+}
+
+/** UI acknowledged the reset warning; stop warning forever (M6). */
+internal fun encryptedPrefsAcknowledgeReset(fileName: String) {
+    synchronized(encryptedPrefsCache) { encryptedPrefsResetFiles -= fileName }
 }
 
 private fun createEncryptedPrefs(context: Context, fileName: String): SharedPreferences {
@@ -227,25 +267,57 @@ private fun createEncryptedPrefs(context: Context, fileName: String): SharedPref
  */
 internal fun encryptedPrefs(context: Context, fileName: String): SharedPreferences =
     synchronized(encryptedPrefsCache) {
-        encryptedPrefsCache.getOrPut(fileName) {
-            runCatching { createEncryptedPrefs(context, fileName) }
+        val cached = encryptedPrefsCache[fileName]
+        val broken = cached != null &&
+            (fileName in encryptedPrefsMemoryFiles ||
+                fileName in encryptedPrefsReadFailedFiles)
+        if (cached != null && !broken) {
+            cached
+        } else if (cached != null && !espRetryDueLocked(fileName)) {
+            cached
+        } else {
+            // First creation, or a throttled retry of a memory-only /
+            // read-failed file (audit M6): a transient keystore
+            // failure must not make keys un-addable until restart.
+            // Retry NEVER deletes the file when a cached instance
+            // exists — the rows may still be recoverable.
+            encryptedPrefsLastRetryMs[fileName] = System.currentTimeMillis()
+            val created = runCatching { createEncryptedPrefs(context, fileName) }
                 .recoverCatching { createEncryptedPrefs(context, fileName) }
-                .getOrElse {
+                .getOrNull()
+            when {
+                created != null -> {
+                    encryptedPrefsCache[fileName] = created
+                    encryptedPrefsMemoryFiles -= fileName
+                    encryptedPrefsReadFailedFiles -= fileName
+                    created
+                }
+                cached != null -> cached
+                else -> {
                     encryptedPrefsResetFiles += fileName
                     runCatching {
                         context.applicationContext.deleteSharedPreferences(fileName)
                     }
-                    runCatching { createEncryptedPrefs(context, fileName) }
-                        .getOrElse {
-                            encryptedPrefsMemoryFiles += fileName
-                            MemoryPrefs()
-                        }
+                    val recreated =
+                        runCatching { createEncryptedPrefs(context, fileName) }
+                            .getOrNull()
+                    val fallback = recreated ?: MemoryPrefs().also {
+                        encryptedPrefsMemoryFiles += fileName
+                    }
+                    encryptedPrefsCache[fileName] = fallback
+                    fallback
                 }
+            }
         }
     }
 
+private fun espRetryDueLocked(fileName: String): Boolean {
+    val last = encryptedPrefsLastRetryMs[fileName] ?: return true
+    return System.currentTimeMillis() - last >= ESP_RETRY_INTERVAL_MS
+}
+
 /** Process-lifetime fallback when encrypted storage is unusable. */
-private class MemoryPrefs : SharedPreferences {
+internal class MemoryPrefs : SharedPreferences {
     private val map = HashMap<String, Any?>()
     private val listeners =
         mutableSetOf<SharedPreferences.OnSharedPreferenceChangeListener>()
@@ -329,6 +401,16 @@ private class MemoryPrefs : SharedPreferences {
  */
 internal object KeyCodec {
     const val MAX_KEYS_PER_PROVIDER = 50
+
+    /**
+     * Total quarantined rows kept across all accounts (audit M9):
+     * oldest evicted first, with a notice, so a shared phone cannot
+     * accumulate undeletable keys forever.
+     */
+    const val MAX_QUARANTINED_TOTAL = 400
+
+    /** Deleted-key tombstones kept (audit L4). */
+    const val MAX_TOMBSTONES = 200
     const val MAX_LABEL_CHARS = 40
 
     /** Per-paste token cap (audit M5): one paste cannot ANR the app. */
@@ -355,7 +437,13 @@ internal object KeyCodec {
 
     fun newId(): String = "key-" + UUID.randomUUID().toString()
 
-    /** Stable non-reversible account tag for rows/quarantine (H2). */
+    /**
+     * Stable account tag for rows/quarantine (H2). This is a plain
+     * SHA-256 of the uid: uids are not secret, so anyone holding a
+     * candidate uid can confirm equality — it is an equality tag,
+     * not a secret (audit L9, accepted: HMAC would orphan every
+     * existing quarantine row).
+     */
     fun uidHash(uid: String): String {
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(uid.trim().toByteArray(Charsets.UTF_8))
@@ -389,8 +477,56 @@ internal object KeyCodec {
     fun clipboardMatches(clipText: String?, pasted: String): Boolean {
         if (clipText.isNullOrEmpty() || pasted.isBlank()) return false
         if (clipText == pasted || clipText.trim() == pasted.trim()) return true
-        val firstToken = parseBulk(pasted).firstOrNull() ?: return false
-        return firstToken.length >= 20 && firstToken in clipText
+        val tokens = parseBulk(pasted)
+        val firstToken = tokens.firstOrNull() ?: return false
+        if (firstToken.length < 20) return false
+        // Audit L6: when the clipboard is much longer than the paste,
+        // containing the first token proves little (the user may have
+        // copied other text around it since) — require every pasted
+        // token to still be present before clearing the whole clip.
+        return if (clipText.length > pasted.length + 128) {
+            tokens.all { it in clipText }
+        } else {
+            firstToken in clipText
+        }
+    }
+
+    /**
+     * Tokens from a bulk paste that were NOT stored (audit H3):
+     * invalid/unrecognized lines, tokens over the per-paste cap, and
+     * the tail beyond the input-char cap. The UI restores these into
+     * the masked box and keeps the clipboard, so a partial success
+     * can never destroy the only copy of the remainder. [results]
+     * aligns with the capped token list from [parseBulk].
+     */
+    fun bulkRemainder(pasted: String, results: List<AddKeyResult>): List<String> {
+        val tokens = parseBulk(pasted)
+        val remainder = mutableListOf<String>()
+        tokens.forEachIndexed { index, token ->
+            if (index >= MAX_BULK_TOKENS) {
+                remainder += token
+            } else {
+                when (results.getOrNull(index)) {
+                    is AddKeyResult.Invalid,
+                    is AddKeyResult.Unrecognized,
+                    -> remainder += token
+                    else -> Unit
+                }
+            }
+        }
+        if (pasted.length > MAX_BULK_CHARS) {
+            // Tail beyond the char cap was never parsed. Drop its
+            // first fragment: the cap may have cut a token in half,
+            // and a truncated prefix must never be stored (L6).
+            val tail = pasted.substring(MAX_BULK_CHARS)
+            val cutMidToken = pasted[MAX_BULK_CHARS - 1] !in "\n,;"
+            val tailTokens = tail.split('\n', ',', ';')
+                .drop(if (cutMidToken) 1 else 0)
+                .map { cleanToken(it) }
+                .filter { it.isNotEmpty() }
+            remainder += tailTokens
+        }
+        return remainder
     }
 
     /** Display hint: provider prefix only, never secret characters. */
@@ -461,11 +597,23 @@ internal object KeyCodec {
      * comma/semicolon separated; tolerates `NAME=value` env lines,
      * bullets, numbering and surrounding quotes/backticks.
      */
-    fun parseBulk(text: String): List<String> =
-        text.take(MAX_BULK_CHARS)
+    fun parseBulk(text: String): List<String> {
+        val capped = if (text.length <= MAX_BULK_CHARS) {
+            text
+        } else {
+            // Audit L6: cutting at exactly MAX_BULK_CHARS can slice a
+            // key into a >=20-char prefix-valid token that would be
+            // stored as a real (dead) key. Cut at the last separator
+            // instead, dropping the partial tail token entirely.
+            val head = text.take(MAX_BULK_CHARS)
+            val cut = head.lastIndexOfAny(charArrayOf('\n', ',', ';'))
+            if (cut > 0) head.take(cut) else ""
+        }
+        return capped
             .split('\n', ',', ';')
             .map { cleanToken(it) }
             .filter { it.isNotEmpty() }
+    }
 
     fun cleanToken(raw: String): String {
         var token = raw.trim()
@@ -540,9 +688,17 @@ internal object KeyCodec {
     }.getOrNull()
 }
 
-class KeyStore(context: Context) {
+class KeyStore internal constructor(
+    private val prefsProvider: () -> SharedPreferences,
+) {
+    constructor(context: Context) : this(
+        { encryptedPrefs(context.applicationContext, PREFS_FILE) },
+    )
 
-    private val prefs: SharedPreferences = encryptedPrefs(context, PREFS_FILE)
+    // Resolved per access (audit M6): the ESP cache may replace a
+    // memory-only / read-failed instance with a recovered one, and a
+    // captured instance would keep reading the broken fallback.
+    private val prefs: SharedPreferences get() = prefsProvider()
 
     // Process-wide, not per-instance: App, the Keys screen and the
     // health checker each hold their own KeyStore over the same file,
@@ -554,7 +710,12 @@ class KeyStore(context: Context) {
     val storageWasReset: Boolean get() = encryptedPrefsWasReset(PREFS_FILE)
 
     /** True when keys would vanish on process death (audit M3). */
-    val storageIsMemoryOnly: Boolean get() = encryptedPrefsIsMemoryOnly(PREFS_FILE)
+    val storageIsMemoryOnly: Boolean
+        get() = encryptedPrefsIsMemoryOnly(PREFS_FILE) ||
+            prefs is MemoryPrefs
+
+    /** UI showed the reset warning; do not warn forever (M6). */
+    fun acknowledgeStorageReset() = encryptedPrefsAcknowledgeReset(PREFS_FILE)
 
     /** Account uid this pool is bound to, or null if never bound. */
     fun ownerUid(): String? = synchronized(lock) {
@@ -568,10 +729,24 @@ class KeyStore(context: Context) {
      * pool stays bound to the last account so its keys return on
      * that account's next sign-in. Returns commit success.
      */
-    fun noteSignedOut(): Boolean = synchronized(lock) {
-        runCatching { prefs.edit().remove(META_SESSION_UID).commit() }
-            .getOrDefault(false)
-    }
+    fun noteSignedOut(previousUid: String? = null): Boolean =
+        synchronized(lock) {
+            // Audit M1: a scope-block left by the outgoing account
+            // must not block signed-out key use for the life of the
+            // process. Only clear a block that belongs to the
+            // outgoing account (or any block when the caller has
+            // verified nobody is signed in): a newer account's
+            // pending block must survive a late sign-out cleanup.
+            val blocked = scopeBlockedForHash
+            if (blocked != null &&
+                (previousUid == null ||
+                    blocked == KeyCodec.uidHash(previousUid))
+            ) {
+                scopeBlockedForHash = null
+            }
+            runCatching { prefs.edit().remove(META_SESSION_UID).commit() }
+                .getOrDefault(false)
+        }
 
     /**
      * Bind the pool to [uid] (audits M2/H2/M1). NEVER deletes keys:
@@ -592,23 +767,44 @@ class KeyStore(context: Context) {
         val clean = uid.trim()
         require(clean.isNotEmpty()) { "uid must not be blank" }
         val myHash = KeyCodec.uidHash(clean)
-        val all = safeAll()
+        // Audit H2 fail-closed: a read failure is NOT an empty pool.
+        // Scoping over unread rows would report BOUND while the
+        // previous account's keys are still in the file, to be
+        // inherited when reads recover. Fail and stay blocked.
+        val all = safeAllOrNull() ?: run {
+            scopeBlockedForHash = myHash
+            return AccountScopeResult(AccountScopeResult.Outcome.FAILED)
+        }
         val editor = prefs.edit()
         var quarantined = 0
         var restored = 0
         var claimed = 0
+        var corruptDropped = 0
+        var restoreSkipped = 0
         val activeValues = HashSet<String>()
-        // Pass 1: active rows.
+        val providerCounts = HashMap<KeyProvider, Int>()
+        fun countActive(key: StoredKey) {
+            activeValues += key.value
+            providerCounts[key.provider] =
+                (providerCounts[key.provider] ?: 0) + 1
+        }
+        // Pass 1: active rows. Undecodable rows are dropped and
+        // counted (audit M9) instead of staying invisible forever.
         for ((name, raw) in all) {
-            if (!name.startsWith("k:") || raw !is String) continue
+            if (!name.startsWith("k:")) continue
             val id = name.removePrefix("k:")
-            val key = KeyCodec.decode(id, raw) ?: continue
+            val key = (raw as? String)?.let { KeyCodec.decode(id, it) }
+            if (key == null) {
+                editor.remove(name)
+                corruptDropped++
+                continue
+            }
             when {
-                key.ownerUidHash == myHash -> activeValues += key.value
+                key.ownerUidHash == myHash -> countActive(key)
                 key.ownerUidHash.isEmpty() -> {
                     val bound = key.copy(ownerUidHash = myHash)
                     editor.putString(name, KeyCodec.encode(bound))
-                    activeValues += key.value
+                    countActive(key)
                     claimed++
                 }
                 else -> {
@@ -622,21 +818,60 @@ class KeyStore(context: Context) {
             }
         }
         // Pass 2: restore this account's quarantined rows. An active
-        // row with the same value wins; the quarantine copy is dropped.
+        // row with the same value wins; the quarantine copy is
+        // dropped. Restore respects the per-provider cap (M9): over
+        // cap, the row stays quarantined and is reported.
         val myQuarantine = "q:$myHash:"
+        val quarantinedRows = mutableListOf<Pair<String, StoredKey>>()
         for ((name, raw) in all) {
-            if (!name.startsWith(myQuarantine) || raw !is String) continue
-            val id = name.removePrefix(myQuarantine)
-            val key = KeyCodec.decode(id, raw) ?: continue
-            editor.remove(name)
-            if (key.value !in activeValues) {
-                editor.putString(
-                    prefKey(id),
-                    KeyCodec.encode(key.copy(ownerUidHash = myHash)),
-                )
-                activeValues += key.value
-                restored++
+            if (!name.startsWith("q:")) continue
+            val id = name.substringAfterLast(':')
+            val key = (raw as? String)?.let { KeyCodec.decode(id, it) }
+            if (key == null) {
+                editor.remove(name)
+                corruptDropped++
+                continue
             }
+            if (!name.startsWith(myQuarantine)) {
+                quarantinedRows += name to key
+                continue
+            }
+            when {
+                key.value in activeValues -> editor.remove(name)
+                (providerCounts[key.provider] ?: 0) >=
+                    KeyCodec.MAX_KEYS_PER_PROVIDER -> {
+                    restoreSkipped++
+                    quarantinedRows += name to key
+                }
+                else -> {
+                    editor.remove(name)
+                    editor.putString(
+                        prefKey(id),
+                        KeyCodec.encode(key.copy(ownerUidHash = myHash)),
+                    )
+                    countActive(key)
+                    restored++
+                }
+            }
+        }
+        // Pass 3: cap total quarantine (M9), oldest first. Rows just
+        // quarantined in pass 1 count toward the total; eviction
+        // prefers the oldest rows overall and is reported.
+        var quarantineEvicted = 0
+        val totalQuarantined = quarantinedRows.size + quarantined
+        if (totalQuarantined > KeyCodec.MAX_QUARANTINED_TOTAL) {
+            var excess = totalQuarantined - KeyCodec.MAX_QUARANTINED_TOTAL
+            for ((name, _) in quarantinedRows.sortedBy { it.second.addedAtMs }) {
+                if (excess <= 0) break
+                editor.remove(name)
+                quarantineEvicted++
+                excess--
+            }
+            // Still over (this scope alone quarantined > cap): the
+            // just-quarantined rows stay — deleting the previous
+            // account's keys in the same scope that promised to keep
+            // them would break the H2 guarantee; the next scope or
+            // the manual purge enforces the cap.
         }
         editor.putString(META_OWNER_UID, clean)
         editor.putString(META_SESSION_UID, clean)
@@ -645,22 +880,60 @@ class KeyStore(context: Context) {
             scopeBlockedForHash = myHash
             return AccountScopeResult(AccountScopeResult.Outcome.FAILED)
         }
-        scopeBlockedForHash = null // any successful scope unblocks
+        // Audit H1 generation guard: clear the block ONLY if it is
+        // this account's. A stale scope for account A finishing after
+        // account B signed in (block = B's hash) must not unblock
+        // B's session over A's still-active keys.
+        if (scopeBlockedForHash == myHash) scopeBlockedForHash = null
         AccountScopeResult(
             outcome = AccountScopeResult.Outcome.BOUND,
             quarantined = quarantined,
             restored = restored,
             claimedUnbound = claimed,
+            corruptDropped = corruptDropped,
+            quarantineEvicted = quarantineEvicted,
+            restoreSkipped = restoreSkipped,
         )
+    }
+
+    /** Rows held in quarantine for other accounts (audit M9). */
+    fun quarantinedCount(): Int = synchronized(lock) {
+        safeAllOrNull()?.keys?.count { it.startsWith("q:") } ?: 0
+    }
+
+    /**
+     * Delete every quarantined row (audit M9): the manual escape
+     * hatch for a shared phone. Returns rows deleted, or -1 when
+     * storage could not be read/committed (nothing is claimed).
+     */
+    fun purgeQuarantined(): Int = synchronized(lock) {
+        val all = safeAllOrNull() ?: return -1
+        val names = all.keys.filter { it.startsWith("q:") }
+        if (names.isEmpty()) return 0
+        val editor = prefs.edit()
+        names.forEach { editor.remove(it) }
+        if (runCatching { editor.commit() }.getOrDefault(false)) {
+            names.size
+        } else {
+            -1
+        }
     }
 
     /** True while a failed scope blocks key use for the session (M1). */
     fun isScopeBlocked(): Boolean = scopeBlockedForHash != null
 
-    /** Owner hash stamped on keys added right now ("" = unbound). */
-    private fun sessionOwnerHashLocked(): String =
-        safeGet(META_SESSION_UID)?.takeIf { it.isNotBlank() }
+    /**
+     * Owner hash stamped on keys added right now ("" = unbound), or
+     * null when the session stamp could not be READ (audit H2): a
+     * throw must not stamp a signed-in user's key as unbound, to be
+     * claimed by the next account. Callers refuse the add instead.
+     */
+    private fun sessionOwnerHashLocked(): String? {
+        val read = safeGetResult(META_SESSION_UID)
+        if (read.isFailure) return null
+        return read.getOrNull()?.takeIf { it.isNotBlank() }
             ?.let { KeyCodec.uidHash(it) } ?: ""
+    }
 
     /**
      * Adds one key. [provider] null means auto-detect from the prefix.
@@ -685,7 +958,13 @@ class KeyStore(context: Context) {
                 "storage",
             )
         }
-        val existing = allLocked().toMutableList()
+        // Audit H2: an unreadable pool is not an empty pool — dedupe
+        // and caps computed over nothing would corrupt the real rows.
+        val existing = allLockedOrNull()?.toMutableList()
+            ?: return AddKeyResult.Invalid(
+                KeyCodec.hintFor(provider, KeyCodec.cleanToken(rawValue)),
+                "storage",
+            )
         val counts = existing.groupingBy { it.provider }.eachCount().toMutableMap()
         val editor = prefs.edit()
         val result = addLocked(
@@ -735,7 +1014,20 @@ class KeyStore(context: Context) {
                 inputTruncated = inputTruncated,
             )
         }
-        val existing = allLocked().toMutableList()
+        val existing = allLockedOrNull()?.toMutableList()
+            ?: return BulkAddResult(
+                results = tokens.map { token ->
+                    AddKeyResult.Invalid(
+                        KeyCodec.hintFor(
+                            KeyCodec.detectProvider(token) ?: defaultProvider,
+                            token,
+                        ),
+                        "storage",
+                    )
+                },
+                truncated = truncated,
+                inputTruncated = inputTruncated,
+            )
         val counts = existing.groupingBy { it.provider }.eachCount().toMutableMap()
         val editor = prefs.edit()
         var overrides = 0
@@ -816,6 +1108,8 @@ class KeyStore(context: Context) {
         if ((counts[resolved] ?: 0) >= KeyCodec.MAX_KEYS_PER_PROVIDER) {
             return AddKeyResult.Invalid(hint, "pool-full")
         }
+        val ownerHash = sessionOwnerHashLocked()
+            ?: return AddKeyResult.Invalid(hint, "storage")
         val stored = StoredKey(
             id = KeyCodec.newId(),
             provider = resolved,
@@ -823,8 +1117,10 @@ class KeyStore(context: Context) {
             group = KeyCodec.displayGroup(group),
             label = label.trim().take(KeyCodec.MAX_LABEL_CHARS),
             addedAtMs = nowMs,
-            disabled = false,
-            ownerUidHash = sessionOwnerHashLocked(),
+            // Audit L4: re-adding a previously deleted DISABLED key
+            // (401/leaked) must not resurrect it enabled.
+            disabled = tombstoneDisabledLocked(value),
+            ownerUidHash = ownerHash,
         )
         existing += stored
         counts[resolved] = (counts[resolved] ?: 0) + 1
@@ -844,30 +1140,91 @@ class KeyStore(context: Context) {
 
     fun count(provider: KeyProvider? = null): Int = listMasked(provider).size
 
-    /** Committed delete (M4): a deleted key must not resurrect. */
+    /**
+     * Committed delete (M4): a deleted key must not resurrect. A
+     * tombstone hash of the value keeps a disabled verdict across a
+     * delete/re-add (audit L4); tombstones are capped oldest-first.
+     * Note commit-failure semantics (audit M7): SharedPreferences
+     * applies to its in-memory map before the disk write, so a false
+     * return means "may not survive restart", not "did not happen"
+     * — callers re-read state before reporting.
+     */
     fun delete(id: String): Boolean = synchronized(lock) {
-        if (storedLocked(id) == null) {
-            false
-        } else {
-            runCatching { prefs.edit().remove(prefKey(id)).commit() }
-                .getOrDefault(false)
+        val stored = storedLocked(id) ?: return false
+        runCatching {
+            val editor = prefs.edit().remove(prefKey(id))
+            editor.putString(
+                tombstoneKey(stored.value),
+                "${if (stored.disabled) "1" else "0"}|${System.currentTimeMillis()}",
+            )
+            pruneTombstonesLocked(editor)
+            editor.commit()
+        }.getOrDefault(false)
+    }
+
+    private fun tombstoneKey(value: String): String =
+        "t:" + KeyCodec.idFor(value).removePrefix("key-")
+
+    private fun tombstoneDisabledLocked(value: String): Boolean =
+        safeGet(tombstoneKey(value))?.startsWith("1|") == true
+
+    private fun pruneTombstonesLocked(editor: SharedPreferences.Editor) {
+        val all = safeAllOrNull() ?: return
+        val tombstones = all.entries
+            .filter { it.key.startsWith("t:") }
+            .sortedBy {
+                (it.value as? String)?.substringAfter('|')?.toLongOrNull() ?: 0L
+            }
+        val excess = tombstones.size + 1 - KeyCodec.MAX_TOMBSTONES
+        if (excess > 0) {
+            tombstones.take(excess).forEach { editor.remove(it.key) }
         }
     }
 
     /** Manual enable/disable, committed (M4). Sticky until re-enabled. */
     fun setDisabled(id: String, disabled: Boolean): Boolean = synchronized(lock) {
-        val stored = storedLocked(id) ?: return false
+        val (name, stored) = storedAnywhereLocked(id) ?: return false
         if (stored.disabled == disabled) {
             true
         } else {
             runCatching {
                 prefs.edit()
                     .putString(
-                        prefKey(id),
+                        name,
                         KeyCodec.encode(stored.copy(disabled = disabled)),
                     )
                     .commit()
             }.getOrDefault(false)
+        }
+    }
+
+    /**
+     * Row for [id] whether active or quarantined, with its prefs
+     * name (audit M4): a verdict landing after an account switch
+     * must still disable the quarantined row, or a leaked key
+     * revives unparked when its owner returns. Not gated on the
+     * scope-block — recording a verdict is always safe.
+     */
+    private fun storedAnywhereLocked(id: String): Pair<String, StoredKey>? {
+        storedLocked(id)?.let { return prefKey(id) to it }
+        val all = safeAllOrNull() ?: return null
+        for ((name, raw) in all) {
+            if (!name.startsWith("q:") ||
+                name.substringAfterLast(':') != id || raw !is String
+            ) {
+                continue
+            }
+            KeyCodec.decode(id, raw)?.let { return name to it }
+        }
+        return null
+    }
+
+    /** True when [id] exists active or quarantined; null = unreadable. */
+    internal fun existsAnywhere(id: String): Boolean? = synchronized(lock) {
+        val all = safeAllOrNull() ?: return null
+        all.keys.any { name ->
+            name == prefKey(id) ||
+                (name.startsWith("q:") && name.substringAfterLast(':') == id)
         }
     }
 
@@ -921,8 +1278,11 @@ class KeyStore(context: Context) {
      * drop a quarantined key's park/uses state (it must survive
      * until the owner returns).
      */
-    internal fun knownIds(): Set<String> = synchronized(lock) {
-        safeAll().keys.mapNotNull { name ->
+    internal fun knownIds(): Set<String>? = synchronized(lock) {
+        // Audit H2: null on read failure, never an empty set — prune
+        // treating unreadable as "no keys" deleted every state row.
+        val all = safeAllOrNull() ?: return null
+        all.keys.mapNotNull { name ->
             when {
                 name.startsWith("k:") -> name.removePrefix("k:")
                 name.startsWith("q:") -> name.substringAfterLast(':')
@@ -935,15 +1295,31 @@ class KeyStore(context: Context) {
 
     /** Read guard (M3): a decrypt throw reads as absent + reset flag. */
     private fun safeGet(name: String): String? =
+        safeGetResult(name).getOrNull()
+
+    /**
+     * Read that DISTINGUISHES failure from absence (audit H2):
+     * security-critical consumers (scope, claim, prune, add) must
+     * fail closed on a throw instead of treating it as empty.
+     */
+    private fun safeGetResult(name: String): Result<String?> =
         runCatching { prefs.getString(name, null) }
+            .onFailure { encryptedPrefsMarkReset(PREFS_FILE) }
+
+    /** All rows, or null when the read threw (audit H2). */
+    private fun safeAllOrNull(): Map<String, *>? =
+        runCatching { prefs.all }
             .onFailure { encryptedPrefsMarkReset(PREFS_FILE) }
             .getOrNull()
 
-    /** Read guard (M3): a decrypt throw reads as empty + reset flag. */
-    private fun safeAll(): Map<String, *> =
-        runCatching { prefs.all }
-            .onFailure { encryptedPrefsMarkReset(PREFS_FILE) }
-            .getOrDefault(emptyMap())
+    private fun allLockedOrNull(): List<StoredKey>? =
+        safeAllOrNull()?.entries?.mapNotNull { (name, value) ->
+            if (!name.startsWith("k:") || value !is String) {
+                null
+            } else {
+                KeyCodec.decode(name.removePrefix("k:"), value)
+            }
+        }
 
     private fun storedLocked(id: String): StoredKey? {
         val line = safeGet(prefKey(id)) ?: return null
@@ -951,13 +1327,7 @@ class KeyStore(context: Context) {
     }
 
     private fun allLocked(): List<StoredKey> =
-        safeAll().entries.mapNotNull { (name, value) ->
-            if (!name.startsWith("k:") || value !is String) {
-                null
-            } else {
-                KeyCodec.decode(name.removePrefix("k:"), value)
-            }
-        }
+        allLockedOrNull() ?: emptyList()
 
     private companion object {
         const val PREFS_FILE = "wba_keys_encrypted"
@@ -980,4 +1350,12 @@ private var scopeBlockedForHash: String? = null
  */
 internal fun markKeyScopePending(uid: String) {
     scopeBlockedForHash = KeyCodec.uidHash(uid)
+}
+
+/** Current blocked hash, for generation-guard tests (audit H1). */
+internal fun keyScopeBlockedHash(): String? = scopeBlockedForHash
+
+/** Clear any block (sign-out verified by caller / tests). */
+internal fun clearKeyScopeBlock() {
+    scopeBlockedForHash = null
 }

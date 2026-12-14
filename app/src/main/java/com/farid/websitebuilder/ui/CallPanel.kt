@@ -107,10 +107,9 @@ class CallPanel private constructor(
     private var priorSpeakerphoneOn = false
     private var pulseAnimator: ValueAnimator? = null
     private var pulseBucket: String? = null
-    /** Cached strip dot + control backgrounds (pass-2 L7). */
+    /** Cached strip dot (pass-2 L7). */
     private var stripDot: View? = null
     private var stripDotLookedUp = false
-    private val ovalCache = mutableMapOf<Int, GradientDrawable>()
     /** elapsedRealtime at call start, derived once (pass-2 L7): the
      *  timer then ignores wall-clock jumps. */
     private var elapsedBaseStartedAt = 0L
@@ -215,6 +214,24 @@ class CallPanel private constructor(
                 transcriptText.text = line
                 transcriptText.visibility = View.VISIBLE
             }
+        } else if (current.inCall && persistedSpeakerTouched) {
+            // Pass-4 L3: new call running but persisted route is from
+            // the PREVIOUS call. Restore it now, before onState's
+            // auto-speaker snapshots the leftover speaker route as
+            // "prior". If restore fails, adopt the snapshot as this
+            // call's prior so call-end retries with the right route.
+            speakerTouched = true
+            routeSnapshotTaken = persistedRouteSnapshotTaken
+            priorDeviceId = persistedPriorDeviceId
+            priorSpeakerphoneOn = persistedPriorSpeakerphoneOn
+            if (restoreRoute()) {
+                speakerTouched = false
+                routeSnapshotTaken = false
+                persistedSpeakerTouched = false
+                persistedRouteSnapshotTaken = false
+                persistedPriorDeviceId = -1
+                persistedPriorSpeakerphoneOn = false
+            }
         } else if (!current.inCall) {
             // No call running: any persisted per-call state is stale
             // (pass-3 M5). The destroy-mid-call -> hang up from the
@@ -223,23 +240,32 @@ class CallPanel private constructor(
             // ever observed), so the leftover speaker route stayed and
             // the NEXT call snapshotted it as the "prior" route.
             // Restore the persisted route now and clear everything.
+            var routeRestored = true
             if (persistedSpeakerTouched) {
                 speakerTouched = true
                 routeSnapshotTaken = persistedRouteSnapshotTaken
                 priorDeviceId = persistedPriorDeviceId
                 priorSpeakerphoneOn = persistedPriorSpeakerphoneOn
-                restoreRoute()
-                speakerTouched = false
-                routeSnapshotTaken = false
+                // Pass-4 L3: keep the snapshot until restore succeeds;
+                // clearing regardless lost it permanently on failure.
+                routeRestored = restoreRoute()
+                if (routeRestored) {
+                    speakerTouched = false
+                    routeSnapshotTaken = false
+                }
             }
             persistedStartedAt = 0L
             persistedMinimizedFor = 0L
             persistedSpeakerAutoFor = 0L
             persistedTranscript = null
-            persistedSpeakerTouched = false
-            persistedRouteSnapshotTaken = false
-            persistedPriorDeviceId = -1
-            persistedPriorSpeakerphoneOn = false
+            if (routeRestored) {
+                persistedSpeakerTouched = false
+                persistedRouteSnapshotTaken = false
+                persistedPriorDeviceId = -1
+                persistedPriorSpeakerphoneOn = false
+            } else {
+                persistRouteState()
+            }
         }
         activity.lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
@@ -264,11 +290,12 @@ class CallPanel private constructor(
                 // background and its audio must not drop to earpiece
                 // (pass-2 M12). The recreated panel restores at end.
                 if (speakerTouched && !LiveCallService.state.value.inCall) {
-                    restoreRoute()
-                    speakerTouched = false
-                    routeSnapshotTaken = false
-                    // Clear persisted too (pass-3 M5): leaving it set
-                    // made the next panel restore a stale snapshot.
+                    // Pass-4 L3: clear only on success; on failure the
+                    // persisted snapshot survives for the next panel.
+                    if (restoreRoute()) {
+                        speakerTouched = false
+                        routeSnapshotTaken = false
+                    }
                     persistRouteState()
                 }
             }
@@ -567,11 +594,16 @@ class CallPanel private constructor(
             persistedTranscript = null
             persistedStartedAt = 0L
             persistedSpeakerAutoFor = 0L
-            if (speakerTouched) {
-                restoreRoute()
+            if (!speakerTouched) {
+                // Snapshot without a route change is not a restore debt.
+                routeSnapshotTaken = false
+            } else if (restoreRoute()) {
                 speakerTouched = false
+                routeSnapshotTaken = false
             }
-            routeSnapshotTaken = false
+            // Pass-4 L3: failed restore keeps speakerTouched/snapshot
+            // (persisted) so the next install retries instead of the
+            // leftover speaker route becoming the next call's prior.
             persistRouteState()
             hideOverlay()
         }
@@ -673,9 +705,13 @@ class CallPanel private constructor(
         val state = LiveCallService.state.value
         if (!state.inCall) return
         if (state.phase == LiveCallPhase.THINKING) return // উত্তর আসছে
-        // মিউট থাকলে আগে আনমিউট: শুধু tapToTalk দিলে LiveCall-এর
-        // muted গার্ডে শোনা শুরুই হতো না, ট্যাপটা হারিয়ে যেত।
-        if (state.muted) LiveCallService.toggleMute(activity)
+        // Pass-4 M6: muted tap unmutes ONLY. Unmute already opens
+        // the mic; also sending tapToTalk hit LiveCall's LISTENING
+        // branch and stopped listening at once (empty utterance).
+        if (state.muted) {
+            LiveCallService.toggleMute(activity)
+            return
+        }
         LiveCallService.tapToTalk(activity)
     }
 
@@ -764,7 +800,24 @@ class CallPanel private constructor(
     /** A Bluetooth/wired/USB headset is the current communication route. */
     private fun isHeadsetRoute(): Boolean {
         val manager = audioManager ?: return false
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            // Pass-4 L7: below API 31 this returned false always, so
+            // older devices got forced speaker over a headset.
+            @Suppress("DEPRECATION")
+            if (manager.isBluetoothScoOn || manager.isWiredHeadsetOn) {
+                return true
+            }
+            return manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                .any { device ->
+                    when (device.type) {
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                        AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                        AudioDeviceInfo.TYPE_USB_HEADSET -> true
+                        else -> false
+                    }
+                }
+        }
         return when (manager.communicationDevice?.type) {
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
             AudioDeviceInfo.TYPE_BLE_HEADSET,
@@ -902,13 +955,15 @@ class CallPanel private constructor(
 
     private fun color(resId: Int): Int = ContextCompat.getColor(activity, resId)
 
-    /** Cached: render() runs per state emission (pass-2 L7). */
+    /**
+     * Fresh drawable per button (pass-4 L7): one cached instance
+     * shared across mute/speaker/end meant bounds/state changes on
+     * one button leaked into the others.
+     */
     private fun oval(fill: Int): GradientDrawable =
-        ovalCache.getOrPut(fill) {
-            GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(fill)
-            }
+        GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(fill)
         }
 
     private fun rounded(fill: Int, radiusDp: Int): GradientDrawable =

@@ -53,7 +53,11 @@ sealed class JsonValue {
         /** May be infinite for huge exponents ("1e999"); see [toPlain]. */
         val doubleValue: Double get() = raw.toDoubleOrNull() ?: 0.0
 
-        /** Saturates at [Long.MIN_VALUE]/[Long.MAX_VALUE], never wraps. */
+        /**
+         * Saturates at [Long.MIN_VALUE]/[Long.MAX_VALUE], never
+         * wraps. Fractional values truncate toward zero
+         * ("1.9" -> 1, "-1.9" -> -1).
+         */
         val longValue: Long
             get() = raw.toLongOrNull()
                 ?: doubleValue.coerceIn(
@@ -123,7 +127,12 @@ sealed class JsonValue {
     fun toPlain(): Any? = toPlain(0)
 
     internal fun toPlain(depth: Int): Any? {
-        require(depth <= Json.MAX_DEPTH) { "JSON nested too deeply" }
+        // Container depth cap, aligned across parser/tree/plain
+        // shapes (audit L8): MAX_DEPTH nested containers pass, the
+        // (MAX_DEPTH+1)-th is rejected; scalars never count.
+        if (this is Obj || this is Arr) {
+            require(depth < Json.MAX_DEPTH) { "JSON nested too deeply" }
+        }
         return when (this) {
             is Obj -> {
                 val result = LinkedHashMap<String, Any?>()
@@ -260,7 +269,11 @@ object Json {
         fromPlain(value, 0, java.util.Collections.newSetFromMap(java.util.IdentityHashMap()))
 
     private fun fromPlain(value: Any?, depth: Int, path: MutableSet<Any>): JsonValue {
-        require(depth <= MAX_DEPTH) { "JSON nested too deeply" }
+        if (value is Map<*, *> || value is Iterable<*> ||
+            value is Array<*>
+        ) {
+            require(depth < MAX_DEPTH) { "JSON nested too deeply" }
+        }
         return when (value) {
             null -> JsonValue.Null
             is JsonValue -> value
@@ -272,7 +285,13 @@ object Json {
                     LinkedHashMap<String, JsonValue>().apply {
                         for ((k, v) in value) {
                             require(k != null) { "JSON object key must not be null" }
-                            put(k.toString(), fromPlain(v, depth + 1, path))
+                            val key = k.toString()
+                            // 1 and "1" must not silently collapse
+                            // (audit L8); stringify rejects them too.
+                            require(!containsKey(key)) {
+                                "Duplicate JSON object key after conversion: $key"
+                            }
+                            put(key, fromPlain(v, depth + 1, path))
                         }
                     },
                 )
@@ -323,7 +342,14 @@ object Json {
         depth: Int,
         path: MutableSet<Any>,
     ) {
-        require(depth <= MAX_DEPTH) { "JSON nested too deeply" }
+        if (value is Map<*, *> || value is Iterable<*> ||
+            value is Array<*> || value is IntArray || value is LongArray ||
+            value is DoubleArray || value is FloatArray ||
+            value is BooleanArray || value is ByteArray ||
+            value is ShortArray || value is CharArray
+        ) {
+            require(depth < MAX_DEPTH) { "JSON nested too deeply" }
+        }
         when (value) {
             null -> sb.append("null")
             is JsonValue -> writeJsonValue(sb, value, depth, path)
@@ -337,12 +363,19 @@ object Json {
             is Map<*, *> -> withPath(value, path) {
                 sb.append('{')
                 var first = true
+                val seenKeys = HashSet<String>()
                 for ((k, v) in value) {
                     require(k != null) { "JSON object key must not be null" }
+                    val key = k.toString()
+                    // Duplicate keys in output are invalid-ish JSON
+                    // every parser reads differently (audit L8).
+                    require(seenKeys.add(key)) {
+                        "Duplicate JSON object key after conversion: $key"
+                    }
                     if (!first) sb.append(',')
                     first = false
                     sb.append('"')
-                    writeEscaped(sb, k.toString())
+                    writeEscaped(sb, key)
                     sb.append("\":")
                     writeValue(sb, v, depth + 1, path)
                 }
@@ -358,7 +391,19 @@ object Json {
                 }
                 sb.append(']')
             }
-            is Array<*> -> writeValue(sb, value.asList(), depth, path)
+            // withPath on the array itself: asList() minted a fresh
+            // list per level, defeating the cycle check and reporting
+            // self-referencing arrays as "nested too deeply" (L8).
+            is Array<*> -> withPath(value, path) {
+                sb.append('[')
+                var first = true
+                for (item in value) {
+                    if (!first) sb.append(',')
+                    first = false
+                    writeValue(sb, item, depth + 1, path)
+                }
+                sb.append(']')
+            }
             // Primitive arrays: element-wise, never the identity hash
             // ("[I@3b9a45b3") their toString() would produce.
             is IntArray -> writeValue(sb, value.toList(), depth, path)
@@ -379,7 +424,9 @@ object Json {
         depth: Int,
         path: MutableSet<Any>,
     ) {
-        require(depth <= MAX_DEPTH) { "JSON nested too deeply" }
+        if (value is JsonValue.Obj || value is JsonValue.Arr) {
+            require(depth < MAX_DEPTH) { "JSON nested too deeply" }
+        }
         when (value) {
             is JsonValue.Obj -> withPath(value, path) {
                 sb.append('{')
@@ -483,11 +530,18 @@ object Json {
         }
 
         private fun parseValue(depth: Int): JsonValue {
-            if (depth > MAX_DEPTH) fail("JSON nested too deeply")
+            // Container cap aligned with stringify/fromPlain (L8):
+            // checked where a container opens, below.
             skipWhitespace()
             return when (val c = peek()) {
-                '{' -> parseObject(depth)
-                '[' -> parseArray(depth)
+                '{' -> {
+                    if (depth >= MAX_DEPTH) fail("JSON nested too deeply")
+                    parseObject(depth)
+                }
+                '[' -> {
+                    if (depth >= MAX_DEPTH) fail("JSON nested too deeply")
+                    parseArray(depth)
+                }
                 '"' -> JsonValue.Str(parseString())
                 't' -> parseLiteral("true", JsonValue.Bool(true))
                 'f' -> parseLiteral("false", JsonValue.Bool(false))
@@ -564,7 +618,22 @@ object Json {
                     '\\' -> sb.append(parseEscape())
                     else -> {
                         if (c < ' ') fail("Unescaped control character in string")
-                        sb.append(c)
+                        when {
+                            // Raw lone surrogates sanitise like the
+                            // \u escape form (audit L8), so parse ->
+                            // stringify round-trips are identity.
+                            c.isHighSurrogate() -> {
+                                val next = text.getOrNull(pos)
+                                if (next != null && next.isLowSurrogate()) {
+                                    sb.append(c).append(next)
+                                    pos++
+                                } else {
+                                    sb.append('\uFFFD')
+                                }
+                            }
+                            c.isLowSurrogate() -> sb.append('\uFFFD')
+                            else -> sb.append(c)
+                        }
                     }
                 }
             }
@@ -610,8 +679,15 @@ object Json {
             if (pos + 4 > text.length) fail("Truncated \\u escape")
             var value = 0
             repeat(4) {
-                val digit = text[pos++].digitToIntOrNull(16)
-                    ?: fail("Invalid hex digit in \\u escape")
+                // ASCII hex only: digitToIntOrNull also accepts
+                // non-ASCII digits (e.g. Arabic-Indic), which no
+                // other JSON parser accepts (audit L8, verified).
+                val digit = when (val ch = text[pos++]) {
+                    in '0'..'9' -> ch - '0'
+                    in 'a'..'f' -> ch - 'a' + 10
+                    in 'A'..'F' -> ch - 'A' + 10
+                    else -> fail("Invalid hex digit in \\u escape")
+                }
                 value = value * 16 + digit
             }
             return value
@@ -657,18 +733,29 @@ fun Map<String, Any?>.bool(key: String, default: Boolean = false): Boolean =
     (this[key] as? Boolean) ?: default
 
 fun Map<String, Any?>.double(key: String, default: Double = 0.0): Double =
-    (this[key] as? Number)?.toDouble() ?: default
+    (this[key] as? Number)?.toDouble()?.takeUnless { it.isNaN() } ?: default
 
 fun Map<String, Any?>.long(key: String, default: Long = 0L): Long =
     (this[key] as? Number)?.let {
-        it.toDouble().coerceIn(Long.MIN_VALUE.toDouble(), Long.MAX_VALUE.toDouble())
-            .toLong()
+        val d = it.toDouble()
+        // NaN is "no value", not 0: return the caller's default (L8).
+        if (d.isNaN()) {
+            default
+        } else {
+            d.coerceIn(Long.MIN_VALUE.toDouble(), Long.MAX_VALUE.toDouble())
+                .toLong()
+        }
     } ?: default
 
 fun Map<String, Any?>.int(key: String, default: Int = 0): Int =
     (this[key] as? Number)?.let {
-        it.toDouble().coerceIn(Int.MIN_VALUE.toDouble(), Int.MAX_VALUE.toDouble())
-            .toInt()
+        val d = it.toDouble()
+        if (d.isNaN()) {
+            default
+        } else {
+            d.coerceIn(Int.MIN_VALUE.toDouble(), Int.MAX_VALUE.toDouble())
+                .toInt()
+        }
     } ?: default
 
 @Suppress("UNCHECKED_CAST")

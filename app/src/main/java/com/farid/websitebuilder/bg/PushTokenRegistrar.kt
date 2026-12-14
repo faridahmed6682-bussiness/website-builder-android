@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.google.firebase.FirebaseApp
@@ -13,6 +14,12 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.messaging.FirebaseMessaging
 import java.security.MessageDigest
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
+import kotlin.coroutines.resume
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * FCM registration-token storage + upload.
@@ -49,6 +56,11 @@ object PushTokenRegistrar {
     private const val KEY_TOKEN = "fcm_token"
     private const val KEY_UPLOADED_UID = "fcm_token_uploaded_uid"
     private const val KEY_UPLOADED_HASH = "fcm_token_uploaded_hash"
+    // Audit H4 pending-delete record: written BEFORE the delete is
+    // issued, cleared only when Firestore confirms it. A delete lost
+    // to sign-out/process death is retried at that uid's next sign-in.
+    private const val KEY_PENDING_DELETE_UID = "fcm_pending_delete_uid"
+    private const val KEY_PENDING_DELETE_HASH = "fcm_pending_delete_hash"
 
     /** True when Firebase initialised in this build (google-services.json). */
     fun isFirebaseConfigured(context: Context): Boolean {
@@ -86,7 +98,10 @@ object PushTokenRegistrar {
                     }
                     writeStrings(
                         context,
-                        mapOf(KEY_UPLOADED_UID to null, KEY_UPLOADED_HASH to null)
+                        mapOf(
+                            KEY_UPLOADED_UID to null,
+                            KEY_UPLOADED_HASH to null,
+                        )
                     )
                 }
                 // P3-BG-12: rotation while signed out / as another
@@ -131,58 +146,207 @@ object PushTokenRegistrar {
     }
 
     /**
-     * Best-effort removal of this device's doc for [uid] (call before
-     * sign-out completes, while Firestore rules still see the user), and
-     * forget the uploaded marker so a later sign-in re-uploads. The token
-     * itself stays stored; FCM tokens are per-install, not per-account.
+     * P4-BG-09: every hash whose doc may exist for the outgoing
+     * account — the stored token's AND the uploaded marker's. After
+     * a signed-out rotation they differ (marker = old doc, stored =
+     * new token); deleting only the stored hash orphaned the old
+     * doc. Hashes only; the token itself never leaves the store.
      */
-    fun unregisterCurrentDevice(context: Context, uid: String?) {
-        val cleanUid = uid?.trim()?.takeIf { it.isNotEmpty() } ?: return
-        // BG-02: fall back to the uploaded hash when the token itself
-        // is gone (prefs reset), and always clear the marker — an
-        // early return here left the previous account's doc live.
-        val hash = storedToken(context)?.let { tokenHash(it) }
-            ?: readString(context, KEY_UPLOADED_HASH)
-        if (hash != null && isFirebaseConfigured(context)) {
-            runCatching {
-                devicesRef(cleanUid).document(hash).delete()
-            }
-        }
+    private fun hashesToDelete(context: Context): Set<String> = buildSet {
+        storedToken(context)?.let { add(tokenHash(it)) }
+        readString(context, KEY_UPLOADED_HASH)?.let { add(it) }
+        // An earlier unconfirmed delete may name a hash neither of
+        // the above still points at (rotation since sign-out).
+        addAll(pendingDeleteHashes(context))
+    }
+
+    /** Pending-delete hashes, stored comma-joined (P4-BG-09: both). */
+    private fun pendingDeleteHashes(context: Context): List<String> =
+        readString(context, KEY_PENDING_DELETE_HASH)
+            ?.split(',')?.filter { it.isNotBlank() } ?: emptyList()
+
+    private fun recordPendingDelete(context: Context, uid: String, hashes: Set<String>) {
         writeStrings(
             context,
-            mapOf(KEY_UPLOADED_UID to null, KEY_UPLOADED_HASH to null)
+            mapOf(
+                KEY_PENDING_DELETE_UID to uid,
+                KEY_PENDING_DELETE_HASH to hashes.joinToString(",")
+            )
+        )
+    }
+
+    private fun clearMarker(context: Context) {
+        writeStrings(
+            context,
+            mapOf(
+                KEY_UPLOADED_UID to null,
+                KEY_UPLOADED_HASH to null,
+            )
         )
     }
 
     /**
-     * BG-02 sign-out hook: capture the current uid and unregister this
-     * device BEFORE FirebaseAuth.signOut() runs (afterwards Firestore
-     * rules no longer let this device delete the old account's doc,
-     * and that account's pushes would keep arriving here). One-line
-     * wiring for AuthManager.signOut():
-     * `PushTokenRegistrar.unregisterForSignOut(appContext)` as the
-     * first statement, before `FirebaseAuth.getInstance().signOut()`.
+     * Best-effort removal of this device's doc(s) for [uid] (call
+     * before sign-out completes, while Firestore rules still see
+     * the user). The token itself stays stored; FCM tokens are
+     * per-install, not per-account.
+     *
+     * P4-BG-08: fire-and-forget, but no longer forgetful — the
+     * pending-delete record is written first and the marker is
+     * cleared only when every delete succeeds; a failure (or
+     * process death mid-delete) leaves the record so the next
+     * same-account sign-in retries in [uploadIfSignedIn]. Prefer
+     * [unregisterCurrentDeviceAwait] where the caller can suspend.
      */
-    fun unregisterForSignOut(context: Context) {
-        val uid = runCatching {
-            if (isFirebaseConfigured(context)) {
-                FirebaseAuth.getInstance().currentUser?.uid
-            } else {
-                null
+    fun unregisterCurrentDevice(context: Context, uid: String?) {
+        val cleanUid = uid?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val hashes = hashesToDelete(context)
+        if (hashes.isEmpty()) {
+            clearMarker(context)
+            return
+        }
+        // Audit H4 / P4-BG-08: record the pending delete FIRST and
+        // keep the uploaded marker until Firestore confirms.
+        // Fire-and-forget with the marker cleared immediately lost
+        // the delete when auth flipped (or the process died) before
+        // it landed; the record is retried on the next same-account
+        // sign-in (uploadIfSignedIn).
+        recordPendingDelete(context, cleanUid, hashes)
+        if (!isFirebaseConfigured(context)) return
+        for (hash in hashes) {
+            runCatching {
+                devicesRef(cleanUid).document(hash).delete()
+                    .addOnSuccessListener {
+                        clearPendingDelete(context, cleanUid, hash)
+                    }
+                    // Failure: pending record stays for retry.
+                    .addOnFailureListener { /* deliberately silent */ }
             }
-        }.getOrNull()
-        if (uid != null) {
-            unregisterCurrentDevice(context, uid)
-        } else {
-            // Already signed out / unconfigured: the doc (if any) can no
-            // longer be deleted from here; at least forget the marker
-            // so the next sign-in re-uploads under its own uid.
+        }
+    }
+
+    /**
+     * P4-BG-08: awaited unregister for suspend sign-out paths.
+     * Deletes both candidate docs (P4-BG-09) bounded by
+     * [timeoutMs] so a dead network cannot hang sign-out; the
+     * pending-delete record + marker are cleared only per
+     * confirmed delete. On timeout/failure they stay, and the
+     * next same-account sign-in retries (a different account
+     * cannot delete the old doc — rules see the wrong user — so
+     * that orphan relies on server pruning, as before). Returns
+     * true when every doc is confirmed gone (or nothing to do).
+     */
+    suspend fun unregisterCurrentDeviceAwait(
+        context: Context,
+        uid: String?,
+        timeoutMs: Long = 5_000L
+    ): Boolean {
+        val cleanUid = uid?.trim()?.takeIf { it.isNotEmpty() } ?: return true
+        val hashes = hashesToDelete(context)
+        if (hashes.isEmpty()) {
+            clearMarker(context)
+            return true
+        }
+        recordPendingDelete(context, cleanUid, hashes)
+        if (!isFirebaseConfigured(context)) return false
+        val confirmed = withTimeoutOrNull(timeoutMs) {
+            hashes.all { hash ->
+                deleteDocAwait(cleanUid, hash).also { ok ->
+                    if (ok) clearPendingDelete(context, cleanUid, hash)
+                }
+            }
+        } ?: false
+        if (!confirmed) {
+            // Note only — never the token or hash.
+            Log.w(
+                "PushTokenRegistrar",
+                "device doc delete unconfirmed at sign-out; will retry on next sign-in"
+            )
+        }
+        return confirmed
+    }
+
+    private suspend fun deleteDocAwait(uid: String, hash: String): Boolean {
+        val task = runCatching {
+            devicesRef(uid).document(hash).delete()
+        }.getOrNull() ?: return false
+        return suspendCancellableCoroutine { continuation ->
+            task.addOnSuccessListener {
+                if (continuation.isActive) continuation.resume(true)
+            }
+            task.addOnFailureListener {
+                if (continuation.isActive) continuation.resume(false)
+            }
+        }
+    }
+
+    private fun clearPendingDelete(context: Context, uid: String, hash: String) {
+        if (readString(context, KEY_PENDING_DELETE_UID) == uid) {
+            val remaining = pendingDeleteHashes(context).filter { it != hash }
+            writeStrings(
+                context,
+                mapOf(
+                    KEY_PENDING_DELETE_UID to if (remaining.isEmpty()) null else uid,
+                    KEY_PENDING_DELETE_HASH to
+                        if (remaining.isEmpty()) null else remaining.joinToString(",")
+                )
+            )
+        }
+        if (readString(context, KEY_UPLOADED_UID) == uid &&
+            readString(context, KEY_UPLOADED_HASH) == hash
+        ) {
             writeStrings(
                 context,
                 mapOf(KEY_UPLOADED_UID to null, KEY_UPLOADED_HASH to null)
             )
         }
     }
+
+    /**
+     * Audit H4 / P4-BG-08: awaited sign-out unregister. Issues the
+     * deletes while Firestore rules still see the user and waits
+     * (bounded) for confirmation before AuthManager flips auth.
+     * On timeout/failure the pending-delete record remains and is
+     * retried when that uid signs in again (see uploadIfSignedIn).
+     * Returns true only when every delete is confirmed (or nothing
+     * was registered). Call as the first statement of a suspend
+     * sign-out, before FirebaseAuth.signOut().
+     */
+    suspend fun unregisterForSignOutAwait(
+        context: Context,
+        timeoutMs: Long = 8_000L,
+    ): Boolean {
+        val uid = currentUidOrNull(context) ?: return true
+        return unregisterCurrentDeviceAwait(context, uid, timeoutMs)
+    }
+
+    /**
+     * BG-02 sign-out hook: capture the current uid and unregister
+     * this device BEFORE FirebaseAuth.signOut() runs (afterwards
+     * Firestore rules no longer let this device delete the old
+     * account's doc, and that account's pushes would keep arriving
+     * here). Prefer [unregisterForSignOutAwait] from suspend
+     * sign-out paths (P4-BG-08).
+     */
+    fun unregisterForSignOut(context: Context) {
+        val uid = currentUidOrNull(context)
+        if (uid != null) {
+            unregisterCurrentDevice(context, uid)
+        } else {
+            // Already signed out / unconfigured: the doc (if any) can no
+            // longer be deleted from here; at least forget the marker
+            // so the next sign-in re-uploads under its own uid.
+            clearMarker(context)
+        }
+    }
+
+    private fun currentUidOrNull(context: Context): String? = runCatching {
+        if (isFirebaseConfigured(context)) {
+            FirebaseAuth.getInstance().currentUser?.uid
+        } else {
+            null
+        }
+    }.getOrNull()
 
     /** True when a token is stored on-device (value itself never exposed). */
     fun hasStoredToken(context: Context): Boolean = storedToken(context) != null
@@ -225,6 +389,33 @@ object PushTokenRegistrar {
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: return // Signed out: token stays local until next sign-in.
+        // Audit H4 / P4-BG-08 retry: pending deletes for THIS uid
+        // (lost at sign-out) are issued now that rules see the
+        // right user, before any re-upload of the same token.
+        val pendingUid = readString(context, KEY_PENDING_DELETE_UID)
+        val pendingHashes = pendingDeleteHashes(context)
+        if (pendingUid == uid && pendingHashes.isNotEmpty()) {
+            for (pendingHash in pendingHashes) {
+                runCatching {
+                    devicesRef(uid).document(pendingHash).delete()
+                        .addOnSuccessListener {
+                            clearPendingDelete(context, uid, pendingHash)
+                            // Delete landed: now safe to upload this
+                            // token for the returning account.
+                            if (pendingHash == tokenHash(token)) {
+                                uploadIfSignedIn(context, token)
+                            }
+                        }
+                        .addOnFailureListener { /* retry next sign-in */ }
+                }
+            }
+            // If a pending delete is for the very token we would
+            // upload, uploading now would resurrect-then-delete in
+            // unknown order. Skip this upload; the success listener
+            // above (or registerCurrentToken on next app start /
+            // token refresh) re-uploads after the delete lands.
+            if (tokenHash(token) in pendingHashes) return
+        }
         val hash = tokenHash(token)
         val markerUid = readString(context, KEY_UPLOADED_UID)
         val markerHash = readString(context, KEY_UPLOADED_HASH)
@@ -260,7 +451,10 @@ object PushTokenRegistrar {
                     if (currentUid == uid && storedToken(appContext) == token) {
                         writeStrings(
                             appContext,
-                            mapOf(KEY_UPLOADED_UID to uid, KEY_UPLOADED_HASH to hash)
+                            mapOf(
+                                KEY_UPLOADED_UID to uid,
+                                KEY_UPLOADED_HASH to hash,
+                                )
                         )
                     }
                 }

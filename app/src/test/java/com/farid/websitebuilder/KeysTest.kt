@@ -912,3 +912,325 @@ class KeysPass3FixesTest {
         assertFalse(KeyCodec.clipboardMatches(GEMINI_1, ""))
     }
 }
+
+/** Fake prefs delegating to MemoryPrefs, with switchable read failure. */
+private class FakePrefs(
+    var failReads: Boolean = false,
+) : android.content.SharedPreferences by
+    com.farid.websitebuilder.keys.MemoryPrefs() {
+    private val backing = com.farid.websitebuilder.keys.MemoryPrefs()
+
+    override fun getAll(): MutableMap<String, *> {
+        if (failReads) throw IllegalStateException("decrypt failed")
+        return backing.all.toMutableMap()
+    }
+
+    override fun getString(key: String, defValue: String?): String? {
+        if (failReads) throw IllegalStateException("decrypt failed")
+        return backing.getString(key, defValue)
+    }
+
+    override fun edit(): android.content.SharedPreferences.Editor =
+        backing.edit()
+
+    override fun contains(key: String): Boolean = backing.contains(key)
+}
+
+class KeysPass4FixesTest {
+
+    @org.junit.After
+    fun clearBlock() {
+        com.farid.websitebuilder.keys.clearKeyScopeBlock()
+    }
+
+    private fun store(prefs: FakePrefs = FakePrefs()) =
+        com.farid.websitebuilder.keys.KeyStore { prefs }
+
+    @Test
+    fun `scope quarantines restores and claims without deleting`() {
+        val prefs = FakePrefs()
+        val store = store(prefs)
+        // Signed-out addition: unbound, claimed by first account.
+        assertTrue(store.addKey(GEMINI_1) is AddKeyResult.Added)
+        val claim = store.scopeToAccount("uid-a")
+        assertTrue(claim.isBound)
+        assertEquals(1, claim.claimedUnbound)
+        assertTrue(store.addKey(GEMINI_2) is AddKeyResult.Added)
+        val quarantined = store.scopeToAccount("uid-b")
+        assertEquals(2, quarantined.quarantined)
+        assertEquals(0, store.listMasked().size)
+        assertEquals(2, store.quarantinedCount())
+        val restored = store.scopeToAccount("uid-a")
+        assertEquals(2, restored.restored)
+        assertEquals(2, store.listMasked().size)
+    }
+
+    @Test
+    fun `stale scope does not clear a newer accounts pending block`() {
+        val store = store()
+        com.farid.websitebuilder.keys.markKeyScopePending("uid-b")
+        val result = store.scopeToAccount("uid-a")
+        assertTrue(result.isBound)
+        // Audit H1: B's block survives A's successful scope.
+        assertEquals(
+            KeyCodec.uidHash("uid-b"),
+            com.farid.websitebuilder.keys.keyScopeBlockedHash(),
+        )
+        assertTrue(store.isScopeBlocked())
+        // B's own scope clears it.
+        store.scopeToAccount("uid-b")
+        assertFalse(store.isScopeBlocked())
+    }
+
+    @Test
+    fun `noteSignedOut clears only the outgoing accounts block`() {
+        val store = store()
+        com.farid.websitebuilder.keys.markKeyScopePending("uid-a")
+        store.noteSignedOut("uid-b")
+        assertTrue(store.isScopeBlocked())
+        store.noteSignedOut("uid-a")
+        assertFalse(store.isScopeBlocked())
+    }
+
+    @Test
+    fun `read failure fails scope closed and prune is a no-op`() {
+        val prefs = FakePrefs()
+        val store = store(prefs)
+        store.scopeToAccount("uid-a")
+        val added = store.addKey(GEMINI_1) as AddKeyResult.Added
+        val poolPrefs = FakePrefs()
+        val pool = com.farid.websitebuilder.keys.KeyPool(
+            store,
+            { poolPrefs },
+        )
+        pool.recordProbe(added.key.id)
+        assertTrue(poolPrefs.all.keys.any { it.startsWith("s:") })
+        // Reads now throw: scope must FAIL (not BOUND over unread
+        // rows) and prune must not delete pool state (audit H2).
+        prefs.failReads = true
+        val failed = store.scopeToAccount("uid-b")
+        assertFalse(failed.isBound)
+        assertTrue(store.isScopeBlocked())
+        assertFalse(pool.prune())
+        assertTrue(poolPrefs.all.keys.any { it.startsWith("s:") })
+        // Adds refuse rather than dedupe over an unread pool.
+        com.farid.websitebuilder.keys.clearKeyScopeBlock()
+        assertTrue(store.addKey(GEMINI_2) is AddKeyResult.Invalid)
+    }
+
+    @Test
+    fun `verdict lands on quarantined key and survives restore`() {
+        val store = store()
+        store.scopeToAccount("uid-a")
+        val added = store.addKey(GEMINI_1) as AddKeyResult.Added
+        val poolPrefs = FakePrefs()
+        val pool = com.farid.websitebuilder.keys.KeyPool(
+            store,
+            { poolPrefs },
+        )
+        store.scopeToAccount("uid-b") // quarantines A's key
+        pool.recordFailure(added.key.id, httpCode = 401)
+        store.scopeToAccount("uid-a") // restores
+        val row = store.listMasked().single()
+        assertTrue("leaked/401 disable must survive quarantine", row.disabled)
+    }
+
+    @Test
+    fun `deleted disabled key re-adds disabled via tombstone`() {
+        val store = store()
+        val added = store.addKey(GEMINI_1) as AddKeyResult.Added
+        assertTrue(store.setDisabled(added.key.id, true))
+        assertTrue(store.delete(added.key.id))
+        val reAdded = store.addKey(GEMINI_1) as AddKeyResult.Added
+        assertTrue(reAdded.key.disabled)
+    }
+
+    @Test
+    fun `corrupt rows drop with count and quarantine purges`() {
+        val prefs = FakePrefs()
+        val store = store(prefs)
+        store.scopeToAccount("uid-a")
+        store.addKey(GEMINI_1)
+        prefs.edit().putString("k:key-corrupt", "not-a-row").commit()
+        val result = store.scopeToAccount("uid-b")
+        assertEquals(1, result.corruptDropped)
+        assertEquals(1, result.quarantined)
+        assertEquals(1, store.purgeQuarantined())
+        assertEquals(0, store.quarantinedCount())
+        assertEquals(0, store.purgeQuarantined())
+    }
+
+    @Test
+    fun `restore respects provider cap and reports skipped`() {
+        val prefs = FakePrefs()
+        val store = store(prefs)
+        val hashA = KeyCodec.uidHash("uid-a")
+        val editor = prefs.edit()
+        for (i in 0 until KeyCodec.MAX_KEYS_PER_PROVIDER) {
+            val key = StoredKey(
+                id = "key-active-$i",
+                provider = KeyProvider.GEMINI,
+                value = "AIza" + "A".repeat(28) + "%02d".format(i),
+                group = "",
+                label = "",
+                addedAtMs = i.toLong(),
+                disabled = false,
+                ownerUidHash = hashA,
+            )
+            editor.putString("k:${key.id}", KeyCodec.encode(key))
+        }
+        val extra = StoredKey(
+            id = "key-extra",
+            provider = KeyProvider.GEMINI,
+            value = GEMINI_1,
+            group = "",
+            label = "",
+            addedAtMs = 999L,
+            disabled = false,
+            ownerUidHash = hashA,
+        )
+        editor.putString("q:$hashA:${extra.id}", KeyCodec.encode(extra))
+        editor.commit()
+        val result = store.scopeToAccount("uid-a")
+        assertEquals(0, result.restored)
+        assertEquals(1, result.restoreSkipped)
+        assertEquals(1, store.quarantinedCount())
+    }
+
+    @Test
+    fun `pairing claim requires successful owner read`() {
+        val prefs = FakePrefs()
+        val pairingId = "0123456789abcdef0123456789abcdef"
+        prefs.edit().putString("pairing_id", pairingId).commit()
+        var uid: String? = "uid-b"
+        val site = SiteClient({ prefs }, { uid })
+        // Legacy unbound pairing claims for the first account.
+        assertEquals(
+            com.farid.websitebuilder.auth.PairingScopeResult.BOUND,
+            site.clearPairingIfOwnerMismatch("uid-b"),
+        )
+        assertEquals(pairingId, site.pairingIdFor("uid-b"))
+        assertNull(site.pairingIdFor("uid-a"))
+        // Read failure: FAILED and never presented (audit H2).
+        prefs.failReads = true
+        assertEquals(
+            com.farid.websitebuilder.auth.PairingScopeResult.FAILED,
+            site.clearPairingIfOwnerMismatch("uid-a"),
+        )
+        prefs.failReads = false
+        assertNull(site.pairingIdFor("uid-a"))
+        uid = "uid-a"
+        assertEquals(
+            com.farid.websitebuilder.auth.PairingScopeResult.CLEARED_MISMATCH,
+            site.clearPairingIfOwnerMismatch("uid-a"),
+        )
+        assertNull(site.pairingId())
+    }
+
+    @Test
+    fun `bulk remainder keeps unadded tokens and boundary token drops`() {
+        val masked = MaskedKey(
+            id = "key-x", provider = KeyProvider.GEMINI, hint = "AIza",
+            group = "", label = "", addedAtMs = 0L, disabled = false,
+        )
+        val pasted = "$GEMINI_1\nnot-a-key\n$GROQ_1"
+        val remainder = KeyCodec.bulkRemainder(
+            pasted,
+            listOf(
+                AddKeyResult.Added(masked),
+                AddKeyResult.Unrecognized("not-"),
+                AddKeyResult.Invalid("gsk_", "malformed"),
+            ),
+        )
+        assertEquals(listOf("not-a-key", GROQ_1), remainder)
+        // Over-cap tokens are remainder too.
+        val many = (1..205).joinToString("\n") { "token-$it" }
+        val capped = KeyCodec.bulkRemainder(
+            many,
+            List(200) { AddKeyResult.Added(masked) },
+        )
+        assertEquals(5, capped.size)
+        // Char-cap boundary: partial tail token never parses.
+        val boundary = GEMINI_1 + "\n" + "AIza" + "B".repeat(
+            KeyCodec.MAX_BULK_CHARS,
+        )
+        assertEquals(listOf(GEMINI_1), KeyCodec.parseBulk(boundary))
+        // Clipboard much longer than paste needs every token (L6).
+        assertFalse(
+            KeyCodec.clipboardMatches(
+                GEMINI_1 + "x".repeat(500),
+                "$GEMINI_1\n$GROQ_1",
+            ),
+        )
+    }
+
+    @Test
+    fun `secure flag owners are reference counted`() {
+        val owners = com.farid.websitebuilder.keys.SecureFlagOwners()
+        val a = Any()
+        val b = Any()
+        assertTrue(owners.acquire(a))
+        assertFalse(owners.acquire(b))
+        assertFalse(owners.release(a))
+        assertTrue(owners.isHeld)
+        assertTrue(owners.release(b))
+        assertFalse(owners.isHeld)
+    }
+
+    @Test
+    fun `retry-after http date and gemini invalid marker`() {
+        val tester = com.farid.websitebuilder.keys.KeyTester
+        assertEquals(120L, tester.parseRetryAfterSec("120", 0L))
+        val now = java.time.Instant.parse("2026-12-14T00:00:00Z")
+            .toEpochMilli()
+        assertEquals(
+            3600L,
+            tester.parseRetryAfterSec(
+                "Mon, 14 Dec 2026 01:00:00 GMT",
+                now,
+            ),
+        )
+        assertNull(tester.parseRetryAfterSec("soon", now))
+        assertTrue(tester.isGeminiKeyInvalid("API_KEY_INVALID"))
+        assertFalse(tester.isGeminiKeyInvalid("billing account disabled"))
+        assertFalse(tester.isGeminiKeyInvalid(null))
+    }
+
+    @Test
+    fun `classification anchors and json hardening`() {
+        // Audit L7: prose "per day" no longer parks to midnight.
+        assertFalse(
+            KeyPoolRules.isDailyLimit(
+                null,
+                "limit per day resets each minute",
+            ),
+        )
+        assertTrue(
+            KeyPoolRules.isDailyLimit(null, "requests per day exceeded"),
+        )
+        assertFalse(
+            KeyPoolRules.isLeakedOrBlockedKey("project key is disabled"),
+        )
+        assertTrue(
+            KeyPoolRules.isLeakedOrBlockedKey("API key is disabled"),
+        )
+        // Audit L8.
+        assertEquals("{\"a\":null}", SiteJson.stringify(mapOf("a" to Double.NaN)))
+        assertEquals(
+            emptyMap<String, Any?>(),
+            SiteJson.parseObject("{\"a\":1,\"a\":2}"),
+        )
+        assertEquals(
+            emptyMap<String, Any?>(),
+            SiteJson.parseObject("{\"a\":+1}"),
+        )
+        assertEquals(
+            emptyMap<String, Any?>(),
+            SiteJson.parseObject("{\"a\":\"x\u0001y\"}"),
+        )
+        val cleaned = SiteClient.sanitizeServerError(
+            "ok\u202Eevil\nnext\u200Bline",
+        )
+        assertEquals("okevil nextline", cleaned)
+    }
+}

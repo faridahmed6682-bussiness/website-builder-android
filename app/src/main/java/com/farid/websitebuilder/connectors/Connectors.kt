@@ -305,14 +305,19 @@ object Connectors {
         // the one-click device flow (GitHubOAuth), PAT is the fallback.
         // Both store the same encrypted credential.
         authType = ConnectorAuthType.PAT,
-        // Device-flow / classic-PAT scopes. "workflow" is required to
-        // push .github/workflows files (CI/APK builds); without it
-        // GitHub rejects those pushes.
-        scopes = listOf("repo", "workflow", "read:user"),
+        // Pass-4 M6: ONE scope definition shared with the device
+        // flow (GitHubFence.GITHUB_DEFAULT_SCOPES). "workflow" is
+        // NOT a default: it is an explicit opt-in only for pushing
+        // .github/workflows files, so a legacy workflow grant now
+        // correctly shows as excess scope on the card.
+        scopes = GITHUB_DEFAULT_SCOPES,
         configNeededByDefault = false,
         tokenHelpUrl = "https://github.com/settings/tokens",
         tokenHelpBn = "GitHub → Settings → Developer settings → Personal access tokens থেকে টোকেন বানান। " +
-            "Fine-grained টোকেনে Contents, Pull requests ও Workflows-এ Read and write দিন।",
+            "Fine-grained টোকেনে Contents, Pull requests ও Issues-এ Read and write, " +
+            "Actions ও Metadata-তে Read-only দিন। Classic টোকেনে repo ও read:user দিন। " +
+            "Workflows অনুমতি শুধু তখনই দিন, যখন workflow ফাইল পুশ করতে চান — " +
+            "সাধারণ কাজে তা লাগে না।",
     )
 
     val GMAIL = ConnectorDef(

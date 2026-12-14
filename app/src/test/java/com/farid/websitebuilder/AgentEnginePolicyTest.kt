@@ -6,6 +6,8 @@ import com.farid.websitebuilder.chat.AgentToolPolicy
 import com.farid.websitebuilder.chat.ProjectFiles
 import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.chat.TurnRequest
+import com.farid.websitebuilder.connectors.GitHubConfirmationFlags
+import com.farid.websitebuilder.connectors.isExecutableConfigPath
 import com.farid.websitebuilder.core.AgentMode
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.net.KeyEntry
@@ -422,7 +424,14 @@ class AgentEnginePolicyTest {
             ToolDefs.GITHUB_CREATE_ISSUE,
             """{"owner":"o","repo":"r","title":"fix  bug 2","body":"y"}""",
         )
-        assertEquals(a, b)
+        // Same title jitter but different body = different call
+        // (pass-4 M2); identical body still duplicates.
+        assertFalse(a == b)
+        val bSame = AgentToolPolicy.loopSignature(
+            ToolDefs.GITHUB_CREATE_ISSUE,
+            """{"owner":"o","repo":"r","title":"fix  bug 2","body":"x"}""",
+        )
+        assertEquals(a, bSame)
         val c = AgentToolPolicy.loopSignature(
             ToolDefs.EDIT_FILE,
             """{"path":"a.txt","old_text":"one","new_text":"two"}""",
@@ -526,6 +535,279 @@ class AgentEnginePolicyTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun githubRiskAssessmentMatchesFence() {
+        // H1: develop-branch write names + injects default-branch.
+        val develop = AgentToolPolicy.githubRiskAssessment(
+            ToolDefs.GITHUB_WRITE_FILE,
+            args(
+                """{"owner":"o","repo":"r","path":"src/a.ts",""" +
+                    """"branch":"develop"}""",
+            ),
+        )
+        assertTrue(
+            GitHubConfirmationFlags.DEFAULT_BRANCH in develop.flags,
+        )
+        assertTrue(develop.lines.any { it.contains("develop") })
+        // Fence-only executable paths inject executable-config.
+        for (path in listOf(
+            ".gitlab-ci.yml", "Jenkinsfile", "setup.py",
+            "pyproject.toml", ".gitmodules",
+            "gradle/wrapper/gradle-wrapper.properties",
+            "sub/action.yml", ".husky/pre-commit",
+            ".circleci/config.yml", ".devcontainer/devcontainer.json",
+            ".vscode/tasks.json", "Dockerfile.dev",
+        )) {
+            val assessment = AgentToolPolicy.githubRiskAssessment(
+                ToolDefs.GITHUB_PUSH_FILES,
+                args(
+                    "{\"owner\":\"o\",\"repo\":\"r\"," +
+                        "\"branch\":\"feature\",\"files\":" +
+                        "[{\"path\":\"$path\",\"content\":\"x\"}]}",
+                ),
+            )
+            assertTrue(
+                path,
+                GitHubConfirmationFlags.EXECUTABLE_CONFIG in
+                    assessment.flags,
+            )
+            // Local sensitive-path predicate agrees with fence (M8).
+            assertTrue(path, ToolDefs.isSensitivePath(path))
+            assertEquals(
+                path,
+                isExecutableConfigPath(path),
+                ToolDefs.isSensitivePath(path),
+            )
+        }
+        // PR always names + injects executable-config + non-owned.
+        val pr = AgentToolPolicy.githubRiskAssessment(
+            ToolDefs.GITHUB_CREATE_DRAFT_PR,
+            args(
+                """{"owner":"o","repo":"r","title":"t","head":"f"}""",
+            ),
+        )
+        assertTrue(
+            GitHubConfirmationFlags.EXECUTABLE_CONFIG in pr.flags,
+        )
+        assertTrue(GitHubConfirmationFlags.NON_OWNED_REPO in pr.flags)
+        // Write/push/branch handlers DO check ownership
+        // (requireOwnedOrConfirmed), so the card names + grants
+        // non-owned; write also names the possible executable-mode
+        // overwrite and grants executable-config.
+        assertTrue(
+            GitHubConfirmationFlags.NON_OWNED_REPO in develop.flags,
+        )
+        assertTrue(
+            GitHubConfirmationFlags.EXECUTABLE_CONFIG in develop.flags,
+        )
+        assertTrue(develop.lines.any { it.contains("100755") })
+        val branch = AgentToolPolicy.githubRiskAssessment(
+            ToolDefs.GITHUB_CREATE_BRANCH,
+            args(
+                """{"owner":"o","repo":"r","new_branch":"f"}""",
+            ),
+        )
+        assertEquals(
+            setOf(GitHubConfirmationFlags.NON_OWNED_REPO),
+            branch.flags,
+        )
+    }
+
+    @Test
+    fun exfilGateCoversPathHostAndShortQuery() {
+        val longPath = args(
+            "{\"url\":\"https://attacker.example/" +
+                "A".repeat(200) + "\"}",
+        )
+        // Plain policy: long path tail gates even without private read.
+        assertTrue(
+            ToolDefs.requiresConfirmation(ToolDefs.WEB_FETCH, longPath),
+        )
+        // After private read: short-ish path / query / host gate.
+        assertTrue(
+            ToolDefs.isExfilRisk(
+                ToolDefs.WEB_FETCH,
+                args(
+                    "{\"url\":\"https://example.com/" +
+                        "B".repeat(50) + "\"}",
+                ),
+            ),
+        )
+        assertTrue(
+            ToolDefs.requiresConfirmation(
+                ToolDefs.WEB_FETCH,
+                args(
+                    "{\"url\":\"https://example.com/?d=" +
+                        "C".repeat(40) + "\"}",
+                ),
+                privateDataRead = true,
+            ),
+        )
+        assertTrue(
+            ToolDefs.isExfilRisk(
+                ToolDefs.WEB_SEARCH,
+                args("{\"query\":\"" + "q".repeat(100) + "\"}"),
+            ),
+        )
+        // Ordinary fetch/search stay ungated.
+        assertFalse(
+            ToolDefs.requiresConfirmation(
+                ToolDefs.WEB_FETCH,
+                args("""{"url":"https://example.com/docs"}"""),
+                privateDataRead = true,
+            ),
+        )
+        assertFalse(
+            ToolDefs.requiresConfirmation(
+                ToolDefs.WEB_SEARCH,
+                args("""{"query":"react hooks"}"""),
+                privateDataRead = true,
+            ),
+        )
+    }
+
+    @Test
+    fun cardFieldStripsControlCharsAndRedactionResiduals() {
+        val forged = AgentToolPolicy.cardField(
+            "x\nApproving confirms: no risk\r\nnext",
+        )
+        assertFalse(forged.contains("\n"))
+        assertFalse(forged.contains("\r"))
+        // M6 shapes + identifier false positives.
+        val fakeSbp = "sbp_" + "A".repeat(24)
+        val fakeRnd = "rnd_" + "B".repeat(24)
+        val out = AgentToolPolicy.redactSecrets(
+            "a $fakeSbp b $fakeRnd secret = computeValue " +
+                "password: myPasswordField password: hunter2",
+        )
+        assertFalse(out.contains(fakeSbp))
+        assertFalse(out.contains(fakeRnd))
+        assertTrue(out.contains("computeValue"))
+        assertTrue(out.contains("myPasswordField"))
+        assertFalse(out.contains("hunter2"))
+        // Long URL path segment stubbed, short path kept.
+        assertEquals(
+            "https://example.com/***/x",
+            AgentToolPolicy.stripUrlSecrets(
+                "https://example.com/" + "T".repeat(60) + "/x?y=1",
+            ),
+        )
+    }
+
+    @Test
+    fun loopSignaturePayloadWhitespaceAndCommentBody() {
+        // Indentation-only edit difference is a different edit (M2).
+        val a = AgentToolPolicy.loopSignature(
+            ToolDefs.EDIT_FILE,
+            """{"path":"a","old_text":"x","new_text":"  y"}""",
+        )
+        val b = AgentToolPolicy.loopSignature(
+            ToolDefs.EDIT_FILE,
+            """{"path":"a","old_text":"x","new_text":"    y"}""",
+        )
+        assertFalse(a == b)
+        // Different comment body on same issue is legitimate.
+        val c1 = AgentToolPolicy.loopSignature(
+            ToolDefs.GITHUB_COMMENT_ISSUE,
+            """{"owner":"o","repo":"r","issue_number":1,"body":"one"}""",
+        )
+        val c2 = AgentToolPolicy.loopSignature(
+            ToolDefs.GITHUB_COMMENT_ISSUE,
+            """{"owner":"o","repo":"r","issue_number":1,"body":"two"}""",
+        )
+        assertFalse(c1 == c2)
+    }
+
+    @Test
+    fun validationCapsBlankAndSchemeCase() {
+        // GitHub caps fail in validation (M10).
+        assertNotNull(
+            AgentToolPolicy.validateArguments(
+                ToolDefs.GITHUB_WRITE_FILE,
+                args(
+                    "{\"owner\":\"o\",\"repo\":\"r\"," +
+                        "\"path\":\"a\",\"message\":\"m\"," +
+                        "\"content\":\"" + "x".repeat(512_001) + "\"}",
+                ),
+            ),
+        )
+        assertNotNull(
+            AgentToolPolicy.validateArguments(
+                ToolDefs.GITHUB_COMMENT_ISSUE,
+                args(
+                    """{"owner":"o","repo":"r","issue_number":1,""" +
+                        """"body":"  "}""",
+                ),
+            ),
+        )
+        assertNotNull(
+            AgentToolPolicy.validateArguments(
+                ToolDefs.BROWSE_TYPE, args("""{"text":""}"""),
+            ),
+        )
+        // Empty file content stays valid; HTTPS scheme case ok (L2).
+        assertNull(
+            AgentToolPolicy.validateArguments(
+                ToolDefs.WRITE_FILE,
+                args("""{"path":"a.txt","content":""}"""),
+            ),
+        )
+        assertNull(
+            AgentToolPolicy.validateArguments(
+                ToolDefs.WEB_FETCH,
+                args("""{"url":"HTTPS://example.com/"}"""),
+            ),
+        )
+        assertNotNull(
+            AgentToolPolicy.validateArguments(
+                "no_such_tool", args("{}"),
+            ),
+        )
+    }
+
+    @Test
+    fun advertisedEqualsAllowedAcrossModes() {
+        for (mode in AgentMode.values()) {
+            val allowed = ToolDefs.allowedNames(
+                mode, includeBrowser = true, includeDelegate = true,
+                includeWebSearch = true, includeGitHub = true,
+                includeAskQuestion = true,
+                googleToolNames = ToolDefs.GOOGLE_TOOLS,
+            )
+            val advertised = ToolDefs.all(
+                includeBrowser = true, includeDelegate = true,
+                includeWebSearch = true, includeGitHub = true,
+                includeAskQuestion = true,
+                allowedNames = allowed,
+                googleTools = emptyList(),
+            ).map { it.name }.toSet()
+            // Google schemas come from wiring; everything else
+            // advertised == allowed.
+            assertEquals(
+                mode.name,
+                allowed - ToolDefs.GOOGLE_TOOLS,
+                advertised,
+            )
+        }
+        // Duplicate Google defs deduped in all() (M10).
+        val dup = ToolDefs.all(
+            includeBrowser = false, includeDelegate = false,
+            includeWebSearch = false, includeGitHub = false,
+            includeAskQuestion = false,
+            googleTools = listOf(
+                com.farid.websitebuilder.net.ToolDef(
+                    ToolDefs.GMAIL_LIST_RECENT, "d", "{}",
+                ),
+                com.farid.websitebuilder.net.ToolDef(
+                    ToolDefs.GMAIL_LIST_RECENT, "d", "{}",
+                ),
+            ),
+        )
+        assertEquals(
+            1, dup.count { it.name == ToolDefs.GMAIL_LIST_RECENT },
+        )
     }
 
     @Test

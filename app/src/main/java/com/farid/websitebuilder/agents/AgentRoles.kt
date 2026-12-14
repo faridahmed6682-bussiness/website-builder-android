@@ -206,7 +206,11 @@ fun systemPromptFor(
             delete any other file; if you need a change outside your set, say
             so in your summary instead of doing it. No placeholders, no TODO
             stubs, no truncated files. If a file already exists, keep what the
-            contracts require and rewrite the rest cleanly.
+            contracts require and rewrite the rest cleanly. If you inspect
+            your assigned files and they already satisfy the slice, write
+            nothing and start your summary with a line containing exactly
+            NO_CHANGE_NEEDED, then say what you verified — that settles as
+            done; a summary without writes and without that marker fails.
         """.trimIndent()
 
         AgentRole.REVIEWER -> """

@@ -208,11 +208,13 @@ class SpaceStore(context: Context) {
                 updatedAtMs = now,
             )
             // One editor + commit: create+select land together.
-            prefs.edit()
+            // Pass-4 L8: a failed commit is a failed create, not a
+            // success toast for a space that vanishes on refresh.
+            val committed = prefs.edit()
                 .putString(KEY_SPACES, encodeSpaces(existing + space))
                 .putString(KEY_SELECTED_SPACE, space.id)
                 .commit()
-            space
+            if (committed) space else null
         }
 
     /** Rename (and optionally re-describe). Null on blank/duplicate/missing. */
@@ -237,13 +239,13 @@ class SpaceStore(context: Context) {
                 ?: current.description,
             updatedAtMs = System.currentTimeMillis(),
         )
-        prefs.edit()
+        val committed = prefs.edit()
             .putString(
                 KEY_SPACES,
                 encodeSpaces(existing.map { if (it.id == spaceId) updated else it }),
             )
             .commit()
-        updated
+        if (committed) updated else null
     }
 
     /** Delete the space row only; chats keep their projectId. */
@@ -258,18 +260,24 @@ class SpaceStore(context: Context) {
             editor.remove(KEY_SELECTED_SPACE)
         }
         editor.commit()
-        true
     }
 
     /** Selected space id, or null for "all chats". Stale ids read as null. */
-    fun selectedSpaceId(): String? {
-        val id = prefs.getString(KEY_SELECTED_SPACE, null)
-            ?.takeIf { it.isNotBlank() } ?: return null
-        return id.takeIf { candidate ->
-            decodeSpaces(prefs.getString(KEY_SPACES, null))
-                .any { it.id == candidate }
+    fun selectedSpaceId(): String? = spacesAndSelected().second
+
+    /**
+     * Spaces + selected id from ONE decode (pass-4 L8: refresh
+     * previously decoded the full JSON twice per load).
+     */
+    fun spacesAndSelected(): Pair<List<SideMenuSpace>, String?> =
+        synchronized(lock) {
+            val spaces = decodeSpaces(prefs.getString(KEY_SPACES, null))
+                .sortedByDescending { it.updatedAtMs }
+            val selected = prefs.getString(KEY_SELECTED_SPACE, null)
+                ?.takeIf { it.isNotBlank() }
+                ?.takeIf { candidate -> spaces.any { it.id == candidate } }
+            spaces to selected
         }
-    }
 
     fun selectedSpace(): SideMenuSpace? =
         selectedSpaceId()?.let { getSpace(it) }
@@ -753,14 +761,13 @@ class SideMenuView(
         }
         try {
             executor.execute {
-            val loadedSpaces = runCatching { spaceStore.listSpaces() }
-                .getOrDefault(emptyList())
+            val (loadedSpaces, selected) =
+                runCatching { spaceStore.spacesAndSelected() }
+                    .getOrDefault(emptyList<SideMenuSpace>() to null)
             val loaded = runCatching {
                 (sessionsProvider?.invoke() ?: sessionStore.listSessions())
                     .sortedByDescending { it.updatedAtMs }
             }
-            val selected = runCatching { spaceStore.selectedSpaceId() }
-                .getOrNull()
             post {
                 if (generation != refreshGeneration.get()) return@post
                 spaces = loadedSpaces
@@ -825,6 +832,12 @@ class SideMenuView(
     private fun selectSpaceCached(spaceId: String?) {
         spaceStore.selectSpace(spaceId)
         cachedSelectedSpaceId = spaceId
+        // Pass-4 M5: an in-flight refresh load started before this
+        // tap would post its stale selected id over the user's
+        // choice. Invalidate its post and queue one rerun, which
+        // re-reads the persisted selection.
+        refreshGeneration.incrementAndGet()
+        synchronized(refreshLock) { refreshPending = true }
         renderSections()
     }
 

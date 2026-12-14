@@ -97,8 +97,20 @@ data class HealthEntry(
 /** A whole check run (merged across partial runs; entries keep own times). */
 data class HealthSnapshot(
     val entries: List<HealthEntry> = emptyList(),
-    /** When the most recent run started; 0 = never checked. */
+    /**
+     * When the last COMPLETED FULL sweep (both sections, no
+     * cap-deferred keys) ran; 0 = no full sweep yet. Coverage signal
+     * only — with a 200-300 key pool and a 40-key cap this may stay 0
+     * for many runs, so it must never drive UI freshness (M-3).
+     */
     val checkedAtMs: Long = 0L,
+    /**
+     * When the most recent run that probed anything started (partial
+     * and cap-deferred runs included); 0 = never checked. Drives the
+     * stale-on-open auto-check and the "last checked" summary, so a
+     * large pool does not re-probe on every dialog open (M-3).
+     */
+    val lastRunAtMs: Long = 0L,
 ) {
     fun entry(id: String): HealthEntry? = entries.firstOrNull { it.id == id }
 
@@ -149,10 +161,24 @@ object HealthClassifier {
     // Strong daily markers only. Bare "daily"/"rpd" substrings matched
     // incidental mentions (docs URLs, "daily limit is X; retry in 60s")
     // and parked keys to Pacific midnight on a per-minute 429.
+    // "quota exceeded for metric" is deliberately NOT a marker (H-1):
+    // Gemini uses that exact phrase for BOTH per-day and per-minute
+    // quotas, and this verdict is passed to KeyPool as explicitDaily,
+    // overriding the pool's own derivation — a false positive here
+    // parks a healthy key to Pacific midnight. Mirrors the net
+    // slice's ApiException.isDailyQuota guard.
     private val DAILY_MARKERS = listOf(
-        "per_day", "per day", "requests per day",
-        "quota exceeded for metric", "generaterequestsperday",
+        "per_day", "per-day", "perday", "per day", "requests per day",
+        "generaterequestsperday",
         "daily quota exceeded", "daily limit exceeded",
+    )
+
+    // Any per-minute signal wins over daily markers in the same body
+    // (a body can mention the daily quota while the limit actually
+    // hit is GenerateRequestsPerMinute...).
+    private val PER_MINUTE_MARKERS = listOf(
+        "per_minute", "per-minute", "perminute", "per minute",
+        "requests per minute", "generaterequestsperminute",
     )
 
     fun isDailyQuota(httpStatus: Int?, retryAfterSec: Long?, errorSnippet: String?): Boolean {
@@ -161,7 +187,28 @@ object HealthClassifier {
         // whatever the body mentions; over an hour means daily-scale.
         if (retryAfterSec != null) return retryAfterSec > 3600
         val text = errorSnippet ?: return false
+        if (PER_MINUTE_MARKERS.any { text.contains(it, ignoreCase = true) }) {
+            return false
+        }
         return DAILY_MARKERS.any { text.contains(it, ignoreCase = true) }
+    }
+
+    // 403 bodies that mean the key itself is dead (leaked/blocked),
+    // mirroring KeyPool's LEAKED_KEY_MARKERS: the pool disables such
+    // a key, so the snapshot must record disabled=true too or the UI
+    // shows it as merely forbidden and the dead-key daily throttle
+    // never applies (L-5).
+    private val LEAKED_KEY_MARKERS = listOf(
+        "reported as leaked", "api key was leaked", "key was leaked",
+        "leaked api key", "api key is blocked", "api key was blocked",
+        "key has been blocked", "key is disabled",
+        "key has been disabled", "api key is disabled",
+    )
+
+    fun isLeakedKey403(httpStatus: Int?, errorSnippet: String?): Boolean {
+        if (httpStatus != 403) return false
+        val text = errorSnippet ?: return false
+        return LEAKED_KEY_MARKERS.any { text.contains(it, ignoreCase = true) }
     }
 
     fun isInvalidKey400(httpStatus: Int?, errorSnippet: String?): Boolean {
@@ -257,6 +304,8 @@ object HealthClassifier {
  * Base64url (same approach as keys/KeyCodec) so a group label can never
  * corrupt a record. Pure and unit-testable; no org.json.
  *
+ * Header: v2|checkedAtMs|lastRunAtMs (v1|checkedAtMs still decodes,
+ *       with lastRunAtMs = checkedAtMs).
  * Line: v1|id|kind|providerId|providerName|maskedLabel|group|status|
  *       httpStatus|latencyMs|modelCount|dailyQuota|limitRemainingUsd|
  *       disabled|checkedAtMs|skipUntilMs   (text fields Base64url,
@@ -273,7 +322,8 @@ internal object HealthCodec {
         String(decoder.decode(s), Charsets.UTF_8)
 
     fun encode(snapshot: HealthSnapshot): String = buildString {
-        append("v1|").append(snapshot.checkedAtMs)
+        append("v2|").append(snapshot.checkedAtMs)
+            .append('|').append(snapshot.lastRunAtMs)
         for (e in snapshot.entries) {
             append('\n')
             append(
@@ -304,10 +354,24 @@ internal object HealthCodec {
         if (text.isNullOrBlank()) return HealthSnapshot()
         val lines = text.split('\n')
         val header = lines.first().split("|")
-        if (header.size != 2 || header[0] != "v1") return HealthSnapshot()
-        val checkedAt = header[1].toLongOrNull() ?: 0L
+        val checkedAt: Long
+        val lastRunAt: Long
+        when {
+            header.size == 3 && header[0] == "v2" -> {
+                checkedAt = header[1].toLongOrNull() ?: 0L
+                lastRunAt = header[2].toLongOrNull() ?: 0L
+            }
+            // Pre-M-3 snapshots: only the full-sweep stamp existed.
+            header.size == 2 && header[0] == "v1" -> {
+                checkedAt = header[1].toLongOrNull() ?: 0L
+                lastRunAt = checkedAt
+            }
+            else -> return HealthSnapshot()
+        }
         val entries = lines.drop(1).mapNotNull { decodeEntry(it) }
-        return HealthSnapshot(entries = entries, checkedAtMs = checkedAt)
+        return HealthSnapshot(
+            entries = entries, checkedAtMs = checkedAt, lastRunAtMs = lastRunAt,
+        )
     }
 
     private fun decodeEntry(line: String): HealthEntry? = runCatching {

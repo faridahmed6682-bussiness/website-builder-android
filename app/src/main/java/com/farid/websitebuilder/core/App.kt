@@ -22,6 +22,7 @@ import com.farid.websitebuilder.bg.LiveCallPhase
 import com.farid.websitebuilder.bg.LiveCallService
 import com.farid.websitebuilder.bg.Notifications
 import com.farid.websitebuilder.bg.PendingTurnStore
+import com.farid.websitebuilder.bg.ResumeCheckWorker
 import com.farid.websitebuilder.chat.AgentEngine
 import com.farid.websitebuilder.chat.AgentEngineConfig
 import com.farid.websitebuilder.chat.ChatSync
@@ -33,6 +34,7 @@ import com.farid.websitebuilder.keys.KeyStore
 import com.farid.websitebuilder.net.Router
 import com.farid.websitebuilder.net.TaskClass
 import com.farid.websitebuilder.ui.MainActivity
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -90,7 +92,7 @@ class App : Application() {
      * (newly added keys just work), lease/cooldown recording at the
      * HTTP call site. See [Wiring.router].
      */
-    private val router: Router by lazy { Wiring.router(keyStore, keyPool) }
+    private val router: Router by lazy { Wiring.router(this, keyStore, keyPool) }
 
     override fun onCreate() {
         super.onCreate()
@@ -122,6 +124,9 @@ class App : Application() {
     fun restoreCloudChats() {
         CoroutineScope(Dispatchers.IO).launch {
             runCatching { chatSync.restoreAll() }
+            // Push local-only chats/tombstones the restore could not
+            // cover (ChatSync hook: restore, then scheduleSyncAll).
+            runCatching { chatSync.scheduleSyncAll() }
             broadcastSessionsChanged()
         }
     }
@@ -157,9 +162,20 @@ class App : Application() {
             override fun onReply(text: String) {
                 // Full reply (markdown included) to chat, once. What was
                 // actually spoken is the summary in onSpokenReply.
-                if (text.isNotBlank()) {
+                // The rich provider stashed this reply's label/options/
+                // error state (LiveCallReply cannot carry them yet —
+                // bg/ owns that type), so the chat bubble matches the
+                // typed path instead of landing unlabelled (audit M1).
+                val meta = consumeLiveReplyMeta(text)
+                if (text.isNotBlank() || meta?.trainsOnPrompts == true ||
+                    meta?.isError == true
+                ) {
                     broadcastAgentEvent(
-                        sessionId = callSessionId(), type = "assistant", text = text,
+                        sessionId = meta?.sessionId ?: callSessionId(),
+                        type = if (meta?.isError == true) "error" else "assistant",
+                        text = text,
+                        options = meta?.options ?: emptyList(),
+                        trainsOnPrompts = meta?.trainsOnPrompts ?: false,
                     )
                 }
             }
@@ -203,6 +219,9 @@ class App : Application() {
                             intent.getStringExtra(MainActivity.EXTRA_MODE)
                                 ?: MainActivity.MODE_CODER,
                             intent.getStringExtra(EXTRA_SEND_ID),
+                            intent.getBooleanExtra(
+                                EXTRA_PRE_AUTHORIZED_EDITS, false,
+                            ),
                         )
                     }
                 }
@@ -235,6 +254,19 @@ class App : Application() {
     }
 
     // ------------------------------------------------- resume after death
+
+    /** Label/options/error state for the in-flight rich live reply. */
+    @Volatile
+    private var pendingLiveReplyMeta: LiveReplyMeta? = null
+
+    private fun consumeLiveReplyMeta(text: String): LiveReplyMeta? {
+        val meta = pendingLiveReplyMeta ?: return null
+        pendingLiveReplyMeta = null
+        // Only the reply it was stashed for, and only promptly: a
+        // stale meta must never label a later, unrelated reply.
+        val fresh = System.currentTimeMillis() - meta.atMs in 0..60_000L
+        return meta.takeIf { fresh && it.text == text }
+    }
 
     /** Resume taps already handled this process, by job id. */
     private val handledResumeJobs = ConcurrentHashMap.newKeySet<String>()
@@ -272,7 +304,16 @@ class App : Application() {
         // onActivityCreated the FGS start can still be refused, and
         // started/resumed must be able to retry the same tap. The handled
         // set stops created+started+resumed triple-firing meanwhile.
-        val checkpoint = AgentCheckpoint.load(this) ?: return
+        // The tapped job may be queued/deferred behind another job's
+        // checkpoint slot: look it up by id first (pass-4 bg wiring),
+        // falling back to the slot only for legacy prompts with no id.
+        val tappedJobId = intent.getStringExtra(Notifications.EXTRA_JOB_ID)
+            ?.takeIf { it.isNotBlank() }
+        val checkpoint = if (tappedJobId != null) {
+            AgentCheckpoint.findResumable(this, tappedJobId)
+        } else {
+            AgentCheckpoint.load(this)
+        } ?: return // stale prompt: that job is gone
         // Waiting on an answer is not resumable work; the chat (already
         // selected via bg_chat_id) is where the user replies. Consume
         // the flag so every later resume does not re-check (and a later
@@ -281,10 +322,12 @@ class App : Application() {
             intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
             return
         }
-        val jobId = intent.getStringExtra(Notifications.EXTRA_JOB_ID)
-            ?.takeIf { it.isNotBlank() } ?: checkpoint.jobId
-        if (jobId != checkpoint.jobId) return // stale prompt for an old job
+        val jobId = checkpoint.jobId
         if (AgentWorkService.state.value.running) return // already running
+        // Prune stale attempt counters so the map cannot grow for
+        // the process lifetime (audit L2).
+        val pruneNow = System.currentTimeMillis()
+        resumeAttempts.entries.removeIf { pruneNow - it.value.second > 60_000L }
         if (!handledResumeJobs.add(jobId)) return
         val chatId = checkpoint.chatId?.takeIf { it.isNotBlank() }
         val stored = chatId?.let { PendingTurnStore.load(this, it) }
@@ -294,7 +337,14 @@ class App : Application() {
             // over-cap prompt), so the user must re-send.
             handledResumeJobs.remove(jobId)
             intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
-            AgentCheckpoint.clear(this)
+            // Only THIS job: another job's slot/queue entry must
+            // survive a dead tap for this one.
+            AgentCheckpoint.clearCheckpointAndQueued(
+                this,
+                clearCheckpoint =
+                    AgentCheckpoint.load(this)?.jobId == jobId,
+                removeJobId = jobId,
+            )
             val message = "আগের কাজটি মাঝপথে থেমে গেছে — বার্তাটি আবার পাঠান।"
             chatId?.let {
                 broadcastAgentEvent(it, type = "error", text = message)
@@ -311,7 +361,16 @@ class App : Application() {
         }
         // Re-stash in memory too; the runner falls back to the persisted
         // copy either way, and clear-on-Done uses the same text.
-        stashPendingTurn(chatId, stored.text, stored.mode)
+        stashPendingTurn(
+            chatId, stored.text, stored.mode, stored.sendId,
+            stored.preAuthorizedProjectEdits,
+        )
+        // Promote a queued/deferred job into the checkpoint slot
+        // before starting, so the service's own checkpoint saves and
+        // a later resume tap see THIS job as the slot owner. Stored
+        // text is verified above; if the FGS start is refused the
+        // promoted slot is what the retry tap finds.
+        runCatching { AgentCheckpoint.promoteQueued(this, jobId) }
         broadcastAgentEvent(chatId, type = "status", text = "আগের কাজ আবার শুরু হচ্ছে…")
         val started = AgentWorkService.start(
             this, AgentJob(jobId, chatId, checkpoint.label),
@@ -350,25 +409,16 @@ class App : Application() {
 
     /**
      * A checkpoint still saying `running` at process start means the
-     * process that owned the turn died mid-work. Surface it as
-     * interrupted with a resume prompt (same notification id the boot
-     * worker uses, so they replace rather than stack) instead of leaving
-     * the user with a chat that silently never finishes. Only the
-     * running -> interrupted transition notifies; an already-interrupted
-     * checkpoint was surfaced when it happened.
+     * process that owned the turn died mid-work. Surface it (and any
+     * queued/deferred jobs) as interrupted with resume prompts
+     * instead of leaving the user with a chat that silently never
+     * finishes.
      */
     private fun surfaceInterruptedCheckpoint() {
-        val checkpoint = AgentCheckpoint.load(this) ?: return
-        if (checkpoint.state != AgentCheckpoint.STATE_RUNNING) return
-        AgentCheckpoint.save(
-            this,
-            AgentJob(checkpoint.jobId, checkpoint.chatId, checkpoint.label),
-            AgentCheckpoint.STATE_INTERRUPTED,
-        )
-        Notifications.notifySafe(
-            this, Notifications.doneId(checkpoint.jobId),
-            Notifications.resumeNotification(this, checkpoint.jobId, checkpoint.chatId),
-        )
+        // One surfacing path (bg): re-offers the interrupted slot job
+        // AND queued/deferred jobs at process start. The live variant
+        // inside never converts a turn this process is running.
+        ResumeCheckWorker.surfaceAtProcessStart(this)
     }
 
     // ------------------------------------------------------------- agent turn
@@ -376,14 +426,41 @@ class App : Application() {
     private suspend fun runAgentTurn(
         job: AgentJob,
         progress: (String) -> Unit,
+    ): AgentTurnOutcome = try {
+        runAgentTurnInner(job, progress)
+    } finally {
+        // Every exit path releases the resume id (audit L2): the
+        // pending-turn-missing return and non-cancellation throws
+        // used to leak it, silently ignoring a later resume tap.
+        handledResumeJobs.remove(job.jobId)
+    }
+
+    private suspend fun runAgentTurnInner(
+        job: AgentJob,
+        progress: (String) -> Unit,
     ): AgentTurnOutcome {
         val sessionId = job.chatId?.takeIf { it.isNotBlank() }
         // Memory stash first; after process death it is empty and the
         // persisted text+mode (PendingTurnStore, written at send time)
         // is what makes resume-after-death actually resume.
+        // A cap-dropped turn fails THIS job explicitly (audit L1)
+        // instead of shifting every queued job by one and letting
+        // the last job re-run the persisted newest text.
+        val polled = sessionId?.let { pendingTurns.pollTurn(it) }
+        if (sessionId != null && polled is PendingTurnQueue.Poll.Dropped) {
+            val message = "অনেকগুলো বার্তা একসাথে এসেছে — বার্তাটি আবার পাঠান।"
+            broadcastAgentEvent(sessionId, type = "error", text = message)
+            broadcastAgentEvent(sessionId, type = "done")
+            return AgentTurnOutcome.Failed(message)
+        }
         val pending = sessionId?.let { id ->
-            pendingTurns.poll(id)
-                ?: PendingTurnStore.load(this, id)?.let { PendingTurn(it.text, it.mode) }
+            (polled as? PendingTurnQueue.Poll.Turn)?.turn
+                ?: PendingTurnStore.load(this, id)?.let {
+                    PendingTurn(
+                        it.text, it.mode, it.sendId,
+                        it.preAuthorizedProjectEdits,
+                    )
+                }
         }
         if (sessionId == null || pending == null) {
             // No persisted turn either (pre-fix checkpoint, over-cap text,
@@ -401,8 +478,10 @@ class App : Application() {
         // the mode buttons have not written it yet.
         runCatching { Prefs.get(this).agentMode = mode }
         progress(job.label)
+        val engine = newEngine(sessionId, mode)
+        registerActiveEngine(sessionId, engine)
         val result = try {
-            newEngine(sessionId, mode).runTurn(
+            engine.runTurn(
                 TurnRequest(
                     sessionId = sessionId,
                     userText = pending.text,
@@ -410,6 +489,12 @@ class App : Application() {
                     mode = mode,
                     systemPrompt = systemPromptFor(pending.mode),
                     persist = true,
+                    // Job id as idempotency key: a resume re-run of
+                    // this job returns the finished reply instead of
+                    // re-executing side effects.
+                    clientTurnId = job.jobId,
+                    preAuthorizedProjectEdits =
+                        pending.preAuthorizedProjectEdits,
                 ),
             ) { event -> onEngineEvent(sessionId, event, progress) }
         } catch (e: CancellationException) {
@@ -422,6 +507,18 @@ class App : Application() {
             runCatching { chatSync.markDirty(sessionId) }
             broadcastSessionsChanged()
             throw e
+        } catch (e: Exception) {
+            // Non-cancellation failure: surface an error bubble and
+            // still sync whatever persisted, instead of propagating
+            // with no chat feedback (audit M1 sibling / L2).
+            val message = "কাজটি হয়নি — আবার চেষ্টা করুন।"
+            broadcastAgentEvent(sessionId, type = "error", text = message)
+            broadcastAgentEvent(sessionId, type = "done")
+            runCatching { chatSync.markDirty(sessionId) }
+            broadcastSessionsChanged()
+            return AgentTurnOutcome.Failed(message)
+        } finally {
+            unregisterActiveEngine(sessionId, engine)
         }
 
         // Turn persisted into SessionStore: schedule this chat's
@@ -454,7 +551,13 @@ class App : Application() {
             else -> {
                 // Done: the persisted turn has served its purpose. Failed
                 // and NeedsInput keep theirs (resume tap / next answer).
-                PendingTurnStore.clearIfMatches(this, sessionId, pending.text)
+                PendingTurnStore.clearIfMatches(
+                    this, sessionId, pending.text, pending.sendId,
+                )
+                // Clean finish: clear the workspace/sidecar/global
+                // checkpoint marks. NeedsInput and error keep theirs
+                // (answer / resume still owed).
+                runCatching { chatSync.clearCheckpoint(sessionId) }
                 // Blank text still broadcasts when the training-lane
                 // label must show (chip-only bubble in MainActivity).
                 if (result.text.isNotBlank() || result.trainsOnPrompts) {
@@ -518,54 +621,116 @@ class App : Application() {
         progress: (String) -> Unit = {},
     ): String = liveReplyRich(spoken, progress).text
 
-    /** Rich live reply: pending question + options reach the bridge. */
+    /**
+     * Rich live reply: pending question + options reach the bridge,
+     * and the chat bubble gets the same training-lane label /
+     * options / error state as a typed turn (audit M1) via
+     * [pendingLiveReplyMeta], consumed by the listener's onReply.
+     * Tool chips broadcast finished/failed like the typed path, and
+     * markDirty runs in a finally so an exception cannot skip sync.
+     */
     private suspend fun liveReplyRich(
         spoken: String,
         progress: (String) -> Unit = {},
     ): LiveCallReply {
         val sessionId = callSessionId()
         val mode = Prefs.get(this).agentMode
-        val result = newEngine(sessionId, mode, spoken = true).runTurn(
-            TurnRequest(
-                sessionId = sessionId,
-                userText = spoken,
-                history = sessionStore.messages(sessionId).takeLast(40),
-                mode = mode,
-                // Same honest capability notes as a typed turn (image
-                // mode must say so on voice turns too).
-                systemPrompt = systemPromptFor(mode),
-                persist = true,
-            ),
-        ) { event ->
-            // Progress feeds the bridge, so "কী হচ্ছে" by voice can say
-            // what the agent is actually doing right now.
-            if (event.text.isNotBlank() &&
-                (event.type == AgentEvent.Type.STATUS ||
-                    event.type == AgentEvent.Type.TOOL_STARTED)
-            ) {
-                progress(event.text)
+        val engine = newEngine(sessionId, mode, spoken = true)
+        registerActiveEngine(sessionId, engine)
+        try {
+            val result = engine.runTurn(
+                TurnRequest(
+                    sessionId = sessionId,
+                    userText = spoken,
+                    history = sessionStore.messages(sessionId).takeLast(40),
+                    mode = mode,
+                    // Spoken turn: destructive/external actions keep
+                    // their confirmation gate (no screen review).
+                    spoken = true,
+                    clientTurnId = UUID.randomUUID().toString(),
+                    // Same honest capability notes as a typed turn
+                    // (image mode must say so on voice turns too).
+                    systemPrompt = systemPromptFor(mode),
+                    persist = true,
+                ),
+            ) { event ->
+                // Progress feeds the bridge, so the user can ask by
+                // voice what the agent is doing right now.
+                if (event.text.isNotBlank() &&
+                    (event.type == AgentEvent.Type.STATUS ||
+                        event.type == AgentEvent.Type.TOOL_STARTED)
+                ) {
+                    progress(event.text)
+                }
+                if (event.type == AgentEvent.Type.TOOL_STARTED ||
+                    event.type == AgentEvent.Type.TOOL_FINISHED
+                ) {
+                    val call = event.toolCall
+                    val title = event.text.ifBlank { call?.name ?: "" }
+                    if (title.isNotBlank()) {
+                        broadcastAgentEvent(
+                            sessionId, type = "tool", text = title,
+                            title = title, stepId = call?.id,
+                            status = when {
+                                event.type ==
+                                    AgentEvent.Type.TOOL_STARTED -> "running"
+                                call?.status == ToolCallStatus.FAILED ->
+                                    "failed"
+                                else -> "done"
+                            },
+                        )
+                    }
+                }
             }
-            if (event.type == AgentEvent.Type.TOOL_STARTED && event.text.isNotBlank()) {
-                broadcastAgentEvent(
-                    sessionId, type = "tool", text = event.text,
-                    title = event.text, stepId = event.toolCall?.id,
-                    status = "running",
-                )
+            val isError = result.finishReason == "error" &&
+                result.pendingQuestion == null
+            if (!isError && result.pendingQuestion == null) {
+                runCatching { chatSync.clearCheckpoint(sessionId) }
             }
-        }
-        runCatching { chatSync.markDirty(sessionId) }
-        broadcastSessionsChanged()
-        // Full reply returns to the bridge: chat gets it whole via
-        // onReply, TTS speaks only the bridge's short summary of it.
-        return LiveCallReply(
-            text = result.pendingQuestion
+            val replyText = result.pendingQuestion
                 ?: result.text.ifBlank {
                     "দুঃখিত, উত্তর পাওয়া যায়নি। আবার বলুন।"
-                },
-            questionPending = result.pendingQuestion != null,
-            pendingOptions = result.pendingOptions,
-        )
+                }
+            pendingLiveReplyMeta = LiveReplyMeta(
+                sessionId = sessionId,
+                text = replyText,
+                options = result.pendingOptions,
+                trainsOnPrompts = result.trainsOnPrompts,
+                isError = isError,
+                atMs = System.currentTimeMillis(),
+            )
+            // Full reply returns to the bridge: chat gets it whole
+            // via onReply, TTS speaks only the short summary.
+            return LiveCallReply(
+                text = replyText,
+                questionPending = result.pendingQuestion != null,
+                pendingOptions = result.pendingOptions,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val message = "দুঃখিত, কাজটি হয়নি। আবার বলুন।"
+            pendingLiveReplyMeta = LiveReplyMeta(
+                sessionId = sessionId,
+                text = message,
+                options = emptyList(),
+                trainsOnPrompts = false,
+                isError = true,
+                atMs = System.currentTimeMillis(),
+            )
+            return LiveCallReply(text = message)
+        } finally {
+            unregisterActiveEngine(sessionId, engine)
+            runCatching { chatSync.markDirty(sessionId) }
+            broadcastSessionsChanged()
+        }
     }
+
+    private fun registerActiveEngine(sessionId: String, engine: AgentEngine) =
+        Companion.registerActiveEngine(sessionId, engine)
+
+    private fun unregisterActiveEngine(sessionId: String, engine: AgentEngine) =
+        Companion.unregisterActiveEngine(sessionId, engine)
 
     private fun callSessionId(): String =
         activeCallSessionId?.takeIf { it.isNotBlank() }
@@ -602,11 +767,14 @@ class App : Application() {
         )
     }
 
-    /** "custom" keys have no Router provider, so they do not count. */
+    /**
+     * Through Wiring's snapshot cache (audit M4): the per-provider
+     * `keyPool.hasUsable` decrypt-all on every engine construction
+     * is gone; this reuses the candidate snapshot the Router is
+     * about to read.
+     */
     private fun hasUsableOwnKey(): Boolean =
-        com.farid.websitebuilder.keys.KeyProvider.entries.any {
-            it.id != "custom" && keyPool.hasUsable(it)
-        }
+        Wiring.hasUsableOwnKey(keyStore, keyPool)
 
     private fun agentModeOf(mode: String): AgentMode = when (mode) {
         MainActivity.MODE_GENERAL -> AgentMode.GENERAL
@@ -705,7 +873,9 @@ class App : Application() {
             // Core Json, not org.json (untestable stubs on the JVM
             // classpath); capped so a long session list cannot blow
             // the Binder limit.
-            val sessions = sessionStore.listSessions().take(200).map { session ->
+            // Owner-filtered: another account's chats must not leak
+            // into the drawer nudge after an account switch.
+            val sessions = chatSync.visibleSessions().take(200).map { session ->
                 mapOf(
                     "id" to session.id,
                     "title" to session.title.take(200),
@@ -743,6 +913,9 @@ class App : Application() {
          */
         const val EXTRA_SEND_ID = "send_id"
 
+        /** Broadcast/intent extra: user pre-approved project edits. */
+        const val EXTRA_PRE_AUTHORIZED_EDITS = "pre_authorized_edits"
+
         @Volatile
         lateinit var instance: App
             private set
@@ -757,8 +930,9 @@ class App : Application() {
         private val pendingTurns = PendingTurnQueue()
 
         /**
-         * Sign-in success path (MainActivity) calls this so cloud
-         * chats restore immediately, not only at process start.
+         * Cloud restore entry for the sign-in success path
+         * (MainActivity calls this, not ChatSync.restoreAll()
+         * directly, so restore keeps App's broadcast discipline).
          */
         fun restoreCloudChats() {
             if (::instance.isInitialized) instance.restoreCloudChats()
@@ -775,13 +949,15 @@ class App : Application() {
             text: String,
             mode: String,
             sendId: String? = null,
+            preAuthorizedProjectEdits: Boolean = false,
         ) {
             if (sessionId.isBlank() || text.isBlank()) return
             // Queued per session: a rapid second send no longer
             // overwrites the first turn's text (the first job used to
             // run the second message, then the second job failed).
             val queued = pendingTurns.enqueue(
-                sessionId, PendingTurn(text, mode, sendId),
+                sessionId,
+                PendingTurn(text, mode, sendId, preAuthorizedProjectEdits),
             )
             // Persist text+mode synchronously: if the process dies before
             // or during the turn, resume-after-death re-runs this exact
@@ -791,8 +967,24 @@ class App : Application() {
             // it would resurrect a finished turn.
             if (queued) {
                 runCatching {
-                    PendingTurnStore.save(instance, sessionId, text, mode)
+                    PendingTurnStore.save(
+                        instance, sessionId, text, mode, sendId,
+                        preAuthorizedProjectEdits,
+                    )
                 }
+            }
+        }
+
+        /**
+         * KeysUi/health re-enable must ALSO clear the Router's
+         * per-key + per-model parks (net pass-4 H1), or the pool
+         * offers the key and the Router still refuses to send it.
+         * KeysUi and ApiHealthChecker call this right after their
+         * pool re-enable / test-success writes.
+         */
+        fun reEnableRouterKey(keyId: String) {
+            if (::instance.isInitialized) {
+                runCatching { instance.router.reEnableKey(keyId) }
             }
         }
 
@@ -808,6 +1000,66 @@ class App : Application() {
         ) {
             pendingTurns.remove(sessionId, text, sendId)
         }
+
+        /**
+         * Drop EVERY stashed turn for a session (chat cancelled or
+         * deleted): queued sends for a gone chat must never run.
+         * Dedupe records stay, so a late broadcast twin cannot
+         * resurrect a deleted chat's turn. The persisted slot for
+         * the session goes too.
+         */
+        fun clearPendingTurn(sessionId: String) {
+            pendingTurns.removeAll(sessionId)
+            if (::instance.isInitialized) {
+                runCatching { PendingTurnStore.clear(instance, sessionId) }
+            }
+        }
+
+        // ---- active engines (Stop -> engine.cancel()/isRunning) ----
+
+        private val activeEngines =
+            ConcurrentHashMap<String, MutableSet<AgentEngine>>()
+
+        internal fun registerActiveEngine(
+            sessionId: String,
+            engine: AgentEngine,
+        ) {
+            activeEngines.getOrPut(sessionId) {
+                ConcurrentHashMap.newKeySet()
+            }.add(engine)
+        }
+
+        internal fun unregisterActiveEngine(
+            sessionId: String,
+            engine: AgentEngine,
+        ) {
+            activeEngines[sessionId]?.remove(engine)
+            if (activeEngines[sessionId]?.isEmpty() == true) {
+                activeEngines.remove(sessionId)
+            }
+        }
+
+        /**
+         * Cancel the running engine turn(s) for a chat directly.
+         * The service STOP still runs for queue/checkpoint cleanup;
+         * this makes Stop bite even if the service state lags.
+         * True when an engine was actually running.
+         */
+        fun cancelActiveEngine(sessionId: String): Boolean {
+            val engines = activeEngines[sessionId] ?: return false
+            var cancelled = false
+            for (engine in engines) {
+                if (engine.isRunning) {
+                    engine.cancel()
+                    cancelled = true
+                }
+            }
+            return cancelled
+        }
+
+        /** True while an engine turn for this chat is running. */
+        fun isEngineRunning(sessionId: String): Boolean =
+            activeEngines[sessionId]?.any { it.isRunning } == true
     }
 }
 
@@ -817,6 +1069,26 @@ internal data class PendingTurn(
     val mode: String,
     /** Per-send id when the sender supplies one; dedupe key. */
     val sendId: String? = null,
+    /** User pre-approved project edits for this turn. */
+    val preAuthorizedProjectEdits: Boolean = false,
+)
+
+/**
+ * Chat-bubble metadata for one rich live reply (audit M1):
+ * LiveCallReply (bg/) carries only text/question/options, so the
+ * training-lane label and error state travel through App's stash
+ * to the listener's onReply. Pass-4 integration kept this stash:
+ * adding fields to LiveCallReply alone cannot retire it, because
+ * the listener still receives text only — retiring it needs the
+ * listener/service/bridge signatures to carry the reply object.
+ */
+internal data class LiveReplyMeta(
+    val sessionId: String,
+    val text: String,
+    val options: List<String>,
+    val trainsOnPrompts: Boolean,
+    val isError: Boolean,
+    val atMs: Long,
 )
 
 /**
@@ -831,38 +1103,65 @@ internal data class PendingTurn(
  * sender supplies one, and otherwise only for an identical payload
  * re-enqueued within [TWIN_WINDOW_MS] of the previous enqueue (the
  * broadcast twin lands in milliseconds; a human re-send does not).
- * The last-enqueue record is kept even after [poll], so a twin that
- * arrives after the runner already consumed the stash still dedupes
- * instead of orphaning a duplicate for the next job.
+ * The last-enqueue record is kept past [poll] only for the twin
+ * window, then expired (audit L1: user text must not be retained
+ * for the process lifetime in this singleton); send-id records
+ * expire after [SEND_ID_RETENTION_MS]. Idle session entries are
+ * evicted on every access.
  *
  * One lock guards map + queues together: the previous
  * putIfAbsent-then-synchronize shape let [poll] empty and remove a
  * queue while [enqueue] was about to add to it, silently losing the
- * send. Depth is capped at [MAX_DEPTH] (oldest dropped; the
- * persisted store holds the newest, and bg caps pending jobs at the
- * same order of magnitude). (The persisted PendingTurnStore still
- * holds one slot per session — process death between two rapid
- * sends keeps only the newest; that store lives in bg/ and needs
- * its own queue to close fully.)
+ * send. Depth is capped at [MAX_DEPTH]: the oldest turn is dropped
+ * and a tombstone is recorded, so the oldest job fails explicitly
+ * via [Poll.Dropped] instead of every job shifting by one and the
+ * last job re-running the persisted newest text (audit L1). (The
+ * persisted PendingTurnStore still holds one slot per session —
+ * process death between two rapid sends keeps only the newest;
+ * that store lives in bg/ and needs its own queue to close fully.)
  */
 internal class PendingTurnQueue(
     private val nowMs: () -> Long = System::currentTimeMillis,
 ) {
+    /** Result of [pollTurn]: a turn, a cap-dropped tombstone, or empty. */
+    sealed interface Poll {
+        data class Turn(val turn: PendingTurn) : Poll
+        data object Dropped : Poll
+        data object Empty : Poll
+    }
+
     private val lock = Any()
     private val queues = HashMap<String, ArrayDeque<PendingTurn>>()
     private val lastEnqueue =
         HashMap<String, Pair<PendingTurn, Long>>()
-    private val recentSendIds = HashMap<String, ArrayDeque<String>>()
+    private val recentSendIds =
+        HashMap<String, ArrayDeque<Pair<String, Long>>>()
+    private val droppedCounts = HashMap<String, Int>()
+
+    /** Expire dedupe records and evict idle sessions (audit L1). */
+    private fun pruneLocked(now: Long) {
+        lastEnqueue.entries.removeIf {
+            now - it.value.second > TWIN_WINDOW_MS
+        }
+        val idIterator = recentSendIds.entries.iterator()
+        while (idIterator.hasNext()) {
+            val entry = idIterator.next()
+            entry.value.removeAll { now - it.second > SEND_ID_RETENTION_MS }
+            if (entry.value.isEmpty()) idIterator.remove()
+        }
+        queues.entries.removeIf { it.value.isEmpty() }
+    }
 
     /** True when [turn] was queued; false when deduped as a twin. */
     fun enqueue(sessionId: String, turn: PendingTurn): Boolean =
         synchronized(lock) {
             val now = nowMs()
+            pruneLocked(now)
             val sendId = turn.sendId?.takeIf { it.isNotBlank() }
             if (sendId != null) {
                 val seen = recentSendIds.getOrPut(sessionId) { ArrayDeque() }
-                if (sendId in seen) return@synchronized false
-                seen.addLast(sendId)
+                if (seen.any { it.first == sendId }) return@synchronized false
+                seen.addLast(sendId to now)
                 while (seen.size > MAX_DEPTH * 2) seen.removeFirst()
             } else {
                 val last = lastEnqueue[sessionId]
@@ -877,28 +1176,56 @@ internal class PendingTurnQueue(
             lastEnqueue[sessionId] = turn to now
             val queue = queues.getOrPut(sessionId) { ArrayDeque() }
             queue.addLast(turn)
-            while (queue.size > MAX_DEPTH) queue.removeFirst()
+            while (queue.size > MAX_DEPTH) {
+                queue.removeFirst()
+                droppedCounts[sessionId] =
+                    (droppedCounts[sessionId] ?: 0) + 1
+            }
             true
         }
 
-    fun poll(sessionId: String): PendingTurn? = synchronized(lock) {
-        val queue = queues[sessionId] ?: return@synchronized null
+    /**
+     * Consume the next job's turn. A pending cap-drop tombstone is
+     * consumed first ([Poll.Dropped]) so job/turn alignment holds.
+     */
+    fun pollTurn(sessionId: String): Poll = synchronized(lock) {
+        pruneLocked(nowMs())
+        val dropped = droppedCounts[sessionId] ?: 0
+        if (dropped > 0) {
+            if (dropped == 1) droppedCounts.remove(sessionId)
+            else droppedCounts[sessionId] = dropped - 1
+            return@synchronized Poll.Dropped
+        }
+        val queue = queues[sessionId] ?: return@synchronized Poll.Empty
         val turn = queue.removeFirstOrNull()
+            ?: return@synchronized Poll.Empty
         if (queue.isEmpty()) queues.remove(sessionId)
-        turn
+        Poll.Turn(turn)
     }
 
+    fun poll(sessionId: String): PendingTurn? =
+        (pollTurn(sessionId) as? Poll.Turn)?.turn
+
     fun size(sessionId: String): Int = synchronized(lock) {
+        pruneLocked(nowMs())
         queues[sessionId]?.size ?: 0
     }
 
-    /** Remove one queued turn (failed send); true when removed. */
+    /**
+     * Remove one queued turn (failed send); true when removed.
+     * With a sendId the match is exact. Without one, the LAST turn
+     * with that text is removed — a failed send is the most recent
+     * one, and removing the first of two identical sends cleared
+     * the wrong turn (audit L1). Callers should pass the sendId.
+     */
     fun remove(sessionId: String, text: String, sendId: String?): Boolean =
         synchronized(lock) {
+            pruneLocked(nowMs())
             val queue = queues[sessionId] ?: return@synchronized false
-            val index = queue.indexOfFirst { turn ->
-                if (!sendId.isNullOrBlank()) turn.sendId == sendId
-                else turn.text == text
+            val index = if (!sendId.isNullOrBlank()) {
+                queue.indexOfFirst { it.sendId == sendId }
+            } else {
+                queue.indexOfLast { it.text == text }
             }
             if (index < 0) return@synchronized false
             queue.removeAt(index)
@@ -906,9 +1233,20 @@ internal class PendingTurnQueue(
             true
         }
 
+    /**
+     * Drop every queued turn for a session (cancel/delete). Dedupe
+     * records and drop tombstones stay: a late twin must not
+     * resurrect the chat, and job alignment must hold.
+     */
+    fun removeAll(sessionId: String): Int = synchronized(lock) {
+        pruneLocked(nowMs())
+        queues.remove(sessionId)?.size ?: 0
+    }
+
     companion object {
         const val MAX_DEPTH = 16
         const val TWIN_WINDOW_MS = 750L
+        const val SEND_ID_RETENTION_MS = 5L * 60L * 1_000L
     }
 }
 

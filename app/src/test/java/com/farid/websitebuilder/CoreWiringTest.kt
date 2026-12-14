@@ -12,6 +12,10 @@ import com.farid.websitebuilder.core.capBroadcastText
 import com.farid.websitebuilder.core.decodeEntities
 import com.farid.websitebuilder.core.freeLanePolicy
 import com.farid.websitebuilder.core.htmlAttribute
+import com.farid.websitebuilder.core.htmlTagEnd
+import com.farid.websitebuilder.core.isSearchUrlAllowed
+import com.farid.websitebuilder.keys.StoredKey
+import com.farid.websitebuilder.net.KeyEntry
 import com.farid.websitebuilder.core.parseRetryAfterSec
 import com.farid.websitebuilder.core.parseSearchResults
 import com.farid.websitebuilder.core.stripHtml
@@ -447,38 +451,79 @@ class CoreWiringTest {
             queue.enqueue("cap", PendingTurn("m$i", "coder", "id-$i"))
         }
         assertEquals(PendingTurnQueue.MAX_DEPTH, queue.size("cap"))
-        // Oldest dropped, newest kept.
+        // Oldest 5 dropped: their jobs get explicit Dropped
+        // tombstones (audit L1), then the kept turns run in order.
+        repeat(5) {
+            assertTrue(
+                queue.pollTurn("cap") is PendingTurnQueue.Poll.Dropped,
+            )
+        }
         var last: String? = null
         while (true) {
-            last = queue.poll("cap")?.text ?: break
+            val poll = queue.pollTurn("cap")
+            if (poll !is PendingTurnQueue.Poll.Turn) break
+            last = poll.turn.text
         }
         assertEquals("m${PendingTurnQueue.MAX_DEPTH + 4}", last)
     }
 
     @Test
     fun pendingTurnQueueConcurrentEnqueuePollLosesNothingSilently() {
+        // Producers and consumers truly interleave (audit L9): every
+        // send is accounted for as a consumed turn or an explicit
+        // cap-drop tombstone, never silently lost or duplicated.
         val queue = PendingTurnQueue()
         val consumed = java.util.Collections.synchronizedSet(HashSet<String>())
+        val dropped = java.util.concurrent.atomic.AtomicInteger(0)
+        val producersDone = java.util.concurrent.atomic.AtomicBoolean(false)
+        val perThread = 250
         val producers = (0 until 4).map { t ->
             Thread {
-                repeat(250) { i ->
+                repeat(perThread) { i ->
                     queue.enqueue(
                         "s$t", PendingTurn("m-$t-$i", "coder", "id-$t-$i"),
                     )
                 }
             }
         }
-        producers.forEach { it.start() }
-        producers.forEach { it.join() }
-        for (t in 0 until 4) {
-            // Depth cap keeps the newest MAX_DEPTH per session.
-            assertEquals(PendingTurnQueue.MAX_DEPTH, queue.size("s$t"))
-            while (true) {
-                val turn = queue.poll("s$t") ?: break
-                assertTrue(consumed.add(turn.sendId!!))
+        val consumers = (0 until 4).map { t ->
+            Thread {
+                while (true) {
+                    when (val poll = queue.pollTurn("s$t")) {
+                        is PendingTurnQueue.Poll.Turn ->
+                            assertTrue(consumed.add(poll.turn.sendId!!))
+                        PendingTurnQueue.Poll.Dropped ->
+                            dropped.incrementAndGet()
+                        PendingTurnQueue.Poll.Empty -> {
+                            if (producersDone.get() &&
+                                queue.size("s$t") == 0
+                            ) {
+                                // One last poll for a tombstone that
+                                // landed after the size check.
+                                when (val last = queue.pollTurn("s$t")) {
+                                    is PendingTurnQueue.Poll.Turn ->
+                                        assertTrue(
+                                            consumed.add(last.turn.sendId!!),
+                                        )
+                                    PendingTurnQueue.Poll.Dropped ->
+                                        dropped.incrementAndGet()
+                                    PendingTurnQueue.Poll.Empty -> break
+                                }
+                            } else {
+                                Thread.yield()
+                            }
+                        }
+                    }
+                }
             }
         }
-        assertEquals(4 * PendingTurnQueue.MAX_DEPTH, consumed.size)
+        consumers.forEach { it.start() }
+        producers.forEach { it.start() }
+        producers.forEach { it.join() }
+        producersDone.set(true)
+        consumers.forEach { it.join(10_000) }
+        consumers.forEach { assertFalse(it.isAlive) }
+        assertEquals(4 * perThread, consumed.size + dropped.get())
     }
 
     @Test
@@ -535,5 +580,207 @@ class CoreWiringTest {
         val small = mutableListOf(WireMessage.user("hi"))
         Wiring.compactWire(small, maxChars = 1_000)
         assertEquals("hi", small[0].content)
+    }
+
+    // -- pass-4 regressions -------------------------------------------------
+
+    @Test
+    fun stripHtmlApostropheInUnquotedAttributeKeepsPage() {
+        // Audit M5 verified repro: used to return "".
+        assertEquals(
+            "hello world",
+            stripHtml("<a title=don't>hello</a> world"),
+        )
+        assertEquals(
+            "kept",
+            stripHtml("<a href=https://x.example/it's>kept</a>"),
+        )
+        // Quoted values still honour '>' inside them.
+        assertEquals(
+            "quoted",
+            stripHtml("<a title=\"1 > 0\">quoted</a>"),
+        )
+        assertEquals(
+            "single",
+            stripHtml("<a title='1 > 0'>single</a>"),
+        )
+        // htmlAttribute sees attrs after an unquoted apostrophe.
+        assertEquals(
+            "https://x.example/",
+            htmlAttribute(
+                "<a title=don't href=\"https://x.example/\">", "href",
+            ),
+        )
+        assertTrue(htmlTagEnd("<a title=don't>hi", 0) > 0)
+    }
+
+    @Test
+    fun parseSearchResultsRejectsCredentialAndPrivateUrls() {
+        // Audit M6 verified repro + class-token + quoted-'>' cases.
+        val html = """
+            <a class="result__a" href="https://user:pass@127.0.0.1/admin">Bad1</a>
+            <a class="result__a" href="https://127.0.0.1/admin">Bad2</a>
+            <a class="result__a" href="https://192.168.1.1/">Bad3</a>
+            <a class="result__abc" href="https://sneaky.example/">Bad4</a>
+            <a class="result__a" href="https://ok.example/a>b">OkQuoted</a>
+            <a class="result__a" href="https://other.example/?uddg=https%3A%2F%2Fevil.example%2F">NotDdg</a>
+        """.trimIndent()
+        val results = parseSearchResults(html, limit = 10)
+        assertEquals(
+            listOf(
+                "https://ok.example/a%3Eb",
+                "https://other.example/?uddg=https%3A%2F%2Fevil.example%2F",
+            ),
+            results.map { it.url },
+        )
+        assertFalse(isSearchUrlAllowed("https://user:pass@example.com/"))
+        assertFalse(isSearchUrlAllowed("https://localhost/"))
+        assertFalse(isSearchUrlAllowed("http://example.com/"))
+        assertTrue(isSearchUrlAllowed("https://example.com/page"))
+    }
+
+    @Test
+    fun parseRetryAfterSaturatesAndRejectsPlus() {
+        assertEquals(
+            7L * 24 * 60 * 60,
+            parseRetryAfterSec("99999999999999999999", nowMs = 0L),
+        )
+        assertNull(parseRetryAfterSec("+120", nowMs = 0L))
+        assertEquals(120L, parseRetryAfterSec("120", nowMs = 0L))
+    }
+
+    @Test
+    fun classifyKeyFailureOnlyParksKeyFaults() {
+        assertEquals(401, Wiring.classifyKeyFailure(401, null))
+        assertEquals(403, Wiring.classifyKeyFailure(403, null))
+        assertEquals(429, Wiring.classifyKeyFailure(429, null))
+        assertEquals(503, Wiring.classifyKeyFailure(503, null))
+        // Expired/invalid key reported as 400 records as 401 (L7).
+        assertEquals(
+            401,
+            Wiring.classifyKeyFailure(400, "API key expired. Please renew."),
+        )
+        assertEquals(
+            401,
+            Wiring.classifyKeyFailure(400, "API_KEY_INVALID"),
+        )
+        // Request/model/other faults park nothing.
+        for (code in listOf(400, 402, 404, 408, 422, 301, 200)) {
+            assertNull(
+                "code $code",
+                Wiring.classifyKeyFailure(code, "some error"),
+            )
+        }
+    }
+
+    @Test
+    fun fetchGuardRefusesSsrfShapes() {
+        fun guard(url: String) =
+            Wiring.fetchGuardError(java.net.URI(url), "web_fetch")
+        assertNull(guard("https://example.com/page"))
+        assertTrue(guard("http://example.com/") != null)
+        assertTrue(guard("https://user:pass@example.com/") != null)
+        assertTrue(guard("https://127.0.0.1/admin") != null)
+        assertTrue(guard("https://192.168.0.1/") != null)
+        assertTrue(guard("https://localhost/") != null)
+        assertTrue(guard("file:///etc/passwd") != null)
+        // Refusals never echo credentials.
+        assertFalse(guard("https://user:pass@example.com/")!!.contains("pass"))
+    }
+
+    private class FakeLookup(
+        var blocked: Boolean = false,
+        val rows: MutableMap<String, StoredKey> = HashMap(),
+    ) : Wiring.SentKeyLookup {
+        var byValueScans = 0
+        override fun stored(id: String): StoredKey? =
+            if (blocked) null else rows[id]
+        override fun storedByValue(
+            value: String,
+            provider: KeyProvider?,
+        ): StoredKey? {
+            byValueScans++
+            if (blocked) return null
+            return rows.values.firstOrNull {
+                it.value == value &&
+                    (provider == null || it.provider == provider)
+            }
+        }
+        override fun isScopeBlocked(): Boolean = blocked
+    }
+
+    @Test
+    fun resolveSentKeyScopeBlockedMissIsNotNegativeCached() {
+        var now = 0L
+        val cache = Wiring.KeyLookupCache(nowMs = { now })
+        val secret = "sk-test-secret-value"
+        val row = StoredKey(
+            id = "key-uuid-1",
+            provider = KeyProvider.GEMINI,
+            value = secret,
+            group = "",
+            label = "",
+            addedAtMs = 0L,
+            disabled = false,
+        )
+        val lookup = FakeLookup(blocked = true, rows = hashMapOf(row.id to row))
+        // During the scoping window: unresolvable, but NOT cached.
+        assertNull(Wiring.resolveSentKey(lookup, cache, secret))
+        assertFalse(cache.isNegative(Wiring.secretHash(secret)))
+        // Sign-in completes: the very next call resolves + counts.
+        lookup.blocked = false
+        assertEquals(row.id, Wiring.resolveSentKey(lookup, cache, secret)?.id)
+        // Identity cache: second resolve needs no by-value scan.
+        val scans = lookup.byValueScans
+        assertEquals(row.id, Wiring.resolveSentKey(lookup, cache, secret)?.id)
+        assertEquals(scans, lookup.byValueScans)
+        // A true keyless token negative-caches, but only briefly.
+        assertNull(Wiring.resolveSentKey(lookup, cache, "keyless-token"))
+        assertTrue(cache.isNegative(Wiring.secretHash("keyless-token")))
+        now += Wiring.KeyLookupCache.NEGATIVE_TTL_MS + 1
+        assertFalse(cache.isNegative(Wiring.secretHash("keyless-token")))
+        assertEquals(2_000L, Wiring.KeyLookupCache.NEGATIVE_TTL_MS)
+    }
+
+    @Test
+    fun keyLookupCacheEmptyAndFalseExpireFastAndSecretsEvict() {
+        var now = 0L
+        val cache = Wiring.KeyLookupCache(nowMs = { now })
+        val entry = KeyEntry(
+            providerId = "gemini", secret = "sk-x", id = "key-1",
+        )
+        cache.rememberSnapshot(KeyProvider.GEMINI, listOf(entry))
+        cache.rememberSnapshot(KeyProvider.GROQ, emptyList())
+        cache.rememberHasKeys(KeyProvider.GROQ, false)
+        cache.rememberHasKeys(KeyProvider.GEMINI, true)
+        // Empty/false expire after EMPTY_TTL (just-added key visible).
+        now += Wiring.KeyLookupCache.EMPTY_TTL_MS + 1
+        assertNull(cache.snapshot(KeyProvider.GROQ))
+        assertNull(cache.hasKeys(KeyProvider.GROQ))
+        assertEquals(true, cache.hasKeys(KeyProvider.GEMINI))
+        assertEquals(1, cache.snapshot(KeyProvider.GEMINI)?.size)
+        // Success invalidates the secret snapshot for re-ordering.
+        cache.invalidateSnapshot(KeyProvider.GEMINI)
+        assertNull(cache.snapshot(KeyProvider.GEMINI))
+        // Expired secret snapshots evict on any cache access (M3).
+        cache.rememberSnapshot(KeyProvider.GEMINI, listOf(entry))
+        now += Wiring.KeyLookupCache.SNAPSHOT_TTL_MS + 1
+        cache.rememberHasKeys(KeyProvider.GROQ, true)
+        assertNull(cache.snapshot(KeyProvider.GEMINI))
+    }
+
+    @Test
+    fun pendingTurnQueueExpiryAndRemoveLastIdentical() {
+        var now = 0L
+        val queue = PendingTurnQueue(nowMs = { now })
+        assertTrue(queue.enqueue("s", PendingTurn("yes", "coder", "id-1")))
+        assertTrue(queue.enqueue("s", PendingTurn("yes", "coder", "id-2")))
+        // Blank sendId removes the LAST identical turn (L1).
+        assertTrue(queue.remove("s", "yes", null))
+        assertEquals("id-1", queue.poll("s")?.sendId)
+        // Send-id dedupe expires: same id after retention queues.
+        now += PendingTurnQueue.SEND_ID_RETENTION_MS + 1
+        assertTrue(queue.enqueue("s", PendingTurn("yes", "coder", "id-1")))
+        assertEquals("id-1", queue.poll("s")?.sendId)
     }
 }

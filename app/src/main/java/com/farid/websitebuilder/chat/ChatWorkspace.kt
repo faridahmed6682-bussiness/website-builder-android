@@ -326,7 +326,7 @@ data class ChatWorkspaceSnapshot(
             return ChatWorkspaceSnapshot(
                 schemaVersion = m.int("schemaVersion", SCHEMA_VERSION),
                 sessionId = sessionId,
-                updatedAtMs = m.long("updatedAtMs").coerceAtLeast(0L),
+                updatedAtMs = clampFutureStamp(m.long("updatedAtMs")),
                 ui = ChatUiState(
                     draft = (uiMap?.str("draft") ?: "")
                         .take(ChatWorkspaceStore.MAX_DRAFT_CHARS),
@@ -343,7 +343,7 @@ data class ChatWorkspaceSnapshot(
                     selectedTab = uiMap?.str("selectedTab")?.ifBlank { "chat" } ?: "chat",
                     previewDevice = uiMap?.str("previewDevice")
                         ?.ifBlank { "mobile" } ?: "mobile",
-                    updatedAtMs = uiMap?.long("updatedAtMs") ?: 0L,
+                    updatedAtMs = clampFutureStamp(uiMap?.long("updatedAtMs") ?: 0L),
                 ),
                 turnState = WorkspaceTurnState.fromWire(m["turnState"] as? String),
                 checkpoint = cpMap?.let {
@@ -352,7 +352,7 @@ data class ChatWorkspaceSnapshot(
                         turnId = it.str("turnId"),
                         round = it.int("round"),
                         state = it.str("state").ifBlank { "interrupted" },
-                        updatedAtMs = it.long("updatedAtMs"),
+                        updatedAtMs = clampFutureStamp(it.long("updatedAtMs")),
                         partialTextTail = it.str("partialTextTail")
                             .takeLast(ChatWorkspaceStore.MAX_PARTIAL_TAIL_CHARS),
                     )
@@ -370,8 +370,8 @@ data class ChatWorkspaceSnapshot(
                         detail = e.str("detail")
                             .take(ChatWorkspaceStore.MAX_DETAIL_CHARS),
                         error = (e["error"] as? String)?.take(2_000),
-                        startedAtMs = e.longOrNull("startedAtMs"),
-                        finishedAtMs = e.longOrNull("finishedAtMs"),
+                        startedAtMs = e.longOrNull("startedAtMs")?.let(::clampFutureStamp),
+                        finishedAtMs = e.longOrNull("finishedAtMs")?.let(::clampFutureStamp),
                     )
                 },
                 subagents = m.mapList("subagents")
@@ -389,8 +389,8 @@ data class ChatWorkspaceSnapshot(
                         currentTool = (s["currentTool"] as? String)?.take(200),
                         filesTotal = s.int("filesTotal"),
                         filesDone = s.int("filesDone"),
-                        startedAtMs = s.longOrNull("startedAtMs"),
-                        finishedAtMs = s.longOrNull("finishedAtMs"),
+                        startedAtMs = s.longOrNull("startedAtMs")?.let(::clampFutureStamp),
+                        finishedAtMs = s.longOrNull("finishedAtMs")?.let(::clampFutureStamp),
                         summary = s.str("summary")
                             .take(ChatWorkspaceStore.MAX_DETAIL_CHARS),
                         error = (s["error"] as? String)?.take(2_000),
@@ -408,8 +408,8 @@ data class ChatWorkspaceSnapshot(
                         source = n.str("source").take(32)
                             .ifBlank { "user" },
                         pinned = n["pinned"] as? Boolean ?: false,
-                        createdAtMs = n.long("createdAtMs"),
-                        updatedAtMs = n.long("updatedAtMs"),
+                        createdAtMs = clampFutureStamp(n.long("createdAtMs")),
+                        updatedAtMs = clampFutureStamp(n.long("updatedAtMs")),
                     )
                 },
                 filesTruncated = m["filesTruncated"] as? Boolean ?: false,
@@ -420,8 +420,7 @@ data class ChatWorkspaceSnapshot(
                         path = f.str("path").take(1_000),
                         sizeBytes = f.long("sizeBytes").coerceAtLeast(0L),
                         sha256 = f.str("sha256").take(128),
-                        modifiedAtMs = f.long("modifiedAtMs")
-                            .coerceAtLeast(0L),
+                        modifiedAtMs = clampFutureStamp(f.long("modifiedAtMs")),
                     )
                 },
             )
@@ -447,6 +446,19 @@ private fun Map<String, Any?>.mapList(key: String): List<Map<String, Any?>> =
 private inline fun <reified T : Enum<T>> enumOr(name: String, fallback: T): T =
     enumValues<T>().firstOrNull { it.name == name } ?: fallback
 
+/**
+ * Cloud/snapshot stamps are clamped to now + a small skew allowance
+ * (pass 4 H4): a device with a wrong clock must not win LWW for a
+ * year or block every later real edit/delete/draft.
+ */
+internal fun clampFutureStamp(stampMs: Long): Long {
+    if (stampMs <= 0L) return 0L
+    val cap = System.currentTimeMillis() + MAX_FUTURE_SKEW_MS
+    return minOf(stampMs, cap)
+}
+
+internal const val MAX_FUTURE_SKEW_MS = 10L * 60L * 1000L
+
 // ------------------------------------------------------------------ store
 
 /**
@@ -465,9 +477,62 @@ class ChatWorkspaceStore(
 
     // ------------------------------------------------------------- folders
 
-    /** Lexical (unresolved) stem folder under [root]. */
-    private fun stemDir(root: File, sessionId: String): File =
+    /**
+     * Lexical (unresolved) stem folder under [root]. Existing
+     * pre-`h~` hashed folders (pass 4 H6/L1) are still found so
+     * ensure/delete can migrate or remove them; new folders always
+     * use the collision-proof [stemFor].
+     */
+    private fun stemDir(root: File, sessionId: String): File {
+        val current = File(root, stemFor(sessionId))
+        if (current.exists() ||
+            Files.isSymbolicLink(current.toPath())
+        ) {
+            return current
+        }
+        val legacy = File(root, legacyStemFor(sessionId))
+        if (legacy.name == current.name ||
+            (!legacy.exists() && !Files.isSymbolicLink(legacy.toPath()))
+        ) {
+            return current
+        }
+        // Legacy stem is only this chat's when its meta marker
+        // proves it (H6): a crafted safe id may own that folder,
+        // in which case this chat gets its own new-stem folder and
+        // the legacy folder is left untouched.
+        val legacyMeta = File(workspacesRoot, legacyStemFor(sessionId))
+        val owner = if (Files.isSymbolicLink(legacyMeta.toPath())) {
+            null
+        } else {
+            readJsonMapNoQuarantine(File(legacyMeta, MARKER_FILE))
+                ?.str("sessionId")
+        }
+        return if (owner == sessionId) legacy else current
+    }
+
+    private fun currentStemDir(root: File, sessionId: String): File =
         File(root, stemFor(sessionId))
+
+    private fun legacyStemDir(root: File, sessionId: String): File =
+        File(root, legacyStemFor(sessionId))
+
+    /** Owner recorded inside the project folder itself (H6). */
+    private fun projectMarkerOwner(project: File): String? {
+        val marker = File(project, PROJECT_MARKER_FILE)
+        if (!marker.isFile) return null
+        return readJsonMapNoQuarantine(marker)?.str("sessionId")
+            ?: FOREIGN_OWNER
+    }
+
+    private fun writeProjectMarkerLocked(sessionId: String, project: File) {
+        writeJsonAtomic(
+            File(project, PROJECT_MARKER_FILE),
+            linkedMapOf<String, Any?>(
+                "sessionId" to sessionId,
+                "stem" to stemFor(sessionId),
+            ),
+        )
+    }
 
     /**
      * Project/preview folder for [sessionId] (not created).
@@ -521,55 +586,173 @@ class ChatWorkspaceStore(
     fun ensureWorkspace(
         sessionId: String,
         reviveDeleted: Boolean = false,
-    ): ChatWorkspace = synchronized(LOCK) {
+    ): ChatWorkspace {
         require(sessionId.isNotBlank()) { "sessionId must not be blank" }
-        // A deleted workspace stays deleted: late activity/checkpoint/
-        // draft writes and file-tool access must not recreate it.
-        // Only an explicit revive (a cloud copy newer than the
-        // delete pulling back) clears the tombstone.
-        if (isDeletedLocked(sessionId)) {
-            check(reviveDeleted) {
-                "Workspace for this chat was deleted; refusing to recreate it."
+        // Phase 1 (locked): validate everything BEFORE any revive
+        // (pass 4 H8). A corrupt/foreign marker must leave the
+        // tombstone intact, not clear it and then throw.
+        val adoptPlan = synchronized(LOCK) {
+            val deleted = isDeletedLocked(sessionId)
+            if (deleted) {
+                check(reviveDeleted || sessionId in revivingSessionIds) {
+                    "Workspace for this chat was deleted; refusing to recreate it."
+                }
             }
-            clearDeletedTombstoneLocked(sessionId)
+            // A symlinked stem points at a sibling chat: unlink the
+            // link itself and recreate a real folder (H5).
+            for (root in listOf(workspacesRoot, projectsRoot)) {
+                unlinkSymlinkedStem(root, sessionId)
+                val legacy = legacyStemDir(root, sessionId)
+                if (legacy.name != stemFor(sessionId) &&
+                    Files.isSymbolicLink(legacy.toPath())
+                ) {
+                    check(legacy.delete()) {
+                        "Could not unlink symlinked workspace folder ${legacy.name}."
+                    }
+                }
+            }
+            migrateLegacyStemLocked(sessionId)
+            val meta = metaDir(sessionId)
+            val project = projectDir(sessionId)
+            assertContained(workspacesRoot, meta)
+            assertContained(projectsRoot, project)
+            val marker = File(meta, MARKER_FILE)
+            var markerMap: Map<String, Any?>? = null
+            if (marker.isFile) {
+                markerMap = readJsonMapNoQuarantine(marker)
+                check(markerMap != null) {
+                    "Workspace marker is corrupt; refusing to claim the folder."
+                }
+                val owner = markerMap?.str("sessionId")
+                check(owner.isNullOrBlank() || owner == sessionId) {
+                    "Workspace ${meta.name} belongs to another chat; refusing to share it."
+                }
+            }
+            val projectOwner = projectMarkerOwner(project)
+            check(
+                projectOwner == null || projectOwner.isBlank() ||
+                    projectOwner == sessionId,
+            ) {
+                "Project folder belongs to another chat; refusing to share it."
+            }
+            meta.mkdirs()
+            project.mkdirs()
+            val needsMarker = !marker.isFile ||
+                markerMap?.str("sessionId").isNullOrBlank()
+            if (needsMarker) {
+                writeMarkerLocked(
+                    sessionId,
+                    markerMap?.long("createdAtMs")?.takeIf { it > 0L }
+                        ?: System.currentTimeMillis(),
+                    markerMap?.str("ownerUidHash") ?: "",
+                )
+            }
+            if (projectOwner == null) {
+                writeProjectMarkerLocked(sessionId, project)
+            }
+            // Claim a legacy project now; copy it in phase 2 so a
+            // 100 MB migration does not hold the global lock (M6).
+            claimLegacyProjectLocked(sessionId, project)
         }
-        // A symlinked stem points at a sibling chat: unlink the
-        // link itself and recreate a real folder (H5).
-        unlinkSymlinkedStem(workspacesRoot, sessionId)
-        unlinkSymlinkedStem(projectsRoot, sessionId)
-        val meta = metaDir(sessionId)
-        val project = projectDir(sessionId)
-        assertContained(workspacesRoot, meta)
-        assertContained(projectsRoot, project)
-        val marker = File(meta, MARKER_FILE)
-        var markerMap: Map<String, Any?>? = null
-        if (marker.isFile) {
-            markerMap = readJsonMapNoQuarantine(marker)
-            check(markerMap != null) {
-                "Workspace marker is corrupt; refusing to claim the folder."
+        // Phase 2 (unlocked unless the caller already holds LOCK):
+        // the legacy copy itself.
+        if (adoptPlan != null) {
+            copyTreeLocked(adoptPlan.first, adoptPlan.second)
+        }
+        // Phase 3 (locked): re-validate, then clear the tombstone
+        // LAST — only a fully successful ensure revives (H8). A
+        // delete that landed during the copy wins.
+        return synchronized(LOCK) {
+            if (isDeletedLocked(sessionId) && !reviveDeleted &&
+                sessionId !in revivingSessionIds
+            ) {
+                check(false) {
+                    "Workspace for this chat was deleted; refusing to recreate it."
+                }
             }
-            val owner = markerMap?.str("sessionId")
-            check(owner.isNullOrBlank() || owner == sessionId) {
+            val meta = metaDir(sessionId)
+            val project = projectDir(sessionId)
+            val markerOwner = readJsonMapNoQuarantine(
+                File(meta, MARKER_FILE),
+            )?.str("sessionId")
+            check(markerOwner.isNullOrBlank() || markerOwner == sessionId) {
                 "Workspace ${meta.name} belongs to another chat; refusing to share it."
             }
+            val projectOwner = projectMarkerOwner(project)
+            check(
+                projectOwner == null || projectOwner.isBlank() ||
+                    projectOwner == sessionId,
+            ) {
+                "Project folder belongs to another chat; refusing to share it."
+            }
+            if (reviveDeleted && sessionId !in revivingSessionIds) {
+                clearDeletedTombstoneLocked(sessionId)
+            }
+            ChatWorkspace(this, sessionId, project, meta)
         }
-        meta.mkdirs()
-        project.mkdirs()
-        if (!marker.isFile) {
-            adoptLegacyProjectLocked(sessionId, project)
-            writeMarkerLocked(sessionId, System.currentTimeMillis(), "")
-        } else if (markerMap?.str("sessionId").isNullOrBlank()) {
-            // Blank-owner marker proves nothing; claim it properly
-            // (preserving its creation stamp / owner hash) instead of
-            // accepting it forever.
-            writeMarkerLocked(
-                sessionId,
-                markerMap?.long("createdAtMs")?.takeIf { it > 0L }
-                    ?: System.currentTimeMillis(),
-                markerMap?.str("ownerUidHash") ?: "",
-            )
+    }
+
+    /**
+     * Run [block] as a revive-in-progress (pass 4 H8): writes for a
+     * tombstoned chat are allowed inside, but the tombstone clears
+     * only after [block] completes — a crash/throw mid-apply leaves
+     * the chat deleted and the snapshot re-applies next sync.
+     */
+    fun <T> withRevive(sessionId: String, block: () -> T): T {
+        synchronized(LOCK) { revivingSessionIds.add(sessionId) }
+        try {
+            val result = block()
+            synchronized(LOCK) {
+                revivingSessionIds.remove(sessionId)
+                clearDeletedTombstoneLocked(sessionId)
+            }
+            return result
+        } catch (e: Throwable) {
+            synchronized(LOCK) { revivingSessionIds.remove(sessionId) }
+            throw e
         }
-        ChatWorkspace(this, sessionId, project, meta)
+    }
+
+    /**
+     * Move a pre-`h~` hashed meta/project folder to the new stem
+     * when its marker proves it is this chat's (H6/L1 migration).
+     * A legacy folder whose marker names another chat is left
+     * exactly where it is — it is that chat's, not this one's.
+     */
+    private fun migrateLegacyStemLocked(sessionId: String) {
+        if (legacyStemFor(sessionId) == stemFor(sessionId)) return
+        val legacyMeta = legacyStemDir(workspacesRoot, sessionId)
+        val currentMeta = currentStemDir(workspacesRoot, sessionId)
+        val legacyProject = legacyStemDir(projectsRoot, sessionId)
+        val currentProject = currentStemDir(projectsRoot, sessionId)
+        if (currentMeta.exists() || currentProject.exists()) return
+        if (!legacyMeta.isDirectory) return
+        val owner = readJsonMapNoQuarantine(File(legacyMeta, MARKER_FILE))
+            ?.str("sessionId")
+        if (owner != sessionId) return
+        val projectOwner = if (legacyProject.isDirectory) {
+            projectMarkerOwner(legacyProject)
+        } else {
+            null
+        }
+        if (projectOwner != null && projectOwner.isNotBlank() &&
+            projectOwner != sessionId
+        ) {
+            return
+        }
+        workspacesRoot.mkdirs()
+        projectsRoot.mkdirs()
+        if (legacyProject.isDirectory &&
+            !legacyProject.renameTo(currentProject)
+        ) {
+            return
+        }
+        if (!legacyMeta.renameTo(currentMeta)) {
+            // Roll the project back so the pair stays together.
+            if (currentProject.exists()) {
+                currentProject.renameTo(legacyProject)
+            }
+        }
     }
 
     private fun writeMarkerLocked(
@@ -617,7 +800,7 @@ class ChatWorkspaceStore(
         ) {
             return false
         }
-        if (isDeletedLocked(sessionId)) return false
+        if (writeBlockedLocked(sessionId)) return false
         if (ownerUidHash == null) return true
         val owner = ownerHash(sessionId)
         return owner.isEmpty() || owner == ownerUidHash
@@ -628,7 +811,15 @@ class ChatWorkspaceStore(
         if (sessionId.isBlank() || ownerUidHash.isBlank()) return
         synchronized(LOCK) {
             if (isDeletedLocked(sessionId)) return
-            ensureWorkspace(sessionId)
+            // Refuse absent/foreign (pass 4 H8): stamping must not
+            // manufacture an owned workspace for a never-existent id
+            // or adopt a legacy project into it, nor overwrite
+            // another account's stamp.
+            if (!workspaceExists(sessionId)) return
+            val currentOwner = ownerHash(sessionId)
+            if (currentOwner.isNotBlank() && currentOwner != ownerUidHash) {
+                return
+            }
             val marker = readJsonMap(File(metaDir(sessionId), MARKER_FILE))
             if (marker?.str("ownerUidHash") != ownerUidHash) {
                 writeMarkerLocked(
@@ -648,15 +839,27 @@ class ChatWorkspaceStore(
     private fun readDeletedLocked(): Map<String, Long> {
         // Strict (pass 3 C3): corrupt tombstones restore from .bak
         // or throw — never read as "nothing deleted".
-        val map = readJsonMapStrict(deletedFile()) ?: return emptyMap()
-        return map.entries.mapNotNull { (id, value) ->
-            val stamp = (value as? Number)?.toLong() ?: return@mapNotNull null
-            if (id.isBlank() || stamp <= 0L) null else id to stamp
-        }.toMap()
+        val map = readJsonMapStrict(deletedFile()) { m ->
+            m.all { (id, value) ->
+                id.isNotBlank() && (value as? Number)?.toLong()
+                    ?.let { it > 0L } == true
+            }
+        } ?: return emptyMap()
+        return map.entries.associate { (id, value) ->
+            id to (value as Number).toLong()
+        }
     }
 
     private fun isDeletedLocked(sessionId: String): Boolean =
         readDeletedLocked().containsKey(sessionId)
+
+    /**
+     * Writes/reads are blocked for a tombstoned chat UNLESS it is
+     * inside [withRevive] (pass 4 H8): apply slices must land
+     * before the tombstone clears, or a crash leaves it deleted.
+     */
+    private fun writeBlockedLocked(sessionId: String): Boolean =
+        isDeletedLocked(sessionId) && sessionId !in revivingSessionIds
 
     fun isDeleted(sessionId: String): Boolean = synchronized(LOCK) {
         isDeletedLocked(sessionId)
@@ -693,9 +896,43 @@ class ChatWorkspaceStore(
         keepIds: Set<String> = emptySet(),
     ): Int = synchronized(LOCK) {
         val deleted = readDeletedLocked().toMutableMap()
-        val pruned = deleted.entries
+        val candidates = deleted.entries
             .filter { (id, stamp) -> stamp in 1 until beforeMs && id !in keepIds }
             .map { it.key }
+        if (candidates.isEmpty()) return 0
+        // Finish half-done deletes first (pass 4 H5): pruning the
+        // tombstone while folders remain revives the workspace.
+        // A folder whose marker names another chat is never
+        // deleted here — its tombstone is kept instead.
+        val pruned = ArrayList<String>()
+        for (id in candidates) {
+            var finishable = true
+            for (root in listOf(workspacesRoot, projectsRoot)) {
+                for (dir in listOf(
+                    currentStemDir(root, id), legacyStemDir(root, id),
+                ).distinctBy { it.path }) {
+                    if (Files.isSymbolicLink(dir.toPath())) {
+                        if (!dir.delete()) finishable = false
+                        continue
+                    }
+                    if (!dir.exists()) continue
+                    val owner = if (root == workspacesRoot) {
+                        readJsonMapNoQuarantine(File(dir, MARKER_FILE))
+                            ?.str("sessionId")
+                    } else {
+                        projectMarkerOwner(dir)
+                    }
+                    if (!owner.isNullOrBlank() && owner != id) {
+                        finishable = false
+                        continue
+                    }
+                    if (!deleteTreeNoFollow(dir.canonicalFile)) {
+                        finishable = false
+                    }
+                }
+            }
+            if (finishable) pruned.add(id)
+        }
         if (pruned.isEmpty()) return 0
         pruned.forEach { deleted.remove(it) }
         writeJsonAtomic(deletedFile(), deleted, backup = true)
@@ -744,7 +981,9 @@ class ChatWorkspaceStore(
         dirs.mapNotNull { dir ->
             readJsonMapNoQuarantine(File(dir, MARKER_FILE))?.str("sessionId")
                 ?.takeIf {
-                    it.isNotBlank() && stemFor(it) == dir.name &&
+                    it.isNotBlank() &&
+                        (stemFor(it) == dir.name ||
+                            legacyStemFor(it) == dir.name) &&
                         it !in deleted
                 }
         }
@@ -765,10 +1004,15 @@ class ChatWorkspaceStore(
             // Marker ownership first (H5): a folder whose marker
             // names another chat is never recursively deleted. A
             // symlinked stem is unlinked only, target untouched.
-            val metaLexical = stemDir(workspacesRoot, sessionId)
-            val projectLexical = stemDir(projectsRoot, sessionId)
-            if (!Files.isSymbolicLink(metaLexical.toPath())) {
-                val markerFile = File(metaLexical, MARKER_FILE)
+            // Both current and legacy stems, meta AND project
+            // markers (pass 4 H6): a folder proven to be another
+            // chat's is never recursively deleted.
+            for (dir in listOf(
+                currentStemDir(workspacesRoot, sessionId),
+                legacyStemDir(workspacesRoot, sessionId),
+            ).distinctBy { it.path }) {
+                if (Files.isSymbolicLink(dir.toPath())) continue
+                val markerFile = File(dir, MARKER_FILE)
                 if (markerFile.isFile) {
                     val markerOwner =
                         readJsonMapNoQuarantine(markerFile)?.str("sessionId")
@@ -778,6 +1022,21 @@ class ChatWorkspaceStore(
                                 markerOwner == sessionId),
                     ) {
                         "Workspace belongs to another chat; refusing to delete it."
+                    }
+                }
+            }
+            if (deleteProjectFiles) {
+                for (dir in listOf(
+                    currentStemDir(projectsRoot, sessionId),
+                    legacyStemDir(projectsRoot, sessionId),
+                ).distinctBy { it.path }) {
+                    if (Files.isSymbolicLink(dir.toPath())) continue
+                    val owner = projectMarkerOwner(dir)
+                    check(
+                        owner == null || owner.isBlank() ||
+                            owner == sessionId,
+                    ) {
+                        "Project folder belongs to another chat; refusing to delete it."
                     }
                 }
             }
@@ -793,20 +1052,32 @@ class ChatWorkspaceStore(
             }
             recordDeletedLocked(sessionId, stamp)
             var ok = true
-            if (Files.isSymbolicLink(metaLexical.toPath())) {
-                ok = metaLexical.delete() && ok
-            } else if (metaLexical.exists()) {
-                val meta = metaLexical.canonicalFile
-                assertContained(workspacesRoot, meta)
-                ok = deleteTreeNoFollow(meta) && ok
+            val metaDirs = listOf(
+                currentStemDir(workspacesRoot, sessionId),
+                legacyStemDir(workspacesRoot, sessionId),
+            ).distinctBy { it.path }
+            for (dir in metaDirs) {
+                if (Files.isSymbolicLink(dir.toPath())) {
+                    ok = dir.delete() && ok
+                } else if (dir.exists()) {
+                    val meta = dir.canonicalFile
+                    assertContained(workspacesRoot, meta)
+                    ok = deleteTreeNoFollow(meta) && ok
+                }
             }
             if (deleteProjectFiles) {
-                if (Files.isSymbolicLink(projectLexical.toPath())) {
-                    ok = projectLexical.delete() && ok
-                } else if (projectLexical.exists()) {
-                    val project = projectLexical.canonicalFile
-                    assertContained(projectsRoot, project)
-                    ok = deleteTreeNoFollow(project) && ok
+                val projectDirs = listOf(
+                    currentStemDir(projectsRoot, sessionId),
+                    legacyStemDir(projectsRoot, sessionId),
+                ).distinctBy { it.path }
+                for (dir in projectDirs) {
+                    if (Files.isSymbolicLink(dir.toPath())) {
+                        ok = dir.delete() && ok
+                    } else if (dir.exists()) {
+                        val project = dir.canonicalFile
+                        assertContained(projectsRoot, project)
+                        ok = deleteTreeNoFollow(project) && ok
+                    }
                 }
             }
             if (activeSessionIdRawLocked() == sessionId) {
@@ -861,7 +1132,7 @@ class ChatWorkspaceStore(
         synchronized(LOCK) {
             // Late draft save after delete: drop, never resurrect,
             // and never hand the stale draft back (H8).
-            if (isDeletedLocked(sessionId)) return ChatUiState()
+            if (writeBlockedLocked(sessionId)) return ChatUiState()
             val cleaned = cleanUi(ui).copy(updatedAtMs = System.currentTimeMillis())
             writeStateLocked(sessionId, readStateLocked(sessionId).copy(ui = cleaned))
             cleaned
@@ -878,7 +1149,7 @@ class ChatWorkspaceStore(
         selectedTab: String? = null,
         previewDevice: String? = null,
     ): ChatUiState = synchronized(LOCK) {
-        if (isDeletedLocked(sessionId)) return ChatUiState()
+        if (writeBlockedLocked(sessionId)) return ChatUiState()
         val current = readStateLocked(sessionId)
         val ui = cleanUi(
             current.ui.copy(
@@ -896,6 +1167,7 @@ class ChatWorkspaceStore(
     }
 
     private fun cleanUi(ui: ChatUiState): ChatUiState = ui.copy(
+        updatedAtMs = clampFutureStamp(ui.updatedAtMs),
         // Cap by UTF-8 BYTES as well as chars (pass 3 H3): a 50k
         // Bengali/emoji draft must fit the sync doc cap, never
         // encode-to-empty and wipe another device's draft.
@@ -955,12 +1227,14 @@ class ChatWorkspaceStore(
      */
     fun restoreUiState(sessionId: String, ui: ChatUiState) {
         synchronized(LOCK) {
-            if (isDeletedLocked(sessionId)) return
+            if (writeBlockedLocked(sessionId)) return
             val current = readStateLocked(sessionId)
-            // Never overwrite a newer local draft with an older
-            // pulled one (H3).
-            if (ui.updatedAtMs in 1 until current.ui.updatedAtMs &&
-                current.ui.draft.isNotEmpty()
+            // Never overwrite a newer/equal local draft with an
+            // older, equal-stamp or stamp-0 pulled one (H3, pass 4
+            // L5/H2: a draft typed during the pull is newer).
+            if (current.ui.draft.isNotEmpty() &&
+                ui.draft != current.ui.draft &&
+                ui.updatedAtMs <= current.ui.updatedAtMs
             ) {
                 return
             }
@@ -1001,7 +1275,7 @@ class ChatWorkspaceStore(
      */
     fun saveCheckpoint(checkpoint: TurnCheckpoint) = synchronized(LOCK) {
         require(checkpoint.sessionId.isNotBlank()) { "checkpoint.sessionId blank" }
-        if (isDeletedLocked(checkpoint.sessionId)) return
+        if (writeBlockedLocked(checkpoint.sessionId)) return
         val current = readStateLocked(checkpoint.sessionId)
         writeStateLocked(
             checkpoint.sessionId,
@@ -1027,7 +1301,7 @@ class ChatWorkspaceStore(
 
     /** Clean finish: checkpoint cleared, turn idle. */
     fun markTurnFinished(sessionId: String) = synchronized(LOCK) {
-        if (isDeletedLocked(sessionId)) return
+        if (writeBlockedLocked(sessionId)) return
         val current = readStateLocked(sessionId)
         writeStateLocked(
             sessionId,
@@ -1085,13 +1359,13 @@ class ChatWorkspaceStore(
     /** Replace the whole feed snapshot for this chat (live updates). */
     fun saveActivity(sessionId: String, entries: List<WorkspaceActivityEntry>) =
         synchronized(LOCK) {
-            if (!isDeletedLocked(sessionId)) writeActivityLocked(sessionId, entries)
+            if (!writeBlockedLocked(sessionId)) writeActivityLocked(sessionId, entries)
         }
 
     /** Upsert one row by id (tool-step / slice progress). */
     fun upsertActivity(entry: WorkspaceActivityEntry) = synchronized(LOCK) {
         require(entry.sessionId.isNotBlank()) { "entry.sessionId blank" }
-        if (isDeletedLocked(entry.sessionId)) return
+        if (writeBlockedLocked(entry.sessionId)) return
         val entries = readActivityLocked(entry.sessionId).toMutableList()
         val index = entries.indexOfFirst { it.id == entry.id }
         if (index >= 0) entries[index] = entry else entries.add(entry)
@@ -1099,7 +1373,7 @@ class ChatWorkspaceStore(
     }
 
     fun clearActivity(sessionId: String) = synchronized(LOCK) {
-        if (!isDeletedLocked(sessionId)) {
+        if (!writeBlockedLocked(sessionId)) {
             writeActivityLocked(sessionId, emptyList())
         }
     }
@@ -1166,11 +1440,11 @@ class ChatWorkspaceStore(
     /** Replace this chat's slice snapshot (collect from the engine). */
     fun saveSubagents(sessionId: String, slices: List<WorkspaceSubagent>) =
         synchronized(LOCK) {
-            if (!isDeletedLocked(sessionId)) writeSubagentsLocked(sessionId, slices)
+            if (!writeBlockedLocked(sessionId)) writeSubagentsLocked(sessionId, slices)
         }
 
     fun clearSubagents(sessionId: String) = synchronized(LOCK) {
-        if (!isDeletedLocked(sessionId)) {
+        if (!writeBlockedLocked(sessionId)) {
             writeSubagentsLocked(sessionId, emptyList())
         }
     }
@@ -1253,7 +1527,7 @@ class ChatWorkspaceStore(
             createdAtMs = now, updatedAtMs = now,
         )
         // Dropped (not persisted) when the chat was deleted.
-        if (!isDeletedLocked(sessionId)) {
+        if (!writeBlockedLocked(sessionId)) {
             writeNotesLocked(sessionId, readNotesLocked(sessionId) + note)
         }
         note
@@ -1262,13 +1536,13 @@ class ChatWorkspaceStore(
     /** Replace all notes (sync mirror); dropped for deleted chats. */
     fun replaceMemoryNotes(sessionId: String, notes: List<WorkspaceMemoryNote>) {
         synchronized(LOCK) {
-            if (!isDeletedLocked(sessionId)) writeNotesLocked(sessionId, notes)
+            if (!writeBlockedLocked(sessionId)) writeNotesLocked(sessionId, notes)
         }
     }
 
     fun deleteMemoryNote(sessionId: String, noteId: String): Boolean =
         synchronized(LOCK) {
-            if (isDeletedLocked(sessionId)) return false
+            if (writeBlockedLocked(sessionId)) return false
             val notes = readNotesLocked(sessionId)
             val kept = notes.filterNot { it.id == noteId }
             if (kept.size == notes.size) {
@@ -1387,8 +1661,60 @@ class ChatWorkspaceStore(
     fun fileManifest(
         sessionId: String,
         ownerUidHash: String? = null,
-    ): List<WorkspaceFileEntry> = synchronized(LOCK) {
-        fileManifestLocked(sessionId, ownerUidHash).first
+    ): List<WorkspaceFileEntry> =
+        fileManifestHashed(sessionId, ownerUidHash).first
+
+    /**
+     * Manifest with hashing OUTSIDE the global lock (pass 4 M6):
+     * collect metadata locked, hash unlocked, then re-check the
+     * chat is still readable and each file unchanged — a file that
+     * changed/deleted mid-hash reports sha256 = "" rather than a
+     * stale hash, and a deleted/foreign chat reports empty.
+     */
+    private fun fileManifestHashed(
+        sessionId: String,
+        ownerUidHash: String? = null,
+    ): Pair<List<WorkspaceFileEntry>, Boolean> {
+        val (entries, truncated) = synchronized(LOCK) {
+            fileManifestLocked(sessionId, ownerUidHash, hash = false)
+        }
+        if (entries.isEmpty()) return entries to truncated
+        val project = synchronized(LOCK) {
+            if (!readableByLocked(sessionId, ownerUidHash)) {
+                return emptyList<WorkspaceFileEntry>() to false
+            }
+            stemDir(projectsRoot, sessionId).canonicalFile
+        }
+        var hashedBytes = 0L
+        val hashed = entries.map { entry ->
+            val file = File(project, entry.path)
+            val hash = if (hashedBytes + entry.sizeBytes <=
+                MAX_MANIFEST_HASH_BYTES && file.isFile &&
+                !Files.isSymbolicLink(file.toPath()) &&
+                file.length() == entry.sizeBytes &&
+                file.lastModified() == entry.modifiedAtMs
+            ) {
+                hashedBytes += entry.sizeBytes
+                val h = cachedSha256(file)
+                // Changed while hashing: do not serve the hash.
+                if (file.length() == entry.sizeBytes &&
+                    file.lastModified() == entry.modifiedAtMs
+                ) {
+                    h
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+            entry.copy(sha256 = hash)
+        }
+        synchronized(LOCK) {
+            if (!readableByLocked(sessionId, ownerUidHash)) {
+                return emptyList<WorkspaceFileEntry>() to false
+            }
+        }
+        return hashed to truncated
     }
 
     /**
@@ -1401,6 +1727,7 @@ class ChatWorkspaceStore(
     private fun fileManifestLocked(
         sessionId: String,
         ownerUidHash: String? = null,
+        hash: Boolean = true,
     ): Pair<List<WorkspaceFileEntry>, Boolean> {
         if (!readableByLocked(sessionId, ownerUidHash)) {
             return emptyList<WorkspaceFileEntry>() to false
@@ -1427,8 +1754,21 @@ class ChatWorkspaceStore(
             }
             val dir = stack.removeLast()
             visitedDirs++
-            val children = dir.listFiles()
-                ?.sortedBy { it.name.lowercase() } ?: continue
+            // Streaming, capped directory read (pass 4 M6): one
+            // folder with 100k entries is never fully materialised.
+            val children = ArrayList<File>()
+            runCatching {
+                Files.newDirectoryStream(dir.toPath()).use { stream ->
+                    for (path in stream) {
+                        if (children.size >= MAX_MANIFEST_CHILDREN) {
+                            truncated = true
+                            break
+                        }
+                        children.add(path.toFile())
+                    }
+                }
+            }
+            children.sortBy { it.name.lowercase() }
             for (child in children.asReversed()) {
                 if (Files.isSymbolicLink(child.toPath())) continue
                 val rel = child.path.removePrefix(project.path)
@@ -1456,8 +1796,11 @@ class ChatWorkspaceStore(
                     truncated = true
                     break
                 }
+                if (rel == PROJECT_MARKER_FILE) continue
                 val size = child.length()
-                val hash = if (hashedBytes + size <= MAX_MANIFEST_HASH_BYTES) {
+                val hash = if (hash &&
+                    hashedBytes + size <= MAX_MANIFEST_HASH_BYTES
+                ) {
                     hashedBytes += size
                     cachedSha256(child)
                 } else {
@@ -1481,7 +1824,13 @@ class ChatWorkspaceStore(
         sessionId: String,
         includeFileManifest: Boolean = true,
         ownerUidHash: String? = null,
-    ): ChatWorkspaceSnapshot = synchronized(LOCK) {
+    ): ChatWorkspaceSnapshot {
+        val manifest = if (includeFileManifest) {
+            fileManifestHashed(sessionId, ownerUidHash)
+        } else {
+            emptyList<WorkspaceFileEntry>() to false
+        }
+        return synchronized(LOCK) {
         if (!readableByLocked(sessionId, ownerUidHash)) {
             return ChatWorkspaceSnapshot(
                 sessionId = sessionId, updatedAtMs = 0L,
@@ -1491,11 +1840,6 @@ class ChatWorkspaceStore(
         val activity = readActivityLocked(sessionId)
         val subagents = readSubagentsLocked(sessionId)
         val notes = readNotesLocked(sessionId)
-        val manifest = if (includeFileManifest) {
-            fileManifestLocked(sessionId, ownerUidHash)
-        } else {
-            emptyList<WorkspaceFileEntry>() to false
-        }
         ChatWorkspaceSnapshot(
             sessionId = sessionId,
             // Content stamp, not "now": a snapshot must not always
@@ -1522,6 +1866,7 @@ class ChatWorkspaceStore(
             files = manifest.first,
             filesTruncated = manifest.second,
         )
+        }
     }
 
     /**
@@ -1558,6 +1903,9 @@ class ChatWorkspaceStore(
                     filesTruncated = snapshot.filesTruncated,
                 )
             }
+            // Slices land inside withRevive: the tombstone clears
+            // only after every slice + state write succeeds (H8).
+            return withRevive(snapshot.sessionId) {
             ensureWorkspace(snapshot.sessionId, reviveDeleted = tombstoneAt > 0L)
             val turnState = if (snapshot.turnState == WorkspaceTurnState.RUNNING) {
                 WorkspaceTurnState.INTERRUPTED
@@ -1585,7 +1933,15 @@ class ChatWorkspaceStore(
                 snapshot.sessionId,
                 snapshot.subagents.map { it.copy(status = staleStatus(it.status)) },
             )
-            writeNotesLocked(snapshot.sessionId, snapshot.memoryNotes)
+            writeNotesLocked(
+                snapshot.sessionId,
+                snapshot.memoryNotes.map {
+                    it.copy(
+                        createdAtMs = clampFutureStamp(it.createdAtMs),
+                        updatedAtMs = clampFutureStamp(it.updatedAtMs),
+                    )
+                },
+            )
             writeStateLocked(
                 snapshot.sessionId,
                 StoredState(
@@ -1593,13 +1949,14 @@ class ChatWorkspaceStore(
                     turnState = turnState,
                     checkpoint = checkpoint,
                 ),
-                stampMs = snapshot.updatedAtMs,
+                stampMs = clampFutureStamp(snapshot.updatedAtMs),
             )
             snapshot(snapshot.sessionId, includeFileManifest = false)
                 .copy(
                     files = snapshot.files,
                     filesTruncated = snapshot.filesTruncated,
                 )
+            }
         }
 
     private fun staleStatus(status: String): String = when (status) {
@@ -1718,9 +2075,14 @@ class ChatWorkspaceStore(
      * user files during migration) but no code path reads it again.
      * Refuses when the target project already has files.
      */
-    fun migrateLegacySharedProject(targetSessionId: String): MigrationOutcome =
-        synchronized(LOCK) {
-            ensureWorkspace(targetSessionId)
+    fun migrateLegacySharedProject(targetSessionId: String): MigrationOutcome {
+        ensureWorkspace(targetSessionId)
+        // Claim under the lock, copy outside it (pass 4 M6), so a
+        // 100 MB migration cannot block every chat's writes. The
+        // claim is written first: a crash mid-copy leaves the claim
+        // with this chat, and a retry resumes (existing files are
+        // never overwritten) instead of another chat adopting it.
+        val plan = synchronized(LOCK) {
             val legacy = File(projectsRoot, LEGACY_SHARED_PROJECT).canonicalFile
             val target = projectDir(targetSessionId)
             if (legacy.path == target.path || !hasFiles(legacy)) {
@@ -1733,26 +2095,48 @@ class ChatWorkspaceStore(
                     MigrationResult.ALREADY_CLAIMED, claimedBySessionId = claimedBy,
                 )
             }
-            if (claimedBy == targetSessionId) {
+            if (claimedBy == targetSessionId && hasFiles(target)) {
                 return MigrationOutcome(
                     MigrationResult.ALREADY_CLAIMED, claimedBySessionId = claimedBy,
                 )
             }
-            if (hasFiles(target)) {
+            if (claimedBy == null && hasFiles(target)) {
                 return MigrationOutcome(MigrationResult.TARGET_NOT_EMPTY)
             }
-            val (files, bytes) = copyTreeLocked(legacy, target)
-            writeClaimsLocked(claims + (LEGACY_SHARED_PROJECT to targetSessionId))
-            MigrationOutcome(MigrationResult.MIGRATED, files, bytes, targetSessionId)
+            writeClaimsLocked(
+                claims + (LEGACY_SHARED_PROJECT to targetSessionId),
+            )
+            legacy to target
         }
+        val (files, bytes) = copyTreeLocked(plan.first, plan.second)
+        return MigrationOutcome(
+            MigrationResult.MIGRATED, files, bytes, targetSessionId,
+        )
+    }
 
-    /** Copy a pre-workspace sanitised project folder in, once, claimed. */
-    private fun adoptLegacyProjectLocked(sessionId: String, target: File) {
+    /**
+     * Claim a pre-workspace sanitised project folder for copying
+     * (phase 2 of ensure, outside the lock — M6). Returns the
+     * source/target pair, or null when there is nothing safe to
+     * adopt. The claim is recorded before the copy starts.
+     */
+    private fun claimLegacyProjectLocked(
+        sessionId: String,
+        target: File,
+    ): Pair<File, File>? {
         val legacyName = legacyProjectName(sessionId)
         val legacyLexical = File(projectsRoot, legacyName)
-        if (Files.isSymbolicLink(legacyLexical.toPath())) return
+        if (Files.isSymbolicLink(legacyLexical.toPath())) return null
         val legacy = legacyLexical.canonicalFile
-        if (legacy.path == target.path || !hasFiles(legacy) || hasFiles(target)) return
+        if (legacy.path == target.path || !hasFiles(legacy) ||
+            hasFiles(target)
+        ) {
+            return null
+        }
+        val legacyOwner = projectMarkerOwner(legacy)
+        if (!legacyOwner.isNullOrBlank() && legacyOwner != sessionId) {
+            return null
+        }
         // The legacy name is lossy: chat `a/b` maps to `a_b`, which
         // may be chat `a_b`'s LIVE project (pass 3 M6). Adopt only
         // when nothing identifies the folder as another chat's:
@@ -1768,7 +2152,7 @@ class ChatWorkspaceStore(
                 readJsonMapNoQuarantine(File(legacyMeta, MARKER_FILE))
                     ?.str("sessionId")
             }
-            if (!markerOwner.isNullOrBlank()) return
+            if (!markerOwner.isNullOrBlank()) return null
             val chatDir = projectsRoot.parentFile?.let { File(it, "chat") }
             if (chatDir != null && chatDir.isDirectory) {
                 val sessions = SessionStore(chatDir)
@@ -1776,14 +2160,14 @@ class ChatWorkspaceStore(
                     sessions.getSession(legacyName) != null ||
                         sessions.isDeleted(legacyName)
                 }.getOrDefault(true)
-                if (known) return
+                if (known) return null
             }
         }
         val claims = readClaimsLocked()
         val claimedBy = claims[legacyName]
-        if (claimedBy != null && claimedBy != sessionId) return
-        copyTreeLocked(legacy, target)
+        if (claimedBy != null && claimedBy != sessionId) return null
         writeClaimsLocked(claims + (legacyName to sessionId))
+        return legacy to target
     }
 
     /** The old ProjectFiles.forProject sanitisation, for adoption only. */
@@ -1794,11 +2178,12 @@ class ChatWorkspaceStore(
     private fun readClaimsLocked(): Map<String, String> {
         // Strict like tombstones: corrupt claims read as empty
         // would let a second chat adopt the same legacy folder.
-        val map = readJsonMapStrict(File(workspacesRoot, CLAIMS_FILE))
-            ?: return emptyMap()
-        return map.entries.mapNotNull { (k, v) ->
-            (v as? String)?.takeIf { it.isNotBlank() }?.let { k to it }
-        }.toMap()
+        val map = readJsonMapStrict(File(workspacesRoot, CLAIMS_FILE)) { m ->
+            m.all { (k, v) ->
+                k.isNotBlank() && (v as? String)?.isNotBlank() == true
+            }
+        } ?: return emptyMap()
+        return map.entries.associate { (k, v) -> k to (v as String) }
     }
 
     private fun writeClaimsLocked(claims: Map<String, String>) {
@@ -1815,8 +2200,17 @@ class ChatWorkspaceStore(
         var visited = 0
         while (stack.isNotEmpty()) {
             val current = stack.removeLast()
-            val children = current.listFiles() ?: continue
+            val children = ArrayList<File>()
+            runCatching {
+                Files.newDirectoryStream(current.toPath()).use { stream ->
+                    for (path in stream) {
+                        children.add(path.toFile())
+                        if (children.size > MAX_TREE_NODES) break
+                    }
+                }
+            }
             for (child in children) {
+                if (child.name == PROJECT_MARKER_FILE) continue
                 if (++visited > MAX_TREE_NODES) return true
                 if (Files.isSymbolicLink(child.toPath())) continue
                 if (child.isDirectory) {
@@ -1847,8 +2241,17 @@ class ChatWorkspaceStore(
         stack.addLast(source)
         while (stack.isNotEmpty()) {
             val dir = stack.removeLast()
-            val children = dir.listFiles() ?: continue
+            val children = ArrayList<File>()
+            runCatching {
+                Files.newDirectoryStream(dir.toPath()).use { stream ->
+                    for (path in stream) {
+                        children.add(path.toFile())
+                        if (children.size > MAX_TREE_NODES) break
+                    }
+                }
+            }
             for (child in children) {
+                if (child.name == PROJECT_MARKER_FILE) continue
                 if (Files.isSymbolicLink(child.toPath())) continue
                 val relPath = child.path.removePrefix(source.path)
                     .trimStart(File.separatorChar)
@@ -1919,7 +2322,9 @@ class ChatWorkspaceStore(
                     previewFile = uiMap?.str("previewFile") ?: "index.html",
                     selectedTab = uiMap?.str("selectedTab") ?: "chat",
                     previewDevice = uiMap?.str("previewDevice") ?: "mobile",
-                    updatedAtMs = uiMap?.long("updatedAtMs") ?: 0L,
+                    updatedAtMs = clampFutureStamp(
+                        uiMap?.long("updatedAtMs") ?: 0L,
+                    ),
                 ),
             ),
             turnState = WorkspaceTurnState.fromWire(m["turnState"] as? String),
@@ -2015,26 +2420,33 @@ class ChatWorkspaceStore(
      * null; corrupt restores from `<name>.bak` or throws, never
      * reads as empty.
      */
-    private fun readJsonMapStrict(file: File): Map<String, Any?>? {
+    private fun readJsonMapStrict(
+        file: File,
+        valid: (Map<String, Any?>) -> Boolean = { true },
+    ): Map<String, Any?>? {
         val text = readFileTextOrNull(file) ?: return null
         if (text.isNotBlank()) {
-            Json.parseObjectOrNull(text)?.let { return it }
+            Json.parseObjectOrNull(text)?.takeIf(valid)?.let { return it }
         }
         val backup = File(file.parentFile, file.name + BACKUP_SUFFIX)
         val backupText = runCatching { readFileTextOrNull(backup) }
             .getOrNull()
         if (!backupText.isNullOrBlank()) {
-            Json.parseObjectOrNull(backupText)?.let { parsed ->
-                quarantine(file)
-                runCatching {
-                    writeBytesAtomic(
-                        file, backupText.toByteArray(Charsets.UTF_8),
-                    )
-                }
+            Json.parseObjectOrNull(backupText)?.takeIf(valid)?.let { parsed ->
+                // Copy corrupt aside, overwrite atomically, and
+                // propagate a restore-write failure (pass 4 C2):
+                // returning the backup while the primary is absent
+                // makes the next read empty and the next write wipe.
+                quarantineCopy(file)
+                writeBytesAtomic(
+                    file, backupText.toByteArray(Charsets.UTF_8),
+                )
                 return parsed
             }
         }
-        quarantine(file)
+        // Leave the corrupt file in place so every read keeps
+        // failing closed (C2); only a forensic copy is taken.
+        quarantineCopy(file)
         throw IOException(
             "Corrupt store file ${file.name} and no good backup; " +
                 "refusing to treat it as empty.",
@@ -2085,11 +2497,52 @@ class ChatWorkspaceStore(
             )
         }.getOrDefault(false)
         if (!moved) runCatching { file.delete() }
-        parent.listFiles()
-            ?.filter { it.name.startsWith("${file.name}.corrupt-") }
-            ?.sortedBy { it.lastModified() }
-            ?.dropLast(MAX_QUARANTINE_FILES)
-            ?.forEach { runCatching { it.delete() } }
+        pruneQuarantine(parent, file.name)
+    }
+
+    /** Copy (never move) a corrupt strict file aside; see C2. */
+    private fun quarantineCopy(file: File) {
+        val parent = file.parentFile ?: return
+        if (!file.isFile) return
+        val existing = parent.listFiles()?.any {
+            it.name.startsWith("${file.name}.corrupt-") &&
+                it.length() == file.length() &&
+                it.lastModified() >= file.lastModified()
+        } == true
+        if (!existing) {
+            runCatching {
+                file.copyTo(
+                    File(
+                        parent,
+                        "${file.name}.corrupt-${System.currentTimeMillis()}" +
+                            "-${System.nanoTime()}",
+                    ),
+                )
+            }
+        }
+        pruneQuarantine(parent, file.name)
+    }
+
+    /** Per-file + age + per-folder caps (pass 4 L3). */
+    private fun pruneQuarantine(parent: File, baseName: String) {
+        val all = parent.listFiles()
+            ?.filter { it.name.contains(".corrupt-") }
+            ?.sortedBy { it.lastModified() } ?: return
+        val cutoff = System.currentTimeMillis() - QUARANTINE_MAX_AGE_MS
+        for (old in all) {
+            if (old.lastModified() in 1 until cutoff) {
+                runCatching { old.delete() }
+            }
+        }
+        all.filter {
+            it.name.startsWith("$baseName.corrupt-") && it.exists()
+        }.dropLast(MAX_QUARANTINE_FILES).forEach {
+            runCatching { it.delete() }
+        }
+        all.filter { it.exists() }
+            .dropLast(MAX_QUARANTINE_TOTAL).forEach {
+                runCatching { it.delete() }
+            }
     }
 
     /**
@@ -2104,15 +2557,16 @@ class ChatWorkspaceStore(
         backup: Boolean = false,
     ) {
         val bytes = Json.stringify(value).toByteArray(Charsets.UTF_8)
-        writeBytesAtomic(file, bytes)
         if (backup) {
-            // Last-good generation for strict files (C3), best-effort.
-            runCatching {
-                writeBytesAtomic(
-                    File(file.parentFile, file.name + BACKUP_SUFFIX), bytes,
-                )
-            }
+            // Backup FIRST with the new bytes (pass 4 M2): a kill
+            // between writes leaves a valid old primary + newer
+            // backup, never a generation-behind backup that would
+            // resurrect a delete on restore.
+            writeBytesAtomic(
+                File(file.parentFile, file.name + BACKUP_SUFFIX), bytes,
+            )
         }
+        writeBytesAtomic(file, bytes)
     }
 
     private fun writeBytesAtomic(file: File, bytes: ByteArray) {
@@ -2195,6 +2649,12 @@ class ChatWorkspaceStore(
                 java.nio.file.attribute.BasicFileAttributes::class.java,
             ).fileKey()?.toString() ?: ""
         }.getOrDefault("")
+        // No file identity (pass 4 L1): never serve/store a
+        // path+size+mtime cache entry — a replaced file with the
+        // same size+mtime would get a stale hash.
+        if (identity.isEmpty()) {
+            return runCatching { sha256Hex(file) }.getOrDefault("")
+        }
         val key = file.path + "|" + identity
         MANIFEST_HASH_CACHE[key]?.let { (cachedSize, cachedModified, hash) ->
             if (cachedSize == size && cachedModified == modified) return hash
@@ -2232,6 +2692,13 @@ class ChatWorkspaceStore(
         private const val CLAIMS_FILE = "claims.json"
         private const val DELETED_FILE = "deleted-workspaces.json"
         private const val MAX_QUARANTINE_FILES = 3
+        private const val MAX_QUARANTINE_TOTAL = 12
+        private const val QUARANTINE_MAX_AGE_MS = 30L * 24 * 60 * 60 * 1000
+        private const val MAX_MANIFEST_CHILDREN = 20_000
+        const val PROJECT_MARKER_FILE = ".chat-workspace-owner.json"
+
+        /** Chats inside [withRevive]; guarded by [LOCK]. */
+        private val revivingSessionIds = HashSet<String>()
         private const val MAX_MANIFEST_CACHE_ENTRIES = 4_000
 
         private val MANIFEST_HASH_CACHE =
@@ -2273,10 +2740,30 @@ class ChatWorkspaceStore(
             ) {
                 return safe
             }
+            // `h~` prefix + 16 hash bytes (pass 4 H6/L1): a verbatim
+            // safe id can never contain `~`, so no crafted safe id
+            // can collide with a hashed stem and share a project.
             val digest = MessageDigest.getInstance("SHA-256")
                 .digest(sessionId.toByteArray(Charsets.UTF_8))
             val prefix = safe.trim('_').take(24).ifEmpty { "chat" }
-            return prefix + "-" + digest.take(8).joinToString("") { "%02x".format(it) }
+            return "h~" + prefix + "-" +
+                digest.take(16).joinToString("") { "%02x".format(it) }
+        }
+
+        /** Pre-pass-4 stem (8 hash bytes, no prefix); migration only. */
+        fun legacyStemFor(sessionId: String): String {
+            require(sessionId.isNotBlank()) { "sessionId must not be blank" }
+            val safe = sessionId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+            if (safe == sessionId && safe.length in 1..80 &&
+                safe != LEGACY_SHARED_PROJECT
+            ) {
+                return safe
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(sessionId.toByteArray(Charsets.UTF_8))
+            val prefix = safe.trim('_').take(24).ifEmpty { "chat" }
+            return prefix + "-" +
+                digest.take(8).joinToString("") { "%02x".format(it) }
         }
     }
 }

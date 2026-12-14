@@ -1132,4 +1132,282 @@ class BrowserFilesTest {
         val b = CookieVault.aadBytes(listOf("a", "b|c"))
         assertFalse(a.contentEquals(b))
     }
+
+    // ============================================================ pass 4
+
+    @Test
+    fun `fresh harvest keeps observed path and never widens to root`() {
+        val now = 1_700_000_000L
+        val (merged, _) = CookieVault.mergeHarvest(
+            emptyList(), "https://example.com/admin/dashboard",
+            "session=fresh", now,
+        )
+        assertEquals("/admin/dashboard", merged.single().path)
+        assertFalse(
+            CookieVault.inScopeFor(
+                merged.single(), "example.com", "/other", "https",
+            )
+        )
+        assertTrue(
+            CookieVault.inScopeFor(
+                merged.single(), "example.com", "/admin/dashboard", "https",
+            )
+        )
+        assertEquals("/", CookieVault.harvestFreshPath("/"))
+        assertEquals("/admin", CookieVault.harvestFreshPath("/admin"))
+    }
+
+    @Test
+    fun `harvest capture gate is per uid epoch and sequence ordered`() {
+        // Same epoch, newer than last merged: accept (a harvest save
+        // or another uid's write does not move this uid's epoch).
+        assertTrue(CookieVault.harvestCaptureAcceptable(3, 3, 10, 9))
+        // Clear/import bumped the epoch: stale capture dropped.
+        assertFalse(CookieVault.harvestCaptureAcceptable(3, 4, 10, 9))
+        // Older same-URL capture after a newer merge: dropped.
+        assertFalse(CookieVault.harvestCaptureAcceptable(3, 3, 9, 10))
+        assertFalse(CookieVault.harvestCaptureAcceptable(3, 3, 10, 10))
+        // Jar clear only for the current generation.
+        assertTrue(CookieVault.shouldClearJarFor(7, 7))
+        assertFalse(CookieVault.shouldClearJarFor(7, 8))
+        assertFalse(CookieVault.shouldClearJarFor(-1, -1))
+    }
+
+    @Test
+    fun `vault header failure throws instead of reading as empty`() {
+        CookieVault.requireVaultHeader("WBCOOKIES1")
+        for (bad in listOf(null, "", "WBCOOKIES2", "garbage")) {
+            try {
+                CookieVault.requireVaultHeader(bad)
+                fail("bad header must throw: $bad")
+            } catch (expected: java.io.IOException) {
+                // expected
+            }
+        }
+    }
+
+    @Test
+    fun `import change sets name exact overwrite and eviction keys`() {
+        val now = 1_700_000_000L
+        val existing = listOf(
+            vaultCookie(name = "a", value = "old"),
+            vaultCookie(name = "b", value = "old"),
+        )
+        val live = listOf(vaultCookie(name = "b", value = "new"))
+        val (overwrites, evictions) =
+            CookieVault.importChangeSets(existing, live, now)
+        assertEquals(setOf("example.com|/|b"), overwrites)
+        assertTrue(evictions.isEmpty())
+        // Same count, different identity: the sets differ, so the
+        // locked import re-check aborts instead of swapping targets.
+        val (otherOverwrites, _) = CookieVault.importChangeSets(
+            existing, listOf(vaultCookie(name = "a", value = "new")), now,
+        )
+        assertFalse(overwrites == otherOverwrites)
+    }
+
+    @Test
+    fun `import parse bounds expiry and refuses unsettable domains`() {
+        assertTrue(
+            CookieVault.parseCookiesTxt(
+                cookieLine(expiry = "999999999999999")
+            ).isEmpty()
+        )
+        assertTrue(
+            CookieVault.parseCookiesTxt(cookieLine(domain = "com")).isEmpty()
+        )
+        assertTrue(
+            CookieVault.parseCookiesTxt(
+                cookieLine(domain = ".co.uk", includeSubdomains = "TRUE")
+            ).isEmpty()
+        )
+        assertTrue(
+            CookieVault.parseCookiesTxt(
+                cookieLine(domain = "192.168.1.1", includeSubdomains = "TRUE")
+            ).isEmpty()
+        )
+        assertEquals(
+            1,
+            CookieVault.parseCookiesTxt(
+                cookieLine(domain = "accounts.google.com")
+            ).size,
+        )
+        assertFalse(CookieVault.isImportableDomain("router", false))
+        assertTrue(CookieVault.isImportableDomain("localhost", false))
+    }
+
+    @Test
+    fun `probe fingerprint is not truncated and binds origin`() {
+        val js = BrowserController.JS_WB_PROBE_FN
+        // fp exempt from the 300-char transit cap; href/formAction
+        // keep the full 1000 the fingerprint binds (audit M3).
+        assertTrue(js.contains("k==='fp'?8000"))
+        assertTrue(js.contains("(k==='href'||k==='formAction')?1000:300"))
+        // Fingerprint includes page origin + path (audit M12).
+        assertTrue(js.contains("o.fp=[o.pageOrigin"))
+        // formFields separators stay raw.
+        assertTrue(js.contains("k==='formFields'?wbCap(o[k],cap)"))
+    }
+
+    @Test
+    fun `snapshot iframe src is redacted and title cleaned`() {
+        val js = BrowserController.JS_SNAPSHOT
+        assertTrue(js.contains("new URL(src,window.location.href)"))
+        assertTrue(js.contains("shown=u.origin+u.pathname"))
+        assertFalse(js.contains("clean(src).split"))
+        assertEquals(
+            "Hello world",
+            BrowserController.cleanAgentText("Hello\u202E world", 200),
+        )
+        assertEquals(
+            5,
+            BrowserController.cleanAgentText("123456789", 5).length,
+        )
+    }
+
+    @Test
+    fun `dns cache honours the shorter main frame ttl`() {
+        val host = "ttl-test.example"
+        val at = 1_000_000L
+        BrowserController.putDnsVerdict(host, true, at)
+        // Fresh within both TTLs.
+        assertEquals(
+            true,
+            BrowserController.cachedDnsVerdict(host, 15_000, at + 10_000),
+        )
+        // Aged past the main-frame TTL but inside the subresource
+        // TTL: main-frame callers must re-resolve (audit M4).
+        assertNull(
+            BrowserController.cachedDnsVerdict(host, 15_000, at + 30_000)
+        )
+        assertEquals(
+            true,
+            BrowserController.cachedDnsVerdict(host, 60_000, at + 30_000),
+        )
+        assertNull(
+            BrowserController.cachedDnsVerdict(host, 60_000, at + 61_000)
+        )
+    }
+
+    @Test
+    fun `crash reload and session epoch gates`() {
+        assertTrue(
+            BrowserController.shouldReloadAfterCrash(
+                true, false, "https://example.com/", false,
+            )
+        )
+        // Cleared/prepared session, takeover, crash loop, blank: no.
+        assertFalse(
+            BrowserController.shouldReloadAfterCrash(
+                false, false, "https://example.com/", false,
+            )
+        )
+        assertFalse(
+            BrowserController.shouldReloadAfterCrash(
+                true, true, "https://example.com/", false,
+            )
+        )
+        assertFalse(
+            BrowserController.shouldReloadAfterCrash(
+                true, false, "https://example.com/", true,
+            )
+        )
+        assertFalse(
+            BrowserController.shouldReloadAfterCrash(
+                true, false, "about:blank", false,
+            )
+        )
+        assertTrue(BrowserController.sessionEpochCurrent(4, 4, true, false))
+        assertFalse(BrowserController.sessionEpochCurrent(4, 5, true, false))
+        assertFalse(BrowserController.sessionEpochCurrent(4, 4, false, false))
+        assertFalse(BrowserController.sessionEpochCurrent(4, 4, true, true))
+    }
+
+    @Test
+    fun `waiter matches only its own navigation origin`() {
+        assertTrue(
+            BrowserController.waiterMatchesUrl(
+                "https://example.com/a", "https://example.com/b",
+            )
+        )
+        assertFalse(
+            BrowserController.waiterMatchesUrl(
+                "https://example.com/a", "https://evil.example/a",
+            )
+        )
+        assertTrue(
+            BrowserController.waiterMatchesUrl(null, "https://evil.example/")
+        )
+        assertFalse(
+            BrowserController.waiterMatchesUrl("https://example.com/", null)
+        )
+    }
+
+    @Test
+    fun `sensitive and cross origin shapes cover pass4 lows`() {
+        fun sensitive(fields: Map<String, String>): Boolean =
+            BrowserController.sensitiveFieldReason(probe(fields)) != null
+        for (name in listOf("userpass", "auth", "credential", "accesstoken")) {
+            assertTrue(
+                name,
+                sensitive(mapOf("tag" to "input", "type" to "text", "name" to name)),
+            )
+        }
+        // Bengali password label must not normalise away.
+        assertTrue(
+            sensitive(
+                mapOf(
+                    "tag" to "input", "type" to "text",
+                    "labelText" to "আপনার পাসওয়ার্ড দিন",
+                )
+            )
+        )
+        // Label naming only the first DNS label does not name the
+        // destination host.
+        assertTrue(
+            BrowserController.clickConfirmationReason(
+                probe(
+                    mapOf(
+                        "tag" to "a", "visible" to "example",
+                        "href" to "https://example.evil.example/",
+                        "pageOrigin" to "https://example.com",
+                    )
+                )
+            ) != null
+        )
+    }
+
+    @Test
+    fun `download reconfirm covers origin path and active content`() {
+        assertTrue(BrowserController.isExecutableDownload("page.html", null))
+        assertTrue(BrowserController.isExecutableDownload("icon.svg", null))
+        assertTrue(BrowserController.isExecutableDownload("file.apk.pdf", null))
+        assertTrue(BrowserController.isExecutableDownload("bundle.zip", null))
+        assertFalse(BrowserController.isExecutableDownload("photo.jpg", null))
+        // Same host/name/type but a different path or port: re-confirm.
+        assertTrue(
+            BrowserController.downloadNeedsReconfirm(
+                "example.com", "application/pdf", "report.pdf",
+                "example.com", "application/pdf", "report.pdf",
+                approvedUrl = "https://example.com/files/report.pdf",
+                finalUrl = "https://example.com/other/report.pdf",
+            )
+        )
+        assertTrue(
+            BrowserController.downloadNeedsReconfirm(
+                "example.com", "application/pdf", "report.pdf",
+                "example.com", "application/pdf", "report.pdf",
+                approvedUrl = "https://example.com/files/report.pdf",
+                finalUrl = "https://example.com:8443/files/report.pdf",
+            )
+        )
+        assertFalse(
+            BrowserController.downloadNeedsReconfirm(
+                "example.com", "application/pdf", "report.pdf",
+                "example.com", "application/pdf", "report.pdf",
+                approvedUrl = "https://example.com/files/report.pdf",
+                finalUrl = "https://example.com/files/report.pdf",
+            )
+        )
+    }
 }

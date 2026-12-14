@@ -1,6 +1,7 @@
 package com.farid.websitebuilder.agents
 
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
@@ -49,9 +50,11 @@ import kotlinx.coroutines.withTimeout
  *    included) caps delegate spend; a slice reserves worst-case output
  *    PLUS an estimated input allowance per round before starting (input
  *    re-sent every round is the larger term), reconciles to reported
- *    actuals at settle, and a provider that reports no usage is charged
- *    an estimated floor instead of zero. Slices that would start over
- *    budget fail without running instead of draining the key pool.
+ *    actuals at settle, and rounds with no reported usage are charged
+ *    an estimated per-round floor instead of zero. A retry must fit a
+ *    FULL fresh reservation on top of the first attempt's actuals
+ *    (M-6). Slices that would start over budget fail without running
+ *    instead of draining the key pool.
  *  - Cancelling the calling coroutine cancels every slice, including ones
  *    still queued on the semaphore. [stopSlice] cancels one slice only.
  *
@@ -90,7 +93,11 @@ data class DelegateRequest(
 )
 
 enum class SliceStatus {
-    QUEUED, RUNNING, MERGING, DONE, FAILED, CANCELLED, DEFERRED, INTERRUPTED;
+    QUEUED, RUNNING, MERGING, DONE, FAILED, CANCELLED,
+    // DEFERRED/INTERRUPTED are never set by this engine; they exist
+    // only so persisted/restored rows map through ui/ActivityFeed.
+    // Removing them is an integration change (ActivityFeed), L-3.
+    DEFERRED, INTERRUPTED;
 
     val isTerminal: Boolean
         get() = this == DONE || this == FAILED || this == CANCELLED || this == INTERRUPTED
@@ -123,7 +130,16 @@ data class SliceState(
     val stopReason: StopReason? = null,
     /** Any call for this slice hit a trains-on-prompts lane. */
     val trainsOnPrompts: Boolean = false,
+    /**
+     * Batch identity (M-5): slice ids are model-chosen and only
+     * unique within one batch, so UI rows / stop requests must use
+     * [qualifiedId], never the bare [id].
+     */
+    val batchId: String = "",
 ) {
+    /** Session/batch-qualified identity: `"<batchId>/<sliceId>"`. */
+    val qualifiedId: String get() = if (batchId.isBlank()) id else "$batchId/$id"
+
     fun elapsedMs(nowMs: Long): Long =
         ((finishedAtMs ?: nowMs) - (startedAtMs ?: nowMs)).coerceAtLeast(0L)
 }
@@ -212,7 +228,10 @@ class SliceContext internal constructor(
     /** `filesDir/staging/<runId>/<sliceId>` when the caller provides one. */
     val stagingDir: File?,
     val attempt: Int,
-    private val progress: (detail: String, currentTool: String?, filesDone: Int?) -> Unit,
+    private val progress: (
+        detail: String, currentTool: String?, filesDone: Int?,
+        trainsOnPrompts: Boolean,
+    ) -> Unit,
 ) {
     val role: AgentRole get() = slice.role
 
@@ -267,9 +286,19 @@ class SliceContext internal constructor(
         }
     }
 
-    /** Progress at round/tool boundaries only — never per token (R6 §2.3). */
-    fun reportProgress(detail: String, currentTool: String? = null, filesDone: Int? = null) =
-        progress(detail, currentTool, filesDone)
+    /**
+     * Progress at round/tool boundaries only — never per token
+     * (R6 §2.3). Report [trainsOnPrompts] as soon as a round returns
+     * from a trains lane (M-4): if the slice is then stopped/times
+     * out mid-call, the label is already on its state instead of
+     * being lost with the never-returned outcome.
+     */
+    fun reportProgress(
+        detail: String,
+        currentTool: String? = null,
+        filesDone: Int? = null,
+        trainsOnPrompts: Boolean = false,
+    ) = progress(detail, currentTool, filesDone, trainsOnPrompts)
 }
 
 data class SliceOutcome(
@@ -281,7 +310,20 @@ data class SliceOutcome(
     val stopReason: StopReason = StopReason.COMPLETED,
     /** Runner MUST set this when any routed call trains on prompts. */
     val trainsOnPrompts: Boolean = false,
+    /**
+     * Coder verified its assigned files need no change (M-8): settles
+     * DONE with zero writes instead of NO_FILES_WRITTEN. The engine
+     * also accepts the [NO_CHANGE_NEEDED_MARKER] summary marker the
+     * coder prompt documents, for runners that only pass text back.
+     */
+    val noChangeNeeded: Boolean = false,
+    /** Rounds actually run / rounds that reported usage (M-6 floor). */
+    val roundsRun: Int = 0,
+    val roundsWithUsage: Int = 0,
 )
+
+/** Summary marker a coder uses to declare "verified, no change" (M-8). */
+const val NO_CHANGE_NEEDED_MARKER = "NO_CHANGE_NEEDED"
 
 /**
  * Throw for a retryable failure (429 / 5xx / zero output): retried once,
@@ -294,6 +336,26 @@ class TransientSliceException(
     val tokensIn: Int = 0,
     val tokensOut: Int = 0,
     val trainsOnPrompts: Boolean = false,
+    val roundsRun: Int = 0,
+    val roundsWithUsage: Int = 0,
+) : Exception(message, cause)
+
+/**
+ * Non-retryable runner failure carrying what the attempt already
+ * spent / sent (M-4): a bare rethrow from the runner discarded
+ * accumulated tokens and the trains-on-prompts label from earlier
+ * rounds. Runners should wrap every non-cancellation exit in this
+ * (or [TransientSliceException] when retryable).
+ */
+class SliceFailureException(
+    message: String,
+    cause: Throwable? = null,
+    val tokensIn: Int = 0,
+    val tokensOut: Int = 0,
+    val trainsOnPrompts: Boolean = false,
+    val filesWritten: List<String> = emptyList(),
+    val roundsRun: Int = 0,
+    val roundsWithUsage: Int = 0,
 ) : Exception(message, cause)
 
 /**
@@ -348,8 +410,8 @@ const val DEFAULT_MAX_CONCURRENT = 2
  * 8 rounds x (8k output + [ESTIMATED_INPUT_TOKENS_PER_ROUND] input)
  * = 160k, so the budget admits two full coder reservations in
  * parallel; reconciled actual input+output spend then decides
- * whether later-wave slices may still start. A retry reuses its
- * slice's reservation instead of doubling the batch.
+ * whether later-wave slices may still start. A retry must fit a
+ * full fresh reservation on top of the first attempt's actuals.
  */
 const val DEFAULT_BATCH_TOKEN_BUDGET = 400_000L
 
@@ -365,11 +427,10 @@ const val DEFAULT_BATCH_TOKEN_BUDGET = 400_000L
 const val ESTIMATED_INPUT_TOKENS_PER_ROUND = 12_000
 
 /**
- * Floor charged (as input) when a finished attempt reports zero
- * usage: some providers/lanes return no usage object, and counting
- * that as zero fully released the reservation, letting later waves
- * start uncharged. One round's estimated input is the minimum a
- * completed attempt can plausibly have spent.
+ * Floor charged (as input) per round that reports no usage: some
+ * providers/lanes return no usage object, and counting that as
+ * zero fully released the reservation, letting later waves start
+ * uncharged. See [unknownUsageFloorTokens].
  */
 const val UNKNOWN_USAGE_FLOOR_TOKENS = ESTIMATED_INPUT_TOKENS_PER_ROUND
 
@@ -379,13 +440,13 @@ internal fun sliceTokenReservation(role: AgentRole): Long =
         (role.maxOutputTokens.toLong() + ESTIMATED_INPUT_TOKENS_PER_ROUND)
 
 /**
- * Pre-retry budget check against reconciled actuals, not the raw
- * reservation ledger (which by construction never exceeds the
- * budget while the slice runs, so it could never fire). [ledger]
- * holds settled actuals + active reservations including this
- * slice's own [reservation]; the retry may spend the unspent part
- * of that reservation, so it is refused only when the first
- * attempt's actual [actualSpent] already pushed the batch over.
+ * Pre-retry budget check (M-6). [ledger] holds settled actuals +
+ * active reservations including this slice's own [reservation].
+ * The retry is a FRESH attempt that can spend up to a whole new
+ * reservation, so it is projected at full reservation on top of
+ * the first attempt's [actualSpent] — projecting only the unspent
+ * remainder let a 150k-of-160k first attempt retry and spend
+ * another ~150k past the documented batch cap.
  */
 internal fun retryExceedsBudget(
     ledger: Long,
@@ -394,9 +455,29 @@ internal fun retryExceedsBudget(
     budget: Long,
 ): Boolean {
     if (budget <= 0L) return false
-    val projected = ledger - reservation + actualSpent +
-        (reservation - actualSpent).coerceAtLeast(0L)
+    val projected = ledger - reservation + actualSpent + reservation
     return projected > budget
+}
+
+/**
+ * Estimated input floor for rounds that reported no usage (M-6):
+ * charged per missing round, not per attempt — an 8-round attempt
+ * with usage on one round (or 1 token total) was previously
+ * charged almost nothing. Legacy runners reporting no round
+ * counts ([roundsRun] = 0) keep the old behaviour: one round's
+ * floor when total usage is zero, none otherwise.
+ */
+internal fun unknownUsageFloorTokens(
+    reportedTotal: Int,
+    roundsRun: Int,
+    roundsWithUsage: Int,
+): Int {
+    if (roundsRun <= 0) {
+        return if (reportedTotal == 0) UNKNOWN_USAGE_FLOOR_TOKENS else 0
+    }
+    val missing = (roundsRun - roundsWithUsage.coerceIn(0, roundsRun))
+        .coerceAtLeast(0)
+    return missing * UNKNOWN_USAGE_FLOOR_TOKENS
 }
 
 /** Base delay before the single transient retry (+ up to 1 s jitter). */
@@ -582,6 +663,12 @@ class SubagentEngine(
     private val batchTokenBudget: Long = DEFAULT_BATCH_TOKEN_BUDGET,
     /** Delay before the single transient retry; jitter is added on top. */
     private val retryBackoffMs: Long = DEFAULT_RETRY_BACKOFF_MS,
+    /**
+     * Batch identity stamped on every [SliceState] (M-5). Callers
+     * should pass a session-scoped value (e.g. session + staging
+     * run id) so [stopSlice] can be qualified end-to-end.
+     */
+    val batchId: String = UUID.randomUUID().toString(),
 ) {
     private val maxConcurrent = maxConcurrent.coerceIn(1, MAX_SLICES)
 
@@ -605,9 +692,21 @@ class SubagentEngine(
      * without running when its wave arrives. Unknown or already-terminal
      * ids return false and record nothing, so a stray stop can never
      * poison a later slice's timeout classification.
+     *
+     * [sliceId] may be batch-qualified (`"<batchId>/<sliceId>"`, M-5):
+     * a qualified id for a different batch never matches this engine.
+     * A bare id still matches (legacy callers), so the coordinator
+     * must only route bare ids when exactly one live batch has that
+     * slice — see [hasStoppableSlice].
      */
     fun stopSlice(sliceId: String): Boolean {
-        val id = sliceId.trim()
+        val raw = sliceId.trim()
+        val id = if ('/' in raw) {
+            if (raw.substringBefore('/') != batchId) return false
+            raw.substringAfter('/')
+        } else {
+            raw
+        }
         val state = _states.value.firstOrNull { it.id == id } ?: return false
         if (state.status.isTerminal) return false
         individuallyStopped += id
@@ -615,13 +714,16 @@ class SubagentEngine(
         return true
     }
 
-    /**
-     * Stop the whole batch. The caller persists `cancel_requested` BEFORE
-     * calling this, so a restart never resurrects a cancelled run (R6 §6.1).
-     * [delegate] then throws CancellationException to the coordinator.
-     */
-    fun stopAll() {
-        runJob?.cancel()
+    /** True when [sliceId] (bare or qualified) names a live slice here. */
+    fun hasStoppableSlice(sliceId: String): Boolean {
+        val raw = sliceId.trim()
+        val id = if ('/' in raw) {
+            if (raw.substringBefore('/') != batchId) return false
+            raw.substringAfter('/')
+        } else {
+            raw
+        }
+        return _states.value.any { it.id == id && !it.status.isTerminal }
     }
 
     /**
@@ -643,6 +745,7 @@ class SubagentEngine(
                 role = slice.role,
                 title = slice.title,
                 filesTotal = slice.files.size,
+                batchId = batchId,
             )
         }
         runJob = currentCoroutineContext()[Job]
@@ -733,7 +836,34 @@ class SubagentEngine(
                             slice.id in appliedSliceIds
                         ) continue
                         currentCoroutineContext().ensureActive()
-                        results[slice.id] = mergeOne(slice, result)
+                        if (slice.id in individuallyStopped) {
+                            // Stopped after running, before merge:
+                            // nothing is applied (M-5).
+                            results[slice.id] =
+                                mergeStoppedResult(slice, result)
+                            appliedSliceIds += slice.id
+                            continue
+                        }
+                        // Merge runs as a registered job so stopSlice
+                        // during MERGING actually cancels it; the
+                        // merger must stop between files when
+                        // cancelled (SliceMerger contract), and the
+                        // unapplied remainder settles held back.
+                        val mergeDeferred = supervisorScope {
+                            async(dispatcher) { mergeOne(slice, result) }
+                                .also { activeJobs[slice.id] = it }
+                        }
+                        results[slice.id] = try {
+                            mergeDeferred.await()
+                        } catch (e: CancellationException) {
+                            if (slice.id in individuallyStopped) {
+                                mergeStoppedResult(slice, result)
+                            } else {
+                                throw e
+                            }
+                        } finally {
+                            activeJobs.remove(slice.id, mergeDeferred)
+                        }
                         appliedSliceIds += slice.id
                     }
                 }
@@ -756,6 +886,32 @@ class SubagentEngine(
             activeJobs.clear()
             if (runJob === currentCoroutineContext()[Job]) runJob = null
         }
+    }
+
+    /** Slice stopped at/before merge: applied nothing (or stopped
+     *  between files — already-applied files cannot be unapplied, so
+     *  every written file is reported held back / not complete). */
+    private fun mergeStoppedResult(
+        slice: SliceSpec,
+        result: SliceResult,
+    ): SliceResult {
+        updateState(slice.id) {
+            it.copy(
+                status = SliceStatus.CANCELLED,
+                detail = "বন্ধ করা হয়েছে",
+                currentTool = null,
+                finishedAtMs = clock(),
+                stopReason = StopReason.CANCELLED,
+                trainsOnPrompts = it.trainsOnPrompts ||
+                    result.trainsOnPrompts,
+            )
+        }
+        return result.copy(
+            status = SliceStatus.CANCELLED,
+            stopReason = StopReason.CANCELLED,
+            filesMerged = emptyList(),
+            filesHeldBack = result.filesWritten,
+        )
     }
 
     private suspend fun mergeOne(slice: SliceSpec, result: SliceResult): SliceResult {
@@ -868,7 +1024,8 @@ class SubagentEngine(
                         error = if (slice.id in individuallyStopped) null else "timeout",
                         tokensIn = tokensInTotal,
                         tokensOut = tokensOutTotal,
-                        trainsOnPrompts = trainsOnPrompts,
+                        trainsOnPrompts = trainsOnPrompts ||
+                            stateTrainsOnPrompts(slice.id),
                     )
                 }
                 try {
@@ -891,12 +1048,14 @@ class SubagentEngine(
                                     dir.takeIf { it.parentFile == rootCanonical }
                                 },
                                 attempt = attempt,
-                                progress = { detail, tool, filesDone ->
+                                progress = { detail, tool, filesDone, trains ->
                                     updateState(slice.id) { state ->
                                         state.copy(
                                             detail = detail,
                                             currentTool = tool ?: state.currentTool,
                                             filesDone = filesDone ?: state.filesDone,
+                                            trainsOnPrompts =
+                                                state.trainsOnPrompts || trains,
                                         )
                                     }
                                 },
@@ -907,18 +1066,34 @@ class SubagentEngine(
                     val reportedOut = outcome.tokensOut.coerceAtLeast(0)
                     tokensInTotal += reportedIn
                     tokensOutTotal += reportedOut
-                    if (reportedIn + reportedOut == 0 && reservation > 0L) {
-                        // Provider reported no usage: charge the floor
-                        // instead of releasing the whole reservation.
-                        tokensInTotal += UNKNOWN_USAGE_FLOOR_TOKENS
+                    if (reservation > 0L) {
+                        // Per-round floor for usage-less rounds (M-6).
+                        tokensInTotal += unknownUsageFloorTokens(
+                            reportedIn + reportedOut,
+                            outcome.roundsRun, outcome.roundsWithUsage,
+                        )
                     }
-                    trainsOnPrompts = trainsOnPrompts || outcome.trainsOnPrompts
+                    trainsOnPrompts = trainsOnPrompts || outcome.trainsOnPrompts ||
+                        stateTrainsOnPrompts(slice.id)
+                    // Intersect with the assigned set (M-8): a runner
+                    // returning an unassigned path must not count as
+                    // "wrote something"; keep assigned spelling.
                     val written = outcome.filesWritten
                         .mapNotNull { canonicalisePath(it) }
+                        .mapNotNull { path ->
+                            slice.files.firstOrNull {
+                                it.equals(path, ignoreCase = true)
+                            } ?: if (slice.role.writesAllowed) null else path
+                        }
                         .distinctBy { it.lowercase() }
                     val summary = outcome.summary.take(MAX_SUMMARY_CHARS)
+                    val noChange = outcome.noChangeNeeded ||
+                        outcome.summary.lineSequence().any {
+                            it.trim().startsWith(NO_CHANGE_NEEDED_MARKER)
+                        }
                     if (outcome.stopReason == StopReason.COMPLETED &&
-                        slice.role.writesAllowed && written.isEmpty()
+                        slice.role.writesAllowed && written.isEmpty() &&
+                        !noChange
                     ) {
                         // A coder that only replied with summary text
                         // did none of its assigned work: FAILED, never
@@ -1006,7 +1181,8 @@ class SubagentEngine(
                         error = if (slice.id in individuallyStopped) null else "timeout",
                         tokensIn = tokensInTotal,
                         tokensOut = tokensOutTotal,
-                        trainsOnPrompts = trainsOnPrompts,
+                        trainsOnPrompts = trainsOnPrompts ||
+                            stateTrainsOnPrompts(slice.id),
                     )
                 } catch (e: CancellationException) {
                     if (slice.id in individuallyStopped) {
@@ -1017,7 +1193,8 @@ class SubagentEngine(
                             error = null,
                             tokensIn = tokensInTotal,
                             tokensOut = tokensOutTotal,
-                            trainsOnPrompts = trainsOnPrompts,
+                            trainsOnPrompts = trainsOnPrompts ||
+                                stateTrainsOnPrompts(slice.id),
                         )
                     }
                     throw e // whole-run cancel: propagate, never swallow
@@ -1026,13 +1203,14 @@ class SubagentEngine(
                     val transientOut = e.tokensOut.coerceAtLeast(0)
                     tokensInTotal += transientIn
                     tokensOutTotal += transientOut
-                    if (transientIn + transientOut == 0 && reservation > 0L) {
-                        // Same unknown-usage floor as a finished
-                        // attempt: a retried slice's first attempt is
-                        // never charged as zero.
-                        tokensInTotal += UNKNOWN_USAGE_FLOOR_TOKENS
+                    if (reservation > 0L) {
+                        tokensInTotal += unknownUsageFloorTokens(
+                            transientIn + transientOut,
+                            e.roundsRun, e.roundsWithUsage,
+                        )
                     }
-                    trainsOnPrompts = trainsOnPrompts || e.trainsOnPrompts
+                    trainsOnPrompts = trainsOnPrompts || e.trainsOnPrompts ||
+                        stateTrainsOnPrompts(slice.id)
                     if (attempt >= 2) {
                         return settleFailed(
                             slice, startedAt, attempt,
@@ -1091,6 +1269,35 @@ class SubagentEngine(
                     // Cancellation here (stopSlice / whole-run) propagates;
                     // the await side settles the individually stopped slice.
                     delay(backoffMs)
+                } catch (e: SliceFailureException) {
+                    // Non-retryable failure carrying spend + label (M-4).
+                    tokensInTotal += e.tokensIn.coerceAtLeast(0)
+                    tokensOutTotal += e.tokensOut.coerceAtLeast(0)
+                    if (reservation > 0L) {
+                        tokensInTotal += unknownUsageFloorTokens(
+                            e.tokensIn.coerceAtLeast(0) +
+                                e.tokensOut.coerceAtLeast(0),
+                            e.roundsRun, e.roundsWithUsage,
+                        )
+                    }
+                    return settleFailed(
+                        slice, startedAt, attempt,
+                        status = SliceStatus.FAILED,
+                        stopReason = StopReason.ERROR,
+                        error = (e.message ?: e.javaClass.simpleName).take(500),
+                        tokensIn = tokensInTotal,
+                        tokensOut = tokensOutTotal,
+                        trainsOnPrompts = trainsOnPrompts ||
+                            e.trainsOnPrompts ||
+                            stateTrainsOnPrompts(slice.id),
+                        filesWritten = e.filesWritten
+                            .mapNotNull { canonicalisePath(it) }
+                            .mapNotNull { path ->
+                                slice.files.firstOrNull {
+                                    it.equals(path, ignoreCase = true)
+                                }
+                            },
+                    )
                 } catch (e: Exception) {
                     return settleFailed(
                         slice, startedAt, attempt,
@@ -1099,7 +1306,8 @@ class SubagentEngine(
                         error = (e.message ?: e.javaClass.simpleName).take(500),
                         tokensIn = tokensInTotal,
                         tokensOut = tokensOutTotal,
-                        trainsOnPrompts = trainsOnPrompts,
+                        trainsOnPrompts = trainsOnPrompts ||
+                            stateTrainsOnPrompts(slice.id),
                     )
                 }
             }
@@ -1111,6 +1319,11 @@ class SubagentEngine(
             }
         }
     }
+
+    /** Label already reported via progress (M-4), if any. */
+    private fun stateTrainsOnPrompts(sliceId: String): Boolean =
+        _states.value.firstOrNull { it.id == sliceId }
+            ?.trainsOnPrompts == true
 
     /** Settles a slice whose Deferred was cancelled by [stopSlice]. */
     private fun cancelledResult(slice: SliceSpec): SliceResult {
@@ -1165,7 +1378,7 @@ class SubagentEngine(
                 summary = summary.takeIf { text -> text.isNotBlank() } ?: it.summary,
                 error = error,
                 stopReason = stopReason,
-                trainsOnPrompts = trainsOnPrompts,
+                trainsOnPrompts = it.trainsOnPrompts || trainsOnPrompts,
             )
         }
         return SliceResult(
@@ -1180,7 +1393,8 @@ class SubagentEngine(
             tokensOut = tokensOut,
             elapsedMs = clock() - startedAt,
             attempts = attempt,
-            trainsOnPrompts = trainsOnPrompts,
+            trainsOnPrompts = trainsOnPrompts ||
+                stateTrainsOnPrompts(slice.id),
         )
     }
 

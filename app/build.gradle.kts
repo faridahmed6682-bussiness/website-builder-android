@@ -111,13 +111,20 @@ val googleOAuthRedirectScheme: String = googleOAuthClientId?.let { clientId ->
     val prefix = clientId.removeSuffix(suffix)
     // Mirror googleRedirectUri's validation exactly.
     if (!clientId.endsWith(suffix) || prefix.isEmpty() ||
+        // The documented placeholder must fail loudly when set
+        // explicitly, not build a scheme that can never match
+        // (connectors-google L2; unset keeps the warned fallback).
+        prefix == "replace-with-client-id-prefix" ||
         !prefix.all { it in 'a'..'z' || it in '0'..'9' || it == '-' }
     ) {
         error(
             "GOOGLE_OAUTH_CLIENT_ID / -PgoogleOAuthClientId is not a " +
                 "well-formed Android OAuth client ID " +
-                "(expected <prefix>.apps.googleusercontent.com); " +
-                "refusing to build an APK whose Google OAuth redirect " +
+                "(expected <prefix>.apps.googleusercontent.com). " +
+                "In CI this comes from repo Settings -> Secrets and " +
+                "variables -> Actions -> Variables " +
+                "(GOOGLE_OAUTH_CLIENT_ID); fix it there and re-run. " +
+                "Refusing to build an APK whose Google OAuth redirect " +
                 "can never be delivered."
         )
     }
@@ -157,9 +164,13 @@ if (requirePinnedSigning) {
     if (googleOAuthClientId == null) {
         error(
             "ANDROID_REQUIRE_PINNED_SIGNING=true but " +
-                "GOOGLE_OAUTH_CLIENT_ID is not set; refusing to " +
-                "build a pinned release whose Google OAuth redirect " +
-                "can never be delivered."
+                "GOOGLE_OAUTH_CLIENT_ID is not set. In CI, set repo " +
+                "variable GOOGLE_OAUTH_CLIENT_ID (Settings -> Secrets " +
+                "and variables -> Actions -> Variables) to the Android " +
+                "OAuth client ID, then re-run; this is a configuration " +
+                "gate, not a code failure. Refusing to build a pinned " +
+                "release whose Google OAuth redirect can never be " +
+                "delivered."
         )
     }
 }

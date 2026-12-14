@@ -39,6 +39,7 @@ import com.farid.websitebuilder.bg.AgentWorkService
 import com.farid.websitebuilder.bg.LiveCallService
 import com.farid.websitebuilder.bg.NotificationPermission
 import com.farid.websitebuilder.browser.CookieVault
+import com.farid.websitebuilder.chat.ChatSync
 import com.farid.websitebuilder.chat.SessionStore
 import com.farid.websitebuilder.core.AgentMode
 import com.farid.websitebuilder.core.Prefs
@@ -217,17 +218,12 @@ class WorkingPanelHandle internal constructor(
 object WorkingPanel {
 
     /**
-     * One shared [AuthManager]: constructing one registers a Firebase
-     * auth listener, so the panel must not create a new one per open.
+     * The process-wide [AuthManager.shared]: constructing one
+     * registers a Firebase auth listener and re-scopes keys, so the
+     * panel must never own a second instance (pass-4 auth wiring).
      */
-    @Volatile
-    private var authManager: AuthManager? = null
-
     internal fun auth(context: Context): AuthManager =
-        authManager ?: synchronized(this) {
-            authManager ?: AuthManager(context.applicationContext)
-                .also { authManager = it }
-        }
+        AuthManager.shared(context)
 
     /**
      * Show the panel as a bottom sheet over [activity]. Live sources
@@ -292,6 +288,12 @@ internal class WorkingPanelView(
     private var renderJob: Job? = null
     /** Uptime of the last collector render; throttle window anchor. */
     private var lastRenderAtMs = 0L
+    // Activity content rebuilds at most 1x/s while streaming
+    // (pass-4 M4); the header still updates every 250ms.
+    private var lastActivityRenderAtMs = 0L
+    private var activityRenderPending = false
+    // Rows rendered by default; "show more" raises it (pass-4 M4).
+    private var activityRowLimit = MAX_TASKS
     private var avatarLoadGeneration = 0
     /** Running rows' subtitle views, updated in place on tick (H3). */
     private val elapsedViews =
@@ -554,8 +556,12 @@ internal class WorkingPanelView(
         val job = activity.lifecycleScope.launch {
             val loaded = withContext(Dispatchers.IO) {
                 val store = SessionStore(context)
-                val stored = runCatching { store.listSessions() }
-                    .getOrDefault(emptyList())
+                // Owner-filtered: history must not show another
+                // account's chats after an account switch.
+                val stored = runCatching {
+                    ChatSync(context)
+                        .visibleSessions()
+                }.getOrDefault(emptyList())
                 val extra = runCatching {
                     hooks.sessionsProvider?.invoke().orEmpty()
                 }.getOrDefault(emptyList())
@@ -627,7 +633,14 @@ internal class WorkingPanelView(
         rebuildTasks()
         renderHeader()
         if (currentTab == WorkingTab.ACTIVITY) {
-            renderContent(keepScroll = true)
+            val now = SystemClock.uptimeMillis()
+            if (now - lastActivityRenderAtMs >= ACTIVITY_RENDER_MS) {
+                renderContent(keepScroll = true)
+            } else {
+                // Flushed by the 1s ticker so the final state of a
+                // burst still lands without another emission.
+                activityRenderPending = true
+            }
         }
     }
 
@@ -680,6 +693,16 @@ internal class WorkingPanelView(
                         view.text = base +
                             WorkingPanelData.formatElapsedBn(now - started)
                     }
+                }
+                if (currentTab == WorkingTab.ACTIVITY &&
+                    activityRenderPending &&
+                    SystemClock.uptimeMillis() - lastActivityRenderAtMs >=
+                    ACTIVITY_RENDER_MS
+                ) {
+                    activityRenderPending = false
+                    rebuildTasks()
+                    renderHeader()
+                    renderContent(keepScroll = true)
                 }
                 if (currentTab == WorkingTab.BROWSER) {
                     val snapshot = runCatching { hooks.browserState() }
@@ -926,14 +949,25 @@ internal class WorkingPanelView(
         // Reuse the ActivityFeed mapping so both surfaces agree.
         val step = ActivityStep.fromSlice(this)
         return WorkingTask(
-            id = "slice-${step.id}",
+            // Batch-qualified: duplicate slice ids in two batches
+            // must not collide, and stop routes to the right batch.
+            id = "slice-$qualifiedId",
             title = step.title,
-            subtitle = listOfNotNull(
-                step.agentLabel?.takeIf { it.isNotBlank() },
-                currentTool?.takeIf { it.isNotBlank() }
-                    ?.let { WorkingPanelData.toolLabelBn(it) },
-                detail.takeIf { it.isNotBlank() },
-            ).joinToString(" • "),
+            subtitle = ActivityStep.capText(
+                listOfNotNull(
+                    step.agentLabel?.takeIf { it.isNotBlank() },
+                    currentTool?.takeIf { it.isNotBlank() }
+                        ?.let { WorkingPanelData.toolLabelBn(it) },
+                    detail.takeIf { it.isNotBlank() }
+                        ?.let { ActivityStep.capText(it, MAX_SUBTITLE_CHARS) },
+                    if (trainsOnPrompts) {
+                        "প্রম্পটে প্রশিক্ষণ নিতে পারে এমন লেন"
+                    } else {
+                        null
+                    },
+                ).joinToString(" • "),
+                MAX_SUBTITLE_CHARS,
+            ),
             status = when (step.status) {
                 ActivityStepStatus.QUEUED -> WorkingTaskStatus.QUEUED
                 ActivityStepStatus.RUNNING -> WorkingTaskStatus.RUNNING
@@ -943,10 +977,14 @@ internal class WorkingPanelView(
             },
             startedAtMs = step.startedAtMs,
             finishedAtMs = step.finishedAtMs,
-            detail = listOfNotNull(
-                step.detail.takeIf { it.isNotBlank() },
-                step.error?.takeIf { it.isNotBlank() }?.let { "সমস্যা: $it" },
-            ).joinToString("\n"),
+            detail = ActivityStep.capText(
+                listOfNotNull(
+                    step.detail.takeIf { it.isNotBlank() },
+                    step.error?.takeIf { it.isNotBlank() }
+                        ?.let { "সমস্যা: $it" },
+                ).joinToString("\n"),
+                MAX_DETAIL_CHARS,
+            ),
         )
     }
 
@@ -954,6 +992,7 @@ internal class WorkingPanelView(
         id = "tool-$id",
         title = WorkingPanelData.toolLabelBn(name),
         subtitle = summary.takeIf { it.isNotBlank() }
+            ?.let { ActivityStep.capText(it, MAX_SUBTITLE_CHARS) }
             ?: "টুল কল",
         status = when (status) {
             ToolCallStatus.PENDING -> WorkingTaskStatus.QUEUED
@@ -966,25 +1005,37 @@ internal class WorkingPanelView(
         finishedAtMs = finishedAtMs.takeIf { it > 0L },
         // Raw arguments/results are deliberately not shown: they can
         // contain whole file contents. The summary line is the detail.
-        detail = if (summary.length > DETAIL_MIN_CHARS) summary else "",
+        detail = if (summary.length > DETAIL_MIN_CHARS) {
+            ActivityStep.capText(summary, MAX_DETAIL_CHARS)
+        } else {
+            ""
+        },
     )
 
     private fun ChatItem.ToolStep.toWorkingTask(): WorkingTask = WorkingTask(
         id = "live-$id",
         title = title,
-        subtitle = detail,
+        subtitle = ActivityStep.capText(detail, MAX_SUBTITLE_CHARS),
         status = when (status) {
             ChatItem.ToolStatus.RUNNING -> WorkingTaskStatus.RUNNING
             ChatItem.ToolStatus.DONE -> WorkingTaskStatus.DONE
             ChatItem.ToolStatus.FAILED -> WorkingTaskStatus.FAILED
             ChatItem.ToolStatus.INFO -> WorkingTaskStatus.INFO
         },
-        detail = if (detail.length > DETAIL_MIN_CHARS) detail else "",
+        detail = if (detail.length > DETAIL_MIN_CHARS) {
+            ActivityStep.capText(detail, MAX_DETAIL_CHARS)
+        } else {
+            ""
+        },
     )
 
     // -------------------------------------------------------------- rendering
 
     private fun renderContent(keepScroll: Boolean = false) {
+        if (currentTab == WorkingTab.ACTIVITY) {
+            lastActivityRenderAtMs = SystemClock.uptimeMillis()
+            activityRenderPending = false
+        }
         val scrollY = if (keepScroll) scrollView.scrollY else 0
         elapsedViews.clear()
         contentColumn.removeAllViews()
@@ -1021,7 +1072,24 @@ internal class WorkingPanelView(
             )
             return
         }
-        var budget = MAX_TASKS
+        // Whole-batch stop (known gap): one tap stops every live
+        // delegate batch via Wiring.stopAll, with confirmation —
+        // per-slice "থামান" alone meant 50 taps in 50-agent mode.
+        val stoppableSlices = tasks.count {
+            it.id.startsWith("slice-") &&
+                (it.status == WorkingTaskStatus.RUNNING ||
+                    it.status == WorkingTaskStatus.QUEUED)
+        }
+        if (stoppableSlices > 0) {
+            contentColumn.addView(
+                actionButton(
+                    text = "সব কাজ থামান (" +
+                        WorkingPanelData.bnNumber(stoppableSlices) + "টি)",
+                    filled = false,
+                ) { confirmStopAll(stoppableSlices) },
+            )
+        }
+        var budget = activityRowLimit
         for ((group, rows) in WorkingPanelData.groupTasks(tasks, now)) {
             if (budget <= 0) break
             contentColumn.addView(
@@ -1035,15 +1103,45 @@ internal class WorkingPanelView(
                 budget--
             }
         }
-        if (tasks.size > MAX_TASKS) {
+        if (tasks.size > activityRowLimit) {
+            val hidden = tasks.size - activityRowLimit
             contentColumn.addView(
                 noteText(
-                    "+আরো " +
-                        WorkingPanelData.bnNumber(tasks.size - MAX_TASKS) +
-                        "টি কাজ আছে — সবচেয়ে নতুনগুলো দেখানো হচ্ছে।",
-                ),
+                    "+আরো " + WorkingPanelData.bnNumber(hidden) +
+                        "টি কাজ আছে — দেখতে ট্যাপ করুন।",
+                ).apply {
+                    isClickable = true
+                    isFocusable = true
+                    minHeight = dp(48)
+                    gravity = Gravity.CENTER_VERTICAL
+                    contentDescription = "আরো কাজ দেখান"
+                    setOnClickListener {
+                        activityRowLimit += SHOW_MORE_STEP
+                        renderContent(keepScroll = true)
+                    }
+                },
             )
         }
+    }
+
+    private fun confirmStopAll(stoppableSlices: Int) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        AlertDialog.Builder(context)
+            .setTitle("সব কাজ থামাবেন?")
+            .setMessage(
+                "চলমান ও অপেক্ষমাণ " +
+                    WorkingPanelData.bnNumber(stoppableSlices) +
+                    "টি উপ-কাজ থামানো হবে। শেষ হওয়া কাজ থাকবে।",
+            )
+            .setNegativeButton("বাতিল", null)
+            .setPositiveButton("সব থামান") { _, _ ->
+                Wiring.stopAll()
+                toast("সব কাজ থামানো হচ্ছে…")
+                // Re-render soon so the button/rows reflect the
+                // cancellation even before the next emission.
+                scheduleRender()
+            }
+            .show()
     }
 
     private fun taskRow(task: WorkingTask, nowMs: Long): View {
@@ -1146,7 +1244,8 @@ internal class WorkingPanelView(
             )
         }
         // Per-slice stop (agents M3): slice rows carry
-        // "slice-<sliceId>"; Wiring.stopSlice cancels only it.
+        // "slice-<batchId>/<sliceId>"; Wiring.stopSlice routes the
+        // qualified id to only that batch and cancels only it.
         if (task.id.startsWith("slice-") &&
             (task.status == WorkingTaskStatus.RUNNING ||
                 task.status == WorkingTaskStatus.QUEUED)
@@ -1156,11 +1255,19 @@ internal class WorkingPanelView(
                     text = "থামান"
                     textSize = 12f
                     setTextColor(color(R.color.error))
+                    // Pass-4 L9: >=48dp touch target inside the
+                    // tappable expand row, and one tap only.
+                    minWidth = dp(48)
+                    minHeight = dp(48)
+                    gravity = Gravity.CENTER
                     setPadding(dp(8), dp(4), dp(4), dp(4))
                     isClickable = true
                     isFocusable = true
                     contentDescription = task.title + " থামান"
                     setOnClickListener {
+                        isEnabled = false
+                        isClickable = false
+                        alpha = 0.5f
                         val stopped = Wiring.stopSlice(
                             task.id.removePrefix("slice-"),
                         )
@@ -2020,7 +2127,13 @@ internal class WorkingPanelView(
         (alpha shl 24) or (color and 0x00FFFFFF)
 
     private companion object {
-        const val MAX_TASKS = 80
+        // Default rendered rows (pass-4 M4: 80 full cards rebuilt
+        // 4x/s starved the A07); "show more" raises the limit.
+        const val MAX_TASKS = 30
+        const val SHOW_MORE_STEP = 50
+        const val ACTIVITY_RENDER_MS = 1_000L
+        const val MAX_SUBTITLE_CHARS = 300
+        const val MAX_DETAIL_CHARS = 2_000
         const val MAX_HISTORY_ROWS = 50
         const val MAX_TOOL_TASKS = 50
         const val MAX_COOKIE_DOMAINS = 8

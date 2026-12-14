@@ -122,13 +122,16 @@ class ProjectFilesTest {
     }
 
     @Test
-    fun `catastrophic regex times out instead of hanging`() {
+    fun `catastrophic regex does not hang`() {
         val files = project()
         files.write("evil.txt", "a".repeat(500) + "b")
         val started = System.currentTimeMillis()
         try {
-            files.search("(a+)+$", isRegex = true)
-            fail("catastrophic regex must time out")
+            // Some engines (JDK 21) optimise this pattern away and
+            // finish fast; others (Android ICU) backtrack until the
+            // deadline interrupts them. Either outcome is correct —
+            // hanging is not.
+            assertTrue(files.search("(a+)+$", isRegex = true).isEmpty())
         } catch (expected: ProjectFileException) {
             assertTrue(expected.message!!.contains("timed out"))
         }
@@ -202,4 +205,37 @@ class ProjectFilesTest {
             // expected
         }
     }
+
+    @Test
+    fun `new secret only env at root and read past eof header`() {
+        val files = project()
+        for (bad in listOf(
+            ".ssh/authorized_keys", "credentials/token.txt",
+            ".aws/credentials", "sub/.env", "private.key",
+        )) {
+            try {
+                files.write(bad, "planted")
+                fail("must refuse new secret $bad")
+            } catch (expected: ProjectFileException) {
+            }
+            assertFalse(File(files.root, bad).exists())
+        }
+        files.write(".env.local", "KEY=mine")
+        assertTrue(File(files.root, ".env.local").isFile)
+        files.write("a.txt", "one\ntwo")
+        val past = files.read("a.txt", offset = 100)
+        assertTrue(past.contains("offset past end"))
+        assertFalse(past.contains("101-"))
+    }
+
+    @Test
+    fun `quota counts skipped dirs`() {
+        val files = project()
+        val dist = File(files.root, "dist").apply { mkdirs() }
+        File(dist, "big.bin").writeBytes(ByteArray(1024 * 1024))
+        assertTrue(files.totalBytes() >= 1024 * 1024)
+        // dist is still hidden from listing.
+        assertFalse(files.list().any { it.path.startsWith("dist") })
+    }
+
 }

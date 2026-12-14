@@ -126,6 +126,14 @@ interface VoiceCallListener {
     /** Mirror the spoken request into the chat transcript. */
     fun onUserTranscript(text: String, language: VoiceLanguage) {}
 
+    /**
+     * A heard request that did NOT run (queue full, pass-4 L6). Kept
+     * separate from [onUserTranscript] so it is never mirrored to chat
+     * as an unmarked, duplicated user bubble; the panel shows it
+     * marked not-run. Default: drop (panel line is LiveCall's job).
+     */
+    fun onUserTranscriptNotRun(text: String, language: VoiceLanguage) {}
+
     /** Mirror the full agent reply into chat (spoken form is [summary]). */
     fun onAgentReply(result: VoiceTurnResult, summary: String) {}
 
@@ -197,6 +205,13 @@ class VoiceToolBridge(
      * also set it directly when it knows a question is outstanding.
      */
     @Volatile var questionPending: Boolean = false
+    /**
+     * Spoken options line for the pending question (pass-4 M3), so
+     * LiveCall's echo guard can tell an echo slice of the options
+     * from a genuine short answer. Null when no question is pending.
+     */
+    @Volatile var pendingOptionsLineText: String? = null
+        private set
     private var lastFinalNormalized: String? = null
     private var lastFinalAtMs = 0L
 
@@ -287,8 +302,13 @@ class VoiceToolBridge(
             }
             // A queued turn consumes any pending question: it is the answer.
             questionPending = false
+            pendingOptionsLineText = null
             val busy = runningTurn || speaking || queue.isNotEmpty()
-            if (busy && config.speakQueuedAck) {
+            // Pass-4 M4: speaking over TTS is the barge-in signal; a
+            // turn queued behind a summary always gets a spoken ack
+            // right after it, even when the general queued-ack config
+            // is off — silence for the whole summary felt ignored.
+            if (busy && (config.speakQueuedAck || speaking)) {
                 queue.addLast(
                     QueuedItem.SpeakOnly(VoiceCommands.line(VoiceLine.QUEUED, language), language),
                 )
@@ -297,11 +317,14 @@ class VoiceToolBridge(
             ensureWorkerLocked()
         }
         if (queueFull) {
-            // Mirror to chat so the spoken request is not lost
-            // (pass-2 M6); LiveCall marks it not-run in the panel.
-            listener.onUserTranscript(text, language)
+            // Pass-4 L6: marked not-run, never an unmarked duplicate
+            // chat bubble (retries mirrored one bubble each time).
+            listener.onUserTranscriptNotRun(text, language)
             if (queueFullAnnounce) {
-                speakNow {
+                // Pass-4 M4: while a summary is speaking, the notice
+                // preempts it instead of waiting silently behind it;
+                // repeat (আবার বলো) still replays the summary.
+                speakNow(preempt = speaking) {
                     VoiceCommands.line(VoiceLine.QUEUE_FULL, language) to language
                 }
             }
@@ -320,7 +343,13 @@ class VoiceToolBridge(
      * Returns true if speech was interrupted.
      */
     fun onPartialTranscript(partialText: String): Boolean {
-        if (!speaking || !VoiceCommands.isBargeIn(partialText)) return false
+        // Pass-4 M2: weak answer words do not barge in while a
+        // question+options are being spoken.
+        if (!speaking ||
+            !VoiceCommands.isBargeIn(partialText, questionPending)
+        ) {
+            return false
+        }
         interruptSpeaking()
         return true
     }
@@ -346,9 +375,6 @@ class VoiceToolBridge(
         jobs.forEach { it.cancel() }
     }
 
-    /** Notification "থামো" action / programmatic stop: same as saying stop. */
-    fun cancelCurrent() = stopAll(lastLanguage)
-
     /**
      * Speak an announcement that is not a user turn (service notices).
      * Goes through the same speech serialization as turn summaries, so it
@@ -370,6 +396,11 @@ class VoiceToolBridge(
             closed = true
             generation++
             speechEpoch++
+            // Pass-4 L6: a reopened call must not eat its first final
+            // as a duplicate of the previous call's last one.
+            lastFinalNormalized = null
+            questionPending = false
+            pendingOptionsLineText = null
             queue.clear()
             jobs = listOfNotNull(workerJob, currentSpeechJob) + speechJobs
             currentSpeechJob = null
@@ -392,6 +423,10 @@ class VoiceToolBridge(
             generation++ // any late engine result is now stale: never spoken
             speechEpoch++
             questionPending = false
+            pendingOptionsLineText = null
+            // Pass-4 L6: repeating the same request right after stop
+            // is a new request, not a recognizer double-final.
+            lastFinalNormalized = null
             queue.clear()
             // Keep workerJob: the next worker joins it, so a request made
             // immediately after stop never overlaps the cancelled turn.
@@ -420,7 +455,9 @@ class VoiceToolBridge(
 
     private fun statusLine(language: VoiceLanguage): String {
         val queued = queuedCount
-        val activity = currentActivity
+        // Pass-4 L11: activity text is unbounded progress copy; the
+        // spoken status line must stay a line.
+        val activity = currentActivity?.take(80)
         return when {
             runningTurn && language == VoiceLanguage.BENGALI ->
                 "কাজ চলছে" + (activity?.let { ": $it" } ?: "") + "।" +
@@ -498,11 +535,12 @@ class VoiceToolBridge(
             ) { event -> onEngineEvent(event, gen) }
             if (synchronized(lock) { gen != generation || closed }) return // stopped meanwhile
             questionPending = result.questionPending
-            // Speak the pending question's options too (pass-3 M1):
-            // reserve room for them inside the summary budget so the
-            // truncation marker cannot eat the choices. Options-line
-            // language follows the reply/question text, not the
-            // user's last utterance.
+            // Speak the pending question's options too (pass-3 M1).
+            // Pass-4 M7: question+options may exceed the summary
+            // budget instead of squeezing the question to ~80 chars
+            // so choices survive — TTS chunking handles length.
+            // Options-line language follows the reply/question text,
+            // not the user's last utterance.
             val optionsLine = if (result.questionPending) {
                 VoiceCommands.pendingOptionsLine(
                     result.pendingOptions,
@@ -511,16 +549,17 @@ class VoiceToolBridge(
             } else {
                 null
             }
-            val baseBudget = if (optionsLine != null) {
-                (config.summaryMaxChars - optionsLine.length - 1)
-                    .coerceAtLeast(80)
-            } else {
-                config.summaryMaxChars
-            }
+            pendingOptionsLineText = optionsLine
+            val summarySource =
+                result.spokenSummary?.takeIf { it.isNotBlank() }
+                    ?: result.replyText
             val baseSummary = VoiceCommands.spokenSummary(
-                result.spokenSummary?.takeIf { it.isNotBlank() } ?: result.replyText,
-                item.language,
-                baseBudget,
+                summarySource,
+                // Pass-4 L5: truncation marker follows the REPLY's
+                // language (the voice that will read it), not the
+                // user's last utterance.
+                VoiceCommands.detectLanguage(summarySource),
+                config.summaryMaxChars,
             )
             val summary = if (optionsLine != null &&
                 !baseSummary.contains(optionsLine)
@@ -556,6 +595,7 @@ class VoiceToolBridge(
     private suspend fun speakEngineError(item: QueuedItem.Turn, gen: Long) {
         if (synchronized(lock) { gen != generation || closed }) return
         questionPending = false
+        pendingOptionsLineText = null
         val line = VoiceCommands.line(VoiceLine.ERROR, item.language)
         lastSummary = line
         // Mirror the failure to chat too: a spoken-only error
@@ -599,11 +639,18 @@ class VoiceToolBridge(
         // job can run, so a replacing announcement can always find it.
         lateinit var job: Job
         job = scope.launch(start = CoroutineStart.LAZY) {
-            synchronized(lock) {
-                if (pendingAnnouncementJob === job) pendingAnnouncementJob = null
-            }
             val (text, language) = line()
-            speak(text, language, epoch)
+            // Pass-4 L6: stay registered as the pending announcement
+            // until speech actually STARTS (mutex acquired), so a
+            // newer announcement replaces this one while it waits
+            // instead of stale lines queueing in turn behind a summary.
+            speak(text, language, epoch) {
+                synchronized(lock) {
+                    if (pendingAnnouncementJob === job) {
+                        pendingAnnouncementJob = null
+                    }
+                }
+            }
         }
         val replaced: Job?
         synchronized(lock) {
@@ -629,12 +676,24 @@ class VoiceToolBridge(
         text: String,
         language: VoiceLanguage,
         epoch: Long = synchronized(lock) { speechEpoch },
+        onStart: () -> Unit = {},
     ) {
         speechMutex.withLock {
             // Interrupted/stopped while waiting for the mutex: this
             // speech belongs to before the interrupt, do not start it
             // over the user (pass-2 M4).
-            if (synchronized(lock) { closed || epoch != speechEpoch }) return
+            if (synchronized(lock) { closed || epoch != speechEpoch }) {
+                // Pass-4 L10: epoch-cancelled queued speech must not
+                // leave the bridge (and panel) stuck at SPEAKING.
+                if (!closed && !runningTurn &&
+                    _state.value == VoiceBridgeState.SPEAKING
+                ) {
+                    setState(VoiceBridgeState.LISTENING)
+                    notifyUpdate()
+                }
+                return
+            }
+            onStart()
             // Detached + lazy so barge-in can cancel speech without
             // cancelling the worker turn awaiting it, and so the job is
             // registered under [lock] BEFORE it can start speaking —

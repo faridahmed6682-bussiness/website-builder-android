@@ -26,11 +26,10 @@ import kotlinx.coroutines.CancellationException
  * The worker itself never starts a foreground service and needs no
  * manifest entry — WorkManager's own components come from the library.
  *
- * COORDINATOR HOOK: call [HealthScheduler.schedule] once from
- * App.onCreate (next to `HealthStore(context).load()`). It is idempotent
- * (KEEP), so calling it on every app start is safe and also re-arms the
- * schedule after an app update. The Health screen calls it too, so the
- * feature self-arms even before that hook is wired.
+ * [HealthScheduler.schedule] is called from App.onCreate (next to
+ * `HealthStore(context).load()`) and by the Health screen; it is
+ * idempotent (KEEP), so calling it on every app start is safe and
+ * also re-arms the schedule after an app update.
  */
 class HealthCheckWorker(
     appContext: Context,

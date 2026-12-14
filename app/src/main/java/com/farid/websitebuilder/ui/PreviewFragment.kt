@@ -80,6 +80,17 @@ class PreviewFragment : Fragment() {
     // at 2 we stop auto-reloading a page that OOMs the renderer
     // (pass-3 M3 crash loop) and wait for a manual reload.
     private var rendererDeaths = 0
+    // Token for the delayed renderer-death reset (pass-4 L3): a page
+    // must survive a while after finishing before the chain resets.
+    private var pageFinishToken = 0
+    // Hosts whose service workers / Cache Storage were already
+    // cleared while internet is off (pass-4 M2); turning internet
+    // back ON removes the host so the next OFF clears again.
+    private val swClearedHosts = mutableSetOf<String>()
+    // Root path the in-memory internetAllowed belongs to, so the
+    // shared projects/current fallback keeps its session toggle
+    // without persisting it for the next site (pass-4 L4).
+    private var internetRootPath: String? = null
 
     private fun effectiveProjectArg(): String? =
         if (hasProjectDirOverride) projectDirOverride
@@ -169,36 +180,62 @@ class PreviewFragment : Fragment() {
     /** Reloads index.html from disk; call after the agent rewrites files. */
     fun refresh() {
         if (context == null) return // detached: keep state for re-attach
-        // Files were rewritten (or the chat switched): a page that
-        // previously OOMed the renderer may be fixed now.
-        rendererDeaths = 0
+        // Files were rewritten: do NOT reset rendererDeaths here
+        // (pass-4 L3) — agent rewrites calling refresh() defeated
+        // the crash-loop give-up. A fixed page resets the counter
+        // by surviving after onPageFinished; the manual reload
+        // button also resets it.
         projectDir = resolveProjectDir(effectiveProjectArg())
         indexFile = projectDir?.let { findIndex(it) }
         loadInternetPreference()
         loadPreview()
     }
 
-    /** Per-project internet opt-in, default off; keyed by path hash. */
+    /**
+     * Per-project internet opt-in, default off; keyed by path hash.
+     * The shared `projects/current` fallback is never persisted
+     * (pass-4 L4): different sites reuse that path over time, so a
+     * stored opt-in would silently apply to the next site. Its
+     * toggle lives in memory for this root only. Opting out removes
+     * the entry, so prefs hold opted-in projects only.
+     */
     private fun loadInternetPreference() {
         val root = projectDir
         val ctx = context
-        internetAllowed = if (root == null || ctx == null) {
-            false
-        } else {
-            ctx.getSharedPreferences(PREFS_PREVIEW, Context.MODE_PRIVATE)
-                .getBoolean(internetPrefKey(root), false)
+        val rootPath = root?.canonicalPath
+        internetAllowed = when {
+            root == null || ctx == null -> false
+            isSharedCurrentRoot(root) ->
+                internetAllowed && internetRootPath == rootPath
+            else -> {
+                val stored = ctx.getSharedPreferences(
+                    PREFS_PREVIEW, Context.MODE_PRIVATE,
+                ).all[internetPrefKey(root)]
+                // Boolean = legacy format; Long = opt-in timestamp.
+                stored == true || stored is Long
+            }
         }
+        internetRootPath = rootPath
         updateInternetLabel()
     }
 
     private fun persistInternetPreference() {
         val root = projectDir ?: return
         val ctx = context ?: return
-        ctx.getSharedPreferences(PREFS_PREVIEW, Context.MODE_PRIVATE)
+        internetRootPath = root.canonicalPath
+        if (isSharedCurrentRoot(root)) return
+        val editor = ctx.getSharedPreferences(PREFS_PREVIEW, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean(internetPrefKey(root), internetAllowed)
-            .apply()
+        if (internetAllowed) {
+            editor.putLong(internetPrefKey(root), System.currentTimeMillis())
+        } else {
+            editor.remove(internetPrefKey(root))
+        }
+        editor.apply()
     }
+
+    private fun isSharedCurrentRoot(root: File): Boolean =
+        root.name == "current" && root.parentFile?.name == "projects"
 
     private fun internetPrefKey(root: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
@@ -309,23 +346,47 @@ class PreviewFragment : Fragment() {
                                 toast("প্রজেক্টের বাইরের ফাইল খোলা যাবে না।")
                                 true
                             }
-                            target.isDirectory -> {
-                                val index = findIndex(target.canonicalFile)
-                                if (index != null && isInside(root, index)) {
-                                    val rel = index.canonicalPath
+                            !mainFrame -> {
+                                // A file:// subframe page carries no
+                                // offline CSP and could egress over
+                                // WebSocket (pass-4 M1). Generated
+                                // sites use relative URLs, which stay
+                                // on the virtual https origin.
+                                true
+                            }
+                            else -> {
+                                // Convert in-project file:// main-frame
+                                // navigations to the virtual https
+                                // origin (pass-4 M1): loading the
+                                // file:// copy directly dropped the
+                                // offline CSP, so generated JS could
+                                // redirect itself there and open a
+                                // WebSocket despite internet OFF.
+                                val file = if (target.isDirectory) {
+                                    findIndex(target.canonicalFile)
+                                } else {
+                                    target.canonicalFile
+                                }
+                                if (file != null && isInside(root, file) &&
+                                    !isProtectedProjectFile(root, file)
+                                ) {
+                                    val rel = file.canonicalPath
                                         .removePrefix(root.canonicalPath + "/")
+                                    val query = url.encodedQuery
+                                        ?.let { "?" + it }.orEmpty()
+                                    val fragment = url.encodedFragment
+                                        ?.let { "#" + it }.orEmpty()
                                     view?.loadUrl(
                                         "https://" + previewHost() + "/" +
                                             rel.split('/').joinToString("/") {
                                                 Uri.encode(it)
-                                            },
+                                            } + query + fragment,
                                     )
                                 } else {
                                     toast("এই ফোল্ডারে index.html নেই।")
                                 }
                                 true
                             }
-                            else -> false
                         }
                     }
                     "https" -> {
@@ -425,13 +486,26 @@ class PreviewFragment : Fragment() {
                 }
             }
             override fun onPageFinished(view: WebView?, url: String?) {
-                // A page that finished loading breaks the consecutive-
-                // death chain; only deaths during load count toward
-                // the give-up limit.
                 val host = url?.let { runCatching { Uri.parse(it).host }
                     .getOrNull() }
-                if (host != null && host == previewHost()) {
-                    rendererDeaths = 0
+                if (host == null || host != previewHost()) return
+                // Pass-4 L3: finishing is not surviving — a page that
+                // loads then OOMs the renderer from JS must still
+                // count toward the give-up limit. Reset only if this
+                // page is still the latest finish after a delay.
+                val token = ++pageFinishToken
+                view?.postDelayed({
+                    if (token == pageFinishToken) rendererDeaths = 0
+                }, RENDERER_SURVIVE_MS)
+                // Pass-4 M2: a service worker registered while
+                // internet was ON (or by an older build) can answer
+                // this navigation from Cache Storage with no offline
+                // CSP. Once per host per OFF period, unregister SWs +
+                // clear caches on the loaded origin, then reload so
+                // the served page carries the CSP.
+                if (!internetAllowed && host !in swClearedHosts) {
+                    swClearedHosts.add(host)
+                    clearServiceWorkersThenReload(view, host)
                 }
             }
 
@@ -519,6 +593,56 @@ class PreviewFragment : Fragment() {
         web.loadUrl(
             "https://" + previewHost() + "/" + Uri.encode(index.name),
         )
+    }
+
+    /**
+     * Unregister service workers and delete Cache Storage for the
+     * current preview origin, then reload (pass-4 M2). Runs in the
+     * loaded page (the only place with origin access); polls a flag
+     * because evaluateJavascript does not await promises. Bounded:
+     * after ~2s it reloads anyway — the offline CSP now also blocks
+     * new SW registration (worker-src 'none').
+     */
+    private fun clearServiceWorkersThenReload(web: WebView?, host: String) {
+        val view = web ?: webView ?: return
+        view.evaluateJavascript(
+            "(function(){window.__wbSwResult='pending';" +
+                "var found=0;var jobs=[];" +
+                "if('serviceWorker' in navigator){" +
+                "jobs.push(navigator.serviceWorker.getRegistrations()" +
+                ".then(function(rs){found+=rs.length;" +
+                "return Promise.all(rs.map(" +
+                "function(r){return r.unregister();}));}));}" +
+                "if(window.caches){jobs.push(caches.keys().then(" +
+                "function(ks){found+=ks.length;" +
+                "return Promise.all(ks.map(" +
+                "function(k){return caches.delete(k);}));}));}" +
+                "Promise.all(jobs).catch(function(){}).then(" +
+                "function(){window.__wbSwResult=" +
+                "found>0?'cleared':'none';});})()",
+            null,
+        )
+        fun poll(attempt: Int) {
+            if (webView !== view || internetAllowed ||
+                previewHost() != host
+            ) {
+                return
+            }
+            view.evaluateJavascript(
+                "window.__wbSwResult||'pending'",
+            ) { result ->
+                if (webView !== view || internetAllowed) return@evaluateJavascript
+                when {
+                    // Nothing was registered/cached: the page
+                    // already carries the offline CSP, no reload.
+                    result == "\"none\"" -> Unit
+                    result == "\"cleared\"" || attempt >= 10 ->
+                        loadPreview()
+                    else -> view.postDelayed({ poll(attempt + 1) }, 200L)
+                }
+            }
+        }
+        view.postDelayed({ poll(0) }, 200L)
     }
 
     /** Stable per-project host; hash of the canonical project path. */
@@ -683,6 +807,11 @@ class PreviewFragment : Fragment() {
             isFocusable = true
             setOnClickListener {
                 internetAllowed = !internetAllowed
+                if (internetAllowed) {
+                    // A SW may register while ON; the next OFF must
+                    // clear it again (pass-4 M2).
+                    previewHost()?.let { swClearedHosts.remove(it) }
+                }
                 persistInternetPreference()
                 rendererDeaths = 0 // manual reload
                 updateInternetLabel()
@@ -793,6 +922,7 @@ class PreviewFragment : Fragment() {
         private const val STATE_PROJECT_DIR = "state_project_dir"
         private const val PREFS_PREVIEW = "preview_prefs"
         private const val DESKTOP_WIDTH_CSS_PX = 1280f
+        private const val RENDERER_SURVIVE_MS = 10_000L
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -820,7 +950,12 @@ internal object PreviewFilePolicy {
     const val OFFLINE_CSP: String =
         "connect-src 'self'; frame-src 'self' data: blob:; " +
             "form-action 'self'; base-uri 'self'; " +
-            "object-src 'self' data: blob:; worker-src 'self' blob:"
+            // worker-src 'none' (pass-4 M2): a service worker
+            // registered while offline could synthesize responses
+            // with no CSP header at all, restoring WebSocket
+            // egress. Dedicated workers are collateral — preview
+            // sites that need them can opt into internet.
+            "object-src 'self' data: blob:; worker-src 'none'"
 
     private val PREVIEW_HOST = Regex("""p\.preview[0-9a-f]{16}""")
     private val KEY_EXTENSIONS = setOf(
@@ -829,6 +964,12 @@ internal object PreviewFilePolicy {
     private val KEY_FILENAMES = setOf(
         "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
         "credentials.json", ".npmrc", ".pypirc", ".netrc",
+        // Pass-4 L1: plausible agent-written secret files.
+        "auth.json", "env.json", "secrets.json", "secrets.yaml",
+        "secrets.yml", "keystore",
+    )
+    private val SECRET_BASE_NAMES = setOf(
+        "secret", "secrets", "token", "tokens", "credentials",
     )
 
     /**
@@ -871,7 +1012,9 @@ internal object PreviewFilePolicy {
         }
         val name = segments.last().lowercase()
         if (name in KEY_FILENAMES) return true
-        if (name.endsWith(".env")) return true
+        if (name.endsWith(".env") || ".env." in name) return true
+        if (name.startsWith("service-account")) return true
+        if (name.substringBefore('.') in SECRET_BASE_NAMES) return true
         if ("private" in name && "key" in name) return true
         val ext = name.substringAfterLast('.', "")
         return ext in KEY_EXTENSIONS

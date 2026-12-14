@@ -6,8 +6,11 @@ on:
   # never decoded pinned keystore, never published (see below).
   pull_request:
   workflow_dispatch:
+# Read-only by default: PR/test/build code never runs with a write
+# token. Only the publish job below elevates to contents: write,
+# and it executes no checked-out code (artifact hand-off only).
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: android-release-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
@@ -17,7 +20,11 @@ defaults:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # M3: both unit-test variants + lint + R8 release in one job;
+    # 30 min risked a timeout kill (possibly mid-publish).
+    timeout-minutes: 60
+    permissions:
+      contents: read
     steps:
       # Actions are pinned by major tag for now; SHA pinning is
       # deferred (needs per-action SHA lookup/rotation process).
@@ -57,6 +64,16 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          # versionCode = run_number*100 + run_attempt: attempt > 99
+          # would collide with the next run's versionCode range.
+          # Fail loudly instead; dispatch a fresh run from main.
+          if [ "$GITHUB_RUN_ATTEMPT" -gt 99 ]; then
+            echo "::error title=Version::Run attempt $GITHUB_RUN_ATTEMPT exceeds 99; versionCode would collide with the next run. Dispatch a fresh workflow run from main instead of re-running this one."
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::warning title=Publish::Manual dispatch from $GITHUB_REF: this run builds and verifies only. Publishing is restricted to refs/heads/main, so no release will be created."
+          fi
           # versionCode includes run_attempt so a re-run never ships
           # different bytes under an identical versionCode; the tag
           # and versionName stay v1.0.<run_number>.
@@ -93,19 +110,40 @@ jobs:
       - name: Check pinned-release configuration
         env:
           GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
+          EXPECTED_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
         run: |
           set -euo pipefail
+          # Malformed OAuth ID fails the Gradle build in every mode;
+          # name it here, early, with where to fix it. (Value never
+          # printed.) Repo variables live at: GitHub repo -> Settings
+          # -> Secrets and variables -> Actions -> Variables tab.
+          if [ -n "${GOOGLE_OAUTH_CLIENT_ID:-}" ]; then
+            oauth_lc=$(printf '%s' "$GOOGLE_OAUTH_CLIENT_ID" | tr 'A-Z' 'a-z')
+            if ! printf '%s' "$oauth_lc" | grep -Eq '^[a-z0-9-]+\.apps\.googleusercontent\.com$'; then
+              echo "::error title=Google OAuth::vars.GOOGLE_OAUTH_CLIENT_ID is set but malformed (expected <prefix>.apps.googleusercontent.com). Fix it in repo Settings -> Secrets and variables -> Actions -> Variables, then re-run. Refusing to build an APK whose Google sign-in cannot return."
+              exit 1
+            fi
+          fi
           if [ "${ANDROID_SIGNING_MODE:-}" = "pinned" ]; then
             if [ ! -f app/google-services.json ]; then
               echo "::error title=Firebase::app/google-services.json is missing; refusing to publish a pinned release with Firebase inert."
               exit 1
             fi
             if [ -z "${GOOGLE_OAUTH_CLIENT_ID:-}" ]; then
-              echo "::error title=Google OAuth::vars.GOOGLE_OAUTH_CLIENT_ID is empty; refusing to publish a pinned release whose Google connector sign-in cannot return to the app."
+              echo "::error title=Google OAuth::vars.GOOGLE_OAUTH_CLIENT_ID is not set; it is mandatory for a pinned release. Set it in repo Settings -> Secrets and variables -> Actions -> Variables (name: GOOGLE_OAUTH_CLIENT_ID, value: the Android OAuth client ID ending .apps.googleusercontent.com), then re-run. Refusing to publish a pinned release whose Google connector sign-in cannot return to the app. This is a configuration gate, not a code failure."
+              exit 1
+            fi
+            # Cert pin is enforced at verify time (after decode prints
+            # the SHA-256 to copy). Warn NOW so a red verify step is
+            # expected and self-explaining, not mistaken for a break.
+            if [ -z "${EXPECTED_CERT_SHA256:-}" ]; then
+              echo "::warning title=Signing pin::vars.ANDROID_SIGNING_CERT_SHA256 is not set yet. This pinned run will build, print the signing SHA-256 in the decode/verify step summaries, then FAIL at verify by design. Copy that SHA-256 into repo Settings -> Secrets and variables -> Actions -> Variables (name: ANDROID_SIGNING_CERT_SHA256), then re-run this workflow to publish."
+            elif ! printf '%s' "$EXPECTED_CERT_SHA256" | sed 's/[^0-9A-Fa-f]//g' | grep -Eq '^[0-9A-Fa-f]{64}$'; then
+              echo "::error title=Signing pin::vars.ANDROID_SIGNING_CERT_SHA256 is set but is not a SHA-256 fingerprint (64 hex digits, colons optional). Fix it in repo Settings -> Secrets and variables -> Actions -> Variables, then re-run. Refusing to publish."
               exit 1
             fi
           elif [ -z "${GOOGLE_OAUTH_CLIENT_ID:-}" ]; then
-            echo "::warning title=Google OAuth::vars.GOOGLE_OAUTH_CLIENT_ID is empty; the APK builds with a placeholder redirect scheme, so Google connector sign-in cannot return to the app in this build. Set the repo variable to fix."
+            echo "::warning title=Google OAuth::vars.GOOGLE_OAUTH_CLIENT_ID is empty; the APK builds with a placeholder redirect scheme, so Google connector sign-in cannot return to the app in this build. Set the repo variable (Settings -> Secrets and variables -> Actions -> Variables) to fix."
           fi
 
       - name: Unit tests (debug and release variants)
@@ -113,11 +151,37 @@ jobs:
           GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
         run: |
           set +e
+          # Escape %/CR so log lines cannot forge workflow commands.
+          esc() { printf '%s' "$1" | sed 's/%/%25/g; s/\r/%0D/g'; }
           gradle :app:testDebugUnitTest :app:testReleaseUnitTest --stacktrace > /tmp/gradle.log 2>&1
           code=$?
           tail -100 /tmp/gradle.log
-          grep -E '^e: |error:|FAILED|What went wrong|AAPT|attribute|not found' /tmp/gradle.log | head -80 | while IFS= read -r line; do echo "::error::$line"; done
-          for f in app/build/test-results/testDebugUnitTest/*.xml app/build/test-results/testReleaseUnitTest/*.xml; do [ -f "$f" ] && grep -o '<failure message="[^"]*"' "$f" | head -20 | while IFS= read -r line; do echo "::error::$line"; done; done
+          grep -E '^e: |error:|FAILED|What went wrong|AAPT|attribute|not found' /tmp/gradle.log | head -80 | while IFS= read -r line; do echo "::error::$(esc "$line")"; done
+          for f in app/build/test-results/testDebugUnitTest/*.xml app/build/test-results/testReleaseUnitTest/*.xml; do [ -f "$f" ] && grep -o '<failure message="[^"]*"' "$f" | head -20 | while IFS= read -r line; do echo "::error::$(esc "$line")"; done; done
+          exit $code
+
+      # M3/M6: lint the release variant (FGS-type / exported /
+      # permission checks debug tests cannot see). Non-blocking for
+      # this first rollout: findings surface as annotations + the
+      # archived lint report; make it blocking once it is clean.
+      # Runs before the keystore is decoded, like the unit tests.
+      - name: Lint release variant (non-blocking)
+        continue-on-error: true
+        env:
+          GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
+        run: |
+          set +e
+          esc() { printf '%s' "$1" | sed 's/%/%25/g; s/\r/%0D/g'; }
+          gradle :app:lintRelease > /tmp/gradle-lint.log 2>&1
+          code=$?
+          tail -60 /tmp/gradle-lint.log
+          if [ "$code" -ne 0 ]; then
+            echo "::warning title=Lint::lintRelease reported problems (exit $code). Non-blocking for now; see the lint report in the release-mapping-and-manifest artifact. Fix findings, then remove continue-on-error from this step."
+            grep -E 'Error:|Warning:' /tmp/gradle-lint.log | head -40 | while IFS= read -r line; do echo "::warning::$(esc "$line")"; done
+            { echo "## Lint (non-blocking)"; echo "lintRelease exit $code; report archived with mapping/manifest artifact."; } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::notice title=Lint::lintRelease clean."
+          fi
           exit $code
 
       # Decoded only now, after unit tests, immediately before the
@@ -186,10 +250,11 @@ jobs:
           else
             export ANDROID_REQUIRE_PINNED_SIGNING=false
           fi
+          esc() { printf '%s' "$1" | sed 's/%/%25/g; s/\r/%0D/g'; }
           gradle :app:assembleRelease --stacktrace > /tmp/gradle-build.log 2>&1
           code=$?
           tail -60 /tmp/gradle-build.log
-          grep -E '^e: |error:|FAILED|What went wrong' /tmp/gradle-build.log | head -80 | while IFS= read -r line; do echo "::error::$line"; done
+          grep -E '^e: |error:|FAILED|What went wrong' /tmp/gradle-build.log | head -80 | while IFS= read -r line; do echo "::error::$(esc "$line")"; done
           exit $code
 
       - name: Collect release APK
@@ -233,8 +298,10 @@ jobs:
               ls "$sdk"/build-tools/*/"$1" 2>/dev/null | sort -V | tail -n1
             fi
           }
-          apksigner=$(pick_tool apksigner)
-          aapt2=$(pick_tool aapt2)
+          # || true: under set -e a failing ls inside pick_tool
+          # would exit before the explicit not-found checks below.
+          apksigner=$(pick_tool apksigner || true)
+          aapt2=$(pick_tool aapt2 || true)
           if [ -z "$apksigner" ] || [ ! -x "$apksigner" ]; then
             echo "::error title=Signing::apksigner not found under $sdk/build-tools; cannot verify the APK."
             exit 1
@@ -282,7 +349,7 @@ jobs:
             # SHA-256 to set it to is printed above and in the
             # decode step summary.
             if [ -z "${EXPECTED_CERT_SHA256:-}" ]; then
-              echo "::error title=Signing::vars.ANDROID_SIGNING_CERT_SHA256 is not set; it is mandatory for a pinned release. Set it to the signing SHA-256 above, then re-run. Refusing to publish."
+              echo "::error title=Signing::vars.ANDROID_SIGNING_CERT_SHA256 is not set; it is mandatory for a pinned release (configuration gate, not a code failure). Copy the APK signing SHA-256 printed above into repo Settings -> Secrets and variables -> Actions -> Variables (name: ANDROID_SIGNING_CERT_SHA256), then re-run this workflow. Refusing to publish until the pin is set."
               exit 1
             fi
             if [ "$(normalize "$r_sha256")" != "$(normalize "$EXPECTED_CERT_SHA256")" ]; then
@@ -317,12 +384,202 @@ jobs:
             fi
             grep -q 'string/google_app_id' /tmp/resources.txt || { echo "::error title=Firebase::google_app_id resource missing from the pinned release APK. Refusing to publish."; exit 1; }
           fi
+          # M6: assert our own components/permissions/FGS types in
+          # the PACKAGED manifest (what actually ships, library
+          # contributions included). Dumps are archived as a private
+          # artifact below; exported=true components are listed for
+          # visibility (library ones included) but only our own
+          # components are hard-asserted, so a library update cannot
+          # redden CI without a real change to our surface.
+          if ! "$aapt2" dump xmltree dist/website-builder-release.apk AndroidManifest.xml > app/build/packaged-manifest.txt 2>&1; then
+            cat app/build/packaged-manifest.txt
+            echo "::error title=Manifest::aapt2 dump xmltree failed; cannot verify the packaged manifest. Refusing to publish."
+            exit 1
+          fi
+          if ! "$aapt2" dump permissions dist/website-builder-release.apk > app/build/packaged-permissions.txt 2>&1; then
+            cat app/build/packaged-permissions.txt
+            echo "::error title=Manifest::aapt2 dump permissions failed. Refusing to publish."
+            exit 1
+          fi
+          python3 - <<'PY'
+          import re, sys
+          stack, components, permissions = [], [], set()
+          for raw in open("app/build/packaged-manifest.txt", encoding="utf-8", errors="replace"):
+              line = raw.rstrip("\n")
+              stripped = line.lstrip(" ")
+              indent = len(line) - len(stripped)
+              if stripped.startswith("E: "):
+                  tag = stripped[3:].split(" ")[0].split("(")[0]
+                  while stack and stack[-1][0] >= indent:
+                      stack.pop()
+                  el = {"tag": tag, "attrs": {}}
+                  stack.append((indent, el))
+                  if tag in ("activity", "activity-alias", "service", "receiver", "provider"):
+                      components.append(el)
+              elif stripped.startswith("A: ") and stack:
+                  m = re.match(r"A: ([\w:.-]+)(?:\([^)]*\))?=(.*)$", stripped)
+                  if m:
+                      stack[-1][1]["attrs"][m.group(1)] = m.group(2).strip()
+                      if stack[-1][1]["tag"] in ("uses-permission", "uses-permission-sdk-23") and m.group(1) == "android:name":
+                          q = re.search(r'"([^"]*)"', m.group(2))
+                          permissions.add(q.group(1) if q else m.group(2).strip())
+          def name(el):
+              # aapt2 xmltree string values carry a (Raw: "...") suffix.
+              q = re.search(r'"([^"]*)"', el["attrs"].get("android:name", ""))
+              return q.group(1) if q else el["attrs"].get("android:name", "").strip()
+          def exported(el):
+              v = el["attrs"].get("android:exported", "").strip().strip('"').lower()
+              if v == "true" or v.endswith("0xffffffff"):
+                  return "true"
+              if v == "false" or v.endswith("0x0"):
+                  return "false"
+              return v
+          def fgs_bits(el):
+              raw = el["attrs"].get("android:foregroundServiceType", "")
+              hexes = re.findall(r"0x[0-9a-fA-F]+", raw)
+              if hexes:
+                  return int(hexes[-1], 16)
+              return int(raw) if raw.isdigit() else 0
+          by_name = {name(el): el for el in components}
+          errors = []
+          # FGS type bits: dataSync=1, microphone=64, shortService=2048, specialUse=4096.
+          expected = {
+              "com.farid.websitebuilder.ui.MainActivity": ("true", 0),
+              "com.farid.websitebuilder.bg.BootReceiver": ("false", 0),
+              "com.farid.websitebuilder.bg.AgentWorkService": ("false", 1 | 2048 | 4096),
+              "com.farid.websitebuilder.bg.CheckpointDismissReceiver": ("false", 0),
+              "com.farid.websitebuilder.bg.PushService": ("false", 0),
+              "com.farid.websitebuilder.bg.LiveCallService": ("false", 64 | 1 | 2048),
+          }
+          for comp, (exp_exported, exp_bits) in expected.items():
+              el = by_name.get(comp)
+              if el is None:
+                  errors.append(f"component {comp} missing from packaged manifest")
+                  continue
+              if exported(el) != exp_exported:
+                  errors.append(f"{comp} exported={exported(el) or 'unset'}, expected {exp_exported}")
+              if exp_bits and (fgs_bits(el) & exp_bits) != exp_bits:
+                  errors.append(f"{comp} foregroundServiceType bits {fgs_bits(el):#x} missing expected {exp_bits:#x}")
+          required_perms = {
+              "android.permission.FOREGROUND_SERVICE",
+              "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+              "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+              "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+              "android.permission.POST_NOTIFICATIONS",
+              "android.permission.RECEIVE_BOOT_COMPLETED",
+          }
+          for perm in sorted(required_perms - permissions):
+              errors.append(f"required permission {perm} missing from packaged manifest")
+          exported_true = sorted(name(el) for el in components if exported(el) == "true")
+          print("Packaged-manifest exported=true components: " + (", ".join(exported_true) or "(none)"))
+          if errors:
+              for e in errors:
+                  print(f"::error title=Manifest::{e}. Refusing to publish.")
+              sys.exit(1)
+          print("Packaged-manifest component/permission/FGS assertions passed.")
+          PY
 
       # Keystore is gone before anything is published; the final
       # always() step below is only a backstop for early failures.
       - name: Remove decoded keystore before publish
         if: always()
         run: rm -rf "$RUNNER_TEMP/signing"
+
+      # Hand the verified APK to the publish job as an artifact.
+      # Only non-secret metadata crosses over (signing mode + cert
+      # fingerprints, both already printed in summaries); the
+      # publish job re-derives tag/title from the run number and
+      # validates every value before use.
+      - name: Prepare publish bundle
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          case "${ANDROID_SIGNING_MODE:-}" in
+            pinned|ephemeral) ;;
+            *) echo "::error title=Publish::Unknown signing mode '${ANDROID_SIGNING_MODE:-unset}'; refusing to prepare a publish bundle."; exit 1 ;;
+          esac
+          printf '%s' "${RELEASE_CERT_SHA256:-}" | grep -Eq '^([0-9A-F]{2}:){31}[0-9A-F]{2}$' || { echo "::error title=Publish::No verified release certificate SHA-256 to hand off. Refusing to publish."; exit 1; }
+          printf '%s' "${RELEASE_CERT_SHA1:-}" | grep -Eq '^([0-9A-F]{2}:){19}[0-9A-F]{2}$' || { echo "::error title=Publish::No verified release certificate SHA-1 to hand off. Refusing to publish."; exit 1; }
+          {
+            echo "mode=$ANDROID_SIGNING_MODE"
+            echo "cert_sha256=$RELEASE_CERT_SHA256"
+            echo "cert_sha1=$RELEASE_CERT_SHA1"
+          } > dist/publish-meta.txt
+          ls -la dist
+
+      - name: Upload publish bundle
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          # M1: re-runs (same run id, new attempt) must not fail
+          # on the immutable-artifact name collision.
+          overwrite: true
+          path: |
+            dist/website-builder-release.apk
+            dist/SHA256SUMS.txt
+            dist/APK_SIZES.txt
+            dist/publish-meta.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      # M1: overwrite on re-run attempts (see bundle above).
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          overwrite: true
+          path: |
+            /tmp/gradle.log
+            /tmp/gradle-build.log
+            /tmp/gradle-lint.log
+            app/build/test-results/testDebugUnitTest/*.xml
+            app/build/test-results/testReleaseUnitTest/*.xml
+            app/build/reports/lint-results-release.*
+          if-no-files-found: ignore
+
+      # Private artifact only (never a release asset): R8 mapping
+      # for deobfuscating release crash traces, the merged +
+      # packaged manifest so library-contributed
+      # components/permissions can be inspected, and the lint
+      # report. Runs after keystore removal above.
+      - name: Upload mapping and merged manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-mapping-and-manifest
+          overwrite: true
+          path: |
+            app/build/outputs/mapping/release/mapping.txt
+            app/build/intermediates/merged_manifest/release/**/AndroidManifest.xml
+            app/build/intermediates/merged_manifests/release/**/AndroidManifest.xml
+            app/build/packaged-manifest.txt
+            app/build/packaged-permissions.txt
+            app/build/reports/lint-results-release.*
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Remove decoded keystore
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/signing"
+
+  # Publish job: the ONLY job with contents: write. It checks out
+  # nothing and executes no repo code; it downloads the verified
+  # bundle from the build job and talks to the GitHub API. PRs
+  # never reach it, and manual dispatch publishes only from main.
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: dist
 
       # Existing-release guard: a tag that already exists is only
       # ever re-used for a re-run of the SAME commit in the SAME
@@ -331,15 +588,37 @@ jobs:
       # between runs) fails instead of clobbering the published
       # assets or demoting/promoting the release. New releases are
       # created as drafts, assets uploaded, then published, so a
-      # failed publish never leaves a half-visible release.
+      # failed publish never leaves a half-visible release. The
+      # probe lists releases (drafts included): get-release-by-tag
+      # cannot see drafts, which is exactly the state a partial
+      # publish leaves behind (H2). An already-published release
+      # is never demoted to draft before upload, so a failed
+      # re-run cannot make the current release invisible.
       - name: Publish release
-        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [ "${ANDROID_SIGNING_MODE:-}" = "pinned" ]; then
+          # Identity is re-derived here, not trusted from the
+          # artifact: tag/title/version from the run number, mode
+          # and cert fingerprints validated against strict formats.
+          RELEASE_TAG="v1.0.$GITHUB_RUN_NUMBER"
+          ANDROID_VERSION_NAME="1.0.$GITHUB_RUN_NUMBER"
+          RELEASE_TITLE="Website Builder v1.0.$GITHUB_RUN_NUMBER"
+          ANDROID_SIGNING_MODE=$(sed -n 's/^mode=//p' dist/publish-meta.txt | head -n1)
+          RELEASE_CERT_SHA256=$(sed -n 's/^cert_sha256=//p' dist/publish-meta.txt | head -n1)
+          RELEASE_CERT_SHA1=$(sed -n 's/^cert_sha1=//p' dist/publish-meta.txt | head -n1)
+          case "$ANDROID_SIGNING_MODE" in
+            pinned|ephemeral) ;;
+            *) echo "::error title=Publish::Publish bundle has unknown signing mode; refusing to publish."; exit 1 ;;
+          esac
+          printf '%s' "$RELEASE_CERT_SHA256" | grep -Eq '^([0-9A-F]{2}:){31}[0-9A-F]{2}$' || { echo "::error title=Publish::Publish bundle certificate SHA-256 is malformed; refusing to publish."; exit 1; }
+          printf '%s' "$RELEASE_CERT_SHA1" | grep -Eq '^([0-9A-F]{2}:){19}[0-9A-F]{2}$' || { echo "::error title=Publish::Publish bundle certificate SHA-1 is malformed; refusing to publish."; exit 1; }
+          for asset in dist/website-builder-release.apk dist/SHA256SUMS.txt dist/APK_SIZES.txt; do
+            [ -s "$asset" ] || { echo "::error title=Publish::Publish bundle is missing $asset; refusing to publish."; exit 1; }
+          done
+          if [ "$ANDROID_SIGNING_MODE" = "pinned" ]; then
             prerelease=false
             {
               echo "Website Builder ${ANDROID_VERSION_NAME:-} (release APK, pinned signing)."
@@ -368,32 +647,74 @@ jobs:
           assets=(dist/website-builder-release.apk dist/SHA256SUMS.txt dist/APK_SIZES.txt)
           latest_args=()
           if [ "$prerelease" = "false" ]; then latest_args+=(--latest=true); fi
-          # Distinguish "no such release" (404) from API/auth errors:
-          # only a 404 may fall through to create.
-          exists=false
-          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" >/dev/null 2>/tmp/gh-release.err; then
-            exists=true
-          elif grep -q 'HTTP 404' /tmp/gh-release.err; then
-            exists=false
-          else
-            cat /tmp/gh-release.err
-            echo "::error title=Publish::Could not check for an existing $RELEASE_TAG release. Refusing to publish."
+          # M4 downgrade guard: re-running an OLD run after a newer
+          # published release exists must not re-mark the old
+          # release Latest. Assets for its own tag are still
+          # replaced (same commit/mode guard below); only the
+          # Latest flag is withheld. API failure fails closed.
+          higher=""
+          if ! higher=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq ".[] | select(.draft == false and .prerelease == false) | (.tag_name | split(\".\")) as \$p | select((\$p | length) == 3 and \$p[0] == \"v1\" and \$p[1] == \"0\" and (\$p[2] | test(\"^[0-9]+$\")) and ((\$p[2] | tonumber) > $GITHUB_RUN_NUMBER)) | .tag_name" 2>/tmp/gh-higher.err); then
+            cat /tmp/gh-higher.err
+            echo "::error title=Publish::Could not list existing releases for the downgrade check. Refusing to publish."
             exit 1
           fi
-          if [ "$exists" = "true" ]; then
-            IFS=$'\t' read -r existing_target existing_prerelease existing_draft <<< "$(gh release view "$RELEASE_TAG" --json targetCommitish,isPrerelease,isDraft --jq '[.targetCommitish, .isPrerelease, .isDraft] | @tsv')"
+          # Keep only the first (annotation stays one line); a
+          # non-empty result means a higher release exists.
+          higher=$(printf '%s\n' "$higher" | head -n 1)
+          if [ -n "$higher" ]; then
+            echo "::warning title=Publish::A newer published release already exists ($higher); this is a re-run of an older run, so $RELEASE_TAG will NOT be marked Latest."
+            latest_args=()
+          fi
+          # H2: probe releases INCLUDING drafts. The by-tag
+          # endpoint and the tag ref both miss an unpublished
+          # draft, which is exactly what a partial publish leaves
+          # behind; listing is the only probe that can resume it.
+          find_existing() {
+            gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | [.target_commitish, .prerelease, .draft] | @tsv"
+          }
+          existing=""
+          if ! existing=$(find_existing 2>/tmp/gh-release.err); then
+            cat /tmp/gh-release.err
+            echo "::error title=Publish::Could not check for an existing $RELEASE_TAG release (drafts included). Refusing to publish."
+            exit 1
+          fi
+          if [ -n "$existing" ] && [ "$(printf '%s\n' "$existing" | wc -l)" -gt 1 ]; then
+            echo "::error title=Publish::Multiple releases (likely duplicate drafts) already carry tag $RELEASE_TAG. Refusing to guess; delete the duplicates in the GitHub UI, then re-run."
+            exit 1
+          fi
+          resume_existing() {
+            # $1 = TSV target/prerelease/draft from find_existing.
+            IFS=$'\t' read -r existing_target existing_prerelease existing_draft <<< "$1"
             if [ "$existing_target" != "$GITHUB_SHA" ] || [ "$existing_prerelease" != "$prerelease" ]; then
-              echo "::error title=Publish::$RELEASE_TAG already exists for target $existing_target (prerelease=$existing_prerelease); this run is $GITHUB_SHA (prerelease=$prerelease). Refusing to overwrite an existing release with a different commit or signing mode."
-              exit 1
+              echo "::error title=Publish::$RELEASE_TAG already exists for target $existing_target (prerelease=$existing_prerelease, draft=$existing_draft); this run is $GITHUB_SHA (prerelease=$prerelease). Refusing to overwrite an existing release with a different commit or signing mode."
+              return 1
             fi
-            echo "::notice title=Publish::$RELEASE_TAG already exists for this commit and signing mode (re-run); replacing its assets."
-            gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE" --notes-file dist/RELEASE_NOTES.md --prerelease="$prerelease" --draft=true
+            echo "::notice title=Publish::$RELEASE_TAG already exists for this commit and signing mode (draft=$existing_draft; re-run or resumed partial publish); replacing its assets."
+            # Never demote a published release to draft first: if
+            # the upload then fails, users keep a visible release
+            # and the next re-run resumes from the list probe.
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
-            gh release edit "$RELEASE_TAG" --draft=false "${latest_args[@]}"
+            gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE" --notes-file dist/RELEASE_NOTES.md --prerelease="$prerelease" --draft=false "${latest_args[@]}"
+          }
+          if [ -n "$existing" ]; then
+            resume_existing "$existing"
           else
-            # A bare tag without a release must point at this commit,
-            # or create would silently attach to the old target.
-            if tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq .object.sha 2>/tmp/gh-tag.err); then
+            # A bare tag without a release must point at this
+            # commit, or create would silently attach to the old
+            # target. L3: dereference annotated tag objects to
+            # the commit they point at before comparing.
+            if tag_info=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '[.object.type, .object.sha] | @tsv' 2>/tmp/gh-tag.err); then
+              IFS=$'\t' read -r tag_type tag_sha <<< "$tag_info"
+              hops=0
+              while [ "$tag_type" = "tag" ] && [ "$hops" -lt 5 ]; do
+                if ! tag_info=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" --jq '[.object.type, .object.sha] | @tsv' 2>/tmp/gh-tag.err); then
+                  cat /tmp/gh-tag.err
+                  echo "::error title=Publish::Could not dereference annotated tag $RELEASE_TAG. Refusing to publish."
+                  exit 1
+                fi
+                IFS=$'\t' read -r tag_type tag_sha <<< "$tag_info"
+                hops=$((hops + 1))
+              done
               if [ "$tag_sha" != "$GITHUB_SHA" ]; then
                 echo "::error title=Publish::Tag $RELEASE_TAG already exists pointing at $tag_sha, not $GITHUB_SHA. Refusing to publish onto an existing tag."
                 exit 1
@@ -407,8 +728,26 @@ jobs:
             fi
             extra=()
             if [ "$prerelease" = "true" ]; then extra+=(--prerelease); fi
-            gh release create "$RELEASE_TAG" "${assets[@]}" --title "$RELEASE_TITLE" --notes-file dist/RELEASE_NOTES.md --target "$GITHUB_SHA" --draft "${extra[@]}"
-            gh release edit "$RELEASE_TAG" --draft=false "${latest_args[@]}"
+            if ! gh release create "$RELEASE_TAG" "${assets[@]}" --title "$RELEASE_TITLE" --notes-file dist/RELEASE_NOTES.md --target "$GITHUB_SHA" --draft "${extra[@]}" >/tmp/gh-create.out 2>&1; then
+              cat /tmp/gh-create.out
+              # Create can collide with a draft the probe raced
+              # with (or a duplicate the list had not surfaced).
+              # Re-probe drafts and resume instead of failing.
+              echo "::warning title=Publish::Release create failed; re-checking for a resumable draft $RELEASE_TAG."
+              existing=""
+              if ! existing=$(find_existing 2>/tmp/gh-release.err); then
+                cat /tmp/gh-release.err
+                echo "::error title=Publish::Could not re-check for a draft $RELEASE_TAG after create failed. Refusing to publish."
+                exit 1
+              fi
+              if [ -z "$existing" ]; then
+                echo "::error title=Publish::Release create failed and no resumable draft $RELEASE_TAG exists. See the create output above."
+                exit 1
+              fi
+              resume_existing "$existing"
+            else
+              gh release edit "$RELEASE_TAG" --draft=false "${latest_args[@]}"
+            fi
           fi
           # Verify the final published state before going green.
           IFS=$'\t' read -r final_draft final_prerelease <<< "$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease --jq '[.isDraft, .isPrerelease] | @tsv')"
@@ -424,35 +763,3 @@ jobs:
             fi
           done
           echo "::notice title=Publish::$RELEASE_TAG published (prerelease=$prerelease)."
-
-      - name: Upload build logs on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-logs
-          path: |
-            /tmp/gradle.log
-            /tmp/gradle-build.log
-            app/build/test-results/testDebugUnitTest/*.xml
-            app/build/test-results/testReleaseUnitTest/*.xml
-          if-no-files-found: ignore
-
-      # Private artifact only (never a release asset): R8 mapping
-      # for deobfuscating release crash traces, and the merged
-      # manifest so library-contributed components/permissions can
-      # be inspected. Runs after keystore removal above.
-      - name: Upload mapping and merged manifest
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-mapping-and-manifest
-          path: |
-            app/build/outputs/mapping/release/mapping.txt
-            app/build/intermediates/merged_manifest/release/**/AndroidManifest.xml
-            app/build/intermediates/merged_manifests/release/**/AndroidManifest.xml
-          if-no-files-found: ignore
-          retention-days: 30
-
-      - name: Remove decoded keystore
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/signing"

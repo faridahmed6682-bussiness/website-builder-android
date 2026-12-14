@@ -66,8 +66,10 @@ data class ActivityStep(
     companion object {
         /** Map one engine slice snapshot onto a checklist row. */
         fun fromSlice(state: SliceState): ActivityStep = ActivityStep(
-            id = state.id,
-            title = state.title,
+            // Batch-qualified identity (duplicate slice ids across
+            // batches must not collide in the feed).
+            id = state.qualifiedId,
+            title = capText(state.title, 200),
             agentLabel = state.role.labelBn,
             status = when (state.status) {
                 SliceStatus.QUEUED, SliceStatus.DEFERRED -> ActivityStepStatus.QUEUED
@@ -80,21 +82,33 @@ data class ActivityStep(
                 state.summary?.takeIf { it.isNotBlank() },
                 state.currentTool?.takeIf { it.isNotBlank() }?.let { "টুল: $it" },
                 state.detail.takeIf { it.isNotBlank() },
+                if (state.trainsOnPrompts) {
+                    "প্রম্পটে প্রশিক্ষণ নিতে পারে এমন লেন"
+                } else {
+                    null
+                },
                 if (state.filesTotal > 0) {
                     "ফাইল: " + WorkingPanelData.bnNumber(state.filesDone) + "/" +
                         WorkingPanelData.bnNumber(state.filesTotal)
                 } else {
                     null
                 },
-            ).joinToString("\n").let {
-                if (it.length > 2_000) it.take(2_000) + "…" else it
-            },
-            error = state.error?.takeIf { it.isNotBlank() }?.let {
-                if (it.length > 2_000) it.take(2_000) + "…" else it
-            },
+            ).joinToString("\n").let { capText(it, 2_000) },
+            error = state.error?.takeIf { it.isNotBlank() }
+                ?.let { capText(it, 2_000) },
             startedAtMs = state.startedAtMs,
             finishedAtMs = state.finishedAtMs,
         )
+
+        /** Cap without splitting a surrogate pair at the cut. */
+        internal fun capText(text: String, maxChars: Int): String {
+            if (text.length <= maxChars) return text
+            var cut = text.take(maxChars)
+            if (cut.isNotEmpty() && cut.last().isHighSurrogate()) {
+                cut = cut.dropLast(1)
+            }
+            return cut + "…"
+        }
     }
 }
 
@@ -182,7 +196,10 @@ class ActivityFeedView @JvmOverloads constructor(
                 val mode = MeasureSpec.getMode(heightSpec)
                 val size = MeasureSpec.getSize(heightSpec)
                 val cappedSpec = when {
-                    mode == MeasureSpec.EXACTLY && size <= cap -> heightSpec
+                    // Pass-4 L5: honour EXACTLY (measure contract);
+                    // the 360dp cap applies to AT_MOST/UNSPECIFIED,
+                    // which is what the ScrollView embedding passes.
+                    mode == MeasureSpec.EXACTLY -> heightSpec
                     mode == MeasureSpec.AT_MOST && size <= cap -> heightSpec
                     else -> MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST)
                 }

@@ -29,12 +29,8 @@ import kotlinx.coroutines.launch
  * offers a manual recheck button with live progress. Only masked key
  * hints are ever shown — the full key never reaches this file.
  *
- * COORDINATOR HOOK: open it next to the Keys screen, e.g.
- * `HealthUi.showDialog(supportFragmentManager)` from a drawer/button.
- * Opening it also arms the
- * periodic worker, but App.onCreate should still call
- * `HealthScheduler.schedule(context)` so checks run even if the user
- * never opens this screen.
+ * Opened via `HealthUi.showDialog(supportFragmentManager)`; opening
+ * it also arms the periodic worker (idempotent).
  */
 object HealthUi {
     fun showDialog(fragmentManager: FragmentManager) {
@@ -93,7 +89,8 @@ private class HealthPanel(
                     "(প্রতি ৬ ঘণ্টায় একবার, আর এখানে বোতাম টিপলেই)। মৃত বা " +
                     "লিমিটে আটকে থাকা লেন সাময়িকভাবে বাদ দিয়ে চলা হয়। " +
                     "পরীক্ষায় শুধু মডেলের তালিকা চাওয়া হয় — কোনো উত্তর তৈরি " +
-                    "হয় না, তাই quota খরচ হয় না বললেই চলে।",
+                    "হয় না; তবু প্রতিটি পরীক্ষা ওই কী-র আজকের ব্যবহারে " +
+                    "গণনা করা হয়, যাতে লিমিটের হিসাব ঠিক থাকে।",
                 14f,
             ),
             matchWrap(topMargin = dp(8)),
@@ -160,6 +157,12 @@ private class HealthPanel(
                                 "দেখা হবে (একবারে সবগুলোতে চাপ দেওয়া হয় না)।",
                         )
                     }
+                    if (result.skippedKeys > 0) {
+                        append(
+                            " ${result.skippedKeys}টি কী এখন লিমিটে/বন্ধ " +
+                                "থাকায় এই পরীক্ষায় বাদ দেওয়া হয়েছে।",
+                        )
+                    }
                 }
             } catch (e: CancellationException) {
                 // Screen closed mid-check: partial results were saved.
@@ -182,11 +185,14 @@ private class HealthPanel(
     private fun render(snapshot: HealthSnapshot) {
         val context = listContainer.context
         val now = System.currentTimeMillis()
-        summaryText.text = if (snapshot.checkedAtMs == 0L) {
+        // Last RUN, not last full sweep (M-3): a cap-deferred run
+        // over a large pool is a real check.
+        val lastRunMs = maxOf(snapshot.lastRunAtMs, snapshot.checkedAtMs)
+        summaryText.text = if (lastRunMs == 0L) {
             "এখনো কোনো পরীক্ষা হয়নি।"
         } else {
-            "শেষ পরীক্ষা: ${formatTime(snapshot.checkedAtMs)} " +
-                "(${relativeBn(snapshot.checkedAtMs, now)})\n" +
+            "শেষ পরীক্ষা: ${formatTime(lastRunMs)} " +
+                "(${relativeBn(lastRunMs, now)})\n" +
                 "✅ ঠিক আছে ${snapshot.okCount}টি  •  " +
                 "⚠️ লিমিটে ${snapshot.quotaCount}টি  •  " +
                 "❌ মৃত ${snapshot.deadCount}টি  •  " +

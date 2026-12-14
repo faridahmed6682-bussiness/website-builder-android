@@ -23,3 +23,8 @@ signing/
 dist/
 *.apk
 *.aab
+service-account*.json
+credentials*.json
+*.keystore.txt
+.envrc
+*keystore*.properties

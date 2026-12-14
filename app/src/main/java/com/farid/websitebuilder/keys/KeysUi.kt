@@ -28,6 +28,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import com.farid.websitebuilder.auth.AuthManager
+import com.farid.websitebuilder.core.App
 import com.farid.websitebuilder.auth.AuthState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -55,11 +56,71 @@ object KeysUi {
     fun showDialog(fragmentManager: FragmentManager) {
         KeysDialogFragment().show(fragmentManager, "wba_keys")
     }
+
+    /**
+     * Explicit show/hide from the tab host (audit M5): visibility
+     * toggles do not reliably fire layout callbacks, so the host
+     * should call this on tab switch. WIRING (ui/MainActivity tab
+     * host): call on selecting/leaving the Keys tab.
+     */
+    fun setKeysPanelVisible(fragment: Fragment, visible: Boolean) {
+        (fragment as? KeysFragment)?.setPanelVisible(visible)
+    }
+}
+
+/**
+ * Reference-counted FLAG_SECURE owners per window (audit M5):
+ * clearing is no longer unconditional — one surface leaving must
+ * not remove protection another surface still needs.
+ */
+internal class SecureFlagOwners {
+    private val owners = mutableSetOf<Any>()
+
+    /** True when this acquire should SET the flag. */
+    fun acquire(owner: Any): Boolean {
+        val wasEmpty = owners.isEmpty()
+        owners += owner
+        return wasEmpty
+    }
+
+    /** True when this release should CLEAR the flag. */
+    fun release(owner: Any): Boolean {
+        owners -= owner
+        return owners.isEmpty()
+    }
+
+    val isHeld: Boolean get() = owners.isNotEmpty()
+}
+
+private object SecureWindows {
+    private val byWindow =
+        java.util.WeakHashMap<android.view.Window, SecureFlagOwners>()
+
+    @Synchronized
+    fun acquire(window: android.view.Window, owner: Any) {
+        val owners = byWindow.getOrPut(window) { SecureFlagOwners() }
+        if (owners.acquire(owner)) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    @Synchronized
+    fun release(window: android.view.Window?, owner: Any) {
+        if (window == null) return
+        val owners = byWindow[window] ?: return
+        if (owners.release(owner)) {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            byWindow.remove(window)
+        }
+    }
 }
 
 class KeysFragment : Fragment() {
     private var panelRoot: View? = null
     private var resumed = false
+    private var hostVisible: Boolean? = null
+    private var globalLayoutListener:
+        android.view.ViewTreeObserver.OnGlobalLayoutListener? = null
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -75,6 +136,23 @@ class KeysFragment : Fragment() {
         root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             updateSecureFlag()
         }
+        // Tab hosts toggle ancestor visibility: global layout fires
+        // for the whole tree even when this root's bounds do not
+        // change (audit M5).
+        val listener =
+            android.view.ViewTreeObserver.OnGlobalLayoutListener {
+                updateSecureFlag()
+            }
+        globalLayoutListener = listener
+        root.viewTreeObserver.addOnGlobalLayoutListener(listener)
+        root.addOnAttachStateChangeListener(
+            object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) =
+                    updateSecureFlag()
+                override fun onViewDetachedFromWindow(v: View) =
+                    updateSecureFlag()
+            },
+        )
         return root
     }
 
@@ -96,19 +174,33 @@ class KeysFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        globalLayoutListener?.let { listener ->
+            panelRoot?.viewTreeObserver
+                ?.takeIf { it.isAlive }
+                ?.removeOnGlobalLayoutListener(listener)
+        }
+        globalLayoutListener = null
         panelRoot = null
-        activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        // Release only OUR hold (audit M5 refcount).
+        SecureWindows.release(activity?.window, this)
         super.onDestroyView()
+    }
+
+    /** Explicit tab-host show/hide (audit M5). */
+    fun setPanelVisible(visible: Boolean) {
+        hostVisible = visible
+        updateSecureFlag()
     }
 
     private fun updateSecureFlag() {
         val window = activity?.window ?: return
-        val shown = resumed && !isHidden && panelRoot?.isShown == true
+        val shown = resumed && !isHidden &&
+            (hostVisible ?: (panelRoot?.isShown == true))
         if (shown) {
             // Keys on screen: no screenshots / recording (M6).
-            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            SecureWindows.acquire(window, this)
         } else {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            SecureWindows.release(window, this)
         }
     }
 }
@@ -122,11 +214,20 @@ class KeysDialogFragment : DialogFragment() {
 
     override fun onStart() {
         super.onStart()
-        dialog?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        // Secure BOTH windows (audit M5): the wrap-content dialog
+        // left the activity behind it screenshot-able.
+        dialog?.window?.let { SecureWindows.acquire(it, this) }
+        activity?.window?.let { SecureWindows.acquire(it, this) }
         dialog?.window?.setLayout(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
         )
+    }
+
+    override fun onStop() {
+        SecureWindows.release(dialog?.window, this)
+        SecureWindows.release(activity?.window, this)
+        super.onStop()
     }
 }
 
@@ -147,6 +248,43 @@ internal data class KeyTestResult(
     val errorText: String? = null,
 )
 internal object KeyTester {
+
+    /**
+     * Retry-After in delta-seconds OR HTTP-date form (audit L5).
+     * Returns seconds from [nowMs], clamped at 0; null if absent or
+     * unparseable.
+     */
+    fun parseRetryAfterSec(header: String?, nowMs: Long): Long? {
+        val value = header?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        value.toLongOrNull()?.let { return it.coerceAtLeast(0L) }
+        val formats = listOf(
+            "EEE, dd MMM yyyy HH:mm:ss 'GMT'",
+            "EEEE, dd-MMM-yy HH:mm:ss 'GMT'",
+            "EEE MMM d HH:mm:ss yyyy",
+        )
+        for (pattern in formats) {
+            val parsed = runCatching {
+                SimpleDateFormat(pattern, Locale.US).apply {
+                    timeZone = java.util.TimeZone.getTimeZone("GMT")
+                    isLenient = false
+                }.parse(value)?.time
+            }.getOrNull()
+            if (parsed != null) {
+                return ((parsed - nowMs) / 1000L).coerceAtLeast(0L)
+            }
+        }
+        return null
+    }
+
+    /** Gemini 400 that really means the key is invalid (audit L5). */
+    fun isGeminiKeyInvalid(errorText: String?): Boolean {
+        val text = errorText?.lowercase() ?: return false
+        return "api_key_invalid" in text ||
+            "api key not valid" in text ||
+            "api key is invalid" in text ||
+            "invalid api key" in text
+    }
+
     // Shared guarded client: no cleartext, no HTTPS->HTTP downgrade,
     // credential headers stripped on cross-host redirects (audit A5).
     private val client get() = Http.standard
@@ -182,13 +320,15 @@ internal object KeyTester {
                         // Kept so a 429 test parks for the provider's
                         // own Retry-After (and daily-vs-minute
                         // classification) instead of a blind 65 s.
-                        retryAfterSec = response.header("Retry-After")
-                            ?.trim()?.toLongOrNull(),
+                        retryAfterSec = parseRetryAfterSec(
+                            response.header("Retry-After"),
+                            System.currentTimeMillis(),
+                        ),
                         // Classification only (leaked-403 / daily-429):
                         // scrubbed of the key value, capped, never
                         // displayed or logged.
-                        errorText = if (response.code == 403 ||
-                            response.code == 429
+                        errorText = if (response.code == 400 ||
+                            response.code == 403 || response.code == 429
                         ) {
                             runCatching {
                                 response.peekBody(4096).string()
@@ -226,6 +366,8 @@ private class KeysPanel(
     private val groupInput: EditText
     private val providerSpinner: Spinner
     private lateinit var addButton: Button
+    private lateinit var purgeButton: Button
+    private var resetWarningShown = false
 
     /** Shared across panels (tab + dialog): no double probes (L10). */
     private val testingIds: MutableSet<String> get() = sharedTestingIds
@@ -320,6 +462,15 @@ private class KeysPanel(
         }
         column.addView(listContainer, matchWrap())
 
+        // Manual quarantine purge (audit M9): other accounts' saved
+        // keys must be deletable without signing back in as them.
+        purgeButton = Button(context).apply {
+            text = "অন্য অ্যাকাউন্টের রাখা কী মুছুন"
+            isEnabled = false
+            setOnClickListener { onPurgeClicked() }
+        }
+        column.addView(purgeButton, matchWrap(topMargin = dp(16)))
+
         root = ScrollView(context).apply { addView(column) }
         addButton.isEnabled = false
         scope.launch {
@@ -330,6 +481,7 @@ private class KeysPanel(
                 }
                 ready = true
                 addButton.isEnabled = true
+                purgeButton.isEnabled = true
                 // Surface reset/memory warnings for BOTH files (M3).
                 when {
                     store.storageIsMemoryOnly || pool.storageIsMemoryOnly ->
@@ -360,7 +512,10 @@ private class KeysPanel(
      * keys must never leave stale rows or a silent move.
      */
     private fun observeAuth() {
-        val auth = AuthManager(appContext)
+        // Shared instance (audit M2): a new AuthManager per panel
+        // leaked a Firebase listener + executor and re-scoped on
+        // every auth change for the life of the process.
+        val auth = AuthManager.shared(appContext)
         var lastUid: String? = null
         var first = true
         scope.launch {
@@ -372,8 +527,10 @@ private class KeysPanel(
             }
         }
         scope.launch {
-            auth.scopeNoticeBn.collect { notice ->
-                if (!notice.isNullOrBlank()) {
+            // One-shot events (audit H1/M2): no stale notice replay
+            // when a panel opens long after scoping.
+            auth.scopeNoticeEvents.collect { notice ->
+                if (notice.isNotBlank()) {
                     showStatus(notice)
                     refresh()
                 }
@@ -421,11 +578,19 @@ private class KeysPanel(
                         group = group,
                     )
                 }
-                // Clipboard cleared only when something was actually
-                // stored (audit M4): all-invalid pastes stay
-                // re-pasteable after fixing the provider choice.
-                if (result.added + result.exists > 0) {
+                // Audit H3: clipboard cleared only when EVERYTHING
+                // was stored. A partial success (cap/invalid/
+                // unrecognized) keeps the clipboard AND restores the
+                // unadded remainder into the masked box, so the only
+                // copy of those keys is never destroyed.
+                val remainder = KeyCodec.bulkRemainder(pasted, result.results)
+                if (result.added + result.exists > 0 && remainder.isEmpty()) {
                     clearClipboardIfHolds(pasted)
+                } else if (remainder.isNotEmpty()) {
+                    bulkInput.setText(
+                        remainder.joinToString("\n")
+                            .take(KeyCodec.MAX_BULK_CHARS),
+                    )
                 }
                 val parts = mutableListOf<String>()
                 if (result.added > 0) parts += "যোগ হয়েছে ${result.added}টি"
@@ -434,10 +599,23 @@ private class KeysPanel(
                     parts += "চেনা যায়নি ${result.unrecognized}টি " +
                         "(provider বেছে দিয়ে আবার চেষ্টা করুন)"
                 }
-                if (result.invalid > 0) parts += "ভুল/অসম্পূর্ণ ${result.invalid}টি"
+                val storageFailed = result.results.count {
+                    it is AddKeyResult.Invalid && it.reason == "storage"
+                }
+                if (storageFailed > 0) {
+                    parts += "সংরক্ষণ নিশ্চিত হয়নি ${storageFailed}টি " +
+                        "(অ্যাপ বন্ধ হলে হারাতে পারে)"
+                }
+                if (result.invalid - storageFailed > 0) {
+                    parts += "ভুল/অসম্পূর্ণ ${result.invalid - storageFailed}টি"
+                }
                 if (result.truncated > 0) {
                     parts += "একবারে সর্বোচ্চ ${KeyCodec.MAX_BULK_TOKENS}টি — " +
-                        "${result.truncated}টি নেওয়া হয়নি, আবার পেস্ট করুন"
+                        "${result.truncated}টি নেওয়া হয়নি, বাকিগুলো " +
+                        "বাক্সে ফিরিয়ে দেওয়া হয়েছে"
+                }
+                if (remainder.isNotEmpty()) {
+                    parts += "না-নেওয়া কীগুলো বাক্সে ও clipboard-এ রাখা হয়েছে"
                 }
                 if (result.inputTruncated) {
                     parts += "পেস্ট অনেক বড় ছিল, শেষের অংশ নেওয়া হয়নি"
@@ -489,8 +667,10 @@ private class KeysPanel(
         // newer one.
         val generation = ++refreshGeneration
         scope.launch {
-            val statuses = try {
-                withContext(Dispatchers.IO) { pool.statuses() }
+            val (statuses, quarantined) = try {
+                withContext(Dispatchers.IO) {
+                    pool.statuses() to store.quarantinedCount()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -500,6 +680,34 @@ private class KeysPanel(
                 return@launch
             }
             if (generation != refreshGeneration) return@launch
+            // Re-check storage health on every refresh (audit M6): a
+            // read-time reset after panel init must surface, not
+            // just manifest as an empty list.
+            when {
+                store.storageIsMemoryOnly || pool.storageIsMemoryOnly ->
+                    if (!resetWarningShown) {
+                        resetWarningShown = true
+                        showStatus(
+                            "এনক্রিপ্ট করা সংরক্ষণ কাজ করছে না — কী যোগ " +
+                                "করলে অ্যাপ বন্ধ হলেই হারিয়ে যাবে।",
+                        )
+                    }
+                (store.storageWasReset || pool.storageWasReset) &&
+                    !resetWarningShown -> {
+                    resetWarningShown = true
+                    showStatus(
+                        "সংরক্ষিত কী পড়া যায়নি — তালিকা অসম্পূর্ণ হতে পারে।",
+                    )
+                    store.acknowledgeStorageReset()
+                    pool.acknowledgeStorageReset()
+                }
+            }
+            purgeButton.text = if (quarantined > 0) {
+                "অন্য অ্যাকাউন্টের রাখা কী মুছুন ($quarantined" + "টি)"
+            } else {
+                "অন্য অ্যাকাউন্টের রাখা কী মুছুন"
+            }
+            purgeButton.isEnabled = quarantined > 0
             val context = listContainer.context
             listContainer.removeAllViews()
             if (statuses.isEmpty()) {
@@ -554,7 +762,13 @@ private class KeysPanel(
                 setOnClickListener {
                     scope.launch {
                         try {
-                            withContext(Dispatchers.IO) { pool.reEnable(key.id) }
+                            withContext(Dispatchers.IO) {
+                                pool.reEnable(key.id)
+                                // Also clear the Router's per-key +
+                                // per-model parks, or it still
+                                // refuses to send the key.
+                                App.reEnableRouterKey(key.id)
+                            }
                             val stillDisabled = withContext(Dispatchers.IO) {
                                 store.listMasked()
                                     .firstOrNull { it.id == key.id }?.disabled
@@ -625,8 +839,10 @@ private class KeysPanel(
                 val result = KeyTester.test(key.provider, value)
                 val code = result.code
                 // Deleted while testing: record no verdict (L9).
+                // Quarantined/blocked still counts (audits M4/L5):
+                // the verdict must land on the quarantined row.
                 val stillExists = withContext(Dispatchers.IO) {
-                    store.keyValue(key.id) != null
+                    store.existsAnywhere(key.id) == true
                 }
                 if (!stillExists) {
                     showStatus("কীটি মুছে ফেলা হয়েছে, টেস্টের ফল রাখা হয়নি।")
@@ -640,18 +856,18 @@ private class KeysPanel(
                     code in 200..299 -> {
                         withContext(Dispatchers.IO) {
                             pool.recordTestSuccess(key.id)
+                            App.reEnableRouterKey(key.id)
                         }
                         showStatus(
                             "✅ ${key.provider.displayName} ${key.masked} — কী ঠিক আছে।",
                         )
                     }
                     // Gemini reports a bad key as 400 API_KEY_INVALID,
-                    // not 401 (the request shape here is fixed and
-                    // valid, so a Gemini 400 from this test is the
-                    // key). Same mapping the call path applies in
-                    // core/Wiring.
+                    // not 401 — but only that marker disables (audit
+                    // L5): a project/billing 400 must not kill the key.
                     code == 401 ||
-                        (key.provider == KeyProvider.GEMINI && code == 400) -> {
+                        (key.provider == KeyProvider.GEMINI && code == 400 &&
+                            KeyTester.isGeminiKeyInvalid(result.errorText)) -> {
                         withContext(Dispatchers.IO) {
                             pool.recordFailure(key.id, 401)
                         }
@@ -725,6 +941,43 @@ private class KeysPanel(
         }
     }
 
+    private fun onPurgeClicked() {
+        if (!ready) return
+        AlertDialog.Builder(listContainer.context)
+            .setTitle("অন্য অ্যাকাউন্টের কী মুছবেন?")
+            .setMessage(
+                "অন্য অ্যাকাউন্টের জন্য আলাদা করে রাখা সব কী মুছে " +
+                    "ফেলা হবে। ওই অ্যাকাউন্টে আবার সাইন ইন করলেও " +
+                    "সেগুলো আর ফিরবে না।"
+            )
+            .setPositiveButton("মুছুন") { _, _ ->
+                scope.launch {
+                    try {
+                        val deleted = withContext(Dispatchers.IO) {
+                            store.purgeQuarantined()
+                        }
+                        showStatus(
+                            when {
+                                deleted > 0 ->
+                                    "অন্য অ্যাকাউন্টের $deleted" +
+                                        "টি রাখা কী মুছে ফেলা হলো।"
+                                deleted == 0 ->
+                                    "অন্য অ্যাকাউন্টের রাখা কোনো কী নেই।"
+                                else -> "মুছা যায়নি। আবার চেষ্টা করুন।"
+                            },
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        showStatus("মুছা যায়নি। আবার চেষ্টা করুন।")
+                    }
+                    refresh()
+                }
+            }
+            .setNegativeButton("না", null)
+            .show()
+    }
+
     private fun onDeleteClicked(status: KeyStatus) {
         val key = status.key
         AlertDialog.Builder(listContainer.context)
@@ -736,17 +989,25 @@ private class KeysPanel(
             .setPositiveButton("মুছুন") { _, _ ->
                 scope.launch {
                     try {
-                        val deleted = withContext(Dispatchers.IO) {
-                            val ok = store.delete(key.id)
-                            if (ok) pool.forget(key.id)
-                            ok
-                        }
+                        val (deleted, stillThere) =
+                            withContext(Dispatchers.IO) {
+                                val ok = store.delete(key.id)
+                                if (ok) pool.forget(key.id)
+                                // Re-read actual state (audit M7): a
+                                // commit failure still applied in
+                                // memory, so report what is true.
+                                ok to (store.existsAnywhere(key.id) == true)
+                            }
                         showStatus(
-                            if (deleted) {
-                                "${key.provider.displayName} ${key.masked} " +
-                                    "মুছে ফেলা হলো।"
-                            } else {
-                                "মুছা যায়নি। আবার চেষ্টা করুন।"
+                            when {
+                                deleted && !stillThere ->
+                                    "${key.provider.displayName} ${key.masked} " +
+                                        "মুছে ফেলা হলো।"
+                                !stillThere ->
+                                    "${key.provider.displayName} ${key.masked} " +
+                                        "মুছে ফেলা হলো, তবে সংরক্ষণ " +
+                                        "নিশ্চিত হয়নি।"
+                                else -> "মুছা যায়নি। আবার চেষ্টা করুন।"
                             },
                         )
                     } catch (e: CancellationException) {

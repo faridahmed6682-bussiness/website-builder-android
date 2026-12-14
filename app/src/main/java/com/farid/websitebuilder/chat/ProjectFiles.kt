@@ -229,6 +229,14 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
         }
     }
 
+    /** Env-style file at the project root: the one new-secret allowance. */
+    private fun isAllowedNewEnvFile(rawPath: String): Boolean {
+        val segments = segmentsOf(rawPath)
+        if (segments.size != 1) return false
+        val name = segments[0].trim().lowercase().trimEnd('.', ' ')
+        return isEnvName(name) || name.endsWith(".env")
+    }
+
     // ---------------------------------------------------------------- read
 
     /**
@@ -261,8 +269,15 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
             val to = (from + limit.coerceIn(1, MAX_READ_LINES)).coerceAtMost(lines.size)
             buildString {
                 append("# ").append(relative(file))
-                append(" (lines ").append(from + 1).append('-').append(to)
-                append(" of ").append(lines.size).append(")\n")
+                if (from >= lines.size) {
+                    // Offset past EOF (pass 4 L5): never print an
+                    // inverted range like "lines 101-100".
+                    append(" (offset past end; ").append(lines.size)
+                    append(" lines total)\n")
+                } else {
+                    append(" (lines ").append(from + 1).append('-').append(to)
+                    append(" of ").append(lines.size).append(")\n")
+                }
                 for (i in from until to) {
                     append(i + 1).append('\t').append(lines[i]).append('\n')
                 }
@@ -310,9 +325,14 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
         // the supplied path means a symlink is involved — a dangling
         // link to a secret name must not create the secret target
         // through an innocent name, so check regardless of existence.
-        // Only a brand-new secret file at its own literal path is
-        // allowed (writing a first .env).
-        if (file.exists() || relative(file) != segmentsOf(path).joinToString("/")) {
+        // The ONLY brand-new secret allowed is an env-style file at
+        // the project root (pass 4 M5): `.ssh/authorized_keys`,
+        // `credentials/x`, `.aws/credentials` etc. are refused even
+        // when new — planting credential material is what the fence
+        // exists to prevent.
+        if (file.exists() || relative(file) != segmentsOf(path).joinToString("/") ||
+            !isAllowedNewEnvFile(path)
+        ) {
             throwIfSecret(path, file)
         }
         if (file.isDirectory) throw ProjectFileException("$path is a folder.")
@@ -328,7 +348,8 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
         throwIfGitPath(path, checked)
         throwIfSymlinkToSecret(path)
         if (checked.exists() ||
-            relative(checked) != segmentsOf(path).joinToString("/")
+            relative(checked) != segmentsOf(path).joinToString("/") ||
+            !isAllowedNewEnvFile(path)
         ) {
             throwIfSecret(path, checked)
         }
@@ -440,36 +461,59 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
         val visitedDirs = HashSet<String>()
         var childrenScanned = 0
         stack.addLast(start)
-        // Visited-dir + scanned-children caps (pass 3 H9): a huge
-        // cloned tree must not hang the turn holding the stripe lock.
+        // Streaming directory reads with the cap applied DURING
+        // iteration (pass 4 M6): one folder with 100k entries is
+        // never fully materialised/canonicalised before a cap
+        // bites. Canonicalisation is paid only for symlinks and
+        // for entries actually listed/descended into.
         while (stack.isNotEmpty() && out.size < maxEntries &&
             visitedDirs.size < MAX_LIST_DIRS &&
             childrenScanned < MAX_LIST_CHILDREN
         ) {
             val dir = stack.removeLast()
-            // A symlinked dir to an ancestor must not loop the walk
-            // (or duplicate the subtree): each canonical folder is
-            // entered once, and symlinked folders are listed but
-            // never descended into.
             if (!visitedDirs.add(dir.canonicalFile.path)) continue
-            // Skip symlinks escaping the root: listing must not even reveal
-            // names/sizes outside the project (audit A5). Secret files and
-            // folders are likewise neither listed nor descended into;
-            // both the child's own name and its canonical (symlink-target)
-            // path are checked, so an innocently-named link to `.env`
-            // cannot reveal it either.
-            val rawChildren = dir.listFiles()
-            childrenScanned += rawChildren?.size ?: 0
-            val children = rawChildren
-                ?.filter { child ->
-                    val canonical = child.canonicalFile
-                    (canonical.path == root.path ||
-                        canonical.path.startsWith(root.path + File.separator)) &&
-                        !isSecretSegments(listOf(child.name)) &&
-                        !isSecretSegments(relative(child).split('/'))
+            val children = ArrayList<File>()
+            runCatching {
+                Files.newDirectoryStream(dir.toPath()).use { stream ->
+                    for (path in stream) {
+                        if (++childrenScanned > MAX_LIST_CHILDREN) break
+                        val child = path.toFile()
+                        if (isSecretSegments(listOf(child.name))) continue
+                        if (child.name == ChatWorkspaceStore.PROJECT_MARKER_FILE) {
+                            continue
+                        }
+                        // Lexical relative path (no canonicalise):
+                        // dir is already inside the root.
+                        val rel = child.path.removePrefix(root.path)
+                            .trimStart(File.separatorChar)
+                            .replace(File.separatorChar, '/')
+                        if (isSecretSegments(rel.split('/'))) continue
+                        if (Files.isSymbolicLink(child.toPath())) {
+                            val canonical = child.canonicalFile
+                            if (canonical.path != root.path &&
+                                !canonical.path.startsWith(
+                                    root.path + File.separator,
+                                )
+                            ) {
+                                continue
+                            }
+                            if (isSecretSegments(
+                                    relative(child).split('/'),
+                                )
+                            ) {
+                                continue
+                            }
+                        }
+                        children.add(child)
+                        if (children.size >=
+                            maxEntries + MAX_LIST_DIRS
+                        ) {
+                            break
+                        }
+                    }
                 }
-                ?.sortedBy { it.name.lowercase() } ?: continue
-            // Push reversed so traversal stays alphabetical.
+            }
+            children.sortBy { it.name.lowercase() }
             for (child in children.asReversed()) {
                 if (child.name in SKIPPED_DIRS && child.isDirectory) continue
                 if (child.isDirectory && recursive &&
@@ -534,25 +578,62 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
             val visitedDirs = HashSet<String>()
             val stack = ArrayDeque<File>()
             stack.addLast(start)
+            var walked = 0
             while (stack.isNotEmpty() && candidates.size < MAX_SEARCH_FILES &&
                 visitedDirs.size < MAX_SEARCH_FILES
             ) {
+                // Deadline applies to the walk too (pass 4 M6), not
+                // only to per-file regex matching.
+                if (System.nanoTime() > deadlineNs) {
+                    throw ProjectFileException(
+                        "Search timed out; narrow the path or simplify the query.",
+                    )
+                }
                 val dir = stack.removeLast()
                 if (!visitedDirs.add(dir.canonicalFile.path)) continue
-                val children = dir.listFiles()
-                    ?.sortedBy { it.name.lowercase() } ?: continue
+                val children = ArrayList<File>()
+                var walkTimedOut = false
+                runCatching {
+                    Files.newDirectoryStream(dir.toPath()).use { stream ->
+                        for (path in stream) {
+                            if (++walked % 512 == 0 &&
+                                System.nanoTime() > deadlineNs
+                            ) {
+                                walkTimedOut = true
+                                break
+                            }
+                            children.add(path.toFile())
+                            if (children.size >= MAX_SEARCH_FILES * 2) break
+                        }
+                    }
+                }
+                if (walkTimedOut) {
+                    throw ProjectFileException(
+                        "Search timed out; narrow the path or simplify the query.",
+                    )
+                }
+                children.sortBy { it.name.lowercase() }
                 for (child in children.asReversed()) {
                     if (child.isDirectory &&
                         !Files.isSymbolicLink(child.toPath()) &&
                         child.name !in SKIPPED_DIRS &&
                         !isSecretSegments(listOf(child.name)) &&
-                        !isSecretSegments(relative(child).split('/'))
+                        child.name != ChatWorkspaceStore.PROJECT_MARKER_FILE
                     ) {
-                        stack.addLast(child)
+                        val rel = child.path.removePrefix(root.path)
+                            .trimStart(File.separatorChar)
+                            .replace(File.separatorChar, '/')
+                        if (!isSecretSegments(rel.split('/'))) {
+                            stack.addLast(child)
+                        }
                     }
                 }
                 for (child in children) {
-                    if (child.isFile) candidates.add(child)
+                    if (child.isFile &&
+                        child.name != ChatWorkspaceStore.PROJECT_MARKER_FILE
+                    ) {
+                        candidates.add(child)
+                    }
                     if (candidates.size >= MAX_SEARCH_FILES) break
                 }
             }
@@ -585,8 +666,18 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
             // Non-UTF-8 files are skipped, never lossily mangled (L5).
             val text = runCatching { decodeUtf8Strict(bytes, relative(file)) }
                 .getOrNull() ?: continue
+            if (System.nanoTime() > deadlineNs) {
+                throw ProjectFileException(
+                    "Search timed out; narrow the path or simplify the query.",
+                )
+            }
             val lines = text.split('\n')
             for ((index, rawLine) in lines.withIndex()) {
+                if (index % 1024 == 0 && System.nanoTime() > deadlineNs) {
+                    throw ProjectFileException(
+                        "Search timed out; narrow the path or simplify the query.",
+                    )
+                }
                 val line = rawLine.take(MAX_SEARCH_LINE_CHARS)
                 val hit = if (pattern != null) {
                     try {
@@ -688,7 +779,16 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
         var visited = 0
         while (stack.isNotEmpty()) {
             val current = stack.removeLast()
-            val children = current.listFiles() ?: return true
+            val children = ArrayList<File>()
+            val readOk = runCatching {
+                Files.newDirectoryStream(current.toPath()).use { stream ->
+                    for (path in stream) {
+                        children.add(path.toFile())
+                        if (children.size > MAX_TREE_NODES) break
+                    }
+                }
+            }.isSuccess
+            if (!readOk) return true
             for (child in children) {
                 if (++visited > MAX_TREE_NODES) return true
                 if (isSecretSegments(listOf(child.name)) ||
@@ -766,7 +866,13 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
         if (!file.exists()) null else infoOf(file)
     }
 
-    /** Total bytes under the project (skipped dirs excluded). */
+    /**
+     * Total bytes under the project, skipped dirs INCLUDED
+     * (pass 4 M5: `dist/`/`node_modules/` must not bypass the
+     * quota). Past the node cap this fails closed by throwing
+     * instead of returning a partial total that reads as room left.
+     * Returns early once over [MAX_PROJECT_BYTES].
+     */
     fun totalBytes(): Long = synchronized(lock) { totalBytesLocked() }
 
     private fun totalBytesLocked(): Long {
@@ -777,15 +883,27 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
         stack.addLast(root)
         while (stack.isNotEmpty()) {
             val dir = stack.removeLast()
-            val children = dir.listFiles() ?: continue
-            for (child in children) {
-                if (++visited > MAX_TREE_NODES) return total
-                if (Files.isSymbolicLink(child.toPath())) continue
-                if (child.isDirectory) {
-                    if (child.name !in SKIPPED_DIRS) stack.addLast(child)
-                } else if (child.isFile) {
-                    total += child.length()
+            runCatching {
+                Files.newDirectoryStream(dir.toPath()).use { stream ->
+                    for (path in stream) {
+                        if (++visited > MAX_TREE_NODES) {
+                            throw ProjectFileException(
+                                "Project folder has too many files; " +
+                                    "delete files before writing more.",
+                            )
+                        }
+                        val child = path.toFile()
+                        if (Files.isSymbolicLink(child.toPath())) continue
+                        if (child.isDirectory) {
+                            stack.addLast(child)
+                        } else if (child.isFile) {
+                            total += child.length()
+                            if (total > MAX_PROJECT_BYTES) return total
+                        }
+                    }
                 }
+            }.getOrElse { e ->
+                if (e is ProjectFileException) throw e
             }
         }
         return total
@@ -942,6 +1060,9 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
             if (name in SECRET_DIRS || name in SECRET_BASENAMES || isEnvName(name)) {
                 return true
             }
+            // The workspace ownership marker is private state, not
+            // project content: never listed/read/edited/deleted.
+            if (name == ChatWorkspaceStore.PROJECT_MARKER_FILE) return true
             if (SECRET_EXTENSIONS.any { name.endsWith(it) }) return true
             // Terraform variable files in JSON form (`prod.tfvars.json`);
             // plain `*.tfvars` / `*.tfstate` are in SECRET_EXTENSIONS.

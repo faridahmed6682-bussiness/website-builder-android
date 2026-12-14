@@ -159,35 +159,43 @@ private class CappedLineReader(private val source: BufferedSource) {
             if (!source.request(1)) return null // EOF right after CR
             if (source.buffer[0] == '\n'.code.toByte()) source.skip(1)
         }
-        // Scan byte-by-byte over the buffered source: searching for
-        // LF and CR separately with indexOf() blocks on the first
-        // search when only the other terminator has arrived (the
-        // live CR-only stall). request(1) returns immediately while
-        // bytes are buffered, so this is not a syscall per byte.
+        // Bulk-scan only the already-buffered bytes for CR/LF
+        // (pass-4 L1): searching with indexOf() would block on the
+        // first search when only the other terminator has arrived
+        // (the live CR-only stall), and skip(1)+writeByte per byte
+        // made a 1 MiB line millions of okio operations. request(1)
+        // returns immediately while bytes are buffered and blocks
+        // only when the buffer is drained.
         val line = okio.Buffer()
         while (true) {
             if (!source.request(1)) {
                 // EOF: a final unterminated line, or clean end.
                 return if (line.size == 0L) null else line.readUtf8()
             }
-            val b = source.buffer[0]
-            source.skip(1)
-            when (b) {
-                '\n'.code.toByte() -> return line.readUtf8()
-                '\r'.code.toByte() -> {
-                    pendingLf = true
-                    return line.readUtf8()
+            val buffered = source.buffer.size
+            var i = 0L
+            var terminator: Byte? = null
+            while (i < buffered) {
+                val b = source.buffer[i]
+                if (b == '\n'.code.toByte() || b == '\r'.code.toByte()) {
+                    terminator = b
+                    break
                 }
-                else -> {
-                    line.writeByte(b.toInt())
-                    if (line.size > MAX_SSE_LINE_BYTES) {
-                        throw IOException(
-                            "SSE line exceeds $MAX_SSE_LINE_BYTES bytes; " +
-                                "refusing stream.",
-                        )
-                    }
-                }
+                i++
             }
+            if (line.size + i > MAX_SSE_LINE_BYTES) {
+                throw IOException(
+                    "SSE line exceeds $MAX_SSE_LINE_BYTES bytes; " +
+                        "refusing stream.",
+                )
+            }
+            if (i > 0) line.write(source.buffer, i)
+            if (terminator != null) {
+                source.skip(1)
+                if (terminator == '\r'.code.toByte()) pendingLf = true
+                return line.readUtf8()
+            }
+            // No terminator buffered yet: loop to await more bytes.
         }
     }
 }

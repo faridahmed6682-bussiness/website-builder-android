@@ -1,6 +1,7 @@
 package com.farid.websitebuilder.net
 
 import java.io.IOException
+import java.net.URLEncoder
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import kotlin.math.ceil
@@ -302,7 +303,12 @@ class OpenAiCompatClient(
                         }
                         val body = response.body
                             ?: throw IOException("empty response body")
-                        deliverComplete(readStream(body.source(), model, apiKey, callback, handle))
+                        deliverComplete(
+                            readStream(
+                                body.source(), model, apiKey, callback, handle,
+                                response.header("Content-Type"),
+                            ),
+                        )
                     } catch (e: ApiException) {
                         if (handle.markCancelled()) deliverCancelled() else deliverError(e)
                     } catch (e: IOException) {
@@ -428,6 +434,19 @@ class OpenAiCompatClient(
                         if (cont.isActive) cont.resume(models)
                     } catch (e: ApiException) {
                         if (cont.isActive) cont.resumeWithException(e)
+                    } catch (e: IOException) {
+                        // Pass-4 M8: an IOException escaping the
+                        // OkHttp callback left the continuation
+                        // unresumed forever.
+                        if (cont.isActive) {
+                            cont.resumeWithException(
+                                ApiException(
+                                    provider.id, "", null,
+                                    scrub(e.message ?: "network error", apiKey),
+                                    cause = e,
+                                ),
+                            )
+                        }
                     } catch (e: RuntimeException) {
                         if (cont.isActive) {
                             cont.resumeWithException(
@@ -460,8 +479,24 @@ class OpenAiCompatClient(
         // Capped read: body.string() on a hostile/buggy lane buffers
         // without bound. peekBody reads at most cap+1 bytes, so an
         // oversized catalog is refused without ever holding it all.
-        val peeked = response.peekBody(MAX_MODELS_BODY_BYTES + 1L)
-        val bytes = peeked.bytes()
+        // Pass-4 M8: body-read IOException (drop after headers)
+        // leaves as ApiException like every other failure (L10).
+        val peeked = try {
+            response.peekBody(MAX_MODELS_BODY_BYTES + 1L)
+        } catch (e: IOException) {
+            throw ApiException(
+                provider.id, "", null,
+                scrub(e.message ?: "network error", apiKey), cause = e,
+            )
+        }
+        val bytes = try {
+            peeked.bytes()
+        } catch (e: IOException) {
+            throw ApiException(
+                provider.id, "", null,
+                scrub(e.message ?: "network error", apiKey), cause = e,
+            )
+        }
         if (bytes.size > MAX_MODELS_BODY_BYTES) {
             throw ApiException(
                 provider.id, "", 502,
@@ -490,7 +525,11 @@ class OpenAiCompatClient(
         val data = root["data"] as? List<*> ?: return emptyList()
         return data.asSequence()
             .mapNotNull { (it as? Map<*, *>)?.get("id") as? String }
-            .filter { it.isNotBlank() && it.length <= MAX_MODEL_ID_CHARS }
+            .filter {
+                it.isNotBlank() && it.length <= MAX_MODEL_ID_CHARS &&
+                    // Pass-4 L8: no control chars into park ids/UI.
+                    it.none { c -> c.isISOControl() }
+            }
             .take(MAX_MODELS)
             .toList()
     }
@@ -747,16 +786,35 @@ class OpenAiCompatClient(
              * (pass-3 M5). Traversal is O(fragment), capped early
              * past the argument cap so a hostile nest is cheap.
              */
+            /** Serialized length incl. JSON escaping (pass-4 L2). */
+            private fun escapedLength(text: String): Int {
+                var total = 2 // quotes
+                for (c in text) {
+                    total += when {
+                        c == '"' || c == '\\' || c == '\n' || c == '\r' ||
+                            c == '\t' || c == '\b' || c == '\u000C' -> 2
+                        c < ' ' -> 6 // \uXXXX
+                        else -> 1
+                    }
+                    if (total > MAX_TOOL_ARGUMENT_CHARS) return total
+                }
+                return total
+            }
+
             fun approxSize(value: Any?, depth: Int = 0): Int {
-                if (depth > 64) return MAX_TOOL_ARGUMENT_CHARS + 1
+                // MiniJson caps parse depth at 128, so structured
+                // args cannot nest deeper; small-but-deep args are
+                // no longer rejected as oversize (pass-4 L2).
+                if (depth > 128) return MAX_TOOL_ARGUMENT_CHARS + 1
                 return when (value) {
                     null -> 4
-                    is String -> value.length + 2
+                    is String -> escapedLength(value)
                     is Number, is Boolean -> value.toString().length
                     is Map<*, *> -> {
                         var total = 2
                         for ((k, v) in value) {
-                            total += k.toString().length + approxSize(v, depth + 1) + 4
+                            total += escapedLength(k.toString()) +
+                                approxSize(v, depth + 1) + 2
                             if (total > MAX_TOOL_ARGUMENT_CHARS) return total
                         }
                         total
@@ -769,7 +827,7 @@ class OpenAiCompatClient(
                         }
                         total
                     }
-                    else -> value.toString().length + 2
+                    else -> escapedLength(value.toString())
                 }
             }
         }
@@ -801,6 +859,7 @@ class OpenAiCompatClient(
         apiKey: String?,
         callback: StreamCallback,
         handle: CallHandle,
+        contentType: String? = null,
     ): ChatResult {
         val content = StringBuilder()
         val reasoning = StringBuilder()
@@ -822,6 +881,10 @@ class OpenAiCompatClient(
         )
 
         fun handleChunk(data: String) {
+            // Pass-4 M9: no delta may fire after cancel/deadline —
+            // Router may already be streaming the fallback attempt
+            // into the same caller buffer.
+            if (handle.markCancelled()) return
             val chunk = try {
                 MiniJson.parse(data) as? Map<*, *>
             } catch (e: IllegalArgumentException) {
@@ -864,7 +927,7 @@ class OpenAiCompatClient(
                     throw capExceeded("content")
                 }
                 content.append(it)
-                callback.onDelta(it)
+                if (!handle.markCancelled()) callback.onDelta(it)
             }
             val reasoningText = textFrom(delta["reasoning"])
                 ?: textFrom(delta["reasoning_content"])
@@ -874,7 +937,7 @@ class OpenAiCompatClient(
                     throw capExceeded("reasoning")
                 }
                 reasoning.append(it)
-                callback.onReasoningDelta(it)
+                if (!handle.markCancelled()) callback.onReasoningDelta(it)
             }
             (delta["tool_calls"] as? List<*>)?.forEachIndexed { positionInChunk, raw ->
                 val fragment = raw as? Map<*, *> ?: return@forEachIndexed
@@ -1014,16 +1077,30 @@ class OpenAiCompatClient(
                     totalToolArgumentChars =
                         totalToolArgumentChars - oldLen + newLen
                 }
-                callback.onToolCallDelta(index, id, name, args)
+                if (!handle.markCancelled()) {
+                    callback.onToolCallDelta(index, id, name, args)
+                }
             }
         }
 
-        if (looksLikeJsonBody(source)) {
+        if (looksLikeJsonBody(source) { callback.onActivity() }) {
             // Lane ignored stream:true and returned a bare JSON
             // completion (M11) or NDJSON, one object per line
             // (pass-3 L6): parse each object as a chunk instead of
             // discarding the whole reply as zero SSE events.
-            val body = readCappedBody(source, capExceeded("response body"))
+            // Pass-4 M7: an NDJSON lane flushing one object per
+            // packet must be read to EOF; buffered-only detection
+            // truncated it to the first object. Bare JSON keeps
+            // the early return for held-open lanes.
+            val isNdjson = contentType?.lowercase()?.let {
+                it.contains("ndjson") || it.contains("jsonl")
+            } ?: false
+            val body = readCappedBody(
+                source,
+                capExceeded("response body"),
+                readToEof = isNdjson,
+                onActivity = { callback.onActivity() },
+            )
             val wholeParses = try {
                 MiniJson.parse(body) is Map<*, *>
             } catch (e: IllegalArgumentException) {
@@ -1076,11 +1153,17 @@ class OpenAiCompatClient(
      * JSON completion, not SSE. Peeks byte-by-byte so a slow SSE lane
      * is never held waiting for a fixed-size buffer to fill.
      */
-    private fun looksLikeJsonBody(source: okio.BufferedSource): Boolean {
+    private fun looksLikeJsonBody(
+        source: okio.BufferedSource,
+        onActivity: () -> Unit = {},
+    ): Boolean {
         val peek = source.peek()
         var i = 0L
         while (i < MAX_JSON_LEADING_WS_BYTES) {
             if (!peek.request(i + 1)) return false // EOF: nothing there
+            // Pass-4 L8: bytes arriving are stream activity, or a
+            // slow-dripping bare-JSON lane is idle-killed.
+            onActivity()
             val b = peek.buffer[i]
             // Skip UTF-8 BOM bytes and whitespace.
             if (b == 0xEF.toByte() || b == 0xBB.toByte() || b == 0xBF.toByte() ||
@@ -1106,6 +1189,8 @@ class OpenAiCompatClient(
     private fun readCappedBody(
         source: okio.BufferedSource,
         tooBig: ApiException,
+        readToEof: Boolean = false,
+        onActivity: () -> Unit = {},
     ): String {
         var scanned = 0L
         var depth = 0
@@ -1118,6 +1203,7 @@ class OpenAiCompatClient(
                 // EOF: whatever arrived is the body.
                 return source.readUtf8(source.buffer.size)
             }
+            onActivity() // pass-4 L8: drip = activity
             // Scan only newly arrived bytes. ASCII structural bytes
             // never appear inside UTF-8 multibyte sequences.
             while (scanned < source.buffer.size) {
@@ -1140,7 +1226,11 @@ class OpenAiCompatClient(
                     }
                     '}'.code.toByte(), ']'.code.toByte() -> {
                         depth--
-                        if (started && depth == 0) {
+                        if (started && depth == 0 && readToEof) {
+                            // NDJSON (pass-4 M7): more objects may
+                            // still be in flight; keep scanning.
+                            started = false
+                        } else if (started && depth == 0) {
                             // One complete object. Peek one more
                             // byte without blocking long: if only
                             // whitespace/EOF follows we are done;
@@ -1317,10 +1407,21 @@ class OpenAiCompatClient(
         // Markers are provider-controlled: scrub them like the body
         // and allow-list their shape (pass-3 M6), and keep the whole
         // body within the 500-char cap.
+        // Pass-4 L3: keep markers incrementally (PerDay/PerMinute
+        // signal first) instead of dropping ALL when the joined
+        // form reaches the cap — daily quota then parked per-minute.
         val quotaIds = quotaIds(errMap).map { scrub(it, apiKey) }
+            .sortedByDescending {
+                it.contains("PerDay") || it.contains("PerMinute")
+            }
         if (quotaIds.isEmpty()) return body.take(500)
-        val markers = " [quotaId=" + quotaIds.joinToString(",") + "]"
-        if (markers.length >= 500) return body.take(500)
+        val kept = mutableListOf<String>()
+        for (id in quotaIds) {
+            val candidate = " [quotaId=" + (kept + id).joinToString(",") + "]"
+            if (candidate.length < 500) kept.add(id)
+        }
+        if (kept.isEmpty()) return body.take(500)
+        val markers = " [quotaId=" + kept.joinToString(",") + "]"
         return body.take(500 - markers.length) + markers
     }
 
@@ -1399,7 +1500,21 @@ class OpenAiCompatClient(
 
     private fun scrub(text: String, apiKey: String?): String {
         var out = text
-        if (!apiKey.isNullOrBlank()) out = out.replace(apiKey, "***")
+        if (!apiKey.isNullOrBlank()) {
+            out = out.replace(apiKey, "***")
+            // Pass-4 L3: JSON-escaped / URL-encoded echoes of the
+            // same key must not survive scrubbing.
+            val jsonEscaped = MiniJson.stringify(apiKey)
+                .removeSurrounding("\"", "\"")
+            if (jsonEscaped != apiKey) {
+                out = out.replace(jsonEscaped, "***")
+            }
+            val urlEncoded = URLEncoder.encode(apiKey, "UTF-8")
+            if (urlEncoded != apiKey) {
+                out = out.replace(urlEncoded, "***")
+                out = out.replace(urlEncoded.replace("+", "%20"), "***")
+            }
+        }
         out = out.replace(BEARER_REGEX, "Bearer ***")
         // Generic credential echoes (M14): "x-api-key": "<value>",
         // authorization=<value>, api_key: <value> in JSON/header form,

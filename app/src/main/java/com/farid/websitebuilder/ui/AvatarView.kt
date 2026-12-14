@@ -149,24 +149,31 @@ class AvatarView @JvmOverloads constructor(
         val generation = ++loadGeneration
         AvatarStore.loadCustomBitmapAsync(context) { bitmap ->
             loadInFlight = false
-            if (pendingRefresh) {
+            if (explicitBitmap) return@loadCustomBitmapAsync
+            // Pass-4 L6: keep a landed bitmap that still matches
+            // the store cache (same instance peek returns) even if
+            // detached / generation-bumped by detach — discarding
+            // it forced a redundant decode on reattach. A bitmap
+            // that no longer matches the cache is stale (avatar
+            // changed mid-load) and is not shown.
+            val matchesStore = bitmap != null &&
+                bitmap === AvatarStore.peekCachedBitmap(context)
+            if (matchesStore ||
+                (generation == loadGeneration && isAttachedToWindow)
+            ) {
+                customBitmap = bitmap
+                if (isAttachedToWindow) invalidate()
+            } else if (!isAttachedToWindow) {
+                // Refresh owed on reattach, not a decode now for a
+                // view nobody sees.
+                pendingRefresh = true
+            }
+            // Consume a queued refresh only while attached; the
+            // peek-cache check in refresh() makes it decode-free
+            // when the landed bitmap is already current.
+            if (pendingRefresh && isAttachedToWindow) {
                 pendingRefresh = false
                 refresh()
-                return@loadCustomBitmapAsync
-            }
-            // Ignore stale loads (reset / newer refresh / detached
-            // view), but remember a refresh is owed: a load landing
-            // while detached must not strand a stale bitmap that
-            // onAttachedToWindow then sees as "already loaded".
-            if (generation == loadGeneration && isAttachedToWindow) {
-                customBitmap = bitmap
-                invalidate()
-            } else if (!explicitBitmap) {
-                pendingRefresh = true
-                if (isAttachedToWindow) {
-                    pendingRefresh = false
-                    refresh()
-                }
             }
         }
     }

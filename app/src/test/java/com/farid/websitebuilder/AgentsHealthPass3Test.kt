@@ -114,17 +114,24 @@ class AgentsHealthPass3Test {
 
     @Test
     fun retryBudgetCheckReadsActualSpend() {
-        // Ledger at budget with own reservation inside it: a first
-        // attempt that spent within its reservation may retry...
+        // M-6: the retry is projected at a FULL fresh reservation on
+        // top of actuals. Ledger 300k (own 160k reservation inside),
+        // actual 50k: 300-160+50+160 = 350k fits.
         assertFalse(
+            retryExceedsBudget(
+                ledger = 300_000L, reservation = 160_000L,
+                actualSpent = 50_000L, budget = 400_000L,
+            ),
+        )
+        // Ledger at budget: even a small actual spend refuses,
+        // because the retry can spend another whole reservation
+        // (the old unspent-remainder projection admitted this).
+        assertTrue(
             retryExceedsBudget(
                 ledger = 400_000L, reservation = 160_000L,
                 actualSpent = 50_000L, budget = 400_000L,
             ),
         )
-        // ...but actual spend beyond the reservation that pushes the
-        // batch over budget refuses the retry (the old ledger-only
-        // check could never fire here).
         assertTrue(
             retryExceedsBudget(
                 ledger = 400_000L, reservation = 160_000L,
@@ -288,6 +295,7 @@ class AgentsHealthPass3Test {
             parentFile?.mkdirs()
             writeText("x")
             setLastModified(mtime)
+            parentFile?.setLastModified(mtime)
         }
         dir.setLastModified(mtime)
         return dir
@@ -379,7 +387,23 @@ class AgentsHealthPass3Test {
         )
         // Bare "daily" is not a daily marker; strong markers are.
         assertFalse(HealthClassifier.isDailyQuota(429, null, "daily limit is 100; retry soon"))
-        assertTrue(HealthClassifier.isDailyQuota(429, null, "quota exceeded for metric x"))
+        // H-1: Gemini uses this phrase for per-minute quotas too.
+        assertFalse(HealthClassifier.isDailyQuota(429, null, "quota exceeded for metric x"))
+        assertFalse(
+            HealthClassifier.isDailyQuota(
+                429, null,
+                "Quota exceeded for metric: generativelanguage.googleapis.com/" +
+                    "generate_requests, limit: 15, quotaId: " +
+                    "GenerateRequestsPerMinutePerProjectPerModel-FreeTier",
+            ),
+        )
+        assertTrue(
+            HealthClassifier.isDailyQuota(
+                429, null,
+                "Quota exceeded for metric: x, quotaId: " +
+                    "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+            ),
+        )
         // Concrete Retry-After decides alone, both ways.
         assertFalse(HealthClassifier.isDailyQuota(429, 60L, "requests per day exceeded"))
         assertTrue(HealthClassifier.isDailyQuota(429, 7_200L, "slow down"))
@@ -426,7 +450,7 @@ class AgentsHealthPass3Test {
     )
 
     @Test
-    fun forceOrderingProbesDeadAndDisabledFirst() {
+    fun forceOrderingInterleavesBands() {
         val previous = HealthSnapshot(
             entries = listOf(
                 HealthEntry(
@@ -442,8 +466,10 @@ class AgentsHealthPass3Test {
             masked("disabled", disabled = true),
             masked("dead", disabled = true),
         )
+        // L-1: round-robin dead -> enabled -> disabled, so the dead
+        // band cannot starve enabled keys before the deadline.
         assertEquals(
-            listOf("dead", "disabled", "enabled"),
+            listOf("dead", "enabled", "disabled"),
             orderHealthKeys(keys, previous, force = true).map { it.id },
         )
         assertEquals(

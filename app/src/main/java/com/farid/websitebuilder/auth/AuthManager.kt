@@ -21,8 +21,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -108,7 +112,15 @@ class AuthManager(context: Context) {
             return FirebaseApp.getApps(appContext).isNotEmpty()
         }
 
-    private val _state = MutableStateFlow<AuthState>(initialState())
+    // Never SignedIn over an unscoped pool (audit M2): the listener
+    // fires immediately, scopes on IO, then publishes SignedIn.
+    private val _state = MutableStateFlow<AuthState>(
+        if (isConfigured) {
+            AuthState.SignedOut
+        } else {
+            AuthState.NotConfigured(NOT_CONFIGURED_REASON)
+        },
+    )
 
     /** Observable sign-in state; starts at the persisted Firebase session. */
     val state: StateFlow<AuthState> = _state.asStateFlow()
@@ -127,10 +139,24 @@ class AuthManager(context: Context) {
     private val _scopeNoticeBn = MutableStateFlow<String?>(null)
     val scopeNoticeBn: StateFlow<String?> = _scopeNoticeBn.asStateFlow()
 
+    /**
+     * One-shot scope notices (audit H1/M2): emitted exactly once per
+     * scoping that produced a notice, never replayed to a panel
+     * opened later. [scopeNoticeBn] remains for callers that read
+     * the latest value after sign-in; a later idempotent scope no
+     * longer overwrites it with null (see publishScopeNotice).
+     */
+    private val _scopeNoticeEvents = MutableSharedFlow<String>(
+        replay = 0,
+        extraBufferCapacity = 4,
+    )
+    val scopeNoticeEvents: SharedFlow<String> =
+        _scopeNoticeEvents.asSharedFlow()
+
     // Scoping decrypts every key row + commits: never on the main
     // thread (audit M6). Generation guard drops stale completions.
-    private val scopeExecutor =
-        CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeJob = SupervisorJob()
+    private val scopeExecutor = CoroutineScope(scopeJob + Dispatchers.IO)
     private val scopeGeneration = AtomicInteger(0)
 
     init {
@@ -176,6 +202,10 @@ class AuthManager(context: Context) {
                 // (audit M2). Pairing presentation is already gated
                 // on a signed-in uid in SiteClient.
                 scopeExecutor.launch {
+                    // Only if still signed out when this runs: a late
+                    // cleanup must not clear a newer account's pairing
+                    // or pending scope-block (audits H1/M1).
+                    if (currentUser() != null) return@launch
                     runCatching {
                         val site = SiteClient(appContext)
                         if (site.pairingOwnerUid() != null) site.clearPairing()
@@ -265,16 +295,21 @@ class AuthManager(context: Context) {
             // Await scoping off-main and surface failure (M1/M6):
             // Firebase sign-in stands, but the caller is told keys
             // could not be scoped (key use stays blocked meanwhile).
-            val scope = withContext(Dispatchers.IO) { scopeAccountNow(user.uid) }
-            _state.value = AuthState.SignedIn(user.toAuthUser())
-            if (!scope.isBound) {
+            withContext(Dispatchers.IO) { scopeAccountNow(user.uid) }
+            if (currentUser()?.uid != user.uid) {
                 return Result.failure(
                     IllegalStateException(
-                        scope.noticeBn()
-                            ?: "কীগুলো এই অ্যাকাউন্টের সঙ্গে যুক্ত করা যায়নি।",
+                        "The signed-in account changed during sign-in.",
                     ),
                 )
             }
+            _state.value = AuthState.SignedIn(user.toAuthUser())
+            // Audit L2: Firebase sign-in STANDS even when key scoping
+            // failed (key use stays blocked, notice published).
+            // Returning failure told the user "sign-in failed" while
+            // signed in and blocked site pairing entirely.
+            // scopeAccountNow already published the notice (key or
+            // pairing) through publishScopeNotice.
             Result.success(user.toAuthUser())
         } catch (e: CancellationException) {
             throw e
@@ -310,39 +345,84 @@ class AuthManager(context: Context) {
      * [scopeNoticeBn]; a failed key scope blocks key use in-process
      * (KeyStore) until a scope succeeds. Blocking IO: call off-main.
      */
-    fun scopeAccountNow(uid: String): AccountScopeResult {
-        val current = currentUser()?.uid
-        if (current == null || current != uid) {
-            val failed =
-                AccountScopeResult(AccountScopeResult.Outcome.FAILED)
-            _scopeNoticeBn.value = failed.noticeBn()
-            return failed
-        }
-        val pairing = runCatching {
-            SiteClient(appContext).clearPairingIfOwnerMismatch(uid)
-        }.getOrNull()
-        val store = KeyStore(appContext)
-        val result = runCatching { store.scopeToAccount(uid) }
-            .getOrElse {
-                AccountScopeResult(AccountScopeResult.Outcome.FAILED)
+    fun scopeAccountNow(uid: String): AccountScopeResult =
+        // Audit H1: ONE process-wide lock across every AuthManager
+        // instance (listener, explicit await, refreshState, panels).
+        // Scoping never runs concurrently, and work whose uid is no
+        // longer current is dropped before it can clear a newer
+        // account's pending block or overwrite its notice.
+        synchronized(scopeLock) {
+            val current = currentUser()?.uid
+            if (current == null || current != uid) {
+                // Stale scope: publish nothing, touch nothing. The
+                // newer account's pending block stays in force.
+                return AccountScopeResult(AccountScopeResult.Outcome.FAILED)
             }
-        if (result.isBound && result.quarantined > 0) {
-            // Prune only true orphans; quarantined state survives.
-            runCatching { KeyPool(appContext, store).prune() }
+            // Audit M1: a pairing THROW is FAILED, never silently
+            // BOUND. Contract: pairing failure blocks pairing
+            // presentation (SiteClient) but not key use; key-scope
+            // failure blocks key use (KeyStore).
+            val pairing = runCatching {
+                SiteClient(appContext).clearPairingIfOwnerMismatch(uid)
+            }.getOrElse { PairingScopeResult.FAILED }
+            val store = KeyStore(appContext)
+            val result = runCatching { store.scopeToAccount(uid) }
+                .getOrElse {
+                    AccountScopeResult(AccountScopeResult.Outcome.FAILED)
+                }
+            if (result.isBound && result.quarantined > 0) {
+                // Prune only true orphans; quarantined state survives.
+                runCatching { KeyPool(appContext, store).prune() }
+            }
+            val site = SiteClient(appContext)
+            val pairingNote = when {
+                pairing == PairingScopeResult.FAILED ->
+                    "সাইটের সংযোগ এই অ্যাকাউন্টের সঙ্গে যুক্ত করা যায়নি।"
+                site.pairingStorageIsMemoryOnly ->
+                    "সাইটের সংযোগ শুধু এখনকার জন্য রাখা যাচ্ছে — " +
+                        "অ্যাপ বন্ধ হলে আবার সাইন ইন করতে হবে।"
+                site.pairingStorageWasReset ->
+                    "সাইটের সংরক্ষিত সংযোগ পড়া যায়নি, আবার সাইন ইন করুন।"
+                else -> null
+            }
+            val notice = listOfNotNull(result.noticeBn(), pairingNote)
+                .joinToString(" ").ifBlank { null }
+            publishScopeNotice(uid, notice)
+            if (pairing == PairingScopeResult.FAILED) {
+                AccountScopeResult(AccountScopeResult.Outcome.FAILED)
+            } else {
+                result
+            }
         }
-        val pairingNote = when {
-            pairing == PairingScopeResult.FAILED ->
-                "সাইটের সংযোগ এই অ্যাকাউন্টের সঙ্গে যুক্ত করা যায়নি।"
-            SiteClient(appContext).pairingStorageWasReset ->
-                "সাইটের সংরক্ষিত সংযোগ পড়া যায়নি, আবার সাইন ইন করুন।"
-            else -> null
-        }
-        _scopeNoticeBn.value = listOfNotNull(result.noticeBn(), pairingNote)
-            .joinToString(" ").ifBlank { null }
-        return if (pairing == PairingScopeResult.FAILED) {
-            AccountScopeResult(AccountScopeResult.Outcome.FAILED)
-        } else {
-            result
+
+    /**
+     * Publish a scope notice without the H1 race: a later idempotent
+     * scope for the same account (counts 0, notice null) must not
+     * erase the quarantine/restore notice the first scope produced
+     * before MainActivity reads it after the site sign-in call.
+     * Recent notices are preserved in the StateFlow; the one-shot
+     * event fires only for a genuinely new notice.
+     */
+    private fun publishScopeNotice(uid: String, notice: String?) {
+        synchronized(noticeLock) {
+            val now = System.currentTimeMillis()
+            if (notice.isNullOrBlank()) {
+                val last = lastScopeNotice
+                if (last != null && last.uid == uid &&
+                    now - last.atMs < NOTICE_PRESERVE_MS
+                ) {
+                    _scopeNoticeBn.value = last.text
+                } else {
+                    _scopeNoticeBn.value = null
+                }
+                return
+            }
+            val last = lastScopeNotice
+            val isRepeat = last != null && last.uid == uid &&
+                last.text == notice && now - last.atMs < NOTICE_PRESERVE_MS
+            lastScopeNotice = ScopeNotice(uid, notice, now)
+            _scopeNoticeBn.value = notice
+            if (!isRepeat) _scopeNoticeEvents.tryEmit(notice)
         }
     }
 
@@ -356,27 +436,42 @@ class AuthManager(context: Context) {
     suspend fun signInToSite(
         siteClient: SiteClient = SiteClient(appContext),
     ): SiteIdentity? {
-        val uid = currentUser()?.uid
+        // Capture and re-validate the uid around the token fetch
+        // (audit M3): an account switch in between must not pair
+        // account B's token under account A's expected uid.
+        val uid = currentUser()?.uid ?: return null
         val token = idToken() ?: return null
+        if (currentUser()?.uid != uid) return null
         return try {
             siteClient.signIn(token, expectedUid = uid)
         } catch (e: SiteException) {
             if (e.statusCode != 401) throw e
             val fresh = idToken(forceRefresh = true) ?: throw e
-            if (fresh == token) throw e
+            if (fresh == token || currentUser()?.uid != uid) throw e
             siteClient.signIn(fresh, expectedUid = uid)
         }
     }
 
-    /** Remove the Firebase auth-state listener (audit L3). */
-    fun close() = synchronized(this) {
-        authListener?.let { listener ->
-            runCatching {
-                FirebaseAuth.getInstance().removeAuthStateListener(listener)
+    /**
+     * Remove the Firebase auth-state listener and stop queued
+     * scoping (audits L1/M2): generation bump + executor cancel, so
+     * nothing publishes state/notice after close.
+     */
+    fun close() {
+        scopeGeneration.incrementAndGet()
+        scopeExecutor.cancel()
+        synchronized(this) {
+            authListener?.let { listener ->
+                runCatching {
+                    FirebaseAuth.getInstance()
+                        .removeAuthStateListener(listener)
+                }
             }
+            authListener = null
         }
-        authListener = null
-        Unit
+        synchronized(companionLock) {
+            if (sharedInstance === this) sharedInstance = null
+        }
     }
 
     /**
@@ -391,8 +486,14 @@ class AuthManager(context: Context) {
         // Push device doc out FIRST, while Firestore rules still
         // see the user (bg BG-02): every sign-out path is safe,
         // not only the MainActivity caller.
-        runCatching { PushTokenRegistrar.unregisterForSignOut(appContext) }
         val signingOutUid = currentUser()?.uid
+        // Awaited with timeout while still signed in (audit H4):
+        // fire-and-forget lost the delete when auth flipped first.
+        // Failure keeps a pending-delete record the registrar
+        // retries at that account's next sign-in.
+        runCatching {
+            PushTokenRegistrar.unregisterForSignOutAwait(appContext)
+        }
         try {
             // Pairing first, committed: even if the rest is
             // interrupted, the next account cannot present it.
@@ -400,7 +501,7 @@ class AuthManager(context: Context) {
             // next account), not the previous account's (H2).
             withContext(Dispatchers.IO) {
                 runCatching { SiteClient(appContext).clearPairing() }
-                runCatching { KeyStore(appContext).noteSignedOut() }
+                runCatching { KeyStore(appContext).noteSignedOut(signingOutUid) }
             }
             if (isConfigured) {
                 ensureAuthListener()
@@ -445,6 +546,22 @@ class AuthManager(context: Context) {
         val user = currentUser()
         if (user == null) {
             _state.value = initialState()
+            if (isConfigured) {
+                // Mirror the listener's signed-out cleanup (audit
+                // L1): a missed listener must not leave an owned
+                // pairing / session stamp / scope-block stale.
+                scopeGeneration.incrementAndGet()
+                scopeExecutor.launch {
+                    if (currentUser() != null) return@launch
+                    runCatching {
+                        val site = SiteClient(appContext)
+                        if (site.pairingOwnerUid() != null) {
+                            site.clearPairing()
+                        }
+                        KeyStore(appContext).noteSignedOut()
+                    }
+                }
+            }
             return
         }
         markKeyScopePending(user.uid)
@@ -477,6 +594,38 @@ class AuthManager(context: Context) {
     )
 
     companion object {
+        /** Process-wide scoping serialization (audit H1). */
+        private val scopeLock = Any()
+        private val noticeLock = Any()
+        private val companionLock = Any()
+
+        private data class ScopeNotice(
+            val uid: String,
+            val text: String,
+            val atMs: Long,
+        )
+
+        @Volatile
+        private var lastScopeNotice: ScopeNotice? = null
+
+        /** How long an idempotent re-scope preserves a notice (H1). */
+        private const val NOTICE_PRESERVE_MS = 5 * 60_000L
+
+        @Volatile
+        private var sharedInstance: AuthManager? = null
+
+        /**
+         * The one process-wide AuthManager (audit M2): panels must
+         * use this instead of constructing (and leaking) their own
+         * listener + executor per open. WIRING: ui/WorkingPanel.auth
+         * should delegate here so the whole app shares one instance.
+         */
+        fun shared(context: Context): AuthManager =
+            sharedInstance ?: synchronized(companionLock) {
+                sharedInstance ?: AuthManager(context.applicationContext)
+                    .also { sharedInstance = it }
+            }
+
         const val NOT_CONFIGURED_REASON: String =
             "Google sign-in is not set up in this build (google-services.json missing). " +
                 "The app still works with on-device keys and free models."

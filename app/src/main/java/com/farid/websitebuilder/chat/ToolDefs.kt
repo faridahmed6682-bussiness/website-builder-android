@@ -1,5 +1,6 @@
 package com.farid.websitebuilder.chat
 
+import com.farid.websitebuilder.connectors.isExecutableConfigPath
 import com.farid.websitebuilder.core.AgentMode
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.core.JsonValue
@@ -12,8 +13,11 @@ import com.farid.websitebuilder.net.ToolDef
  * [Json] so a typo can never produce malformed JSON on the wire. The
  * executor is [AgentEngine]; file tools run against [ProjectFiles]
  * (app sandbox), `browse_*` / `delegate_slices` / `ask_question` /
- * `web_search` are delegated to handlers the wiring layer injects, so
- * this file depends on nothing but core + net.
+ * `web_search` are delegated to handlers the wiring layer injects.
+ * The one connector dependency is the pure fence predicate
+ * [isExecutableConfigPath] (pass-4 H1/M8): local sensitive-path
+ * gating and the GitHub fence must agree on what executable config
+ * is, or an approved write is refused after the card.
  *
  * Names are canonical. Only `search_files` is advertised for search;
  * the old `grep` alias is not advertised or dispatchable here (L1).
@@ -229,18 +233,35 @@ object ToolDefs {
         ) {
             return true
         }
-        if (segments.size >= 2 && segments[0] == ".github" &&
-            segments[1] == "workflows"
-        ) {
-            return true
-        }
         if (segments.any { it == ".git" }) return true
-        if (segments.size >= 2 && segments[0] == ".github" &&
+        // .github workflows/actions at any depth, plus any other
+        // YAML directly under a .github folder (dependabot etc.).
+        for (i in 0 until segments.size - 1) {
+            if (segments[i] == ".github" &&
+                (segments[i + 1] == "workflows" ||
+                    segments[i + 1] == "actions")
+            ) {
+                return true
+            }
+        }
+        if (segments.size >= 2 && segments[segments.size - 2] == ".github" &&
             (base.endsWith(".yml") || base.endsWith(".yaml"))
         ) {
             return true
         }
-        return false
+        if (base in setOf(
+                ".envrc", ".pre-commit-config.yaml",
+                ".pre-commit-config.yml",
+            )
+        ) {
+            return true
+        }
+        // Shared with the GitHub fence (pass-4 H1/M8): .gitlab-ci.yml,
+        // Jenkinsfile, setup.py, pyproject.toml, .gitmodules,
+        // gradle-wrapper.properties, action.yml anywhere, .husky/,
+        // .circleci/, .devcontainer/, .vscode/tasks.json,
+        // Dockerfile.dev, Makefile.am, ... — one predicate, no drift.
+        return isExecutableConfigPath(normalized)
     }
 
     /** Length of a URL's query string (0 when none). */
@@ -249,6 +270,45 @@ object ToolDefs {
         if (q < 0) return 0
         val end = url.indexOf('#', q).takeIf { it >= 0 } ?: url.length
         return (end - q - 1).coerceAtLeast(0)
+    }
+
+    /**
+     * Length of everything in [url] after scheme+host: path, query,
+     * fragment (pass-4 H2). Stolen text hides in the PATH at least
+     * as easily as in the query, so the exfiltration gate measures
+     * the whole tail, not the query alone.
+     */
+    fun urlTailLength(url: String): Int {
+        val afterScheme = url.substringAfter("://", url)
+        val hostEnd = afterScheme.indexOfFirst { it == '/' || it == '?' || it == '#' }
+        return if (hostEnd < 0) 0 else afterScheme.length - hostEnd
+    }
+
+    /** Length of the URL's host part (subdomain-label exfiltration). */
+    fun urlHostLength(url: String): Int {
+        val afterScheme = url.substringAfter("://", url)
+            .substringAfter('@')
+        val hostEnd = afterScheme.indexOfFirst {
+            it == '/' || it == '?' || it == '#' || it == ':'
+        }
+        return if (hostEnd < 0) afterScheme.length else hostEnd
+    }
+
+    /**
+     * Whether an outbound call looks like a data-exfiltration
+     * channel after private data was read (pass-4 H2): a long URL
+     * tail (path/query/fragment), an unusually long host (data in
+     * subdomain labels), or a long search query. Short, ordinary
+     * fetches/searches stay ungated.
+     */
+    fun isExfilRisk(name: String, args: JsonValue.Obj): Boolean = when (name) {
+        WEB_FETCH, BROWSE_NAVIGATE -> {
+            val url = args.optString("url")
+            urlTailLength(url) > 40 || urlHostLength(url) > 48 ||
+                url.length > 160
+        }
+        WEB_SEARCH -> args.optString("query").length > 80
+        else -> false
     }
 
     /**
@@ -265,19 +325,32 @@ object ToolDefs {
         name: String,
         args: JsonValue.Obj,
         writeTargetExists: Boolean = false,
-    ): Boolean = when (name) {
-        DELETE_FILE -> true
-        WRITE_FILE -> writeTargetExists ||
-            isSensitivePath(args.optString("path"))
-        EDIT_FILE -> true
-        BROWSE_CLICK, BROWSE_TYPE, BROWSE_NAVIGATE,
-        BROWSE_BACK, BROWSE_RELOAD -> true
-        WEB_FETCH -> urlQueryLength(args.optString("url")) > 64
-        WEB_SEARCH -> args.optString("query").length > 200
-        in GITHUB_WRITE_TOOLS -> true
-        DELEGATE_SLICES -> (args["slices"]?.asArray()?.items ?: emptyList())
-            .any { it.asObject()?.optString("role") == "coder" }
-        else -> false
+        privateDataRead: Boolean = false,
+    ): Boolean {
+        // After a private-data read, outbound calls carrying a
+        // long URL tail / host / search query gate as possible
+        // exfiltration even when their plain policy would not
+        // (pass-4 H2).
+        if (privateDataRead && isExfilRisk(name, args)) return true
+        return when (name) {
+            DELETE_FILE -> true
+            WRITE_FILE -> writeTargetExists ||
+                isSensitivePath(args.optString("path"))
+            EDIT_FILE -> true
+            BROWSE_CLICK, BROWSE_TYPE, BROWSE_NAVIGATE,
+            BROWSE_BACK, BROWSE_RELOAD -> true
+            // Path-carried data gates too, not just a long query
+            // (pass-4 H2): a >160-char tail or >512-char URL is
+            // not an ordinary page fetch.
+            WEB_FETCH -> urlQueryLength(args.optString("url")) > 64 ||
+                urlTailLength(args.optString("url")) > 160 ||
+                args.optString("url").length > 512
+            WEB_SEARCH -> args.optString("query").length > 200
+            in GITHUB_WRITE_TOOLS -> true
+            DELEGATE_SLICES -> (args["slices"]?.asArray()?.items ?: emptyList())
+                .any { it.asObject()?.optString("role") == "coder" }
+            else -> false
+        }
     }
 
     /** Top-level argument keys each tool accepts (schemas say so too). */
@@ -339,7 +412,12 @@ object ToolDefs {
         addAll(fileTools())
         if (includeBrowser) addAll(browserTools())
         if (includeGitHub) addAll(githubTools())
-        addAll(googleTools.filter { it.name in GOOGLE_TOOLS })
+        // Dedupe here too (pass-4 M10): direct callers of all()
+        // must not advertise a Google tool twice.
+        addAll(
+            googleTools.filter { it.name in GOOGLE_TOOLS }
+                .distinctBy { it.name },
+        )
         if (includeDelegate) add(delegateSlices())
         if (includeAskQuestion) add(askQuestion())
         if (includeWebSearch) {
@@ -515,7 +593,7 @@ object ToolDefs {
                 "owner" to str("Repo owner login.", 100),
                 "repo" to str("Repo name.", 100),
                 "path" to str("Repo-relative file path.", 512),
-                "content" to str("Complete new file content.", 2_000_000),
+                "content" to str("Complete new file content.", 512_000),
                 "message" to str("Commit message.", 1_000),
                 "branch" to str("Branch to commit to. Default: default branch.", 255),
             ),
@@ -554,7 +632,7 @@ object ToolDefs {
                         "type" to "object",
                         "properties" to mapOf(
                             "path" to str("Repo-relative file path.", 512),
-                            "content" to str("Complete new file content.", 2_000_000),
+                            "content" to str("Complete new file content.", 512_000),
                         ),
                         "required" to listOf("path", "content"),
                         "additionalProperties" to false,
@@ -582,7 +660,7 @@ object ToolDefs {
                 "owner" to str("Repo owner login.", 100),
                 "repo" to str("Repo name.", 100),
                 "title" to str("Issue title.", 256),
-                "body" to str("Issue body (Markdown).", 100_000),
+                "body" to str("Issue body (Markdown).", 65_536),
                 "labels" to mapOf(
                     "type" to "array",
                     "description" to "Existing label names to apply.",
@@ -599,7 +677,7 @@ object ToolDefs {
                 "owner" to str("Repo owner login.", 100),
                 "repo" to str("Repo name.", 100),
                 "issue_number" to int("Issue or PR number.", 1, 10_000_000),
-                "body" to str("Comment body (Markdown).", 100_000),
+                "body" to str("Comment body (Markdown).", 65_536),
             ),
             required = listOf("owner", "repo", "issue_number", "body"),
         ),
@@ -624,7 +702,7 @@ object ToolDefs {
                 "title" to str("PR title.", 256),
                 "head" to str("Branch with the changes.", 255),
                 "base" to str("Branch to merge into. Default: default branch.", 255),
-                "body" to str("PR body (Markdown).", 100_000),
+                "body" to str("PR body (Markdown).", 65_536),
             ),
             required = listOf("owner", "repo", "title", "head"),
         ),

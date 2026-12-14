@@ -513,4 +513,95 @@ class ChatWorkspaceTest {
         assertTrue(notes.size <= ChatWorkspaceStore.MAX_MEMORY_NOTES)
         assertTrue(notes.any { it.text == "pinned keeper" && it.pinned })
     }
+
+    @Test
+    fun `crafted safe id cannot share hashed workspace and stampOwner refuses absent`() {
+        val store = store()
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("a/b".toByteArray(Charsets.UTF_8))
+            .take(8).joinToString("") { "%02x".format(it) }
+        val crafted = "a_b-$digest"
+        assertTrue(
+            ChatWorkspaceStore.stemFor("a/b") !=
+                ChatWorkspaceStore.stemFor(crafted),
+        )
+        assertTrue(ChatWorkspaceStore.stemFor("a/b").startsWith("h~"))
+        val unsafe = store.ensureWorkspace("a/b")
+        unsafe.files.write("index.html", "unsafe")
+        val safe = store.ensureWorkspace(crafted)
+        assertFalse(safe.files.exists("index.html"))
+        safe.files.write("index.html", "crafted")
+        assertEquals(
+            "unsafe",
+            store.ensureWorkspace("a/b").files.read("index.html")
+                .substringAfter("\n").trim().removePrefix("1\t"),
+        )
+        // Pass 4 H8: stamping a never-existent id creates nothing.
+        store.stampOwner("never-existed", "hash-a")
+        assertFalse(store.workspaceExists("never-existed"))
+        // Project marker is hidden from file tools.
+        assertFalse(
+            unsafe.files.list().any {
+                it.path == ChatWorkspaceStore.PROJECT_MARKER_FILE
+            },
+        )
+    }
+
+    @Test
+    fun `corrupt deleted file keeps failing and revive clears tombstone last`() {
+        val projects = File(tmp.root, "projects-c2")
+        val metas = File(tmp.root, "metas-c2")
+        metas.mkdirs()
+        File(metas, "deleted-workspaces.json").writeText("{torn")
+        val store = ChatWorkspaceStore(projects, metas)
+        repeat(2) {
+            try {
+                store.deletedAtMs("chat-x")
+                org.junit.Assert.fail("must keep throwing")
+            } catch (expected: java.io.IOException) {
+            }
+        }
+        File(metas, "deleted-workspaces.json")
+            .writeText("""{"chat-x":"123"}""")
+        try {
+            store.deletedAtMs("chat-x")
+            org.junit.Assert.fail("semantic corruption must throw")
+        } catch (expected: java.io.IOException) {
+        }
+    }
+
+    @Test
+    fun `restoreUiState stamp zero never overwrites local draft and future snapshot clamps`() {
+        val store = store()
+        store.ensureWorkspace("chat-draft")
+        store.patchUiState("chat-draft", draft = "real draft")
+        store.restoreUiState(
+            "chat-draft",
+            com.farid.websitebuilder.chat.ChatUiState(
+                draft = "stale", updatedAtMs = 0L,
+            ),
+        )
+        assertEquals("real draft", store.uiState("chat-draft").draft)
+        val future = System.currentTimeMillis() + 365L * 24 * 60 * 60 * 1000
+        val snap = ChatWorkspaceSnapshot.fromMap(
+            mapOf(
+                "sessionId" to "chat-draft",
+                "updatedAtMs" to future,
+                "ui" to mapOf(
+                    "draft" to "x", "updatedAtMs" to future,
+                ),
+                "memoryNotes" to listOf(
+                    mapOf(
+                        "id" to "n1", "text" to "t",
+                        "createdAtMs" to future, "updatedAtMs" to future,
+                    ),
+                ),
+            ),
+        )!!
+        val cap = System.currentTimeMillis() + 11L * 60 * 1000
+        assertTrue(snap.updatedAtMs <= cap)
+        assertTrue(snap.ui.updatedAtMs <= cap)
+        assertTrue(snap.memoryNotes[0].updatedAtMs <= cap)
+    }
+
 }

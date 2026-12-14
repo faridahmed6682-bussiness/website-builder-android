@@ -4,6 +4,7 @@ import android.content.Context
 import com.farid.websitebuilder.chat.GitHubToolHandler
 import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.core.JsonValue
+import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
@@ -21,10 +22,11 @@ import kotlinx.coroutines.delay
  * The token itself is read by the clients at call time and never
  * appears in results, errors or logs.
  *
- * Confirmation flags (pass-2 audit H1/H2, pass-3 H1): writes to a
- * repo's default branch, code-execution config writes, and
- * issue/comment/PR creation on repos not owned by the connected login
- * are refused unless the tool args carry the matching flag
+ * Confirmation flags (pass-2 audit H1/H2, pass-3 H1, pass-4 M2):
+ * writes to a repo's default branch, code-execution config writes,
+ * and EVERY mutation on a repo not owned by the connected login
+ * (write/push/create-branch/issue/comment/PR) are refused unless
+ * the tool args carry the matching flag
  * ([GitHubConfirmationFlags.DEFAULT_BRANCH] /
  * [GitHubConfirmationFlags.EXECUTABLE_CONFIG] /
  * [GitHubConfirmationFlags.NON_OWNED_REPO]) = true. The three flags
@@ -50,10 +52,12 @@ import kotlinx.coroutines.delay
  *    confirmation, however the flags are injected.
  *  - No confirmer / background / timeout / dismissal = deny.
  *
- * [isAvailable] gates advertising: the engine only offers github_* tools
- * while GitHub is connected and unexpired (or expired-but-refreshable,
- * in which case [execute] refreshes first), and [execute] re-checks at
- * call time so a disconnect mid-turn cannot be raced.
+ * [isAvailable] gates advertising: the engine only offers github_*
+ * tools while GitHub is connected, VERIFIED (pass-4 M7 — an
+ * unverified credential is never tool-usable) and unexpired (or
+ * expired-but-refreshable, in which case [execute] refreshes first),
+ * and [execute] re-checks at call time so a disconnect mid-turn
+ * cannot be raced.
  */
 class GitHubToolExecutor(
     private val store: ConnectorStore,
@@ -70,7 +74,10 @@ class GitHubToolExecutor(
     override val isAvailable: Boolean
         get() = runCatching {
             val status = store.status(Connectors.GITHUB.id)
-            status.connected && (!status.expired || status.expiredButRefreshable)
+            // Pass-4 M7: unverified = not advertised, matching the
+            // ConnectorStore contract other connectors rely on.
+            status.connected && status.verified &&
+                (!status.expired || status.expiredButRefreshable)
         }.getOrDefault(false)
 
     // Dedupe/pacing/login state is process-wide (see companion +
@@ -80,16 +87,29 @@ class GitHubToolExecutor(
 
     override suspend fun execute(toolName: String, args: JsonValue.Obj): String {
         if (!isAvailable) {
+            val current = store.status(Connectors.GITHUB.id)
             throw IllegalStateException(
-                "GitHub is not connected. Tell the user to connect it from " +
-                    "the menu → Connectors → GitHub (one-click sign-in). " +
-                    "Never ask the user for a token in chat.",
+                if (current.connected && !current.verified) {
+                    "GitHub is connected but not verified, so its " +
+                        "tools are disabled. Tell the user to re-verify " +
+                        "or reconnect it from the menu → Connectors → " +
+                        "GitHub. Never ask the user for a token in chat."
+                } else {
+                    "GitHub is not connected. Tell the user to connect " +
+                        "it from the menu → Connectors → GitHub " +
+                        "(one-click sign-in). Never ask the user for a " +
+                        "token in chat."
+                },
             )
         }
-        // Expired-but-refreshable: mint a fresh token before dispatch
-        // instead of dead-ending (M3).
+        // Expired-but-refreshable (or expiring within the safety
+        // buffer, pass-4 L3): mint a fresh token before dispatch
+        // instead of dead-ending or dying mid-push.
         val status = store.status(Connectors.GITHUB.id)
-        if (status.expiredButRefreshable) {
+        val expiringSoon = status.hasRefreshToken &&
+            status.expiresAtEpochMs in
+            1..(System.currentTimeMillis() + EXPIRY_BUFFER_MS)
+        if (status.expiredButRefreshable || (expiringSoon && oauth != null)) {
             val refresher = oauth ?: throw IllegalStateException(
                 "GitHub connection expired. Tell the user to reconnect " +
                     "it from the menu → Connectors → GitHub.",
@@ -120,16 +140,13 @@ class GitHubToolExecutor(
             )
         }
 
-        if (toolName in MUTATING_TOOLS) paceMutations()
-
-        // Dedupe key includes the connected account: the same create
-        // under a different login is a different create (pass-3 M7).
+        // Dedupe key (pass-4 M8): SHA-256 of the canonical full
+        // args (keys, numbers, booleans included — string values
+        // alone collided) plus a credential identity that is never
+        // a shared "unknown-account". Only the hash is retained,
+        // never issue/PR bodies.
         val dedupeKey = if (toolName in DEDUPED_TOOLS) {
-            val account = store.status(Connectors.GITHUB.id).accountLabel
-                ?: "unknown-account"
-            account + "|" + toolName + "|" +
-                collectStrings(args)
-                    .joinToString("|") { "${it.length}:${it}" }
+            gitHubDedupeKey(credentialIdentity(), toolName, args)
         } else {
             null
         }
@@ -139,16 +156,28 @@ class GitHubToolExecutor(
                 System.currentTimeMillis(),
             )) {
                 is GitHubCreateDedupe.Claim.Cached -> return claim.text
-                GitHubCreateDedupe.Claim.InFlight -> return
+                GitHubCreateDedupe.Claim.InFlight -> return (
                     "[identical create is already in progress; " +
                         "not repeated. Check the result of the first " +
                         "call before retrying.]"
+                    )
                 GitHubCreateDedupe.Claim.Started -> Unit
             }
         }
 
+        // Pacing AFTER dedupe/validation (pass-4 L5): a cached or
+        // invalid mutation must not consume a slot and delay real
+        // ones, and the reserved wait is capped.
+        if (toolName in MUTATING_TOOLS && !paceMutations()) {
+            dedupeKey?.let { GitHubCreateDedupe.abandon(it) }
+            throw IllegalStateException(
+                "Too many GitHub mutations in parallel. Wait a few " +
+                    "seconds and retry; do not run them all at once.",
+            )
+        }
+
         val result = try {
-            dispatch(toolName, args)
+            dispatchWithRefreshRetry(toolName, args)
         } catch (e: CancellationException) {
             // The create may have landed before cancellation: mark it
             // ambiguous so a retry verifies instead of duplicating.
@@ -207,18 +236,69 @@ class GitHubToolExecutor(
         return redacted
     }
 
-    /** Space mutating calls out against secondary rate limits (M7). */
-    private suspend fun paceMutations() {
+    /**
+     * Space mutating calls out against secondary rate limits (M7).
+     * Returns false when the queue is already too deep (pass-4 L5:
+     * the reserved wait must be bounded under parallel calls).
+     */
+    private suspend fun paceMutations(): Boolean {
         val wait = GitHubMutationPacing.reserve(
             System.currentTimeMillis(),
             MUTATION_SPACING_MS,
+            MAX_PACING_WAIT_MS,
         )
+        if (wait < 0) return false
         if (wait > 0) delay(wait)
+        return true
+    }
+
+    /**
+     * Credential identity for dedupe/login-cache keying (pass-4
+     * M3/M8): store generation (bumped on every save/disconnect)
+     * plus connected-at/label. Never a shared unknown bucket — a
+     * credential with no distinguishing metadata gets a one-off
+     * identity, so it simply never dedupes against anyone.
+     */
+    private fun credentialIdentity(): String {
+        val status = store.status(Connectors.GITHUB.id)
+        val generation = store.generation(Connectors.GITHUB.id)
+        return when {
+            generation != 0L -> "gen:$generation"
+            status.connectedAtEpochMs != 0L ->
+                "at:${status.connectedAtEpochMs}:${status.accountLabel}"
+            !status.accountLabel.isNullOrBlank() ->
+                "label:${status.accountLabel}"
+            else -> "unidentified:${System.nanoTime()}"
+        }
+    }
+
+    /**
+     * Dispatch, refreshing once on a 401 when a refresh token is
+     * stored (pass-4 L3): a token expiring mid-push otherwise
+     * dead-ends as "reconnect" even though renewal was possible.
+     * A 401 means the request was rejected, not landed, so one
+     * retry cannot duplicate a mutation.
+     */
+    private suspend fun dispatchWithRefreshRetry(
+        toolName: String,
+        args: JsonValue.Obj,
+    ): String = try {
+        dispatch(toolName, args)
+    } catch (e: GitHubException) {
+        val refresher = oauth
+        if (e.statusCode != 401 || refresher == null ||
+            !store.status(Connectors.GITHUB.id).hasRefreshToken
+        ) {
+            throw e
+        }
+        refresher.refreshAccessToken()
+        dispatch(toolName, args)
     }
 
     /** Actionable, redacted error text per status class (M7/M8). */
     private fun mapGitHubError(e: GitHubException): String {
-        val detail = redactSecrets(e.message ?: "").take(500)
+        // Redacted AND one-lined/fence-neutralised (pass-4 L4).
+        val detail = oneLineGitHubText(e.message ?: "", 500)
         val waitSec = e.retryAfterSec ?: e.rateLimitResetEpochSec?.let {
             (it - System.currentTimeMillis() / 1_000L).coerceAtLeast(0L)
         }
@@ -261,8 +341,9 @@ class GitHubToolExecutor(
     }
 
     /**
-     * H1(c): issue/comment/PR creation on a repo the connected login
-     * does not own needs explicit user confirmation.
+     * H1(c) + pass-4 M2: EVERY mutation (write/push/create-branch/
+     * issue/comment/PR) on a repo the connected login does not own
+     * needs explicit user confirmation.
      */
     private suspend fun requireOwnedOrConfirmed(
         owner: String,
@@ -270,24 +351,33 @@ class GitHubToolExecutor(
         what: String,
     ) {
         if (args.optBoolean(GitHubConfirmationFlags.NON_OWNED_REPO)) return
-        val accountLabel = store.status(Connectors.GITHUB.id).accountLabel
-        // Process-wide cache, keyed by account label so a reconnect
-        // as a different login never reuses the old one (pass-3 M7).
-        val login = synchronized(loginCacheLock) {
-            cachedLogin?.takeIf { cachedLoginAccount == accountLabel }
-        } ?: accountLabel
+        val status = store.status(Connectors.GITHUB.id)
+        // Cache key is the credential identity (pass-4 M3): store
+        // generation + connected-at + label. A null label is never
+        // a shared cache key, so disconnect/reconnect as a
+        // different account can never reuse the previous login.
+        val identity = credentialIdentity()
+        val cached = synchronized(loginCacheLock) {
+            cachedLogin?.takeIf { cachedLoginIdentity == identity }
+        }
+        // The account label is trusted as the login ONLY when the
+        // credential is verified (it was set from GET /user then);
+        // otherwise ask GitHub (pass-4 M3).
+        val login = cached
+            ?: status.accountLabel?.takeIf { status.verified }
             ?: runCatching { client.me().login }.getOrNull()
-        if (login != null) {
+        if (login != null && !identity.startsWith("unidentified:")) {
             synchronized(loginCacheLock) {
                 cachedLogin = login
-                cachedLoginAccount = accountLabel
+                cachedLoginIdentity = identity
             }
         }
-        require(login != null && login.equals(owner, ignoreCase = true)) {
-            "Refused: $what on $owner's repo needs explicit user " +
-                "confirmation (confirm_non_owned_repo), because the " +
-                "connected GitHub account does not own it. Do not set " +
-                "that flag yourself."
+        require(gitHubLoginOwnsOwner(login, owner)) {
+            "Refused: $what on ${oneLineGitHubText(owner, 100)}'s repo " +
+                "needs explicit user confirmation " +
+                "(confirm_non_owned_repo), because the connected " +
+                "GitHub account does not own it. Do not set that " +
+                "flag yourself."
         }
     }
 
@@ -297,7 +387,9 @@ class GitHubToolExecutor(
         nextPage: Int? = null,
     ): String =
         if (hasNext) {
-            "\n[more available: request page ${nextPage ?: page + 1}]"
+            val next = nextPage
+                ?: if (page < Int.MAX_VALUE) page + 1 else page
+            "\n[more available: request page $next]"
         } else {
             ""
         }
@@ -319,15 +411,15 @@ class GitHubToolExecutor(
                         "repositories",
                         result.items.joinToString("\n") { repo ->
                             buildString {
-                                append(repo.fullName)
+                                append(oneLineGitHubText(repo.fullName, 200))
                                 append(if (repo.private) " (private)" else " (public)")
-                                append(" default=").append(repo.defaultBranch)
+                                append(" default=").append(oneLineGitHubText(repo.defaultBranch, 100))
                                 repo.description?.takeIf { it.isNotBlank() }
                                     ?.let {
                                         append(" — ")
                                             .append(oneLineGitHubText(it, 120))
                                     }
-                                repo.htmlUrl?.let { append(" ").append(it) }
+                                safeGitHubUrl(repo.htmlUrl)?.let { append(" ").append(it) }
                             }
                         },
                     ) + moreNote(result.hasNext, page, result.nextPage)
@@ -347,7 +439,7 @@ class GitHubToolExecutor(
                 // one-line/redact them outside any fence.
                 "Created private repo ${oneLineGitHubText(repo.fullName, 120)} " +
                     "(default branch ${oneLineGitHubText(repo.defaultBranch, 100)})" +
-                    (repo.htmlUrl?.let { " ${oneLineGitHubText(it, 300)}" } ?: "") +
+                    (safeGitHubUrl(repo.htmlUrl)?.let { " $it" } ?: "") +
                     ". It stays private until the user makes it public on GitHub."
             }
 
@@ -393,6 +485,7 @@ class GitHubToolExecutor(
                         "Split the write."
                 }
                 requireNotSecretPath(path)
+                requireOwnedOrConfirmed(owner, args, "writing a file")
                 val branch = args.optStringOrNull("branch")
                 val written = work.writeFile(
                     owner = owner,
@@ -410,7 +503,9 @@ class GitHubToolExecutor(
                     "in ${oneLineGitHubText("$owner/$repo", 200)}" +
                     (branch?.let { " on branch ${oneLineGitHubText(it, 200)}" }
                         ?: " on the default branch (user-confirmed)") +
-                    (written.commitSha?.let { " (commit ${it.take(12)})" } ?: "") +
+                    (written.commitSha?.let {
+                        " (commit ${gitHubShortSha(it)})"
+                    } ?: "") +
                     (written.htmlUrl?.let {
                         " ${oneLineGitHubText(it, 300)}"
                     } ?: "")
@@ -420,18 +515,24 @@ class GitHubToolExecutor(
                 val owner = args.requireString("owner")
                 val repo = args.requireString("repo")
                 val newBranch = args.requireString("new_branch")
+                requireOwnedOrConfirmed(owner, args, "creating a branch")
                 val fromBranch = args.optStringOrNull("from_branch")
                     ?: work.getRepo(owner, repo).defaultBranch
                 val result = client.createBranch(owner, repo, newBranch, fromBranch)
                 if (result.created) {
-                    "Created branch $newBranch in $owner/$repo at " +
-                        "${result.sha.take(12)} (from $fromBranch)."
+                    "Created branch ${oneLineGitHubText(newBranch, 200)} " +
+                        "in ${oneLineGitHubText("$owner/$repo", 200)} at " +
+                        "${gitHubShortSha(result.sha)} " +
+                        "(from ${oneLineGitHubText(fromBranch, 200)})."
                 } else {
                     // Never claim a stale branch was freshly created (M10).
-                    "Branch $newBranch in $owner/$repo ALREADY EXISTED at " +
-                        "${result.sha.take(12)}; it was NOT created from " +
-                        "$fromBranch and may be stale. Pick a new branch " +
-                        "name if you need a fresh branch."
+                    "Branch ${oneLineGitHubText(newBranch, 200)} in " +
+                        "${oneLineGitHubText("$owner/$repo", 200)} " +
+                        "ALREADY EXISTED at ${gitHubShortSha(result.sha)}; " +
+                        "it was NOT created from " +
+                        "${oneLineGitHubText(fromBranch, 200)} and may " +
+                        "be stale. Pick a new branch name if you need " +
+                        "a fresh branch."
                 }
             }
 
@@ -460,11 +561,12 @@ class GitHubToolExecutor(
                     requireNotSecretPath(path)
                     GitHubFilePush(path = path, content = content)
                 }
-                val totalChars = files.sumOf { it.content.length }
+                val totalChars = files.sumOf { it.content.length.toLong() }
                 require(totalChars <= MAX_PUSH_CHARS) {
                     "Pushed content is too large for one tool call " +
                         "($totalChars chars, max $MAX_PUSH_CHARS). Split the push."
                 }
+                requireOwnedOrConfirmed(owner, args, "pushing files")
                 val sha = client.pushFiles(
                     owner = owner,
                     repo = repo,
@@ -476,9 +578,13 @@ class GitHubToolExecutor(
                     confirmExecutableConfig =
                         args.optBoolean(GitHubConfirmationFlags.EXECUTABLE_CONFIG),
                 )
-                "Pushed ${files.size} file(s) to $owner/$repo@$branch " +
-                    "as commit ${sha.take(12)}: " +
-                    files.joinToString(", ") { it.path }
+                "Pushed ${files.size} file(s) to " +
+                    "${oneLineGitHubText("$owner/$repo", 200)}@" +
+                    "${oneLineGitHubText(branch, 200)} " +
+                    "as commit ${gitHubShortSha(sha)}: " +
+                    files.joinToString(", ") {
+                        oneLineGitHubText(it.path, 300)
+                    }
             }
 
             ToolDefs.GITHUB_LIST_ISSUES -> {
@@ -503,13 +609,13 @@ class GitHubToolExecutor(
                                 append("#").append(issue.number).append(' ')
                                 append(oneLineGitHubText(issue.title))
                                 append(" [").append(issue.state).append(']')
-                                issue.authorLogin?.let { append(" by ").append(it) }
+                                issue.authorLogin?.let { append(" by ").append(oneLineGitHubText(it, 100)) }
                                 if (issue.labels.isNotEmpty()) {
                                     append(" labels=")
-                                        .append(issue.labels.joinToString(","))
+                                        .append(oneLineGitHubText(issue.labels.joinToString(","), 200))
                                 }
                                 append(" comments=").append(issue.commentsCount)
-                                issue.htmlUrl?.let { append(' ').append(it) }
+                                safeGitHubUrl(issue.htmlUrl)?.let { append(' ').append(it) }
                                 issue.body?.takeIf { it.isNotBlank() }?.let {
                                     append("\n  ").append(it.take(500).replace("\n", "\n  "))
                                 }
@@ -571,8 +677,9 @@ class GitHubToolExecutor(
                 }
                 requireOwnedOrConfirmed(owner, args, "commenting")
                 val comment = work.commentOnIssue(owner, repo, number, body)
-                "Commented on $owner/$repo#$number" +
-                    (comment.htmlUrl?.let { " $it" } ?: "")
+                "Commented on ${oneLineGitHubText("$owner/$repo", 200)}" +
+                    "#$number" +
+                    (safeGitHubUrl(comment.htmlUrl)?.let { " $it" } ?: "")
             }
 
             ToolDefs.GITHUB_LIST_PULL_REQUESTS -> {
@@ -603,8 +710,8 @@ class GitHubToolExecutor(
                                     append(' ').append(pr.headRef ?: "?")
                                         .append(" → ").append(pr.baseRef ?: "?")
                                 }
-                                pr.authorLogin?.let { append(" by ").append(it) }
-                                pr.htmlUrl?.let { append(' ').append(it) }
+                                pr.authorLogin?.let { append(" by ").append(oneLineGitHubText(it, 100)) }
+                                safeGitHubUrl(pr.htmlUrl)?.let { append(' ').append(it) }
                             }
                         },
                     ) + moreNote(result.hasNext, page, result.nextPage)
@@ -679,7 +786,7 @@ class GitHubToolExecutor(
                                 run.branch?.let { append(" branch=").append(it) }
                                 run.event?.let { append(" event=").append(it) }
                                 run.createdAt?.let { append(" at ").append(it) }
-                                run.htmlUrl?.let { append(' ').append(it) }
+                                safeGitHubUrl(run.htmlUrl)?.let { append(' ').append(it) }
                             }
                         },
                     ) + moreNote(result.hasNext, page, result.nextPage) +
@@ -720,11 +827,11 @@ class GitHubToolExecutor(
                                         .append(oneLineGitHubText(asset.name, 120))
                                         .append(" (").append(asset.sizeBytes)
                                         .append(" bytes)")
-                                    asset.downloadUrl?.let {
+                                    safeGitHubUrl(asset.downloadUrl)?.let {
                                         append(' ').append(it)
                                     }
                                 }
-                                release.htmlUrl?.let { append("\n  ").append(it) }
+                                safeGitHubUrl(release.htmlUrl)?.let { append("\n  ").append(it) }
                             }
                         },
                     ) + moreNote(result.hasNext, page, result.nextPage)
@@ -747,11 +854,14 @@ class GitHubToolExecutor(
         const val MAX_WRITE_CHARS = 512_000
         const val MAX_BODY_CHARS = 65_536
         const val MUTATION_SPACING_MS = 800L
+        const val MAX_PACING_WAIT_MS = 10_000L
+        const val EXPIRY_BUFFER_MS = 60_000L
 
-        // Process-wide login cache (pass-3 M7), keyed by account label.
+        // Process-wide login cache (pass-3 M7, pass-4 M3), keyed
+        // by credential identity — never by a nullable label.
         val loginCacheLock = Any()
         var cachedLogin: String? = null
-        var cachedLoginAccount: String? = null
+        var cachedLoginIdentity: String? = null
 
         val MUTATING_TOOLS: Set<String> = setOf(
             ToolDefs.GITHUB_CREATE_REPO,
@@ -863,9 +973,19 @@ internal object GitHubCreateDedupe {
 internal object GitHubMutationPacing {
     private var nextSlotMs = 0L
 
+    /**
+     * Reserve the next slot; returns the wait, or -1 (consuming
+     * nothing) when the queue already exceeds [maxWaitMs]
+     * (pass-4 L5: bounded wait under parallel calls).
+     */
     @Synchronized
-    fun reserve(nowMs: Long, spacingMs: Long): Long {
+    fun reserve(
+        nowMs: Long,
+        spacingMs: Long,
+        maxWaitMs: Long = Long.MAX_VALUE,
+    ): Long {
         val start = maxOf(nowMs, nextSlotMs)
+        if (start - nowMs > maxWaitMs) return -1L
         nextSlotMs = start + spacingMs
         return start - nowMs
     }
@@ -875,4 +995,58 @@ internal object GitHubMutationPacing {
     fun clearForTest() {
         nextSlotMs = 0L
     }
+}
+
+/**
+ * Canonical serialisation of tool args for dedupe keying (pass-4
+ * M8): object keys sorted, every node type-tagged and
+ * length-prefixed, numbers/booleans/null included. Two creates
+ * whose string values merely coincide in order no longer collide.
+ * Depth-capped so a cyclic/mutated tree cannot overflow the stack.
+ */
+internal fun canonicalGitHubArgs(value: JsonValue, depth: Int = 0): String {
+    require(depth <= 64) { "Tool arguments nested too deeply" }
+    return when (value) {
+        is JsonValue.Obj -> value.entries.entries
+            .sortedBy { it.key }
+            .joinToString(",", prefix = "o{", postfix = "}") { (key, v) ->
+                "${key.length}:$key=" + canonicalGitHubArgs(v, depth + 1)
+            }
+        is JsonValue.Arr -> value.items
+            .joinToString(",", prefix = "a[", postfix = "]") {
+                canonicalGitHubArgs(it, depth + 1)
+            }
+        is JsonValue.Str -> "s${value.value.length}:${value.value}"
+        is JsonValue.Num -> "n${value.raw}"
+        is JsonValue.Bool -> "b${value.value}"
+        JsonValue.Null -> "z"
+    }
+}
+
+/**
+ * Dedupe key (pass-4 M8): SHA-256 over credential identity + tool
+ * + canonical args. Only the hash is retained in process memory,
+ * never the issue/PR body itself.
+ */
+internal fun gitHubDedupeKey(
+    credentialIdentity: String,
+    toolName: String,
+    args: JsonValue.Obj,
+): String {
+    val material = credentialIdentity + "|" + toolName + "|" +
+        canonicalGitHubArgs(args)
+    val digest = MessageDigest.getInstance("SHA-256")
+        .digest(material.toByteArray(Charsets.UTF_8))
+    return digest.joinToString("") { "%02x".format(it) }
+}
+
+/**
+ * Short commit sha for display (pass-4 L4): hex only, so a
+ * server-supplied "sha" can never inject fence markers or lines.
+ */
+internal fun gitHubShortSha(sha: String): String {
+    val hex = sha.takeWhile {
+        it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F'
+    }
+    return if (hex.length >= 7) hex.take(12) else "unknown"
 }

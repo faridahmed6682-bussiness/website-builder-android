@@ -59,19 +59,13 @@ class HealthStore(context: Context) {
  * lock-free (single volatile snapshot swap) so it can be read on the
  * candidate-building hot path.
  *
- * COORDINATOR HOOKS (this slice does not edit Router/Wiring/App):
- *  1. Prime once at startup so skips survive process death, e.g. in
- *     App.onCreate or Wiring.router(...):
- *         HealthStore(context).load()
- *  2. Schedule the periodic check next to it:
- *         HealthScheduler.schedule(context)
- *  3. Skip dead lanes in Router.chat's candidate loop, right after the
- *     existing model-park check
- *     (`if (cooldowns.isParked(modelParkId(candidate), clock())) continue`):
- *         if (HealthGate.isLaneSkipped(provider.id, clock())) continue
- *     Own keys need no extra hook: a DEAD verdict disables the key in
- *     KeyPool, a 429/403 parks it there, so KeyPoolKeySource already
- *     withholds them; key skip windows mirror those pool parks exactly.
+ * Wiring (already in place): primed at startup via
+ * `HealthStore(context).load()`, periodic check via
+ * `HealthScheduler.schedule(context)`, and Router's candidate loop
+ * consults [HealthGate.isLaneSkipped]. Own keys need no extra hook:
+ * a DEAD verdict disables the key in KeyPool, a 429/403 parks it
+ * there, so KeyPoolKeySource already withholds them; key skip
+ * windows mirror those pool parks exactly.
  *
  * REQUIRED Router contract (net slice): the gate is advisory, never a
  * hard block. A models-endpoint verdict does not prove chat is dead,
@@ -86,12 +80,17 @@ object HealthGate {
     /**
      * Swap in [next] unless it is older than what the gate already
      * holds: a stale [HealthStore.load] (or a losing race between two
-     * runs) must not regress lane skips. Partial runs keep the previous
-     * `checkedAtMs`, so equal timestamps still update entry verdicts.
+     * runs) must not regress lane skips. Partial/cap-deferred runs
+     * keep the previous `checkedAtMs` but stamp `lastRunAtMs`, and
+     * equal timestamps still update entry verdicts.
      */
     @Synchronized
     fun update(next: HealthSnapshot) {
-        if (next.checkedAtMs >= snapshot.checkedAtMs) {
+        // Compare by last run too (M-3): cap-deferred runs keep the
+        // old full-sweep stamp but carry newer entry verdicts.
+        val nextStamp = maxOf(next.lastRunAtMs, next.checkedAtMs)
+        val heldStamp = maxOf(snapshot.lastRunAtMs, snapshot.checkedAtMs)
+        if (nextStamp >= heldStamp) {
             snapshot = next
         }
     }

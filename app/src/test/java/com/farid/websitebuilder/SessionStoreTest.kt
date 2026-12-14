@@ -89,7 +89,8 @@ class SessionStoreTest {
         store.appendMessage(message("m-1", session.id, "one"))
         store.appendMessage(message("m-1", session.id, "one again"))
         assertEquals(1, store.messages(session.id).size)
-        assertEquals("one", store.messages(session.id)[0].content)
+        // Pass 4 M8: same id with fuller content replaces, not drops.
+        assertEquals("one again", store.messages(session.id)[0].content)
         store.replaceMessages(
             session.id,
             listOf(
@@ -299,4 +300,71 @@ class SessionStoreTest {
         assertTrue(store.deleteSession("server/chat id"))
         assertTrue(store().messages("server/chat id").isEmpty())
     }
+
+    @Test
+    fun `corrupt strict file keeps failing on second read and semantic corruption throws`() {
+        val dir = File(tmp.root, "chat-c2")
+        dir.mkdirs()
+        // Pass 4 C2: quarantine must not make read #2 see empty.
+        File(dir, "deleted.json").writeText("{torn")
+        repeat(2) {
+            try {
+                SessionStore(dir).tombstones()
+                fail("corrupt tombstones must keep throwing")
+            } catch (expected: IOException) {
+            }
+        }
+        assertTrue(File(dir, "deleted.json").isFile)
+        // Pass 4 M1: valid JSON, wrong types = corrupt, not empty.
+        File(dir, "deleted.json").writeText("""{"chat-a":"123"}""")
+        try {
+            SessionStore(dir).tombstones()
+            fail("semantic corruption must throw")
+        } catch (expected: IOException) {
+        }
+        File(dir, "deleted.json").delete()
+        File(dir, "sessions.json").writeText("[1,2,3]")
+        try {
+            SessionStore(dir).listSessions()
+            fail("non-object index entries must throw")
+        } catch (expected: IOException) {
+        }
+    }
+
+    @Test
+    fun `append same id with fuller content replaces and crafted stem cannot collide`() {
+        val store = store()
+        val session = store.createSession(title = "Stream")
+        store.appendMessage(message("m-1", session.id, "partial"))
+        val updated = store.appendMessage(message("m-1", session.id, "partial complete"))
+        assertEquals("partial complete", updated.content)
+        assertEquals(1, store.messages(session.id).size)
+        assertEquals("partial complete", store.messages(session.id)[0].content)
+        // Pass 4 H6: hashed stems carry `h~`, which a safe id can
+        // never contain, so the crafted safe id gets its own file.
+        store.replaceMessages("a/b", listOf(message("m-a", "a/b", "unsafe chat")))
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("a/b".toByteArray(Charsets.UTF_8))
+            .take(16).joinToString("") { "%02x".format(it) }
+        val crafted = "a_b-$digest"
+        assertTrue(store.messages(crafted).isEmpty())
+        store.replaceMessages(crafted, listOf(message("m-b", crafted, "crafted chat")))
+        assertEquals("unsafe chat", store.messages("a/b")[0].content)
+        assertEquals("crafted chat", store.messages(crafted)[0].content)
+        // Stored sessionId is forced to the file's session (M8).
+        assertEquals(crafted, store.messages(crafted)[0].sessionId)
+    }
+
+    @Test
+    fun `prune finishes zombie instead of resurrecting it`() {
+        val store = store()
+        val session = store.createSession(title = "Zombie GC")
+        store.appendMessage(message("m-1", session.id, "hi"))
+        store.recordTombstone(session.id, 100L)
+        assertEquals(1, store.pruneTombstones(1_000L))
+        assertFalse(store.isDeleted(session.id))
+        assertTrue(store.listSessions().isEmpty())
+        assertTrue(store.messages(session.id).isEmpty())
+    }
+
 }

@@ -268,7 +268,7 @@ object Providers {
     }
 
     private val PAID_GEMINI_MARKERS = listOf(
-        "-pro", "argon", "neon", "carbon", "nano-banana", "imagen",
+        "-pro", "-ultra", "argon", "neon", "carbon", "nano-banana", "imagen",
         "veo", "lyria", "deep-research",
     )
 

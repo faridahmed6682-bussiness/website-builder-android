@@ -16,6 +16,7 @@ import com.farid.websitebuilder.R
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 /** চ্যাটের একেকটি আইটেম: বার্তা অথবা টুল ধাপের কার্ড। */
 sealed class ChatItem {
@@ -50,8 +51,17 @@ sealed class ChatItem {
  * অপশনে ট্যাপ করলে [onOption] দিয়ে সেই লেখাটাই উত্তর হিসেবে যায়।
  */
 class ChatAdapter(
-    private val onOption: (String) -> Unit,
+    /** Option text + the session the adapter was bound to when the
+     *  option was rendered: a tap during the post-switch load
+     *  window must not send the previous chat's answer into the
+     *  newly opened chat. */
+    private val onOption: (String, String) -> Unit,
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+
+    /** Session whose items are currently shown; set by the host
+     *  on every submit/append. Captured at bind time per option. */
+    @Volatile
+    var boundSessionId: String = ""
 
     private val items = mutableListOf<ChatItem>()
 
@@ -80,14 +90,53 @@ class ChatAdapter(
      *  adapter dies with the activity, so a theme recreate rebuilds it. */
     private val drawableCache = mutableMapOf<Pair<Int, Float>, GradientDrawable>()
 
-    val isEmpty: Boolean get() = items.isEmpty()
+    val isEmpty: Boolean get() = synchronized(items) { items.isEmpty() }
 
     init {
         setHasStableIds(true)
     }
 
     override fun getItemId(position: Int): Long =
-        synchronized(items) { stableIdFor(items[position]) }
+        synchronized(items) {
+            // Stale positions during dispatch must not crash.
+            items.getOrNull(position)?.let { stableIdFor(it) }
+                ?: RecyclerView.NO_ID
+        }
+
+    /** Blank/duplicate ids make DiffUtil identity ambiguous:
+     *  regenerate blanks, suffix duplicates within one list. */
+    private fun normalizeIds(list: List<ChatItem>): List<ChatItem> {
+        val seen = mutableSetOf<String>()
+        return list.map { item ->
+            val key = (if (item is ChatItem.Message) "m:" else "t:") +
+                item.id
+            when {
+                item.id.isBlank() -> when (item) {
+                    is ChatItem.Message ->
+                        item.copy(id = UUID.randomUUID().toString())
+                    is ChatItem.ToolStep ->
+                        item.copy(id = UUID.randomUUID().toString())
+                }
+                !seen.add(key) -> {
+                    var n = 2
+                    var candidate = item.id + "#dup" + n
+                    while (!seen.add(
+                            (if (item is ChatItem.Message) "m:" else "t:") +
+                                candidate
+                        )
+                    ) {
+                        n++
+                        candidate = item.id + "#dup" + n
+                    }
+                    when (item) {
+                        is ChatItem.Message -> item.copy(id = candidate)
+                        is ChatItem.ToolStep -> item.copy(id = candidate)
+                    }
+                }
+                else -> item
+            }
+        }
+    }
 
     private fun assertMainThread() {
         check(Looper.myLooper() == Looper.getMainLooper()) {
@@ -95,8 +144,9 @@ class ChatAdapter(
         }
     }
 
-    fun submit(newItems: List<ChatItem>) {
+    fun submit(rawItems: List<ChatItem>) {
         assertMainThread()
+        val newItems = normalizeIds(rawItems)
         val old = synchronized(items) { items.toList() }
         val oldLastMessage = old.indexOfLast { it is ChatItem.Message }
         val newLastMessage =
@@ -121,17 +171,24 @@ class ChatAdapter(
             items.clear()
             items.addAll(newItems)
             recomputeLastMessageIndex()
-            // Bound the stable-id map to what is on screen.
+        }
+        diff.dispatchUpdatesTo(this)
+        // Prune stable ids only AFTER dispatch: RecyclerView queries
+        // removed positions during dispatch and must still resolve
+        // them against the old mapping.
+        synchronized(items) {
             val liveKeys = items.map {
                 (if (it is ChatItem.Message) "m:" else "t:") + it.id
             }.toSet()
             stableIds.keys.retainAll(liveKeys)
         }
-        diff.dispatchUpdatesTo(this)
     }
 
-    fun add(item: ChatItem) {
+    fun add(rawItem: ChatItem) {
         assertMainThread()
+        val item = synchronized(items) {
+            normalizeIds(items + rawItem).last()
+        }
         // A new MESSAGE retires the previous message's option
         // buttons (only the latest question stays tappable); a tool
         // step after it does not.
@@ -149,7 +206,8 @@ class ChatAdapter(
     /** Rebind visible rows (e.g. rotation changed the bubble width). */
     fun refreshWidths() {
         assertMainThread()
-        if (items.isNotEmpty()) notifyItemRangeChanged(0, items.size)
+        val count = synchronized(items) { items.size }
+        if (count > 0) notifyItemRangeChanged(0, count)
     }
 
     /** Tool steps currently shown, so a same-chat reload keeps them. */
@@ -175,10 +233,13 @@ class ChatAdapter(
     /** Copy safe to take off the main thread (working panel). */
     fun snapshot(): List<ChatItem> = synchronized(items) { items.toList() }
 
-    override fun getItemViewType(position: Int): Int = when (items[position]) {
-        is ChatItem.Message -> VIEW_MESSAGE
-        is ChatItem.ToolStep -> VIEW_TOOL_STEP
-    }
+    override fun getItemViewType(position: Int): Int =
+        synchronized(items) {
+            when (items.getOrNull(position)) {
+                is ChatItem.ToolStep -> VIEW_TOOL_STEP
+                else -> VIEW_MESSAGE
+            }
+        }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
         val inflater = LayoutInflater.from(parent.context)
@@ -190,14 +251,18 @@ class ChatAdapter(
     }
 
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
-        when (val item = items[position]) {
+        val (item, isLatest) = synchronized(items) {
+            items.getOrNull(position) to (position == lastMessageIndex)
+        }
+        when (item) {
             is ChatItem.Message -> (holder as MessageHolder)
-                .bind(item, position == lastMessageIndex)
+                .bind(item, isLatest)
             is ChatItem.ToolStep -> (holder as ToolStepHolder).bind(item)
+            null -> Unit
         }
     }
 
-    override fun getItemCount(): Int = items.size
+    override fun getItemCount(): Int = synchronized(items) { items.size }
 
     private inner class MessageHolder(view: View) : RecyclerView.ViewHolder(view) {
         private val root = view as LinearLayout
@@ -276,7 +341,10 @@ class ChatAdapter(
                             LinearLayout.LayoutParams.MATCH_PARENT,
                             LinearLayout.LayoutParams.WRAP_CONTENT,
                         ).apply { topMargin = dp(ctx, 6) }
-                        if (isLatest) setOnClickListener { onOption(option) }
+                        if (isLatest) {
+                            val bound = boundSessionId
+                            setOnClickListener { onOption(option, bound) }
+                        }
                     }
                     optionsContainer.addView(button)
                 }

@@ -85,7 +85,10 @@ object Http {
         // Parallel coders are the design point (up to 4); keep
         // headroom but do not stampede a 4 GB phone's sockets.
         maxRequests = 16
-        maxRequestsPerHost = 8
+        // Pass-4 L6: per-host == global, or parallel coders to one
+        // provider queue in the dispatcher while Router's idle
+        // deadline (started before enqueue) kills them unsent.
+        maxRequestsPerHost = 16
     }
 
     private val sharedConnectionPool = ConnectionPool()
@@ -96,6 +99,16 @@ object Http {
 
     private val SENSITIVE_HEADERS = listOf(
         "Authorization", "x-goog-api-key", "x-api-key", "x-nexus-pairing", "Cookie",
+    )
+
+    /**
+     * Headers allowed to survive a cross-origin redirect (pass-4
+     * L6): everything else — provider extraHeaders included — is
+     * stripped, so a future auth-bearing extra header cannot leak
+     * to a redirect target by omission from [SENSITIVE_HEADERS].
+     */
+    private val SAFE_REDIRECT_HEADERS = setOf(
+        "user-agent", "accept", "accept-language", "accept-encoding",
     )
 
     fun isLoopbackHost(host: String): Boolean {
@@ -205,6 +218,11 @@ object Http {
                     }
                     request.newBuilder().apply {
                         SENSITIVE_HEADERS.forEach { removeHeader(it) }
+                        // Pass-4 L6: strip every non-safe header
+                        // (extraHeaders ride here too).
+                        request.headers.names()
+                            .filter { it.lowercase() !in SAFE_REDIRECT_HEADERS }
+                            .forEach { removeHeader(it) }
                     }.build()
                 } else {
                     request

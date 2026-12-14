@@ -56,6 +56,8 @@ object Notifications {
     const val ID_LIVE_CALL_ALERT = 1003
     /** ResumeCheckWorker FGS notification; must not collide with ID_AGENT_WORK (BG-16). */
     const val ID_RESUME_CHECK = 1004
+    /** P4-BG-03: single shared "queue full" rejection alert id. */
+    const val ID_QUEUE_FULL = 1005
 
     // Extras the UI can read from the launch intent to deep-link.
     const val EXTRA_CHAT_ID = "bg_chat_id"
@@ -195,23 +197,51 @@ object Notifications {
         return true
     }
 
-    /** True when a normal (non-FGS) notification will actually be shown. */
-    fun canPost(context: Context): Boolean {
+    /**
+     * True when a normal (non-FGS) notification will actually be
+     * shown. P4-BG-11: when [channelId] is given, a deleted channel
+     * or one set to importance NONE also means the system would
+     * silently drop the post — callers must not believe an alert
+     * was shown in that case.
+     */
+    fun canPost(context: Context, channelId: String? = null): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(
                 context, Manifest.permission.POST_NOTIFICATIONS
             ) != PackageManager.PERMISSION_GRANTED
         ) return false
-        return NotificationManagerCompat.from(context).areNotificationsEnabled()
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+            return false
+        }
+        if (channelId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = context.getSystemService(NotificationManager::class.java)
+                ?: return false
+            val channel = manager.getNotificationChannel(channelId) ?: return false
+            if (channel.importance == NotificationManager.IMPORTANCE_NONE) {
+                return false
+            }
+        }
+        return true
     }
 
-    /** Post if allowed; silently no-op when the user denied notifications. */
-    fun notifySafe(context: Context, id: Int, notification: Notification) {
-        if (!canPost(context)) return
-        try {
+    /**
+     * Post if allowed; silently no-op when the user denied
+     * notifications. Returns whether the post was handed to the
+     * system (false = permission/channel would have dropped it).
+     */
+    fun notifySafe(context: Context, id: Int, notification: Notification): Boolean {
+        val channelId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            notification.channelId
+        } else {
+            null
+        }
+        if (!canPost(context, channelId)) return false
+        return try {
             NotificationManagerCompat.from(context).notify(id, notification)
+            true
         } catch (_: SecurityException) {
             // Permission revoked between check and post; work still ran.
+            false
         }
     }
 
@@ -345,7 +375,14 @@ object Notifications {
         needsInput: Boolean = false,
         clearCheckpointOnDismiss: Boolean = false,
         /** P3-BG-10: see [EXTRA_CHECKPOINT_UPDATED_AT]. */
-        checkpointUpdatedAtMs: Long = 0L
+        checkpointUpdatedAtMs: Long = 0L,
+        /**
+         * P4-BG-01: re-posts of an already-visible prompt (dismiss
+         * re-prompt, queue-full rejection) replace in place without
+         * alerting / heads-up again. Terminal first posts keep the
+         * default so they still alert.
+         */
+        onlyAlertOnce: Boolean = false
     ): Notification {
         ensureChannels(context)
         val channel = if (needsInput) CHANNEL_AGENT_NEEDS_INPUT else CHANNEL_AGENT_DONE
@@ -355,6 +392,7 @@ object Notifications {
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setAutoCancel(true)
+            .setOnlyAlertOnce(onlyAlertOnce)
             // Body may contain assistant/user text: lock screen gets a
             // generic version only (audit A5).
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)

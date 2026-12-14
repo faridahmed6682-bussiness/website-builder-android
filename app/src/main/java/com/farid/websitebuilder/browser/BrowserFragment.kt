@@ -73,6 +73,13 @@ class BrowserFragment : Fragment() {
     @Volatile private var harvestSuppressed: Boolean = false
     @Volatile private var clearBlankSeen: Boolean = false
     @Volatile private var switchPrepared: Boolean = false
+    // Cached prepare result: only a confirmed clear latches true.
+    // Concurrent prepare calls serialise on prepareMutex and await
+    // the same operation instead of the second lying "done" while
+    // the first is still harvesting/clearing (audit M1).
+    @Volatile private var prepareResult: Boolean? = null
+    private val prepareMutex = Mutex()
+    @Volatile private var clearInProgress: Boolean = false
     private val dialogMutex = Mutex()
 
     private enum class RestoreState { PENDING, READY, FAILED, CLOSED }
@@ -186,6 +193,8 @@ class BrowserFragment : Fragment() {
                             text,
                             generation = generation,
                             expectedOverwrites = preview.overwriteCount,
+                            expectedOverwriteKeys = preview.overwriteKeys,
+                            expectedEvictionKeys = preview.evictionKeys,
                         )
                     }
                 }
@@ -230,9 +239,59 @@ class BrowserFragment : Fragment() {
      * restore still clears first and fails closed, so isolation holds
      * either way. Safe to call when the view is already destroyed.
      */
-    suspend fun prepareForAccountSwitch(): Boolean {
-        if (switchPrepared) return true
-        switchPrepared = true
+    suspend fun prepareForAccountSwitch(): Boolean =
+        prepareMutex.withLock {
+            prepareResult?.let { return@withLock it }
+            val cleared = prepareForAccountSwitchLocked()
+            val currentVault = vault
+            // Latch only a confirmed clear, or a generation already
+            // superseded (no retry by this fragment can clear a jar
+            // the next account owns; its restore clears first). A
+            // plain unconfirmed clear stays retryable: the next call
+            // re-attempts instead of reporting a false success.
+            if (cleared || currentVault == null ||
+                sessionGeneration < 0 ||
+                !currentVault.isCurrentSession(sessionGeneration)
+            ) {
+                prepareResult = cleared
+                switchPrepared = true
+            }
+            cleared
+        }
+
+    /**
+     * Resume this tab after the host prepared a switch/sign-out but
+     * then cancelled it and kept this fragment: claim a fresh jar
+     * generation and restore this account's sign-ins again instead of
+     * staying CLOSED forever (audit M1). Host wiring: call this when
+     * a prepared switch is abandoned; otherwise replace the fragment.
+     */
+    suspend fun resumeAfterCancelledSwitch(): Boolean =
+        prepareMutex.withLock {
+            if (restoreState != RestoreState.CLOSED) {
+                return@withLock restoreState == RestoreState.READY
+            }
+            val currentVault = vault ?: return@withLock false
+            sessionGeneration = currentVault.beginSession()
+            prepareResult = null
+            switchPrepared = false
+            harvestSuppressed = false
+            clearBlankSeen = false
+            setRestoreState(RestoreState.PENDING)
+            val generation = sessionGeneration
+            val restored = withContext(Dispatchers.IO) {
+                runCatching { currentVault.restore(generation) }.getOrNull()
+            }
+            if (restored == null || restored < 0) {
+                setRestoreState(RestoreState.FAILED)
+                false
+            } else {
+                setRestoreState(RestoreState.READY)
+                true
+            }
+        }
+
+    private suspend fun prepareForAccountSwitchLocked(): Boolean {
         val currentVault = vault
         val generation = sessionGeneration
         val wasReady = restoreState == RestoreState.READY
@@ -274,11 +333,18 @@ class BrowserFragment : Fragment() {
                     CookieVault.clearRuntimeJarBlockingStandalone()
                 }.getOrDefault(false)
             }
-            if (currentVault != null && generation >= 0) {
-                currentVault.endSession(generation)
-            } else {
-                CookieVault.invalidateJarSession()
+            if (jarCleared) {
+                if (currentVault != null && generation >= 0) {
+                    currentVault.endSession(generation)
+                } else {
+                    CookieVault.invalidateJarSession()
+                }
             }
+            // Unconfirmed clear: keep the generation current so a
+            // retry can still clear this jar (ending it would make
+            // every retry report false while the cookies stay live).
+            // If the host replaces us anyway, the next beginSession
+            // supersedes and its restore clears first, fail-closed.
             jarCleared
         }
         return cleared
@@ -308,10 +374,21 @@ class BrowserFragment : Fragment() {
      * cleared sign-ins.
      */
     fun clearSavedSignIns(onDone: (() -> Unit)? = null) {
+        if (clearInProgress) {
+            onDone?.invoke()
+            return
+        }
+        clearInProgress = true
         val currentVault = vault
         val generation = sessionGeneration
+        val wasClosed = restoreState == RestoreState.CLOSED
         harvestSuppressed = true
         clearBlankSeen = false
+        // PENDING for the whole async clear: navigation/harvest stay
+        // gated until it confirms, so a page loaded mid-clear cannot
+        // harvest after unsuppression (audit L2). A CLOSED tab (switch
+        // prepared) stays closed.
+        if (!wasClosed) setRestoreState(RestoreState.PENDING)
         val ctrl = controller
         if (ctrl != null) {
             ctrl.clearBrowsingData()
@@ -321,13 +398,25 @@ class BrowserFragment : Fragment() {
             context?.let { clearProfileStorage(it) }
         }
         if (currentVault == null) {
-            setRestoreState(RestoreState.READY)
+            // No vault was ever created for this tab: nothing to
+            // delete, and no state to force — a CLOSED/PENDING tab
+            // must not be force-READYed by a clear (audit L2).
+            clearInProgress = false
+            if (!wasClosed && restoreState == RestoreState.PENDING) {
+                setRestoreState(RestoreState.FAILED)
+            }
             onDone?.invoke()
             return
         }
         PROCESS_SCOPE.launch(Dispatchers.IO) {
-            val cleared = runCatching { currentVault.clear() }.isSuccess
+            // Generation-guarded jar clear: if the account switched
+            // while this was queued, the vault is still deleted but
+            // the next account's jar is left alone (audit H1).
+            val cleared = runCatching {
+                currentVault.clear(generation)
+            }.getOrDefault(false)
             withContext(Dispatchers.Main) {
+                clearInProgress = false
                 // Jar is confirmed empty by clear(); browsing may resume
                 // (harvest stays suppressed until the next navigation).
                 // If clearing failed, stay closed rather than browse
@@ -339,7 +428,14 @@ class BrowserFragment : Fragment() {
                         if (cleared) RestoreState.READY else RestoreState.FAILED
                     )
                 }
-                toast("Saved sign-ins cleared.")
+                toast(
+                    if (cleared) {
+                        "Saved sign-ins cleared."
+                    } else {
+                        "Saved sign-ins could not be cleared fully; " +
+                            "the browser is paused. Tap Go to retry."
+                    }
+                )
                 onDone?.invoke()
             }
         }
@@ -358,6 +454,8 @@ class BrowserFragment : Fragment() {
         // its pending harvest/clear will be dropped by the vault.
         sessionGeneration = vault!!.beginSession()
         switchPrepared = false
+        prepareResult = null
+        clearInProgress = false
         harvestSuppressed = false
         clearBlankSeen = false
         restoreState = RestoreState.PENDING
@@ -941,9 +1039,15 @@ class BrowserFragment : Fragment() {
             if (currentVault != null && generation >= 0 &&
                 currentVault.isCurrentSession(generation)
             ) {
-                // Initiate the clear now (callback confirms async); the
-                // next restore also clears first and fails closed.
-                currentVault.clearRuntimeJar()
+                // Serialised with any in-flight restore on the vault
+                // lock (an unserialised removeAllCookies could confirm
+                // before a restore inject lands after it); the next
+                // restore also clears first and fails closed.
+                PROCESS_SCOPE.launch(Dispatchers.IO) {
+                    runCatching {
+                        currentVault.clearRuntimeJarIfCurrent(generation)
+                    }
+                }
             }
             if (capture != null && currentVault != null) {
                 PROCESS_SCOPE.launch(Dispatchers.IO) {
@@ -1011,12 +1115,13 @@ class BrowserFragment : Fragment() {
          */
         suspend fun clearProfileStorageAndJar(context: Context): Boolean {
             withContext(Dispatchers.Main) { clearProfileStorage(context) }
-            val cleared = withContext(Dispatchers.IO) {
-                runCatching { CookieVault.clearRuntimeJarBlockingStandalone() }
+            // Invalidate + clear as one step serialised with any
+            // in-flight restore, so its inject cannot land after the
+            // confirmed clear (audit H2).
+            return withContext(Dispatchers.IO) {
+                runCatching { CookieVault.clearJarAndInvalidateBlocking() }
                     .getOrDefault(false)
             }
-            CookieVault.invalidateJarSession()
-            return cleared
         }
 
         const val ARG_UID = "uid"

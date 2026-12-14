@@ -124,29 +124,26 @@ class GitHubException(
  */
 internal fun requireGitHubBaseUrl(baseUrl: String): String {
     val parsed = baseUrl.trim().toHttpUrlOrNull()
-    val isGitHub = parsed?.host == "api.github.com"
     require(
         parsed != null && Http.isAllowedUrl(baseUrl.trim()) &&
-            (isGitHub || Http.isLoopbackHost(parsed.host)) &&
+            parsed.host == "api.github.com" &&
             parsed.username.isEmpty() && parsed.password.isEmpty() &&
             parsed.query == null && parsed.fragment == null &&
-            // No path prefix and no non-standard port on the real host:
-            // the token must go to exactly https://api.github.com (L2).
-            // Loopback stays allowed for a local test double; gating it
-            // behind a debug flag needs BuildConfig, which this app does
-            // not generate (buildFeatures has viewBinding only).
+            // No path prefix and no non-standard port: the token must
+            // go to exactly https://api.github.com (L2). Pass-4 L7:
+            // the loopback test-double allowance no longer ships —
+            // tests use OkHttp interceptors, never a local server.
             parsed.encodedPath in listOf("", "/") &&
-            (!isGitHub || parsed.port == 443),
+            parsed.port == 443,
     ) { "GitHub base URL must be https://api.github.com" }
     return baseUrl.trim().trimEnd('/')
 }
 
 /**
- * Parse `X-OAuth-Scopes` (pass-3 M4). Absent header = unknown
- * (fine-grained PAT). An EMPTY header is ambiguous in the wild: for a
- * classic token (`ghp_`/`gho_`) it means no scopes granted; for a
- * fine-grained token (`github_pat_`) it is treated as unknown rather
- * than refusing the recommended token type.
+ * Parse `X-OAuth-Scopes` (pass-3 M4, pass-4 L2). Absent header =
+ * unknown (fine-grained PAT). An EMPTY header means no scopes
+ * granted for every credential type except a fine-grained token
+ * (`github_pat_`), whose per-repo permissions send no usable header.
  */
 internal fun parseOAuthScopesHeader(
     header: String?,
@@ -155,9 +152,12 @@ internal fun parseOAuthScopesHeader(
     if (header == null) return null
     val scopes = header.split(',').map { it.trim() }.filter { it.isNotEmpty() }
     if (scopes.isNotEmpty()) return scopes
-    val classic = token != null &&
-        (token.startsWith("ghp_") || token.startsWith("gho_"))
-    return if (classic) emptyList() else null
+    // Pass-4 L2: only a fine-grained PAT (`github_pat_`) has an
+    // unknowable scope set. Every other credential type — classic
+    // `ghp_`/`gho_`, OAuth `ghu_`/`ghs_`/`ghr_`, legacy 40-hex —
+    // reporting an empty header was granted NO scopes.
+    val fineGrained = token?.startsWith("github_pat_") == true
+    return if (fineGrained) null else emptyList()
 }
 
 /** GitHub error body -> human detail, incl. the errors[] validation list. */
@@ -191,8 +191,7 @@ class GitHubClient(
     private val http: OkHttpClient = defaultHttp(),
     baseUrl: String = "https://api.github.com",
 ) {
-    // The token must only ever go to api.github.com over https (loopback
-    // http is allowed for a local test double). Audit A5.
+    // The token must only ever go to api.github.com over https. Audit A5.
     private val baseUrl: String = requireGitHubBaseUrl(baseUrl)
 
     /** Validated `/repos/{owner}/{repo}` — owner/repo can never be a path. */
@@ -208,17 +207,22 @@ class GitHubClient(
 
     /** GET /user — also the PAT validation call used by the connect dialog. */
     suspend fun me(): GitHubUser {
-        val result = requestWithHeaders("GET", "/user")
+        // Capture the credential ONCE (pass-4 L2): re-reading the
+        // provider after the request could parse scopes against a
+        // different token than the one that was sent.
+        val token = tokenProvider()?.takeIf { it.isNotBlank() }
+            ?: throw GitHubException(401, "GitHub is not connected (no token stored)")
+        val result = requestWithHeaders("GET", "/user", tokenOverride = token)
         val json = result.body.asObject()
         return GitHubUser(
             login = json.str("login") ?: throw GitHubException(0, "GitHub user response missing login"),
             id = json.long("id") ?: 0L,
             name = json.str("name"),
-            avatarUrl = json.str("avatar_url"),
-            htmlUrl = json.str("html_url"),
+            avatarUrl = safeGitHubUrl(json.str("avatar_url")),
+            htmlUrl = safeGitHubUrl(json.str("html_url")),
             oauthScopes = parseOAuthScopesHeader(
                 result.headers["x-oauth-scopes"],
-                tokenProvider(),
+                token,
             ),
         )
     }
@@ -242,8 +246,12 @@ class GitHubClient(
                 owner = repo.obj("owner")?.str("login") ?: fullName.substringBefore('/'),
                 name = repo.str("name") ?: fullName.substringAfter('/'),
                 private = repo.bool("private") ?: false,
-                defaultBranch = repo.str("default_branch") ?: "main",
-                htmlUrl = repo.str("html_url"),
+                // Pass-4 L2: never guess "main" — a wrong default
+                // defeats the default-branch fence. No field, no repo.
+                defaultBranch = repo.str("default_branch")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: return@mapNotNull null,
+                htmlUrl = safeGitHubUrl(repo.str("html_url")),
                 description = repo.str("description"),
                 updatedAt = repo.str("updated_at"),
             )
@@ -254,7 +262,12 @@ class GitHubClient(
     /** Default branch of a repo, for the default-branch write fence. */
     suspend fun defaultBranch(owner: String, repo: String): String =
         request("GET", repoPath(owner, repo)).asObject()
-            .str("default_branch") ?: "main"
+            .str("default_branch")?.takeIf { it.isNotBlank() }
+            // Pass-4 L2: guessing "main" would fence the wrong branch.
+            ?: throw GitHubException(
+                0,
+                "GitHub repo response missing default_branch",
+            )
 
     /** HEAD sha of [branch], or null if the branch does not exist. */
     suspend fun branchSha(owner: String, repo: String, branch: String): String? {
@@ -335,7 +348,7 @@ class GitHubClient(
             "Push takes 1-$MAX_PUSH_FILES files per commit " +
                 "(${files.size} given). Split the push."
         }
-        val totalChars = files.sumOf { it.content.length }
+        val totalChars = files.sumOf { it.content.length.toLong() }
         require(totalChars <= MAX_PUSH_CHARS) {
             "Pushed content is too large for one commit " +
                 "($totalChars chars, max $MAX_PUSH_CHARS). Split the push."
@@ -382,9 +395,12 @@ class GitHubClient(
         val baseTreeSha = headCommit.obj("tree")?.str("sha")
             ?: throw GitHubException(0, "Could not read base tree of $owner/$repo@$branch")
 
-        // Preserve the existing mode of overwritten paths (executable
-        // bit, symlink) instead of silently flattening to 100644 (L5).
-        // Best-effort: a truncated/failed tree read falls back to 100644.
+        // Existing modes of overwritten paths (pass-4 M1): a symlink
+        // is never overwritten, an executable needs the
+        // executable-config confirmation (its exec bit survives).
+        // Best-effort tree read: a truncated/failed read falls back
+        // to writing a regular 100644 file, which flattens a symlink
+        // to a plain file — the safe direction.
         val existingModes: Map<String, String> = runCatching {
             request(
                 "GET",
@@ -396,6 +412,13 @@ class GitHubClient(
                 if (obj.str("type") == "blob") path to mode else null
             }.toMap()
         }.getOrDefault(emptyMap())
+        for ((index, _) in files.withIndex()) {
+            requireExistingGitModeAllowed(
+                normalizedPaths[index],
+                existingModes[normalizedPaths[index]],
+                confirmExecutableConfig,
+            )
+        }
 
         val treeEntries = files.mapIndexed { index, file ->
             val blob = request(
@@ -459,16 +482,18 @@ class GitHubClient(
         requireValidGitRefName(base, "PR base branch")
         requireNoSecretMaterial(title, "the PR title")
         requireNoSecretMaterial(body, "the PR body")
-        val changed = request(
-            "GET",
-            "${repoPath(owner, repo)}/compare/" +
-                "${base.urlPath()}...${head.urlPath()}",
-        ).asObject()["files"].asArray().mapNotNull { item ->
-            val obj = item.asObjectOrNull() ?: return@mapNotNull null
-            val filename = obj.str("filename") ?: return@mapNotNull null
-            GitHubChangedFile(filename, obj.str("previous_filename"))
-        }
-        requirePullRequestDiffAllowed(changed, confirmExecutableConfig)
+        val compare = parseCompareChangedFiles(
+            request(
+                "GET",
+                "${repoPath(owner, repo)}/compare/" +
+                    "${base.urlPath()}...${head.urlPath()}",
+            ),
+        )
+        requirePullRequestDiffAllowed(
+            compare.files,
+            confirmExecutableConfig,
+            unknownDiff = compare.unknownDiff,
+        )
         val json = request(
             "POST", "${repoPath(owner, repo)}/pulls",
             body = mapOf(
@@ -482,7 +507,7 @@ class GitHubClient(
         return GitHubPullRequest(
             number = (json.long("number") ?: 0L).toInt(),
             title = json.str("title") ?: title,
-            htmlUrl = json.str("html_url"),
+            htmlUrl = safeGitHubUrl(json.str("html_url")),
             draft = json.bool("draft") ?: true,
             state = json.str("state") ?: "open",
         )
@@ -497,8 +522,10 @@ class GitHubClient(
         method: String,
         path: String,
         body: Any? = null,
+        tokenOverride: String? = null,
     ): GitHubHttpResult {
-        val token = tokenProvider()?.takeIf { it.isNotBlank() }
+        val token = tokenOverride
+            ?: tokenProvider()?.takeIf { it.isNotBlank() }
             ?: throw GitHubException(401, "GitHub is not connected (no token stored)")
         return gitHubApiRequest(http, baseUrl, token, method, path, body)
     }
@@ -547,6 +574,43 @@ class GitHubClient(
         /** Shared guarded client (cleartext/downgrade/redirect rules). */
         fun defaultHttp(): OkHttpClient = Http.standard
     }
+}
+
+/** Compare-diff parse result: files plus "some entries unreadable". */
+internal data class GitHubCompareDiff(
+    val files: List<GitHubChangedFile>,
+    val unknownDiff: Boolean,
+)
+
+/**
+ * Parse a compare response WITHOUT silently dropping entries
+ * (pass-4 M9): a non-array/missing `files`, a non-object entry, or
+ * an entry without a filename makes the diff UNKNOWN (confirmation
+ * required), because dropped entries defeat both the 300-file cap
+ * and the secret/executable check.
+ */
+internal fun parseCompareChangedFiles(body: Any?): GitHubCompareDiff {
+    val obj = body.asObjectOrNull()
+        ?: return GitHubCompareDiff(emptyList(), unknownDiff = true)
+    val rawFiles = obj["files"] as? List<*>
+        ?: return GitHubCompareDiff(emptyList(), unknownDiff = true)
+    var unknown = false
+    val files = mutableListOf<GitHubChangedFile>()
+    for (item in rawFiles) {
+        val entry = item.asObjectOrNull()
+        val filename = entry?.str("filename")?.takeIf { it.isNotBlank() }
+        if (entry == null || filename == null) {
+            unknown = true
+            continue
+        }
+        val previous = entry["previous_filename"]
+        if (previous != null && previous !is String) unknown = true
+        files += GitHubChangedFile(
+            filename,
+            (previous as? String)?.takeIf { it.isNotBlank() },
+        )
+    }
+    return GitHubCompareDiff(files, unknownDiff = unknown)
 }
 
 /** Parsed response body plus lower-cased response headers. */
@@ -607,6 +671,16 @@ private suspend fun gitHubApiRequestOnce(
     path: String,
     body: Any?,
 ): GitHubHttpResult = withContext(Dispatchers.IO) {
+    // Pass-4 M4: a malformed stored token must never reach the
+    // Authorization header — OkHttp's validation exception embeds
+    // the header value, i.e. the full credential.
+    if (!isValidGitHubHeaderToken(token)) {
+        throw GitHubException(
+            401,
+            "Stored GitHub credential is malformed. Tell the user " +
+                "to reconnect GitHub from the menu → Connectors.",
+        )
+    }
     val builder = Request.Builder()
         .url(baseUrl + path)
         .header("Authorization", "Bearer $token")

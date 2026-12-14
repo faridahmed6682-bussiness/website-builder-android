@@ -17,6 +17,7 @@ import java.util.Base64
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -102,6 +103,14 @@ class CookieVault(context: Context, private val uid: String) {
         /** Existing saved sign-ins an import would evict for the cap. */
         val evictionCount: Int = 0,
         val evictionDomains: List<String> = emptyList(),
+        /**
+         * Exact vault keys (domain|path|name, never values) the preview
+         * approved for overwrite/eviction. Import re-checks these sets
+         * inside the lock, so a same-count swap while the dialog was up
+         * cannot replace different sign-ins than the user approved.
+         */
+        val overwriteKeys: Set<String> = emptySet(),
+        val evictionKeys: Set<String> = emptySet(),
     )
 
     /** Counts + domains only — safe to show in UI. Never carries values. */
@@ -131,18 +140,37 @@ class CookieVault(context: Context, private val uid: String) {
     // on the normal path.
 
     /** Claim jar ownership for a new tab/session; returns its generation. */
-    fun beginSession(): Long {
+    fun beginSession(): Long = synchronized(SESSION_LOCK) {
+        // Generation/owner/ready move as one transition: an interleaved
+        // endSession from the previous fragment must not null the new
+        // owner or bump past the new generation (audit L1).
         val generation = JAR_GENERATION.incrementAndGet()
         JAR_OWNER_HASH = uidHash()
         JAR_READY_GENERATION = -1L
-        return generation
+        generation
     }
 
-    fun isCurrentSession(generation: Long): Boolean =
+    fun isCurrentSession(generation: Long): Boolean = synchronized(SESSION_LOCK) {
         generation == JAR_GENERATION.get() && JAR_OWNER_HASH == uidHash()
+    }
 
-    fun isSessionReady(generation: Long): Boolean =
-        isCurrentSession(generation) && JAR_READY_GENERATION == generation
+    fun isSessionReady(generation: Long): Boolean = synchronized(SESSION_LOCK) {
+        generation == JAR_GENERATION.get() && JAR_OWNER_HASH == uidHash() &&
+            JAR_READY_GENERATION == generation
+    }
+
+    /** Atomically mark [generation] ready iff it is still current. */
+    private fun markSessionReady(generation: Long): Boolean =
+        synchronized(SESSION_LOCK) {
+            if (generation == JAR_GENERATION.get() &&
+                JAR_OWNER_HASH == uidHash()
+            ) {
+                JAR_READY_GENERATION = generation
+                true
+            } else {
+                false
+            }
+        }
 
     /**
      * End [generation] if it is still current (jar already cleared by the
@@ -150,10 +178,14 @@ class CookieVault(context: Context, private val uid: String) {
      * the jar now and must not be disturbed.
      */
     fun endSession(generation: Long) {
-        if (isCurrentSession(generation)) {
-            JAR_READY_GENERATION = -1L
-            JAR_OWNER_HASH = null
-            JAR_GENERATION.incrementAndGet()
+        synchronized(SESSION_LOCK) {
+            if (generation == JAR_GENERATION.get() &&
+                JAR_OWNER_HASH == uidHash()
+            ) {
+                JAR_READY_GENERATION = -1L
+                JAR_OWNER_HASH = null
+                JAR_GENERATION.incrementAndGet()
+            }
         }
     }
 
@@ -163,21 +195,37 @@ class CookieVault(context: Context, private val uid: String) {
         internal val ownerHash: String,
         internal val vaultVersion: Long,
         internal val headers: Map<String, String?>,
+        internal val sequence: Long = 0L,
     )
 
     /**
      * Capture jar headers for [urls] synchronously (getCookie is a plain
-     * read), tagged with the owning generation and vault version. The
-     * merge may run later on a process scope: [harvestCapture] drops it
-     * if the vault changed since capture (clear/import/another harvest),
-     * so a stale snapshot can never resurrect cleared sign-ins or revert
-     * newer ones. Null when this generation does not own a restored jar.
+     * read), tagged with the owning generation, this uid's clear/import
+     * epoch, and a capture sequence. The merge may run later on a
+     * process scope: [harvestCapture] drops it if this uid's vault was
+     * cleared/imported since capture, or if a newer capture for the
+     * same URL set already merged, so a stale snapshot can never
+     * resurrect cleared sign-ins or revert newer ones for that page.
+     * Ordinary harvest saves do NOT invalidate captures (audit M5).
+     * Null when this generation does not own a restored jar.
      */
     fun captureHarvest(urls: Collection<String>, generation: Long): HarvestCapture? {
         if (!isSessionReady(generation)) return null
         val manager = CookieManager.getInstance()
         val headers = urls.associateWith { url -> runCatching { manager.getCookie(url) }.getOrNull() }
-        return HarvestCapture(generation, uidHash(), VAULT_VERSION.get(), headers)
+        return HarvestCapture(
+            generation, uidHash(), vaultVersion(), headers,
+            HARVEST_SEQUENCE.incrementAndGet(),
+        )
+    }
+
+    /** This uid's clear/import epoch (see [VAULT_VERSIONS]). */
+    private fun vaultVersion(): Long =
+        VAULT_VERSIONS.computeIfAbsent(uidHash()) { AtomicLong(0) }.get()
+
+    private fun bumpVaultVersion() {
+        VAULT_VERSIONS.computeIfAbsent(uidHash()) { AtomicLong(0) }
+            .incrementAndGet()
     }
 
     // ------------------------------------------------------------------ import
@@ -197,14 +245,9 @@ class CookieVault(context: Context, private val uid: String) {
         // dropped.
         val live = capCookies(distinctLive(parsed, nowSec), nowSec)
         val existing = synchronized(lock) { loadLocked() }
-        val existingKeys = existing.map { keyOf(it) }.toSet()
-        val overwrites = live.filter { keyOf(it) in existingKeys }
-        val merged = existing.associateBy { keyOf(it) }.toMutableMap()
-        for (cookie in live) merged[keyOf(cookie)] = cookie
-        val cappedKeys = capCookies(merged.values.toList(), nowSec).map { keyOf(it) }.toSet()
-        val evicted = existing.filter {
-            keyOf(it) !in cappedKeys && keyOf(it) !in overwrites.map { c -> keyOf(c) }.toSet()
-        }
+        val (overwriteKeys, evictionKeys) = importChangeSets(existing, live, nowSec)
+        val overwrites = existing.filter { keyOf(it) in overwriteKeys }
+        val evicted = existing.filter { keyOf(it) in evictionKeys }
         return ImportPreview(
             imported = live.size,
             skipped = parsed.size - live.size,
@@ -215,6 +258,8 @@ class CookieVault(context: Context, private val uid: String) {
             evictionCount = evicted.size,
             evictionDomains = evicted
                 .map { it.domain.removePrefix(".") }.distinct().sorted(),
+            overwriteKeys = overwriteKeys,
+            evictionKeys = evictionKeys,
         )
     }
 
@@ -222,14 +267,18 @@ class CookieVault(context: Context, private val uid: String) {
      * Import into the vault and inject exactly the saved set into the jar.
      * [generation], when given, must be the restored jar owner — importing
      * into a jar that still holds another account's cookies would mix
-     * sessions. [expectedOverwrites] is the preview's overwrite count:
-     * if more sign-ins would be replaced than the user approved (the
-     * vault changed while the dialog was up), nothing is imported.
+     * sessions. [expectedOverwrites] is the preview's overwrite count
+     * (legacy check); [expectedOverwriteKeys]/[expectedEvictionKeys]
+     * are the preview's exact key sets: if the vault changed while the
+     * dialog was up so different sign-ins would be replaced/evicted
+     * than the user approved, nothing is imported.
      */
     fun importCookiesTxt(
         text: String,
         generation: Long? = null,
         expectedOverwrites: Int? = null,
+        expectedOverwriteKeys: Set<String>? = null,
+        expectedEvictionKeys: Set<String>? = null,
     ): ImportResult {
         require(text.length <= MAX_IMPORT_CHARS) { "cookies.txt is too large (max 2 MB)." }
         if (generation != null && !isSessionReady(generation)) {
@@ -247,9 +296,17 @@ class CookieVault(context: Context, private val uid: String) {
                 throw IllegalStateException("The browser account changed; import cancelled.")
             }
             val existing = loadLocked()
-            val existingKeys = existing.map { keyOf(it) }.toSet()
-            overwriteCount = live.count { keyOf(it) in existingKeys }
-            if (expectedOverwrites != null && overwriteCount > expectedOverwrites) {
+            val (overwriteKeys, evictionKeys) =
+                importChangeSets(existing, live, nowSec)
+            overwriteCount = overwriteKeys.size
+            evictedCount = evictionKeys.size
+            if ((expectedOverwrites != null &&
+                    overwriteCount > expectedOverwrites) ||
+                (expectedOverwriteKeys != null &&
+                    overwriteKeys != expectedOverwriteKeys) ||
+                (expectedEvictionKeys != null &&
+                    evictionKeys != expectedEvictionKeys)
+            ) {
                 throw IllegalStateException(
                     "Saved sign-ins changed while importing; review the import again."
                 )
@@ -257,18 +314,32 @@ class CookieVault(context: Context, private val uid: String) {
             val merged = existing.associateBy { keyOf(it) }.toMutableMap()
             for (cookie in live) merged[keyOf(cookie)] = cookie
             val capped = capCookies(merged.values.toList(), nowSec)
-            val cappedKeys = capped.map { keyOf(it) }.toSet()
-            evictedCount = existing.count {
-                keyOf(it) !in cappedKeys && keyOf(it) !in live.map { c -> keyOf(c) }.toSet()
-            }
             if (!sameCookies(existing, capped)) {
                 saveLocked(capped)
             }
-            VAULT_VERSION.incrementAndGet()
+            // Import invalidates this uid's outstanding harvest captures
+            // (they must not revert the imported sessions); other uids'
+            // captures are untouched.
+            bumpVaultVersion()
             // Inject exactly what was saved (the live subset of the capped
-            // merge), never cookies the cap evicted.
+            // merge), never cookies the cap evicted. A timeout is not
+            // success: the vault is saved, but the jar may not hold the
+            // sessions yet, so say so instead of reporting signed-in.
             val liveKeys = live.map { keyOf(it) }.toSet()
-            inject(capped.filter { keyOf(it) in liveKeys })
+            if (!inject(capped.filter { keyOf(it) in liveKeys })) {
+                throw IllegalStateException(
+                    "Cookies were saved, but signing in with them could " +
+                        "not be confirmed; reopen the browser tab."
+                )
+            }
+            if (generation != null && !isCurrentSession(generation)) {
+                // Superseded mid-inject: the next restore (waiting on
+                // this lock) clears the jar first, so nothing leaks;
+                // still report the switch honestly.
+                throw IllegalStateException(
+                    "The browser account changed while importing."
+                )
+            }
         }
         return ImportResult(
             imported = live.size,
@@ -361,11 +432,28 @@ class CookieVault(context: Context, private val uid: String) {
             if (changed) saveLocked(live)
             // Superseded while clearing/loading: do not inject into a jar
             // another account now owns; its restore clears + injects.
+            // The jar was already cleared above and nothing was injected,
+            // so there is nothing of this account left to re-clear.
             if (generation != null && !isCurrentSession(generation)) return -1
-            inject(live)
-            if (generation != null) {
-                if (!isCurrentSession(generation)) return -1
-                JAR_READY_GENERATION = generation
+            val injected = inject(live)
+            if (!injected) {
+                // Partial injection must not read as READY: the first
+                // harvest is authoritative and would delete vault rows
+                // whose setCookie had not landed. Re-clear (still under
+                // the lock, so no other restore can interleave) and
+                // fail closed; Go retries the whole restore.
+                clearRuntimeJarBlocking()
+                return -1
+            }
+            if (generation != null && !markSessionReady(generation)) {
+                // Superseded during inject: this account's cookies are
+                // now live in the app-global jar after prepare's
+                // confirmed clear. Re-clear before releasing the lock
+                // (the next restore is waiting on it and cannot have
+                // injected yet), so sign-out never completes with the
+                // outgoing session still usable by another WebView.
+                clearRuntimeJarBlocking()
+                return -1
             }
             return live.size
         }
@@ -390,10 +478,12 @@ class CookieVault(context: Context, private val uid: String) {
     /**
      * Inject cookies into the runtime jar with their attributes intact,
      * waiting for the setCookie callbacks so a navigation right after
-     * restore/import cannot race ahead signed-out. Blocking: call off
-     * the main thread.
+     * restore/import cannot race ahead signed-out. Returns false when
+     * the callbacks did not all confirm within the timeout (the jar
+     * may be only partly filled; callers must fail closed).
+     * Blocking: call off the main thread.
      */
-    fun inject(cookies: List<VaultCookie>) {
+    fun inject(cookies: List<VaultCookie>): Boolean {
         val manager = CookieManager.getInstance()
         manager.setAcceptCookie(true)
         val valid = cookies.filter {
@@ -424,12 +514,14 @@ class CookieVault(context: Context, private val uid: String) {
             if (cookie.httpOnly) sb.append("; HttpOnly")
             manager.setCookie(url, sb.toString()) { latch.countDown() }
         }
-        try {
+        val confirmed = try {
             latch.await(5, TimeUnit.SECONDS)
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
+            false
         }
         manager.flush()
+        return confirmed
     }
 
     /**
@@ -453,10 +545,11 @@ class CookieVault(context: Context, private val uid: String) {
             HarvestCapture(
                 generation = -1L,
                 ownerHash = uidHash(),
-                vaultVersion = VAULT_VERSION.get(),
+                vaultVersion = vaultVersion(),
                 headers = urls.associateWith { url ->
                     runCatching { manager.getCookie(url) }.getOrNull()
                 },
+                sequence = HARVEST_SEQUENCE.incrementAndGet(),
             )
         }
         return harvestCapture(capture)
@@ -464,17 +557,26 @@ class CookieVault(context: Context, private val uid: String) {
 
     /**
      * Merge a previously captured jar snapshot into this vault. Dropped
-     * (returns 0) when the capture belongs to another uid or the vault
-     * changed since capture (clear/import/newer harvest), so a destroy-
-     * time snapshot finishing after an account switch can neither leak
-     * across accounts nor resurrect cleared sign-ins.
+     * (returns 0) when the capture belongs to another uid, this uid's
+     * vault was cleared/imported since capture, or a newer capture for
+     * the same URL set already merged, so a destroy-time snapshot
+     * finishing after an account switch can neither leak across
+     * accounts nor resurrect cleared sign-ins. A harvest save by
+     * another page/uid no longer drops it (audit M5).
      */
     fun harvestCapture(capture: HarvestCapture): Int {
         if (capture.ownerHash != uidHash()) return 0
         val nowSec = System.currentTimeMillis() / 1000
         var seen = 0
         synchronized(lock) {
-            if (capture.vaultVersion != VAULT_VERSION.get()) return 0
+            val urlKey = capture.ownerHash + "|" +
+                capture.headers.keys.sorted().joinToString("|")
+            val lastMerged = LAST_MERGED_HARVEST[urlKey] ?: 0L
+            if (!harvestCaptureAcceptable(
+                    capture.vaultVersion, vaultVersion(),
+                    capture.sequence, lastMerged,
+                )
+            ) return 0
             val original = loadLocked()
             var merged = original
             for ((url, header) in capture.headers) {
@@ -487,20 +589,39 @@ class CookieVault(context: Context, private val uid: String) {
             if (!sameCookies(original, merged)) {
                 saveLocked(merged)
             }
+            if (LAST_MERGED_HARVEST.size > 512) LAST_MERGED_HARVEST.clear()
+            LAST_MERGED_HARVEST[urlKey] = capture.sequence
         }
         runCatching { CookieManager.getInstance().flush() }
         return seen
     }
 
-    /** Clear the jar only if [generation] still owns it. Blocking. */
-    fun clearRuntimeJarIfCurrent(generation: Long): Boolean {
-        if (!isCurrentSession(generation)) return false
-        val cleared = clearRuntimeJarBlocking()
-        if (cleared && isCurrentSession(generation)) {
-            JAR_READY_GENERATION = -1L
+    /**
+     * Clear the jar only if [generation] still owns it. Blocking.
+     * Serialised on the same lock restore holds for clear+inject: a
+     * prepare clear can no longer confirm "empty" while an in-flight
+     * restore then injects the outgoing account's cookies after it
+     * (audit H2) — it waits out the restore, then clears what it
+     * injected, or finds itself superseded and touches nothing.
+     */
+    fun clearRuntimeJarIfCurrent(generation: Long): Boolean =
+        synchronized(lock) {
+            if (!shouldClearJarFor(generation, JAR_GENERATION.get()) ||
+                !isCurrentSession(generation)
+            ) {
+                false
+            } else {
+                val cleared = clearRuntimeJarBlocking()
+                if (cleared) {
+                    synchronized(SESSION_LOCK) {
+                        if (JAR_READY_GENERATION == generation) {
+                            JAR_READY_GENERATION = -1L
+                        }
+                    }
+                }
+                cleared
+            }
         }
-        return cleared
-    }
 
     fun status(): Status {
         // Metadata only: counting sign-ins must not decrypt every value.
@@ -546,28 +667,55 @@ class CookieVault(context: Context, private val uid: String) {
     }
 
     /**
-     * Wipe saved sign-ins: vault file, runtime jar, and the Keystore key.
+     * Wipe saved sign-ins: vault file, Keystore key, and — only when
+     * [generation] still owns it — the runtime jar. Returns true when
+     * the vault is gone and the jar is confirmed empty or no longer
+     * this generation's to clear.
+     *
+     * The vault/key deletion is per-uid and unconditional, but the jar
+     * is app-global: a clear queued by account A that runs after an
+     * account switch must not wipe account B's restored jar (B's next
+     * authoritative harvest would then delete B's vault rows), so the
+     * generation is re-checked inside the lock (audit H1). A null
+     * [generation] keeps the legacy unconditional jar clear for
+     * callers with no session; the fragment always passes its own.
      * (App sign-out alone should only clear the runtime jar via
      * [clearRuntimeJar]; the encrypted vault can stay for the same uid.)
      */
-    fun clear() {
-        synchronized(lock) {
-            // Invalidate any in-flight harvest capture first: it must not
-            // resurrect the sign-ins being cleared.
-            VAULT_VERSION.incrementAndGet()
-            if (vaultFile.exists()) vaultFile.delete()
-            // A leftover encrypted .tmp must not linger after the key goes.
-            runCatching { File(vaultFile.parentFile, vaultFile.name + ".tmp").delete() }
-            runCatching { File(vaultFile.parentFile, vaultFile.name + ".bak").delete() }
-            try {
-                val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-                if (keyStore.containsAlias(keyAlias())) keyStore.deleteEntry(keyAlias())
-            } catch (e: Exception) {
-                // Key already gone / unavailable: the ciphertext file is deleted,
-                // which is what protects the values.
+    fun clear(generation: Long? = null): Boolean = synchronized(lock) {
+        // Invalidate this uid's in-flight harvest captures first: they
+        // must not resurrect the sign-ins being cleared. Other uids'
+        // captures keep their own epoch and are unaffected.
+        bumpVaultVersion()
+        if (vaultFile.exists()) vaultFile.delete()
+        // A leftover encrypted .tmp must not linger after the key goes.
+        runCatching { File(vaultFile.parentFile, vaultFile.name + ".tmp").delete() }
+        runCatching { File(vaultFile.parentFile, vaultFile.name + ".bak").delete() }
+        try {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (keyStore.containsAlias(keyAlias())) keyStore.deleteEntry(keyAlias())
+        } catch (e: Exception) {
+            // Key already gone / unavailable: the ciphertext file is deleted,
+            // which is what protects the values.
+        }
+        when {
+            generation == null -> clearRuntimeJarBlocking()
+            shouldClearJarFor(generation, JAR_GENERATION.get()) &&
+                isCurrentSession(generation) -> {
+                // Wait for the jar clear to be confirmed (call off main).
+                val cleared = clearRuntimeJarBlocking()
+                if (cleared) {
+                    synchronized(SESSION_LOCK) {
+                        if (JAR_READY_GENERATION == generation) {
+                            JAR_READY_GENERATION = -1L
+                        }
+                    }
+                }
+                cleared
             }
-            // Wait for the jar clear to be confirmed (call off main).
-            clearRuntimeJarBlocking()
+            // Superseded: the next account owns the jar; deleting this
+            // uid's vault was the whole job and it is done.
+            else -> true
         }
     }
 
@@ -682,7 +830,10 @@ class CookieVault(context: Context, private val uid: String) {
             }
             runCatching { bak.delete() }
         }
-        VAULT_VERSION.incrementAndGet()
+        // No version bump here: an ordinary save (harvest, restore
+        // prune, legacy migration rewrite) must not invalidate
+        // outstanding captures — only clear/import bump the per-uid
+        // epoch (audit M5).
     }
 
     private fun capCookies(cookies: List<VaultCookie>): List<VaultCookie> =
@@ -732,10 +883,17 @@ class CookieVault(context: Context, private val uid: String) {
         if (vaultFile.length() > MAX_VAULT_BYTES) {
             throw IOException("Saved sign-ins file is too large or corrupt.")
         }
+        // Key/IO/header failure is an ERROR, never an empty vault:
+        // callers treat the result as authoritative, so reading a
+        // transient Keystore failure as "no sign-ins" would let the
+        // next harvest overwrite the intact encrypted vault with only
+        // fresh rows (audit M6). Only a missing file is empty.
+        // Restore fails closed on the exception; clear-saved-sign-ins
+        // remains the user's way out of a permanently broken vault.
         val key = try {
             secretKey()
         } catch (e: Exception) {
-            return emptyList()
+            throw IOException("Saved sign-ins key is unavailable.", e)
         }
         val decoder = Base64.getDecoder()
         val out = mutableListOf<VaultCookie>()
@@ -743,9 +901,9 @@ class CookieVault(context: Context, private val uid: String) {
         try {
             vaultFile.bufferedReader(Charsets.UTF_8).useLines { lines ->
                 val iterator = lines.iterator()
-                if (!iterator.hasNext() || iterator.next() != FILE_HEADER) {
-                    return emptyList()
-                }
+                requireVaultHeader(
+                    if (iterator.hasNext()) iterator.next() else null
+                )
                 while (iterator.hasNext() && out.size < MAX_COOKIES) {
                     val line = iterator.next()
                     if (line.isBlank()) continue
@@ -808,8 +966,11 @@ class CookieVault(context: Context, private val uid: String) {
                     )
                 }
             }
+        } catch (e: IOException) {
+            // Mid-read failure: a partial list is not authoritative.
+            throw e
         } catch (e: Exception) {
-            return out
+            throw IOException("Saved sign-ins could not be read.", e)
         }
         if (sawLegacyRecord) {
             // One-time forced migration even when nothing else changed.
@@ -836,20 +997,47 @@ class CookieVault(context: Context, private val uid: String) {
         private val GLOBAL_LOCK = Any()
 
         // Jar ownership sequencing (see beginSession). Process-wide
-        // because CookieManager itself is process-wide.
+        // because CookieManager itself is process-wide. Transitions
+        // are atomic under SESSION_LOCK (audit L1); lock order is
+        // always GLOBAL_LOCK -> SESSION_LOCK, never the reverse.
+        private val SESSION_LOCK = Any()
         private val JAR_GENERATION = AtomicLong(0)
         @Volatile private var JAR_OWNER_HASH: String? = null
         @Volatile private var JAR_READY_GENERATION: Long = -1L
 
-        /** Bumped on every vault write/clear; invalidates stale captures. */
-        private val VAULT_VERSION = AtomicLong(0)
+        /**
+         * Per-uid clear/import epoch, keyed by uid hash. Bumped ONLY
+         * on clear/import of that uid: a harvest save, a legacy
+         * migration rewrite, or another account's vault write must not
+         * drop legitimate captures (audit M5).
+         */
+        private val VAULT_VERSIONS = ConcurrentHashMap<String, AtomicLong>()
+
+        /** Capture ordering: a newer same-URL capture wins (M5). */
+        private val HARVEST_SEQUENCE = AtomicLong(0)
+        private val LAST_MERGED_HARVEST = ConcurrentHashMap<String, Long>()
 
         /**
-         * Invalidate jar ownership without a fragment (sign-out with no
-         * browser tab): stale harvests/restores are dropped afterwards.
+         * Clear the runtime jar and wait, without a vault instance.
+         * Serialised with restore's clear+inject on GLOBAL_LOCK, so it
+         * cannot confirm "empty" and then have an in-flight restore
+         * inject the outgoing account's cookies after it (audit H2).
          */
-        /** Clear the runtime jar and wait, without a vault instance. */
-        fun clearRuntimeJarBlockingStandalone(timeoutMs: Long = 5_000L): Boolean {
+        fun clearRuntimeJarBlockingStandalone(timeoutMs: Long = 5_000L): Boolean =
+            synchronized(GLOBAL_LOCK) { clearJarBlockingLocked(timeoutMs) }
+
+        /**
+         * No-fragment sign-out: invalidate jar ownership and clear the
+         * jar as one serialised step (see above). Returns the clear
+         * confirmation.
+         */
+        fun clearJarAndInvalidateBlocking(timeoutMs: Long = 5_000L): Boolean =
+            synchronized(GLOBAL_LOCK) {
+                invalidateJarSession()
+                clearJarBlockingLocked(timeoutMs)
+            }
+
+        private fun clearJarBlockingLocked(timeoutMs: Long): Boolean {
             val latch = CountDownLatch(1)
             val manager = CookieManager.getInstance()
             manager.removeAllCookies { latch.countDown() }
@@ -862,10 +1050,66 @@ class CookieVault(context: Context, private val uid: String) {
             }
         }
 
+        /**
+         * Invalidate jar ownership without a fragment (sign-out with no
+         * browser tab): stale harvests/restores are dropped afterwards.
+         */
         fun invalidateJarSession() {
-            JAR_READY_GENERATION = -1L
-            JAR_OWNER_HASH = null
-            JAR_GENERATION.incrementAndGet()
+            synchronized(SESSION_LOCK) {
+                JAR_READY_GENERATION = -1L
+                JAR_OWNER_HASH = null
+                JAR_GENERATION.incrementAndGet()
+            }
+        }
+
+        /** Pure: may [generation] clear the jar at [currentGeneration]? */
+        internal fun shouldClearJarFor(
+            generation: Long,
+            currentGeneration: Long,
+        ): Boolean = generation >= 0 && generation == currentGeneration
+
+        /**
+         * Pure harvest-capture gate: same clear/import epoch as at
+         * capture, and not older than the last capture merged for the
+         * same URL set.
+         */
+        internal fun harvestCaptureAcceptable(
+            captureVersion: Long,
+            currentVersion: Long,
+            captureSequence: Long,
+            lastMergedSequence: Long,
+        ): Boolean =
+            captureVersion == currentVersion &&
+                captureSequence > lastMergedSequence
+
+        /** Pure: a present vault file must carry the exact header. */
+        internal fun requireVaultHeader(firstLine: String?) {
+            if (firstLine != FILE_HEADER) {
+                throw IOException(
+                    "Saved sign-ins file is corrupt (bad header)."
+                )
+            }
+        }
+
+        /**
+         * Pure import change sets: (overwrite keys, eviction keys) an
+         * import of [live] into [existing] would cause, computed the
+         * same way for preview and for the locked import re-check.
+         */
+        internal fun importChangeSets(
+            existing: List<VaultCookie>,
+            live: List<VaultCookie>,
+            nowSec: Long,
+        ): Pair<Set<String>, Set<String>> {
+            val existingKeys = existing.map { cookieKey(it) }.toSet()
+            val liveKeys = live.map { cookieKey(it) }.toSet()
+            val overwrites = liveKeys intersect existingKeys
+            val merged = existing.associateBy { cookieKey(it) }.toMutableMap()
+            for (cookie in live) merged[cookieKey(cookie)] = cookie
+            val cappedKeys = capCookies(merged.values.toList(), nowSec)
+                .map { cookieKey(it) }.toSet()
+            val evictions = existingKeys - cappedKeys - liveKeys
+            return overwrites to evictions
         }
 
         internal fun cookieKey(cookie: VaultCookie): String =
@@ -1012,6 +1256,7 @@ class CookieVault(context: Context, private val uid: String) {
                     }
                     continue
                 }
+                val freshPath = harvestFreshPath(urlPath)
                 if (!isValidCookie(host, "/", name, value)) continue
                 seen++
                 if (existing != null) {
@@ -1036,13 +1281,24 @@ class CookieVault(context: Context, private val uid: String) {
                         )
                     }
                 } else {
-                    // getCookie returns no attributes: keep the narrowest
-                    // safe shape (host-only, Secure+HttpOnly, bounded
-                    // lifetime, path / because the real path is unknown).
+                    // getCookie returns no attributes, so the real
+                    // path/flags are unknown. Keep the narrowest safe
+                    // shape: host-only, Secure+HttpOnly, bounded
+                    // lifetime, and the harvested URL's own path —
+                    // never widened to "/" (a cookie first seen under
+                    // /admin must not be re-injected for the whole
+                    // host; audit M11). Trade-off, accepted: a JS-set
+                    // cookie becomes HttpOnly on restore and site JS
+                    // that reads it may break after restart; the
+                    // alternative (persisting a session cookie as
+                    // script-readable) is the worse failure. A path
+                    // that cannot be stored safely (e.g. ';' matrix
+                    // params) is not widened to "/" either: skip it.
+                    if (!isValidCookie(host, freshPath, name, value)) continue
                     val fresh = VaultCookie(
                         domain = host,
                         includeSubdomains = false,
-                        path = "/",
+                        path = freshPath,
                         secure = true,
                         httpOnly = true,
                         expiresEpochSec = nowSec + SESSION_TTL_SEC,
@@ -1055,6 +1311,56 @@ class CookieVault(context: Context, private val uid: String) {
             }
             return merged.values.toList() to seen
         }
+        /**
+         * Path for a freshly harvested cookie: the harvested URL's own
+         * path ("/" only when harvested at the root), capped to the
+         * vault path limit. Never wider than where the cookie was
+         * observed being sent.
+         */
+        internal fun harvestFreshPath(urlPath: String): String {
+            val path = urlPath.ifEmpty { "/" }
+            return if (path.startsWith("/") && path.length <= 512) {
+                path
+            } else {
+                // Over-long/odd path: fall back to its first segment
+                // rather than "/" (still no wider than observed).
+                val first = path.trimStart('/').substringBefore('/')
+                if (first.isEmpty()) "/" else "/$first"
+            }
+        }
+
+        // Common public suffixes a Domain= attribute can never set;
+        // Chromium refuses them, so counting them in an import preview
+        // would promise sign-ins that never land (audit L8). Not the
+        // full PSL — the common shapes an export can contain.
+        private val PUBLIC_SUFFIXES = setOf(
+            "co.uk", "org.uk", "ac.uk", "com.au", "net.au", "org.au",
+            "com.bd", "net.bd", "org.bd", "co.in", "com.br", "com.cn",
+            "co.jp", "co.kr", "com.mx", "com.tr", "co.za", "com.sg",
+            "com.hk", "com.tw", "github.io", "appspot.com",
+            "herokuapp.com", "netlify.app", "vercel.app",
+        )
+
+        /**
+         * Import-only domain sanity: a public suffix, a single label
+         * (other than localhost), or an IP literal carrying a
+         * Domain= (include-subdomains) attribute can never be set by
+         * Chromium and is skipped at parse instead of previewed.
+         */
+        internal fun isImportableDomain(
+            domain: String,
+            includeSubdomains: Boolean,
+        ): Boolean {
+            val bare = domain.removePrefix(".").lowercase()
+            if (bare == "localhost") return true
+            if ('.' !in bare) return false
+            if (bare in PUBLIC_SUFFIXES) return false
+            val isIpLiteral = bare.all { it.isDigit() || it == '.' } ||
+                ':' in bare
+            if (isIpLiteral && includeSubdomains) return false
+            return true
+        }
+
         const val SOURCE_IMPORT = "import"
         const val SOURCE_HARVEST = "harvest"
         const val MAX_IMPORT_CHARS = 2_000_000
@@ -1130,14 +1436,22 @@ class CookieVault(context: Context, private val uid: String) {
                 val name = f[5].trim()
                 val value = f[6]
                 if (!isValidCookie(domain, path, name, value)) continue
+                val includeSubdomains =
+                    f[1].trim().equals("TRUE", ignoreCase = true)
+                if (!isImportableDomain(domain, includeSubdomains)) continue
+                val expires = f[4].trim().toLongOrNull() ?: 0
+                // Beyond the vault's expiry bound the row would be
+                // stored/injected once then dropped on next load;
+                // refuse it at parse so preview counts stay honest.
+                if (expires > MAX_EXPIRY_EPOCH_SEC) continue
                 out.add(
                     VaultCookie(
                         domain = domain,
-                        includeSubdomains = f[1].trim().equals("TRUE", ignoreCase = true),
+                        includeSubdomains = includeSubdomains,
                         path = path,
                         secure = f[3].trim().equals("TRUE", ignoreCase = true),
                         httpOnly = httpOnly,
-                        expiresEpochSec = f[4].trim().toLongOrNull() ?: 0,
+                        expiresEpochSec = expires,
                         name = name,
                         value = value,
                         source = SOURCE_IMPORT,

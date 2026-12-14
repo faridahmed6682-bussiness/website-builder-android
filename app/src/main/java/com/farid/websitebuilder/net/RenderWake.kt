@@ -197,9 +197,11 @@ class RenderWakePinger(
             generation++ // invalidate the old loop's pending writes
             job?.cancel()
             job = null
-            if (_state.value is RenderWakeState.Waking) {
-                _state.value = RenderWakeState.Idle
-            }
+            // Pass-4 L5: stop() also clears Ready/Failed, or an
+            // immediate start() is a freshness-window no-op despite
+            // the explicit stop.
+            _state.value = RenderWakeState.Idle
+            lastFinishedAtMs = 0L
         }
     }
 
@@ -257,8 +259,27 @@ class RenderWakePinger(
                 if (remainingMs <= 0) break
                 val round = withTimeoutOrNull(remainingMs) {
                     coroutineScope {
-                        val api = if (apiReady) null else async { ping(RenderWake.API_HEALTH_URL) }
-                        val worker = if (workerReady) null else async { ping(RenderWake.WORKER_HEALTH_URL) }
+                        // Pass-4 L5: a non-IO ping exception must
+                        // not escape runLoop leaving the chip stuck
+                        // in Waking; it is just a failed round.
+                        val api = if (apiReady) null else async {
+                            try {
+                                ping(RenderWake.API_HEALTH_URL)
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                null
+                            }
+                        }
+                        val worker = if (workerReady) null else async {
+                            try {
+                                ping(RenderWake.WORKER_HEALTH_URL)
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                null
+                            }
+                        }
                         (api?.await() to worker?.await())
                     }
                 } ?: break

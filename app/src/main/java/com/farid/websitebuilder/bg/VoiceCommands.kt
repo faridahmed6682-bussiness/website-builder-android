@@ -194,12 +194,34 @@ object VoiceCommands {
      * filler stripping), so starting a new sentence over the TTS does not
      * kill speech on its first word unless that word is a stop word.
      */
-    fun isBargeIn(partialTranscript: String): Boolean =
-        collapseRepeats(stripFillers(normalize(partialTranscript))) in STOP_PHRASES
+    fun isBargeIn(
+        partialTranscript: String,
+        questionPending: Boolean = false,
+    ): Boolean {
+        val core = collapseRepeats(stripFillers(normalize(partialTranscript)))
+        // Pass-4 M2: weak answer words (বন্ধ/থাক/wait…) must not cut the
+        // question+options speech at the partial, exactly as classify()
+        // demotes them for finals. Strong stops (থামো/stop/বন্ধ করো)
+        // still barge in.
+        if (questionPending && core in WEAK_PHRASES) return false
+        return core in STOP_PHRASES
+    }
 
     private fun stripFillers(normalized: String): String {
         if (normalized.isEmpty()) return normalized
         val words = normalized.split(' ').toMutableList()
+        // Multi-word fillers ("ঠিক আছে থামো", pass-4 L11) never matched
+        // the single-word set; check the two-word form first.
+        while (words.size > 2 &&
+            "${words[0]} ${words[1]}" in FILLERS
+        ) {
+            words.removeAt(0); words.removeAt(0)
+        }
+        while (words.size > 2 &&
+            "${words[words.lastIndex - 1]} ${words.last()}" in FILLERS
+        ) {
+            words.removeAt(words.lastIndex); words.removeAt(words.lastIndex)
+        }
         while (words.size > 1 && words.first() in FILLERS) words.removeAt(0)
         while (words.size > 1 && words.last() in FILLERS) words.removeAt(words.lastIndex)
         return words.joinToString(" ")
@@ -217,10 +239,18 @@ object VoiceCommands {
                 if (acc.lastOrNull() != word) acc.add(word)
                 acc
             }
-        while (words.size >= 2 && words.size % 2 == 0) {
-            val half = words.size / 2
-            if (words.subList(0, half) != words.subList(half, words.size)) break
-            words = words.subList(0, half).toMutableList()
+        // Any exact repetition count (pass-4 L11: triple repeats missed
+        // the old half-only check): smallest period that tiles the list.
+        for (period in 1..words.size / 2) {
+            if (words.size % period != 0) continue
+            val unit = words.subList(0, period)
+            val tiles = (period until words.size step period).all { start ->
+                words.subList(start, start + period) == unit
+            }
+            if (tiles) {
+                words = unit.toMutableList()
+                break
+            }
         }
         return words.joinToString(" ")
     }
@@ -288,7 +318,9 @@ object VoiceCommands {
         for (sentence in sentences) {
             val extra = sentence.length + if (head.isEmpty()) 0 else 1
             if (head.isNotEmpty() && headLen + extra > headBudget) break
-            if (head.isEmpty() && sentence.length > budget) break
+            // Pass-4 L5: a first sentence between headBudget and budget
+            // used to be taken whole and crowd out the result tail.
+            if (head.isEmpty() && sentence.length > headBudget) break
             head.add(sentence)
             headLen += extra
         }
@@ -403,6 +435,9 @@ object VoiceCommands {
      */
     fun chunkForSpeech(text: String, maxChars: Int = 3_900): List<String> {
         val trimmed = text.trim()
+        // Pass-4 L11: blank input is no chunks, not one empty chunk
+        // (an empty utterance id would hang the speech waiter).
+        if (trimmed.isEmpty()) return emptyList()
         if (trimmed.length <= maxChars) return listOf(trimmed)
 
         val chunks = mutableListOf<String>()
@@ -447,7 +482,7 @@ object VoiceCommands {
      * Spoken form of a pending question's options (pass-3 M1): the
      * options used to be dropped entirely on the voice path, so the
      * user heard the question but never the choices. Numbered, each
-     * option capped, whole line capped; null when there is nothing
+     * option kept whole (pass-4 M7); null when there is nothing
      * speakable. [language] should follow the question text.
      */
     fun pendingOptionsLine(
@@ -462,21 +497,88 @@ object VoiceCommands {
         } else {
             listOf("1", "2", "3", "4")
         }
+        // Pass-4 M7: upstream allows 4x80-char options; the old
+        // 60-per-option + 200-whole-line caps silently cut the 4th
+        // option mid-text. Keep every option whole up to the upstream
+        // 80 and let the line exceed the old cap — TTS chunking
+        // already handles length, and a heard choice beats a short line.
         val parts = clean.mapIndexed { index, option ->
-            val capped = if (option.length > 60) {
-                cutAtWord(option, 60) + "…"
+            val capped = if (option.length > 80) {
+                cutAtWord(option, 80) + "…"
             } else {
                 option
             }
             "${digits[index]}. $capped"
         }
-        val line = if (language == VoiceLanguage.BENGALI) {
+        return if (language == VoiceLanguage.BENGALI) {
             "বিকল্পগুলো হলো: " + parts.joinToString(", ") + "।"
         } else {
             "The options are: " + parts.joinToString(", ") + "."
         }
-        return if (line.length > 200) cutAtWord(line, 200) + "…" else line
     }
+
+    // ------------------------------------------------------------------
+    // Focus / echo decisions (pure, pass-4 H1/M3)
+    // ------------------------------------------------------------------
+
+    /**
+     * Pass-4 H1: AUDIOFOCUS_GAIN after a mere duck (nav prompt) must
+     * only unduck — re-speaking the current summary from the start was
+     * the regression. Re-speak only speech that a real suspension (or
+     * noisy-route hold) actually cut/held, and never into a mute or a
+     * still-held route; the held speech stays for unmute instead.
+     */
+    fun shouldRespeakHeldSpeech(
+        wasFocusSuspended: Boolean,
+        speechInterrupted: Boolean,
+        muted: Boolean,
+        routeHeld: Boolean,
+    ): Boolean =
+        wasFocusSuspended && speechInterrupted && !muted && !routeHeld
+
+    /** True when [heard] mostly overlaps the summary being spoken. */
+    fun isLikelyEcho(heard: String, spoken: String?): Boolean {
+        if (spoken == null) return false
+        val heardWords = normalize(heard)
+            .split(' ').filter { it.length > 1 }.toSet()
+        if (heardWords.isEmpty()) return true
+        val spokenWords = normalize(spoken)
+            .split(' ').filter { it.length > 1 }.toSet()
+        val overlap = heardWords.count { it in spokenWords }
+        return overlap * 5 >= heardWords.size * 3 // >= 60% shared words
+    }
+
+    /**
+     * Pass-4 M3(b): a short final while a question is pending is an
+     * answer, UNLESS it is recognizably an echo slice of the spoken
+     * options line itself — numbered ("১ হ্যাঁ"), the intro
+     * ("বিকল্পগুলো হলো…"), or a >=3-word verbatim run from the line.
+     * A bare one/two-word answer ("হ্যাঁ", "বন্ধ করো") stays an answer
+     * even though the options contain those words.
+     */
+    fun isOptionsEcho(heard: String, optionsLine: String?): Boolean {
+        if (optionsLine.isNullOrBlank()) return false
+        val heardTokens = normalize(heard).split(' ').filter { it.isNotEmpty() }
+        if (heardTokens.size < 2) return false
+        val optionTokens = normalize(optionsLine)
+            .split(' ').filter { it.isNotEmpty() }
+        if (heardTokens.first() in OPTION_INTRO_TOKENS) return true
+        val firstIsNumber = heardTokens.first().all {
+            it.isDigit() || it in '০'..'৯'
+        }
+        if (firstIsNumber &&
+            heardTokens.drop(1).all { it in optionTokens }
+        ) {
+            return true
+        }
+        if (heardTokens.size < 3) return false
+        // Contiguous verbatim run of >=3 tokens inside the options line.
+        return (0..optionTokens.size - heardTokens.size).any { start ->
+            optionTokens.subList(start, start + heardTokens.size) == heardTokens
+        }
+    }
+
+    private val OPTION_INTRO_TOKENS = setOf("বিকল্পগুলো", "options")
 
     /** Fixed spoken lines, in the language of the user's last utterance. */
     fun line(kind: VoiceLine, language: VoiceLanguage): String = when (language) {

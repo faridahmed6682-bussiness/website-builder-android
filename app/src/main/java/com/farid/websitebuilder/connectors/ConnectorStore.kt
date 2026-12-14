@@ -8,6 +8,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * S10 — Encrypted connector token storage.
@@ -95,8 +97,22 @@ class ConnectorStore(context: Context) {
         expiresAtEpochMs: Long = 0L,
         refreshToken: String? = null,
         grantedScopes: List<String> = emptyList(),
-    ) {
+        expectedGeneration: Long? = null,
+    ): Boolean = synchronized(credentialLock) {
+        // Pass-4 M3: a callback that captured the generation before
+        // its network exchange must not resurrect a connection the
+        // user disconnected (or clobber a reconnect) meanwhile.
+        // Check + write are atomic under credentialLock.
+        if (expectedGeneration != null &&
+            generation(connectorId) != expectedGeneration
+        ) {
+            return@synchronized false
+        }
         require(token.isNotBlank()) { "Token must not be blank" }
+        // Bump BEFORE the write: any in-flight refresh/callback for
+        // the previous credential is stale from this moment, even if
+        // the commit below fails.
+        bumpGeneration(connectorId)
         val editor = prefs.edit()
             .putString(key(connectorId, SUFFIX_TOKEN), token.trim())
             .putString(key(connectorId, SUFFIX_LABEL), accountLabel)
@@ -119,6 +135,7 @@ class ConnectorStore(context: Context) {
         // OAuth redirect returns, and an async write could lose the token.
         check(editor.commit()) { "Could not save token to encrypted storage" }
         refresh()
+        true
     }
 
     /**
@@ -126,17 +143,38 @@ class ConnectorStore(context: Context) {
      * Returns false when there is nothing to mark or the write failed —
      * the caller must not claim verification it could not persist (L4).
      */
-    fun markVerified(connectorId: String, accountLabel: String? = null): Boolean {
-        if (tokenFor(connectorId) == null) return false
+    fun markVerified(
+        connectorId: String,
+        accountLabel: String? = null,
+        expectedGeneration: Long? = null,
+        // Pass-4 (GitHub M6): scopes learned during verification
+        // persist with it, so the excess-scope warning can fire.
+        // Null = leave stored scopes untouched.
+        grantedScopes: List<String>? = null,
+    ): Boolean = synchronized(credentialLock) {
+        // Pass-4 M3: a verify that started against a previous
+        // credential must not verify its replacement.
+        if (expectedGeneration != null &&
+            generation(connectorId) != expectedGeneration
+        ) {
+            return@synchronized false
+        }
+        if (tokenFor(connectorId) == null) return@synchronized false
         val editor = prefs.edit()
             .putBoolean(key(connectorId, SUFFIX_VERIFIED), true)
             .remove(key(connectorId, SUFFIX_VERIFY_ERROR))
         if (accountLabel != null) {
             editor.putString(key(connectorId, SUFFIX_LABEL), accountLabel)
         }
+        if (grantedScopes != null) {
+            editor.putString(
+                key(connectorId, SUFFIX_GRANTED_SCOPES),
+                grantedScopes.joinToString(" "),
+            )
+        }
         val ok = editor.commit()
         if (ok) refresh()
-        return ok
+        ok
     }
 
     /**
@@ -147,14 +185,23 @@ class ConnectorStore(context: Context) {
      * the card shows [reasonBn] with a re-verify action. Returns the
      * commit result; false when nothing is stored.
      */
-    fun markUnverified(connectorId: String, reasonBn: String): Boolean {
-        if (tokenFor(connectorId) == null) return false
+    fun markUnverified(
+        connectorId: String,
+        reasonBn: String,
+        expectedGeneration: Long? = null,
+    ): Boolean = synchronized(credentialLock) {
+        if (expectedGeneration != null &&
+            generation(connectorId) != expectedGeneration
+        ) {
+            return@synchronized false
+        }
+        if (tokenFor(connectorId) == null) return@synchronized false
         val ok = prefs.edit()
             .putBoolean(key(connectorId, SUFFIX_VERIFIED), false)
             .putString(key(connectorId, SUFFIX_VERIFY_ERROR), reasonBn)
             .commit()
         if (ok) refresh()
-        return ok
+        ok
     }
 
     /**
@@ -166,8 +213,18 @@ class ConnectorStore(context: Context) {
      * fatal here — the first refresh would destroy the credential that
      * made it possible). This keeps the stored refresh token, account
      * label, verified flag and connected-at unless the provider rotated
-     * the refresh token ([rotatedRefreshToken] non-blank). A successful
-     * refresh is itself proof the grant works, so verified is set.
+     * the refresh token ([rotatedRefreshToken] non-blank).
+     *
+     * Pass-4 M2: the verified flag / verify error are PRESERVED, never
+     * set here. A refresh proves the grant, not that the API is
+     * enabled or the granted scopes suffice — only markVerified after
+     * a real API call may flip verified, or a connected-but-unverified
+     * credential would silently become tool-advertised mid-verify.
+     *
+     * Pass-4 M3: when [expectedGeneration]/[expectedRefreshToken] are
+     * given (captured before the refresh network call), a mismatch
+     * means disconnect/reconnect/client-ID change won meanwhile:
+     * nothing is written and false is returned.
      */
     fun updateOAuthAccessToken(
         connectorId: String,
@@ -175,16 +232,25 @@ class ConnectorStore(context: Context) {
         expiresAtEpochMs: Long,
         rotatedRefreshToken: String? = null,
         grantedScopes: List<String>? = null,
-    ) {
+        expectedGeneration: Long? = null,
+        expectedRefreshToken: String? = null,
+    ): Boolean = synchronized(credentialLock) {
         require(accessToken.isNotBlank()) { "Access token must not be blank" }
+        if (!refreshWriteAllowed(
+                expectedGeneration = expectedGeneration,
+                currentGeneration = generation(connectorId),
+                expectedRefreshToken = expectedRefreshToken,
+                currentRefreshToken = refreshTokenFor(connectorId),
+            )
+        ) {
+            return@synchronized false
+        }
         check(tokenFor(connectorId) != null || refreshTokenFor(connectorId) != null) {
             "No stored credential to refresh for $connectorId"
         }
         val editor = prefs.edit()
             .putString(key(connectorId, SUFFIX_TOKEN), accessToken.trim())
             .putLong(key(connectorId, SUFFIX_EXPIRES_AT), expiresAtEpochMs)
-            .putBoolean(key(connectorId, SUFFIX_VERIFIED), true)
-            .remove(key(connectorId, SUFFIX_VERIFY_ERROR))
         if (!rotatedRefreshToken.isNullOrBlank()) {
             editor.putString(key(connectorId, SUFFIX_REFRESH), rotatedRefreshToken)
         }
@@ -196,6 +262,7 @@ class ConnectorStore(context: Context) {
         }
         check(editor.commit()) { "Could not save refreshed token to encrypted storage" }
         refresh()
+        true
     }
 
     /**
@@ -204,7 +271,30 @@ class ConnectorStore(context: Context) {
      * erase that never hit disk (pass-2 L4). Provider-side revocation
      * is the caller's job BEFORE this (see GoogleOAuth.revoke).
      */
-    fun disconnect(connectorId: String): Boolean {
+    fun disconnect(connectorId: String): Boolean =
+        synchronized(credentialLock) { disconnectLocked(connectorId) }
+
+    /**
+     * Disconnect only if the credential is still the one
+     * [expectedGeneration] captured (pass-4 M3): a stale refresh that
+     * learned its grant is dead must not erase a newer reconnect.
+     * Returns false (nothing erased) on a generation mismatch.
+     */
+    fun disconnectIfGeneration(
+        connectorId: String,
+        expectedGeneration: Long,
+    ): Boolean = synchronized(credentialLock) {
+        if (generation(connectorId) != expectedGeneration) {
+            false
+        } else {
+            disconnectLocked(connectorId)
+        }
+    }
+
+    private fun disconnectLocked(connectorId: String): Boolean {
+        // Bump FIRST (pass-4 M3): in-flight refresh/callback work for
+        // this credential is stale even if the erase commit fails.
+        bumpGeneration(connectorId)
         // commit(): a disconnect must not be undone by process death
         // before an async apply() flush reaches disk.
         val editor = prefs.edit()
@@ -213,6 +303,10 @@ class ConnectorStore(context: Context) {
         refresh()
         return ok
     }
+
+    /** Current connect generation for [connectorId] (pass-4 M3). */
+    fun generation(connectorId: String): Long =
+        generations.computeIfAbsent(connectorId) { AtomicLong(0L) }.get()
 
     /**
      * The stored token, for API clients ONLY. Never render, log, copy to the
@@ -375,6 +469,23 @@ class ConnectorStore(context: Context) {
         // ConnectorStore instance in the process (pass-3 L3).
         private val handshakeLock = Any()
 
+        // Serialises credential check+write across every store
+        // instance (pass-4 M3), so a generation check and the write
+        // it guards cannot be split by a disconnect/reconnect.
+        private val credentialLock = Any()
+
+        // Per-connector connect generation (pass-4 M3), process-wide
+        // like sharedStatuses: bumped by saveToken/disconnect and by
+        // a Google client-ID change (ConnectorConfig.setClientId).
+        // Refresh/callback capture it before networking and abort
+        // their store write if it moved. Process death resets it,
+        // which is safe: in-flight work dies with the process too.
+        private val generations = ConcurrentHashMap<String, AtomicLong>()
+
+        internal fun bumpGeneration(connectorId: String): Long =
+            generations.computeIfAbsent(connectorId) { AtomicLong(0L) }
+                .incrementAndGet()
+
         /** Pending OAuth handshakes older than this are treated as absent. */
         private const val OAUTH_HANDSHAKE_MAX_AGE_MS = 10 * 60 * 1000L
 
@@ -535,6 +646,17 @@ class ConnectorConfig(context: Context) {
         } else {
             clientId?.trim()?.takeIf { it.isNotEmpty() }
         }
+        // Pass-4 M3: tokens are bound to the client that issued them;
+        // changing the shared Google id invalidates in-flight
+        // refresh/callback work for every Google connector. Bump
+        // before the commit so no stale write can land in between
+        // (a failed commit leaves generations bumped, which only
+        // aborts in-flight work conservatively).
+        if (def?.isGoogle == true) {
+            for (googleId in ConnectorDef.GOOGLE_IDS) {
+                ConnectorStore.bumpGeneration(googleId)
+            }
+        }
         val editor = prefs.edit()
         if (def?.isGoogle == true) {
             if (normalized == null) {
@@ -589,3 +711,20 @@ class ConnectorConfig(context: Context) {
 /** True when legacy Google client-id values contain >1 distinct id. Pure. */
 internal fun legacyGoogleClientIdConflict(values: List<String>): Boolean =
     values.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct().size > 1
+
+/**
+ * Pass-4 M3 refresh-write guard: a refresh may store its result only
+ * when the credential it refreshed is still the stored one — same
+ * connect generation (no disconnect/reconnect/client-ID change) and
+ * same refresh token. Null expectations mean "unguarded" (legacy
+ * callers). Pure; unit-tested.
+ */
+internal fun refreshWriteAllowed(
+    expectedGeneration: Long?,
+    currentGeneration: Long,
+    expectedRefreshToken: String?,
+    currentRefreshToken: String?,
+): Boolean =
+    (expectedGeneration == null || expectedGeneration == currentGeneration) &&
+        (expectedRefreshToken == null ||
+            expectedRefreshToken == currentRefreshToken)

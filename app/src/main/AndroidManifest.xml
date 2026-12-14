@@ -117,16 +117,17 @@
 
         <!-- Background agent turns: keeps a build/chat turn alive (and its
              progress notification visible) while the app is in the background.
-             dataSync is the working type; specialUse is only the BG-01
-             fallback promotion when dataSync is refused (the service then
-             checkpoints, notifies and stops instead of running work). -->
+             dataSync is the working type; specialUse and shortService are
+             only BG-01 fallback promotions when dataSync is refused (the
+             service then checkpoints, notifies and stops instead of
+             running work — work never runs on a fallback type). -->
         <service
             android:name=".bg.AgentWorkService"
             android:exported="false"
             android:foregroundServiceType="dataSync|specialUse|shortService">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="User-started AI agent chat/build turns that must keep running in the background with a progress notification" />
+                android:value="Fallback promotion only: honour the foreground-service start contract while checkpointing and stopping a user-started AI agent turn when the dataSync type is refused; no work runs under specialUse" />
         </service>
 
         <!-- Checkpoint notification swipe-dismiss: clears that job's
@@ -160,8 +161,9 @@
 
         <!-- Live voice call: microphone foreground service so the call survives
              leaving the app. RECORD_AUDIO must be granted before it starts.
-             dataSync is only the BG-01 fallback promotion when microphone
-             is refused (the service then stops instead of running a call). -->
+             dataSync and shortService are only BG-01 fallback promotions
+             when microphone is refused (the service then stops instead of
+             running a call). -->
         <service
             android:name=".bg.LiveCallService"
             android:exported="false"

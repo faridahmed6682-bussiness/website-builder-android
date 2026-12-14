@@ -122,8 +122,10 @@ class SessionStore(private val dir: File) {
         writeIndex(sessions.filterNot { it.id in tombstones })
         for (zombie in zombies) {
             runCatching { messagesFile(zombie.id).delete() }
+            runCatching { previousMessagesFile(zombie.id).delete() }
             runCatching { legacyMessagesFile(zombie.id).delete() }
             deleteQuarantineOf(messagesFile(zombie.id).name)
+            deleteQuarantineOf(previousMessagesFile(zombie.id).name)
             deleteQuarantineOf(legacyMessagesFile(zombie.id).name)
         }
     }
@@ -138,7 +140,11 @@ class SessionStore(private val dir: File) {
         if (sessionId.isBlank() || ownerUidHash.isBlank()) return
         synchronized(LOCK) {
             val owners = readOwners().toMutableMap()
-            if (owners[sessionId] != ownerUidHash) {
+            val existing = owners[sessionId]
+            // Never overwrite another account's stamp (pass 4 H3/H8):
+            // adoption is only for never-owned chats.
+            if (!existing.isNullOrBlank() && existing != ownerUidHash) return
+            if (existing != ownerUidHash) {
                 owners[sessionId] = ownerUidHash
                 writeJsonAtomic(ownersFile, owners)
             }
@@ -210,6 +216,22 @@ class SessionStore(private val dir: File) {
                 .filter { (id, stamp) -> stamp in 1 until beforeMs && id !in keepIds }
                 .map { it.key }
             if (pruned.isEmpty()) return 0
+            // Finish half-done deletes BEFORE dropping the tombstone
+            // (pass 4 H5): pruning first would resurrect a zombie row
+            // + its messages in the drawer.
+            val sessions = readIndex()
+            val zombies = sessions.filter { it.id in pruned }
+            if (zombies.isNotEmpty()) {
+                writeIndex(sessions.filterNot { it.id in pruned })
+            }
+            for (id in pruned) {
+                runCatching { messagesFile(id).delete() }
+                runCatching { previousMessagesFile(id).delete() }
+                runCatching { legacyMessagesFile(id).delete() }
+                deleteQuarantineOf(messagesFile(id).name)
+                deleteQuarantineOf(previousMessagesFile(id).name)
+                deleteQuarantineOf(legacyMessagesFile(id).name)
+            }
             pruned.forEach { tombstones.remove(it) }
             writeJsonAtomic(tombstoneFile, tombstones)
             val liveIds = readIndex().map { it.id }.toSet()
@@ -240,8 +262,15 @@ class SessionStore(private val dir: File) {
             projectId = projectId,
         )
         val existing = readIndex()
-        writeMessages(session.id, emptyList())
+        // Index first (pass 4 L5): a failed message-file write must
+        // not orphan a file no row points at; roll the row back.
         writeIndex(listOf(session) + existing)
+        try {
+            writeMessages(session.id, emptyList())
+        } catch (e: Exception) {
+            runCatching { writeIndex(existing) }
+            throw e
+        }
         session
     }
 
@@ -333,7 +362,9 @@ class SessionStore(private val dir: File) {
         require(sessionId.isNotBlank()) { "sessionId must not be blank" }
         val sessions = readIndex()
         val existed = sessions.any { it.id == sessionId } ||
-            messagesFile(sessionId).isFile || legacyMessagesFile(sessionId).isFile
+            messagesFile(sessionId).isFile ||
+            previousMessagesFile(sessionId).isFile ||
+            legacyMessagesFile(sessionId).isFile
         // Stamp rule (pass 3 C1): an explicit stamp wins only when
         // newer; no stamp + already tombstoned + no live row reuses
         // the ORIGINAL delete stamp, so launch retries are
@@ -351,8 +382,10 @@ class SessionStore(private val dir: File) {
             writeIndex(sessions.filterNot { it.id == sessionId })
         }
         runCatching { messagesFile(sessionId).delete() }
+        runCatching { previousMessagesFile(sessionId).delete() }
         runCatching { legacyMessagesFile(sessionId).delete() }
         deleteQuarantineOf(messagesFile(sessionId).name)
+        deleteQuarantineOf(previousMessagesFile(sessionId).name)
         deleteQuarantineOf(legacyMessagesFile(sessionId).name)
         existed
     }
@@ -364,8 +397,44 @@ class SessionStore(private val dir: File) {
         synchronized(LOCK) {
             if (readTombstones().containsKey(sessionId)) return emptyList()
             val all = readMessages(sessionId)
+            reconcileRowFromMessagesLocked(sessionId, all)
             if (limit in 1 until all.size) all.takeLast(limit) else all
         }
+
+    /**
+     * Crash-window repair (pass 4 M8): death between the message
+     * write and the row upsert left count/preview/stamp stale, so
+     * sync could pull an older cloud copy over newer local text.
+     * When the stored count disagrees with the file, derive the row
+     * from the messages (stamp = file mtime, clamped to now).
+     */
+    private fun reconcileRowFromMessagesLocked(
+        sessionId: String,
+        all: List<ChatMessage>,
+    ) {
+        val row = readIndex().firstOrNull { it.id == sessionId } ?: return
+        if (row.messageCount == all.size) return
+        val file = listOf(
+            messagesFile(sessionId), previousMessagesFile(sessionId),
+            legacyMessagesFile(sessionId),
+        ).firstOrNull { it.isFile }
+        val fileStamp = file?.lastModified() ?: 0L
+        val stamp = maxOf(
+            row.updatedAtMs,
+            minOf(fileStamp, System.currentTimeMillis()),
+        )
+        runCatching {
+            upsertLocked(
+                row.copy(
+                    messageCount = all.size,
+                    updatedAtMs = stamp,
+                    lastMessagePreview = all.lastOrNull()?.content
+                        ?.trim()?.replace(Regex("\\s+"), " ")
+                        ?.take(MAX_PREVIEW_CHARS) ?: row.lastMessagePreview,
+                ),
+            )
+        }
+    }
 
     /**
      * Append one message, updating the session's count / preview /
@@ -387,11 +456,27 @@ class SessionStore(private val dir: File) {
         }
         if (readTombstones().containsKey(sessionId)) return stored
         val existingMessages = readMessages(sessionId)
-        existingMessages.firstOrNull { it.id == stored.id }?.let { return it }
+        val duplicate = existingMessages.firstOrNull { it.id == stored.id }
+        if (duplicate != null && duplicate == stored.copy(
+                sessionId = sessionId,
+            )
+        ) {
+            return duplicate
+        }
+        // Same id, fuller content (streaming finalise / tool result
+        // landing, pass 4 M8): replace in place and bump the row
+        // stamp instead of silently discarding the update.
         // Index read BEFORE the message write: if it is unreadable
         // the append fails whole, never half-lands.
         val index = readIndex()
-        val all = existingMessages + stored
+        val normalisedStored = stored.copy(sessionId = sessionId)
+        val all = if (duplicate != null) {
+            existingMessages.map {
+                if (it.id == stored.id) normalisedStored else it
+            }
+        } else {
+            existingMessages + normalisedStored
+        }
         writeMessages(sessionId, all)
 
         val existing = index.firstOrNull { it.id == sessionId }
@@ -411,7 +496,7 @@ class SessionStore(private val dir: File) {
                     .replace(Regex("\\s+"), " ").take(MAX_PREVIEW_CHARS),
             ),
         )
-        stored
+        normalisedStored
     }
 
     /**
@@ -479,9 +564,13 @@ class SessionStore(private val dir: File) {
     private fun messagesFile(sessionId: String): File =
         File(dir, "messages-${fileStem(sessionId)}.json")
 
+    /** Pre-`h~` 16-byte-hash name; read/delete migration only. */
+    private fun previousMessagesFile(sessionId: String): File =
+        File(dir, "messages-${previousFileStem(sessionId)}.json")
+
     /** Pre-16-byte-hash name for unsafe ids; read/delete migration only. */
     private fun legacyMessagesFile(sessionId: String): File =
-        File(dir, "messages-${fileStem(sessionId, hashBytes = 8)}.json")
+        File(dir, "messages-${legacyFileStem(sessionId)}.json")
 
     /**
      * Session ids are ours (`local-<uuid>`), but a server id could
@@ -489,22 +578,52 @@ class SessionStore(private val dir: File) {
      * it — never let an id become a path. 16 hash bytes (128 bit) so
      * two chats can never share a message file by collision.
      */
-    private fun fileStem(sessionId: String, hashBytes: Int = 16): String {
+    private fun fileStem(sessionId: String): String {
         val safe = sessionId.replace(Regex("[^A-Za-z0-9_-]"), "_")
         return if (safe == sessionId && safe.length in 1..80) {
             safe
         } else {
+            // `h~` prefix (pass 4 H6): a verbatim safe id can never
+            // contain `~`, so no crafted safe id can collide with a
+            // hashed stem and share another chat's message file.
             val digest = MessageDigest.getInstance("SHA-256")
                 .digest(sessionId.toByteArray(Charsets.UTF_8))
-            safe.take(24) + "-" +
-                digest.take(hashBytes).joinToString("") { "%02x".format(it) }
+            "h~" + safe.take(24) + "-" +
+                digest.take(16).joinToString("") { "%02x".format(it) }
         }
     }
 
+    private fun previousFileStem(sessionId: String): String {
+        val safe = sessionId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        if (safe == sessionId && safe.length in 1..80) return safe
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(sessionId.toByteArray(Charsets.UTF_8))
+        return safe.take(24) + "-" +
+            digest.take(16).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun legacyFileStem(sessionId: String): String {
+        val safe = sessionId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        if (safe == sessionId && safe.length in 1..80) return safe
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(sessionId.toByteArray(Charsets.UTF_8))
+        return safe.take(24) + "-" +
+            digest.take(8).joinToString("") { "%02x".format(it) }
+    }
+
     private fun readIndex(): List<Session> {
-        // Strict: corrupt index restores from .bak or throws (C3).
-        val root = readJsonStrict(indexFile) { parseJsonArray(it) }
-            ?: return emptyList()
+        // Strict incl. entry shapes (pass 4 M1): valid JSON with
+        // wrong-typed entries is corrupt, not "empty" — it restores
+        // from .bak or throws instead of wiping on the next write.
+        val root = readJsonStrict(indexFile) { text ->
+            parseJsonArray(text)?.takeIf { items ->
+                items.all { item ->
+                    val map = item as? Map<*, *> ?: return@all false
+                    @Suppress("UNCHECKED_CAST")
+                    sessionFromMap(map as Map<String, Any?>) != null
+                }
+            }
+        } ?: return emptyList()
         return root.mapNotNull { item ->
             val map = item as? Map<*, *> ?: return@mapNotNull null
             @Suppress("UNCHECKED_CAST")
@@ -518,13 +637,24 @@ class SessionStore(private val dir: File) {
 
     private fun readMessages(sessionId: String): List<ChatMessage> {
         var file = messagesFile(sessionId)
+        if (!file.exists() && previousMessagesFile(sessionId).exists()) {
+            file = previousMessagesFile(sessionId)
+        }
         if (!file.exists() && legacyMessagesFile(sessionId).exists()) {
             file = legacyMessagesFile(sessionId)
         }
         // Lenient per-chat: backup restore first, else quarantine
         // and read empty — one chat's torn file cannot wipe others.
-        val root = readJsonLenient(file) { parseJsonArray(it) }
-            ?: return emptyList()
+        // Wrong-typed entries are corrupt too (M1), not droppable.
+        val root = readJsonLenient(file) { text ->
+            parseJsonArray(text)?.takeIf { items ->
+                items.all { item ->
+                    val map = item as? Map<*, *> ?: return@all false
+                    @Suppress("UNCHECKED_CAST")
+                    messageFromMap(map as Map<String, Any?>, sessionId) != null
+                }
+            }
+        } ?: return emptyList()
         return root.mapNotNull { item ->
             val map = item as? Map<*, *> ?: return@mapNotNull null
             @Suppress("UNCHECKED_CAST")
@@ -534,20 +664,28 @@ class SessionStore(private val dir: File) {
 
     private fun writeMessages(sessionId: String, messages: List<ChatMessage>) {
         writeJsonAtomic(messagesFile(sessionId), messages.map { messageToMap(it) })
-        // Migrated: the legacy-named copy must not shadow or linger.
-        val legacy = legacyMessagesFile(sessionId)
-        if (legacy.path != messagesFile(sessionId).path) {
-            runCatching { legacy.delete() }
+        // Migrated: older-named copies must not shadow or linger.
+        for (old in listOf(
+            previousMessagesFile(sessionId), legacyMessagesFile(sessionId),
+        )) {
+            if (old.path != messagesFile(sessionId).path) {
+                runCatching { old.delete() }
+                deleteQuarantineOf(old.name)
+            }
         }
     }
 
     // ------------------------------------------------- tombstones / owners
 
     private fun readTombstones(): Map<String, Long> =
-        readJsonObject(tombstoneFile).entries.mapNotNull { (id, value) ->
-            val stamp = (value as? Number)?.toLong() ?: return@mapNotNull null
-            if (id.isBlank() || stamp <= 0L) null else id to stamp
-        }.toMap()
+        readJsonObject(tombstoneFile) { map ->
+            map.all { (id, value) ->
+                id.isNotBlank() && (value as? Number)?.toLong()
+                    ?.let { it > 0L } == true
+            }
+        }.entries.associate { (id, value) ->
+            id to (value as Number).toLong()
+        }
 
     private fun recordTombstoneLocked(sessionId: String, deletedAtMs: Long): Long {
         val stamp = if (deletedAtMs > 0L) deletedAtMs else System.currentTimeMillis()
@@ -568,18 +706,24 @@ class SessionStore(private val dir: File) {
     }
 
     private fun readOwners(): Map<String, String> =
-        readJsonObject(ownersFile).entries.mapNotNull { (id, value) ->
-            val hash = value as? String ?: return@mapNotNull null
-            if (id.isBlank() || hash.isBlank()) null else id to hash
-        }.toMap()
+        readJsonObject(ownersFile) { map ->
+            map.all { (id, value) ->
+                id.isNotBlank() && (value as? String)?.isNotBlank() == true
+            }
+        }.entries.associate { (id, value) -> id to (value as String) }
 
     /**
      * Parsed JSON object for tombstones/owners: empty only when the
      * file is genuinely absent. Corrupt restores from `.bak` or
      * throws — never empty (pass 3 C3).
      */
-    private fun readJsonObject(file: File): Map<String, Any?> =
-        readJsonStrict(file) { Json.parseObjectOrNull(it) } ?: emptyMap()
+    private fun readJsonObject(
+        file: File,
+        valid: (Map<String, Any?>) -> Boolean = { true },
+    ): Map<String, Any?> =
+        readJsonStrict(file) { text ->
+            Json.parseObjectOrNull(text)?.takeIf(valid)
+        } ?: emptyMap()
 
     private fun parseJsonArray(text: String): List<Any?>? {
         if (text.isBlank()) return null
@@ -597,7 +741,11 @@ class SessionStore(private val dir: File) {
         val text = readFileTextOrNull(file) ?: return null
         if (text.isNotBlank()) parse(text)?.let { return it }
         restoreFromBackup(file, parse)?.let { return it }
-        quarantine(file)
+        // Do NOT quarantine here (pass 4 C2): moving the corrupt
+        // file away makes the NEXT read see an absent file = empty,
+        // and the next write wipes the store. Leave it in place so
+        // every read keeps failing closed; keep a copy for forensics.
+        quarantineCopy(file)
         throw IOException(
             "Corrupt store file ${file.name} and no good backup; " +
                 "refusing to treat it as empty.",
@@ -613,17 +761,22 @@ class SessionStore(private val dir: File) {
         return null
     }
 
-    /** Restore [file] from its `.bak` when the backup parses. */
+    /**
+     * Restore [file] from its `.bak` when the backup parses.
+     * The corrupt primary is copied aside, then overwritten
+     * atomically; if that write fails the IOException propagates
+     * and the corrupt primary stays in place (pass 4 C2) — never
+     * return the backup while the primary is absent/corrupt, or
+     * the next read treats the store as empty and wipes it.
+     */
     private fun <T> restoreFromBackup(file: File, parse: (String) -> T?): T? {
         val backup = File(dir, file.name + BACKUP_SUFFIX)
         val backupText = runCatching { readFileTextOrNull(backup) }
             .getOrNull() ?: return null
         if (backupText.isBlank()) return null
         val parsed = parse(backupText) ?: return null
-        quarantine(file)
-        runCatching {
-            writeBytesAtomic(file, backupText.toByteArray(Charsets.UTF_8))
-        }
+        quarantineCopy(file)
+        writeBytesAtomic(file, backupText.toByteArray(Charsets.UTF_8))
         return parsed
     }
 
@@ -659,11 +812,55 @@ class SessionStore(private val dir: File) {
             )
         }.getOrDefault(false)
         if (!moved) runCatching { file.delete() }
-        val quarantined = dir.listFiles()
-            ?.filter { it.name.startsWith("${file.name}.corrupt-") }
-            ?.sortedBy { it.lastModified() }
-            ?: return
-        quarantined.dropLast(MAX_QUARANTINE_FILES).forEach {
+        pruneQuarantine(file.name)
+    }
+
+    /** Copy (never move) a corrupt strict file aside; see C2 above. */
+    private fun quarantineCopy(file: File) {
+        if (!file.isFile) return
+        // One copy per corrupt generation: repeated failing reads
+        // must not mint a new transcript copy every call.
+        val existing = dir.listFiles()?.any {
+            it.name.startsWith("${file.name}.corrupt-") &&
+                it.length() == file.length() &&
+                it.lastModified() >= file.lastModified()
+        } == true
+        if (!existing) {
+            runCatching {
+                file.copyTo(
+                    File(
+                        dir,
+                        "${file.name}.corrupt-${System.currentTimeMillis()}" +
+                            "-${System.nanoTime()}",
+                    ),
+                )
+            }
+        }
+        pruneQuarantine(file.name)
+    }
+
+    /**
+     * Per-file cap + age + global cap (pass 4 L3): quarantined
+     * transcripts must not accumulate forever across chats.
+     */
+    private fun pruneQuarantine(baseName: String) {
+        val all = dir.listFiles()
+            ?.filter { it.name.contains(".corrupt-") }
+            ?.sortedBy { it.lastModified() } ?: return
+        val cutoff = System.currentTimeMillis() - QUARANTINE_MAX_AGE_MS
+        for (old in all) {
+            if (old.lastModified() in 1 until cutoff) {
+                runCatching { old.delete() }
+            }
+        }
+        val sameBase = all.filter {
+            it.name.startsWith("$baseName.corrupt-") && it.exists()
+        }
+        sameBase.dropLast(MAX_QUARANTINE_FILES).forEach {
+            runCatching { it.delete() }
+        }
+        val remaining = all.filter { it.exists() }
+        remaining.dropLast(MAX_QUARANTINE_TOTAL).forEach {
             runCatching { it.delete() }
         }
     }
@@ -695,13 +892,14 @@ class SessionStore(private val dir: File) {
      */
     private fun writeJsonAtomic(file: File, value: Any?) {
         val bytes = Json.stringify(value).toByteArray(Charsets.UTF_8)
+        // Backup FIRST with the new bytes (pass 4 M2): a kill
+        // between the writes leaves a valid old primary + a newer
+        // backup, never a backup a generation behind (which would
+        // resurrect a just-deleted chat on restore) and never a
+        // deleted title lingering in `.bak`. A backup failure
+        // fails the write before the primary changes.
+        writeBytesAtomic(File(dir, file.name + BACKUP_SUFFIX), bytes)
         writeBytesAtomic(file, bytes)
-        // Last-good backup generation (C3). Best-effort: the
-        // primary already landed durably, so a backup failure must
-        // not misreport the write as failed.
-        runCatching {
-            writeBytesAtomic(File(dir, file.name + BACKUP_SUFFIX), bytes)
-        }
     }
 
     private fun writeBytesAtomic(file: File, bytes: ByteArray) {
@@ -804,9 +1002,12 @@ class SessionStore(private val dir: File) {
 
     private fun messageFromMap(m: Map<String, Any?>, sessionId: String): ChatMessage? {
         val id = m["id"] as? String ?: return null
+        if (id.isBlank()) return null
         return ChatMessage(
             id = id,
-            sessionId = (m["sessionId"] as? String)?.ifBlank { sessionId } ?: sessionId,
+            // Force the file's session (pass 4 M8): a copied/collided
+            // file must not surface messages stamped for another chat.
+            sessionId = sessionId,
             role = enumOr(m.str("role"), MessageRole.ASSISTANT),
             content = m.str("content"),
             createdAtMs = m.long("createdAtMs"),
@@ -859,6 +1060,8 @@ class SessionStore(private val dir: File) {
         private const val TOMBSTONE_FILE = "deleted.json"
         private const val OWNERS_FILE = "owners.json"
         private const val MAX_QUARANTINE_FILES = 3
+        private const val MAX_QUARANTINE_TOTAL = 12
+        private const val QUARANTINE_MAX_AGE_MS = 30L * 24 * 60 * 60 * 1000
         private const val BACKUP_SUFFIX = ".bak"
         private const val MAX_ID_CHARS = 500
         private const val MAX_MESSAGES_PER_CHAT = 1_000_000

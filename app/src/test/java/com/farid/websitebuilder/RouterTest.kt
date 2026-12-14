@@ -37,6 +37,7 @@ import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
+import okio.buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -1350,7 +1351,7 @@ class RouterKeylessTest {
         assertEquals(
             NOW + 5 * MINUTE,
             tooShort.cooldowns
-                .entry("quota:lane:kilo:kilo:kilo-auto/free").cooldownUntilMs,
+                .entry("lane:kilo").cooldownUntilMs,
         )
 
         val tooLong = Harness()
@@ -1365,7 +1366,7 @@ class RouterKeylessTest {
         assertEquals(
             NOW + HOUR,
             tooLong.cooldowns
-                .entry("quota:lane:kilo:kilo:kilo-auto/free").cooldownUntilMs,
+                .entry("lane:kilo").cooldownUntilMs,
         )
     }
 
@@ -2371,4 +2372,421 @@ class RouterPass3Test {
         assertEquals(1, toolDeltas)
         assertTrue("activity=$activity", activity >= 2)
     }
+}
+
+// ------------------------------------------------------------ pass 4
+
+class RouterPass4Test {
+
+    @Test
+    fun `reEnableKey clears disabled and quota parks`() {
+        val only = geminiKey(1)
+        val harness = Harness(mapOf(Providers.GEMINI.id to listOf(only)))
+        harness.transport.enqueue(401, errorJson("invalid key"))
+        assertThrows(NoProviderAvailableException::class.java) {
+            harness.chat()
+        }
+        assertTrue(harness.cooldowns.isParked(only.id, NOW))
+        // A per-model quota park on the same key must clear too (H1).
+        harness.cooldowns.entry(
+            "quota:${only.id}:gemini:gemini-3.5-flash-lite",
+        ).cooldownUntilMs = NOW + HOUR
+        harness.router.reEnableKey(only.id)
+        assertFalse(harness.cooldowns.isParked(only.id, NOW))
+        assertFalse(
+            harness.cooldowns.isParked(
+                "quota:${only.id}:gemini:gemini-3.5-flash-lite", NOW,
+            ),
+        )
+        harness.transport.enqueue(200, sseReply("back"))
+        assertEquals("back", harness.chat().result.content)
+    }
+
+    @Test
+    fun `snapshot restore hook and json roundtrip without disabled`() {
+        val hookSnapshots =
+            CopyOnWriteArrayList<Map<String, Map<String, Any>>>()
+        val transport = FakeTransport()
+        val router = Router(
+            keySource = KeySource { providerId ->
+                if (providerId == Providers.GEMINI.id) {
+                    listOf(geminiKey(1))
+                } else {
+                    emptyList()
+                }
+            },
+            clientFor = { provider ->
+                OpenAiCompatClient(provider, transport.client, transport.client)
+            },
+            clock = { NOW },
+            onCooldownsChanged = { hookSnapshots.add(it) },
+        )
+        transport.enqueue(500, errorJson("boom"))
+        transport.enqueue(200, sseReply("ok"))
+        runBlocking {
+            router.chat(
+                task = TaskClass.CHEAP,
+                messages = listOf(ChatMessage.user("hi")),
+                allowKeyless = false,
+            )
+        }
+        assertTrue("hook fired", hookSnapshots.isNotEmpty())
+        val snapshot = router.snapshotCooldowns()
+        assertTrue(
+            snapshot.containsKey("model:gemini:gemini-3.5-flash-lite"),
+        )
+        // disabled is KeyPool-owned and never persisted (M4/H1).
+        assertTrue(snapshot.values.none { it.containsKey("disabled") })
+        val restored = Router(
+            keySource = KeySource { emptyList() },
+            clock = { NOW },
+        )
+        assertTrue(restored.restoreCooldownsJson(router.snapshotCooldownsJson()))
+        assertTrue(
+            restored.snapshotCooldowns()
+                .containsKey("model:gemini:gemini-3.5-flash-lite"),
+        )
+        assertFalse(restored.restoreCooldownsJson("{not json"))
+    }
+
+    @Test
+    fun `idle deadline kill skips other keys on same model`() {
+        lateinit var harness: Harness
+        harness = Harness(
+            mapOf(
+                Providers.GEMINI.id to listOf(geminiKey(1), geminiKey(2)),
+            ),
+        )
+        harness.transport.enqueue(200, sseReply("too late")) {
+            harness.now = NOW + 3_000L
+            Thread.sleep(2_500)
+        }
+        harness.transport.enqueue(200, sseReply("second model"))
+        val result = harness.chat(
+            deadlineMs = 60_000L,
+            idleDeadlineMs = 2_000L,
+        )
+        assertEquals("second model", result.result.content)
+        // One send on the stalled model, then fallback (M1).
+        assertEquals(2, harness.transport.requests.size)
+        assertTrue(
+            harness.transport.requests[1].body
+                .contains("gemini-3.1-flash-lite"),
+        )
+    }
+
+    @Test
+    fun `kilo 429 parks lane so second model is not sent`() {
+        val harness = Harness()
+        harness.transport.enqueue(429, errorJson("slow down"))
+        val e = assertThrows(NoProviderAvailableException::class.java) {
+            harness.chat(
+                tools = listOf(ToolDef("write_file", "write")),
+                allowKeyless = true,
+            )
+        }
+        assertEquals(1, e.attempts)
+        assertEquals(1, harness.transport.requests.size)
+        assertTrue(harness.cooldowns.isParked("lane:kilo", NOW))
+    }
+
+    @Test
+    fun `empty discovery catalog is short cached not one hour`() {
+        val harness = Harness()
+        for (lane in listOf("lane:kilo", "lane:pollinations")) {
+            harness.cooldowns.entry(lane).cooldownUntilMs = NOW + HOUR
+        }
+        harness.transport.enqueue(200, """{"data":[]}""")
+        harness.transport.enqueue(
+            200, """{"data":[{"id":"horde-model"}]}""",
+        )
+        harness.transport.enqueue(200, sseReply("horde one"))
+        assertEquals(
+            "horde one",
+            harness.chat(allowKeyless = true).result.content,
+        )
+        harness.now = NOW + 31_000L
+        harness.transport.enqueue(200, """{"data":[]}""")
+        harness.transport.enqueue(200, sseReply("horde two"))
+        assertEquals(
+            "horde two",
+            harness.chat(allowKeyless = true).result.content,
+        )
+        val uncloseCalls = harness.transport.requests.count {
+            it.url.contains("unturf")
+        }
+        assertEquals(2, uncloseCalls)
+    }
+
+    @Test
+    fun `discovery skipped while lane parked and uses unparked key`() {
+        val harness = Harness()
+        for (lane in listOf(
+            "lane:kilo", "lane:uncloseai",
+            "lane:pollinations", "lane:aihorde",
+        )) {
+            harness.cooldowns.entry(lane).cooldownUntilMs = NOW + HOUR
+        }
+        assertThrows(NoProviderAvailableException::class.java) {
+            harness.chat(allowKeyless = true)
+        }
+        assertTrue(harness.transport.requests.isEmpty())
+
+        val dead = geminiKey(1)
+        val alive = geminiKey(2)
+        val own = Harness(
+            mapOf(Providers.GEMINI.id to listOf(dead, alive)),
+        )
+        own.cooldowns.entry(dead.id).disabled = true
+        own.transport.enqueue(
+            200, """{"data":[{"id":"gemini-3.5-flash-lite"}]}""",
+        )
+        own.transport.enqueue(200, sseReply("discovered"))
+        val result = own.chat(
+            explicit = ModelRef(Providers.GEMINI.id, ""),
+        )
+        assertEquals("discovered", result.result.content)
+        assertEquals(
+            "Bearer fake-gemini-key-2",
+            own.transport.requests.first().authorization,
+        )
+    }
+
+    @Test
+    fun `live flushed ndjson is read to eof`() {
+        val pipe = okio.Pipe(64 * 1024)
+        val client = OpenAiCompatClient(
+            Providers.KILO,
+            pipeClient(pipe, "application/x-ndjson"),
+            pipeClient(pipe, "application/x-ndjson"),
+        )
+        val writer = Thread {
+            val sink = pipe.sink.buffer()
+            sink.writeUtf8(
+                """{"choices":[{"delta":{"content":"one "}}]}""" + "\n",
+            )
+            sink.flush()
+            Thread.sleep(400)
+            sink.writeUtf8(
+                """{"choices":[{"delta":{"content":"two"}}]}""" + "\n",
+            )
+            sink.flush()
+            sink.close()
+        }
+        writer.start()
+        val result = runBlocking {
+            client.streamSuspend(
+                ChatRequest(
+                    model = "kilo-auto/free",
+                    messages = listOf(ChatMessage.user("hi")),
+                ),
+                apiKey = null,
+            )
+        }
+        writer.join(5_000)
+        assertEquals("one two", result.content)
+    }
+
+    @Test
+    fun `listModels body io failure leaves as ApiException`() {
+        val failing = object : okio.Source {
+            override fun read(sink: okio.Buffer, byteCount: Long): Long =
+                throw IOException("drop after headers")
+            override fun timeout(): okio.Timeout = okio.Timeout.NONE
+            override fun close() {}
+        }
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("ok")
+                .body(object : okhttp3.ResponseBody() {
+                    override fun contentType() =
+                        "application/json".toMediaType()
+                    override fun contentLength(): Long = -1
+                    override fun source(): okio.BufferedSource =
+                        failing.buffer()
+                })
+                .build()
+        }.build()
+        val client = OpenAiCompatClient(Providers.GEMINI, http, http)
+        val e = assertThrows(ApiException::class.java) {
+            client.listModels("fake-gemini-key-1")
+        }
+        assertNull(e.httpStatus)
+        val e2 = assertThrows(ApiException::class.java) {
+            runBlocking { client.listModelsSuspend("fake-gemini-key-1") }
+        }
+        assertNull(e2.httpStatus)
+    }
+
+    @Test
+    fun `no delta fires after cancel`() {
+        val pipe = okio.Pipe(64 * 1024)
+        val client = OpenAiCompatClient(
+            Providers.GEMINI,
+            pipeClient(pipe, "text/event-stream"),
+            pipeClient(pipe, "text/event-stream"),
+        )
+        val deltas = CopyOnWriteArrayList<String>()
+        val firstSeen = CountDownLatch(1)
+        val sink = pipe.sink.buffer()
+        val handle = client.stream(
+            ChatRequest(
+                model = "gemini-3.5-flash-lite",
+                messages = listOf(ChatMessage.user("hi")),
+            ),
+            apiKey = "fake-gemini-key-1",
+            callback = object : StreamCallback {
+                override fun onDelta(text: String) {
+                    deltas.add(text)
+                    firstSeen.countDown()
+                }
+            },
+        )
+        sink.writeUtf8(
+            """data: {"choices":[{"delta":{"content":"first"}}]}""" +
+                "\n\n",
+        )
+        sink.flush()
+        assertTrue(firstSeen.await(5, TimeUnit.SECONDS))
+        handle.cancel()
+        sink.writeUtf8(
+            """data: {"choices":[{"delta":{"content":"stale"}}]}""" +
+                "\n\ndata: [DONE]\n\n",
+        )
+        sink.flush()
+        sink.close()
+        Thread.sleep(500)
+        assertEquals(listOf("first"), deltas.toList())
+    }
+
+    @Test
+    fun `long quota markers keep per day signal and scrub encoded key`() {
+        val transport = FakeTransport()
+        val longId = "a".repeat(110)
+        val details = (1..3).joinToString(",") {
+            """{"violations":[{"quotaId":"$longId-$it"}]}"""
+        } + """,{"violations":[{"quotaId":"GenerateRequestsPerDayPerProject"}]}"""
+        transport.enqueue(
+            429,
+            """{"error":{"message":"quota fake+key+1 exceeded","details":[$details]}}""",
+        )
+        val client = OpenAiCompatClient(
+            Providers.GEMINI, transport.client, transport.client,
+        )
+        val e = assertThrows(ApiException::class.java) {
+            runBlocking {
+                client.streamSuspend(
+                    ChatRequest(
+                        model = "gemini-3.5-flash-lite",
+                        messages = listOf(ChatMessage.user("hi")),
+                    ),
+                    apiKey = "fake key 1",
+                )
+            }
+        }
+        assertTrue(e.body.length <= 500)
+        assertTrue(e.body.contains("PerDay"))
+        assertFalse(e.body.contains("fake+key+1"))
+    }
+
+    @Test
+    fun `render wake ping exception fails round not stuck waking`() {
+        val scope = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.SupervisorJob() + Dispatchers.Default,
+        )
+        val pinger = com.farid.websitebuilder.net.RenderWakePinger(
+            ping = { throw IllegalStateException("boom") },
+            scope = scope,
+            timeoutMs = 300L,
+        )
+        pinger.start()
+        val deadline = System.currentTimeMillis() + 5_000
+        while (System.currentTimeMillis() < deadline &&
+            pinger.state.value !is
+            com.farid.websitebuilder.net.RenderWakeState.Failed
+        ) {
+            Thread.sleep(50)
+        }
+        assertTrue(
+            pinger.state.value is
+                com.farid.websitebuilder.net.RenderWakeState.Failed,
+        )
+        pinger.stop()
+        assertTrue(
+            pinger.state.value is
+                com.farid.websitebuilder.net.RenderWakeState.Idle,
+        )
+    }
+
+    @Test
+    fun `first byte extension latches after activity past total`() {
+        var now = NOW
+        val pipe = okio.Pipe(64 * 1024)
+        val router = Router(
+            keySource = KeySource { emptyList() },
+            clientFor = { provider ->
+                OpenAiCompatClient(
+                    provider,
+                    pipeClient(pipe, "text/event-stream"),
+                    pipeClient(pipe, "text/event-stream"),
+                )
+            },
+            clock = { now },
+        )
+        val writer = Thread {
+            val sink = pipe.sink.buffer()
+            Thread.sleep(200)
+            now = NOW + 2_000L // activity lands past the 1s total
+            sink.writeUtf8(
+                """data: {"choices":[{"delta":{"content":"queued "}}]}""" +
+                    "\n\n",
+            )
+            sink.flush()
+            // Outlast Router's 5s poll slice: without the latch the
+            // effective total snaps back and kills the stream here.
+            Thread.sleep(5_500)
+            sink.writeUtf8(
+                """data: {"choices":[{"delta":{"content":"done"}}]}""" +
+                    "\n\ndata: [DONE]\n\n",
+            )
+            sink.flush()
+            sink.close()
+        }
+        writer.start()
+        val result = runBlocking {
+            router.chat(
+                task = TaskClass.CHAT,
+                messages = listOf(ChatMessage.user("hi")),
+                explicit = ModelRef(Providers.AI_HORDE.id, "horde-model"),
+                allowKeyless = true,
+                totalDeadlineMs = 1_000L,
+                idleDeadlineMs = 10_000L,
+                allowFirstByteExtension = true,
+            )
+        }
+        writer.join(5_000)
+        assertEquals("queued done", result.result.content)
+    }
+
+    private fun pipeClient(
+        pipe: okio.Pipe,
+        contentType: String,
+    ): OkHttpClient = OkHttpClient.Builder().addInterceptor { chain ->
+        Response.Builder()
+            .request(chain.request())
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("ok")
+            .header("Content-Type", contentType)
+            .body(object : okhttp3.ResponseBody() {
+                override fun contentType() = contentType.toMediaType()
+                override fun contentLength(): Long = -1
+                override fun source(): okio.BufferedSource =
+                    pipe.source.buffer()
+            })
+            .build()
+    }.build()
 }

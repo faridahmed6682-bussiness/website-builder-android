@@ -135,8 +135,8 @@ class GitHubWork(
     private val http: OkHttpClient = Http.standard,
     baseUrl: String = "https://api.github.com",
 ) {
-    // Token goes only to api.github.com over https (loopback test double
-    // excepted); see requireGitHubBaseUrl.
+    // Token goes only to api.github.com over https; see
+    // requireGitHubBaseUrl.
     private val baseUrl: String = requireGitHubBaseUrl(baseUrl)
 
     /** Read the stored GitHub credential (OAuth token or PAT) at call time. */
@@ -254,8 +254,8 @@ class GitHubWork(
             sha = json.str("sha") ?: "",
             sizeBytes = sizeBytes,
             contentText = contentText,
-            htmlUrl = json.str("html_url"),
-            downloadUrl = json.str("download_url"),
+            htmlUrl = safeGitHubUrl(json.str("html_url")),
+            downloadUrl = safeGitHubUrl(json.str("download_url")),
         )
     }
 
@@ -332,7 +332,39 @@ class GitHubWork(
                     "yourself."
             }
         }
-        val existingSha = lookupExistingSha(owner, repo, safePath, branch)
+        val existing = lookupExistingEntry(owner, repo, safePath, branch)
+        val existingSha = existing?.sha
+        if (existing != null) {
+            // Pass-4 M1: the contents API cannot change a file's
+            // mode, so overwriting a symlink/executable keeps it.
+            // Symlinks are refused; executables need the
+            // executable-config confirmation.
+            require(existing.type != "symlink" &&
+                existing.type != "submodule") {
+                "Refused: '$safePath' is a ${existing.type} in the " +
+                    "repo. The GitHub tools never overwrite symlinks " +
+                    "or submodules; replace it manually on GitHub first."
+            }
+            val mode = lookupExistingMode(owner, repo, safePath, branch)
+            if (mode == null) {
+                // Existing file, mode unreadable (truncated tree /
+                // lookup failure): unknown mode needs confirmation,
+                // never a silent executable-preserving write.
+                require(confirmExecutableConfig) {
+                    "Refused: '$safePath' already exists and its " +
+                        "git mode could not be verified (it may be " +
+                        "executable). Writing it needs explicit user " +
+                        "confirmation (confirm_executable_config). " +
+                        "Do not set that flag yourself."
+                }
+            } else {
+                requireExistingGitModeAllowed(
+                    safePath,
+                    mode,
+                    confirmExecutableConfig,
+                )
+            }
+        }
         val body = mutableMapOf<String, Any?>(
             "message" to message,
             "content" to Base64.getEncoder().encodeToString(content),
@@ -349,23 +381,26 @@ class GitHubWork(
             path = contentJson?.str("path") ?: safePath,
             contentSha = contentJson?.str("sha"),
             commitSha = json.obj("commit")?.str("sha"),
-            htmlUrl = contentJson?.str("html_url"),
+            htmlUrl = safeGitHubUrl(contentJson?.str("html_url")),
         )
     }
 
+    /** Existing contents entry: blob sha + type (file/symlink/…). */
+    private data class ExistingEntry(val sha: String?, val type: String?)
+
     /**
-     * Blob sha of the existing file, or null when it does not exist.
+     * Existing file entry, or null when it does not exist.
      * Deliberately NOT [readFile]: replacing a real-valued
      * `.env.example` with placeholders must not be blocked by the
-     * read-side env-template fence on the existing content — only the
-     * sha is needed, never the content (pass-3 L5).
+     * read-side env-template fence on the existing content — only
+     * the sha/type are needed, never the content (pass-3 L5).
      */
-    private suspend fun lookupExistingSha(
+    private suspend fun lookupExistingEntry(
         owner: String,
         repo: String,
         safePath: String,
         branch: String?,
-    ): String? {
+    ): ExistingEntry? {
         val query = if (branch.isNullOrBlank()) {
             ""
         } else {
@@ -382,7 +417,58 @@ class GitHubWork(
         if (raw is List<*>) {
             throw GitHubException(0, "'$safePath' is a directory, not a file")
         }
-        return raw.asObjectOrNull()?.str("sha")?.takeIf { it.isNotBlank() }
+        val obj = raw.asObjectOrNull() ?: return ExistingEntry(null, null)
+        return ExistingEntry(
+            sha = obj.str("sha")?.takeIf { it.isNotBlank() },
+            type = obj.str("type"),
+        )
+    }
+
+    /**
+     * Git mode (`100644`/`100755`/`120000`) of an existing path via
+     * the recursive tree, or null when it cannot be determined
+     * (truncated tree, lookup failure). The contents API does not
+     * report mode, and it cannot change it either (pass-4 M1).
+     */
+    private suspend fun lookupExistingMode(
+        owner: String,
+        repo: String,
+        safePath: String,
+        branch: String?,
+    ): String? = try {
+        val branchName = branch?.takeIf { it.isNotBlank() }
+            ?: getRepo(owner, repo).defaultBranch
+        val headSha = request(
+            "GET",
+            "${repoPath(owner, repo)}/git/ref/heads/${branchName.urlPath()}",
+        ).asObject().obj("object")?.str("sha")
+        val treeSha = headSha
+            ?.takeIf { Regex("[0-9a-fA-F]{7,64}").matches(it) }
+            ?.let { sha ->
+            request(
+                "GET",
+                "${repoPath(owner, repo)}/git/commits/$sha",
+            ).asObject().obj("tree")?.str("sha")
+        }
+        val tree = treeSha
+            ?.takeIf { Regex("[0-9a-fA-F]{7,64}").matches(it) }
+            ?.let { sha ->
+            request(
+                "GET",
+                "${repoPath(owner, repo)}/git/trees/$sha?recursive=1",
+            ).asObject()
+        }
+        if (tree == null || tree.bool("truncated") == true) {
+            null
+        } else {
+            tree["tree"].asArray().firstNotNullOfOrNull { item ->
+                val obj = item.asObjectOrNull()
+                    ?: return@firstNotNullOfOrNull null
+                if (obj.str("path") == safePath) obj.str("mode") else null
+            }
+        }
+    } catch (e: GitHubException) {
+        null
     }
 
     // --- issues ---------------------------------------------------------------
@@ -424,7 +510,9 @@ class GitHubWork(
         require(state in VALID_STATES) { "Issue state must be open, closed or all" }
         val wanted = perPage.coerceIn(1, 100)
         val collected = mutableListOf<GhIssue>()
-        var currentPage = page.coerceAtLeast(1)
+        // Cap the page so currentPage++/nextPage can never overflow
+        // Int (pass-4 L5); GitHub has no repo with a million pages.
+        var currentPage = page.coerceIn(1, MAX_PAGE)
         var hasNext = false
         var fetched = 0
         while (fetched < MAX_ISSUE_PAGES) {
@@ -439,6 +527,10 @@ class GitHubWork(
                 .mapNotNull { parseIssue(it.asObjectOrNull()) }
             collected += raw.filter { includePullRequests || !it.isPullRequest }
             if (collected.size >= wanted || !hasNext || raw.isEmpty()) break
+            if (currentPage >= MAX_PAGE) {
+                hasNext = false
+                break
+            }
             currentPage++
         }
         return GitHubPage(
@@ -572,16 +664,18 @@ class GitHubWork(
         // secret-path files in the diff are refused outright, renames
         // are checked by previous name too, and a diff at the compare
         // API's 300-file cap is unknown past the cap (pass-3 H4).
-        val changed = request(
-            "GET",
-            "${repoPath(owner, repo)}/compare/" +
-                "${base.urlPath()}...${head.urlPath()}",
-        ).asObject()["files"].asArray().mapNotNull { item ->
-            val obj = item.asObjectOrNull() ?: return@mapNotNull null
-            val filename = obj.str("filename") ?: return@mapNotNull null
-            GitHubChangedFile(filename, obj.str("previous_filename"))
-        }
-        requirePullRequestDiffAllowed(changed, confirmExecutableConfig)
+        val compare = parseCompareChangedFiles(
+            request(
+                "GET",
+                "${repoPath(owner, repo)}/compare/" +
+                    "${base.urlPath()}...${head.urlPath()}",
+            ),
+        )
+        requirePullRequestDiffAllowed(
+            compare.files,
+            confirmExecutableConfig,
+            unknownDiff = compare.unknownDiff,
+        )
         return parsePullRequest(
             request(
                 "POST",
@@ -637,7 +731,9 @@ class GitHubWork(
         return GitHubPage(
             items = runs,
             hasNext = result.hasNextPage ||
-                (total != null && page.coerceAtLeast(1) * perPage.coerceIn(1, 100) < total),
+                (total != null &&
+                    page.coerceAtLeast(1).toLong() *
+                    perPage.coerceIn(1, 100).toLong() < total.toLong()),
             totalCount = total,
         )
     }
@@ -679,7 +775,9 @@ class GitHubWork(
         // screen of releases (M6).
         for (page in 1..3) {
             val result = listReleasesPage(owner, repo, page = page, perPage = 30)
-            result.items.filter { !it.draft }
+            // Published releases only: a prerelease APK is not the
+            // newest stable build (pass-4 L4).
+            result.items.filter { !it.draft && !it.prerelease }
                 .firstNotNullOfOrNull { it.firstApkDownloadUrl }
                 ?.let { return it }
             if (!result.hasNext) break
@@ -697,8 +795,10 @@ class GitHubWork(
             owner = json.obj("owner")?.str("login") ?: fullName.substringBefore('/'),
             name = json.str("name") ?: fullName.substringAfter('/'),
             private = json.bool("private") ?: false,
-            defaultBranch = json.str("default_branch") ?: "main",
-            htmlUrl = json.str("html_url"),
+            // Pass-4 L2: never guess "main" for the default branch.
+            defaultBranch = json.str("default_branch")
+                ?.takeIf { it.isNotBlank() } ?: return null,
+            htmlUrl = safeGitHubUrl(json.str("html_url")),
             description = json.str("description"),
             updatedAt = json.str("updated_at"),
         )
@@ -712,7 +812,7 @@ class GitHubWork(
             title = json.str("title") ?: "",
             state = json.str("state") ?: "open",
             body = json.str("body"),
-            htmlUrl = json.str("html_url"),
+            htmlUrl = safeGitHubUrl(json.str("html_url")),
             authorLogin = json.obj("user")?.str("login"),
             labels = json["labels"].asArray().mapNotNull {
                 it.asObjectOrNull()?.str("name") ?: (it as? String)
@@ -730,7 +830,7 @@ class GitHubWork(
             id = json.long("id") ?: 0L,
             body = redactSecrets(json.str("body") ?: ""),
             authorLogin = json.obj("user")?.str("login"),
-            htmlUrl = json.str("html_url"),
+            htmlUrl = safeGitHubUrl(json.str("html_url")),
             createdAt = json.str("created_at"),
         )
     }
@@ -743,7 +843,7 @@ class GitHubWork(
             title = json.str("title") ?: "",
             state = json.str("state") ?: "open",
             draft = json.bool("draft") ?: false,
-            htmlUrl = json.str("html_url"),
+            htmlUrl = safeGitHubUrl(json.str("html_url")),
             authorLogin = json.obj("user")?.str("login"),
             headRef = json.obj("head")?.str("ref"),
             baseRef = json.obj("base")?.str("ref"),
@@ -763,7 +863,7 @@ class GitHubWork(
             conclusion = json.str("conclusion"),
             branch = json.str("head_branch"),
             headSha = json.str("head_sha"),
-            htmlUrl = json.str("html_url"),
+            htmlUrl = safeGitHubUrl(json.str("html_url")),
             createdAt = json.str("created_at"),
             updatedAt = json.str("updated_at"),
         )
@@ -777,7 +877,7 @@ class GitHubWork(
             name = json.str("name"),
             draft = json.bool("draft") ?: false,
             prerelease = json.bool("prerelease") ?: false,
-            htmlUrl = json.str("html_url"),
+            htmlUrl = safeGitHubUrl(json.str("html_url")),
             publishedAt = json.str("published_at"),
             assets = json["assets"].asArray().mapNotNull { item ->
                 val asset = item.asObjectOrNull() ?: return@mapNotNull null
@@ -787,8 +887,10 @@ class GitHubWork(
                     sizeBytes = asset.long("size") ?: 0L,
                     contentType = asset.str("content_type"),
                     downloadCount = (asset.long("download_count") ?: 0L).toInt(),
-                    downloadUrl = asset.str("browser_download_url"),
-                    apiUrl = asset.str("url"),
+                    downloadUrl = safeGitHubUrl(
+                        asset.str("browser_download_url"),
+                    ),
+                    apiUrl = safeGitHubUrl(asset.str("url")),
                 )
             },
         )
@@ -862,6 +964,7 @@ class GitHubWork(
     companion object {
         private const val MAX_WRITE_BYTES = 512_000
         private const val MAX_ISSUE_PAGES = 5
+        private const val MAX_PAGE = 1_000_000
         private val OWNER_OR_REPO = Regex("[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?")
         private val REPO = Regex("\\.?[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?")
         private val REPO_NAME = Regex("[A-Za-z0-9_.-]{1,100}")

@@ -66,7 +66,14 @@ object NotificationPermission {
     ): ActivityResultLauncher<String> =
         activity.registerForActivityResult(
             ActivityResultContracts.RequestPermission()
-        ) { granted -> onResult(granted) }
+        ) { granted ->
+            // P4-BG-10: a fresh grant is the way back for alert
+            // channels deleted while permission was denied — posts
+            // to a deleted channel are dropped, so recreate them
+            // now instead of waiting for a settings-row tap.
+            if (granted) Notifications.ensureAlertChannels(activity)
+            onResult(granted)
+        }
 
     /**
      * Ask now, in context. No-op (returns false) when already granted or
@@ -179,10 +186,18 @@ object NotificationPermission {
     }
 
     private fun launch(activity: Activity, launcher: ActivityResultLauncher<String>) {
+        // P4-BG-10: launch FIRST, mark asked only on success. Marking
+        // before a launch that throws (activity finishing/destroyed
+        // between the rationale tap and here) spent the one
+        // automatic ask with no prompt ever shown and made
+        // isPermanentlyDenied misread the state.
+        val launched = runCatching {
+            launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }.isSuccess
+        if (!launched) return
         // Mark as asked here too, so isPermanentlyDenied works even when
         // the caller used requestInContext directly.
         activity.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_ASKED_ONCE, true).apply()
-        runCatching { launcher.launch(Manifest.permission.POST_NOTIFICATIONS) }
     }
 }
