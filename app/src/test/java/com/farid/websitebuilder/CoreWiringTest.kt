@@ -705,7 +705,11 @@ class CoreWiringTest {
             ByteArray(bytes.size) { bytes[it].toByte() },
         )
         fun dnsOf(vararg addresses: java.net.InetAddress) =
-            Wiring.publicOnlyDns(okhttp3.Dns { addresses.toList() })
+            Wiring.publicOnlyDns(object : okhttp3.Dns {
+                override fun lookup(
+                    hostname: String,
+                ): List<java.net.InetAddress> = addresses.toList()
+            })
         // Public answers pass through untouched.
         val public = addr(93, 184, 216, 34)
         assertEquals(
