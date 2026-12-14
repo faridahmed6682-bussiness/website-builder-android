@@ -1,5 +1,7 @@
 package com.farid.websitebuilder
 
+import com.farid.websitebuilder.agents.AgentRole
+import com.farid.websitebuilder.agents.isToolAllowed
 import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.core.AgentMode
 import com.farid.websitebuilder.core.Json
@@ -491,5 +493,18 @@ class SkillsTest {
             setOf("query"),
             ToolDefs.ARG_KEYS[ToolDefs.LIST_SKILLS],
         )
+    }
+
+    @Test
+    fun subagentSlicesCanLoadSkills() {
+        // Coder/research/reviewer slices load the same bundled
+        // playbooks as the coordinator; planner stays tool-less.
+        for (role in listOf(
+            AgentRole.CODER, AgentRole.RESEARCH, AgentRole.REVIEWER,
+        )) {
+            assertTrue(isToolAllowed(role, ToolDefs.READ_SKILL))
+            assertTrue(isToolAllowed(role, ToolDefs.LIST_SKILLS))
+        }
+        assertFalse(isToolAllowed(AgentRole.PLANNER, ToolDefs.READ_SKILL))
     }
 }

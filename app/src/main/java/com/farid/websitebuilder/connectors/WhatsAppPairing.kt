@@ -1,0 +1,597 @@
+package com.farid.websitebuilder.connectors
+
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.graphics.Typeface
+import android.net.Uri
+import android.text.InputType
+import android.view.View
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.widget.AppCompatButton
+import com.farid.websitebuilder.auth.SiteClient
+import com.farid.websitebuilder.core.Json
+import com.farid.websitebuilder.net.Http
+import com.google.firebase.auth.FirebaseAuth
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+
+/**
+ * One-click WhatsApp pairing connect (Channels row + Connectors card).
+ *
+ * Honesty contract: this app has NO WhatsApp session of its own and
+ * never pretends otherwise. Pairing (a linked-device session the agent
+ * can receive/send through) can only live on the server worker, so the
+ * flow asks the site server:
+ *
+ *   GET  /api/whatsapp/pairing/status
+ *   POST /api/whatsapp/pairing/start       {"phone":"8801…"}
+ *   POST /api/whatsapp/pairing/disconnect  {}
+ *
+ * Expected JSON (any of the alias fields is accepted):
+ *   {"success":true,"state":"connected","phone":"8801…"}
+ *   {"success":true,"state":"awaiting_code","pairingCode":"ABCD-1234"}
+ *   {"success":true,"state":"not_connected"}
+ *
+ * The pairing CODE (WhatsApp → Linked devices → Link with phone
+ * number) is the primary path: the user is on the phone, so they
+ * cannot scan a QR shown on the same screen. A QR-only reply is
+ * reported as exactly that, never rendered as a fake code.
+ *
+ * As of 2026-12-14 the deployed server has NO such endpoint (checked
+ * in the website-builder-agent repo: no whatsapp route), so the probe
+ * answers 404 and the UI says plainly that server pairing is not set
+ * up yet, stays NOT connected, and offers the working wa.me hand-off
+ * (open WhatsApp / send a message yourself) instead. The moment the
+ * server ships the endpoint, this same button pairs for real with no
+ * app change. Only a server-confirmed "connected" is ever persisted
+ * or shown as connected.
+ */
+
+/** Server-confirmed WhatsApp pairing state. Never guessed locally. */
+sealed interface WhatsAppPairingState {
+    data object NotConnected : WhatsAppPairingState
+
+    /** Server started pairing; [code] is null only for a QR-only reply. */
+    data class AwaitingCode(val code: String?, val qrOnly: Boolean) :
+        WhatsAppPairingState
+
+    /** Server confirmed a live linked-device session. */
+    data class Connected(val label: String?) : WhatsAppPairingState
+
+    /** No pairing endpoint on the server (404/501) — wa.me fallback. */
+    data class ServerUnavailable(val reason: String) : WhatsAppPairingState
+
+    /** Reachable server / network failure with a plain-words reason. */
+    data class Failed(val message: String) : WhatsAppPairingState
+}
+
+/**
+ * Normalise a user-typed number to bare country-code digits for
+ * pairing / wa.me. Returns "" for blank, null for unusable input
+ * (letters, local format starting with 0, outside 7–15 digits).
+ * Same rules [whatsAppShareUrl] has always applied. Pure.
+ */
+internal fun normalizeWhatsAppPhone(raw: String?): String? {
+    val trimmed = raw.orEmpty().trim()
+    if (trimmed.any { it !in '0'..'9' && it !in "+ -()." }) return null
+    var digits = trimmed.filter { it in '0'..'9' }
+    if (digits.startsWith("00")) digits = digits.removePrefix("00")
+    if (digits.startsWith("0")) return null
+    if (digits.isNotEmpty() && digits.length !in 7..15) return null
+    return digits
+}
+
+private fun cleanServerText(raw: String?, maxLen: Int): String? =
+    raw?.filter { it >= ' ' && it != '\u007F' }
+        ?.replace(Regex("\\s+"), " ")
+        ?.trim()
+        ?.take(maxLen)
+        ?.takeIf { it.isNotBlank() }
+
+/**
+ * Map one pairing-endpoint reply to a state. Pure; unit-tested.
+ * A 404/501 (endpoint not deployed) is [WhatsAppPairingState.ServerUnavailable],
+ * never "connected" and never a generic crash. An unrecognised
+ * success body is [WhatsAppPairingState.Failed] — unknown is not
+ * connected.
+ */
+internal fun parseWhatsAppPairingResponse(
+    httpCode: Int,
+    json: Map<String, Any?>?,
+): WhatsAppPairingState {
+    if (httpCode == 404 || httpCode == 501) {
+        return WhatsAppPairingState.ServerUnavailable(
+            "Server pairing is not set up yet",
+        )
+    }
+    fun str(vararg keys: String): String? {
+        for (key in keys) {
+            val value = json?.get(key) as? String
+            if (!value.isNullOrBlank()) return value
+        }
+        return null
+    }
+    if (httpCode !in 200..299 || json == null || json["success"] == false) {
+        val serverError = cleanServerText(str("error", "message"), 200)
+        return when {
+            httpCode == 401 || httpCode == 403 -> WhatsAppPairingState.Failed(
+                serverError
+                    ?: "Sign in to the site first, then connect WhatsApp.",
+            )
+            serverError != null -> WhatsAppPairingState.Failed(serverError)
+            json == null && httpCode in 200..299 -> WhatsAppPairingState.Failed(
+                "The server sent an unreadable reply.",
+            )
+            else -> WhatsAppPairingState.Failed("Server error ($httpCode).")
+        }
+    }
+    val state = str("state", "status")?.trim()?.lowercase()
+    val code = cleanServerText(str("pairingCode", "code", "pairing_code"), 32)
+    val qr = str("qr", "qrCode", "qr_code")
+    val label = cleanServerText(
+        str("phone", "accountLabel", "account", "jid"), 64,
+    )?.substringBefore('@')
+    return when (state) {
+        "connected", "open", "ready", "linked" ->
+            WhatsAppPairingState.Connected(label)
+        "awaiting_code", "pairing", "pending", "qr", "awaiting_qr",
+        "connecting" ->
+            WhatsAppPairingState.AwaitingCode(code, qrOnly = code == null && qr != null)
+        "not_connected", "disconnected", "logged_out", "closed", "none" ->
+            WhatsAppPairingState.NotConnected
+        // No state field but a code came back: pairing clearly started.
+        null -> when {
+            code != null || qr != null ->
+                WhatsAppPairingState.AwaitingCode(code, qrOnly = code == null)
+            json["connected"] == true -> WhatsAppPairingState.Connected(label)
+            json["connected"] == false -> WhatsAppPairingState.NotConnected
+            else -> WhatsAppPairingState.Failed(
+                "The server reply did not say whether WhatsApp is connected.",
+            )
+        }
+        else -> WhatsAppPairingState.Failed(
+            "The server sent an unknown WhatsApp state.",
+        )
+    }
+}
+
+/** One-line honest status for the Connectors card / Channels row. Pure. */
+internal fun whatsAppPairingStatusLine(state: WhatsAppPairingState): String =
+    when (state) {
+        is WhatsAppPairingState.Connected ->
+            "✓ Connected" + (state.label?.let { " (+$it)" } ?: "") +
+                " — paired on the server"
+        is WhatsAppPairingState.AwaitingCode ->
+            "Pairing started — enter the code in WhatsApp to finish"
+        is WhatsAppPairingState.ServerUnavailable ->
+            "Not connected — server pairing is not set up yet; " +
+                "tap Connect WhatsApp for the wa.me shortcut"
+        is WhatsAppPairingState.Failed ->
+            "Not connected — ${state.message}"
+        WhatsAppPairingState.NotConnected ->
+            "Not connected — tap Connect WhatsApp to pair"
+    }
+
+/**
+ * Last server-confirmed state, persisted so the Channels row and the
+ * Connectors card can show it without a network call. Only
+ * Connected / NotConnected / ServerUnavailable are stored; a pairing
+ * code is short-lived and is NEVER persisted.
+ */
+class WhatsAppPairingStore(context: Context) {
+    private val prefs = context.applicationContext
+        .getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
+
+    fun load(): WhatsAppPairingState =
+        when (prefs.getString(KEY_STATE, null)) {
+            "connected" -> WhatsAppPairingState.Connected(
+                prefs.getString(KEY_LABEL, null)?.takeIf { it.isNotBlank() },
+            )
+            "unavailable" -> WhatsAppPairingState.ServerUnavailable(
+                "Server pairing is not set up yet",
+            )
+            else -> WhatsAppPairingState.NotConnected
+        }
+
+    fun save(state: WhatsAppPairingState) {
+        val editor = prefs.edit()
+        when (state) {
+            is WhatsAppPairingState.Connected -> editor
+                .putString(KEY_STATE, "connected")
+                .putString(KEY_LABEL, state.label)
+            is WhatsAppPairingState.ServerUnavailable -> editor
+                .putString(KEY_STATE, "unavailable")
+                .remove(KEY_LABEL)
+            WhatsAppPairingState.NotConnected -> editor
+                .putString(KEY_STATE, "not_connected")
+                .remove(KEY_LABEL)
+            // Transient states never overwrite the confirmed record.
+            is WhatsAppPairingState.AwaitingCode,
+            is WhatsAppPairingState.Failed -> return
+        }
+        editor.putLong(KEY_CHECKED_AT, System.currentTimeMillis()).apply()
+    }
+
+    private companion object {
+        const val PREFS_FILE = "whatsapp_pairing"
+        const val KEY_STATE = "state"
+        const val KEY_LABEL = "label"
+        const val KEY_CHECKED_AT = "checked_at"
+    }
+}
+
+/**
+ * Pairing-endpoint client. Same origin + pairing header discipline as
+ * [SiteClient]: the `x-nexus-pairing` header is attached only when a
+ * Firebase user is signed in AND the stored pairing belongs to them.
+ */
+class WhatsAppPairingClient(
+    private val context: Context,
+    baseUrl: String = SiteClient.DEFAULT_BASE_URL,
+) {
+    private val base: String = baseUrl.trim().trimEnd('/')
+
+    init {
+        require(Http.isAllowedUrl(base)) { "Site base URL must be https" }
+        require('?' !in base && '#' !in base && base.none { it.isWhitespace() }) {
+            "Site base URL must not contain a query or fragment"
+        }
+    }
+
+    suspend fun status(): WhatsAppPairingState =
+        call("GET", "/api/whatsapp/pairing/status", null)
+
+    suspend fun start(phoneDigits: String): WhatsAppPairingState =
+        call(
+            "POST",
+            "/api/whatsapp/pairing/start",
+            Json.stringify(mapOf("phone" to phoneDigits)),
+        )
+
+    suspend fun disconnect(): WhatsAppPairingState =
+        call("POST", "/api/whatsapp/pairing/disconnect", "{}")
+
+    private suspend fun call(
+        method: String,
+        path: String,
+        jsonBody: String?,
+    ): WhatsAppPairingState = withContext(Dispatchers.IO) {
+        val builder = Request.Builder()
+            .url(base + path)
+            .header("Accept", "application/json")
+        val uid = runCatching {
+            FirebaseAuth.getInstance().currentUser?.uid
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+        if (uid != null) {
+            runCatching { SiteClient(context).pairingIdFor(uid) }
+                .getOrNull()
+                ?.let { builder.header(SiteClient.PAIRING_HEADER, it) }
+        }
+        if (method == "POST") {
+            builder.post(
+                (jsonBody ?: "{}").toRequestBody(JSON_MEDIA_TYPE),
+            )
+        }
+        try {
+            Http.standard.newCall(builder.build()).execute().use { resp ->
+                // Capped read, same guard as SiteClient (audit M8).
+                val text = runCatching {
+                    resp.peekBody(MAX_JSON_BYTES).string()
+                }.getOrNull().orEmpty()
+                parseWhatsAppPairingResponse(
+                    resp.code,
+                    Json.parseObjectOrNull(text),
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            WhatsAppPairingState.Failed(
+                "Could not reach the server — check the internet and try again.",
+            )
+        }
+    }
+
+    private companion object {
+        val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        const val MAX_JSON_BYTES = 256L * 1024
+    }
+}
+
+private fun waDp(context: Context, value: Int): Int =
+    (value * context.resources.displayMetrics.density).toInt()
+
+private fun openWhatsAppUrl(context: Context, url: String) {
+    try {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    } catch (e: ActivityNotFoundException) {
+        Toast.makeText(
+            context,
+            "WhatsApp is not installed on this phone.",
+            Toast.LENGTH_LONG,
+        ).show()
+    }
+}
+
+/**
+ * The one-click connect dialog, shared by the Channels row and the
+ * Connectors card. Opens by checking the server state; the Connect
+ * button starts pairing and polls until the server confirms. When
+ * the server has no pairing endpoint, it says so plainly and offers
+ * the wa.me hand-off — the state stays NOT connected.
+ *
+ * [onSendMessage] opens the existing wa.me share dialog (Connectors
+ * card); null hides that button (Channels row).
+ * [onStateChanged] fires on the main thread after every
+ * server-confirmed state so the host can refresh its row/card.
+ */
+fun showWhatsAppPairingDialog(
+    context: Context,
+    scope: CoroutineScope,
+    onSendMessage: (() -> Unit)? = null,
+    onStateChanged: () -> Unit = {},
+) {
+    val store = WhatsAppPairingStore(context)
+    val client = WhatsAppPairingClient(context)
+    var state: WhatsAppPairingState = store.load()
+    var busy = false
+    var pollJob: Job? = null
+
+    val statusText = TextView(context).apply { textSize = 14f }
+    val codeText = TextView(context).apply {
+        textSize = 30f
+        setTypeface(typeface, Typeface.BOLD)
+        visibility = View.GONE
+        setPadding(0, waDp(context, 8), 0, waDp(context, 4))
+    }
+    val phoneInput = EditText(context).apply {
+        hint = "Your WhatsApp number with country code (e.g. +8801…)"
+        inputType = InputType.TYPE_CLASS_PHONE
+        setSingleLine(true)
+    }
+    val connectButton = AppCompatButton(context).apply {
+        text = "Connect WhatsApp"
+        minHeight = waDp(context, 48)
+    }
+    val openButton = AppCompatButton(context).apply {
+        text = "Open WhatsApp (wa.me)"
+        minHeight = waDp(context, 48)
+    }
+    val sendButton = AppCompatButton(context).apply {
+        text = "Send a message via WhatsApp"
+        minHeight = waDp(context, 48)
+        visibility = if (onSendMessage == null) View.GONE else View.VISIBLE
+    }
+    val disconnectButton = AppCompatButton(context).apply {
+        text = "Disconnect"
+        minHeight = waDp(context, 48)
+        visibility = View.GONE
+    }
+    val container = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(waDp(context, 20), waDp(context, 8), waDp(context, 20), 0)
+        addView(statusText)
+        addView(codeText)
+        addView(phoneInput)
+        addView(connectButton)
+        addView(openButton)
+        addView(sendButton)
+        addView(disconnectButton)
+    }
+
+    fun render() {
+        val connected = state is WhatsAppPairingState.Connected
+        val awaiting = state as? WhatsAppPairingState.AwaitingCode
+        statusText.text = when {
+            busy && state is WhatsAppPairingState.NotConnected ->
+                "Checking the server… (it may take a while to wake up)"
+            busy && awaiting == null && !connected ->
+                "Working… (the server may take a while to wake up)"
+            connected -> whatsAppPairingStatusLine(state) +
+                "\nWhatsApp is paired on the server as a linked device."
+            awaiting != null && awaiting.code != null ->
+                "In WhatsApp: Settings → Linked devices → Link a device → " +
+                    "Link with phone number instead, then enter this code:"
+            awaiting != null && awaiting.qrOnly ->
+                "The server sent a QR code only. This phone cannot scan " +
+                    "its own screen — pairing needs the phone-number code. " +
+                    "Not connected yet."
+            awaiting != null ->
+                "Pairing started on the server — waiting for WhatsApp…"
+            state is WhatsAppPairingState.ServerUnavailable ->
+                "Not connected. One-click pairing needs a WhatsApp " +
+                    "session on the server, and that is not set up yet — " +
+                    "so the agent cannot receive WhatsApp messages.\n\n" +
+                    "What works now: open WhatsApp below and send " +
+                    "yourself. Once server pairing is set up, this same " +
+                    "Connect button will pair with a code."
+            state is WhatsAppPairingState.Failed ->
+                whatsAppPairingStatusLine(state)
+            else ->
+                "Not connected. Tap Connect WhatsApp: the server will " +
+                    "give a pairing code to enter in WhatsApp " +
+                    "(Linked devices → Link with phone number)."
+        }
+        codeText.visibility =
+            if (awaiting?.code != null) View.VISIBLE else View.GONE
+        codeText.text = awaiting?.code.orEmpty()
+        phoneInput.visibility = if (connected) View.GONE else View.VISIBLE
+        connectButton.visibility = if (connected) View.GONE else View.VISIBLE
+        connectButton.isEnabled = !busy
+        connectButton.text = when {
+            busy && awaiting != null -> "Waiting for pairing…"
+            busy -> "Please wait…"
+            awaiting != null -> "Get a new code"
+            state is WhatsAppPairingState.ServerUnavailable -> "Try connect again"
+            else -> "Connect WhatsApp"
+        }
+        disconnectButton.visibility = if (connected) View.VISIBLE else View.GONE
+        disconnectButton.isEnabled = !busy
+        openButton.isEnabled = !busy
+        sendButton.isEnabled = !busy
+    }
+
+    fun applyState(next: WhatsAppPairingState) {
+        state = next
+        store.save(next)
+        onStateChanged()
+        render()
+    }
+
+    fun pollUntilConnected(dialog: AlertDialog) {
+        pollJob?.cancel()
+        pollJob = scope.launch {
+            // Pairing codes live a few minutes; poll ~3 minutes max.
+            repeat(36) {
+                delay(5_000)
+                if (!isActive || !dialog.isShowing) return@launch
+                val next = client.status()
+                if (!dialog.isShowing) return@launch
+                when (next) {
+                    is WhatsAppPairingState.Connected,
+                    WhatsAppPairingState.NotConnected,
+                    is WhatsAppPairingState.ServerUnavailable -> {
+                        busy = false
+                        applyState(next)
+                        return@launch
+                    }
+                    // Still pairing / transient failure: keep waiting,
+                    // keep the code on screen.
+                    else -> Unit
+                }
+            }
+            if (dialog.isShowing) {
+                busy = false
+                applyState(
+                    WhatsAppPairingState.Failed(
+                        "Pairing did not finish in time — tap Connect " +
+                            "WhatsApp to get a fresh code.",
+                    ),
+                )
+            }
+        }
+    }
+
+    val dialog = AlertDialog.Builder(context)
+        .setTitle("WhatsApp")
+        .setView(container)
+        .setNegativeButton("Close", null)
+        .create()
+    dialog.setOnDismissListener { pollJob?.cancel() }
+
+    connectButton.setOnClickListener {
+        if (busy) return@setOnClickListener
+        val phone = normalizeWhatsAppPhone(phoneInput.text?.toString())
+        if (phone.isNullOrEmpty()) {
+            Toast.makeText(
+                context,
+                "Enter your WhatsApp number with country code " +
+                    "(not starting with 01).",
+                Toast.LENGTH_LONG,
+            ).show()
+            return@setOnClickListener
+        }
+        busy = true
+        render()
+        scope.launch {
+            val next = client.start(phone)
+            if (!dialog.isShowing) return@launch
+            when (next) {
+                is WhatsAppPairingState.AwaitingCode -> {
+                    applyState(next)
+                    // Code stays visible while polling; busy only
+                    // blocks a second start.
+                    pollUntilConnected(dialog)
+                }
+                else -> {
+                    busy = false
+                    applyState(next)
+                }
+            }
+        }
+    }
+    disconnectButton.setOnClickListener {
+        if (busy) return@setOnClickListener
+        busy = true
+        render()
+        scope.launch {
+            val next = client.disconnect()
+            if (!dialog.isShowing) return@launch
+            busy = false
+            // Only a server-confirmed disconnect clears the record;
+            // a failure keeps showing Connected, honestly.
+            applyState(
+                if (next is WhatsAppPairingState.Failed ||
+                    next is WhatsAppPairingState.ServerUnavailable
+                ) {
+                    state
+                } else {
+                    WhatsAppPairingState.NotConnected
+                },
+            )
+            if (next is WhatsAppPairingState.Failed) {
+                Toast.makeText(context, next.message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+    openButton.setOnClickListener {
+        val phone = normalizeWhatsAppPhone(phoneInput.text?.toString())
+        val url = whatsAppShareUrl(
+            phoneInput.text?.toString(),
+            if (phone.isNullOrEmpty()) "Hello" else "",
+        )
+        if (url == null) {
+            Toast.makeText(
+                context,
+                "Invalid number — enter it with country code " +
+                    "(not starting with 01), or leave it blank.",
+                Toast.LENGTH_LONG,
+            ).show()
+        } else {
+            openWhatsAppUrl(context, url)
+        }
+    }
+    sendButton.setOnClickListener {
+        dialog.dismiss()
+        onSendMessage?.invoke()
+    }
+
+    render()
+    if ((context as? Activity)?.isFinishing == true) return
+    dialog.show()
+
+    // Fresh server truth on open (also wakes the Render instance).
+    // A stored Connected is re-verified, never trusted forever.
+    busy = true
+    render()
+    scope.launch {
+        val next = client.status()
+        if (!dialog.isShowing) return@launch
+        busy = false
+        // A transient failure must not erase a confirmed connection
+        // from the screen; everything else replaces it.
+        if (next is WhatsAppPairingState.Failed &&
+            state is WhatsAppPairingState.Connected
+        ) {
+            render()
+        } else {
+            applyState(next)
+        }
+    }
+}

@@ -523,8 +523,8 @@ class RouterGatingTest {
     @Test
     fun `tool turns never land on chat-only lanes or models`() {
         // Browsing tool: Kilo (native tools, trains on prompts) may
-        // serve it. A private tool (write_file) must never reach Kilo
-        // at all — asserted at the end of this test.
+        // serve it. A private tool (write_file) defers Kilo behind
+        // own keys, last resort only — asserted at the end.
         val tools = listOf(ToolDef("browse_navigate", "browse"))
         // Explicit pick is a chat-only lane: skipped, Kilo (native tools)
         // serves instead; the other chat-only lanes are never called.
@@ -550,19 +550,104 @@ class RouterGatingTest {
         assertEquals("openrouter/free", result2.model)
         assertEquals(1, modelFlagged.transport.requests.size)
 
-        // Private tool turn with no own keys: Kilo trains on prompts,
-        // so it is gated out and the chat-only lanes stay gated too —
-        // nothing is called, rather than leaking private tool context
-        // to the trains lane.
+        // Private tool turn with no own keys: Kilo trains on
+        // prompts, so it is deferred behind own-key candidates —
+        // but with none usable it still serves as last resort
+        // (labelled), instead of the build dying outright. The
+        // chat-only lanes stay gated.
         val privateTool = Harness()
-        val e = assertThrows(NoProviderAvailableException::class.java) {
-            privateTool.chat(
-                tools = listOf(ToolDef("write_file", "write a file")),
-                allowKeyless = true,
-            )
-        }
-        assertEquals(0, e.attempts)
-        assertTrue(privateTool.transport.requests.isEmpty())
+        privateTool.transport.enqueue(200, sseReply("kilo builds"))
+        val r3 = privateTool.chat(
+            tools = listOf(ToolDef("write_file", "write a file")),
+            allowKeyless = true,
+        )
+        assertEquals(Providers.KILO.id, r3.providerId)
+        assertTrue(r3.trainsOnPrompts)
+        assertEquals(1, privateTool.transport.requests.size)
+    }
+
+    @Test
+    fun `free-first tool turn runs on kilo before own keys`() {
+        // Owner order: free lanes first for tool calling. Every
+        // coder turn offers file tools, so the trains gate must
+        // not defer Kilo when preferFree is on.
+        val harness = Harness(
+            mapOf(Providers.GEMINI.id to listOf(geminiKey(1))),
+        )
+        harness.transport.enqueue(200, sseReply("kilo first"))
+        val result = harness.chat(
+            tools = listOf(
+                ToolDef("write_file", "write"),
+                ToolDef("read_skill", "skill"),
+            ),
+            preferFree = true,
+            allowKeyless = true,
+        )
+        assertEquals(Providers.KILO.id, result.providerId)
+        assertTrue(result.trainsOnPrompts)
+        assertEquals(1, harness.transport.requests.size)
+    }
+
+    @Test
+    fun `private tool turn prefers own keys then falls back to kilo`() {
+        // preferFree off: own cheap chain first; when it fails,
+        // deferred Kilo is the last resort, not a hard skip.
+        val harness = Harness(
+            mapOf(Providers.GEMINI.id to listOf(geminiKey(1))),
+        )
+        // Both Gemini cheap models 500, then Kilo serves.
+        harness.transport.enqueue(500, errorJson("boom"))
+        harness.transport.enqueue(500, errorJson("boom"))
+        harness.transport.enqueue(200, sseReply("kilo fallback"))
+        val result = harness.chat(
+            tools = listOf(ToolDef("write_file", "write")),
+            preferFree = false,
+            allowKeyless = true,
+        )
+        assertEquals(Providers.KILO.id, result.providerId)
+        assertTrue(
+            harness.transport.requests.first().url
+                .contains("generativelanguage"),
+        )
+        assertTrue(
+            harness.transport.requests.last().url.contains("kilo.ai"),
+        )
+    }
+
+    @Test
+    fun `coding turn with no own keys falls back to kilo`() {
+        // Round 1 of a build is CODING: freeChain used to be
+        // empty there, so a keyless build died before planning.
+        val harness = Harness()
+        harness.transport.enqueue(200, sseReply("kilo plan"))
+        val result = harness.chat(
+            task = TaskClass.CODING,
+            tools = listOf(ToolDef("write_file", "write")),
+            preferFree = true,
+            allowKeyless = true,
+        )
+        assertEquals(Providers.KILO.id, result.providerId)
+        assertEquals("kilo-auto/free", result.model)
+    }
+
+    @Test
+    fun `explicit kilo pin applies to coding turns`() {
+        // Header pin is the owner's choice; it used to be silently
+        // dropped for CODING, running the build on own keys (or
+        // failing with none).
+        val harness = Harness(
+            mapOf(Providers.GEMINI.id to listOf(geminiKey(1))),
+        )
+        harness.transport.enqueue(200, sseReply("pinned kilo"))
+        val result = harness.chat(
+            task = TaskClass.CODING,
+            tools = listOf(ToolDef("write_file", "write")),
+            explicit = ModelRef(Providers.KILO.id, "kilo-auto/free"),
+            preferFree = false,
+            allowKeyless = true,
+        )
+        assertEquals(Providers.KILO.id, result.providerId)
+        assertEquals(1, harness.transport.requests.size)
     }
 
     @Test
@@ -2020,6 +2105,61 @@ class RouterPass2ClientTest {
             )
         }
         assertNull(transport.requests.single().authorization)
+    }
+
+    @Test
+    fun `gemini thought signature is captured and echoed verbatim`() {
+        // Gemini 3+ rejects the round after a tool call when
+        // extra_content.google.thought_signature is not echoed.
+        val transport = FakeTransport()
+        transport.enqueue(
+            200,
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1",""" +
+                """"type":"function","function":{"name":"read_skill",""" +
+                """"arguments":"{\"name\":\"frontend-design\"}"},""" +
+                """"extra_content":{"google":{"thought_signature":"sig-abc123"}}}]},""" +
+                """"finish_reason":"tool_calls"}]}""" +
+                "\n\ndata: [DONE]\n\n",
+        )
+        transport.enqueue(200, sseReply("done"))
+        val client = OpenAiCompatClient(
+            Providers.GEMINI,
+            transport.client,
+            transport.client,
+        )
+        val first = runBlocking {
+            client.streamSuspend(
+                ChatRequest(
+                    model = "gemini-3.5-flash-lite",
+                    messages = listOf(ChatMessage.user("build")),
+                    tools = listOf(ToolDef("read_skill", "skill")),
+                ),
+                apiKey = "fake-gemini-key-1",
+            )
+        }
+        val call = first.toolCalls.single()
+        assertEquals("read_skill", call.name)
+        assertTrue(
+            call.extraContentJson!!.contains("thought_signature"),
+        )
+        assertTrue(call.extraContentJson!!.contains("sig-abc123"))
+        runBlocking {
+            client.streamSuspend(
+                ChatRequest(
+                    model = "gemini-3.5-flash-lite",
+                    messages = listOf(
+                        ChatMessage.user("build"),
+                        ChatMessage.assistant(null, listOf(call)),
+                        ChatMessage.toolResult(call.id, "skill body"),
+                    ),
+                    tools = listOf(ToolDef("read_skill", "skill")),
+                ),
+                apiKey = "fake-gemini-key-1",
+            )
+        }
+        val secondBody = transport.requests[1].body
+        assertTrue(secondBody.contains("extra_content"))
+        assertTrue(secondBody.contains("sig-abc123"))
     }
 
     @Test

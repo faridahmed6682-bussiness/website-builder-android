@@ -59,7 +59,9 @@ import java.util.Base64
  * verified only after a real read-only API call answers (pass-2 H1).
  * Connectors with no working consumer/exchange yet (Facebook, the PAT
  * services) show an honest "Coming soon" state and never start a flow
- * that cannot succeed; WhatsApp is a wa.me share shortcut only.
+ * that cannot succeed; WhatsApp connects one-click via server pairing
+ * (WhatsAppPairing.kt), falling back honestly to the wa.me shortcut
+ * while the server has no pairing endpoint.
  *
  * The stored token is never displayed anywhere in this UI.
  */
@@ -270,6 +272,11 @@ private fun connectorCard(
     card.addView(TextView(context).apply {
         text = statusLineBn(
             def, status, needsConfig, gitHubClientIdSet, googleAccountMismatch,
+            whatsAppState = if (def.isShareOnly) {
+                WhatsAppPairingStore(context).load()
+            } else {
+                WhatsAppPairingState.NotConnected
+            },
         )
         textSize = 13f
         setPadding(0, dp(context, 6), 0, dp(context, 8))
@@ -364,7 +371,15 @@ private fun connectorCard(
             // No consumer/exchange yet: explain, never start a doomed
             // flow or store a dead token (pass-2 H1/H3).
             !def.available -> showUnavailableDialog(context, def)
-            def.isShareOnly -> showWhatsAppShareDialog(context, def)
+            // One-click WhatsApp pairing (server code flow, honest
+            // wa.me fallback); the share dialog stays one tap away
+            // inside it.
+            def.isShareOnly -> showWhatsAppPairingDialog(
+                context,
+                scope,
+                onSendMessage = { showWhatsAppShareDialog(context, def) },
+                onStateChanged = rerender,
+            )
             // GitHub one-click: device flow when a Client ID exists;
             // otherwise explain the one-time setup, PAT still offered.
             isGitHub && gitHubClientIdSet ->
@@ -385,7 +400,7 @@ private fun connectorCard(
             // still be disconnected; it just cannot be (re)connected.
             status.connected && !needsReconnect -> "Disconnect"
             !def.available -> "Coming soon"
-            def.isShareOnly -> "Send via WhatsApp"
+            def.isShareOnly -> "Connect WhatsApp"
             needsReconnect -> "Reconnect"
             isGitHub -> "One-click connect"
             needsConfig -> "Configure"
@@ -658,9 +673,11 @@ internal fun statusLineBn(
     needsConfig: Boolean,
     gitHubClientIdSet: Boolean = false,
     googleAccountMismatch: Boolean = false,
+    whatsAppState: WhatsAppPairingState = WhatsAppPairingState.NotConnected,
 ): String = when {
-    def.isShareOnly ->
-        "Shortcut only — WhatsApp will open and you send it yourself; no message receiving/agent channel"
+    // Server-confirmed pairing state only (WhatsAppPairingStore);
+    // never a locally guessed "connected".
+    def.isShareOnly -> whatsAppPairingStatusLine(whatsAppState)
     status.expiredButRefreshable -> buildString {
         append("✓ Connected — the token will renew automatically when it expires")
         status.accountLabel?.let {

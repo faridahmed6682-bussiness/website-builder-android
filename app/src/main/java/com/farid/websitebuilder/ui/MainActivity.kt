@@ -69,7 +69,10 @@ import com.farid.websitebuilder.chat.ToolConfirmationRequest
 import com.farid.websitebuilder.connectors.ConnectorConfig
 import com.farid.websitebuilder.connectors.ConnectorOAuth
 import com.farid.websitebuilder.connectors.ConnectorStore
+import com.farid.websitebuilder.connectors.WhatsAppPairingState
+import com.farid.websitebuilder.connectors.WhatsAppPairingStore
 import com.farid.websitebuilder.connectors.connectorOAuthResultToastBn
+import com.farid.websitebuilder.connectors.showWhatsAppPairingDialog
 import com.farid.websitebuilder.core.AgentMode
 import com.farid.websitebuilder.core.App
 import com.farid.websitebuilder.core.EngineKind
@@ -2251,14 +2254,15 @@ class MainActivity : AppCompatActivity() {
                     tabLayout.getTabAt(TAB_CHAT)?.select()
                 },
                 onNewChat = { space -> newSession(space) },
-                // WhatsApp row routes to the Connectors tab, where
-                // the working wa.me stopgap lives — not a dead end.
+                // Channels → WhatsApp: one-click pairing dialog
+                // (server pairing code when available, honest wa.me
+                // fallback until then — WhatsAppPairing.kt).
                 onWhatsApp = {
                     drawer.closeDrawer(Gravity.START)
-                    tabLayout.getTabAt(TAB_CONNECTORS)?.select()
-                    toast(
-                        "There's no direct WhatsApp channel yet — " +
-                            "you can send from the WhatsApp card in the Connectors tab."
+                    showWhatsAppPairingDialog(
+                        this@MainActivity,
+                        lifecycleScope,
+                        onStateChanged = { sideMenu?.refresh() },
                     )
                 },
                 onSettings = {
@@ -2271,6 +2275,17 @@ class MainActivity : AppCompatActivity() {
             ),
             sessionsProvider = { providerSessions() },
             currentSessionIdProvider = { currentSessionId },
+            // Honest Channels state: only the last server-confirmed
+            // pairing record, never a locally guessed "connected".
+            whatsAppStatusProvider = {
+                when (WhatsAppPairingStore(this@MainActivity).load()) {
+                    is WhatsAppPairingState.Connected ->
+                        WhatsAppStatus.CONNECTED
+                    is WhatsAppPairingState.ServerUnavailable ->
+                        WhatsAppStatus.UNAVAILABLE
+                    else -> WhatsAppStatus.NOT_CONNECTED
+                }
+            },
         )
     }
 

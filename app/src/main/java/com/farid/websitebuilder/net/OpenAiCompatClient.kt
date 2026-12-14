@@ -38,6 +38,15 @@ data class ToolCall(
     val name: String,
     /** Raw JSON object string, exactly as accumulated from fragments. */
     val argumentsJson: String,
+    /**
+     * Provider opaque echo payload (`extra_content`, e.g. Gemini's
+     * `google.thought_signature`) as a raw JSON object string.
+     * Gemini 3+ tool calling rejects the NEXT round when the
+     * signature is not echoed back verbatim on the assistant
+     * tool_call, so it is captured, persisted and re-sent exactly
+     * as received; null on lanes that never send one.
+     */
+    val extraContentJson: String? = null,
 )
 
 data class ChatMessage(
@@ -641,6 +650,24 @@ class OpenAiCompatClient(
                                 "name" to tc.name,
                                 "arguments" to tc.argumentsJson,
                             ),
+                            // Opaque provider echo (Gemini
+                            // thought_signature): re-validated as
+                            // a JSON object before it rides again;
+                            // a corrupt stored value is dropped,
+                            // never sent as invalid JSON.
+                            "extra_content" to tc.extraContentJson
+                                ?.takeIf { it.length <= MAX_EXTRA_CONTENT_CHARS }
+                                ?.let { raw ->
+                                    runCatching {
+                                        MiniJson.parse(raw) as? Map<*, *>
+                                    }.getOrNull()?.let {
+                                        MiniJson.Raw(
+                                            MiniJson.stringify(
+                                                it, includeNulls = true,
+                                            ),
+                                        )
+                                    }
+                                },
                         )
                     },
                 )
@@ -710,6 +737,7 @@ class OpenAiCompatClient(
     private class ToolAccumulator {
         var id: String = ""
         var name: String = ""
+        var extraContentJson: String? = null
         private val arguments = StringBuilder()
         private var structured: LinkedHashMap<String, Any?>? = null
         // Per-key approximate serialized sizes (pass-3 M5): the
@@ -1121,6 +1149,30 @@ class OpenAiCompatClient(
                     }
                     acc.name = mergedName
                 }
+                // Capture the opaque echo payload (Gemini
+                // thought_signature under extra_content.google, or
+                // a bare thought_signature on some lanes). First
+                // whole object wins; oversized/non-object values
+                // are ignored rather than failing the call.
+                if (acc.extraContentJson == null) {
+                    val extra = fragment["extra_content"]
+                    val bareSig = fragment["thought_signature"] as? String
+                    acc.extraContentJson = when {
+                        extra is Map<*, *> -> MiniJson.stringify(
+                            extra, includeNulls = true,
+                        ).takeIf { it.length <= MAX_EXTRA_CONTENT_CHARS }
+                        !bareSig.isNullOrBlank() &&
+                            bareSig.length <= MAX_EXTRA_CONTENT_CHARS ->
+                            MiniJson.stringify(
+                                mapOf(
+                                    "google" to mapOf(
+                                        "thought_signature" to bareSig,
+                                    ),
+                                ),
+                            )
+                        else -> null
+                    }
+                }
                 if (args.isNotEmpty() || rawArgs is Map<*, *>) {
                     val oldLen = acc.lengthEstimate
                     val newLen = when {
@@ -1216,6 +1268,7 @@ class OpenAiCompatClient(
                                 throw capExceeded("tool-call arguments")
                             }
                         }.ifBlank { "{}" },
+                        extraContentJson = acc.extraContentJson,
                     )
                 },
             finishReason = finishReason,
@@ -1703,6 +1756,7 @@ class OpenAiCompatClient(
         const val MAX_TOOL_INDEX = 1_024
         const val MAX_TOOL_ID_CHARS = 512
         const val MAX_TOOL_NAME_CHARS = 256
+        const val MAX_EXTRA_CONTENT_CHARS = 16_384
         const val MAX_TOOL_ARGUMENT_CHARS = 1_048_576
         const val MAX_TOTAL_TOOL_ARGUMENT_CHARS = 2_097_152
         const val MAX_MODEL_ID_CHARS = 256

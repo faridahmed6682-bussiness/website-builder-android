@@ -571,15 +571,33 @@ class Router(
         fun transportAborted(): Boolean =
             transportFailedProviders.size >= MAX_TRANSPORT_PROVIDERS
         val healthSkippedIndices = mutableListOf<Int>()
+        val trainsDeferredIndices = mutableListOf<Int>()
+        // The user's explicit pin, normalised like buildCandidates
+        // normalises it: a pinned trains lane is the owner's own
+        // choice and is never deferred behind other candidates.
+        val explicitRef = explicit?.copy(
+            model = Providers.bareModelId(explicit.providerId, explicit.model),
+        )
 
-        // Pass 0 skips health-flagged lanes; pass 1 retries only those
-        // (fail-open) when nothing else served the turn.
-        for (pass in 0..1) {
-            val indices = if (pass == 0) {
-                candidates.indices.toList()
-            } else {
-                if (healthSkippedIndices.isEmpty()) break
-                healthSkippedIndices.toList()
+        // Pass 0 skips health-flagged lanes and defers trains-on-
+        // prompts lanes on private-tool turns; pass 1 retries the
+        // health-flagged (fail-open), pass 2 the trains-deferred —
+        // each only when nothing earlier served the turn.
+        for (pass in 0..2) {
+            val indices = when (pass) {
+                0 -> candidates.indices.toList()
+                1 -> {
+                    if (healthSkippedIndices.isEmpty()) {
+                        // Still owe the trains-deferred pass.
+                        if (trainsDeferredIndices.isEmpty()) break
+                        continue
+                    }
+                    healthSkippedIndices.toList()
+                }
+                else -> {
+                    if (trainsDeferredIndices.isEmpty()) break
+                    trainsDeferredIndices.toList()
+                }
             }
             for (index in indices) {
                 if (attempts >= maxAttempts || clock() >= deadline) break
@@ -592,16 +610,34 @@ class Router(
                 ) {
                     continue
                 }
-                // Trains-on-prompts lanes never see private tool
-                // turns (files/GitHub/mail/delegate results can carry
-                // private code); browsing/search tools may use them.
-                if (provider.trainsOnPrompts && tools.any { tool ->
+                // Trains-on-prompts lanes are DEFERRED on private-
+                // tool turns (files/GitHub/mail/delegate results can
+                // carry private code), never hard-skipped: the gate
+                // keys on tools OFFERED, and every coder/general
+                // turn offers file tools, so a hard skip meant Kilo
+                // — the only native-tool free lane — could never
+                // serve a tool turn at all, defeating the owner's
+                // free-lanes-first order and killing keyless builds
+                // outright. Own-key candidates run first (pass 2 is
+                // last resort, still trains-labelled); the deferral
+                // lifts when the owner turned free lanes first on
+                // (preferFree, the default toggle) or pinned this
+                // exact lane. Browsing/search/skill tools are not
+                // private and never defer.
+                if (pass < 2 && !preferFree &&
+                    provider.trainsOnPrompts &&
+                    !(candidate.providerId == explicitRef?.providerId &&
+                        candidate.model == explicitRef.model) &&
+                    tools.any { tool ->
                         tool.name in PRIVATE_TOOL_NAMES ||
                             tool.name.startsWith("github_") ||
                             tool.name.startsWith("gmail_") ||
                             tool.name.startsWith("google_")
                     }
                 ) {
+                    if (index !in trainsDeferredIndices) {
+                        trainsDeferredIndices.add(index)
+                    }
                     continue
                 }
                 // Health auto-skip (pass 0 only): a lane the checker
@@ -1156,21 +1192,18 @@ class Router(
         // lane when keyless is off, no paid model on a free-only
         // provider. Unknown providers are dropped here too. A
         // live-call model is never a chat candidate (audio WebSocket
-        // only), and a keyless pin does not pull coding/planning
-        // onto a free lane — those stay own-key/Hydrogen-first so
-        // private code never reaches a trains-on-prompts lane
-        // (Providers.freeChain rule); the pin applies to chat,
-        // search and tool-loop rounds.
+        // only). A keyless pin DOES apply to coding/planning: the
+        // pin is the owner's explicit choice (header model
+        // selector), and silently dropping it made a Kilo-pinned
+        // build run on Hydrogen/own keys — or fail outright with
+        // no own keys. Unpinned coding/planning still leads with
+        // Hydrogen; Kilo is only the fallback there
+        // (Providers.freeChain) and stays trains-labelled.
         val gatedExplicit = explicit?.takeIf { ref ->
             val provider = Providers.byId(ref.providerId)
             provider != null &&
                 (allowKeyless || !provider.keyless) &&
                 !ModelCatalog.isLiveModelId(ref.model) &&
-                !(
-                    provider.keyless &&
-                        (task == TaskClass.CODING ||
-                            task == TaskClass.PLANNING)
-                    ) &&
                 Providers.isFreeModel(ref.providerId, ref.model)
         }
         val withExplicit = if (gatedExplicit != null) {
@@ -1764,10 +1797,13 @@ class Router(
         "quota:$stateId:$providerId:$model"
 
     companion object {
+        // read_skill/list_skills are NOT private: bundled public
+        // playbooks shipped in the APK. Listing them here deferred
+        // the only native-tool free lane on every turn that merely
+        // offered skill loading.
         private val PRIVATE_TOOL_NAMES = setOf(
             "read_file", "write_file", "edit_file", "list_files",
             "search_files", "delete_file", "delegate_slices",
-            "read_skill", "list_skills",
         )
         private const val RPM_PER_KEY = 15
         private const val LANE_5XX_PARK_MS = 30_000L

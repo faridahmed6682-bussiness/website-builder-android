@@ -1,5 +1,6 @@
 package com.farid.websitebuilder
 
+import com.farid.websitebuilder.agents.AgentRole
 import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.core.FREE_SEARCH_LABEL
 import com.farid.websitebuilder.core.GROUNDED_SEARCH_LABEL
@@ -7,6 +8,8 @@ import com.farid.websitebuilder.core.GROUNDING_MODELS
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.core.groundedSearchRequestJson
 import com.farid.websitebuilder.core.parseGroundedSearchResponse
+import com.farid.websitebuilder.core.shouldAttemptGrounding
+import com.farid.websitebuilder.core.sliceWebToolNames
 import com.farid.websitebuilder.ui.WorkingPanelData
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -34,6 +37,52 @@ class SearchParityTest {
     }
 
     @Test
+    fun freeFirstDoesNotBypassGrounding() {
+        // Regression: free lanes default ON, so gating grounding
+        // on preferFree made Google Search grounding unreachable
+        // even with an own Gemini key. Free-first orders chat
+        // lanes only; only a missing own-key context skips it.
+        assertTrue(
+            shouldAttemptGrounding(
+                preferFree = true,
+                hasOwnKeyContext = true,
+            ),
+        )
+        assertTrue(
+            shouldAttemptGrounding(
+                preferFree = false,
+                hasOwnKeyContext = true,
+            ),
+        )
+        assertFalse(
+            shouldAttemptGrounding(
+                preferFree = true,
+                hasOwnKeyContext = false,
+            ),
+        )
+    }
+
+    @Test
+    fun researchSliceIsAdvertisedWebSearch() {
+        // Allowlist alone is not enough: runSlice advertises
+        // exactly sliceWebToolNames(allowlist), so a research
+        // slice really receives web_search (grounded) + web_fetch.
+        val names = sliceWebToolNames {
+            it in AgentRole.RESEARCH.toolAllowlist
+        }
+        assertEquals(
+            listOf(ToolDefs.WEB_SEARCH, ToolDefs.WEB_FETCH),
+            names,
+        )
+        // Roles without web tools get none advertised.
+        assertTrue(
+            sliceWebToolNames {
+                it in AgentRole.CODER.toolAllowlist
+            }.isEmpty(),
+        )
+    }
+
+    @Test
     fun groundedRequestUsesGoogleSearchTool() {
         val body = groundedSearchRequestJson(
             query = "latest price",
@@ -45,6 +94,25 @@ class SearchParityTest {
         assertEquals(GROUNDING_MODELS.first(), parsed!!.optString("model"))
         assertTrue(body.contains("\"type\":\"google_search\""))
         assertTrue(body.contains("latest price"))
+        // Exact documented Interactions shape: model/input/tools
+        // only, tools = [{"type":"google_search"}] and nothing
+        // else (no generateContent contents/tools mix, which
+        // Google rejects / silently ungrounds).
+        assertEquals(
+            setOf("model", "input", "tools"),
+            parsed.entries.keys,
+        )
+        val tools = parsed["tools"]!!.asArray()!!.items
+        assertEquals(1, tools.size)
+        assertEquals(
+            mapOf("type" to "google_search"),
+            tools.single().asObject()!!.entries
+                .mapValues { it.value.asString() },
+        )
+        assertTrue(
+            parsed.optString("input")
+                .contains("Use Google Search"),
+        )
         // No key material or function-calling mix in the request.
         assertFalse(body.contains("api_key"))
         assertFalse(body.contains("function"))
@@ -76,11 +144,56 @@ class SearchParityTest {
         """.trimIndent()
         val result = parseGroundedSearchResponse(json, limit = 5)
         assertNotNull(result)
-        assertEquals("Spain won Euro 2024.", result!!.text)
+        // Inline [n] marker at the annotation's end_index.
+        assertEquals("Spain won Euro 2024. [1]", result!!.text)
         assertEquals(listOf("euro 2024 winner"), result.queries)
         // Duplicate + private/http sources are dropped.
         assertEquals(1, result.sources.size)
         assertEquals("uefa.com", result.sources[0].title)
+    }
+
+    @Test
+    fun inlineCitationMarkersMapToSourceNumbers() {
+        // Official example shape: two citations over two ranges;
+        // a repeat of source 1 reuses [1], an out-of-range
+        // annotation keeps its source but gets no marker, and a
+        // source past the cap is dropped entirely.
+        val text = "Spain won. England lost."
+        val json = """
+            {"steps":[{"type":"model_output","content":[
+              {"type":"text","text":"$text","annotations":[
+                {"type":"url_citation","title":"a.example",
+                 "url":"https://a.example/1",
+                 "start_index":0,"end_index":10},
+                {"type":"url_citation","title":"b.example",
+                 "url":"https://b.example/2",
+                 "start_index":11,"end_index":24},
+                {"type":"url_citation","title":"a again",
+                 "url":"https://a.example/1",
+                 "start_index":11,"end_index":24},
+                {"type":"url_citation","title":"bad range",
+                 "url":"https://c.example/3",
+                 "start_index":0,"end_index":999},
+                {"type":"url_citation","title":"over cap",
+                 "url":"https://d.example/4",
+                 "start_index":0,"end_index":10}
+              ]}
+            ]}]}
+        """.trimIndent()
+        val result = parseGroundedSearchResponse(json, limit = 3)
+        assertNotNull(result)
+        assertEquals(
+            "Spain won. [1] England lost. [2] [1]",
+            result!!.text,
+        )
+        assertEquals(
+            listOf(
+                "https://a.example/1",
+                "https://b.example/2",
+                "https://c.example/3",
+            ),
+            result.sources.map { it.url },
+        )
     }
 
     @Test

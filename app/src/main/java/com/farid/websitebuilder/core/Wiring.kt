@@ -1322,10 +1322,15 @@ object Wiring {
      * web_search and the OPTIONAL stored Jina AI key for the
      * web_fetch reader fallback; null still gets both free paths
      * (DuckDuckGo search, no-key Jina reader). [preferFree] is the
-     * free-lane toggle: grounding must not burn the own key then,
-     * so search stays on the free fallback, labelled not-grounding.
-     * Same two tools, same confirmation gate either way — grounding
-     * and the reader are inside web_search/web_fetch, not new tool
+     * free-lane toggle and orders CHAT lanes only: it must never
+     * bypass grounding, or the default-on toggle makes Google
+     * Search grounding unreachable even with an own Gemini key
+     * (the reported break). Grounding is attempted whenever an
+     * own-key context exists; no usable own key (keyless visitor,
+     * all keys parked) falls back to free search, labelled
+     * not-grounding. Same two tools, same confirmation gate either
+     * way — grounding and the reader are inside
+     * web_search/web_fetch, not new tool
      * surfaces (no duplicate jina or google_search tool names).
      */
     fun webSearchHandler(
@@ -1341,6 +1346,8 @@ object Wiring {
                     appContext = appContext,
                     preferFree = preferFree,
                 )
+                // preferFree intentionally not a grounding gate:
+                // see shouldAttemptGrounding.
                 ToolDefs.WEB_FETCH -> webFetch(
                     args.requireString("url"),
                     jinaKey = { storedJinaKey(appContext) },
@@ -1386,18 +1393,19 @@ object Wiring {
         // Model-supplied query: cap it so it cannot become a
         // multi-KB URL / prompt (audit L6).
         val cappedQuery = query.trim().take(MAX_SEARCH_QUERY_CHARS)
-        val grounding = when {
-            preferFree -> GroundingOutcome(
-                text = null,
-                fallbackReason = "free-lane preference is on, so " +
-                    "your Gemini key was not used for grounding",
+        val grounding = if (
+            shouldAttemptGrounding(
+                preferFree = preferFree,
+                hasOwnKeyContext = appContext != null,
             )
-            appContext == null -> GroundingOutcome(
+        ) {
+            groundedWebSearch(appContext!!, cappedQuery, limit)
+        } else {
+            GroundingOutcome(
                 text = null,
                 fallbackReason = "no own-key context is available " +
                     "in this path",
             )
-            else -> groundedWebSearch(appContext, cappedQuery, limit)
         }
         grounding.text?.let { return it }
         return freeWebSearch(cappedQuery, limit, grounding.fallbackReason)
@@ -1481,16 +1489,26 @@ object Wiring {
                 val (code, body) = outcome
                 if (code in 200..299) {
                     val parsed = parseGroundedSearchResponse(body, limit)
-                        ?: return GroundingOutcome(
-                            text = null,
-                            fallbackReason = "Gemini answered without " +
-                                "Google Search citations, so it is " +
-                                "not treated as grounded",
+                    if (parsed != null) {
+                        return GroundingOutcome(
+                            text = formatGroundedSearch(
+                                query, model, parsed,
+                            ),
+                            fallbackReason = "",
                         )
-                    return GroundingOutcome(
-                        text = formatGroundedSearch(query, model, parsed),
-                        fallbackReason = "",
-                    )
+                    }
+                    // 200 without citations: the model chose not
+                    // to search (grounding is model-decided), it
+                    // is not proof grounding is unavailable. Try
+                    // the next supported model on the same key
+                    // (attempt cap still bounds spend) instead of
+                    // abandoning grounding after one reply; only
+                    // when every attempt is citation-less does the
+                    // caller run the labelled free fallback.
+                    reason = "Gemini answered without Google " +
+                        "Search citations, so it is not treated " +
+                        "as grounded"
+                    continue
                 }
                 reason = "Google Search grounding failed on your " +
                     "Gemini key (HTTP $code)"
@@ -1534,7 +1552,10 @@ object Wiring {
             append(parsed.queries.joinToString("; "))
         }
         append("\n\n").append(parsed.text.trim().take(GROUNDED_TEXT_CHARS))
-        append("\n\nSources (cite these; do not invent others):")
+        append(
+            "\n\nSources (keep the [n] markers above in your " +
+                "answer and cite these; do not invent others):",
+        )
         parsed.sources.forEachIndexed { index, source ->
             append('\n').append(index + 1).append(". ").append(source.title)
             append("\n   ").append(source.url)
@@ -2332,12 +2353,29 @@ object Wiring {
                             context.isToolAllowed("grep"))
                 },
             )
-            // web_search is not advertised to slices: web_fetch is
-            // the research path and slice rounds are precious. A model
-            // that calls web_search anyway still gets real results
-            // via executeSliceTool.
-            if (context.isToolAllowed(ToolDefs.WEB_FETCH)) {
-                add(ToolDefs.webFetch())
+            // Research slices allowlist web_search + web_fetch
+            // (AgentRoles.RESEARCH): advertise BOTH, or the slice
+            // can only fetch URLs it already knows and grounded
+            // search is unreachable from subagents. Dispatch
+            // re-checks the allowlist in executeSliceTool.
+            sliceWebToolNames { context.isToolAllowed(it) }
+                .forEach { name ->
+                    add(
+                        if (name == ToolDefs.WEB_SEARCH) {
+                            ToolDefs.webSearch()
+                        } else {
+                            ToolDefs.webFetch()
+                        },
+                    )
+                }
+            // Bundled skills: coder/research/reviewer slices load
+            // the same playbooks the coordinator can (a coder slice
+            // building UI needs frontend-design too). Read-only
+            // APK content; dispatch below re-checks the allowlist.
+            if (appContext != null &&
+                context.isToolAllowed(ToolDefs.READ_SKILL)
+            ) {
+                addAll(ToolDefs.skillTools())
             }
         }
         val wire = mutableListOf(
@@ -2568,7 +2606,16 @@ object Wiring {
                         // Normalized above: non-blank, unique, and the
                         // exact id echoed in the assistant tool_calls.
                         call.id,
-                        resultText.take(SLICE_TOOL_RESULT_CHARS),
+                        // Skill playbooks whole (see
+                        // AgentEngine.toolResultCap); other slice
+                        // results keep the 16k cap.
+                        resultText.take(
+                            if (call.name == ToolDefs.READ_SKILL) {
+                                33_000
+                            } else {
+                                SLICE_TOOL_RESULT_CHARS
+                            },
+                        ),
                     ),
                 )
             }
@@ -2783,6 +2830,14 @@ object Wiring {
             }
             ToolDefs.WEB_SEARCH, ToolDefs.WEB_FETCH ->
                 webSearchHandler(appContext, preferFree).execute(call.name, args)
+            in ToolDefs.SKILL_TOOLS -> {
+                val ctx = appContext ?: throw IllegalArgumentException(
+                    "Bundled skills are not available in this build.",
+                )
+                com.farid.websitebuilder.skills.SkillTools.execute(
+                    SkillStore.fromContext(ctx), call.name, args,
+                )
+            }
             else -> throw IllegalArgumentException(
                 "Tool ${call.name} is not available to subagents.",
             )
@@ -3594,6 +3649,28 @@ internal const val FREE_SEARCH_LABEL =
     "free DuckDuckGo search — NOT Google Search grounding"
 
 /**
+ * Grounding gate: free-first ([preferFree], default ON) orders
+ * chat/tool-loop lanes; it is NOT a reason to skip the dedicated
+ * grounding call inside web_search. Only a missing own-key
+ * context skips it here — a context with no usable own Gemini
+ * key still falls back (labelled) inside groundedWebSearch.
+ */
+internal fun shouldAttemptGrounding(
+    preferFree: Boolean,
+    hasOwnKeyContext: Boolean,
+): Boolean {
+    // Deliberately independent of preferFree (regression pin:
+    // SearchParityTest.freeFirstDoesNotBypassGrounding).
+    return hasOwnKeyContext
+}
+
+/** Web tools advertised to a slice: exactly its allowlist. */
+internal fun sliceWebToolNames(
+    isAllowed: (String) -> Boolean,
+): List<String> = listOf(ToolDefs.WEB_SEARCH, ToolDefs.WEB_FETCH)
+    .filter(isAllowed)
+
+/**
  * Models Google lists as supporting Grounding with Google Search
  * (ai.google.dev/gemini-api/docs/grounding, checked 2026-12-14),
  * cheapest first so a search does not burn coding-tier quota.
@@ -3625,8 +3702,9 @@ internal fun groundedSearchRequestJson(
 ): String = Json.stringify(
     mapOf(
         "model" to model,
-        "input" to "Search the web and answer concisely with " +
-            "citations. Use at most $limit sources. " +
+        "input" to "Use Google Search to search the web for " +
+            "this, then answer concisely with citations. " +
+            "Use at most $limit sources. " +
             "Question/query: $query",
         "tools" to listOf(mapOf("type" to "google_search")),
     ),
@@ -3658,17 +3736,26 @@ internal fun parseGroundedSearchResponse(
     val sources = mutableListOf<SearchResult>()
     val seenUrls = HashSet<String>()
 
-    fun addSource(title: String, url: String) {
+    // 1-based source number for inline [n] markers, or null when
+    // the URL is unusable / the source cap is already full.
+    // A duplicate URL reuses its first number.
+    fun sourceIndex(title: String, url: String): Int? {
         val cleanUrl = url.trim()
-        if (sources.size >= limit || cleanUrl.isEmpty()) return
-        if (!isSearchUrlAllowed(cleanUrl)) return
-        if (!seenUrls.add(cleanUrl)) return
+        if (cleanUrl.isEmpty() || !isSearchUrlAllowed(cleanUrl)) {
+            return null
+        }
+        val existing = sources.indexOfFirst { it.url == cleanUrl }
+        if (existing >= 0) return existing + 1
+        if (sources.size >= limit || !seenUrls.add(cleanUrl)) {
+            return null
+        }
         sources.add(
             SearchResult(
                 title = title.trim().ifBlank { cleanUrl },
                 url = cleanUrl,
             ),
         )
+        return sources.size
     }
 
     // Interactions API shape.
@@ -3688,22 +3775,50 @@ internal fun parseGroundedSearchResponse(
                     if (content.optString("type") != "text") {
                         return@forEach
                     }
-                    content.optString("text")
-                        .takeIf { it.isNotBlank() }
-                        ?.let { texts.add(it) }
+                    val blockText = content.optString("text")
+                    // Inline citations: each url_citation carries
+                    // start_index/end_index into THIS text block
+                    // (official grounding response). Insert [n]
+                    // at end_index so the calling model can cite
+                    // the exact claim, not just a trailing list.
+                    // Insert back-to-front so earlier offsets stay
+                    // valid; out-of-range ranges keep the source
+                    // in the list but get no marker.
+                    val markers = mutableListOf<Pair<Int, Int>>()
                     content["annotations"]?.asArray()?.items
                         ?.forEach { annotation ->
                             val ann = annotation.asObject()
                                 ?: return@forEach
-                            if (ann.optString("type") ==
+                            if (ann.optString("type") !=
                                 "url_citation"
                             ) {
-                                addSource(
-                                    ann.optString("title"),
-                                    ann.optString("url"),
-                                )
+                                return@forEach
+                            }
+                            val index = sourceIndex(
+                                ann.optString("title"),
+                                ann.optString("url"),
+                            ) ?: return@forEach
+                            val start = ann["start_index"]
+                                ?.asIntOrNull()
+                            val end = ann["end_index"]
+                                ?.asIntOrNull()
+                            if (start != null && end != null &&
+                                start in 0..end &&
+                                end <= blockText.length
+                            ) {
+                                markers.add(end to index)
                             }
                         }
+                    if (blockText.isNotBlank()) {
+                        val annotated = StringBuilder(blockText)
+                        markers
+                            .distinct()
+                            .sortedByDescending { it.first }
+                            .forEach { (end, index) ->
+                                annotated.insert(end, " [$index]")
+                            }
+                        texts.add(annotated.toString())
+                    }
                 }
             }
         }
@@ -3728,7 +3843,7 @@ internal fun parseGroundedSearchResponse(
                 ?.forEach { chunk ->
                     val web = chunk.asObject()?.get("web")?.asObject()
                         ?: return@forEach
-                    addSource(
+                    sourceIndex(
                         web.optString("title"),
                         web.optString("uri"),
                     )

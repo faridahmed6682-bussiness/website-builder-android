@@ -581,7 +581,11 @@ class App : Application() {
             return AgentTurnOutcome.Failed(message)
         }
 
-        val mode = agentModeOf(pending.mode)
+        // A build ask in GENERAL runs as CODER (GENERAL tools are
+        // read-only; the build could never write a file there).
+        val mode = AgentEngine.effectiveMode(
+            agentModeOf(pending.mode), pending.text,
+        )
         // Keep the live-call mode in step with the typed mode even if
         // the mode buttons have not written it yet.
         runCatching { Prefs.get(this).agentMode = mode }
@@ -595,7 +599,7 @@ class App : Application() {
                     userText = pending.text,
                     history = sessionStore.messages(sessionId).takeLast(40),
                     mode = mode,
-                    systemPrompt = systemPromptFor(pending.mode),
+                    systemPrompt = systemPromptFor(mode),
                     persist = true,
                     // Job id as idempotency key: a resume re-run of
                     // this job returns the finished reply instead of
@@ -743,7 +747,10 @@ class App : Application() {
         progress: (String) -> Unit = {},
     ): LiveCallReply {
         val sessionId = callSessionId()
-        val mode = Prefs.get(this).agentMode
+        // Same GENERAL-build upgrade as typed turns.
+        val mode = AgentEngine.effectiveMode(
+            Prefs.get(this).agentMode, spoken,
+        )
         val engine = newEngine(
             sessionId, mode, spoken = true, userText = spoken,
         )

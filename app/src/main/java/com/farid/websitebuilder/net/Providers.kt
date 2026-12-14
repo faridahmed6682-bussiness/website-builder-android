@@ -254,14 +254,23 @@ object Providers {
     /**
      * Keyless chain, tried FIRST for casual chat / browsing / tool
      * calling (owner routing order), own cheap keys as fallback.
-     * Coding/planning get NO keyless lane: Hydrogen (own key) leads
-     * there, and the only native-tool keyless lane (Kilo) trains on
-     * prompts, so private code must never reach it. Chat walks all
-     * four by priority; Router also skips trains-on-prompts lanes
-     * whenever tools are attached. Empty model = discovery.
+     * Coding/planning keep Hydrogen (own key) first — Router never
+     * free-firsts those classes — but Kilo, the only native-tool
+     * keyless lane, stays as the LAST fallback: with no usable own
+     * key (keyless visitor, every key parked/exhausted) a build
+     * turn used to die in round 1 with NoProviderAvailable even
+     * though a tool-capable free lane exists. Kilo trains on
+     * prompts, so Router defers it behind every own-key candidate
+     * on private-tool turns (unless the owner turned free lanes
+     * first on, or pinned it) and the turn stays labelled. The
+     * chat-only lanes never enter coding/planning: they cannot run
+     * the tool loop. Empty model = discovery.
      */
     fun freeChain(task: TaskClass): List<ModelRef> = when (task) {
-        TaskClass.CODING, TaskClass.PLANNING -> emptyList()
+        TaskClass.CODING, TaskClass.PLANNING -> listOf(
+            ModelRef(KILO.id, "kilo-auto/free"),
+            ModelRef(KILO.id, "openrouter/free"),
+        )
         TaskClass.CHEAP, TaskClass.CHAT -> listOf(
             ModelRef(KILO.id, "kilo-auto/free"),
             ModelRef(KILO.id, "openrouter/free"),

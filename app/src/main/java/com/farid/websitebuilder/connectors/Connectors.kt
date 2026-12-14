@@ -18,8 +18,10 @@ package com.farid.websitebuilder.connectors
  * in the APK) and the PAT services with no consumer yet are marked
  * [ConnectorDef.available] = false with a plain-language reason instead of
  * launching a flow that can never succeed or storing a dead token.
- * WhatsApp is a share-intent stopgap only ([ConnectorAuthType.SHARE]):
- * outbound hand-off to the WhatsApp app, no receiving, no agent channel.
+ * WhatsApp ([ConnectorAuthType.SHARE]) connects one-click through
+ * server pairing when the server offers it (WhatsAppPairing.kt);
+ * until then it is an honest wa.me hand-off only — no receiving, no
+ * agent channel, and never shown as connected.
  */
 
 enum class ConnectorAuthType { OAUTH, PAT, SHARE }
@@ -272,18 +274,10 @@ internal fun gitHubLegacyExcessScopes(
  * message must be non-empty. Message is percent-encoded. Pure.
  */
 internal fun whatsAppShareUrl(phone: String?, message: String): String? {
-    val rawPhone = phone.orEmpty().trim()
-    // Pass-3 L2: letters must not be silently dropped into a different
-    // number; only digits and ordinary phone punctuation are accepted.
-    if (rawPhone.any { it !in '0'..'9' && it !in "+ -()." }) return null
-    var digits = rawPhone.filter { it in '0'..'9' }
-    // International call prefix: 00880… is +880…; wa.me wants the bare
-    // country code with no leading 00.
-    if (digits.startsWith("00")) digits = digits.removePrefix("00")
-    // A remaining leading 0 is a local-format number with no country
-    // code (01…), which wa.me rejects — refuse instead of dead-ending.
-    if (digits.startsWith("0")) return null
-    if (digits.isNotEmpty() && digits.length !in 7..15) return null
+    // Shared validation with the pairing flow (WhatsAppPairing.kt):
+    // pass-3 L2 letters rejected, 00 prefix stripped, local-format
+    // leading 0 refused, 7–15 digits. "" = blank, null = unusable.
+    val digits = normalizeWhatsAppPhone(phone) ?: return null
     val text = message.trim()
     // Bare https://wa.me/ with neither number nor message goes nowhere.
     if (digits.isEmpty() && text.isEmpty()) return null
@@ -446,15 +440,17 @@ object Connectors {
     val WHATSAPP = ConnectorDef(
         id = "whatsapp",
         name = "WhatsApp",
-        // Stopgap only: hand a message to the WhatsApp app via wa.me.
-        // No receiving, no agent channel, no credential is stored.
-        descriptionBn = "Shortcut for sending a WhatsApp message (send-only — no messages will be received; not an agent channel)",
+        // One-click pairing via the server when it offers a pairing
+        // endpoint (WhatsAppPairing.kt); until then an honest wa.me
+        // hand-off. No credential is ever stored on the phone.
+        descriptionBn = "Connect WhatsApp with a pairing code, or open WhatsApp via wa.me",
         authType = ConnectorAuthType.SHARE,
         scopes = emptyList(),
         configNeededByDefault = false,
-        tokenHelpBn = "Enter a number and message and WhatsApp will open; you send it yourself from there. " +
-            "Receiving WhatsApp messages or agent replies is not available yet — " +
-            "that requires setting up WhatsApp Business (Cloud API) on a server.",
+        tokenHelpBn = "Tap Connect WhatsApp and enter the pairing code in WhatsApp " +
+            "(Linked devices → Link with phone number). If server pairing is not " +
+            "set up yet, the dialog says so plainly and offers the wa.me shortcut " +
+            "instead — you send yourself from WhatsApp, and no messages are received.",
     )
 
     val SUPABASE = ConnectorDef(

@@ -29,6 +29,10 @@ object AgentTools {
     const val WEB_SEARCH = "web_search"
     const val WEB_FETCH = "web_fetch"
 
+    /** Bundled public playbooks; read-only, safe for every slice. */
+    const val READ_SKILL = "read_skill"
+    const val LIST_SKILLS = "list_skills"
+
     /** Writes to the slice's staging area only; the engine checks the path. */
     const val WRITE_FILE = "write_file"
 
@@ -102,6 +106,8 @@ enum class AgentRole(
             AgentTools.READ_FILE,
             AgentTools.LIST_FILES,
             AgentTools.GREP,
+            AgentTools.READ_SKILL,
+            AgentTools.LIST_SKILLS,
         ),
     ),
     CODER(
@@ -117,6 +123,8 @@ enum class AgentRole(
             AgentTools.LIST_FILES,
             AgentTools.GREP,
             AgentTools.WRITE_FILE,
+            AgentTools.READ_SKILL,
+            AgentTools.LIST_SKILLS,
         ),
     ),
     REVIEWER(
@@ -134,6 +142,8 @@ enum class AgentRole(
             AgentTools.READ_FILE,
             AgentTools.LIST_FILES,
             AgentTools.GREP,
+            AgentTools.READ_SKILL,
+            AgentTools.LIST_SKILLS,
         ),
     ),
 

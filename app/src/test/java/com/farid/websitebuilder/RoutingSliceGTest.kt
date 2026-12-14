@@ -75,10 +75,17 @@ class RoutingSliceGTest {
 
     @Test
     fun freeLaneFallbackPreservedPerTask() {
-        // Coding/planning: no keyless lane (Hydrogen own-key leads;
-        // the trains-on-prompts lane never sees private code).
+        // Coding/planning: Hydrogen own-key leads, but Kilo (the
+        // only native-tool keyless lane) stays as last fallback —
+        // no usable own key must not kill a build in round 1.
+        // Chat-only lanes never enter: they cannot run tools.
         for (task in listOf(TaskClass.CODING, TaskClass.PLANNING)) {
-            assertTrue(Providers.freeChain(task).isEmpty())
+            val free = Providers.freeChain(task)
+            assertEquals(
+                listOf(Providers.KILO.id, Providers.KILO.id),
+                free.map { it.providerId },
+            )
+            assertTrue(free.all { it.supportsTools })
         }
         // Chat/cheap: all keyless lanes by priority.
         for (task in listOf(TaskClass.CHEAP, TaskClass.CHAT)) {

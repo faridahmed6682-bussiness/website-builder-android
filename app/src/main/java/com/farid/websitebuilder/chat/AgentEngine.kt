@@ -1831,7 +1831,10 @@ class AgentEngine(
                                 call.id,
                                 truncateToolResult(
                                     record.resultText,
-                                    config.maxToolResultChars,
+                                    toolResultCap(
+                                        call.name,
+                                        config.maxToolResultChars,
+                                    ),
                                 ),
                             ),
                         )
@@ -2257,6 +2260,8 @@ class AgentEngine(
             status = ToolCallStatus.RUNNING,
             summary = summaryFor(recordName, call.argumentsJson),
             startedAtMs = startedAt,
+            extraContentJson = call.extraContentJson
+                ?.takeIf { it.length <= 16_384 },
         )
         emit(
             AgentEvent(
@@ -2628,8 +2633,8 @@ class AgentEngine(
         // next provider round, storage, or history replay: a file,
         // page or issue containing a hardcoded key must not persist
         // or replay that key forever.
-        val resultCap =
-            config.maxToolResultChars.coerceAtLeast(MAX_STORED_RESULT_CHARS)
+        val resultCap = toolResultCap(call.name, config.maxToolResultChars)
+            .coerceAtLeast(MAX_STORED_RESULT_CHARS)
         val resultText = truncateToolResult(
             AgentToolPolicy.redactSecrets(rawResultText.take(resultCap)),
             resultCap,
@@ -3498,7 +3503,13 @@ class AgentEngine(
                             Json.parseOrNull(it)?.asObject() != null
                         } ?: "{}"
                         val args = redactArgumentsForStorage(call.name, rawArgs)
-                        paired.add(WireToolCall(id, call.name, args) to resultText)
+                        paired.add(
+                            WireToolCall(
+                                id, call.name, args,
+                                extraContentJson = call.extraContentJson
+                                    ?.takeIf { it.length <= 16_384 },
+                            ) to resultText,
+                        )
                     }
                     val effectiveContent = if (omittedNames.isEmpty()) {
                         content
@@ -3605,7 +3616,16 @@ class AgentEngine(
         } else {
             Json.stringify(mapOf(MALFORMED_ARGS_KEY to true))
         }
-        WireToolCall(id, name, args)
+        WireToolCall(
+            id, name, args,
+            // Signature belongs to the real call; a sanitised
+            // unknown_tool echo must not carry it.
+            extraContentJson = if (name == call.name) {
+                call.extraContentJson?.takeIf { it.length <= 16_384 }
+            } else {
+                null
+            },
+        )
     }
 
     /**
@@ -3999,6 +4019,42 @@ class AgentEngine(
         }
 
         /**
+         * Wire cap for one tool's result. Skill playbooks get their
+         * full body budget (SkillStore.MAX_SKILL_BODY_CHARS + the
+         * header): the generic 6k cap truncated 411 of the 634
+         * bundled skills mid-playbook, and the truncation note's
+         * "read_file on a narrow target" advice cannot recover a
+         * skill — the model re-read the same skill, hit the loop
+         * guard, and built without the instructions it was told to
+         * follow. Stored/history copies keep their smaller caps;
+         * only the live wire result is whole, and wire pruning
+         * stubs it in later rounds like any large result.
+         */
+        internal fun toolResultCap(toolName: String, configured: Int): Int =
+            when (toolName) {
+                ToolDefs.READ_SKILL -> maxOf(configured, 33_000)
+                ToolDefs.LIST_SKILLS -> maxOf(configured, 8_000)
+                else -> configured
+            }
+
+        /**
+         * Mode actually run for one prompt: a build/code ask in
+         * GENERAL upgrades to CODER. GENERAL's toolset is read-only
+         * for files, so "build a shop website" there could never
+         * write a file — the model could only refuse or pretend.
+         * IMAGE/SEARCH keep their explicit capability contract;
+         * casual/general prompts stay GENERAL.
+         */
+        fun effectiveMode(mode: AgentMode, userText: String): AgentMode =
+            if (mode == AgentMode.GENERAL &&
+                Providers.classifyPrompt(userText) == TaskClass.CODING
+            ) {
+                AgentMode.CODER
+            } else {
+                mode
+            }
+
+        /**
          * Cap a tool result at [cap] chars TOTAL, ending with a
          * note naming how much was omitted and how to get the rest
          * narrowly (site truncateToolOutput parity) — never a
@@ -4112,11 +4168,18 @@ class AgentEngine(
                 "a genuine decision. Then build in the same turn — " +
                 "do not stop after the plan."
 
-        /** Tools that satisfy the plan-first gate (site PLAN_TOOLS). */
+        /**
+         * Tools that satisfy the plan-first gate (site PLAN_TOOLS).
+         * Skill loading counts: the instructed build flow is
+         * read_skill frontend-design first, then write — without
+         * it here that first write was plan-refused even though
+         * the model had just loaded the mandatory playbook.
+         */
         val PLAN_STEP_TOOLS: Set<String> = setOf(
             ToolDefs.LIST_FILES, ToolDefs.READ_FILE,
             ToolDefs.SEARCH_FILES, ToolDefs.ASK_QUESTION,
             ToolDefs.DELEGATE_SLICES,
+            ToolDefs.READ_SKILL, ToolDefs.LIST_SKILLS,
         )
 
         /** First writes gated until a plan step ran. */

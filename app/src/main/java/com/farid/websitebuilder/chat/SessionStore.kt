@@ -1102,6 +1102,7 @@ class SessionStore(private val dir: File) {
                 "summary" to tc.summary,
                 "startedAtMs" to tc.startedAtMs,
                 "finishedAtMs" to tc.finishedAtMs,
+                "extraContentJson" to tc.extraContentJson,
             )
         },
         "attachments" to m.attachments.map { a ->
@@ -1172,6 +1173,9 @@ class SessionStore(private val dir: File) {
                             .coerceIn(0L, now),
                         finishedAtMs = map.long("finishedAtMs")
                             .coerceIn(0L, now),
+                        extraContentJson =
+                            (map["extraContentJson"] as? String)
+                                ?.takeIf { it.length <= 16_384 },
                     )
                 } ?: emptyList(),
             attachments = (m["attachments"] as? List<*>)?.take(20)

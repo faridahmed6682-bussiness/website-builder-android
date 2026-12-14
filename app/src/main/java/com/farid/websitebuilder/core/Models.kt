@@ -77,6 +77,14 @@ data class ToolCall(
     val summary: String = "",
     val startedAtMs: Long = 0L,
     val finishedAtMs: Long = 0L,
+    /**
+     * Opaque provider echo payload for this call (`extra_content`,
+     * e.g. Gemini thought_signature), raw JSON object text.
+     * Persisted so history replay can echo it verbatim — Gemini
+     * 3+ rejects a replayed function call without its signature.
+     * Never shown in UI, never a secret the user typed.
+     */
+    val extraContentJson: String? = null,
 ) {
     val isFinished: Boolean
         get() = status == ToolCallStatus.SUCCEEDED ||

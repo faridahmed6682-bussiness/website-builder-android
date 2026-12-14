@@ -56,11 +56,11 @@ import java.util.concurrent.atomic.AtomicInteger
  *    space" opens a create dialog (name + optional description,
  *    blank/duplicate names refused inline).
  *  - Channels: a WhatsApp row showing the honest connection
- *    state from [whatsAppStatusProvider] / [SideMenuView.setWhatsAppStatus].
- *    Default is NOT_CONNECTED — there is no WhatsApp integration in the
- *    app yet, so nothing here pretends otherwise. Tap →
- *    [SideMenuCallbacks.onWhatsApp]; without a hook it explains the
- *    not-connected state in a dialog.
+ *    state from [whatsAppStatusProvider] / [SideMenuView.setWhatsAppStatus]
+ *    (last server-confirmed pairing record; default NOT_CONNECTED).
+ *    Tap → [SideMenuCallbacks.onWhatsApp] (host opens the one-click
+ *    pairing dialog, connectors/WhatsAppPairing.kt); without a hook
+ *    it explains the not-connected state in a dialog.
  *  - Side chats: sessions from [SessionStore.listSessions]
  *    (or [sessionsProvider] when the host merges its own UI cache),
  *    newest first, running chats marked, current chat highlighted
@@ -1283,8 +1283,8 @@ class SideMenuView(
                 "Connected — messages will arrive from WhatsApp"
             status == WhatsAppStatus.CONNECTING -> "Connecting…"
             status == WhatsAppStatus.UNAVAILABLE ->
-                "Not available right now"
-            else -> "Not connected — tap for details"
+                "Not connected — server pairing not set up yet; tap to open WhatsApp"
+            else -> "Not connected — tap to connect"
         }
         val dotColor = when (status) {
             WhatsAppStatus.CONNECTED -> COLOR_SUCCESS

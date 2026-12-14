@@ -110,6 +110,61 @@ class PromptParityTest {
         assertFalse(AgentEngine.isPlanText("ok"))
         assertTrue(ToolDefs.WRITE_FILE in AgentEngine.PLAN_GATED_WRITE_TOOLS)
         assertTrue(ToolDefs.READ_FILE in AgentEngine.PLAN_STEP_TOOLS)
+        // The instructed flow is read_skill first, then write:
+        // skill loading must satisfy the plan gate.
+        assertTrue(ToolDefs.READ_SKILL in AgentEngine.PLAN_STEP_TOOLS)
+        assertTrue(ToolDefs.LIST_SKILLS in AgentEngine.PLAN_STEP_TOOLS)
+    }
+
+    @Test
+    fun skillResultsAreNotTruncatedAtGenericCap() {
+        // 411 of 634 bundled skills exceed the 6k generic cap.
+        assertTrue(
+            AgentEngine.toolResultCap(ToolDefs.READ_SKILL, 6_000) >= 33_000,
+        )
+        assertTrue(
+            AgentEngine.toolResultCap(ToolDefs.LIST_SKILLS, 6_000) >= 8_000,
+        )
+        assertEquals(
+            6_000,
+            AgentEngine.toolResultCap(ToolDefs.READ_FILE, 6_000),
+        )
+        // A larger configured cap still wins.
+        assertEquals(
+            50_000,
+            AgentEngine.toolResultCap(ToolDefs.READ_SKILL, 50_000),
+        )
+    }
+
+    @Test
+    fun generalModeBuildAskUpgradesToCoder() {
+        assertEquals(
+            AgentMode.CODER,
+            AgentEngine.effectiveMode(
+                AgentMode.GENERAL, "build a shop website",
+            ),
+        )
+        assertEquals(
+            AgentMode.CODER,
+            AgentEngine.effectiveMode(
+                AgentMode.GENERAL, "ওয়েবসাইট বানাও",
+            ),
+        )
+        // Casual general chat and explicit capability modes stay.
+        assertEquals(
+            AgentMode.GENERAL,
+            AgentEngine.effectiveMode(AgentMode.GENERAL, "hi"),
+        )
+        assertEquals(
+            AgentMode.SEARCH,
+            AgentEngine.effectiveMode(
+                AgentMode.SEARCH, "build a shop website",
+            ),
+        )
+        assertEquals(
+            AgentMode.CODER,
+            AgentEngine.effectiveMode(AgentMode.CODER, "hi"),
+        )
     }
 
     // ---------------------------------------------------- gate wiring

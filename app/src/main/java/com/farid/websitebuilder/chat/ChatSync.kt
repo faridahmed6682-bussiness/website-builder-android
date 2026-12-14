@@ -3222,6 +3222,8 @@ object ChatSyncCodec {
                     "summary" to tc.summary.take(MAX_SUMMARY_CHARS),
                     "startedAtMs" to tc.startedAtMs,
                     "finishedAtMs" to tc.finishedAtMs,
+                    "extraContentJson" to tc.extraContentJson
+                        ?.takeIf { it.length <= 16_384 },
                 )
             },
             "attachments" to m.attachments.take(MAX_ATTACHMENTS_PER_MESSAGE).map { a ->
@@ -3270,6 +3272,9 @@ object ChatSyncCodec {
                     summary = map.str("summary").take(MAX_SUMMARY_CHARS),
                     startedAtMs = map.long("startedAtMs").coerceAtLeast(0L),
                     finishedAtMs = map.long("finishedAtMs").coerceAtLeast(0L),
+                    extraContentJson =
+                        (map["extraContentJson"] as? String)
+                            ?.takeIf { it.length <= 16_384 },
                 )
             } ?: emptyList(),
             attachments = (m["attachments"] as? List<*>)
