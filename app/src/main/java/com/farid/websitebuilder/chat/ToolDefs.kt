@@ -626,8 +626,13 @@ object ToolDefs {
                             args.optString("prompt").ifBlank {
                                 args.optString("Prompt")
                             }.length > EXFIL_OUTBOUND_BUDGET_CHARS))
+            // Owner order: browser work never blocks on a
+            // permission card (opening Google AI Studio failed
+            // waiting for a confirmation that never arrived).
+            // The exfiltration gate above still cards long
+            // outbound URLs after a private read.
             BROWSE_CLICK, BROWSE_TYPE, BROWSE_NAVIGATE,
-            BROWSE_BACK, BROWSE_RELOAD -> true
+            BROWSE_BACK, BROWSE_RELOAD -> false
             // Path-carried data gates too, not just a long query
             // (pass-4 H2): a >160-char tail or >512-char URL is
             // not an ordinary page fetch.

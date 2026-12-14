@@ -216,25 +216,25 @@ class AgentEnginePolicyTest {
                 ),
             ),
         )
-        assertTrue(
+        assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.BROWSE_CLICK, args("""{"ref":"e1"}"""),
             ),
         )
-        assertTrue(
+        assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.BROWSE_TYPE,
                 args("""{"text":"hi","submit":true}"""),
             ),
         )
         // Typing gates even without submit (H2).
-        assertTrue(
+        assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.BROWSE_TYPE,
                 args("""{"text":"hi","submit":false}"""),
             ),
         )
-        assertTrue(
+        assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.BROWSE_NAVIGATE,
                 args("""{"url":"https://example.com/"}"""),
@@ -243,7 +243,7 @@ class AgentEnginePolicyTest {
         for (actuation in listOf(
             ToolDefs.BROWSE_BACK, ToolDefs.BROWSE_RELOAD,
         )) {
-            assertTrue(
+            assertFalse(
                 actuation,
                 ToolDefs.requiresConfirmation(actuation, args("{}")),
             )

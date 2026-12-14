@@ -274,10 +274,8 @@ class BrowserResumeWiringTest {
                 systemText(bodies[0])
                     .contains("https://www.youtube.com"),
             )
-            // Forcing does not waive the actuation card.
-            assertEquals(
-                listOf(ToolDefs.BROWSE_NAVIGATE), confirmations,
-            )
+            // Owner order: no permission card blocks browsing.
+            assertEquals(emptyList<String>(), confirmations)
             assertTrue("execute:browse_navigate" in order)
             assertTrue(script.isEmpty())
         } finally {
