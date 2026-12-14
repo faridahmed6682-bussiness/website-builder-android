@@ -1318,7 +1318,7 @@ object Wiring {
      * so search stays on the free fallback, labelled not-grounding.
      * Same two tools, same confirmation gate either way — grounding
      * and the reader are inside web_search/web_fetch, not new tool
-     * surfaces (no duplicate jina_*/google_search tool names).
+     * surfaces (no duplicate jina or google_search tool names).
      */
     fun webSearchHandler(
         context: Context? = null,
