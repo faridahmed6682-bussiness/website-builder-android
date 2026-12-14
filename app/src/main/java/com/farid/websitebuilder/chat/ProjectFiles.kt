@@ -21,6 +21,18 @@ data class ProjectFileInfo(
     val modifiedAtMs: Long,
 )
 
+/** List result with explicit truncation signal (pass 5 L3). */
+data class ProjectListResult(
+    val entries: List<ProjectFileInfo>,
+    val truncated: Boolean,
+)
+
+/** Search result with explicit truncation signal (pass 5 L3). */
+data class ProjectSearchResult(
+    val matches: List<SearchMatch>,
+    val truncated: Boolean,
+)
+
 data class SearchMatch(
     val path: String,
     /** 1-based. */
@@ -260,7 +272,10 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
                         "search_files can still find lines in smaller files only.",
                 )
             }
-            val bytes = file.readBytes()
+            val bytes = readBytesCapped(file)
+                ?: throw ProjectFileException(
+                    "$path grew past the read limit ($MAX_READ_BYTES bytes).",
+                )
             if (bytes.contains(0.toByte())) {
                 throw ProjectFileException("$path looks binary; only text files can be read.")
             }
@@ -287,6 +302,25 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
                 }
             }
         }
+
+    /**
+     * Read at most [MAX_READ_BYTES]+1 bytes (pass 5 L3 growth
+     * race): length check then readBytes() could read unbounded
+     * if the file grew between check and read. Null = too large.
+     */
+    private fun readBytesCapped(file: File): ByteArray? {
+        val out = java.io.ByteArrayOutputStream()
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                if (out.size() + read > MAX_READ_BYTES) return null
+                out.write(buffer, 0, read)
+            }
+        }
+        return out.toByteArray()
+    }
 
     /** Strict UTF-8: refuse instead of mangling (pass 3 L5). */
     private fun decodeUtf8Strict(bytes: ByteArray, path: String): String =
@@ -356,7 +390,10 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
         // Total-project quota (M9): unbounded 2 MB files must not
         // fill the phone. Replacing a file only pays the growth.
         val existingBytes = if (checked.isFile) checked.length() else 0L
-        if (totalBytesLocked() - existingBytes + bytes.size >
+        // Exclude the replaced file from the walk (pass 5 L3: the
+        // early-exit total undercounted when replacing a huge file
+        // in an already-over-quota project).
+        if (totalBytesLocked(exclude = checked) + bytes.size >
             MAX_PROJECT_BYTES
         ) {
             throw ProjectFileException(
@@ -385,6 +422,11 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
         } catch (e: IOException) {
             tmp.delete()
             throw ProjectFileException("Write failed for $path: ${e.message}")
+        }
+        // Keep the quota cache warm for the next write (M10).
+        TOTAL_CACHE[root.path]?.let { (total, at) ->
+            TOTAL_CACHE[root.path] =
+                (total - existingBytes + bytes.size) to at
         }
         infoOf(checked)
     }
@@ -416,7 +458,13 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
             Charsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(file.readBytes())).toString()
+                .decode(
+                    ByteBuffer.wrap(
+                        readBytesCapped(file) ?: throw ProjectFileException(
+                            "$path is too large to edit.",
+                        ),
+                    ),
+                ).toString()
         } catch (e: Exception) {
             // Lossy decoding would silently mangle a non-UTF-8 file
             // on rewrite; refuse instead.
@@ -451,11 +499,21 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
         path: String = ".",
         recursive: Boolean = true,
         maxEntries: Int = MAX_LIST_ENTRIES,
-    ): List<ProjectFileInfo> = synchronized(lock) {
+    ): List<ProjectFileInfo> = listWithTruncation(path, recursive, maxEntries).entries
+
+    /** [list] with an explicit truncated flag (pass 5 L3). */
+    fun listWithTruncation(
+        path: String = ".",
+        recursive: Boolean = true,
+        maxEntries: Int = MAX_LIST_ENTRIES,
+    ): ProjectListResult = synchronized(lock) {
         val start = resolve(path, allowRoot = true)
         throwIfSecret(path, start)
         if (!start.exists()) throw ProjectFileException("No such folder: $path")
-        if (start.isFile) return listOf(infoOf(start))
+        if (start.isFile) {
+            return ProjectListResult(listOf(infoOf(start)), truncated = false)
+        }
+        var truncated = false
         val out = ArrayList<ProjectFileInfo>()
         val stack = ArrayDeque<File>()
         val visitedDirs = HashSet<String>()
@@ -508,6 +566,7 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
                         if (children.size >=
                             maxEntries + MAX_LIST_DIRS
                         ) {
+                            truncated = true
                             break
                         }
                     }
@@ -524,11 +583,19 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
             }
             for (child in children) {
                 if (child.name in SKIPPED_DIRS && child.isDirectory) continue
-                if (out.size >= maxEntries) break
+                if (out.size >= maxEntries) {
+                    truncated = true
+                    break
+                }
                 out.add(infoOf(child))
             }
         }
-        out.sortedBy { it.path }
+        if (stack.isNotEmpty() || childrenScanned >= MAX_LIST_CHILDREN ||
+            visitedDirs.size >= MAX_LIST_DIRS
+        ) {
+            truncated = true
+        }
+        ProjectListResult(out.sortedBy { it.path }, truncated)
     }
 
     // -------------------------------------------------------------- search
@@ -538,7 +605,16 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
         path: String = ".",
         isRegex: Boolean = false,
         maxResults: Int = DEFAULT_SEARCH_RESULTS,
-    ): List<SearchMatch> = synchronized(lock) {
+    ): List<SearchMatch> =
+        searchWithTruncation(query, path, isRegex, maxResults).matches
+
+    /** [search] with an explicit truncated flag (pass 5 L3). */
+    fun searchWithTruncation(
+        query: String,
+        path: String = ".",
+        isRegex: Boolean = false,
+        maxResults: Int = DEFAULT_SEARCH_RESULTS,
+    ): ProjectSearchResult = synchronized(lock) {
         if (query.isBlank()) throw ProjectFileException("query must not be empty.")
         if (isRegex && query.length > MAX_REGEX_CHARS) {
             throw ProjectFileException(
@@ -653,7 +729,7 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
             val canonical = file.canonicalFile
             if (!canonical.path.startsWith(root.path + File.separator)) continue
             val bytes = try {
-                file.readBytes()
+                readBytesCapped(file) ?: continue
             } catch (e: IOException) {
                 continue
             }
@@ -704,7 +780,12 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
                 }
             }
         }
-        matches
+        ProjectSearchResult(
+            matches,
+            truncated = matches.size >= cap ||
+                candidates.size >= MAX_SEARCH_FILES ||
+                filesScanned >= MAX_SEARCH_FILES,
+        )
     }
 
     // -------------------------------------------------------------- delete
@@ -762,6 +843,7 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
             else -> file.delete()
         }
         if (!ok) throw ProjectFileException("Delete failed for $path")
+        TOTAL_CACHE.remove(root.path)
         rel
     }
 
@@ -875,8 +957,24 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
      */
     fun totalBytes(): Long = synchronized(lock) { totalBytesLocked() }
 
-    private fun totalBytesLocked(): Long {
+    private fun totalBytesLocked(exclude: File? = null): Long {
         if (!root.isDirectory) return 0L
+        // Short-lived quota cache (pass 5 M10): sequential agent
+        // writes otherwise walk the whole tree every time. Writes
+        // through ProjectFiles update it; deletes invalidate it;
+        // it expires quickly so external changes are re-counted.
+        val cached = TOTAL_CACHE[root.path]
+        if (cached != null &&
+            System.currentTimeMillis() - cached.second < TOTAL_CACHE_MS &&
+            cached.first <= MAX_PROJECT_BYTES
+        ) {
+            val excluded = if (exclude != null && exclude.isFile) {
+                exclude.length()
+            } else {
+                0L
+            }
+            return cached.first - excluded
+        }
         var total = 0L
         var visited = 0
         val stack = ArrayDeque<File>()
@@ -897,7 +995,12 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
                         if (child.isDirectory) {
                             stack.addLast(child)
                         } else if (child.isFile) {
-                            total += child.length()
+                            if (exclude == null ||
+                                child.canonicalFile.path !=
+                                exclude.canonicalFile.path
+                            ) {
+                                total += child.length()
+                            }
                             if (total > MAX_PROJECT_BYTES) return total
                         }
                     }
@@ -905,6 +1008,14 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
             }.getOrElse { e ->
                 if (e is ProjectFileException) throw e
             }
+        }
+        if (exclude == null) {
+            TOTAL_CACHE[root.path] =
+                total to System.currentTimeMillis()
+        } else {
+            val excluded = if (exclude.isFile) exclude.length() else 0L
+            TOTAL_CACHE[root.path] =
+                (total + excluded) to System.currentTimeMillis()
         }
         return total
     }
@@ -937,6 +1048,11 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
     companion object {
         /** Striped process-wide locks, keyed by canonical root path. */
         private val LOCKS: Array<Any> = Array(64) { Any() }
+
+        /** root path -> (total bytes, cached at ms); see M10. */
+        private val TOTAL_CACHE =
+            java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Long>>()
+        private const val TOTAL_CACHE_MS = 5_000L
 
         private fun lockFor(root: File): Any =
             LOCKS[(root.path.hashCode() and Int.MAX_VALUE) % LOCKS.size]
@@ -1127,10 +1243,14 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
          * folder at the old sanitised path (claimed once) and refuses
          * a folder whose marker names another chat.
          */
-        fun forProject(context: Context, projectId: String): ProjectFiles =
-            ChatWorkspaceStore(context)
-                .ensureWorkspace(projectId.ifBlank { "default" })
+        fun forProject(context: Context, projectId: String): ProjectFiles {
+            // Blank id must fail, not share a "default" workspace
+            // with every other blank caller (pass 5 L4).
+            require(projectId.isNotBlank()) { "projectId must not be blank" }
+            return ChatWorkspaceStore(context)
+                .ensureWorkspace(projectId)
                 .files
+        }
     }
 }
 

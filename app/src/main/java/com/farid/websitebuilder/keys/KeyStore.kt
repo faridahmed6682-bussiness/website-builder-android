@@ -129,7 +129,7 @@ data class AccountScopeResult(
     val restored: Int = 0,
     /** Unbound (signed-out / legacy) keys claimed by this account. */
     val claimedUnbound: Int = 0,
-    /** Undecodable rows dropped during scoping (audit M9). */
+    /** Undecodable rows quarantined under bad: (pass-5 L3). */
     val corruptDropped: Int = 0,
     /** Oldest quarantined rows evicted over the total cap (M9). */
     val quarantineEvicted: Int = 0,
@@ -182,7 +182,10 @@ data class AccountScopeResult(
                 )
             }
             if (corruptDropped > 0) {
-                append("পড়া যায়নি এমন ${corruptDropped}টি নষ্ট কী বাদ দেওয়া হয়েছে।")
+                append(
+                    "পড়া যায়নি এমন ${corruptDropped}টি কী মুছে ফেলা " +
+                        "হয়নি — আলাদা করে রাখা হয়েছে।",
+                )
             }
         }.trim()
         else -> null
@@ -251,17 +254,21 @@ private fun createEncryptedPrefs(context: Context, fileName: String): SharedPref
 }
 
 /**
- * Never throws (audit M3): ESP creation can fail on keystore
- * corruption / restore onto a new device / master-key invalidation,
- * and an uncaught throw here crash-looped every KeyStore/KeyPool
- * construction. Recovery order: retry creation once WITHOUT
- * deleting (transient keystore errors must not destroy keys), only
- * then delete the corrupt prefs file and recreate. The shared
- * master-key alias is NOT deleted — other ESP files still decrypt
- * with it. If recreation also fails, fall back to in-memory prefs
- * for the process: the app keeps working, nothing is written in
- * plaintext, [encryptedPrefsWasReset] lets the UI warn, and
- * [encryptedPrefsIsMemoryOnly] lets it refuse adds that would
+ * Never throws (audit M3) and NEVER deletes the prefs file
+ * (pass-5 H1): ESP creation can fail transiently (keystore locked /
+ * busy right after reboot or restore, master key temporarily
+ * unavailable) exactly as easily as from true corruption, and two
+ * immediate retries cannot tell them apart — deleting on first
+ * failure destroyed the whole key pool / pairing before the
+ * throttled-retry machinery ever got a chance. Instead: retry
+ * creation once, then fall back to in-memory prefs for the process
+ * with the file left untouched on disk. The throttled retry (M6)
+ * re-creates the ESP later; on recovery, memory-only writes are
+ * migrated into it before the swap (pass-5 M8) and the
+ * reset/read-failed flags clear, so nothing written meanwhile
+ * vanishes and the warning does not nag forever. Nothing is ever
+ * written in plaintext; [encryptedPrefsWasReset] lets the UI warn
+ * and [encryptedPrefsIsMemoryOnly] lets it refuse adds that would
  * silently vanish. (security-crypto 1.1.0-alpha06 is deprecated;
  * migrating off ESP is a separate, larger change.)
  */
@@ -286,24 +293,48 @@ internal fun encryptedPrefs(context: Context, fileName: String): SharedPreferenc
                 .recoverCatching { createEncryptedPrefs(context, fileName) }
                 .getOrNull()
             when {
+                created != null && cached is MemoryPrefs -> {
+                    // Recovery (pass-5 M8): migrate memory-only
+                    // writes (pairing, disable verdicts, parks)
+                    // into the real ESP BEFORE swapping, or they
+                    // vanish silently. If the ESP cannot be read
+                    // or the migration commit fails, stay on
+                    // memory and retry later — never lose writes
+                    // to claim recovery.
+                    if (migrateMemoryPrefs(cached, created)) {
+                        encryptedPrefsCache[fileName] = created
+                        encryptedPrefsMemoryFiles -= fileName
+                        encryptedPrefsReadFailedFiles -= fileName
+                        encryptedPrefsResetFiles -= fileName
+                        created
+                    } else {
+                        cached
+                    }
+                }
                 created != null -> {
                     encryptedPrefsCache[fileName] = created
                     encryptedPrefsMemoryFiles -= fileName
-                    encryptedPrefsReadFailedFiles -= fileName
+                    if (cached != null) {
+                        // Read-failed ESP replaced: clear the flags
+                        // only once reads actually work again
+                        // (pass-5 M8), else keep warning + retrying.
+                        if (runCatching { created.all }.isSuccess) {
+                            encryptedPrefsReadFailedFiles -= fileName
+                            encryptedPrefsResetFiles -= fileName
+                        }
+                    }
                     created
                 }
                 cached != null -> cached
                 else -> {
+                    // Pass-5 H1: first-creation failure must NOT
+                    // delete the file — a transient keystore
+                    // failure would wipe every key. Memory-only
+                    // fallback; the throttled retry recovers the
+                    // intact file later.
                     encryptedPrefsResetFiles += fileName
-                    runCatching {
-                        context.applicationContext.deleteSharedPreferences(fileName)
-                    }
-                    val recreated =
-                        runCatching { createEncryptedPrefs(context, fileName) }
-                            .getOrNull()
-                    val fallback = recreated ?: MemoryPrefs().also {
-                        encryptedPrefsMemoryFiles += fileName
-                    }
+                    encryptedPrefsMemoryFiles += fileName
+                    val fallback = MemoryPrefs()
                     encryptedPrefsCache[fileName] = fallback
                     fallback
                 }
@@ -316,11 +347,58 @@ private fun espRetryDueLocked(fileName: String): Boolean {
     return System.currentTimeMillis() - last >= ESP_RETRY_INTERVAL_MS
 }
 
+/**
+ * Merge memory-only writes into a recovered ESP (pass-5 M8).
+ * Memory entries are the NEWER writes (pairing stored, verdicts,
+ * parks recorded while the file was unreadable), so they win over
+ * same-name ESP rows; names deleted in memory are removed from the
+ * ESP too, so a deleted key/pairing does not resurrect on recovery.
+ * Returns false (caller stays memory-only) when the ESP cannot be
+ * read or the migration commit fails. Pure over the
+ * SharedPreferences interface so it is unit-testable.
+ */
+internal fun migrateMemoryPrefs(
+    memory: MemoryPrefs,
+    target: SharedPreferences,
+): Boolean {
+    // Probe readability first: merging blind over unread rows could
+    // overwrite the real pool with a partial memory view.
+    if (runCatching { target.all }.isFailure) return false
+    val editor = target.edit()
+    if (memory.clearedAll) editor.clear()
+    for (name in memory.deletedNames()) editor.remove(name)
+    for ((name, value) in memory.all) {
+        when (value) {
+            is String -> editor.putString(name, value)
+            is Set<*> -> @Suppress("UNCHECKED_CAST")
+                editor.putStringSet(name, value as Set<String>)
+            is Int -> editor.putInt(name, value)
+            is Long -> editor.putLong(name, value)
+            is Float -> editor.putFloat(name, value)
+            is Boolean -> editor.putBoolean(name, value)
+            else -> Unit // unknown type: never written by this app
+        }
+    }
+    return runCatching { editor.commit() }.getOrDefault(false)
+}
+
 /** Process-lifetime fallback when encrypted storage is unusable. */
 internal class MemoryPrefs : SharedPreferences {
     private val map = HashMap<String, Any?>()
     private val listeners =
         mutableSetOf<SharedPreferences.OnSharedPreferenceChangeListener>()
+
+    // Names removed while memory-only, so ESP recovery migration
+    // (pass-5 M8) deletes them there too instead of resurrecting a
+    // deleted key/pairing. A name written again leaves this set.
+    private val deleted = HashSet<String>()
+
+    /** True when clear() ran while memory-only (migration replays it). */
+    @Volatile
+    var clearedAll: Boolean = false
+        private set
+
+    fun deletedNames(): Set<String> = synchronized(map) { HashSet(deleted) }
 
     override fun getAll(): Map<String, *> = synchronized(map) { HashMap(map) }
     override fun getString(key: String, defValue: String?): String? =
@@ -379,9 +457,19 @@ internal class MemoryPrefs : SharedPreferences {
         override fun apply() {
             val changed: List<String>
             synchronized(map) {
-                if (clearAll) map.clear()
+                if (clearAll) {
+                    map.clear()
+                    deleted.clear()
+                    clearedAll = true
+                }
                 for ((key, value) in pending) {
-                    if (value == null) map.remove(key) else map[key] = value
+                    if (value == null) {
+                        map.remove(key)
+                        deleted += key
+                    } else {
+                        map[key] = value
+                        deleted -= key
+                    }
                 }
                 changed = pending.keys.toList()
             }
@@ -515,16 +603,27 @@ internal object KeyCodec {
             }
         }
         if (pasted.length > MAX_BULK_CHARS) {
-            // Tail beyond the char cap was never parsed. Drop its
-            // first fragment: the cap may have cut a token in half,
-            // and a truncated prefix must never be stored (L6).
+            // Pass-5 M6: the token straddling the char cap appears
+            // in NEITHER parseBulk (cut at the head's last
+            // separator) nor a tail that drops its first fragment —
+            // it was lost while the clipboard was cleared over it.
+            // Reconstruct it whole: head fragment after the last
+            // separator + tail fragment before the first separator.
+            val head = pasted.take(MAX_BULK_CHARS)
             val tail = pasted.substring(MAX_BULK_CHARS)
-            val cutMidToken = pasted[MAX_BULK_CHARS - 1] !in "\n,;"
-            val tailTokens = tail.split('\n', ',', ';')
-                .drop(if (cutMidToken) 1 else 0)
-                .map { cleanToken(it) }
-                .filter { it.isNotEmpty() }
-            remainder += tailTokens
+            val headFragment = head.substring(
+                head.lastIndexOfAny(charArrayOf('\n', ',', ';')) + 1,
+            )
+            val tailSep = tail.indexOfAny(charArrayOf('\n', ',', ';'))
+            val tailFragment = if (tailSep >= 0) tail.take(tailSep) else tail
+            val straddling = cleanToken(headFragment + tailFragment)
+            if (straddling.isNotEmpty()) remainder += straddling
+            if (tailSep >= 0) {
+                remainder += tail.substring(tailSep + 1)
+                    .split('\n', ',', ';')
+                    .map { cleanToken(it) }
+                    .filter { it.isNotEmpty() }
+            }
         }
         return remainder
     }
@@ -709,10 +808,17 @@ class KeyStore internal constructor(
     /** True when encrypted storage had to be reset (audit M3). */
     val storageWasReset: Boolean get() = encryptedPrefsWasReset(PREFS_FILE)
 
-    /** True when keys would vanish on process death (audit M3). */
+    /**
+     * True when keys would vanish on process death (audit M3).
+     * Resolves [prefs] FIRST (pass-5 M8): resolving triggers the
+     * throttled ESP recovery retry, so the add path probing this
+     * can recover storage instead of refusing forever until some
+     * unrelated read happens to retry. Call off the main thread —
+     * a due retry touches the keystore.
+     */
     val storageIsMemoryOnly: Boolean
-        get() = encryptedPrefsIsMemoryOnly(PREFS_FILE) ||
-            prefs is MemoryPrefs
+        get() = prefs is MemoryPrefs ||
+            encryptedPrefsIsMemoryOnly(PREFS_FILE)
 
     /** UI showed the reset warning; do not warn forever (M6). */
     fun acknowledgeStorageReset() = encryptedPrefsAcknowledgeReset(PREFS_FILE)
@@ -743,6 +849,20 @@ class KeyStore internal constructor(
                     blocked == KeyCodec.uidHash(previousUid))
             ) {
                 scopeBlockedForHash = null
+            }
+            // Pass-5 M3: remove the session stamp ONLY if it still
+            // belongs to the outgoing account. A late sign-out
+            // cleanup landing after a new account scoped must not
+            // unstamp the new session (its added keys would read as
+            // unbound and be claimed by whoever signs in next).
+            // previousUid == null means the caller verified nobody
+            // is signed in (under AuthManager's scope lock).
+            val stamp = safeGetResult(META_SESSION_UID)
+            if (stamp.isFailure) return false
+            val current = stamp.getOrNull()?.takeIf { it.isNotBlank() }
+            if (current == null) return true
+            if (previousUid != null && current != previousUid) {
+                return true // a newer session's stamp: leave it
             }
             runCatching { prefs.edit().remove(META_SESSION_UID).commit() }
                 .getOrDefault(false)
@@ -776,6 +896,18 @@ class KeyStore internal constructor(
             return AccountScopeResult(AccountScopeResult.Outcome.FAILED)
         }
         val editor = prefs.edit()
+        // Pass-5 L3: undecodable rows (unknown provider from a newer
+        // build after downgrade, type-corrupt value) are quarantined
+        // under bad: instead of deleted, capped so they cannot
+        // accumulate forever; only past the cap are they dropped.
+        var badRows = all.keys.count { it.startsWith("bad:") }
+        fun quarantineBad(name: String, raw: Any?) {
+            if (raw is String && badRows < KeyCodec.MAX_QUARANTINED_TOTAL) {
+                editor.putString("bad:$name", raw)
+                badRows++
+            }
+            editor.remove(name)
+        }
         var quarantined = 0
         var restored = 0
         var claimed = 0
@@ -795,7 +927,7 @@ class KeyStore internal constructor(
             val id = name.removePrefix("k:")
             val key = (raw as? String)?.let { KeyCodec.decode(id, it) }
             if (key == null) {
-                editor.remove(name)
+                quarantineBad(name, raw)
                 corruptDropped++
                 continue
             }
@@ -828,7 +960,7 @@ class KeyStore internal constructor(
             val id = name.substringAfterLast(':')
             val key = (raw as? String)?.let { KeyCodec.decode(id, it) }
             if (key == null) {
-                editor.remove(name)
+                quarantineBad(name, raw)
                 corruptDropped++
                 continue
             }
@@ -1219,14 +1351,38 @@ class KeyStore internal constructor(
         return null
     }
 
-    /** True when [id] exists active or quarantined; null = unreadable. */
+    /**
+     * True when a DECODABLE row for [id] exists active or
+     * quarantined; null = unreadable. Pass-5 L3: an undecodable row
+     * must not count — verdicts recorded against a key that can
+     * never be listed or used are orphan state.
+     */
     internal fun existsAnywhere(id: String): Boolean? = synchronized(lock) {
         val all = safeAllOrNull() ?: return null
-        all.keys.any { name ->
-            name == prefKey(id) ||
+        all.entries.any { (name, raw) ->
+            val matches = name == prefKey(id) ||
                 (name.startsWith("q:") && name.substringAfterLast(':') == id)
+            matches && raw is String && KeyCodec.decode(id, raw) != null
         }
     }
+
+    /**
+     * Session uid hash keys added/leased right now belong to
+     * ("" = signed out / unbound), or null when unreadable
+     * (pass-5 M9 lease binding).
+     */
+    internal fun currentSessionUidHash(): String? = synchronized(lock) {
+        sessionOwnerHashLocked()
+    }
+
+    /**
+     * Run [block] under the process-wide store lock (pass-5 L4):
+     * KeyPool.prune re-checks + commits under it so a key added
+     * mid-prune cannot have its fresh state row deleted as an
+     * orphan. Lock order stays pool -> store everywhere.
+     */
+    internal fun <T> withSharedLock(block: () -> T): T =
+        synchronized(lock) { block() }
 
     /**
      * The full key value, for the provider call path and the key tester

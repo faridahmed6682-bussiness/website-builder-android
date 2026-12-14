@@ -246,10 +246,19 @@ object Json {
         return sb.toString()
     }
 
-    /** Builds a JSON object from pairs; values may be plain or [JsonValue]. */
+    /**
+     * Builds a JSON object from pairs; values may be plain or
+     * [JsonValue]. Duplicate keys are rejected, like stringify/
+     * fromPlain (audit L4): silently collapsing them hid caller bugs.
+     */
     fun obj(vararg pairs: Pair<String, Any?>): JsonValue.Obj {
         val map = LinkedHashMap<String, JsonValue>()
-        for ((key, value) in pairs) map[key] = fromPlain(value)
+        for ((key, value) in pairs) {
+            require(!map.containsKey(key)) {
+                "Duplicate JSON object key: $key"
+            }
+            map[key] = fromPlain(value)
+        }
         return JsonValue.Obj(map)
     }
 
@@ -269,14 +278,22 @@ object Json {
         fromPlain(value, 0, java.util.Collections.newSetFromMap(java.util.IdentityHashMap()))
 
     private fun fromPlain(value: Any?, depth: Int, path: MutableSet<Any>): JsonValue {
+        // Primitive arrays are containers too (audit L4): without
+        // them here a primitive array at the boundary sat one level
+        // deeper than the aligned cap.
         if (value is Map<*, *> || value is Iterable<*> ||
-            value is Array<*>
+            value is Array<*> || value is IntArray || value is LongArray ||
+            value is DoubleArray || value is FloatArray ||
+            value is BooleanArray || value is ByteArray ||
+            value is ShortArray || value is CharArray
         ) {
             require(depth < MAX_DEPTH) { "JSON nested too deeply" }
         }
         return when (value) {
             null -> JsonValue.Null
-            is JsonValue -> value
+            // A nested tree is validated, not passed through unchecked
+            // (audit L4): depth/cycle surface here, not at stringify.
+            is JsonValue -> value.also { validateTree(it, depth, path) }
             is String -> JsonValue.Str(value)
             is Boolean -> JsonValue.Bool(value)
             is Number -> numberValue(value)
@@ -311,6 +328,29 @@ object Json {
             is ShortArray -> JsonValue.Arr(value.map { JsonValue.Num(it.toString()) })
             is CharArray -> JsonValue.Arr(value.map { JsonValue.Str(it.toString()) })
             else -> JsonValue.Str(value.toString())
+        }
+    }
+
+    /** Depth/cycle check for a [JsonValue] handed to [fromPlain]. */
+    private fun validateTree(value: JsonValue, depth: Int, path: MutableSet<Any>) {
+        when (value) {
+            is JsonValue.Obj -> {
+                require(depth < MAX_DEPTH) { "JSON nested too deeply" }
+                withPath(value, path) {
+                    for (child in value.entries.values) {
+                        validateTree(child, depth + 1, path)
+                    }
+                }
+            }
+            is JsonValue.Arr -> {
+                require(depth < MAX_DEPTH) { "JSON nested too deeply" }
+                withPath(value, path) {
+                    for (child in value.items) {
+                        validateTree(child, depth + 1, path)
+                    }
+                }
+            }
+            else -> Unit
         }
     }
 
@@ -736,25 +776,45 @@ fun Map<String, Any?>.double(key: String, default: Double = 0.0): Double =
     (this[key] as? Number)?.toDouble()?.takeUnless { it.isNaN() } ?: default
 
 fun Map<String, Any?>.long(key: String, default: Long = 0L): Long =
-    (this[key] as? Number)?.let {
-        val d = it.toDouble()
-        // NaN is "no value", not 0: return the caller's default (L8).
-        if (d.isNaN()) {
-            default
-        } else {
-            d.coerceIn(Long.MIN_VALUE.toDouble(), Long.MAX_VALUE.toDouble())
-                .toLong()
+    (this[key] as? Number)?.let { number ->
+        // Integral fast path (audit L4): routing a Long through
+        // Double loses precision above 2^53 (values handed in from
+        // non-core parsers can be real Longs).
+        when (number) {
+            is Long, is Int, is Short, is Byte -> number.toLong()
+            else -> {
+                val d = number.toDouble()
+                // NaN is "no value", not 0: caller's default (L8).
+                if (d.isNaN()) {
+                    default
+                } else {
+                    d.coerceIn(
+                        Long.MIN_VALUE.toDouble(),
+                        Long.MAX_VALUE.toDouble(),
+                    ).toLong()
+                }
+            }
         }
     } ?: default
 
 fun Map<String, Any?>.int(key: String, default: Int = 0): Int =
-    (this[key] as? Number)?.let {
-        val d = it.toDouble()
-        if (d.isNaN()) {
-            default
-        } else {
-            d.coerceIn(Int.MIN_VALUE.toDouble(), Int.MAX_VALUE.toDouble())
-                .toInt()
+    (this[key] as? Number)?.let { number ->
+        when (number) {
+            is Int, is Short, is Byte -> number.toInt()
+            is Long -> number.coerceIn(
+                Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong(),
+            ).toInt()
+            else -> {
+                val d = number.toDouble()
+                if (d.isNaN()) {
+                    default
+                } else {
+                    d.coerceIn(
+                        Int.MIN_VALUE.toDouble(),
+                        Int.MAX_VALUE.toDouble(),
+                    ).toInt()
+                }
+            }
         }
     } ?: default
 

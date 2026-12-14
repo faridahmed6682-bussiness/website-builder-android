@@ -381,3 +381,59 @@ class SsePass3Test {
         assertTrue("activity=$activity", activity >= 3)
     }
 }
+
+class SsePass5Test {
+
+    @Test
+    fun `activity fires while a long line is still dripping`() {
+        val pipe = okio.Pipe(8_192)
+        val seen = java.util.concurrent.CopyOnWriteArrayList<SseEvent>()
+        val activity = java.util.concurrent.atomic.AtomicInteger(0)
+        val reader = Thread {
+            readSseEvents(
+                pipe.source.buffer(),
+                onActivity = { activity.incrementAndGet() },
+            ) { event -> seen.add(event); true }
+        }
+        reader.isDaemon = true
+        reader.start()
+        val sink = pipe.sink.buffer()
+        sink.writeUtf8("data: partial-without-newline")
+        sink.flush()
+        // No complete line yet, but bytes arrived: activity must fire
+        // (pass-5 L6) or the idle deadline kills a dripping lane.
+        val deadline = System.currentTimeMillis() + 5_000
+        while (activity.get() == 0 &&
+            System.currentTimeMillis() < deadline
+        ) {
+            Thread.sleep(20)
+        }
+        assertTrue("activity=${activity.get()}", activity.get() > 0)
+        assertTrue(seen.isEmpty())
+        sink.writeUtf8("\n\ndata: [DONE]\n\n")
+        sink.flush()
+        sink.close()
+        reader.join(5_000)
+        assertFalse(reader.isAlive)
+        assertEquals(listOf(SseEvent("partial-without-newline")), seen.toList())
+    }
+
+    @Test
+    fun `line at exactly cap passes and cap plus one fails`() {
+        val atCap = "data: " + "x".repeat(1_048_576 - 6)
+        val seen = mutableListOf<SseEvent>()
+        readSseEvents(Buffer().writeUtf8(atCap + "\n\n")) {
+            seen.add(it); true
+        }
+        assertEquals(1, seen.size)
+        var threw = false
+        try {
+            readSseEvents(
+                Buffer().writeUtf8(atCap + "y\n\n"),
+            ) { true }
+        } catch (e: java.io.IOException) {
+            threw = true
+        }
+        assertTrue(threw)
+    }
+}

@@ -6,7 +6,13 @@ import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.connectors.Connectors
 import com.farid.websitebuilder.connectors.GITHUB_DEFAULT_SCOPES
 import com.farid.websitebuilder.connectors.GITHUB_WORKFLOW_SCOPES
+import com.farid.websitebuilder.connectors.clientIdValidationErrorBn
 import com.farid.websitebuilder.connectors.excessGrantedScopes
+import com.farid.websitebuilder.connectors.gitHubLegacyExcessScopes
+import com.farid.websitebuilder.connectors.isValidGitHubClientId
+import com.farid.websitebuilder.connectors.isValidGitHubLogin
+import com.farid.websitebuilder.connectors.sanitizeGitHubGrantedScopes
+import com.farid.websitebuilder.connectors.sanitizeGitHubOAuthResponse
 import com.farid.websitebuilder.connectors.gitHubDedupeKey
 import com.farid.websitebuilder.connectors.gitHubLoginOwnsOwner
 import com.farid.websitebuilder.connectors.gitHubShortSha
@@ -20,6 +26,7 @@ import com.farid.websitebuilder.connectors.safeGitHubUrl
 import com.farid.websitebuilder.core.JsonValue
 import com.farid.websitebuilder.connectors.GitHubChangedFile
 import com.farid.websitebuilder.connectors.GitHubClient
+import com.farid.websitebuilder.connectors.GitHubCredentialPin
 import com.farid.websitebuilder.connectors.GitHubConfirmationFlags
 import com.farid.websitebuilder.connectors.GitHubCreateDedupe
 import com.farid.websitebuilder.connectors.GitHubException
@@ -45,6 +52,7 @@ import com.farid.websitebuilder.connectors.redactSecrets
 import com.farid.websitebuilder.connectors.requireGitHubBaseUrl
 import com.farid.websitebuilder.connectors.sanitizeGitHubScopes
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -199,6 +207,7 @@ class GitHubFenceTest {
             ".pre-commit-config.yaml",
             "app/app.csproj",
             "scripts/deploy.sh",
+            ".github/dependabot.yml",
             ".vscode/settings.json",
             "package-lock.json",
             "pnpm-workspace.yaml",
@@ -208,7 +217,7 @@ class GitHubFenceTest {
         }
         for (path in listOf(
             "src/App.tsx",
-            ".github/dependabot.yml",
+            "src/main.py",
             "README.md",
         )) {
             assertFalse("expected plain path: $path", isExecutableConfigPath(path))
@@ -958,12 +967,15 @@ class GitHubTransportTest {
                 .addInterceptor { chain ->
                     val request = chain.request()
                     paths += request.method + " " + request.url.encodedPath
-                    val body = if (request.url.encodedPath.contains("/compare/")) {
-                        "{\"files\":[{\"filename\":\"notes.txt\"," +
-                            "\"previous_filename\":\".env\"}]}"
-                    } else {
-                        "{\"number\":7,\"title\":\"t\",\"draft\":true," +
-                            "\"state\":\"open\"}"
+                    val body = when {
+                        request.url.encodedPath.contains("/git/ref/heads/") ->
+                            "{\"object\":{\"sha\":\"" + "a".repeat(40) + "\"}}"
+                        request.url.encodedPath.contains("/compare/") ->
+                            "{\"files\":[{\"filename\":\"notes.txt\"," +
+                                "\"previous_filename\":\".env\"}]}"
+                        else ->
+                            "{\"number\":7,\"title\":\"t\",\"draft\":true," +
+                                "\"state\":\"open\"}"
                     }
                     Response.Builder()
                         .request(request)
@@ -1491,10 +1503,14 @@ class GitHubPass4TransportTest {
             val paths = mutableListOf<String>()
             val http = fakeHttp(
                 handler = { request ->
-                    if (request.url.encodedPath.contains("/compare/")) {
-                        200 to "{\"files\":[{\"status\":\"modified\"}]}"
-                    } else {
-                        200 to "{\"number\":7,\"title\":\"t\",\"draft\":true}"
+                    when {
+                        request.url.encodedPath.contains("/git/ref/heads/") ->
+                            200 to "{\"object\":{\"sha\":\"" +
+                                "a".repeat(40) + "\"}}"
+                        request.url.encodedPath.contains("/compare/") ->
+                            200 to "{\"files\":[{\"status\":\"modified\"}]}"
+                        else ->
+                            200 to "{\"number\":7,\"title\":\"t\",\"draft\":true}"
                     }
                 },
                 paths = paths,
@@ -1514,6 +1530,431 @@ class GitHubPass4TransportTest {
                 )
             }
             assertTrue(paths.none { it.startsWith("POST") })
+        }
+    }
+}
+
+/** Pass-5: H1/H2 fence families, M1/M3/M4/M5/M6/M7, L1/L2/L6. */
+class GitHubPass5Test {
+
+    private fun fakeHttp(
+        handler: (Request) -> Pair<Int, String>,
+        paths: MutableList<String> = mutableListOf(),
+    ): OkHttpClient = OkHttpClient.Builder()
+        .addInterceptor { chain ->
+            val request = chain.request()
+            paths += request.method + " " + request.url.encodedPath
+            val (code, body) = handler(request)
+            Response.Builder()
+                .request(request)
+                .protocol(Protocol.HTTP_1_1)
+                .code(code)
+                .message("fake")
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }
+        .build()
+
+    /** H1: placeholder laundering + assignment syntax. */
+    @Test
+    fun secretMaterialPass5ShapesAreDetected() {
+        for (shape in listOf(
+            "api_key=\"RealSecret123-xxx\"",
+            "password=\"hunter2-xxx\"",
+            "api_key=\"\${RealSecret123456}\"",
+            "api_key=\"{{RealSecret123456}}\"",
+            "api_key=\"process.RealSecret123456\"",
+            "api_key=\"env.RealSecret123456\"",
+            "password=\"<HUNTER2>\"",
+            "api_key=\"<REALSECRET123456>\"",
+            "api_key=\"test-12345678\"",
+            "api_key=\"your-12345678\"",
+            "val apiKey: String = \"RealSecret123456\"",
+            "const apiKey: string = \"RealSecret123456\"",
+            "let password: String = \"hunter2\"",
+            "api_key: str = \"RealSecret123456\"",
+            "api_key = `RealSecret123456`",
+            "password=Sunshine!2024",
+            "api_key=RealSecret123!",
+            "password=hunter2!",
+            "credentials=RealSecret123456",
+            "credential=RealSecret123456",
+            "pwd=hunter2real",
+            "pass=hunter2real",
+            "password_hash=RealSecret123456",
+            "config[\"api_key\"] = \"RealSecret123456\"",
+            "api_key = \"Real\" + \"Secret123456\"",
+            "password: |\n  hunter2real",
+            "Cookie: session=RealSecret123456",
+            "Authorization: Token RealSecret123456",
+            "-----begin private key-----\n" + "A".repeat(64) +
+                "\n-----end private key-----",
+            (1..4).joinToString("\n") { "B".repeat(70) },
+        )) {
+            assertTrue(
+                "expected secret material: $shape",
+                containsSecretMaterial(shape),
+            )
+            assertFalse(redactSecrets(shape).contains("RealSecret"))
+            assertFalse(redactSecrets(shape).contains("hunter2"))
+        }
+        for (shape in listOf(
+            "api_key = \"your-api-key-here\"",
+            "password = \"changeme123\"",
+            "api_key = \"\${API_KEY}\"",
+            "api_key = \"{{ api_key }}\"",
+            "api_key = process.env.API_KEY",
+            "const password = form.password;",
+            "token = response.token",
+            "monkey = \"banana12345\"",
+            "api_key = \"<your-api-key>\"",
+            "val apiKey: String = \"your-api-key-here\"",
+        )) {
+            assertFalse("expected clean: $shape", containsSecretMaterial(shape))
+        }
+        // Env-template laundering + list/bare/declare lines.
+        for (content in listOf(
+            "API_KEY=\${RealSecret123456}\n",
+            "API_KEY=<REALSECRET123456>\n",
+            "API_KEY=RealSecret123-xxx\n",
+            "- password: abc12\n",
+            "- api_key: RealSecret\n",
+            "\"RealSecret123456\",\n",
+            "declare -x PASSWORD=abc12\n",
+        )) {
+            assertTrue(
+                "expected real values: $content",
+                envTemplateHasRealValues(content),
+            )
+        }
+        for (content in listOf(
+            "API_KEY=your-api-key-here\n",
+            "API_KEY=\${API_KEY}\n",
+            "API_URL=https://api.real.com\n",
+            "[database]\nHOST=localhost\n",
+        )) {
+            assertFalse(
+                "expected placeholders: $content",
+                envTemplateHasRealValues(content),
+            )
+        }
+    }
+
+    /** H2: secret-path families + 4x wrapping. */
+    @Test
+    fun secretPathPass5BypassesAreRefused() {
+        for (path in listOf(
+            "server-key.txt", "ssh-key.txt", "gcp-key.json",
+            "host-key.txt", "decryption-key.json", "my-key.txt",
+            "authkey.json", "secretkey.json", "accesstoken.json",
+            "bearertoken.json", "passwordfile.json",
+            "ssh_host_rsa_key", "ssh_host_ed25519_key", "host_key",
+            "id_xmss", "id_ed448", "client.jwk", "vpn.ovpn",
+            "keystore.json", "age-identity.txt",
+            "secret-files/prod.json", ".secrets/prod.json",
+            "private-keys/prod.json", "credential-store/prod.json",
+            "auth-tokens/prod.json", "vault/prod.json",
+            "keystore/prod.json",
+            "server.pem.bak.bak.bak.bak",
+            "server.pem.txt.txt.txt.txt",
+            "google-services.json.txt.txt.txt.txt",
+            "cert.key.old.old.old.old",
+            "public.pub", "notpublic.pub", "mypublickey.pub",
+            "server-key.md",
+        )) {
+            assertTrue("expected secret path: $path", isSecretRepoPath(path))
+        }
+        for (path in listOf(
+            "src/App.tsx", "README.md", "docs/credentials-helper.md",
+            "credentials-helper.txt", "src/auth/Login.kt",
+            "id_rsa.pub", "public-key.pub", "src/tokenizer.py",
+            "monkey.txt",
+        )) {
+            assertFalse("expected allowed path: $path", isSecretRepoPath(path))
+        }
+    }
+
+    /** L1: executable-config residuals. */
+    @Test
+    fun executableConfigPass5PathsAreFlagged() {
+        for (path in listOf(
+            "init.gradle", "deps.gradle", "docker-compose.yml",
+            "compose.yaml", "Containerfile", "pom.xml", "build.sbt",
+            "mix.exs", "Podfile", "Fastfile", "Brewfile",
+            "webpack.config.js", "vite.config.ts", "conftest.py",
+            ".githooks/pre-commit", "mise.toml", "flake.nix",
+            "requirements.txt", "go.mod", "renovate.json",
+            "scripts/deploy.py", "Procfile", "Vagrantfile",
+            ".run/app.run.xml", "gradle/libs.versions.toml",
+            "rust-toolchain.toml", "tox.ini", "noxfile.py",
+            "Earthfile", "Tiltfile", "BUILD.bazel",
+        )) {
+            assertTrue(
+                "expected executable config: $path",
+                isExecutableConfigPath(path),
+            )
+        }
+        assertFalse(isExecutableConfigPath("src/main.py"))
+    }
+
+    /** M1/M3/L2 helpers: workflow excess, client id, login, scopes. */
+    @Test
+    fun pass5Helpers() {
+        // Legacy workflow grant warns; deliberate opt-in does not.
+        assertEquals(
+            listOf("workflow"),
+            gitHubLegacyExcessScopes(
+                listOf("repo", "read:user", "workflow"),
+                workflowOptIn = false,
+            ),
+        )
+        assertEquals(
+            emptyList<String>(),
+            gitHubLegacyExcessScopes(
+                listOf("repo", "read:user", "workflow"),
+                workflowOptIn = true,
+            ),
+        )
+        // Client-ID shapes; PATs and 40-hex secrets rejected.
+        for (good in listOf(
+            "0123456789abcdef0123",
+            "Iv1.0123456789abcdef",
+            "Ov23liAbCdEfGhIjKlMn",
+        )) {
+            assertTrue(isValidGitHubClientId(good))
+            assertEquals(
+                null,
+                clientIdValidationErrorBn(Connectors.GITHUB, good),
+            )
+        }
+        for (bad in listOf(
+            "ghp_" + "A".repeat(36),
+            "github_pat_" + "B".repeat(30),
+            "a".repeat(40),
+            "not-a-client-id",
+        )) {
+            assertFalse(isValidGitHubClientId(bad))
+            assertTrue(
+                clientIdValidationErrorBn(Connectors.GITHUB, bad) != null,
+            )
+        }
+        // Login + scope shapes.
+        assertTrue(isValidGitHubLogin("farid-6682"))
+        assertFalse(isValidGitHubLogin("evil\nlogin"))
+        assertFalse(isValidGitHubLogin("-leading"))
+        assertEquals(
+            listOf("repo", "read:user"),
+            sanitizeGitHubGrantedScopes(
+                listOf("repo", "read:user", "bad\nscope", "repo"),
+            ),
+        )
+        // M7: error-status token stripped, error kept.
+        val stripped = sanitizeGitHubOAuthResponse(
+            isSuccessful = false,
+            json = mapOf(
+                "error" to "bad_verification_code",
+                "access_token" to "fake-token-value",
+                "refresh_token" to "fake-refresh-value",
+            ),
+        )
+        assertEquals("bad_verification_code", stripped?.get("error"))
+        assertFalse(stripped!!.containsKey("access_token"))
+        assertFalse(stripped.containsKey("refresh_token"))
+        assertEquals(
+            null,
+            sanitizeGitHubOAuthResponse(false, mapOf("access_token" to "x")),
+        )
+        assertEquals(
+            "fake-token-value",
+            sanitizeGitHubOAuthResponse(
+                true,
+                mapOf("access_token" to "fake-token-value"),
+            )?.get("access_token"),
+        )
+    }
+
+    /** M6: issue paging cap exhaustion does not skip a raw page. */
+    @Test
+    fun issuePagingCapCursor() = runBlocking {
+        val http = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val request = chain.request()
+                val page = request.url.queryParameter("page")?.toInt() ?: 1
+                // Every raw page is a PR: nothing collected.
+                val body = "[{\"number\":$page,\"title\":\"pr\"," +
+                    "\"state\":\"open\",\"pull_request\":{}}]"
+                Response.Builder()
+                    .request(request)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200).message("ok")
+                    .header(
+                        "Link",
+                        "<https://api.github.com/x?page=99>; rel=\"next\"",
+                    )
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val result = GitHubWork(tokenProvider = { "tok" }, http = http)
+            .listIssuesPage("o", "r", page = 1, perPage = 2)
+        assertTrue(result.items.isEmpty())
+        assertTrue(result.hasNext)
+        // 5 raw pages fetched (1..5); next is 6, not 7.
+        assertEquals(6, result.nextPage)
+    }
+
+    /** M5: truncated tree / gitlink push modes fail closed. */
+    @Test
+    fun pushTruncatedTreeModeFence() = runBlocking {
+        fun handler(truncated: Boolean, mode: String, type: String) =
+            { request: Request ->
+                val path = request.url.encodedPath
+                when {
+                    path == "/repos/o/r" ->
+                        200 to "{\"full_name\":\"o/r\",\"name\":\"r\"," +
+                            "\"private\":true,\"default_branch\":\"main\"," +
+                            "\"owner\":{\"login\":\"o\"}}"
+                    path.contains("/git/ref/heads/") ->
+                        200 to "{\"object\":{\"sha\":\"" +
+                            "a".repeat(40) + "\"}}"
+                    path.contains("/git/commits/") ->
+                        200 to "{\"tree\":{\"sha\":\"" +
+                            "b".repeat(40) + "\"}}"
+                    path.contains("/git/trees/") ->
+                        200 to "{\"truncated\":$truncated,\"tree\":[{" +
+                            "\"path\":\"src/link.txt\",\"mode\":\"" +
+                            mode + "\",\"type\":\"" + type + "\"}]}"
+                    else -> 500 to "{\"message\":\"must not be called\"}"
+                }
+            }
+        // Truncated tree, path not in the partial listing,
+        // unconfirmed: refused before any blob.
+        val paths = mutableListOf<String>()
+        try {
+            GitHubClient(
+                tokenProvider = { "tok" },
+                http = fakeHttp(handler(true, "100644", "blob"), paths),
+            ).pushFiles(
+                owner = "o", repo = "r", branch = "work",
+                files = listOf(GitHubFilePush("src/new.txt", "x")),
+                message = "change",
+            )
+            fail("expected unknown-mode refusal")
+        } catch (expected: IllegalArgumentException) {
+            assertTrue(
+                expected.message!!.contains("confirm_executable_config"),
+            )
+        }
+        assertTrue(paths.none { it.contains("/git/blobs") })
+        // Gitlink (submodule) entry: refused even when confirmed.
+        try {
+            GitHubClient(
+                tokenProvider = { "tok" },
+                http = fakeHttp(handler(false, "160000", "commit")),
+            ).pushFiles(
+                owner = "o", repo = "r", branch = "work",
+                files = listOf(GitHubFilePush("src/link.txt", "x")),
+                message = "change",
+                confirmExecutableConfig = true,
+            )
+            fail("expected gitlink refusal")
+        } catch (expected: IllegalArgumentException) {
+            // expected
+        }
+    }
+
+    /** M4: PR head moving between compare and POST refuses. */
+    @Test
+    fun draftPrHeadMoveRefused() = runBlocking {
+        for (useWork in listOf(true, false)) {
+            val paths = mutableListOf<String>()
+            var headReads = 0
+            val http = fakeHttp(
+                handler = { request ->
+                    val path = request.url.encodedPath
+                    when {
+                        path.contains("/git/ref/heads/work") -> {
+                            headReads++
+                            val sha = if (headReads <= 1) {
+                                "a".repeat(40)
+                            } else {
+                                "c".repeat(40)
+                            }
+                            200 to "{\"object\":{\"sha\":\"$sha\"}}"
+                        }
+                        path.contains("/git/ref/heads/") ->
+                            200 to "{\"object\":{\"sha\":\"" +
+                                "b".repeat(40) + "\"}}"
+                        path.contains("/compare/") ->
+                            200 to "{\"files\":[{\"filename\":" +
+                                "\"src/App.tsx\"}]}"
+                        else ->
+                            200 to "{\"number\":7,\"title\":\"t\"," +
+                                "\"draft\":true,\"state\":\"open\"}"
+                    }
+                },
+                paths = paths,
+            )
+            try {
+                if (useWork) {
+                    GitHubWork(tokenProvider = { "tok" }, http = http)
+                        .createDraftPullRequest("o", "r", "t", "work", "main")
+                } else {
+                    GitHubClient(tokenProvider = { "tok" }, http = http)
+                        .createDraftPullRequest("o", "r", "t", "work", "main")
+                }
+                fail("expected head-move refusal (useWork=$useWork)")
+            } catch (expected: GitHubException) {
+                assertEquals(409, expected.statusCode)
+            }
+            assertTrue(paths.none { it.startsWith("POST") })
+            // Compare was SHA...SHA, not branch names.
+            assertTrue(
+                paths.any {
+                    it.contains("/compare/" + "b".repeat(40))
+                },
+            )
+        }
+    }
+
+    /** M2: credential pin refuses before the wire; snapshot wins. */
+    @Test
+    fun credentialPinEnforced() = runBlocking {
+        val paths = mutableListOf<String>()
+        val http = fakeHttp(
+            handler = {
+                200 to "{\"login\":\"octo\",\"id\":1}"
+            },
+            paths = paths,
+        )
+        // Stale pin: no request leaves.
+        try {
+            withContext(GitHubCredentialPin("tok") { false }) {
+                GitHubClient(tokenProvider = { "other" }, http = http).me()
+            }
+            fail("expected pin refusal")
+        } catch (expected: GitHubException) {
+            assertEquals(401, expected.statusCode)
+        }
+        assertTrue(paths.isEmpty())
+        // Current pin: request runs (under the snapshot token).
+        val user = withContext(GitHubCredentialPin("tok") { true }) {
+            GitHubWork(tokenProvider = { "other" }, http = http)
+                .listReposPage()
+            GitHubClient(tokenProvider = { "other" }, http = http).me()
+        }
+        assertEquals("octo", user.login)
+        // Invalid login shape is never trusted (L2).
+        val badHttp = fakeHttp(
+            handler = {
+                200 to "{\"login\":\"evil\\\\nlogin\",\"id\":1}"
+            },
+        )
+        try {
+            GitHubClient(tokenProvider = { "tok" }, http = badHttp).me()
+            fail("expected invalid-login refusal")
+        } catch (expected: GitHubException) {
+            assertFalse(expected.message!!.contains("evil"))
         }
     }
 }

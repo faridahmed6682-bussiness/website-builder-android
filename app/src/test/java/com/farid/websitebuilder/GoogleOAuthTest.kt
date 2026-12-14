@@ -21,16 +21,27 @@ import com.farid.websitebuilder.connectors.whatsAppShareUrl
 import com.farid.websitebuilder.connectors.connectorOAuthResultToastBn
 import com.farid.websitebuilder.connectors.extractGmailPlainText
 import com.farid.websitebuilder.connectors.isValidGmailMessageId
-import com.farid.websitebuilder.connectors.onIoDispatcher
 import com.farid.websitebuilder.connectors.redactGoogleSecrets
 import com.farid.websitebuilder.connectors.refreshWriteAllowed
+import com.farid.websitebuilder.connectors.withCallCancellation
+import com.farid.websitebuilder.connectors.clientIdChangeAffectedIds
+import com.farid.websitebuilder.connectors.decodePendingVictimIdentities
+import com.farid.websitebuilder.connectors.encodePendingVictimIdentities
+import com.farid.websitebuilder.connectors.generationStillCurrent
+import com.farid.websitebuilder.connectors.pendingVictimIdentityMatches
+import com.farid.websitebuilder.connectors.readBodyCapped
+import com.farid.websitebuilder.connectors.refreshScopeNarrowed
+import com.farid.websitebuilder.connectors.shouldRestorePreviousRefreshToken
+import com.farid.websitebuilder.connectors.GoogleResponseTooLargeException
 import com.farid.websitebuilder.connectors.stripHtmlToText
+import java.io.ByteArrayInputStream
 import java.util.Base64
-import java.util.concurrent.Executors
-import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.delay
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -472,28 +483,192 @@ class GooglePass4Test {
         assertFalse(isValidGmailMessageId("a b"))
     }
 
+}
+
+class GooglePass5Test {
+
     @Test
-    fun `io dispatcher work resumes caller on its own dispatcher`() {
-        // Pass-4 H1 regression core: suspending work routed through
-        // IO must hand control back on the caller's dispatcher
-        // (Main in the UI), not on a network/IO thread.
-        val caller = Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "fake-main")
-        }.asCoroutineDispatcher()
-        try {
-            runBlocking {
-                withContext(caller) {
-                    assertEquals("fake-main", Thread.currentThread().name)
-                    val inside = onIoDispatcher {
-                        delay(10)
-                        Thread.currentThread().name
+    fun `cancellation fires call cancel while body read blocks`() {
+        // Pass-5 M1: the pass-4 invokeOnCompletion registration
+        // (onCancelling=false) never fired on cancel() — this test
+        // fails against that shape and passes with the watcher.
+        val callCancelled = AtomicBoolean(false)
+        val started = CountDownLatch(1)
+        runBlocking {
+            val job = async(Dispatchers.IO) {
+                withCallCancellation(cancelCall = { callCancelled.set(true) }) {
+                    started.countDown()
+                    // Blocking socket/body read stand-in: ignores
+                    // coroutine cancellation like OkHttp execute(),
+                    // unblocks only when the call itself is cancelled
+                    // (or after 10 s, which would fail the assert).
+                    var waitedMs = 0
+                    while (!callCancelled.get() && waitedMs < 10_000) {
+                        Thread.sleep(10)
+                        waitedMs += 10
                     }
-                    assertFalse(inside.startsWith("fake-main"))
-                    assertEquals("fake-main", Thread.currentThread().name)
                 }
             }
-        } finally {
-            caller.close()
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            job.cancel()
+            // Must fire at cancel time, not after the 10 s block.
+            val deadline = System.currentTimeMillis() + 2_000
+            while (!callCancelled.get() &&
+                System.currentTimeMillis() < deadline
+            ) {
+                Thread.sleep(10)
+            }
+            assertTrue(callCancelled.get())
+            job.join()
         }
+    }
+
+    @Test
+    fun `normal completion does not cancel the call`() {
+        // Pass-5 M1 watcher: its finally-cancel must not be
+        // mistaken for parent cancellation.
+        val callCancelled = AtomicBoolean(false)
+        runBlocking {
+            val result = withCallCancellation(
+                cancelCall = { callCancelled.set(true) },
+            ) { "done" }
+            assertEquals("done", result)
+        }
+        assertFalse(callCancelled.get())
+    }
+
+    @Test
+    fun `pending victim identity must match exactly`() {
+        // Pass-5 M2: fresh reconnect (different connectedAt) and
+        // legacy markers (no identity) never match.
+        assertTrue(pendingVictimIdentityMatches(100L, 100L, connected = true))
+        assertFalse(pendingVictimIdentityMatches(100L, 200L, connected = true))
+        assertFalse(pendingVictimIdentityMatches(100L, 100L, connected = false))
+        assertFalse(pendingVictimIdentityMatches(null, 100L, connected = true))
+        assertFalse(pendingVictimIdentityMatches(0L, 0L, connected = true))
+        val encoded = encodePendingVictimIdentities(
+            mapOf("gmail" to 100L, "google_drive" to 200L, "bad" to 0L),
+        )
+        assertEquals(
+            mapOf("gmail" to 100L, "google_drive" to 200L),
+            decodePendingVictimIdentities(encoded),
+        )
+        assertTrue(decodePendingVictimIdentities(null).isEmpty())
+        assertTrue(decodePendingVictimIdentities("junk,=5,x=abc").isEmpty())
+    }
+
+    @Test
+    fun `generation guard refuses stale verify and callback`() {
+        // Pass-5 M3/M4 pure core.
+        assertTrue(generationStillCurrent(3L, 3L))
+        assertFalse(generationStillCurrent(3L, 4L))
+        assertTrue(generationStillCurrent(null, 4L))
+    }
+
+    @Test
+    fun `client id affected set recomputes from current connections`() {
+        // Pass-5 M4: a connection completing while the confirmation
+        // dialog was open appears in the recomputed set.
+        val googleIds = listOf("gmail", "google_calendar", "google_drive")
+        assertEquals(
+            listOf("gmail"),
+            clientIdChangeAffectedIds(true, "gmail", googleIds, setOf("gmail")),
+        )
+        assertEquals(
+            listOf("gmail", "google_drive"),
+            clientIdChangeAffectedIds(
+                true, "gmail", googleIds, setOf("gmail", "google_drive"),
+            ),
+        )
+        assertEquals(
+            listOf("github"),
+            clientIdChangeAffectedIds(false, "github", googleIds, setOf("github")),
+        )
+        assertTrue(
+            clientIdChangeAffectedIds(false, "github", googleIds, setOf("gmail"))
+                .isEmpty(),
+        )
+    }
+
+    @Test
+    fun `response body cap refuses oversized bodies`() {
+        // Pass-5 L3.
+        assertEquals(
+            "hello",
+            readBodyCapped(ByteArrayInputStream("hello".toByteArray()), 5),
+        )
+        var threw = false
+        try {
+            readBodyCapped(ByteArrayInputStream(ByteArray(100)), 10)
+        } catch (e: GoogleResponseTooLargeException) {
+            threw = true
+        }
+        assertTrue(threw)
+    }
+
+    @Test
+    fun `gmail walk is depth and part bounded`() {
+        // Pass-5 L3: deeply nested sender-controlled parts must
+        // not stack-overflow; the shallow body still wins.
+        fun b64(text: String): String = Base64.getUrlEncoder()
+            .withoutPadding().encodeToString(text.toByteArray())
+        var nested: Map<String, Any?> = mapOf(
+            "mimeType" to "text/plain",
+            "body" to mapOf("data" to b64("too deep")),
+        )
+        repeat(500) {
+            nested = mapOf(
+                "mimeType" to "multipart/mixed",
+                "parts" to listOf(nested),
+            )
+        }
+        assertEquals("", extractGmailPlainText(nested))
+        val shallow = mapOf(
+            "mimeType" to "multipart/mixed",
+            "parts" to listOf(
+                mapOf(
+                    "mimeType" to "text/plain",
+                    "body" to mapOf("data" to b64("real body")),
+                ),
+                nested,
+            ),
+        )
+        assertEquals("real body", extractGmailPlainText(shallow))
+    }
+
+    @Test
+    fun `refresh scope narrowing needs an explicit narrowed scope`() {
+        // Pass-5 L4: absent scope is Google omitting it, not
+        // narrowing; an explicit subset is.
+        val requested = Connectors.GMAIL.scopes
+        assertFalse(refreshScopeNarrowed(requested, null))
+        assertFalse(refreshScopeNarrowed(requested, ""))
+        assertFalse(
+            refreshScopeNarrowed(
+                requested,
+                "https://www.googleapis.com/auth/gmail.readonly",
+            ),
+        )
+        assertTrue(refreshScopeNarrowed(requested, "openid email"))
+    }
+
+    @Test
+    fun `previous refresh token restored only for same account`() {
+        // Pass-5 L1.
+        assertTrue(
+            shouldRestorePreviousRefreshToken(null, "a@example.com", "a@example.com"),
+        )
+        assertFalse(
+            shouldRestorePreviousRefreshToken(null, "a@example.com", "b@example.com"),
+        )
+        // Drive: no identity label proves nothing.
+        assertFalse(shouldRestorePreviousRefreshToken(null, null, null))
+        assertFalse(shouldRestorePreviousRefreshToken(null, "a@example.com", null))
+        // A newly issued refresh token always wins.
+        assertFalse(
+            shouldRestorePreviousRefreshToken(
+                "new-token", "a@example.com", "a@example.com",
+            ),
+        )
     }
 }

@@ -2,8 +2,11 @@ name: Android APK Release
 on:
   push:
     branches: [main]
-  # PRs get tests + release build + signing verification only:
-  # never decoded pinned keystore, never published (see below).
+  # PRs get tests + lint + release build + signing verification
+  # only: never decoded pinned keystore, never published.
+  # No paths filter (L4, deliberate): a docs-only PR skipping the
+  # workflow would leave a required status check pending forever
+  # if branch protection ever requires it; cost is accepted.
   pull_request:
   workflow_dispatch:
 # Read-only by default: PR/test/build code never runs with a write
@@ -12,40 +15,38 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: android-release-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: false
+  # One group per ref across event types (L4): a manual dispatch
+  # from main serialises with pushes to main instead of racing
+  # them to publish. PR runs (refs/pull/<n>/merge) may cancel
+  # their own superseded runs; main runs never cancel, so publish
+  # order stays serial.
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 defaults:
   run:
     shell: bash
 jobs:
-  build:
+  # Config job: decides signing mode + version and checks pinned
+  # configuration. It checks out NOTHING and runs no repo code, so
+  # counting the signing secrets here exposes them to no test or
+  # build code (M2). Downstream jobs take mode/version from its
+  # outputs; publish cross-checks the bundle mode against them.
+  config:
     runs-on: ubuntu-24.04
-    # M3: both unit-test variants + lint + R8 release in one job;
-    # 30 min risked a timeout kill (possibly mid-publish).
-    timeout-minutes: 60
+    timeout-minutes: 5
     permissions:
       contents: read
+    outputs:
+      signing_mode: ${{ steps.determine.outputs.signing_mode }}
+      version_code: ${{ steps.determine.outputs.version_code }}
+      version_name: ${{ steps.determine.outputs.version_name }}
+      release_tag: ${{ steps.determine.outputs.release_tag }}
+      release_title: ${{ steps.determine.outputs.release_title }}
     steps:
-      # Actions are pinned by major tag for now; SHA pinning is
-      # deferred (needs per-action SHA lookup/rotation process).
-      # persist-credentials: false so the write token is not left in
-      # .git/config for test/build code to read; publish uses
-      # GH_TOKEN from the environment instead.
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.11.1'
-
       # Decide the signing mode by counting secrets (names only in
-      # messages, never values) WITHOUT decoding anything yet: the
-      # keystore is decoded later, immediately before the release
-      # build, so unit-test code never runs with it on disk.
+      # messages, never values) WITHOUT decoding anything: the
+      # keystore is decoded only in the build job, on a fresh
+      # runner where no test/lint code has run.
       #   0 of 4 secrets: ephemeral signing, published only as a
       #     clearly-labelled prerelease (see Publish step).
       #   1-3 of 4: FAIL. A partial set means someone intended
@@ -53,10 +54,11 @@ jobs:
       #     would break updates/Google sign-in unnoticed.
       #   4 of 4: pinned. A complete but invalid set (bad
       #     base64, wrong password, unknown alias) also fails,
-      #     at decode time below.
+      #     at decode time in the build job.
       # Pull requests are always ephemeral: PR code must never run
       # alongside the production keystore, and PRs never publish.
       - name: Determine signing mode and version
+        id: determine
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -77,36 +79,41 @@ jobs:
           # versionCode includes run_attempt so a re-run never ships
           # different bytes under an identical versionCode; the tag
           # and versionName stay v1.0.<run_number>.
-          echo "ANDROID_VERSION_CODE=$((GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))" >> "$GITHUB_ENV"
-          echo "ANDROID_VERSION_NAME=1.0.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
-          echo "RELEASE_TAG=v1.0.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
-          echo "RELEASE_TITLE=Website Builder v1.0.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+          version_code=$((GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))
+          version_name="1.0.$GITHUB_RUN_NUMBER"
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            echo "ANDROID_SIGNING_MODE=ephemeral" >> "$GITHUB_ENV"
+            mode=ephemeral
             echo "::notice title=Pull request::Ephemeral signing; this run builds and verifies only, nothing is published."
-            exit 0
+          else
+            present=0; missing=""
+            for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+              if [ -n "${!name}" ]; then present=$((present + 1)); else missing="$missing $name"; fi
+            done
+            if [ "$present" -eq 0 ]; then
+              mode=ephemeral
+              echo "::warning title=Ephemeral signing::No pinned signing secrets set. Ephemeral debug signing, certificate changes every run; this publishes as a prerelease only."
+              { echo "## Signing (ephemeral)"; echo "No pinned secrets; debug key, certificate changes every run. Prerelease only."; } >> "$GITHUB_STEP_SUMMARY"
+            elif [ "$present" -ne 4 ]; then
+              echo "::error title=Pinned signing::Partial signing secrets ($present of 4 set; missing:$missing). Refusing to publish: finish adding all 4 secrets, or remove them all for an ephemeral prerelease."
+              exit 1
+            else
+              mode=pinned
+            fi
           fi
-          present=0; missing=""
-          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
-            if [ -n "${!name}" ]; then present=$((present + 1)); else missing="$missing $name"; fi
-          done
-          if [ "$present" -eq 0 ]; then
-            echo "::warning title=Ephemeral signing::No pinned signing secrets set. Ephemeral debug signing, certificate changes every run; this publishes as a prerelease only."
-            echo "ANDROID_SIGNING_MODE=ephemeral" >> "$GITHUB_ENV"
-            { echo "## Signing (ephemeral)"; echo "No pinned secrets; debug key, certificate changes every run. Prerelease only."; } >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if [ "$present" -ne 4 ]; then
-            echo "::error title=Pinned signing::Partial signing secrets ($present of 4 set; missing:$missing). Refusing to publish: finish adding all 4 secrets, or remove them all for an ephemeral prerelease."
-            exit 1
-          fi
-          echo "ANDROID_SIGNING_MODE=pinned" >> "$GITHUB_ENV"
+          {
+            echo "signing_mode=$mode"
+            echo "version_code=$version_code"
+            echo "version_name=$version_name"
+            echo "release_tag=v1.0.$GITHUB_RUN_NUMBER"
+            echo "release_title=Website Builder v1.0.$GITHUB_RUN_NUMBER"
+          } >> "$GITHUB_OUTPUT"
+          echo "ANDROID_SIGNING_MODE=$mode" >> "$GITHUB_ENV"
 
       # A pinned (production) release must not silently ship with
-      # Firebase inert or Google sign-in unable to return: both are
-      # hard failures in pinned mode, warnings in ephemeral mode.
-      # The certificate pin variable is enforced later, after decode
-      # prints the keystore SHA-256 the owner copies into it.
+      # Google sign-in unable to return: hard failure in pinned
+      # mode, warning in ephemeral mode. (Firebase config file
+      # presence is checked in the build job, which has the
+      # checkout; this job checks out nothing.)
       - name: Check pinned-release configuration
         env:
           GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
@@ -125,10 +132,9 @@ jobs:
             fi
           fi
           if [ "${ANDROID_SIGNING_MODE:-}" = "pinned" ]; then
-            if [ ! -f app/google-services.json ]; then
-              echo "::error title=Firebase::app/google-services.json is missing; refusing to publish a pinned release with Firebase inert."
-              exit 1
-            fi
+            # app/google-services.json presence is checked in the
+            # build job (this config job checks out nothing); the
+            # pinned Gradle build also hard-fails without it.
             if [ -z "${GOOGLE_OAUTH_CLIENT_ID:-}" ]; then
               echo "::error title=Google OAuth::vars.GOOGLE_OAUTH_CLIENT_ID is not set; it is mandatory for a pinned release. Set it in repo Settings -> Secrets and variables -> Actions -> Variables (name: GOOGLE_OAUTH_CLIENT_ID, value: the Android OAuth client ID ending .apps.googleusercontent.com), then re-run. Refusing to publish a pinned release whose Google connector sign-in cannot return to the app. This is a configuration gate, not a code failure."
               exit 1
@@ -146,25 +152,96 @@ jobs:
             echo "::warning title=Google OAuth::vars.GOOGLE_OAUTH_CLIENT_ID is empty; the APK builds with a placeholder redirect scheme, so Google connector sign-in cannot return to the app in this build. Set the repo variable (Settings -> Secrets and variables -> Actions -> Variables) to fix."
           fi
 
-      - name: Unit tests (debug and release variants)
+
+  # Test job (M2/M3): unit tests execute repo/dependency code, so
+  # they run on their own runners with NO signing secrets in env
+  # and no keystore anywhere; nothing they persist can reach the
+  # build job's fresh runner. Debug/release variants run in
+  # parallel instead of serially in one 60-minute job.
+  test:
+    needs: config
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [Debug, Release]
+    env:
+      ANDROID_SIGNING_MODE: ${{ needs.config.outputs.signing_mode }}
+      ANDROID_VERSION_CODE: ${{ needs.config.outputs.version_code }}
+      ANDROID_VERSION_NAME: ${{ needs.config.outputs.version_name }}
+    steps:
+      # Actions are pinned by major tag for now; SHA pinning is
+      # deferred (needs per-action SHA lookup/rotation process).
+      # persist-credentials: false so no token is left in
+      # .git/config for test code to read.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Unit tests (${{ matrix.variant }} variant)
         env:
           GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
+          VARIANT: ${{ matrix.variant }}
         run: |
           set +e
           # Escape %/CR so log lines cannot forge workflow commands.
           esc() { printf '%s' "$1" | sed 's/%/%25/g; s/\r/%0D/g'; }
-          gradle :app:testDebugUnitTest :app:testReleaseUnitTest --stacktrace > /tmp/gradle.log 2>&1
+          gradle ":app:test${VARIANT}UnitTest" --stacktrace > /tmp/gradle-test.log 2>&1
           code=$?
-          tail -100 /tmp/gradle.log
-          grep -E '^e: |error:|FAILED|What went wrong|AAPT|attribute|not found' /tmp/gradle.log | head -80 | while IFS= read -r line; do echo "::error::$(esc "$line")"; done
-          for f in app/build/test-results/testDebugUnitTest/*.xml app/build/test-results/testReleaseUnitTest/*.xml; do [ -f "$f" ] && grep -o '<failure message="[^"]*"' "$f" | head -20 | while IFS= read -r line; do echo "::error::$(esc "$line")"; done; done
+          tail -100 /tmp/gradle-test.log
+          grep -E '^e: |error:|FAILED|What went wrong|AAPT|attribute|not found' /tmp/gradle-test.log | head -80 | while IFS= read -r line; do echo "::error::$(esc "$line")"; done
+          for f in app/build/test-results/test${VARIANT}UnitTest/*.xml; do [ -f "$f" ] && grep -o '<failure message="[^"]*"' "$f" | head -20 | while IFS= read -r line; do echo "::error::$(esc "$line")"; done; done
           exit $code
+      - name: Upload test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-test-${{ matrix.variant }}
+          overwrite: true
+          path: |
+            /tmp/gradle-test.log
+            app/build/test-results/test${{ matrix.variant }}UnitTest/*.xml
+          if-no-files-found: ignore
 
-      # M3/M6: lint the release variant (FGS-type / exported /
-      # permission checks debug tests cannot see). Non-blocking for
-      # this first rollout: findings surface as annotations + the
-      # archived lint report; make it blocking once it is clean.
-      # Runs before the keystore is decoded, like the unit tests.
+  # Lint job (M3): lintRelease (FGS-type / exported / permission
+  # checks unit tests cannot see) in parallel with tests, on its
+  # own secret-free runner (M2). Non-blocking ONLY until the flip
+  # condition in the lint step/summary is met: first green main
+  # run with lintRelease exit 0, or all findings triaged/fixed --
+  # then remove continue-on-error so lint blocks publish. The
+  # build job needs this job, so lint always completes (and its
+  # report is archived) before anything publishes; setup/checkout
+  # failures here still block, only lint findings do not (yet).
+  lint:
+    needs: config
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      ANDROID_SIGNING_MODE: ${{ needs.config.outputs.signing_mode }}
+      ANDROID_VERSION_CODE: ${{ needs.config.outputs.version_code }}
+      ANDROID_VERSION_NAME: ${{ needs.config.outputs.version_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
       - name: Lint release variant (non-blocking)
         continue-on-error: true
         env:
@@ -176,15 +253,83 @@ jobs:
           code=$?
           tail -60 /tmp/gradle-lint.log
           if [ "$code" -ne 0 ]; then
-            echo "::warning title=Lint::lintRelease reported problems (exit $code). Non-blocking for now; see the lint report in the release-mapping-and-manifest artifact. Fix findings, then remove continue-on-error from this step."
+            echo "::warning title=Lint::lintRelease reported problems (exit $code). Non-blocking for now; see the lint-report artifact. FLIP CONDITION (tracked here): after the first green main run whose lintRelease exits 0, or once every finding is triaged/fixed, remove continue-on-error from this step so lint blocks publish; do not leave it non-blocking past that point."
             grep -E 'Error:|Warning:' /tmp/gradle-lint.log | head -40 | while IFS= read -r line; do echo "::warning::$(esc "$line")"; done
-            { echo "## Lint (non-blocking)"; echo "lintRelease exit $code; report archived with mapping/manifest artifact."; } >> "$GITHUB_STEP_SUMMARY"
+            { echo "## Lint (non-blocking)"; echo "lintRelease exit $code; report in lint-report artifact. Flip condition: first green main run with lintRelease exit 0 (or all findings triaged) -> remove continue-on-error from the lint step."; } >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "::notice title=Lint::lintRelease clean."
+            echo "::notice title=Lint::lintRelease clean. Flip condition candidate met: if this is a green main run, remove continue-on-error from the lint step in the next change so lint blocks publish."
+            { echo "## Lint (non-blocking, clean)"; echo "lintRelease exit 0. Flip condition candidate met on a green main run: remove continue-on-error from the lint step so lint blocks publish."; } >> "$GITHUB_STEP_SUMMARY"
           fi
           exit $code
 
-      # Decoded only now, after unit tests, immediately before the
+      - name: Upload lint report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lint-report
+          overwrite: true
+          path: |
+            /tmp/gradle-lint.log
+            app/build/reports/lint-results-release.*
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # Build job: assemble + verify + bundle ONLY, on a fresh runner
+  # where no test/lint code has executed (M2). Residual, accepted
+  # explicitly: assembleRelease itself runs Gradle build scripts
+  # and dependency code in the same job that decodes the keystore
+  # and holds the signing passwords in the build step env --
+  # unavoidable while Gradle signs. Mitigations: PRs are always
+  # ephemeral (pinned secrets only ever decode on main), read-only
+  # token with persist-credentials: false, keystore in
+  # $RUNNER_TEMP mode 600 decoded after a clean-tree check and
+  # removed before bundle upload, passwords step-scoped. The
+  # long-term fix is building an unsigned APK here and signing
+  # with apksigner in a no-checkout job like publish; deferred
+  # because it changes the signing scheme surface (zipalign,
+  # v1/v2/v3, ephemeral key generation) and needs its own
+  # verification round, ideally once CI is green again.
+  # testOptions.unitTests.returnDefaultValues is deliberately NOT
+  # set (M3 decision): a unit test touching Android stubs should
+  # fail visibly, not silently no-op against default values.
+  build:
+    needs: [config, test, lint]
+    runs-on: ubuntu-24.04
+    # Assemble + verify only now (tests/lint are parallel jobs);
+    # 45 min still leaves generous headroom over a cold R8 build.
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      ANDROID_SIGNING_MODE: ${{ needs.config.outputs.signing_mode }}
+      ANDROID_VERSION_CODE: ${{ needs.config.outputs.version_code }}
+      ANDROID_VERSION_NAME: ${{ needs.config.outputs.version_name }}
+      RELEASE_TAG: ${{ needs.config.outputs.release_tag }}
+      RELEASE_TITLE: ${{ needs.config.outputs.release_title }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      # Nothing but checkout/setup has run in this job; a dirty
+      # tracked tree here means something modified sources before
+      # the keystore lands -- fail instead of signing it (M2).
+      - name: Verify clean workspace before keystore decode
+        run: |
+          set -euo pipefail
+          if ! git diff --quiet || ! git diff --cached --quiet; then
+            echo "::error title=Signing::Tracked files are modified before keystore decode; refusing to sign a modified tree."
+            git status --porcelain
+            exit 1
+          fi
+      # Decoded only in this build job, on a fresh runner where
+      # no test/lint code has run (M2), immediately before the
       # release build that needs it. Exports the keystore
       # certificate fingerprints so the verify step can ALWAYS
       # require the APK certificate to equal the decoded keystore
@@ -201,6 +346,10 @@ jobs:
           if [ "${ANDROID_SIGNING_MODE:-}" != "pinned" ]; then
             echo "Ephemeral signing; no keystore to decode."
             exit 0
+          fi
+          if [ ! -f app/google-services.json ]; then
+            echo "::error title=Firebase::app/google-services.json is missing; refusing to publish a pinned release with Firebase inert."
+            exit 1
           fi
           umask 077
           mkdir -p "$RUNNER_TEMP/signing"
@@ -228,9 +377,9 @@ jobs:
           { echo "## Signing (pinned, $store_type)"; echo "SHA-1: $sha1"; echo "SHA-256: $sha256"; } >> "$GITHUB_STEP_SUMMARY"
 
       # Release only: a debug APK is never published (debuggable,
-      # debug-signed). Unit tests above still run on both variants.
-      # ANDROID_VERSION_CODE/NAME come from $GITHUB_ENV (Determine
-      # step). ANDROID_REQUIRE_PINNED_SIGNING is exported in-shell
+      # debug-signed). Unit tests run in the separate test job.
+      # ANDROID_VERSION_CODE/NAME come from the config job
+      # outputs (job env above). ANDROID_REQUIRE_PINNED_SIGNING is exported in-shell
       # below for this Gradle invocation only; when true,
       # app/build.gradle.kts fails instead of falling back to
       # ephemeral signing or placeholder Firebase/OAuth config.
@@ -521,7 +670,9 @@ jobs:
             dist/APK_SIZES.txt
             dist/publish-meta.txt
           if-no-files-found: error
-          retention-days: 7
+          # 30d, matching mapping: a publish-only re-run after
+          # 7 days must not die on an expired bundle (L2).
+          retention-days: 30
 
       # M1: overwrite on re-run attempts (see bundle above).
       - name: Upload build logs on failure
@@ -531,19 +682,15 @@ jobs:
           name: build-logs
           overwrite: true
           path: |
-            /tmp/gradle.log
             /tmp/gradle-build.log
-            /tmp/gradle-lint.log
-            app/build/test-results/testDebugUnitTest/*.xml
-            app/build/test-results/testReleaseUnitTest/*.xml
-            app/build/reports/lint-results-release.*
           if-no-files-found: ignore
 
       # Private artifact only (never a release asset): R8 mapping
       # for deobfuscating release crash traces, the merged +
       # packaged manifest so library-contributed
-      # components/permissions can be inspected, and the lint
-      # report. Runs after keystore removal above.
+      # components/permissions can be inspected. (Lint report
+      # is uploaded by the lint job.) Runs after keystore
+      # removal above.
       - name: Upload mapping and merged manifest
         if: always()
         uses: actions/upload-artifact@v4
@@ -556,7 +703,6 @@ jobs:
             app/build/intermediates/merged_manifests/release/**/AndroidManifest.xml
             app/build/packaged-manifest.txt
             app/build/packaged-permissions.txt
-            app/build/reports/lint-results-release.*
           if-no-files-found: ignore
           retention-days: 30
 
@@ -564,12 +710,16 @@ jobs:
         if: always()
         run: rm -rf "$RUNNER_TEMP/signing"
 
+
   # Publish job: the ONLY job with contents: write. It checks out
-  # nothing and executes no repo code; it downloads the verified
-  # bundle from the build job and talks to the GitHub API. PRs
-  # never reach it, and manual dispatch publishes only from main.
+  # nothing and executes no repo code; it downloads the bundle
+  # from the build job, RE-VERIFIES it (M1: sha256sum -c +
+  # apksigner signer == bundle meta, pinned == cert pin variable,
+  # mode == config job output) before any gh call, then talks to
+  # the GitHub API. PRs never reach it, and manual dispatch
+  # publishes only from main.
   publish:
-    needs: build
+    needs: [config, build]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -580,6 +730,13 @@ jobs:
         with:
           name: release-bundle
           path: dist
+      # apksigner (M1 re-verification below) needs a JDK; pin the
+      # same one the build job uses instead of trusting the
+      # runner image default.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
 
       # Existing-release guard: a tag that already exists is only
       # ever re-used for a re-run of the SAME commit in the SAME
@@ -598,6 +755,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          EXPECTED_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
+          EXPECTED_SIGNING_MODE: ${{ needs.config.outputs.signing_mode }}
         run: |
           set -euo pipefail
           # Identity is re-derived here, not trusted from the
@@ -618,6 +777,74 @@ jobs:
           for asset in dist/website-builder-release.apk dist/SHA256SUMS.txt dist/APK_SIZES.txt; do
             [ -s "$asset" ] || { echo "::error title=Publish::Publish bundle is missing $asset; refusing to publish."; exit 1; }
           done
+          # M1: bind the bundle's claims to the APK itself before
+          # any gh call. The meta file is only a claim: mode must
+          # equal the config job's decision for this run, the APK
+          # must match SHA256SUMS.txt, its single apksigner signer
+          # must equal the meta fingerprints, and a pinned claim
+          # must equal vars.ANDROID_SIGNING_CERT_SHA256.
+          if [ "$ANDROID_SIGNING_MODE" != "${EXPECTED_SIGNING_MODE:-}" ]; then
+            echo "::error title=Publish::Publish bundle mode does not match the config job signing mode for this run; refusing to publish."
+            exit 1
+          fi
+          if [ "$(grep -c . dist/SHA256SUMS.txt || true)" != "1" ] || ! grep -Eq '^[0-9a-f]{64}  website-builder-release\.apk$' dist/SHA256SUMS.txt; then
+            echo "::error title=Publish::SHA256SUMS.txt is not exactly one checksum line for website-builder-release.apk; refusing to publish."
+            exit 1
+          fi
+          if ! (cd dist && sha256sum -c SHA256SUMS.txt); then
+            echo "::error title=Publish::APK checksum does not match SHA256SUMS.txt; refusing to publish."
+            exit 1
+          fi
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$sdk" ] || [ ! -d "$sdk" ]; then
+            echo "::error title=Publish::Android SDK directory not found; cannot re-verify the APK signer. Refusing to publish."
+            exit 1
+          fi
+          pick_tool() {
+            if [ -x "$sdk/build-tools/34.0.0/$1" ]; then
+              printf '%s' "$sdk/build-tools/34.0.0/$1"
+            else
+              ls "$sdk"/build-tools/*/"$1" 2>/dev/null | sort -V | tail -n1
+            fi
+          }
+          apksigner=$(pick_tool apksigner || true)
+          if [ -z "$apksigner" ] || [ ! -x "$apksigner" ]; then
+            echo "::error title=Publish::apksigner not found under $sdk/build-tools; cannot re-verify the APK signer. Refusing to publish."
+            exit 1
+          fi
+          if ! "$apksigner" verify --verbose --print-certs dist/website-builder-release.apk > /tmp/publish-apksigner.txt 2>&1; then
+            cat /tmp/publish-apksigner.txt
+            echo "::error title=Publish::apksigner verify failed in the publish job. Refusing to publish."
+            exit 1
+          fi
+          signers=$(grep -c 'certificate SHA-256 digest:' /tmp/publish-apksigner.txt || true)
+          if [ "$signers" != "1" ]; then
+            echo "::error title=Publish::Expected exactly one APK signer, found $signers. Refusing to publish."
+            exit 1
+          fi
+          digest() { sed -n "s/.*certificate $1 digest:[[:space:]]*//p" /tmp/publish-apksigner.txt | head -n1 | tr 'a-f' 'A-F' | sed 's/../&:/g; s/:$//'; }
+          apk_sha1=$(digest 'SHA-1')
+          apk_sha256=$(digest 'SHA-256')
+          printf '%s' "$apk_sha1" | grep -Eq '^([0-9A-F]{2}:){19}[0-9A-F]{2}$' || { echo "::error title=Publish::Could not read a valid APK certificate SHA-1 in the publish job. Refusing to publish."; exit 1; }
+          printf '%s' "$apk_sha256" | grep -Eq '^([0-9A-F]{2}:){31}[0-9A-F]{2}$' || { echo "::error title=Publish::Could not read a valid APK certificate SHA-256 in the publish job. Refusing to publish."; exit 1; }
+          normalize() { printf '%s' "$1" | sed 's/[^0-9A-Fa-f]//g' | tr 'a-f' 'A-F'; }
+          if [ "$(normalize "$apk_sha256")" != "$(normalize "$RELEASE_CERT_SHA256")" ] || [ "$(normalize "$apk_sha1")" != "$(normalize "$RELEASE_CERT_SHA1")" ]; then
+            echo "::error title=Publish::APK signer does not match the publish bundle certificate fingerprints. Refusing to publish."
+            exit 1
+          fi
+          if [ "$ANDROID_SIGNING_MODE" = "pinned" ]; then
+            if [ -z "${EXPECTED_CERT_SHA256:-}" ]; then
+              echo "::error title=Publish::Pinned bundle but vars.ANDROID_SIGNING_CERT_SHA256 is not set; refusing to publish a pinned release the publish job cannot check against the pin."
+              exit 1
+            fi
+            if [ "$(normalize "$apk_sha256")" != "$(normalize "$EXPECTED_CERT_SHA256")" ]; then
+              echo "::error title=Publish::APK certificate SHA-256 does not match vars.ANDROID_SIGNING_CERT_SHA256. Refusing to publish."
+              exit 1
+            fi
+          elif [ -n "${EXPECTED_CERT_SHA256:-}" ]; then
+            echo "::warning title=Publish::Ephemeral bundle but vars.ANDROID_SIGNING_CERT_SHA256 is set; pin not enforced for this prerelease."
+          fi
+          echo "::notice title=Publish::Bundle re-verified in publish job: checksum, single signer, mode and certificate pin all match."
           if [ "$ANDROID_SIGNING_MODE" = "pinned" ]; then
             prerelease=false
             {
@@ -652,18 +879,23 @@ jobs:
           # release Latest. Assets for its own tag are still
           # replaced (same commit/mode guard below); only the
           # Latest flag is withheld. API failure fails closed.
-          higher=""
-          if ! higher=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq ".[] | select(.draft == false and .prerelease == false) | (.tag_name | split(\".\")) as \$p | select((\$p | length) == 3 and \$p[0] == \"v1\" and \$p[1] == \"0\" and (\$p[2] | test(\"^[0-9]+$\")) and ((\$p[2] | tonumber) > $GITHUB_RUN_NUMBER)) | .tag_name" 2>/tmp/gh-higher.err); then
-            cat /tmp/gh-higher.err
-            echo "::error title=Publish::Could not list existing releases for the downgrade check. Refusing to publish."
-            exit 1
-          fi
-          # Keep only the first (annotation stays one line); a
-          # non-empty result means a higher release exists.
-          higher=$(printf '%s\n' "$higher" | head -n 1)
-          if [ -n "$higher" ]; then
-            echo "::warning title=Publish::A newer published release already exists ($higher); this is a re-run of an older run, so $RELEASE_TAG will NOT be marked Latest."
-            latest_args=()
+          # L2: only a non-prerelease publish can set --latest,
+          # so only then can this check block; ephemeral
+          # publishes skip the API call entirely.
+          if [ "$prerelease" = "false" ]; then
+            higher=""
+            if ! higher=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq ".[] | select(.draft == false and .prerelease == false) | (.tag_name | split(\".\")) as \$p | select((\$p | length) == 3 and \$p[0] == \"v1\" and \$p[1] == \"0\" and (\$p[2] | test(\"^[0-9]+$\")) and ((\$p[2] | tonumber) > $GITHUB_RUN_NUMBER)) | .tag_name" 2>/tmp/gh-higher.err); then
+              cat /tmp/gh-higher.err
+              echo "::error title=Publish::Could not list existing releases for the downgrade check. Refusing to publish."
+              exit 1
+            fi
+            # Keep only the first (annotation stays one line); a
+            # non-empty result means a higher release exists.
+            higher=$(printf '%s\n' "$higher" | head -n 1)
+            if [ -n "$higher" ]; then
+              echo "::warning title=Publish::A newer published release already exists ($higher); this is a re-run of an older run, so $RELEASE_TAG will NOT be marked Latest."
+              latest_args=()
+            fi
           fi
           # H2: probe releases INCLUDING drafts. The by-tag
           # endpoint and the tag ref both miss an unpublished
@@ -678,10 +910,16 @@ jobs:
             echo "::error title=Publish::Could not check for an existing $RELEASE_TAG release (drafts included). Refusing to publish."
             exit 1
           fi
-          if [ -n "$existing" ] && [ "$(printf '%s\n' "$existing" | wc -l)" -gt 1 ]; then
-            echo "::error title=Publish::Multiple releases (likely duplicate drafts) already carry tag $RELEASE_TAG. Refusing to guess; delete the duplicates in the GitHub UI, then re-run."
-            exit 1
-          fi
+          # L2: one duplicate-draft check, used by the first probe
+          # AND the create-collision re-probe below (which used to
+          # resume from the first line only, by ambiguous tag).
+          check_no_duplicate_releases() {
+            if [ -n "$existing" ] && [ "$(printf '%s\n' "$existing" | wc -l)" -gt 1 ]; then
+              echo "::error title=Publish::Multiple releases (likely duplicate drafts) already carry tag $RELEASE_TAG. Refusing to guess; delete the duplicates in the GitHub UI, then re-run."
+              exit 1
+            fi
+          }
+          check_no_duplicate_releases
           resume_existing() {
             # $1 = TSV target/prerelease/draft from find_existing.
             IFS=$'\t' read -r existing_target existing_prerelease existing_draft <<< "$1"
@@ -744,6 +982,7 @@ jobs:
                 echo "::error title=Publish::Release create failed and no resumable draft $RELEASE_TAG exists. See the create output above."
                 exit 1
               fi
+              check_no_duplicate_releases
               resume_existing "$existing"
             else
               gh release edit "$RELEASE_TAG" --draft=false "${latest_args[@]}"

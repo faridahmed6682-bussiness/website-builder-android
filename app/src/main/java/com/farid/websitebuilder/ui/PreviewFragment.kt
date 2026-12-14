@@ -83,10 +83,19 @@ class PreviewFragment : Fragment() {
     // Token for the delayed renderer-death reset (pass-4 L3): a page
     // must survive a while after finishing before the chain resets.
     private var pageFinishToken = 0
-    // Hosts whose service workers / Cache Storage were already
-    // cleared while internet is off (pass-4 M2); turning internet
+    // Hosts whose service workers / Cache Storage were CONFIRMED
+    // cleared while internet is off (pass-5 M2: only a host-
+    // authored clear document reporting zero registrations/caches
+    // marks a host; never a page-writable flag). Turning internet
     // back ON removes the host so the next OFF clears again.
     private val swClearedHosts = mutableSetOf<String>()
+    // Host with a clear document currently loading/polling.
+    private var swClearInFlightHost: String? = null
+    // Hosts whose clear failed/timed out this load cycle: load the
+    // page anyway (honest sites must not brick) but do not loop
+    // clear->load->clear; the next refresh/manual reload/toggle
+    // retries (pass-5 M2).
+    private val swClearSuppressedHosts = mutableSetOf<String>()
     // Root path the in-memory internetAllowed belongs to, so the
     // shared projects/current fallback keeps its session toggle
     // without persisting it for the next site (pass-4 L4).
@@ -131,6 +140,8 @@ class PreviewFragment : Fragment() {
             // Manual reload is the way out of the renderer-crash
             // give-up state, so it resets the death counter.
             rendererDeaths = 0
+            // Manual reload also retries a failed SW clear.
+            previewHost()?.let { swClearSuppressedHosts.remove(it) }
             loadPreview()
         }
 
@@ -160,6 +171,7 @@ class PreviewFragment : Fragment() {
 
     override fun onDestroyView() {
         switchGeneration++
+        swClearInFlightHost = null
         webView?.let { web ->
             (web.parent as? ViewGroup)?.removeView(web)
             web.stopLoading()
@@ -188,6 +200,19 @@ class PreviewFragment : Fragment() {
         projectDir = resolveProjectDir(effectiveProjectArg())
         indexFile = projectDir?.let { findIndex(it) }
         loadInternetPreference()
+        // Pass-5 L1: in renderer give-up, agent rewrites must not
+        // re-crash the renderer once per refresh; only the manual
+        // reload button (or a chat switch, which resets the
+        // counter) loads again.
+        if (rendererDeaths >= 2) {
+            emptyView?.text =
+                "প্রিভিউ বারবার বন্ধ হয়ে যাচ্ছে — সাইটটি খুব ভারী " +
+                    "হতে পারে। উপরের রিলোড বোতামে আবার চেষ্টা করুন।"
+            showEmpty(true)
+            return
+        }
+        // A rewrite is a new OFF load: retry a failed SW clear.
+        previewHost()?.let { swClearSuppressedHosts.remove(it) }
         loadPreview()
     }
 
@@ -208,15 +233,49 @@ class PreviewFragment : Fragment() {
             isSharedCurrentRoot(root) ->
                 internetAllowed && internetRootPath == rootPath
             else -> {
-                val stored = ctx.getSharedPreferences(
+                val prefs = ctx.getSharedPreferences(
                     PREFS_PREVIEW, Context.MODE_PRIVATE,
-                ).all[internetPrefKey(root)]
+                )
+                pruneInternetPrefs(prefs)
+                val stored = prefs.all[internetPrefKey(root)]
                 // Boolean = legacy format; Long = opt-in timestamp.
                 stored == true || stored is Long
             }
         }
         internetRootPath = rootPath
         updateInternetLabel()
+    }
+
+    /**
+     * Pass-5 L2: opt-in entries are keyed by path hash, so a
+     * deleted project's entry cannot be matched to its folder;
+     * age them out instead. Legacy `false`/foreign values are
+     * dropped, legacy `true` is converted to a timestamp so it
+     * ages out too, and entries older than the retention window
+     * (or implausibly future-dated) are removed — re-opting-in is
+     * one tap on the label.
+     */
+    private fun pruneInternetPrefs(
+        prefs: android.content.SharedPreferences,
+    ) {
+        val now = System.currentTimeMillis()
+        val editor = prefs.edit()
+        var changed = false
+        for ((key, value) in prefs.all) {
+            if (!key.startsWith("internet_")) continue
+            when (PreviewFilePolicy.internetPrefAction(value, now)) {
+                PreviewFilePolicy.InternetPrefAction.KEEP -> Unit
+                PreviewFilePolicy.InternetPrefAction.REMOVE -> {
+                    editor.remove(key)
+                    changed = true
+                }
+                PreviewFilePolicy.InternetPrefAction.CONVERT_TO_TIMESTAMP -> {
+                    editor.putLong(key, now)
+                    changed = true
+                }
+            }
+        }
+        if (changed) editor.apply()
     }
 
     private fun persistInternetPreference() {
@@ -497,14 +556,17 @@ class PreviewFragment : Fragment() {
                 view?.postDelayed({
                     if (token == pageFinishToken) rendererDeaths = 0
                 }, RENDERER_SURVIVE_MS)
-                // Pass-4 M2: a service worker registered while
-                // internet was ON (or by an older build) can answer
-                // this navigation from Cache Storage with no offline
-                // CSP. Once per host per OFF period, unregister SWs +
-                // clear caches on the loaded origin, then reload so
-                // the served page carries the CSP.
-                if (!internetAllowed && host !in swClearedHosts) {
-                    swClearedHosts.add(host)
+                // Pass-5 M2 backstop: loadPreview() normally runs
+                // the host-verified SW clear BEFORE the project page
+                // loads. If a page still finished uncleared (e.g.
+                // in-page navigation), clear now — but never mark
+                // the host cleared before confirmation, and never
+                // loop after a failure this cycle.
+                if (!internetAllowed && host !in swClearedHosts &&
+                    host !in swClearSuppressedHosts &&
+                    swClearInFlightHost == null &&
+                    url?.contains(SW_CLEAR_PATH) != true
+                ) {
                     clearServiceWorkersThenReload(view, host)
                 }
             }
@@ -520,6 +582,12 @@ class PreviewFragment : Fragment() {
                 // 4GB phone (pass-3 M3): give up to the empty state
                 // and wait for the manual reload button.
                 val old = view ?: webView
+                // Pass-5 L1: a death invalidates the pending
+                // survival reset — otherwise the 10s timer zeroes
+                // the counter after give-up and the next rewrite
+                // reloads the crash page with a fresh budget.
+                pageFinishToken++
+                swClearInFlightHost = null
                 rendererDeaths++
                 val giveUp = rendererDeaths >= 2
                 if (old != null) recreateWebView(old, reload = !giveUp)
@@ -570,6 +638,30 @@ class PreviewFragment : Fragment() {
             web.loadUrl("about:blank")
             return
         }
+        // Pass-5 M2: while internet is OFF, a service worker
+        // registered during an ON period (or by an older build)
+        // could serve this navigation from Cache Storage with no
+        // offline CSP. Run the host-verified clear BEFORE the
+        // project page loads; completion re-enters loadPreview().
+        val host = previewHost()
+        if (!internetAllowed && host != null &&
+            host !in swClearedHosts && host !in swClearSuppressedHosts
+        ) {
+            if (swClearInFlightHost == host) {
+                // Clear already running; its completion loads.
+                showEmpty(false)
+                return
+            }
+            if (swClearInFlightHost != null) {
+                // Stale clear for another host (chat switch): its
+                // poll aborts on host mismatch; do not let it block
+                // this host's clear.
+                swClearInFlightHost = null
+            }
+            showEmpty(false)
+            clearServiceWorkersThenReload(web, host)
+            return
+        }
         showEmpty(false)
         web.settings.apply {
             userAgentString = if (desktopMode) DESKTOP_USER_AGENT else defaultUserAgent
@@ -596,48 +688,77 @@ class PreviewFragment : Fragment() {
     }
 
     /**
-     * Unregister service workers and delete Cache Storage for the
-     * current preview origin, then reload (pass-4 M2). Runs in the
-     * loaded page (the only place with origin access); polls a flag
-     * because evaluateJavascript does not await promises. Bounded:
-     * after ~2s it reloads anyway — the offline CSP now also blocks
-     * new SW registration (worker-src 'none').
+     * Host-verified service-worker clear (pass-5 M2).
+     *
+     * The old flow ran the clear script inside the project page
+     * and trusted `window.__wbSwResult` — a page-writable global a
+     * site that registered a SW while internet was ON could forge
+     * ("none" getter), keeping its CSP-less cached page (and
+     * WebSocket egress) alive with internet OFF. It also marked
+     * the host cleared before clearing even started.
+     *
+     * Now the clear runs in a HOST-AUTHORED document loaded with
+     * [WebView.loadDataWithBaseURL] on the project origin: no
+     * project JS ever runs in it, so its result cannot be forged
+     * by the page, and a registered SW cannot intercept a data
+     * load. The script unregisters every registration, deletes
+     * every cache, then RE-QUERIES both and only reports
+     * "cleared"/"none" when zero remain. The host is marked
+     * cleared only on that confirmation; failure/timeout/abort
+     * leaves it unmarked and suppresses retries until the next
+     * refresh/manual reload/toggle, so an honest site is never
+     * bricked and the clear never loops.
      */
     private fun clearServiceWorkersThenReload(web: WebView?, host: String) {
         val view = web ?: webView ?: return
-        view.evaluateJavascript(
-            "(function(){window.__wbSwResult='pending';" +
-                "var found=0;var jobs=[];" +
-                "if('serviceWorker' in navigator){" +
-                "jobs.push(navigator.serviceWorker.getRegistrations()" +
-                ".then(function(rs){found+=rs.length;" +
-                "return Promise.all(rs.map(" +
-                "function(r){return r.unregister();}));}));}" +
-                "if(window.caches){jobs.push(caches.keys().then(" +
-                "function(ks){found+=ks.length;" +
-                "return Promise.all(ks.map(" +
-                "function(k){return caches.delete(k);}));}));}" +
-                "Promise.all(jobs).catch(function(){}).then(" +
-                "function(){window.__wbSwResult=" +
-                "found>0?'cleared':'none';});})()",
-            null,
-        )
-        fun poll(attempt: Int) {
+        if (swClearInFlightHost == host) return
+        swClearInFlightHost = host
+        fun finish(confirmed: Boolean) {
+            if (swClearInFlightHost == host) swClearInFlightHost = null
             if (webView !== view || internetAllowed ||
                 previewHost() != host
             ) {
+                // Aborted by switch/toggle/destroy: not marked, not
+                // suppressed — the next OFF load retries.
+                return
+            }
+            if (confirmed) {
+                swClearedHosts.add(host)
+                swClearSuppressedHosts.remove(host)
+            } else {
+                swClearSuppressedHosts.add(host)
+            }
+            loadPreview()
+        }
+        view.stopLoading()
+        view.loadDataWithBaseURL(
+            "https://" + host + SW_CLEAR_PATH,
+            PreviewFilePolicy.SW_CLEAR_HTML,
+            "text/html",
+            "utf-8",
+            "https://" + host + SW_CLEAR_PATH,
+        )
+        fun poll(attempt: Int) {
+            if (webView !== view || internetAllowed ||
+                previewHost() != host || swClearInFlightHost != host
+            ) {
+                if (swClearInFlightHost == host) {
+                    swClearInFlightHost = null
+                }
                 return
             }
             view.evaluateJavascript(
                 "window.__wbSwResult||'pending'",
             ) { result ->
-                if (webView !== view || internetAllowed) return@evaluateJavascript
+                if (webView !== view || swClearInFlightHost != host) {
+                    return@evaluateJavascript
+                }
                 when {
-                    // Nothing was registered/cached: the page
-                    // already carries the offline CSP, no reload.
-                    result == "\"none\"" -> Unit
-                    result == "\"cleared\"" || attempt >= 10 ->
-                        loadPreview()
+                    PreviewFilePolicy.swClearConfirmed(result) ->
+                        finish(confirmed = true)
+                    result == "\"failed\"" -> finish(confirmed = false)
+                    attempt >= SW_CLEAR_MAX_POLLS ->
+                        finish(confirmed = false)
                     else -> view.postDelayed({ poll(attempt + 1) }, 200L)
                 }
             }
@@ -803,15 +924,23 @@ class PreviewFragment : Fragment() {
                 (12 * density).toInt(), (4 * density).toInt(),
                 (12 * density).toInt(), (4 * density).toInt(),
             )
+            // Pass-5 L2: security-relevant toggle gets a 48dp
+            // touch target, not ~24dp of 11sp text.
+            minHeight = (48 * density).toInt()
+            gravity = android.view.Gravity.CENTER_VERTICAL
             isClickable = true
             isFocusable = true
             setOnClickListener {
                 internetAllowed = !internetAllowed
-                if (internetAllowed) {
-                    // A SW may register while ON; the next OFF must
-                    // clear it again (pass-4 M2).
-                    previewHost()?.let { swClearedHosts.remove(it) }
+                // Either direction is a fresh OFF/ON cycle for the
+                // SW clear: ON may register a SW (next OFF must
+                // clear again, pass-4 M2); OFF retries a failed
+                // clear instead of staying suppressed (pass-5 M2).
+                previewHost()?.let {
+                    swClearedHosts.remove(it)
+                    swClearSuppressedHosts.remove(it)
                 }
+                if (internetAllowed) swClearInFlightHost = null
                 persistInternetPreference()
                 rendererDeaths = 0 // manual reload
                 updateInternetLabel()
@@ -923,6 +1052,8 @@ class PreviewFragment : Fragment() {
         private const val PREFS_PREVIEW = "preview_prefs"
         private const val DESKTOP_WIDTH_CSS_PX = 1280f
         private const val RENDERER_SURVIVE_MS = 10_000L
+        private const val SW_CLEAR_PATH = "/__wb_sw_clear"
+        private const val SW_CLEAR_MAX_POLLS = 25 // ~5s
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -971,6 +1102,13 @@ internal object PreviewFilePolicy {
     private val SECRET_BASE_NAMES = setOf(
         "secret", "secrets", "token", "tokens", "credentials",
     )
+    // Pass-5 L3: secret/token/credentials only protect data-shaped
+    // files; secret.html / token.js are ordinary site assets a
+    // generated site may legitimately ship and fetch.
+    private val SECRET_DATA_EXTENSIONS = setOf(
+        "", "json", "yaml", "yml", "toml", "ini", "properties",
+        "txt", "env", "xml", "csv",
+    )
 
     /**
      * Per-project host with NO shared parent domain (pass-3 M2): the
@@ -1013,12 +1151,92 @@ internal object PreviewFilePolicy {
         val name = segments.last().lowercase()
         if (name in KEY_FILENAMES) return true
         if (name.endsWith(".env") || ".env." in name) return true
-        if (name.startsWith("service-account")) return true
-        if (name.substringBefore('.') in SECRET_BASE_NAMES) return true
-        if ("private" in name && "key" in name) return true
         val ext = name.substringAfterLast('.', "")
+        if (name.startsWith("service-account") &&
+            ext in SECRET_DATA_EXTENSIONS
+        ) {
+            return true
+        }
+        if (name.substringBefore('.') in SECRET_BASE_NAMES &&
+            ext in SECRET_DATA_EXTENSIONS
+        ) {
+            return true
+        }
+        if ("private" in name && "key" in name &&
+            ext in SECRET_DATA_EXTENSIONS + KEY_EXTENSIONS
+        ) {
+            return true
+        }
         return ext in KEY_EXTENSIONS
     }
+
+    /**
+     * Host-authored SW-clear document (pass-5 M2). Loaded via
+     * loadDataWithBaseURL on the project origin, so no project JS
+     * runs in it and its result cannot be forged by the page.
+     * Reports "none"/"cleared" only after re-querying and finding
+     * zero registrations and zero caches; anything else is
+     * "failed". No external resources, no project content.
+     */
+    const val SW_CLEAR_HTML: String =
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head>" +
+            "<body><script>" +
+            "window.__wbSwResult='pending';" +
+            "(async function(){" +
+            "try{" +
+            "var found=0;" +
+            "if('serviceWorker' in navigator){" +
+            "var rs=await navigator.serviceWorker.getRegistrations();" +
+            "found+=rs.length;" +
+            "await Promise.all(rs.map(function(r){return r.unregister();}));" +
+            "}" +
+            "if(window.caches){" +
+            "var ks=await caches.keys();" +
+            "found+=ks.length;" +
+            "await Promise.all(ks.map(function(k){return caches.delete(k);}));" +
+            "}" +
+            "var leftRegs=('serviceWorker' in navigator)" +
+            "?(await navigator.serviceWorker.getRegistrations()).length:0;" +
+            "var leftCaches=window.caches?(await caches.keys()).length:0;" +
+            "window.__wbSwResult=(leftRegs===0&&leftCaches===0)" +
+            "?(found>0?'cleared':'none'):'failed';" +
+            "}catch(e){window.__wbSwResult='failed';}" +
+            "})();" +
+            "</script></body></html>"
+
+    /**
+     * True only for a confirmed clear result from [SW_CLEAR_HTML]
+     * (evaluateJavascript returns JSON-quoted strings). "pending",
+     * "failed", null and anything unexpected are NOT confirmation
+     * (pass-5 M2). Pure; unit-tested.
+     */
+    fun swClearConfirmed(evaluateResult: String?): Boolean =
+        evaluateResult == "\"none\"" || evaluateResult == "\"cleared\""
+
+    enum class InternetPrefAction { KEEP, REMOVE, CONVERT_TO_TIMESTAMP }
+
+    /** Retention for a per-project internet opt-in (pass-5 L2). */
+    const val INTERNET_PREF_RETENTION_MS: Long =
+        180L * 24L * 60L * 60L * 1000L
+
+    /**
+     * What to do with one stored internet opt-in entry (pass-5
+     * L2): fresh timestamps keep; legacy `true` converts to a
+     * timestamp so it ages out; legacy `false`, foreign types,
+     * expired and implausibly future-dated entries are removed.
+     * Pure; unit-tested.
+     */
+    fun internetPrefAction(value: Any?, nowMs: Long): InternetPrefAction =
+        when (value) {
+            is Long ->
+                if (value in (nowMs - INTERNET_PREF_RETENTION_MS)..nowMs) {
+                    InternetPrefAction.KEEP
+                } else {
+                    InternetPrefAction.REMOVE
+                }
+            true -> InternetPrefAction.CONVERT_TO_TIMESTAMP
+            else -> InternetPrefAction.REMOVE
+        }
 
     /**
      * Encoded URL path -> safe relative path inside the project, or

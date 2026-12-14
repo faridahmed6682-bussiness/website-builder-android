@@ -146,7 +146,10 @@ fun parseSse(text: String): List<SseEvent> {
  * buffering without bound; a final unterminated line at EOF
  * (Gemini-native shape) is still returned if it fits the cap.
  */
-private class CappedLineReader(private val source: BufferedSource) {
+private class CappedLineReader(
+    private val source: BufferedSource,
+    private val onActivity: () -> Unit = {},
+) {
     private var pendingLf = false
 
     /** Next line without terminator, or null at clean EOF. */
@@ -172,16 +175,27 @@ private class CappedLineReader(private val source: BufferedSource) {
                 // EOF: a final unterminated line, or clean end.
                 return if (line.size == 0L) null else line.readUtf8()
             }
+            // Pass-5 L6: bytes arriving mid-line are activity, or a
+            // lane dripping one very long line is idle-killed.
+            onActivity()
             val buffered = source.buffer.size
+            // Scan at most cap+1 bytes (pass-5 L6): a huge buffered
+            // line is refused without scanning it all, and indexOf
+            // walks okio segments instead of per-byte indexing.
+            val scanLimit = minOf(
+                buffered,
+                MAX_SSE_LINE_BYTES + 1L - line.size,
+            ).coerceAtLeast(0L)
+            val lf = source.buffer.indexOf('\n'.code.toByte())
+            val cr = source.buffer.indexOf('\r'.code.toByte())
+            val termAt = listOf(lf, cr).filter { it >= 0 }.minOrNull()
             var i = 0L
             var terminator: Byte? = null
-            while (i < buffered) {
-                val b = source.buffer[i]
-                if (b == '\n'.code.toByte() || b == '\r'.code.toByte()) {
-                    terminator = b
-                    break
-                }
-                i++
+            if (termAt != null && termAt < scanLimit) {
+                i = termAt
+                terminator = source.buffer[i]
+            } else {
+                i = scanLimit
             }
             if (line.size + i > MAX_SSE_LINE_BYTES) {
                 throw IOException(
@@ -238,7 +252,7 @@ fun readSseEvents(
         }
     }
 
-    val reader = CappedLineReader(source)
+    val reader = CappedLineReader(source, onActivity)
     while (!isCancelled()) {
         val line = reader.readLine() ?: break // EOF: Gemini-native terminator
         // Any wire line (incl. keepalive comments) is stream

@@ -95,6 +95,11 @@ class AvatarView @JvmOverloads constructor(
     /** Bitmap set directly via [setCustomBitmap]; store refreshes
      *  owed by dropped loads must not overwrite that preview. */
     private var explicitBitmap = false
+    // Pass-5 L9: identity (path + updated-at) of a custom avatar
+    // whose decode already failed; detach/reattach must not retry
+    // the same corrupt file forever. A re-import changes the
+    // updated-at stamp and clears the way.
+    private var failedDecodeKey: String? = null
 
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -123,10 +128,30 @@ class AvatarView @JvmOverloads constructor(
      */
     fun refresh(name: String? = null) {
         explicitBitmap = false
-        if (!name.isNullOrBlank()) avatarName = name
+        // Pass-5 L9: a bare refresh() re-reads the stored name, so
+        // rename-to-default does not keep drawing the old initial.
+        avatarName = name?.takeIf { it.isNotBlank() }
+            ?: AvatarStore.assistantDisplayName(context)
         if (!AvatarStore.hasCustomAvatar(context)) {
             pendingRefresh = false
+            failedDecodeKey = null
             loadGeneration++
+            customBitmap = null
+            invalidate()
+            return
+        }
+        val decodeKey = avatarFailureKey(
+            AvatarStore.avatarPath(context),
+            AvatarStore.lastUpdatedAtMs(context),
+        )
+        if (decodeKey != null && decodeKey == failedDecodeKey &&
+            AvatarStore.peekCachedBitmap(context) == null
+        ) {
+            // Same corrupt file as last time: keep the default
+            // avatar instead of decoding (and failing) on every
+            // attach. Explicit refresh after a re-import has a
+            // new updated-at stamp, so it is not blocked.
+            pendingRefresh = false
             customBitmap = null
             invalidate()
             return
@@ -156,6 +181,11 @@ class AvatarView @JvmOverloads constructor(
             // it forced a redundant decode on reattach. A bitmap
             // that no longer matches the cache is stale (avatar
             // changed mid-load) and is not shown.
+            if (bitmap == null && AvatarStore.hasCustomAvatar(context)) {
+                failedDecodeKey = decodeKey
+            } else if (bitmap != null) {
+                failedDecodeKey = null
+            }
             val matchesStore = bitmap != null &&
                 bitmap === AvatarStore.peekCachedBitmap(context)
             if (matchesStore ||
@@ -181,6 +211,7 @@ class AvatarView @JvmOverloads constructor(
     /** Show [bitmap] directly (preview), or null for the generated default. */
     fun setCustomBitmap(bitmap: Bitmap?) {
         explicitBitmap = true
+        failedDecodeKey = null
         pendingRefresh = false
         loadGeneration++
         customBitmap = bitmap
@@ -443,3 +474,11 @@ class AvatarPickerController(
     /** Bengali dialog: preview + pick / reset-to-default / close. */
     fun showDialog() = AvatarUi.showDialog(activity, ::launchPicker, onChanged)
 }
+
+/**
+ * Identity of one stored-avatar version for decode-failure memory
+ * (pass-5 L9): path + last-updated stamp. Null when no file is
+ * stored. Pure; unit-tested.
+ */
+internal fun avatarFailureKey(path: String?, updatedAtMs: Long): String? =
+    path?.takeIf { it.isNotBlank() }?.let { it + "@" + updatedAtMs }

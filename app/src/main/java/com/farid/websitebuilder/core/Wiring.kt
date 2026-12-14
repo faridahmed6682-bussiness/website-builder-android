@@ -13,6 +13,7 @@ import com.farid.websitebuilder.agents.SliceContext
 import com.farid.websitebuilder.agents.SliceMerger
 import com.farid.websitebuilder.agents.SliceFailureException
 import com.farid.websitebuilder.agents.SliceOutcome
+import com.farid.websitebuilder.agents.SliceResult
 import com.farid.websitebuilder.agents.SliceRunner
 import com.farid.websitebuilder.agents.SliceSpec
 import com.farid.websitebuilder.agents.SliceState
@@ -21,6 +22,7 @@ import com.farid.websitebuilder.agents.StopReason
 import com.farid.websitebuilder.agents.SubagentEngine
 import com.farid.websitebuilder.agents.DelegateResult
 import com.farid.websitebuilder.agents.TransientSliceException
+import com.farid.websitebuilder.agents.accountUsageRound
 import com.farid.websitebuilder.agents.validateDelegateRequest
 import com.farid.websitebuilder.agents.canonicalisePath
 import com.farid.websitebuilder.browser.BrowserController
@@ -54,6 +56,7 @@ import com.farid.websitebuilder.net.KeyEntry
 import com.farid.websitebuilder.net.KeySource
 import com.farid.websitebuilder.net.NoProviderAvailableException
 import com.farid.websitebuilder.net.OpenAiCompatClient
+import com.farid.websitebuilder.net.PartialStreamException
 import com.farid.websitebuilder.net.Router
 import com.farid.websitebuilder.net.TaskClass
 import java.io.File
@@ -244,7 +247,14 @@ object Wiring {
      */
     internal class KeyLookupCache(
         private val nowMs: () -> Long = System::currentTimeMillis,
+        // Shared cache only: schedule a delayed prune so secret
+        // snapshots are evicted at TTL even while idle (audit M6),
+        // instead of waiting for the next cache access.
+        private val scheduleEviction: Boolean = false,
     ) {
+        private val evictionScope by lazy {
+            CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        }
         internal data class Identity(val id: String, val provider: KeyProvider)
 
         private val identities = ConcurrentHashMap<String, Identity>()
@@ -255,13 +265,33 @@ object Wiring {
             ConcurrentHashMap<KeyProvider, Pair<List<KeyEntry>, Long>>()
         private val hasKeysCache =
             ConcurrentHashMap<KeyProvider, Pair<Boolean, Long>>()
+        // Boolean has-usable answer per provider (audit M6): engine
+        // construction must not materialise secret snapshots just to
+        // learn whether any own key is usable.
+        private val usableCache =
+            ConcurrentHashMap<KeyProvider, Pair<Boolean, Long>>()
 
         fun identity(hash: String): Identity? = identities[hash]
 
         fun rememberIdentity(hash: String, identity: Identity) {
-            if (identities.size >= MAX_IDENTITIES) identities.clear()
+            trimBounded(identities)
             identities[hash] = identity
             negatives.remove(hash)
+        }
+
+        /**
+         * Bounded eviction (audit L8): at the cap drop an eighth of
+         * the entries instead of clear()ing everything, which forced
+         * a full by-value rescan per key on the next calls.
+         */
+        private fun trimBounded(map: ConcurrentHashMap<String, *>) {
+            if (map.size < MAX_IDENTITIES) return
+            var toDrop = MAX_IDENTITIES / 8
+            val iterator = map.keys.iterator()
+            while (toDrop > 0 && iterator.hasNext()) {
+                map.remove(iterator.next())
+                toDrop--
+            }
         }
 
         fun forgetIdentity(hash: String) {
@@ -274,12 +304,13 @@ object Wiring {
          * for a read of the same provider (audit M3); the maps are
          * provider-sized, so the sweep is trivial.
          */
-        private fun pruneExpired() {
+        internal fun pruneExpired() {
             val now = nowMs()
             negatives.entries.removeIf { now >= it.value }
             siblings.entries.removeIf { now >= it.value.second }
             snapshots.entries.removeIf { now >= it.value.second }
             hasKeysCache.entries.removeIf { now >= it.value.second }
+            usableCache.entries.removeIf { now >= it.value.second }
         }
 
         fun isNegative(hash: String): Boolean {
@@ -289,7 +320,7 @@ object Wiring {
 
         fun rememberNegative(hash: String) {
             pruneExpired()
-            if (negatives.size >= MAX_IDENTITIES) negatives.clear()
+            trimBounded(negatives)
             negatives[hash] = nowMs() + NEGATIVE_TTL_MS
         }
 
@@ -312,6 +343,16 @@ object Wiring {
             pruneExpired()
             val ttl = if (entries.isEmpty()) EMPTY_TTL_MS else SNAPSHOT_TTL_MS
             snapshots[provider] = entries to nowMs() + ttl
+            if (scheduleEviction && entries.isNotEmpty()) {
+                // Idle eviction (audit M6): secret snapshots must not
+                // outlive their TTL just because nothing accessed the
+                // cache again. A refreshed snapshot re-schedules; the
+                // prune only drops entries actually expired by then.
+                evictionScope.launch {
+                    delay(SNAPSHOT_TTL_MS + 50L)
+                    pruneExpired()
+                }
+            }
         }
 
         fun hasKeys(provider: KeyProvider): Boolean? {
@@ -325,16 +366,30 @@ object Wiring {
             hasKeysCache[provider] = value to nowMs() + ttl
         }
 
+        fun usable(provider: KeyProvider): Boolean? {
+            pruneExpired()
+            return usableCache[provider]?.first
+        }
+
+        fun rememberUsable(provider: KeyProvider, value: Boolean) {
+            pruneExpired()
+            val ttl = if (value) SNAPSHOT_TTL_MS else EMPTY_TTL_MS
+            usableCache[provider] = value to nowMs() + ttl
+        }
+
         /** Drop provider-scoped entries after a recorded failure. */
         fun invalidateProvider(provider: KeyProvider) {
             siblings.remove(provider)
             snapshots.remove(provider)
             hasKeysCache.remove(provider)
+            usableCache.remove(provider)
         }
 
-        /** Drop only the candidate snapshot (recorded success, M3). */
+        /** Drop the candidate snapshot (recorded success, M3). */
         fun invalidateSnapshot(provider: KeyProvider) {
             snapshots.remove(provider)
+            // A success can clear a park: the usable answer may flip.
+            usableCache.remove(provider)
         }
 
         companion object {
@@ -460,24 +515,32 @@ object Wiring {
      * construction reuses the candidate snapshot instead of paying
      * its own decrypt-all pass per provider (audit M4).
      */
-    private val sharedKeyCache = KeyLookupCache()
+    private val sharedKeyCache =
+        KeyLookupCache(scheduleEviction = true)
 
     /**
      * True when any routable provider currently offers a usable own
-     * key. Goes through [KeyPoolKeySource.keysFor] (the same
-     * usability/budget answer the Router will use, snapshot-cached)
-     * instead of `KeyPool.hasUsable` per provider, whose statuses()
-     * decrypts the whole pool on every engine construction — worst
-     * in exactly the keyless-visitor shape. "custom" keys have no
-     * Router provider, so they do not count.
+     * key (audit M6). Answered from [KeyPool.hasUsable] (masked
+     * status rows, budgets included) behind a per-provider boolean
+     * cache — NOT via keysFor, which forced every provider's decrypt
+     * and cached plaintext-secret snapshots (including providers the
+     * Router may never try) on every engine construction, worst in
+     * the keyless shape. Recorded success/failure invalidates the
+     * boolean via the shared cache. "custom" keys have no Router
+     * provider, so they do not count.
      */
-    fun hasUsableOwnKey(store: KeyStore, pool: KeyPool): Boolean {
-        val source = KeyPoolKeySource(store, pool, sharedKeyCache)
-        return KeyProvider.entries.any { provider ->
-            provider.id != "custom" &&
-                source.keysFor(provider.id).isNotEmpty()
+    fun hasUsableOwnKey(store: KeyStore, pool: KeyPool): Boolean =
+        KeyProvider.entries.any { provider ->
+            if (provider.id == "custom") {
+                false
+            } else {
+                sharedKeyCache.usable(provider) ?: runCatching {
+                    pool.hasUsable(provider)
+                }.getOrDefault(false).also { usable ->
+                    sharedKeyCache.rememberUsable(provider, usable)
+                }
+            }
         }
-    }
 
     /** Narrow store seam so [resolveSentKey] is fake-testable (M7). */
     internal interface SentKeyLookup {
@@ -613,6 +676,17 @@ object Wiring {
                 )
             }
 
+            // Account-switch guard (auth-keys M9): an account
+            // switch/sign-out between acquire and send must not
+            // burn the previous account's key under the new
+            // session. Refuse so the Router re-picks.
+            if (!pool.leaseStillValid(lease)) {
+                cache.invalidateProvider(stored.provider)
+                throw IOException(
+                    "Account changed before sending; " +
+                        "retrying with the current account's keys.",
+                )
+            }
             val response = try {
                 chain.proceed(request)
             } catch (e: IOException) {
@@ -622,7 +696,9 @@ object Wiring {
                 throw e
             }
             if (response.isSuccessful) {
-                pool.recordSuccess(stored.id)
+                // Call-start stamp: a park recorded after this call
+                // started (by a later call) is newer and survives.
+                pool.recordSuccess(stored.id, lease.acquiredAtMs)
                 // Ordering freshness: next candidate build re-sorts
                 // least-used instead of re-offering this key (M3).
                 cache.invalidateSnapshot(stored.provider)
@@ -631,21 +707,24 @@ object Wiring {
                     response.header("Retry-After"),
                     System.currentTimeMillis(),
                 )
-                val errorText = runCatching {
+                val peeked = runCatching {
                     response.peekBody(PEEK_BYTES).string()
-                }.getOrNull()
-                    ?.replace(stored.value, "***")
-                    ?.take(ERROR_TEXT_CHARS)
+                }.getOrNull()?.let { scrubSecret(it, stored.value) }
+                val errorText = peeked?.take(ERROR_TEXT_CHARS)
                 // Only key-fault statuses are recorded (see
                 // classifyKeyFailure): 402/408/422/3xx and other
                 // request faults must not park the key (audit L7).
-                val recordCode = classifyKeyFailure(response.code, errorText)
+                // Classification sees the FULL peeked body (audit L9):
+                // an invalid-key marker past the recorded truncation
+                // used to be missed and the dead key retried.
+                val recordCode = classifyKeyFailure(response.code, peeked)
                 if (recordCode != null) {
                     pool.recordFailure(
                         stored.id,
                         httpCode = recordCode,
                         retryAfterSec = retryAfterSec,
                         errorText = errorText,
+                        callStartedMs = lease.acquiredAtMs,
                     )
                     cache.invalidateProvider(stored.provider)
                 }
@@ -685,47 +764,76 @@ object Wiring {
             },
         )
         runCatching {
-            prefs.getString(COOLDOWN_KEY, null)
-                ?.let { router.restoreCooldownsJson(it) }
+            normalizeCooldownJsonForRestore(
+                prefs.getString(COOLDOWN_KEY, null),
+            )?.let { router.restoreCooldownsJson(it) }
         }
         return router
     }
 
     private val cooldownScope =
         CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val cooldownLock = Any()
-    private var cooldownJob: Job? = null
-    private var cooldownLatest: Map<String, Map<String, Any>>? = null
+
+    // One debouncer per prefs file (router() is called once per
+    // process in practice; keyed so a second router cannot steal
+    // the first's pending snapshot).
+    private val cooldownDebouncers =
+        ConcurrentHashMap<String, CooldownPersistDebouncer>()
 
     /** Coalesce cooldown snapshot writes (see [router]). */
     private fun scheduleCooldownPersist(
         prefs: android.content.SharedPreferences,
         snapshot: Map<String, Map<String, Any>>,
     ) {
-        synchronized(cooldownLock) {
-            cooldownLatest = snapshot
-            if (cooldownJob?.isActive == true) return
-            cooldownJob = cooldownScope.launch {
-                delay(COOLDOWN_DEBOUNCE_MS)
-                val latest = synchronized(cooldownLock) {
-                    cooldownLatest.also { cooldownLatest = null }
-                } ?: return@launch
+        val debouncer = cooldownDebouncers.computeIfAbsent(
+            COOLDOWN_PREFS,
+        ) {
+            CooldownPersistDebouncer(cooldownScope, COOLDOWN_DEBOUNCE_MS) {
+                latest ->
                 runCatching {
                     val json = Json.stringify(latest)
                     if (json.length <= MAX_COOLDOWN_JSON_CHARS) {
+                        // commit(), not apply(): on the IO scope, and
+                        // a park earned just before process death
+                        // must survive it (audit M3).
                         prefs.edit()
                             .putString(COOLDOWN_KEY, json)
-                            .apply()
+                            .commit()
+                    } else {
+                        // Oversize: clear the stale snapshot instead
+                        // of resurrecting old parks every restart.
+                        prefs.edit().remove(COOLDOWN_KEY).commit()
                     }
                 }
             }
         }
+        debouncer.schedule(snapshot)
     }
 
-    private const val COOLDOWN_DEBOUNCE_MS = 2_000L
+    /**
+     * Writer/reader parity for cooldown persistence (audit M4,
+     * minimal): snapshots are written with core [Json] but restored
+     * through net's MiniJson. Re-parse + re-stringify with core Json
+     * (size-capped) so the reader only ever sees core-normalised
+     * output; anything oversize/malformed/not-an-object is dropped
+     * instead of feeding an unbounded stored string to MiniJson,
+     * which has no input cap.
+     */
+    internal fun normalizeCooldownJsonForRestore(raw: String?): String? {
+        if (raw.isNullOrBlank() ||
+            raw.length > MAX_COOLDOWN_JSON_CHARS
+        ) {
+            return null
+        }
+        val parsed = Json.parseOrNull(raw) as? JsonValue.Obj
+            ?: return null
+        return Json.stringify(parsed)
+    }
+
+    internal const val COOLDOWN_DEBOUNCE_MS = 500L
     private const val COOLDOWN_PREFS = "router_cooldowns"
     private const val COOLDOWN_KEY = "snapshot_json"
-    private const val MAX_COOLDOWN_JSON_CHARS = 512 * 1024
+    internal const val MAX_COOLDOWN_JSON_CHARS = 512 * 1024
 
     // ------------------------------------------------------------- engine
 
@@ -992,14 +1100,28 @@ object Wiring {
             var currentUrl = url
             var currentHost = host
             var redirects = 0
+            // ONE deadline across all hops (audit L1): callTimeout is
+            // per call, so each hop gets only the remaining budget.
+            val deadlineNanos = System.nanoTime() +
+                FETCH_DEADLINE_MS * 1_000_000L
             while (true) {
+                val remainingMs =
+                    (deadlineNanos - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0L) {
+                    throw IOException(
+                        "$tool $currentHost timed out.",
+                    )
+                }
                 val request = Request.Builder().url(currentUrl).get()
                     .header(
                         "Accept",
                         "text/html, text/plain, application/json;q=0.9",
                     )
                     .build()
-                val response = fetchClient.newCall(request).execute()
+                val hopClient = fetchClient.newBuilder()
+                    .callTimeout(remainingMs, TimeUnit.MILLISECONDS)
+                    .build()
+                val response = hopClient.newCall(request).execute()
                 if (response.code in 300..399) {
                     val location = response.header("Location")
                     response.close()
@@ -1054,11 +1176,9 @@ object Wiring {
                         buffer.copyOf(total)
                     } ?: ByteArray(0)
                     // Missing Content-Type is not a free pass for
-                    // binary bodies (audit L6): NUL bytes in the head
-                    // mean it is not readable text.
-                    if (contentType.isEmpty() &&
-                        bytes.take(1024).any { it == 0.toByte() }
-                    ) {
+                    // binary bodies (audit L6/L1): sniff the whole
+                    // capped body, not just the first 1 KB.
+                    if (contentType.isEmpty() && looksBinary(bytes)) {
                         throw IOException(
                             "$tool $currentHost returned binary data, " +
                                 "not readable text.",
@@ -1069,7 +1189,8 @@ object Wiring {
                     val charset = rawContentType.split(';')
                         .map { it.trim() }
                         .firstOrNull { it.startsWith("charset=", ignoreCase = true) }
-                        ?.substringAfter('=')?.trim()?.trim('"')
+                        ?.substringAfter('=')?.trim()
+                        ?.trim('"', '\'')?.trim()
                         ?.let { name ->
                             runCatching { Charset.forName(name) }.getOrNull()
                         } ?: Charsets.UTF_8
@@ -1096,6 +1217,27 @@ object Wiring {
      * credentials, host present and not private/local. Error text
      * carries the host/scheme only, never the raw URL.
      */
+    /**
+     * Binary sniff for bodies with no Content-Type (audit L1): any
+     * NUL in the capped body, or a high control-byte ratio in the
+     * head (UTF-16/late-binary shapes the 1 KB NUL check missed).
+     */
+    internal fun looksBinary(bytes: ByteArray): Boolean {
+        if (bytes.any { it == 0.toByte() }) return true
+        val head = minOf(bytes.size, 8192)
+        if (head == 0) return false
+        var controls = 0
+        for (i in 0 until head) {
+            val b = bytes[i].toInt() and 0xFF
+            if (b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D &&
+                b != 0x0C
+            ) {
+                controls++
+            }
+        }
+        return controls * 10 > head * 3
+    }
+
     internal fun fetchGuardError(uri: URI, tool: String): String? = when {
         !uri.scheme.equals("https", ignoreCase = true) ->
             "$tool only fetches https URLs (got ${uri.scheme ?: "no scheme"})."
@@ -1136,21 +1278,22 @@ object Wiring {
     }
 
     /**
-     * Stop every running/queued slice in every live batch (the
-     * working panel's stop-all). SubagentEngine.stopAll was removed
-     * by the agents-health slice; stopping each non-terminal slice
-     * by qualified id covers queued later-wave slices too — the
-     * engine records them and settles them CANCELLED.
+     * Stop every running/queued slice in every live batch.
+     * Delegates to [SubagentEngine.requestStopAll] (pass-5
+     * integration): that also honours the pre-delegate window
+     * (engine registered, states not yet published) and
+     * merge-pending coders, which a states-snapshot loop missed.
+     * Returns how many published slices were stopped. The working
+     * panel's confirm dialog stops its exact counted snapshot ids
+     * via [stopSlice] instead, so a batch started after the dialog
+     * opened is never swept in; this is the unscoped variant.
      */
-    fun stopAll() {
-        for (engine in activeEngines.toList()) {
-            for (state in engine.states.value) {
-                if (!state.status.isTerminal) {
-                    engine.stopSlice(state.qualifiedId)
-                }
-            }
-        }
-    }
+    fun stopAll(): Int =
+        activeEngines.toList().sumOf { it.requestStopAll() }
+
+    /** Live (non-terminal) slice count across every live batch. */
+    fun stoppableCount(): Int =
+        activeEngines.toList().sumOf { it.stoppableCount() }
 
     /** Staging runs of live batches: prune must never delete them. */
     private val activeStagingRuns: MutableSet<File> =
@@ -1182,17 +1325,22 @@ object Wiring {
         // Base hashes for the merge hold-back check, captured before
         // any slice runs: if the workspace file changes underneath a
         // coder slice, its staged copy is held back, never overwritten.
-        val baseHashes = HashMap<String, String?>()
-        for (slice in request.slices) {
-            if (!slice.role.writesAllowed) continue
-            for (file in slice.files) {
-                val canonical = canonicalisePath(file) ?: continue
-                if (canonical !in baseHashes) {
-                    baseHashes[canonical] = runCatching {
-                        hashFile(project.resolve(canonical))
-                    }.getOrNull()
+        // Hashing on IO (audit L5): large assigned files must not
+        // stall the delegate caller's thread before slices start.
+        val baseHashes = withContext(Dispatchers.IO) {
+            val hashes = HashMap<String, String?>()
+            for (slice in request.slices) {
+                if (!slice.role.writesAllowed) continue
+                for (file in slice.files) {
+                    val canonical = canonicalisePath(file) ?: continue
+                    if (canonical !in hashes) {
+                        hashes[canonical] = runCatching {
+                            hashFile(project.resolve(canonical))
+                        }.getOrNull()
+                    }
                 }
             }
+            hashes
         }
         // Collision-free stem (a/b vs a_b must not share staging).
         val safeSession =
@@ -1204,6 +1352,22 @@ object Wiring {
         // Register BEFORE mkdirs/prune: a parallel delegate's prune
         // must never see this run unregistered and cap-delete it.
         activeStagingRuns.add(stagingRoot)
+        // Batch identity stamped on every slice state. No '/':
+        // qualified ids split on the first slash.
+        val batchId = "$safeSession-${stagingRoot.name}"
+        // Register the ENGINE before prune too (pass-5 integration):
+        // stop-all/stop-slice during the prune+mkdirs window must
+        // reach this batch (requestStopAll honours pre-delegate),
+        // not find no engine and silently do nothing.
+        val engine = SubagentEngine(
+            runner = SliceRunner { sliceContext ->
+                runSlice(sliceContext, router, project, preferFree, allowKeyless)
+            },
+            merger = sliceMerger(project, stagingRoot, baseHashes),
+            stagingRoot = stagingRoot,
+            batchId = batchId,
+        )
+        activeEngines.add(engine)
         try {
             // Failed delegates keep staging for inspection; without a
             // TTL those full file copies accumulate forever. Prune old
@@ -1222,18 +1386,11 @@ object Wiring {
                 )
             }
             stagingRoot.mkdirs()
-            // Batch identity stamped on every slice state. No '/':
-            // qualified ids split on the first slash.
-            val batchId = "$safeSession-${stagingRoot.name}"
-            val engine = SubagentEngine(
-                runner = SliceRunner { sliceContext ->
-                    runSlice(sliceContext, router, project, preferFree, allowKeyless)
-                },
-                merger = sliceMerger(project, stagingRoot, baseHashes),
-                stagingRoot = stagingRoot,
-                batchId = batchId,
-            )
-            activeEngines.add(engine)
+            if (!stagingRoot.isDirectory) {
+                throw IOException(
+                    "Could not create the delegate staging directory.",
+                )
+            }
             val batchKey = batchId
             val result = try {
                 coroutineScope {
@@ -1278,6 +1435,9 @@ object Wiring {
                     "\nStaging kept for inspection/held-back files: ${stagingRoot.path}"
             }
         } finally {
+            // Backstop for the prune/mkdirs failure paths, where the
+            // inner finally around delegate() never ran.
+            activeEngines.remove(engine)
             activeStagingRuns.remove(stagingRoot)
         }
     }
@@ -1410,6 +1570,23 @@ object Wiring {
                     // Explicit idle bound (net M2); total keeps the
                     // Router task-class default for slices.
                     idleDeadlineMs = SLICE_IDLE_DEADLINE_MS,
+                    // Ledger the trains label at SEND time (agents
+                    // M-1): if the slice is stopped/times out
+                    // mid-call, the engine ledger already has it.
+                    onAttempt = { _, _, attemptTrains ->
+                        if (attemptTrains && !trainsOnPrompts) {
+                            trainsOnPrompts = true
+                            context.reportProgress(
+                                detail = "চলছে…",
+                                filesDone = written.size,
+                                trainsOnPrompts = true,
+                                tokensIn = tokensIn,
+                                tokensOut = tokensOut,
+                                roundsRun = roundsRun,
+                                roundsWithUsage = roundsWithUsage,
+                            )
+                        }
+                    },
                 )
             } catch (e: NoProviderAvailableException) {
                 trainsOnPrompts = trainsOnPrompts || e.trainsOnPrompts
@@ -1436,6 +1613,21 @@ object Wiring {
                     roundsRun = roundsRun,
                     roundsWithUsage = roundsWithUsage,
                 )
+            } catch (e: PartialStreamException) {
+                // A trains lane emitted visible content then failed
+                // mid-stream (net M1): its label must OR in, or the
+                // slice outcome reports unlabelled private code.
+                throw SliceFailureException(
+                    e.message ?: e.javaClass.simpleName, e,
+                    tokensIn = tokensIn,
+                    tokensOut = tokensOut,
+                    trainsOnPrompts = sliceTrainsOnPrompts(
+                        e, trainsOnPrompts,
+                    ),
+                    filesWritten = written.toList(),
+                    roundsRun = roundsRun,
+                    roundsWithUsage = roundsWithUsage,
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1445,22 +1637,38 @@ object Wiring {
                     e.message ?: e.javaClass.simpleName, e,
                     tokensIn = tokensIn,
                     tokensOut = tokensOut,
-                    trainsOnPrompts = trainsOnPrompts,
+                    trainsOnPrompts = sliceTrainsOnPrompts(
+                        e, trainsOnPrompts,
+                    ),
                     filesWritten = written.toList(),
                     roundsRun = roundsRun,
                     roundsWithUsage = roundsWithUsage,
                 )
             }
-            if (routed.result.usage != null) roundsWithUsage++
-            tokensIn += routed.result.usage?.promptTokens ?: 0
-            tokensOut += routed.result.usage?.completionTokens ?: 0
+            // accountUsageRound (agents M-3): an empty/all-zero or
+            // total-only usage object must not count as a
+            // usage-reporting round while contributing 0 tokens.
+            val accounting = accountUsageRound(
+                routed.result.usage?.promptTokens,
+                routed.result.usage?.completionTokens,
+                routed.result.usage?.totalTokens,
+            )
+            if (accounting.hasUsage) roundsWithUsage++
+            tokensIn += accounting.tokensIn
+            tokensOut += accounting.tokensOut
             trainsOnPrompts = trainsOnPrompts || routed.trainsOnPrompts
-            // Label the slice state now: if it is stopped/times out
-            // in a later round, the label is already recorded.
+            // Label + spend into the slice state now: if it is
+            // stopped/times out in a later round, both are already
+            // recorded instead of releasing the reservation
+            // uncharged (agents M-3/M-4).
             context.reportProgress(
                 detail = "চলছে…",
                 filesDone = written.size,
                 trainsOnPrompts = trainsOnPrompts,
+                tokensIn = tokensIn,
+                tokensOut = tokensOut,
+                roundsRun = roundsRun,
+                roundsWithUsage = roundsWithUsage,
             )
             lastText = routed.result.content
             if (routed.toolsDropped && !lastRound &&
@@ -1532,6 +1740,10 @@ object Wiring {
                     currentTool = call.name,
                     filesDone = written.size,
                     trainsOnPrompts = trainsOnPrompts,
+                    tokensIn = tokensIn,
+                    tokensOut = tokensOut,
+                    roundsRun = roundsRun,
+                    roundsWithUsage = roundsWithUsage,
                 )
                 val resultText = try {
                     executeSliceTool(context, call, project, staging, written)
@@ -1776,7 +1988,20 @@ object Wiring {
         project: ProjectFiles,
         stagingRoot: File,
         baseHashes: Map<String, String?>,
-    ): SliceMerger = SliceMerger { slice, result ->
+    ): SliceMerger = object : SliceMerger {
+        override suspend fun merge(
+            slice: SliceSpec,
+            result: SliceResult,
+        ): MergeOutcome = merge(slice, result) {}
+
+        // Three-arg form (agents M-2): onApplied fires the moment
+        // each file lands, so a merge cancelled between files
+        // settles with the true applied/held-back split.
+        override suspend fun merge(
+            slice: SliceSpec,
+            result: SliceResult,
+            onApplied: (String) -> Unit,
+        ): MergeOutcome {
         val applied = mutableListOf<String>()
         val heldBack = mutableListOf<String>()
         val sliceStaging = File(stagingRoot, slice.id).canonicalFile
@@ -1814,7 +2039,10 @@ object Wiring {
                 // both sides converged on identical content.
                 currentHash != baseHash && currentHash != stagedHash ->
                     heldBack.add(canonical)
-                currentHash == stagedHash -> applied.add(canonical)
+                currentHash == stagedHash -> {
+                    applied.add(canonical)
+                    onApplied(canonical)
+                }
                 else -> {
                     // Staged coder output is text by construction
                     // (write_file carries a String); a read/write
@@ -1850,12 +2078,15 @@ object Wiring {
                     } catch (e: Exception) {
                         false
                     }
-                    if (merged) applied.add(canonical)
-                    else heldBack.add(canonical)
+                    if (merged) {
+                        applied.add(canonical)
+                        onApplied(canonical)
+                    } else heldBack.add(canonical)
                 }
             }
         }
-        MergeOutcome(applied = applied, heldBack = heldBack)
+        return MergeOutcome(applied = applied, heldBack = heldBack)
+        }
     }
 
     /**
@@ -1944,6 +2175,28 @@ object Wiring {
     )
 
     /**
+     * Remove [secret] from provider error text before it is recorded
+     * (audit L9): exact echo, URL-encoded echo, and JSON-escaped
+     * echo (\/, \", \\). Split echoes cannot be caught this way.
+     */
+    internal fun scrubSecret(text: String, secret: String): String {
+        if (secret.isEmpty()) return text
+        var out = text.replace(secret, "***")
+        val urlEncoded = runCatching {
+            URLEncoder.encode(secret, "UTF-8")
+        }.getOrNull()
+        if (!urlEncoded.isNullOrEmpty() && urlEncoded != secret) {
+            out = out.replace(urlEncoded, "***")
+        }
+        val jsonEscaped = secret
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("/", "\\/")
+        if (jsonEscaped != secret) out = out.replace(jsonEscaped, "***")
+        return out
+    }
+
+    /**
      * Pure failure classification for the recording interceptor
      * (audit L7/M7): the HTTP code to record against the key, or
      * null to record nothing. 401/403/429/5xx are key/lane faults;
@@ -1951,6 +2204,17 @@ object Wiring {
      * every other status (400/404 request/model faults, 402, 408,
      * 422, 3xx, ...) is not the key's fault and parks nothing.
      */
+    /**
+     * Trains label for a failed slice round (net M1): accumulated
+     * rounds OR this round's exception label, whichever lane ran.
+     */
+    internal fun sliceTrainsOnPrompts(
+        e: Exception,
+        accumulated: Boolean,
+    ): Boolean = accumulated ||
+        (e as? PartialStreamException)?.trainsOnPrompts == true ||
+        (e as? NoProviderAvailableException)?.trainsOnPrompts == true
+
     internal fun classifyKeyFailure(code: Int, errorText: String?): Int? =
         when {
             code == 400 && errorText != null &&
@@ -1960,7 +2224,7 @@ object Wiring {
             code == 401 || code == 403 || code == 429 || code >= 500 -> code
             else -> null
         }
-    private const val PEEK_BYTES = 4096L
+    private const val PEEK_BYTES = 16_384L
     private const val ERROR_TEXT_CHARS = 2048
     private const val FETCH_MAX_BYTES = 512 * 1024
     private const val FETCH_DEADLINE_MS = 30_000L
@@ -1971,6 +2235,45 @@ object Wiring {
     private const val SLICE_IDLE_DEADLINE_MS = 180_000L
     private const val SLICE_WIRE_MAX_CHARS = 160_000
     private const val MAX_GOAL_CHARS = 4_000
+}
+
+/**
+ * Coalescing snapshot writer (audit M3 / net M2): the latest
+ * snapshot wins, and a snapshot arriving WHILE a write is in
+ * flight is written by the same job's next loop iteration — the
+ * previous shape stored it in `cooldownLatest` with no job left
+ * to write it, losing exactly the final park/re-enable. The
+ * final empty-check and clearing the job handle happen under the
+ * same lock [schedule] takes, so no arrival can slip between
+ * them. Generic/write-injected so it is unit-testable.
+ */
+internal class CooldownPersistDebouncer(
+    private val scope: CoroutineScope,
+    private val debounceMs: Long,
+    private val write: (Map<String, Map<String, Any>>) -> Unit,
+) {
+    private val lock = Any()
+    private var job: Job? = null
+    private var latest: Map<String, Map<String, Any>>? = null
+
+    fun schedule(snapshot: Map<String, Map<String, Any>>) {
+        synchronized(lock) {
+            latest = snapshot
+            if (job?.isActive == true) return
+            job = scope.launch {
+                delay(debounceMs)
+                while (true) {
+                    val current = synchronized(lock) {
+                        val taken = latest
+                        latest = null
+                        if (taken == null) job = null
+                        taken
+                    } ?: return@launch
+                    runCatching { write(current) }
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -2049,14 +2352,20 @@ internal fun stripHtml(html: String): String {
         }
         val afterTag = k + 1
         when {
-            !closing && (name == "script" || name == "style" || name == "noscript") -> {
-                val closeAt = indexOfIgnoreCase(html, "</$name", afterTag)
+            !closing && name in RAW_TEXT_TAGS -> {
                 out.append(' ')
-                i = if (closeAt < 0) {
-                    n // unclosed: the rest is code, not visible text
+                // Self-closing <script/> drops nothing after it (L3).
+                val selfClosing = k > lt && html[k - 1] == '/'
+                i = if (selfClosing) {
+                    afterTag
                 } else {
-                    val closeEnd = html.indexOf('>', closeAt)
-                    if (closeEnd < 0) n else closeEnd + 1
+                    val closeAt = rawTextCloseAt(html, name, afterTag)
+                    if (closeAt < 0) {
+                        n // unclosed: the rest is code, not text
+                    } else {
+                        val closeEnd = html.indexOf('>', closeAt)
+                        if (closeEnd < 0) n else closeEnd + 1
+                    }
                 }
             }
             name == "br" -> {
@@ -2091,6 +2400,31 @@ internal fun stripHtml(html: String): String {
         if (trimmed.isNotEmpty()) lines.add(trimmed)
     }
     return lines.joinToString("\n")
+}
+
+/** Elements whose content is never visible page text (audit L3). */
+private val RAW_TEXT_TAGS = setOf(
+    "script", "style", "noscript", "title", "textarea",
+)
+
+/**
+ * Index of the real `</name` close for a raw-text element: the name
+ * must end at whitespace, '/' or '>' — `</scriptx>` does not close
+ * a script (audit L3).
+ */
+internal fun rawTextCloseAt(html: String, name: String, from: Int): Int {
+    var searchFrom = from
+    while (true) {
+        val at = indexOfIgnoreCase(html, "</$name", searchFrom)
+        if (at < 0) return -1
+        val after = at + 2 + name.length
+        if (after >= html.length || html[after].isWhitespace() ||
+            html[after] == '/' || html[after] == '>'
+        ) {
+            return at
+        }
+        searchFrom = at + 2
+    }
 }
 
 private val BLOCK_TAGS = setOf(
@@ -2201,6 +2535,7 @@ internal data class SearchResult(
 internal fun parseSearchResults(html: String, limit: Int): List<SearchResult> {
     if (limit <= 0) return emptyList()
     val results = ArrayList<SearchResult>()
+    val seenUrls = HashSet<String>()
     var i = 0
     val n = html.length
     // Once the limit is reached, only a bounded tail is scanned for
@@ -2218,6 +2553,16 @@ internal fun parseSearchResults(html: String, limit: Int): List<SearchResult> {
         }
         val anchorAt = indexOfIgnoreCase(html, "<a", i)
         if (anchorAt < 0) break
+        // Tag-name boundary (audit L2): <article>/<abbr> are not
+        // anchors; parsing them as one jumped to the first </a> and
+        // skipped real result links nested after it.
+        val afterA = anchorAt + 2
+        if (afterA < n && !html[afterA].isWhitespace() &&
+            html[afterA] != '>' && html[afterA] != '/'
+        ) {
+            i = anchorAt + 2
+            continue
+        }
         if (atLimit && anchorAt >= snippetDeadline) break
         // Quote-aware: a '>' inside a quoted href must not truncate
         // the tag and drop the result (audit M6).
@@ -2249,7 +2594,7 @@ internal fun parseSearchResults(html: String, limit: Int): List<SearchResult> {
                 // javascript:/credential-bearing/private URLs must
                 // never reach the model as citable sources (M6).
                 if (!url.isNullOrBlank() && inner.isNotBlank() &&
-                    isSearchUrlAllowed(url)
+                    isSearchUrlAllowed(url) && seenUrls.add(url)
                 ) {
                     results.add(SearchResult(title = inner, url = url))
                     if (results.size >= limit) {

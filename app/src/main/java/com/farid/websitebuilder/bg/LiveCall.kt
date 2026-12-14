@@ -43,8 +43,12 @@ interface LiveCallListener {
     fun onPhase(phase: LiveCallPhase) {}
     /** Honest, user-facing Bengali problem message. */
     fun onError(messageBn: String) {}
-    /** Mic level for a simple waveform, roughly -2..10 dB. */
-    fun onRms(rmsDb: Float) {}
+    /**
+     * Focus suspension started/ended (pass-5 M2): the service mirrors
+     * this into LiveCallUiState.focusSuspended so the panel can show
+     * WHY the call is idle instead of "কথা বলতে ট্যাপ করুন".
+     */
+    fun onFocusSuspendedChanged(suspended: Boolean) {}
 }
 
 /**
@@ -168,6 +172,11 @@ class LiveCall(
     private var speechInterrupted = false
     /** Noisy-route hold (pass-4 M5): speech held until unmute. */
     private var routeHeld = false
+    /** When speech actually became route-held (pass-5 M1 bound);
+     *  0 = route held but no speech held yet (staleness clock starts
+     *  when a summary is held, not at the unplug). */
+    private var routeHeldSinceMs = 0L
+    private var routeHoldWarned = false
     private var duckSeq = 0
     private var idleWarned = false
     /** Service gates tap recovery on a focus re-request (pass-4 M1). */
@@ -205,6 +214,8 @@ class LiveCall(
             ducked = false
             speechInterrupted = false
             routeHeld = false
+            routeHeldSinceMs = 0L
+            routeHoldWarned = false
             idleWarned = false
             focusSuspended = false
             focusTimeoutNotified = false
@@ -244,9 +255,15 @@ class LiveCall(
         override fun run() {
             if (!callActive || released) return
             val now = SystemClock.elapsedRealtime()
-            val bridgeBusy = bridge?.let {
-                it.isRunningTurn || it.isSpeaking
-            } == true
+            val runningTurn = bridge?.isRunningTurn == true
+            val speaking = bridge?.isSpeaking == true
+            // Pass-5 M1: held-not-playing speech is NOT activity — it
+            // blocked the bridge waiter with isSpeaking true and
+            // defeated the muted idle timeout forever (mic FGS + wake
+            // lock until the 6 h ceiling). A running turn still counts.
+            val bridgeBusy = VoiceCommands.isWatchdogActivity(
+                runningTurn, speaking, routeHeld,
+            )
             // A running turn is activity: the idle clock restarts when
             // it finishes, not from before the build started.
             if (bridgeBusy && !focusSuspended) {
@@ -260,7 +277,38 @@ class LiveCall(
             // idle budget than a silent open mic.
             val idleTimeout = if (muted) MUTED_IDLE_TIMEOUT_MS
             else IDLE_CALL_TIMEOUT_MS
+            val routeAction = if (routeHeld && routeHeldSinceMs > 0L) {
+                VoiceCommands.routeHoldAction(
+                    now - routeHeldSinceMs, routeHoldWarned,
+                    ROUTE_HOLD_WARN_MS, ROUTE_HOLD_MAX_MS,
+                )
+            } else {
+                VoiceCommands.RouteHoldAction.NONE
+            }
             when {
+                routeAction == VoiceCommands.RouteHoldAction.DROP -> {
+                    // Pass-5 M1: bound the noisy-route hold like focus.
+                    // Drop the stale held speech (freeing the bridge
+                    // waiter); the route stays held for any later
+                    // summary until unmute, each with its own clock.
+                    // The muted idle timeout then ends a forgotten call.
+                    routeHeldSinceMs = 0L
+                    routeHoldWarned = false
+                    listener.onError(
+                        "হেডসেট খোলা থাকায় আগের উত্তরটা আর বলা হলো না — " +
+                            "আনমিউট করে আবার বলুন।"
+                    )
+                    completeSpeech(dropHeld = true)
+                    mainHandler.postDelayed(this, IDLE_CHECK_MS)
+                }
+                routeAction == VoiceCommands.RouteHoldAction.WARN -> {
+                    routeHoldWarned = true
+                    val msg = "হেডসেট খোলা আছে — আনমিউট না করলে " +
+                        "উত্তরটা একটু পর বাদ যাবে।"
+                    listener.onError(msg)
+                    listener.onCallStatus("লাইভ কল মিউট", msg)
+                    mainHandler.postDelayed(this, IDLE_CHECK_MS)
+                }
                 focusSuspended &&
                     now - focusSuspendedSinceMs > FOCUS_SUSPENSION_MAX_MS -> {
                     // Pass-4 M1: suspension is bounded well under the
@@ -448,9 +496,22 @@ class LiveCall(
                 consecutiveErrors = 0
                 // Pass-4 M5/H1: unmute releases a noisy-route hold and
                 // speaks held/cut speech that resume honoured mute for.
+                // Pass-5 M1: but not stale speech past the hold bound
+                // (watchdog tick may not have dropped it yet).
+                val routeStale = routeHeld && routeHeldSinceMs > 0L &&
+                    SystemClock.elapsedRealtime() - routeHeldSinceMs >
+                    ROUTE_HOLD_MAX_MS
                 routeHeld = false
+                routeHeldSinceMs = 0L
+                routeHoldWarned = false
                 val held = currentSpeech
-                if (held != null && speechWaiter != null &&
+                if (routeStale && held != null && speechWaiter != null) {
+                    listener.onError(
+                        "অনেকক্ষণ মিউট থাকায় আগের উত্তরটা আর বলা হলো না — " +
+                            "আবার বলুন।"
+                    )
+                    completeSpeech(dropHeld = true)
+                } else if (held != null && speechWaiter != null &&
                     speechInterrupted && !focusSuspended
                 ) {
                     speakHeld(held.first, held.second)
@@ -491,12 +552,14 @@ class LiveCall(
                 speechInterrupted = true
             }
             if (!wasSuspended) {
-                // Background user sees the suspension on the call
-                // notification, not only the panel (pass-4 M1).
-                listener.onCallStatus(
-                    "লাইভ কল থেমে আছে",
-                    "অন্য কলের জন্য লাইভ কল থেমে আছে — ওই কল শেষ হলে আবার চলবে।",
-                )
+                // Pass-5 M2: panel line at suspension START (not only
+                // the 5-min notice), notification status, and the
+                // UiState flag via the service.
+                val msg = "অন্য কলের জন্য লাইভ কল থেমে আছে — " +
+                    "ওই কল শেষ হলে আবার চলবে, অথবা ট্যাপ করে আবার শুরু করুন।"
+                listener.onFocusSuspendedChanged(true)
+                listener.onError(msg)
+                listener.onCallStatus("লাইভ কল থেমে আছে", msg)
             }
             restartSeq++
             recognizer?.cancel()
@@ -552,7 +615,25 @@ class LiveCall(
             // and stays queued behind its waiter. No bridge epoch
             // bump, so queued summaries/announcements survive and
             // questionPending keeps its question. Unmute re-speaks.
-            routeHeld = true
+            // Pass-5 M1: only hold when speech exists or is on its way
+            // (running/queued turn will produce a summary that must not
+            // blast the speaker); with nothing speaking or queued there
+            // is nothing to hold and no stale re-speak later. The
+            // staleness clock starts when speech is actually held.
+            val hasCurrent = currentSpeech != null && speechWaiter != null
+            if (VoiceCommands.shouldSetRouteHold(
+                    hasCurrentSpeech = hasCurrent,
+                    bridgeSpeaking = bridge?.isSpeaking == true,
+                    runningTurn = bridge?.isRunningTurn == true,
+                    queuedTurns = bridge?.queuedCount ?: 0,
+                )
+            ) {
+                if (hasCurrent && routeHeldSinceMs == 0L) {
+                    routeHeldSinceMs = SystemClock.elapsedRealtime()
+                    routeHoldWarned = false
+                }
+                routeHeld = true
+            }
             val playing = currentSpeech != null &&
                 speechWaiter != null && !speechInterrupted &&
                 currentUtteranceId != null
@@ -567,8 +648,12 @@ class LiveCall(
             if (phase == LiveCallPhase.SPEAKING) {
                 setPhase(LiveCallPhase.IDLE)
             }
-            val msg = "হেডসেট খুলে গেছে — শব্দ বন্ধ ও মিউট করা হলো। " +
-                "আনমিউট করলে উত্তরটা আবার বলব।"
+            val msg = if (routeHeld) {
+                "হেডসেট খুলে গেছে — শব্দ বন্ধ ও মিউট করা হলো। " +
+                    "আনমিউট করলে উত্তরটা আবার বলব।"
+            } else {
+                "হেডসেট খুলে গেছে — মিউট করা হলো।"
+            }
             listener.onError(msg)
             listener.onCallStatus("লাইভ কল মিউট", msg)
         }
@@ -588,6 +673,7 @@ class LiveCall(
             }
             focusSuspended = false
             focusTimeoutNotified = false
+            listener.onFocusSuspendedChanged(false)
             ducked = false
             duckSeq++
             touchActivity()
@@ -609,16 +695,6 @@ class LiveCall(
         }
     }
 
-    /** Speak an announcement now (summary-cleaned, serialized by bridge). */
-    fun speak(text: String) {
-        post {
-            if (released || text.isBlank() || !callActive) return@post
-            ensureBridge().speakAnnouncement(
-                text, VoiceCommands.detectLanguage(text),
-            )
-        }
-    }
-
     /** End the call loop but keep objects reusable for the next call. */
     fun stop() {
         post {
@@ -629,6 +705,8 @@ class LiveCall(
             duckSeq++
             speechInterrupted = false
             routeHeld = false
+            routeHeldSinceMs = 0L
+            routeHoldWarned = false
             mainHandler.removeCallbacks(idleWatchdog)
             restartSeq++
             stopTransport()
@@ -660,6 +738,8 @@ class LiveCall(
             duckSeq++
             speechInterrupted = false
             routeHeld = false
+            routeHeldSinceMs = 0L
+            routeHoldWarned = false
             mainHandler.removeCallbacks(idleWatchdog)
             restartSeq++
             stopTransport()
@@ -1002,6 +1082,8 @@ class LiveCall(
                     speechWaiter = null
                     currentSpeech = null
                     speechInterrupted = false
+                    routeHeldSinceMs = 0L
+                    routeHoldWarned = false
                     currentUtteranceId = null
                     activeUtteranceIds.clear()
                     tts?.stop()
@@ -1029,6 +1111,11 @@ class LiveCall(
         currentSpeech = text to language
         if (focusSuspended || routeHeld) {
             // Held (pass-4 M5): waiter stays, unmute/GAIN re-speaks.
+            // Pass-5 M1: staleness clock starts at hold time.
+            if (routeHeld && routeHeldSinceMs == 0L) {
+                routeHeldSinceMs = SystemClock.elapsedRealtime()
+                routeHoldWarned = false
+            }
             speechInterrupted = true
             if (phase == LiveCallPhase.SPEAKING) setPhase(LiveCallPhase.IDLE)
             return
@@ -1144,6 +1231,8 @@ class LiveCall(
         currentUtteranceId = null
         currentSpeech = null
         speechInterrupted = false
+        routeHeldSinceMs = 0L
+        routeHoldWarned = false
         val waiter = speechWaiter
         speechWaiter = null
         touchActivity()
@@ -1179,9 +1268,30 @@ class LiveCall(
             text, activeBridge.isSpeaking, activeBridge.isRunningTurn,
             questionPending = activeBridge.questionPending,
         )
+        if (activeBridge.isSpeaking && intent != VoiceIntent.AGENT_TURN &&
+            VoiceCommands.isCommandEcho(text, lastSpokenText)
+        ) {
+            // Pass-5 M5(a): echo of a command word inside the spoken
+            // text (help line contains থামো/আবার বলো/কল শেষ করো) must
+            // not stop/repeat/end the call. Surfaced marked not-run;
+            // the same words after speech ends work normally.
+            listener.onTranscript(
+                "শোনা গেছে কিন্তু চালু হয়নি (নিজের কথার প্রতিধ্বনি মনে হয়েছে): $text",
+                isFinal = true,
+            )
+            ensureListeningDelayed()
+            return
+        }
         if (activeBridge.isSpeaking && intent == VoiceIntent.AGENT_TURN &&
             VoiceCommands.isLikelyEcho(text, lastSpokenText) &&
-            !isShortPendingAnswer(text, activeBridge)
+            !isShortPendingAnswer(text, activeBridge) &&
+            // Pass-5 M5(c): long genuine answers overlapping the
+            // question are exempt unless near-verbatim echo.
+            !(activeBridge.questionPending &&
+                VoiceCommands.isLongPendingAnswerExempt(
+                    text, lastSpokenText,
+                    activeBridge.pendingOptionsLineText,
+                ))
         ) {
             // Mic is open during speech for commands; a sentence that
             // mostly overlaps the summary being spoken is TTS echo, and
@@ -1347,10 +1457,7 @@ class LiveCall(
         // transcript / finished speech resets the counter.
         override fun onReadyForSpeech(params: Bundle?) = Unit
         override fun onBeginningOfSpeech() = Unit
-        override fun onRmsChanged(rmsdB: Float) {
-            if (!callActive || released || muted || focusSuspended) return
-            listener.onRms(rmsdB)
-        }
+        override fun onRmsChanged(rmsdB: Float) = Unit
         override fun onBufferReceived(buffer: ByteArray?) = Unit
         override fun onEndOfSpeech() = Unit
 
@@ -1380,6 +1487,18 @@ class LiveCall(
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.firstOrNull()?.trim().orEmpty()
             if (text.isEmpty()) return
+            // Pass-5 L8: talking without a final is activity — partials
+            // never touched the idle clock, so a long spoken sentence
+            // could idle-end mid-utterance. (Muted/suspended partials
+            // are already guarded out above, so TTS echo into a held
+            // call cannot keep it alive.)
+            touchActivity()
+            idleWarned = false
+            // Pass-5 M5(a): a stop partial that is an exact slice of
+            // the speech playing (help line) is echo, not barge-in.
+            if (bridge?.isSpeaking == true &&
+                VoiceCommands.isCommandEcho(text, lastSpokenText)
+            ) return
             // Barge-in: a stop partial cuts TTS at once, no final needed.
             if (bridge?.onPartialTranscript(text) == true) {
                 listener.onTranscript(text, isFinal = false)
@@ -1458,8 +1577,18 @@ class LiveCall(
         const val FOCUS_SUSPENSION_MAX_MS = 30 * 60_000L
         const val MUTED_IDLE_TIMEOUT_MS = 30 * 60_000L
         const val IDLE_WARN_BEFORE_MS = 60_000L
-        /** Pass-4 L1: duck auto-clears if GAIN never arrives. */
-        const val DUCK_TIMEOUT_MS = 30_000L
+        /**
+         * Pass-4 L1 / pass-5 L1: duck auto-clears if GAIN never
+         * arrives. 120 s (was 30 s): a nav prompt longer than the
+         * timeout used to get full-volume TTS back while the system
+         * still considered the call ducked. The already-playing
+         * utterance still does not lower (accepted limitation —
+         * re-queueing would restart the summary).
+         */
+        const val DUCK_TIMEOUT_MS = 120_000L
+        /** Pass-5 M1: noisy-route hold warn / stale-drop bounds. */
+        const val ROUTE_HOLD_WARN_MS = 5 * 60_000L
+        const val ROUTE_HOLD_MAX_MS = 10 * 60_000L
         const val IDLE_CHECK_MS = 30_000L
         const val TTS_INIT_TIMEOUT_MS = 10_000L
         const val SPEECH_WATCHDOG_TICK_MS = 500L

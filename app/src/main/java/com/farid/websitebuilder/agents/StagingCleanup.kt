@@ -57,7 +57,10 @@ object StagingCleanup {
      */
     fun markHeldBack(runDir: File) {
         runCatching {
-            if (runDir.isDirectory) {
+            // An empty run (rejected delegate) has nothing to keep
+            // for inspection; marking it held it for the full TTL
+            // (pass-5 L-4).
+            if (runDir.isDirectory && hasStagedContent(runDir)) {
                 File(runDir, HELD_BACK_MARKER).apply {
                     if (!exists()) createNewFile()
                     setLastModified(System.currentTimeMillis())
@@ -109,6 +112,17 @@ object StagingCleanup {
             for ((runCanonical, newestMs) in runs) {
                 val path = runCanonical.path
                 if (path in active) continue
+                // Empty non-active run (rejected delegate / marker
+                // only): nothing to inspect, delete now instead of
+                // holding a cap slot / TTL (pass-5 L-4).
+                if (!hasStagedContent(runCanonical)) {
+                    if (runCatching { runCanonical.deleteRecursively() }
+                            .getOrDefault(false)
+                    ) {
+                        deleted++
+                    }
+                    continue
+                }
                 val tooOld = maxAgeMs >= 0L && nowMs - newestMs > maxAgeMs
                 val overCap = if (path in heldBack ||
                     isMarkedHeldBack(runCanonical)
@@ -147,8 +161,40 @@ object StagingCleanup {
      * user-touchable staging tree must not spin prune forever), and
      * the walk stops early once a future/fresh-enough mtime is seen.
      */
+    /** Any real staged file (marker excluded), bounded walk. */
+    internal fun hasStagedContent(runDir: File): Boolean {
+        val stack = ArrayDeque<File>()
+        stack.addLast(runDir)
+        var visited = 0
+        while (stack.isNotEmpty() && visited < MAX_WALK_ENTRIES) {
+            val dir = stack.removeLast()
+            val children = runCatching { dir.listFiles() }.getOrNull()
+                ?: continue
+            for (child in children) {
+                if (++visited >= MAX_WALK_ENTRIES) return true
+                if (Files.isSymbolicLink(child.toPath())) continue
+                if (child.isDirectory) {
+                    stack.addLast(child)
+                } else if (child.name != HELD_BACK_MARKER ||
+                    child.parentFile != runDir
+                ) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /** Clock-skew allowance for mtimes slightly ahead of now. */
+    private const val FUTURE_SKEW_MS = 5L * 60_000L
+
     private fun newestModifiedMs(runDir: File, nowMs: Long): Long {
+        // A far-future mtime (clock moved / crafted file) must not
+        // make the run permanently newest and un-ageable (L-4):
+        // mtimes beyond the skew allowance are ignored for age.
         var newest = runDir.lastModified()
+            .takeIf { it <= nowMs + FUTURE_SKEW_MS }
+            ?.coerceAtMost(nowMs) ?: 0L
         val stack = ArrayDeque<File>()
         stack.addLast(runDir)
         var visited = 0
@@ -162,7 +208,11 @@ object StagingCleanup {
                 // for their target's mtime.
                 if (Files.isSymbolicLink(child.toPath())) continue
                 val modified = child.lastModified()
-                if (modified > newest) newest = modified
+                if (modified <= nowMs + FUTURE_SKEW_MS &&
+                    modified > newest
+                ) {
+                    newest = modified.coerceAtMost(nowMs)
+                }
                 if (newest >= nowMs) return newest
                 if (child.isDirectory) stack.addLast(child)
             }

@@ -429,10 +429,18 @@ class CoreJsonTest {
     fun objAndArrBuilders() {
         assertEquals(JsonValue.Obj(), Json.obj())
         assertEquals(JsonValue.Arr(), Json.arr())
-        val built = Json.obj("a" to 1, "a" to 2, "b" to Json.arr(1, null))
+        val built = Json.obj("a" to 2, "b" to Json.arr(1, null))
         assertEquals(2, built.size)
         assertEquals(2, built["a"]!!.asInt())
         assertEquals("""{"a":2,"b":[1,null]}""", Json.stringify(built))
+        // Duplicate keys reject, like stringify/fromPlain (pass5 L4):
+        // silently collapsing them hid caller bugs.
+        try {
+            Json.obj("a" to 1, "a" to 2)
+            fail("duplicate obj key must throw")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message!!.contains("Duplicate"))
+        }
     }
 
     @Test
@@ -889,5 +897,45 @@ class CoreJsonTest {
                 expected.message!!.contains("Cyclic"),
             )
         }
+    }
+
+    @Test
+    fun mapLongIntKeepIntegralPrecision() {
+        // Above 2^53 a Double round-trip loses the low bits (L4).
+        val big = 9_007_199_254_740_993L
+        assertEquals(big, mapOf<String, Any?>("v" to big).long("v"))
+        assertEquals(
+            Int.MAX_VALUE,
+            mapOf<String, Any?>("v" to Long.MAX_VALUE).int("v"),
+        )
+        assertEquals(7L, mapOf<String, Any?>("v" to 7).long("v"))
+        assertEquals(3, mapOf<String, Any?>("v" to 3.9).int("v"))
+    }
+
+    @Test
+    fun fromPlainPrimitiveArrayAndNestedTreeDepth() {
+        // Primitive array at the depth boundary counts as a
+        // container (L4): MAX_DEPTH nested lists around it throw.
+        var deep: Any = intArrayOf(1)
+        repeat(Json.MAX_DEPTH) { deep = listOf(deep) }
+        try {
+            Json.fromPlain(deep)
+            fail("primitive array past depth cap must throw")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message!!.contains("too deeply"))
+        }
+        // A nested JsonValue is validated, not passed through: a
+        // cyclic tree throws here instead of at stringify.
+        val cyclic = JsonValue.Obj()
+        cyclic.entries["self"] = cyclic
+        try {
+            Json.fromPlain(mapOf("x" to cyclic))
+            fail("cyclic nested tree must throw")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message!!.contains("Cyclic"))
+        }
+        // A shallow nested tree still passes through.
+        val ok = Json.obj("a" to Json.obj("b" to 1))
+        assertEquals(1, ok["a"]!!["b"]!!.asInt())
     }
 }

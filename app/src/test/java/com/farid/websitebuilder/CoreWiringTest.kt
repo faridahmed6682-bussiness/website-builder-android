@@ -1,7 +1,13 @@
 package com.farid.websitebuilder
 
 import android.content.SharedPreferences
+import com.farid.websitebuilder.core.ActiveEngineRegistry
 import com.farid.websitebuilder.core.AgentMode
+import com.farid.websitebuilder.core.CooldownPersistDebouncer
+import com.farid.websitebuilder.core.EngineKind
+import com.farid.websitebuilder.core.HandledResumeJobs
+import com.farid.websitebuilder.core.LiveReplyMeta
+import com.farid.websitebuilder.core.LiveReplyMetaStash
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.core.JsonValue
 import com.farid.websitebuilder.core.PendingTurn
@@ -15,7 +21,9 @@ import com.farid.websitebuilder.core.htmlAttribute
 import com.farid.websitebuilder.core.htmlTagEnd
 import com.farid.websitebuilder.core.isSearchUrlAllowed
 import com.farid.websitebuilder.keys.StoredKey
+import com.farid.websitebuilder.net.ApiException
 import com.farid.websitebuilder.net.KeyEntry
+import com.farid.websitebuilder.net.PartialStreamException
 import com.farid.websitebuilder.core.parseRetryAfterSec
 import com.farid.websitebuilder.core.parseSearchResults
 import com.farid.websitebuilder.core.stripHtml
@@ -782,5 +790,293 @@ class CoreWiringTest {
         now += PendingTurnQueue.SEND_ID_RETENTION_MS + 1
         assertTrue(queue.enqueue("s", PendingTurn("yes", "coder", "id-1")))
         assertEquals("id-1", queue.poll("s")?.sendId)
+    }
+
+    // -- pass 5 core fixes ------------------------------------------------
+
+    @Test
+    fun activeEngineRegistryKindScopedCancel() {
+        val cancelled = ArrayList<String>()
+        val registry = ActiveEngineRegistry<String>(
+            isRunning = { true },
+            cancel = { cancelled.add(it) },
+        )
+        registry.register("s", "typed", EngineKind.TYPED)
+        registry.register("s", "live", EngineKind.LIVE)
+        // Ending the call cancels only the live turn (M2).
+        assertTrue(registry.cancel("s", EngineKind.LIVE))
+        assertEquals(listOf("live"), cancelled)
+        assertTrue(registry.isRunning("s", EngineKind.TYPED))
+        // Typed Stop cancels only the typed turn.
+        assertTrue(registry.cancel("s", EngineKind.TYPED))
+        assertEquals(listOf("live", "typed"), cancelled)
+        // Delete (null kind) cancels both; unknown session: false.
+        assertTrue(registry.cancel("s"))
+        assertFalse(registry.cancel("nope"))
+        registry.unregister("s", "typed")
+        assertEquals(1, registry.size("s"))
+        registry.unregister("s", "live")
+        assertEquals(0, registry.size("s"))
+        assertFalse(registry.isRunning("s"))
+    }
+
+    @Test
+    fun activeEngineRegistryConcurrentRegisterUnregister() {
+        // M1: concurrent register/unregister for one session must
+        // never lose a live registration.
+        val registry = ActiveEngineRegistry<Int>(
+            isRunning = { true },
+            cancel = {},
+        )
+        val threads = (0 until 8).map { t ->
+            Thread {
+                repeat(500) { i ->
+                    val id = t * 100_000 + i
+                    registry.register("s", id, EngineKind.TYPED)
+                    registry.unregister("s", id)
+                }
+                registry.register("s", t, EngineKind.LIVE)
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join() }
+        assertEquals(8, registry.size("s"))
+    }
+
+    @Test
+    fun liveReplyMetaStashOverlapAndMismatch() {
+        var now = 1_000L
+        val stash = LiveReplyMetaStash(nowMs = { now })
+        fun meta(text: String, trains: Boolean) = LiveReplyMeta(
+            sessionId = "s", text = text, options = emptyList(),
+            trainsOnPrompts = trains, isError = false, atMs = now,
+        )
+        // Overlapping turns: second offer must not evict the first,
+        // and consuming the first must not discard the second (M7).
+        stash.offer(meta("first", trains = true))
+        stash.offer(meta("second", trains = false))
+        assertEquals(true, stash.consume("first")?.trainsOnPrompts)
+        assertEquals(false, stash.consume("second")?.trainsOnPrompts)
+        // Mismatch keeps the stash for its real reply.
+        stash.offer(meta("real", trains = true))
+        assertNull(stash.consume("unrelated"))
+        assertEquals(true, stash.consume("real")?.trainsOnPrompts)
+        // Stale metas never label a later reply.
+        stash.offer(meta("old", trains = true))
+        now += LiveReplyMetaStash.FRESH_MS + 1
+        assertNull(stash.consume("old"))
+    }
+
+    @Test
+    fun handledResumeJobsExpire() {
+        var now = 0L
+        val handled = HandledResumeJobs(nowMs = { now })
+        assertTrue(handled.tryAcquire("job"))
+        assertFalse(handled.tryAcquire("job"))
+        handled.release("job")
+        assertTrue(handled.tryAcquire("job"))
+        // Never released (runner never ran): expires (L6).
+        now += HandledResumeJobs.TTL_MS + 1
+        assertTrue(handled.tryAcquire("job"))
+    }
+
+    @Test
+    fun pendingTurnQueueRemoveAllClearsTombstone() {
+        val queue = PendingTurnQueue(nowMs = { 0L })
+        repeat(PendingTurnQueue.MAX_DEPTH + 2) { i ->
+            queue.enqueue("s", PendingTurn("m$i", "coder", "id-$i"))
+        }
+        // Cancel/delete dequeues the jobs AND the tombstones (M8):
+        // the next send must run, not fail as cap-dropped.
+        queue.removeAll("s")
+        assertTrue(
+            queue.enqueue("s", PendingTurn("next", "coder", "id-next")),
+        )
+        val polled = queue.pollTurn("s")
+        assertTrue(polled is PendingTurnQueue.Poll.Turn)
+        assertEquals(
+            "next",
+            (polled as PendingTurnQueue.Poll.Turn).turn.text,
+        )
+    }
+
+    @Test
+    fun cooldownDebouncerWritesSnapshotArrivingDuringWrite() {
+        // M3/net M2 lost-update: a snapshot scheduled while a write
+        // is in flight must still be written.
+        val written = java.util.Collections.synchronizedList(
+            ArrayList<String>(),
+        )
+        val writeStarted = java.util.concurrent.CountDownLatch(1)
+        val releaseWrite = java.util.concurrent.CountDownLatch(1)
+        val scope = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.SupervisorJob() +
+                kotlinx.coroutines.Dispatchers.IO,
+        )
+        val debouncer = CooldownPersistDebouncer(scope, 10L) { snap ->
+            val tag = snap.keys.single()
+            if (tag == "first") {
+                writeStarted.countDown()
+                releaseWrite.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            written.add(tag)
+        }
+        fun snap(tag: String): Map<String, Map<String, Any>> =
+            mapOf(tag to mapOf("parkedUntilMs" to 1L))
+        debouncer.schedule(snap("first"))
+        assertTrue(
+            writeStarted.await(5, java.util.concurrent.TimeUnit.SECONDS),
+        )
+        // Arrives during the write: previously lost forever.
+        debouncer.schedule(snap("second"))
+        releaseWrite.countDown()
+        val deadline = System.currentTimeMillis() + 5_000
+        while (written.size < 2 &&
+            System.currentTimeMillis() < deadline
+        ) {
+            Thread.sleep(10)
+        }
+        assertEquals(listOf("first", "second"), written.toList())
+        // And a later schedule after idle still writes (job handle
+        // was cleared atomically with the empty check).
+        debouncer.schedule(snap("third"))
+        val deadline2 = System.currentTimeMillis() + 5_000
+        while (written.size < 3 &&
+            System.currentTimeMillis() < deadline2
+        ) {
+            Thread.sleep(10)
+        }
+        assertEquals(listOf("first", "second", "third"), written.toList())
+    }
+
+    @Test
+    fun normalizeCooldownJsonCapsAndNormalises() {
+        // M4 minimal parity: core-Json normalisation + size cap
+        // before net MiniJson ever sees the stored string.
+        assertEquals(
+            """{"k":{"parkedUntilMs":5}}""",
+            Wiring.normalizeCooldownJsonForRestore(
+                """{ "k" : { "parkedUntilMs" : 5 } }""",
+            ),
+        )
+        assertNull(Wiring.normalizeCooldownJsonForRestore(null))
+        assertNull(Wiring.normalizeCooldownJsonForRestore("{not json"))
+        assertNull(Wiring.normalizeCooldownJsonForRestore("[1,2]"))
+        assertNull(
+            Wiring.normalizeCooldownJsonForRestore(
+                "x".repeat(Wiring.MAX_COOLDOWN_JSON_CHARS + 1),
+            ),
+        )
+    }
+
+    @Test
+    fun sliceTrainsLabelFromPartialStream() {
+        // net M1: trains lane emitted then failed mid-stream.
+        val partial = PartialStreamException(
+            ApiException("kilo", "m", 500, "boom"),
+            trainsOnPrompts = true,
+        )
+        assertTrue(Wiring.sliceTrainsOnPrompts(partial, false))
+        assertTrue(Wiring.sliceTrainsOnPrompts(partial, true))
+        val plain = PartialStreamException(
+            ApiException("gemini", "m", 500, "boom"),
+            trainsOnPrompts = false,
+        )
+        assertFalse(Wiring.sliceTrainsOnPrompts(plain, false))
+        assertTrue(
+            Wiring.sliceTrainsOnPrompts(RuntimeException("x"), true),
+        )
+    }
+
+    @Test
+    fun stripHtmlRawTextEdges() {
+        // L3: </scriptx> does not close a script; <script/> drops
+        // nothing; title/textarea content is not visible text.
+        assertEquals(
+            "kept",
+            stripHtml(
+                "<script>var a=1;</scriptx>still code</script>kept",
+            ),
+        )
+        assertEquals("after", stripHtml("<script/>after"))
+        assertEquals(
+            "body",
+            stripHtml(
+                "<title>Page Title</title><textarea>draft</textarea>body",
+            ),
+        )
+    }
+
+    @Test
+    fun parseSearchResultsAnchorBoundaryAndDedupe() {
+        // L2: <article> is not an anchor and must not swallow the
+        // real result link after it; duplicate URLs dedupe.
+        val html = """
+            <article class="result__a" href="https://example.com/x">
+              <a class="result__a" href="https://example.com/a">A</a>
+              <a class="result__a" href="https://example.com/a">A dup</a>
+              <a class="result__a" href="https://example.com/b">B</a>
+            </article>
+        """.trimIndent()
+        val results = parseSearchResults(html, limit = 5)
+        assertEquals(
+            listOf("https://example.com/a", "https://example.com/b"),
+            results.map { it.url },
+        )
+    }
+
+    @Test
+    fun looksBinaryAndScrubSecret() {
+        assertFalse(Wiring.looksBinary("hello\nworld".toByteArray()))
+        assertTrue(
+            Wiring.looksBinary(byteArrayOf(0x68, 0x00, 0x69)),
+        )
+        // Late binary past the old 1 KB head check (L1).
+        val late = ByteArray(4096) { 'a'.code.toByte() }
+        late[3000] = 0
+        assertTrue(Wiring.looksBinary(late))
+        // L9: exact, URL-encoded and JSON-escaped echoes scrubbed.
+        val secret = "sk-a/b c"
+        assertEquals(
+            "key *** bad",
+            Wiring.scrubSecret("key $secret bad", secret),
+        )
+        assertFalse(
+            Wiring.scrubSecret("key sk-a%2Fb+c bad", secret)
+                .contains("sk-a"),
+        )
+        assertFalse(
+            Wiring.scrubSecret("key sk-a\\/b c bad", secret)
+                .contains("sk-a"),
+        )
+    }
+
+    @Test
+    fun keyLookupCacheUsableAndBoundedEviction() {
+        var now = 0L
+        val cache = Wiring.KeyLookupCache(nowMs = { now })
+        cache.rememberUsable(KeyProvider.GEMINI, true)
+        cache.rememberUsable(KeyProvider.GROQ, false)
+        assertEquals(true, cache.usable(KeyProvider.GEMINI))
+        now += Wiring.KeyLookupCache.EMPTY_TTL_MS + 1
+        assertNull(cache.usable(KeyProvider.GROQ))
+        assertEquals(true, cache.usable(KeyProvider.GEMINI))
+        cache.invalidateProvider(KeyProvider.GEMINI)
+        assertNull(cache.usable(KeyProvider.GEMINI))
+        // L8: crossing the cap evicts a slice, not everything.
+        val big = Wiring.KeyLookupCache(nowMs = { now })
+        repeat(Wiring.KeyLookupCache.MAX_IDENTITIES + 50) { i ->
+            big.rememberIdentity(
+                "h$i",
+                Wiring.KeyLookupCache.Identity("id$i", KeyProvider.GEMINI),
+            )
+        }
+        val retained = (0..Wiring.KeyLookupCache.MAX_IDENTITIES + 49)
+            .count { big.identity("h$it") != null }
+        assertTrue("retained=$retained", retained > 800)
+        assertTrue(
+            "retained=$retained",
+            retained <= Wiring.KeyLookupCache.MAX_IDENTITIES,
+        )
     }
 }

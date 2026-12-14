@@ -258,11 +258,12 @@ class ChatWorkspaceTest {
         val ws = store.ensureWorkspace("chat-corrupt")
         ws.patchUiState(draft = "keep?")
         File(ws.metaDir, "state.json").writeText("{not json")
-        assertEquals("", store().uiState("chat-corrupt").draft)
+        // Pass 5 M5: state.json has a committed .bak; the draft
+        // restores instead of reading empty.
+        assertEquals("keep?", store().uiState("chat-corrupt").draft)
         assertTrue(
             ws.metaDir.listFiles()!!.any { it.name.startsWith("state.json.corrupt-") },
         )
-        // And the chat is writable again afterwards.
         store().patchUiState("chat-corrupt", draft = "back")
         assertEquals("back", store().uiState("chat-corrupt").draft)
     }
@@ -471,7 +472,18 @@ class ChatWorkspaceTest {
         )
         val applied = store.applySnapshot(newer)
         assertEquals("cloud", store.uiState("chat-snap-stamp").draft)
-        assertEquals(newer.updatedAtMs, applied.updatedAtMs)
+        // Future stamps clamp to now (pass 5 H5), never now+skew.
+        assertTrue(applied.updatedAtMs <= System.currentTimeMillis())
+        assertTrue(applied.updatedAtMs >= local.updatedAtMs)
+        // A past stamp on an empty chat is preserved exactly.
+        store.ensureWorkspace("chat-snap-past")
+        val past = store.applySnapshot(
+            ChatWorkspaceSnapshot(
+                sessionId = "chat-snap-past", updatedAtMs = 123_456L,
+                ui = ChatUiState(draft = "old cloud", updatedAtMs = 123_456L),
+            ),
+        )
+        assertEquals(123_456L, past.updatedAtMs)
     }
 
     @Test
@@ -604,4 +616,76 @@ class ChatWorkspaceTest {
         assertTrue(snap.memoryNotes[0].updatedAtMs <= cap)
     }
 
+    @Test
+    fun `delete skips foreign legacy folder and revive honours delete during`() {
+        val store = store()
+        val crafted = ChatWorkspaceStore.legacyStemFor("a/b")
+        store.ensureWorkspace(crafted)
+        store.patchUiState(crafted, draft = "crafted draft")
+        store.ensureWorkspace("a/b")
+        // H1: deleting a/b must not throw on, or delete, crafted.
+        assertTrue(store.deleteWorkspace("a/b"))
+        assertTrue(store.workspaceExists(crafted))
+        assertEquals("crafted draft", store.uiState(crafted).draft)
+        // H8: a delete landing inside withRevive keeps its tombstone.
+        store.ensureWorkspace("chat-revive")
+        store.deleteWorkspace("chat-revive")
+        store.withRevive("chat-revive") {
+            store.deleteWorkspace("chat-revive")
+        }
+        assertTrue(store.isDeleted("chat-revive"))
+        // Nested/concurrent revive: inner finisher must not clear.
+        store.withRevive("chat-revive") {
+            val t = Thread { store.withRevive("chat-revive") { } }
+            t.start(); t.join()
+            assertTrue(store.isDeleted("chat-revive"))
+        }
+        assertFalse(store.isDeleted("chat-revive"))
+    }
+
+    @Test
+    fun `cleared draft is not resurrected and notes delete stamps`() {
+        val store = store()
+        store.ensureWorkspace("chat-clear")
+        val withDraft = store.patchUiState("chat-clear", draft = "secret draft")
+        Thread.sleep(5)
+        store.patchUiState("chat-clear", draft = "")
+        store.restoreUiState("chat-clear", withDraft)
+        assertEquals("", store.uiState("chat-clear").draft)
+        store.replaceMemoryNotes(
+            "chat-clear",
+            listOf(
+                com.farid.websitebuilder.chat.WorkspaceMemoryNote(
+                    id = "n1", sessionId = "chat-clear", text = "note",
+                ),
+            ),
+        )
+        assertTrue(store.deleteMemoryNote("chat-clear", "n1"))
+        assertTrue(store.memoryNotesUpdatedAtMs("chat-clear") > 0L)
+        assertTrue(store.memoryNotes("chat-clear").isEmpty())
+    }
+
+    @Test
+    fun `semantic corrupt notes list restores backup or throws`() {
+        val store = store()
+        val ws = store.ensureWorkspace("chat-notes-corrupt")
+        store.replaceMemoryNotes(
+            "chat-notes-corrupt",
+            listOf(
+                com.farid.websitebuilder.chat.WorkspaceMemoryNote(
+                    id = "n1", sessionId = "chat-notes-corrupt", text = "keep",
+                ),
+            ),
+        )
+        File(ws.metaDir, "memory-notes.json").writeText("[1,2,3]")
+        assertEquals(1, store.memoryNotes("chat-notes-corrupt").size)
+        File(ws.metaDir, "memory-notes.json").writeText("[1,2,3]")
+        File(ws.metaDir, "memory-notes.json.bak").delete()
+        File(ws.metaDir, "memory-notes.json.gen").delete()
+        try {
+            store.memoryNotes("chat-notes-corrupt")
+            org.junit.Assert.fail("both-corrupt notes must throw")
+        } catch (expected: java.io.IOException) {
+        }
+    }
 }

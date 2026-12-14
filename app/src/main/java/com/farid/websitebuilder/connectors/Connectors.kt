@@ -160,11 +160,34 @@ internal fun clientIdValidationErrorBn(def: ConnectorDef, raw: String?): String?
     if (value.startsWith("GOCSPX-", ignoreCase = true) || value.any { it.isWhitespace() }) {
         return "এটা Client Secret মনে হচ্ছে — Secret এখানে দেবেন না, শুধু Client ID দিন।"
     }
+    // Pass-5 M3: a pasted GitHub PAT / client secret must never
+    // land in plaintext prefs as a "client id" (it was stored,
+    // pre-filled back into the dialog, and sent as client_id).
+    if (def.id == Connectors.GITHUB.id &&
+        listOf(
+            "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+        ).any { value.startsWith(it, ignoreCase = true) }
+    ) {
+        return "এটা GitHub টোকেন মনে হচ্ছে — টোকেন এখানে দেবেন না, " +
+            "শুধু OAuth App-এর Client ID দিন।"
+    }
     return when {
         def.isGoogle ->
             if (googleRedirectUri(value, def.id) == null) {
                 "Client ID ঠিক ফরম্যাটে নেই — Android client ID " +
                     "(.apps.googleusercontent.com দিয়ে শেষ) বসান।"
+            } else {
+                null
+            }
+        def.id == Connectors.GITHUB.id ->
+            // Pass-5 M3: known GitHub client-id shapes only —
+            // legacy OAuth App (20 hex), GitHub App
+            // (`Iv1.` + 16 hex), new OAuth/GitHub App
+            // (`Ov23li…` / `Iv23li…`). A 40-hex client secret or
+            // any other pasted credential is rejected.
+            if (!isValidGitHubClientId(value)) {
+                "GitHub Client ID ঠিক ফরম্যাটে নেই — OAuth App-এর " +
+                    "Client ID বসান, Client Secret বা টোকেন দেবেন না।"
             } else {
                 null
             }
@@ -218,6 +241,27 @@ internal fun excessGrantedScopes(def: ConnectorDef, granted: List<String>): List
             scope.removePrefix("https://www.googleapis.com/auth/") !in requestedShort
     }
 }
+
+/** Known GitHub OAuth/GitHub App client-id shapes (pass-5 M3). Pure. */
+internal fun isValidGitHubClientId(value: String): Boolean =
+    Regex("""^[0-9a-fA-F]{20}$""").matches(value) ||
+        Regex("""^Iv1\.[0-9a-fA-F]{16}$""").matches(value) ||
+        Regex("""^(Ov23li|Iv23li)[A-Za-z0-9]{10,18}$""").matches(value)
+
+/**
+ * Pass-5 M1: excess GitHub scopes for the card warning. A
+ * `workflow` grant warns UNLESS the user explicitly opted in
+ * through the workflow opt-in flow ([workflowOptIn] persisted at
+ * opt-in time) — a legacy pre-opt-in grant is otherwise
+ * indistinguishable from a deliberate one and was invisible.
+ * Pure; unit-tested.
+ */
+internal fun gitHubLegacyExcessScopes(
+    granted: List<String>,
+    workflowOptIn: Boolean,
+): List<String> =
+    excessGrantedScopes(Connectors.GITHUB, granted)
+        .filter { workflowOptIn.not() || it != "workflow" }
 
 /**
  * wa.me share URL for the WhatsApp stopgap, or null for an unusable
@@ -308,8 +352,9 @@ object Connectors {
         // Pass-4 M6: ONE scope definition shared with the device
         // flow (GitHubFence.GITHUB_DEFAULT_SCOPES). "workflow" is
         // NOT a default: it is an explicit opt-in only for pushing
-        // .github/workflows files, so a legacy workflow grant now
-        // correctly shows as excess scope on the card.
+        // .github/workflows files. Pass-5 M1: a workflow grant
+        // shows as excess on the card unless the persisted
+        // workflow-opt-in flag says it was deliberate.
         scopes = GITHUB_DEFAULT_SCOPES,
         configNeededByDefault = false,
         tokenHelpUrl = "https://github.com/settings/tokens",

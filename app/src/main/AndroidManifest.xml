@@ -99,10 +99,11 @@
             </intent-filter>
         </activity>
 
-        <!-- After reboot/update: only enqueues the resume check (posts a
-             "tap to resume" notification); never starts a foreground
-             service from boot. exported=false: BOOT_COMPLETED and
-             MY_PACKAGE_REPLACED are protected system broadcasts, which
+        <!-- After reboot/update: posts "tap to resume" prompts directly
+             (WorkManager resume-check only as fallback); never starts
+             a foreground service from boot. exported=false:
+             BOOT_COMPLETED and MY_PACKAGE_REPLACED are protected
+             system broadcasts, which
              the system still delivers to a non-exported receiver, but
              no other app can trigger this receiver with an explicit
              intent. -->
@@ -130,14 +131,18 @@
                 android:value="Fallback promotion only: honour the foreground-service start contract while checkpointing and stopping a user-started AI agent turn when the dataSync type is refused; no work runs under specialUse" />
         </service>
 
-        <!-- Checkpoint notification swipe-dismiss: clears that job's
-             resume checkpoint. Explicit PendingIntent only. -->
+        <!-- Checkpoint notification swipe-dismiss: tombstones + clears
+             that job's resume checkpoint and routes the dismiss into
+             the live AgentWorkService so it cannot be resurrected by
+             a later queue persist. Explicit PendingIntent only. -->
         <receiver
             android:name=".bg.CheckpointDismissReceiver"
             android:exported="false" />
 
         <!-- Firebase Cloud Messaging: token refresh + data-payload pushes
-             become agent_done notifications with deep-link extras.
+             become notifications on their own id range (never replacing
+             a local resume/needs-input prompt) with deep-link extras;
+             interrupted-type pushes carry the resume flag.
              exported=false; only FCM (via the MESSAGING_EVENT action,
              delivered by Play services) can reach it. Inert when Firebase
              is not configured in the build. -->

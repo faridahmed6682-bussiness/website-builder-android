@@ -7,8 +7,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -62,18 +60,12 @@ enum class VoiceTurnSource { VOICE }
 data class VoiceTurnInput(
     val text: String,
     val language: VoiceLanguage,
-    /** Same id as the visible chat conversation; null = adapter default. */
-    val conversationId: String? = null,
     val source: VoiceTurnSource = VoiceTurnSource.VOICE,
 )
 
 data class VoiceTurnResult(
     /** Full reply, mirrored to chat UI via the listener. Never spoken raw. */
     val replyText: String,
-    /** Optional agent-written short summary; preferred for TTS if present. */
-    val spokenSummary: String? = null,
-    val toolsUsed: List<String> = emptyList(),
-    val success: Boolean = true,
     /**
      * True when the reply ends in a question the user's next utterance
      * ANSWERS. While set, ambiguous one-word phrases ("বন্ধ", "আবার",
@@ -90,8 +82,6 @@ data class VoiceTurnResult(
 
 sealed interface VoiceAgentEvent {
     data class Progress(val message: String) : VoiceAgentEvent
-    data class ToolStarted(val toolName: String, val label: String? = null) : VoiceAgentEvent
-    data class ToolFinished(val toolName: String, val success: Boolean) : VoiceAgentEvent
 }
 
 /** Adapter over the chat AgentEngine turn. See contract notes above. */
@@ -151,7 +141,6 @@ data class VoiceBridgeConfig(
     /** Max waiting turns (excluding the one running). */
     val maxQueuedTurns: Int = 5,
     val summaryMaxChars: Int = 320,
-    val conversationId: String? = null,
     /** Speak "এরপরেই করছি" when a request queues behind current work. */
     val speakQueuedAck: Boolean = false,
     /** Recognizers sometimes double-fire a final result; ignore repeats. */
@@ -183,9 +172,14 @@ class VoiceToolBridge(
 
     private var workerJob: Job? = null
     private var currentSpeechJob: Job? = null
-    /** The one not-yet-speaking announcement job, if any (pass-2 M5):
-     *  a newer announcement replaces it instead of queueing behind it. */
-    private var pendingAnnouncementJob: Job? = null
+    /** Not-yet-speaking announcement jobs (pass-2 M5): a newer
+     *  announcement replaces a pending REPLACEABLE one instead of
+     *  queueing behind it. Pass-5 M4: a non-replaceable announcement
+     *  (queue-full notice, which may have preempted a summary) is
+     *  never replaced/cancelled by a later status/repeat/help line —
+     *  those wait behind it on the speech mutex. */
+    private val pendingAnnouncementJobs = mutableListOf<Job>()
+    private val nonReplaceableAnnouncements = mutableSetOf<Job>()
     private var generation = 0L
     /** Bumped by every interrupt/stop/close (pass-2 M4): speech that was
      *  queued before the bump must not start after it. */
@@ -216,7 +210,6 @@ class VoiceToolBridge(
     private var lastFinalAtMs = 0L
 
     private val _state = MutableStateFlow(VoiceBridgeState.LISTENING)
-    val state: StateFlow<VoiceBridgeState> = _state.asStateFlow()
     val isSpeaking: Boolean get() = speaking
     val isRunningTurn: Boolean get() = runningTurn
     val queuedCount: Int get() = synchronized(lock) { queue.count { it is QueuedItem.Turn } }
@@ -308,7 +301,11 @@ class VoiceToolBridge(
             // turn queued behind a summary always gets a spoken ack
             // right after it, even when the general queued-ack config
             // is off — silence for the whole summary felt ignored.
-            if (busy && (config.speakQueuedAck || speaking)) {
+            // Pass-5 L2: coalesce acks — several turns spoken over one
+            // summary queued one "এরপরেই করছি" each, spoken serially.
+            if (busy && (config.speakQueuedAck || speaking) &&
+                queue.none { it is QueuedItem.SpeakOnly }
+            ) {
                 queue.addLast(
                     QueuedItem.SpeakOnly(VoiceCommands.line(VoiceLine.QUEUED, language), language),
                 )
@@ -317,6 +314,15 @@ class VoiceToolBridge(
             ensureWorkerLocked()
         }
         if (queueFull) {
+            // Pass-5 L2: a queue-full final never ran, so it must not
+            // arm the duplicate window — an immediate retry used to get
+            // IGNORED_DUPLICATE ("একবারই চালু হয়েছে") for work that
+            // never started.
+            synchronized(lock) {
+                if (lastFinalNormalized == normalized) {
+                    lastFinalNormalized = null
+                }
+            }
             // Pass-4 L6: marked not-run, never an unmarked duplicate
             // chat bubble (retries mirrored one bubble each time).
             listener.onUserTranscriptNotRun(text, language)
@@ -324,7 +330,15 @@ class VoiceToolBridge(
                 // Pass-4 M4: while a summary is speaking, the notice
                 // preempts it instead of waiting silently behind it;
                 // repeat (আবার বলো) still replays the summary.
-                speakNow(preempt = speaking) {
+                // Pass-5 M4: never preempt a pending question+options
+                // (the answer would answer a question never heard) —
+                // the notice waits behind it. And the notice is
+                // non-replaceable: a status/repeat/help line arriving
+                // while it waits must not replace it.
+                speakNow(
+                    preempt = speaking && !questionPending,
+                    nonReplaceable = true,
+                ) {
                     VoiceCommands.line(VoiceLine.QUEUE_FULL, language) to language
                 }
             }
@@ -361,19 +375,43 @@ class VoiceToolBridge(
      * continue; only speech is cut. The epoch bump also stops speech
      * that is still waiting for the speech mutex from starting.
      */
-    fun interruptSpeaking() {
+    fun interruptSpeaking() = interruptSpeakingInternal(
+        preserveNonReplaceable = false,
+    )
+
+    /**
+     * [preserveNonReplaceable] (pass-5 M4): a preempting announcement
+     * cuts current speech but must not cancel a pending queue-full
+     * notice waiting for the mutex — the summary was cut FOR that
+     * notice. A user barge-in/tap ([interruptSpeaking]) cancels all.
+     * Note the epoch bump still applies: preserved jobs carry the old
+     * epoch, so [speak] exempts non-replaceable jobs from the epoch
+     * check via [speechEpochExempt].
+     */
+    private fun interruptSpeakingInternal(preserveNonReplaceable: Boolean) {
         val jobs: List<Job>
         synchronized(lock) {
             speechEpoch++
-            jobs = listOfNotNull(currentSpeechJob, pendingAnnouncementJob) +
-                speechJobs
+            val preserved = if (preserveNonReplaceable) {
+                pendingAnnouncementJobs.filter {
+                    it in nonReplaceableAnnouncements
+                }
+            } else {
+                emptyList()
+            }
+            jobs = listOfNotNull(currentSpeechJob) +
+                speechJobs.filter { it !in preserved }
             currentSpeechJob = null
-            pendingAnnouncementJob = null
-            speechJobs.clear()
+            pendingAnnouncementJobs.retainAll(preserved.toSet())
+            nonReplaceableAnnouncements.retainAll(preserved.toSet())
+            speechJobs.retainAll(preserved.toSet())
         }
         speaker.stopSpeaking()
         jobs.forEach { it.cancel() }
     }
+
+    /** Jobs whose speech survives an epoch bump (pass-5 M4). */
+    private val speechEpochExempt = mutableSetOf<Job>()
 
     /**
      * Speak an announcement that is not a user turn (service notices).
@@ -404,7 +442,9 @@ class VoiceToolBridge(
             queue.clear()
             jobs = listOfNotNull(workerJob, currentSpeechJob) + speechJobs
             currentSpeechJob = null
-            pendingAnnouncementJob = null
+            pendingAnnouncementJobs.clear()
+            nonReplaceableAnnouncements.clear()
+            speechEpochExempt.clear()
             speechJobs.clear()
         }
         speaker.stopSpeaking()
@@ -432,7 +472,9 @@ class VoiceToolBridge(
             // immediately after stop never overlaps the cancelled turn.
             jobs = listOfNotNull(workerJob, currentSpeechJob) + speechJobs
             currentSpeechJob = null
-            pendingAnnouncementJob = null
+            pendingAnnouncementJobs.clear()
+            nonReplaceableAnnouncements.clear()
+            speechEpochExempt.clear()
             speechJobs.clear()
         }
         speaker.stopSpeaking()
@@ -457,7 +499,9 @@ class VoiceToolBridge(
         val queued = queuedCount
         // Pass-4 L11: activity text is unbounded progress copy; the
         // spoken status line must stay a line.
-        val activity = currentActivity?.take(80)
+        val activity = currentActivity?.let {
+            VoiceCommands.truncateGraphemeSafe(it, 80)
+        }
         return when {
             runningTurn && language == VoiceLanguage.BENGALI ->
                 "কাজ চলছে" + (activity?.let { ": $it" } ?: "") + "।" +
@@ -526,12 +570,12 @@ class VoiceToolBridge(
 
     private suspend fun runTurn(item: QueuedItem.Turn, gen: Long) {
         runningTurn = true
-        currentActivity = item.text.take(60)
+        currentActivity = VoiceCommands.truncateGraphemeSafe(item.text, 60)
         setState(VoiceBridgeState.WORKING)
         notifyUpdate()
         try {
             val result = engine.runTurn(
-                VoiceTurnInput(item.text, item.language, config.conversationId),
+                VoiceTurnInput(item.text, item.language),
             ) { event -> onEngineEvent(event, gen) }
             if (synchronized(lock) { gen != generation || closed }) return // stopped meanwhile
             questionPending = result.questionPending
@@ -550,9 +594,7 @@ class VoiceToolBridge(
                 null
             }
             pendingOptionsLineText = optionsLine
-            val summarySource =
-                result.spokenSummary?.takeIf { it.isNotBlank() }
-                    ?: result.replyText
+            val summarySource = result.replyText
             val baseSummary = VoiceCommands.spokenSummary(
                 summarySource,
                 // Pass-4 L5: truncation marker follows the REPLY's
@@ -601,7 +643,7 @@ class VoiceToolBridge(
         // Mirror the failure to chat too: a spoken-only error
         // leaves the transcript showing a request with no reply.
         listener.onAgentReply(
-            VoiceTurnResult(replyText = line, success = false), line,
+            VoiceTurnResult(replyText = line), line,
         )
         notifyUpdate(line)
         speak(line, item.language)
@@ -611,10 +653,8 @@ class VoiceToolBridge(
         if (synchronized(lock) { gen != generation || closed }) return
         currentActivity = when (event) {
             is VoiceAgentEvent.Progress -> event.message
-            is VoiceAgentEvent.ToolStarted -> event.label ?: event.toolName
-            is VoiceAgentEvent.ToolFinished -> currentActivity
         }
-        if (event !is VoiceAgentEvent.ToolFinished) notifyUpdate()
+        notifyUpdate()
     }
 
     // -- Speech --------------------------------------------------------------
@@ -630,10 +670,11 @@ class VoiceToolBridge(
      */
     private fun speakNow(
         preempt: Boolean = false,
+        nonReplaceable: Boolean = false,
         line: () -> Pair<String, VoiceLanguage>,
     ) {
         if (synchronized(lock) { closed }) return
-        if (preempt) interruptSpeaking()
+        if (preempt) interruptSpeakingInternal(preserveNonReplaceable = true)
         val epoch = synchronized(lock) { speechEpoch }
         // Lazy start: register as the pending announcement BEFORE the
         // job can run, so a replacing announcement can always find it.
@@ -644,29 +685,38 @@ class VoiceToolBridge(
             // until speech actually STARTS (mutex acquired), so a
             // newer announcement replaces this one while it waits
             // instead of stale lines queueing in turn behind a summary.
-            speak(text, language, epoch) {
+            speak(text, language, epoch, epochExemptJob = job) {
                 synchronized(lock) {
-                    if (pendingAnnouncementJob === job) {
-                        pendingAnnouncementJob = null
-                    }
+                    pendingAnnouncementJobs.remove(job)
+                    nonReplaceableAnnouncements.remove(job)
                 }
             }
         }
-        val replaced: Job?
+        val replaced: List<Job>
         synchronized(lock) {
             if (closed) {
-                replaced = job
+                replaced = listOf(job)
             } else {
-                replaced = pendingAnnouncementJob
-                pendingAnnouncementJob = job
+                // Replace only pending replaceable announcements (M4).
+                replaced = pendingAnnouncementJobs.filter {
+                    it !in nonReplaceableAnnouncements
+                }
+                pendingAnnouncementJobs.removeAll(replaced.toSet())
+                pendingAnnouncementJobs.add(job)
+                if (nonReplaceable) {
+                    nonReplaceableAnnouncements.add(job)
+                    speechEpochExempt.add(job)
+                }
                 speechJobs.add(job)
             }
         }
-        replaced?.cancel()
+        replaced.forEach { it.cancel() }
         job.invokeOnCompletion {
             synchronized(lock) {
                 speechJobs.remove(job)
-                if (pendingAnnouncementJob === job) pendingAnnouncementJob = null
+                pendingAnnouncementJobs.remove(job)
+                nonReplaceableAnnouncements.remove(job)
+                speechEpochExempt.remove(job)
             }
         }
         if (synchronized(lock) { !closed }) job.start()
@@ -676,13 +726,22 @@ class VoiceToolBridge(
         text: String,
         language: VoiceLanguage,
         epoch: Long = synchronized(lock) { speechEpoch },
+        epochExemptJob: Job? = null,
         onStart: () -> Unit = {},
     ) {
         speechMutex.withLock {
             // Interrupted/stopped while waiting for the mutex: this
             // speech belongs to before the interrupt, do not start it
-            // over the user (pass-2 M4).
-            if (synchronized(lock) { closed || epoch != speechEpoch }) {
+            // over the user (pass-2 M4). Pass-5 M4 exemption: a
+            // non-replaceable queue-full notice survives the epoch bump
+            // of a later preempting announcement (close/stop still
+            // cancel its job outright, and [closed] still blocks it).
+            val epochStale = synchronized(lock) {
+                epoch != speechEpoch &&
+                    (epochExemptJob == null ||
+                        epochExemptJob !in speechEpochExempt)
+            }
+            if (synchronized(lock) { closed } || epochStale) {
                 // Pass-4 L10: epoch-cancelled queued speech must not
                 // leave the bridge (and panel) stuck at SPEAKING.
                 if (!closed && !runningTurn &&

@@ -219,7 +219,8 @@ class BrowserController(initialWebView: WebView) {
     private class LoadWaiter(
         val navId: Long,
         val expectedUrl: String?,
-        val callback: (String?) -> Unit,
+        // (finishedUrl, supersededByUserTap)
+        val callback: (String?, Boolean) -> Unit,
     )
     private val loadWaiters = mutableListOf<LoadWaiter>()
     private val navSeq = AtomicLong(0)
@@ -459,11 +460,15 @@ class BrowserController(initialWebView: WebView) {
                     // the agent load's redirect chain (redirects carry
                     // no gesture): it must not claim the agent waiter.
                     if (request.hasGesture() && activeNavId != 0L &&
-                        !waiterMatchesUrl(
-                            activeNavExpectedUrl, request.url.toString(),
-                        )
+                        request.url.toString().substringBefore('#') !=
+                        activeNavExpectedUrl?.substringBefore('#')
                     ) {
+                        // The user's tap supersedes the registered load:
+                        // fail its waiter at once instead of letting it
+                        // burn the load timeout holding the action mutex,
+                        // and never let the user's page complete it.
                         userNavDuringActive = true
+                        resumeWaiters(null, superseded = true)
                     }
                     promotePendingAllowance(request.url.toString())
                     // Redirects and in-page links must obey the same gate as
@@ -496,7 +501,7 @@ class BrowserController(initialWebView: WebView) {
                     // resolve happens in shouldInterceptRequest, off the
                     // UI thread — DNS must never block this callback).
                     if (origin != dnsAllowance && origin != privateAllowance &&
-                        cachedDnsVerdict(host) == false
+                        cachedDnsVerdict(host, DNS_MAIN_FRAME_TTL_MS) == false
                     ) {
                         val msg = "Blocked navigation: $host resolves to a private/local address."
                         lastMainFrameError = msg
@@ -521,6 +526,26 @@ class BrowserController(initialWebView: WebView) {
                 // allowance; subresources from the previous page cannot.
                 if (request.isForMainFrame) {
                     promotePendingAllowance(request.url.toString())
+                    // Follow the redirect chain hop by hop: server
+                    // redirects do not re-fire onPageStarted, so the
+                    // intercept is where a cross-origin hop (apex->www,
+                    // http->https, SSO) is seen. Anchored: only a hop
+                    // matching the expected origin, or a later hop of an
+                    // already-claimed chain, may move the expectation;
+                    // a user-gesture tap never claims the waiter.
+                    synchronized(loadWaiters) {
+                        val navId = activeNavId
+                        if (navId != 0L && !userNavDuringActive &&
+                            !request.hasGesture() &&
+                            waiterClaimMatches(
+                                activeNavExpectedUrl, request.url.toString(),
+                                claimed = startedNavId == navId,
+                            )
+                        ) {
+                            startedNavId = navId
+                            activeNavExpectedUrl = request.url.toString()
+                        }
+                    }
                 }
                 if (scheme != "http" && scheme != "https") return blockedResponse()
                 val host = request.url.host?.lowercase()
@@ -550,7 +575,16 @@ class BrowserController(initialWebView: WebView) {
                 }
                 if (isLiteralIpHost(host)) return null
                 val verdict = dnsVerdict(
-                    host, DNS_CACHE_TTL_MS, request.isForMainFrame,
+                    host,
+                    // Main-frame hops re-resolve on the short TTL: the
+                    // request that actually loads (redirect included)
+                    // must not accept a 16-60s-old verdict (audit M6).
+                    if (request.isForMainFrame) {
+                        DNS_MAIN_FRAME_TTL_MS
+                    } else {
+                        DNS_CACHE_TTL_MS
+                    },
+                    request.isForMainFrame,
                 )
                 if (verdict == true) return null
                 // The user themselves tapped this link (real gesture;
@@ -601,15 +635,19 @@ class BrowserController(initialWebView: WebView) {
                     // may claim its waiter: an in-page/user navigation
                     // to another origin must not complete the agent's
                     // load with the user's URL (audit L6).
-                    if (activeNavId != 0L && !userNavDuringActive &&
-                        (startedNavId == activeNavId ||
-                            waiterMatchesUrl(activeNavExpectedUrl, url))
-                    ) {
-                        // Claim, then follow the redirect chain: the
-                        // expected URL moves with each hop so a
-                        // cross-origin redirect still completes.
-                        startedNavId = activeNavId
-                        activeNavExpectedUrl = url
+                    synchronized(loadWaiters) {
+                        if (activeNavId != 0L && !userNavDuringActive &&
+                            waiterClaimMatches(
+                                activeNavExpectedUrl, url,
+                                claimed = startedNavId == activeNavId,
+                            )
+                        ) {
+                            // Claim, then follow the redirect chain:
+                            // the expected URL moves with each hop so a
+                            // cross-origin redirect still completes.
+                            startedNavId = activeNavId
+                            activeNavExpectedUrl = url
+                        }
                     }
                     promotePendingAllowance(url)
                     val pending = pendingAllowance
@@ -632,7 +670,7 @@ class BrowserController(initialWebView: WebView) {
                 val blockedStart = host != null && scheme != null &&
                     ((needsPrivateAllowanceParts(scheme, host, uri.port) &&
                         origin != privateAllowance) ||
-                        (cachedDnsVerdict(host) == false &&
+                        (cachedDnsVerdict(host, DNS_MAIN_FRAME_TTL_MS) == false &&
                             origin != dnsAllowance && origin != privateAllowance))
                 if (!blockedStart) lastMainFrameError = null
                 // A main-frame load of any other origin ends the
@@ -652,7 +690,7 @@ class BrowserController(initialWebView: WebView) {
                 val blocked = agentBlockedOrigin
                 if (origin != null && blocked != null && origin != blocked &&
                     origin.scheme == "https" && !isPrivateHost(origin.host) &&
-                    cachedDnsVerdict(origin.host) != false
+                    cachedDnsVerdict(origin.host, DNS_MAIN_FRAME_TTL_MS) != false
                 ) {
                     agentBlockedOrigin = null
                 }
@@ -836,10 +874,15 @@ class BrowserController(initialWebView: WebView) {
                 // click must not spring it unannounced: confirm first,
                 // naming the origin, accepted types and multiplicity.
                 val origin = originOfUrl(request.url)?.display() ?: "This site"
+                // Page-controlled text in a confirmation: cap each
+                // type and strip bidi/control chars (audit L6).
                 val acceptNote = request.acceptTypes
                     .filter { it.isNotBlank() }
                     .take(8)
+                    .map { cleanAgentText(it, 40) }
+                    .filter { it.isNotBlank() }
                     .joinToString(", ")
+                    .take(160)
                     .ifBlank { "any file type" }
                 val approved = confirmWithUser(
                     ConfirmationRequest(
@@ -949,8 +992,12 @@ class BrowserController(initialWebView: WebView) {
                                 JsDialogRequest(
                                     kind = kind,
                                     url = url,
-                                    message = (message ?: "").take(MAX_DIALOG_CHARS),
-                                    defaultValue = defaultValue?.take(MAX_DIALOG_CHARS),
+                                    message = cleanDialogText(
+                                        message ?: "", MAX_DIALOG_CHARS,
+                                    ),
+                                    defaultValue = defaultValue?.let {
+                                        cleanDialogText(it, MAX_DIALOG_CHARS)
+                                    },
                                 )
                             )
                         } catch (e: CancellationException) {
@@ -1040,7 +1087,9 @@ class BrowserController(initialWebView: WebView) {
             } else {
                 " (size unknown)"
             }
-            val pathNote = uri.path?.takeIf { it.isNotBlank() && it != "/" } ?: ""
+            val pathNote = uri.path
+                ?.takeIf { it.isNotBlank() && it != "/" }
+                ?.let { cleanAgentText(it, 120) } ?: ""
             val execNote = if (isExecutableDownload(fileName, safeMimeType)) {
                 " WARNING: this looks like an app/program file. Installing or " +
                     "running files from websites can harm your phone."
@@ -1077,6 +1126,15 @@ class BrowserController(initialWebView: WebView) {
             // hop is the exact user-opened origin.
             val cookie = CookieManager.getInstance().getCookie(url)
             val referer = webView.url?.takeIf { originOfUrl(it)?.host == host }
+            if (!sessionEpochCurrent(epoch)) {
+                // Switch landed between the epoch check above and the
+                // jar read: the captured cookies may be the next
+                // account's. Discard, never send (audit L2).
+                onError?.invoke(
+                    "Download cancelled: the browser account changed."
+                )
+                return@launch
+            }
             if (!downloadSlots.tryAcquire()) {
                 onError?.invoke(
                     "Download refused: $MAX_CONCURRENT_DOWNLOADS downloads already in progress."
@@ -1161,7 +1219,7 @@ class BrowserController(initialWebView: WebView) {
                 )
             }
             if (!allowedPrivate && hopOrigin != dnsAllowance && !isLiteralIpHost(host)) {
-                if (dnsVerdict(host, DNS_CACHE_TTL_MS, mainFrame = true) != true) {
+                if (dnsVerdict(host, DNS_MAIN_FRAME_TTL_MS, mainFrame = true) != true) {
                     throw IllegalStateException(
                         "$host resolves to a private/local address; download refused"
                     )
@@ -1241,12 +1299,16 @@ class BrowserController(initialWebView: WebView) {
                     } else {
                         ""
                     }
+                    val finalPathNote = uri.path
+                        ?.takeIf { it.isNotBlank() && it != "/" }
+                        ?.let { cleanAgentText(it, 120) } ?: ""
                     // Blocking IO thread waits; the dialog runs on main.
                     val approved = runBlocking { confirmWithUser(
                         ConfirmationRequest(
                             title = "Download changed — continue?",
                             message = "This download redirected to " +
-                                "${hopOrigin?.display() ?: host} and will save " +
+                                "${hopOrigin?.display() ?: host}$finalPathNote" +
+                                " and will save " +
                                 "“$finalName”" +
                                 (if (effectiveMime.isNullOrBlank()) {
                                     ""
@@ -1417,31 +1479,54 @@ class BrowserController(initialWebView: WebView) {
         }
     }
 
-    private fun resumeWaiters(url: String?, all: Boolean = false) {
+    private fun resumeWaiters(
+        url: String?,
+        all: Boolean = false,
+        superseded: Boolean = false,
+    ) {
         // Waiters are keyed to the navigation that registered them: a
         // page finish completes only that navigation's waiter, never
         // another caller's (user vs agent). about:blank finishes (tab
         // blanking on clear/switch) match no navigation and resume none.
+        // A claimed chain (its start/hop was seen) finishes at ANY
+        // origin: server redirects land cross-origin without another
+        // onPageStarted, and origin-matching the finish burned the
+        // whole load timeout on a page that loaded fine (audit M1).
+        // A null url (renderer crash / user-tap supersede) resumes the
+        // active waiter at once instead of timing out.
         val waiters = synchronized(loadWaiters) {
-            if (all) {
-                val copy = loadWaiters.toList()
-                loadWaiters.clear()
-                copy
-            } else if (url == "about:blank") {
-                emptyList()
-            } else {
-                val id = if (startedNavId != 0L) startedNavId else activeNavId
-                val match = loadWaiters.firstOrNull {
-                    val expected = if (it.navId == activeNavId) {
-                        activeNavExpectedUrl
-                    } else {
-                        it.expectedUrl
-                    }
-                    it.navId == id && !userNavDuringActive &&
-                        waiterMatchesUrl(expected, url)
+            when {
+                all -> {
+                    val copy = loadWaiters.toList()
+                    loadWaiters.clear()
+                    copy
                 }
-                if (match != null) loadWaiters.remove(match)
-                listOfNotNull(match)
+                url == "about:blank" -> emptyList()
+                url == null -> {
+                    val id = if (startedNavId != 0L) startedNavId else activeNavId
+                    val match = loadWaiters.firstOrNull { it.navId == id }
+                    if (match != null) loadWaiters.remove(match)
+                    listOfNotNull(match)
+                }
+                else -> {
+                    val id = if (startedNavId != 0L) startedNavId else activeNavId
+                    val match = loadWaiters.firstOrNull {
+                        val expected = if (it.navId == activeNavId) {
+                            activeNavExpectedUrl
+                        } else {
+                            it.expectedUrl
+                        }
+                        it.navId == id &&
+                            waiterFinishMatches(
+                                expected, url,
+                                claimed = startedNavId == it.navId &&
+                                    startedNavId != 0L,
+                                userNavDuringActive = userNavDuringActive,
+                            )
+                    }
+                    if (match != null) loadWaiters.remove(match)
+                    listOfNotNull(match)
+                }
             }
         }
         if (!all && waiters.isNotEmpty()) {
@@ -1449,32 +1534,35 @@ class BrowserController(initialWebView: WebView) {
             activeNavId = 0L
             activeNavExpectedUrl = null
         }
-        waiters.forEach { it.callback(url) }
+        waiters.forEach { it.callback(url, superseded) }
     }
 
     private fun addWaiter(
         navId: Long,
         expectedUrl: String?,
-        waiter: (String?) -> Unit,
+        waiter: (String?, Boolean) -> Unit,
     ) {
         synchronized(loadWaiters) {
             loadWaiters.add(LoadWaiter(navId, expectedUrl, waiter))
         }
     }
 
-    private fun removeWaiter(waiter: (String?) -> Unit) {
+    private fun removeWaiter(waiter: (String?, Boolean) -> Unit) {
         synchronized(loadWaiters) { loadWaiters.removeAll { it.callback === waiter } }
     }
 
     /** Register a load waiter for a fresh navigation id; returns the id. */
-    private fun beginNavigation(expectedUrl: String? = null): Long {
-        val id = navSeq.incrementAndGet()
-        activeNavId = id
-        startedNavId = 0L
-        activeNavExpectedUrl = expectedUrl
-        userNavDuringActive = false
-        return id
-    }
+    private fun beginNavigation(expectedUrl: String? = null): Long =
+        // Atomic vs intercept-thread claim: a hop of the previous load
+        // must not claim the new navigation mid-registration.
+        synchronized(loadWaiters) {
+            val id = navSeq.incrementAndGet()
+            activeNavId = id
+            startedNavId = 0L
+            activeNavExpectedUrl = expectedUrl
+            userNavDuringActive = false
+            id
+        }
 
     // ------------------------------------------------------------------ budget / pause
 
@@ -1590,6 +1678,11 @@ class BrowserController(initialWebView: WebView) {
 
     private suspend fun navigateInternal(rawUrl: String, allowPrivateNetwork: Boolean = false): Result<String?> {
         chargeAction()?.let { return Result.failure(it) }
+        // Bind the whole navigation (DNS wait + private-network
+        // confirmation) to this session epoch: an approval left open
+        // across a clear+reopen must not load into the new session
+        // (audit M5).
+        val epoch = sessionEpoch.get()
         val url = normalizeUrl(rawUrl)
             ?: return Result.failure(BrowserError.NavigationBlocked(rawUrl, "empty or unusable address"))
         gate(url, allowPrivateNetwork)?.let { return Result.failure(it) }
@@ -1648,9 +1741,11 @@ class BrowserController(initialWebView: WebView) {
         // already passed, so a refused attempt never touched the user's
         // existing allowance.
         if (paused) return Result.failure(BrowserError.Paused())
-        if (!sessionReady) {
+        if (!sessionEpochCurrent(epoch)) {
             return Result.failure(
-                BrowserError.PageError("Browser session is not ready.")
+                BrowserError.PageError(
+                    "Browser session changed; navigation cancelled."
+                )
             )
         }
         val armPrivate = allowPrivateNetwork && needsPrivateAllowance(url)
@@ -1663,7 +1758,7 @@ class BrowserController(initialWebView: WebView) {
             agentBlockedOrigin = origin
             origin?.let { rememberUserOrigin(it) }
         }
-        return loadAndWait(url, agentAction = true)
+        return loadAndWait(url, agentAction = true, epoch = epoch)
     }
 
     /** User-typed navigation from the address bar: no budget, LAN allowed. */
@@ -1685,6 +1780,7 @@ class BrowserController(initialWebView: WebView) {
     }
 
     private suspend fun navigateUserInternal(rawUrl: String): Result<String?> {
+        val epoch = sessionEpoch.get()
         val url = normalizeUrl(rawUrl)
             ?: return Result.failure(BrowserError.NavigationBlocked(rawUrl, "empty or unusable address"))
         if (destroyed) return Result.failure(BrowserError.PageError("Browser tab is closed."))
@@ -1717,17 +1813,25 @@ class BrowserController(initialWebView: WebView) {
             }
             if (verdict == false && origin != null) needsDns = true
         }
+        if (!sessionEpochCurrent(epoch)) {
+            return Result.failure(
+                BrowserError.PageError(
+                    "Browser session changed; navigation cancelled."
+                )
+            )
+        }
         armPendingAllowance(url, origin, needsPrivate, needsDns)
         if ((needsPrivate || needsDns) && origin != null) {
             agentBlockedOrigin = origin
             rememberUserOrigin(origin)
         }
-        return loadAndWait(url)
+        return loadAndWait(url, epoch = epoch)
     }
 
     private suspend fun loadAndWait(
         url: String,
         agentAction: Boolean = false,
+        epoch: Long = -1L,
     ): Result<String?> = withContext(Dispatchers.Main) {
         if (destroyed) {
             return@withContext Result.failure(BrowserError.PageError("Browser tab is closed."))
@@ -1738,9 +1842,10 @@ class BrowserController(initialWebView: WebView) {
             pendingAllowance = null
             return@withContext Result.failure(BrowserError.Paused())
         }
-        if (!sessionReady) {
-            // Account switch / clear closed the session while this
-            // navigation was queued or confirming: do not load.
+        if (!sessionReady || (epoch >= 0 && !sessionEpochCurrent(epoch))) {
+            // Account switch / clear closed (or closed+reopened) the
+            // session while this navigation was queued or confirming:
+            // do not load on the old approval (audit M5).
             pendingAllowance = null
             return@withContext Result.failure(
                 BrowserError.PageError("Browser session is not ready; navigation paused.")
@@ -1758,9 +1863,13 @@ class BrowserController(initialWebView: WebView) {
             return@withContext Result.success(redactUrlForAgent(webView.url ?: url))
         }
         val navId = beginNavigation(url)
+        var superseded = false
         val finished = withTimeoutOrNull(LOAD_TIMEOUT_MS) {
             suspendCancellableCoroutine<String?> { cont ->
-                val waiter: (String?) -> Unit = { if (cont.isActive) cont.resume(it) }
+                val waiter: (String?, Boolean) -> Unit = { finishedUrl, sup ->
+                    superseded = sup
+                    if (cont.isActive) cont.resume(finishedUrl)
+                }
                 addWaiter(navId, url, waiter)
                 cont.invokeOnCancellation { removeWaiter(waiter) }
                 webView.loadUrl(url)
@@ -1779,6 +1888,11 @@ class BrowserController(initialWebView: WebView) {
         }
         when {
             agentAction && paused -> Result.failure(BrowserError.Paused())
+            superseded -> Result.failure(
+                BrowserError.PageError(
+                    "Navigation was superseded by the user's own tap."
+                )
+            )
             error != null -> Result.failure(BrowserError.PageError(error))
             finished == null ->
                 Result.failure(BrowserError.PageError("Timed out loading $url (page may still be loading)."))
@@ -1796,8 +1910,8 @@ class BrowserController(initialWebView: WebView) {
             val navId = beginNavigation(expectedUrl)
             withTimeoutOrNull(LOAD_TIMEOUT_MS) {
                 suspendCancellableCoroutine<String?> { cont ->
-                    val waiter: (String?) -> Unit = {
-                        if (cont.isActive) cont.resume(it)
+                    val waiter: (String?, Boolean) -> Unit = { finishedUrl, _ ->
+                        if (cont.isActive) cont.resume(finishedUrl)
                     }
                     addWaiter(navId, expectedUrl, waiter)
                     cont.invokeOnCancellation { removeWaiter(waiter) }
@@ -1830,6 +1944,7 @@ class BrowserController(initialWebView: WebView) {
 
     private suspend fun reloadInternal(): Result<String?> {
         chargeAction()?.let { return Result.failure(it) }
+        val epoch = sessionEpoch.get()
         val current = withContext(Dispatchers.Main) { webView.url }
         if (current != null) {
             dnsGate(current)?.let { return Result.failure(it) }
@@ -1855,7 +1970,7 @@ class BrowserController(initialWebView: WebView) {
                         privateAllowance = null
                         dnsAllowance = null
                         pendingAllowance = null
-                        loadAndWait(url, agentAction = true)
+                        loadAndWait(url, agentAction = true, epoch = epoch)
                     }
             }
         }
@@ -1930,6 +2045,7 @@ class BrowserController(initialWebView: WebView) {
     }
 
     private suspend fun historyMove(back: Boolean): Result<String?> {
+        val epoch = sessionEpoch.get()
         // Pre-resolve the history target (agent navigation): refuse to
         // land on a name that now resolves onto the LAN.
         val target = withContext(Dispatchers.Main) {
@@ -1943,14 +2059,17 @@ class BrowserController(initialWebView: WebView) {
             }
         }
         if (target != null) dnsGate(target)?.let { return Result.failure(it) }
-        return historyMoveMain(back)
+        return historyMoveMain(back, epoch)
     }
 
-    private suspend fun historyMoveMain(back: Boolean): Result<String?> = withContext(Dispatchers.Main) {
+    private suspend fun historyMoveMain(
+        back: Boolean,
+        epoch: Long = -1L,
+    ): Result<String?> = withContext(Dispatchers.Main) {
         // Refusals first, allowance clearing after: a paused/session-
         // closed attempt must not break the user's open LAN page.
         if (paused) return@withContext Result.failure(BrowserError.Paused())
-        if (!sessionReady) {
+        if (!sessionReady || (epoch >= 0 && !sessionEpochCurrent(epoch))) {
             return@withContext Result.failure(
                 BrowserError.PageError("Browser session is not ready.")
             )
@@ -1984,9 +2103,13 @@ class BrowserController(initialWebView: WebView) {
         }
         lastMainFrameError = null
         val navId = beginNavigation(historyTargetUrl)
+        var superseded = false
         val finished = withTimeoutOrNull(LOAD_TIMEOUT_MS) {
             suspendCancellableCoroutine<String?> { cont ->
-                val waiter: (String?) -> Unit = { if (cont.isActive) cont.resume(it) }
+                val waiter: (String?, Boolean) -> Unit = { finishedUrl, sup ->
+                    superseded = sup
+                    if (cont.isActive) cont.resume(finishedUrl)
+                }
                 addWaiter(navId, historyTargetUrl, waiter)
                 cont.invokeOnCancellation { removeWaiter(waiter) }
                 if (back) webView.goBack() else webView.goForward()
@@ -1995,6 +2118,11 @@ class BrowserController(initialWebView: WebView) {
         val error = lastMainFrameError
         when {
             paused -> Result.failure(BrowserError.Paused())
+            superseded -> Result.failure(
+                BrowserError.PageError(
+                    "Navigation was superseded by the user's own tap."
+                )
+            )
             error != null -> Result.failure(BrowserError.PageError(error))
             // A timeout is reported, not dressed as success.
             finished == null -> Result.failure(
@@ -2015,6 +2143,9 @@ class BrowserController(initialWebView: WebView) {
 
     private suspend fun snapshotInternal(): Result<Snapshot> {
         chargeAction()?.let { return Result.failure(it) }
+        // Epoch-bound (audit M5): content read before an account
+        // switch must not be returned into the new session.
+        val epoch = sessionEpoch.get()
         // Capture the generation BEFORE evaluating: if the page navigates
         // mid-evaluation the refs belong to the old page and must read as
         // stale, not be re-stamped with the new page's generation.
@@ -2022,14 +2153,31 @@ class BrowserController(initialWebView: WebView) {
         val text = evalFixed(JS_SNAPSHOT)
             .getOrElse { return Result.failure(it) }
             ?: return Result.failure(BrowserError.PageError("Snapshot failed (page not ready?)."))
-        snapshotGeneration = gen
         // Re-gate after evaluating (with a fresh DNS verdict): the page
         // may have navigated onto the LAN/cleartext while the expression
         // ran, in which case the text may describe that private page and
         // must not be handed back.
         gateCurrentPageResolved()?.let { return Result.failure(it) }
+        if (!sessionEpochCurrent(epoch)) {
+            return Result.failure(
+                BrowserError.PageError(
+                    "Browser session changed; take a new snapshot " +
+                        "to see the current page."
+                )
+            )
+        }
         val page = withContext(Dispatchers.Main) { webView.url to webView.title }
         val (url, title) = page
+        if (!sessionEpochCurrent(epoch)) {
+            return Result.failure(
+                BrowserError.PageError(
+                    "Browser session changed; take a new snapshot " +
+                        "to see the current page."
+                )
+            )
+        }
+        // Stamp only once the content is confirmed current-session.
+        snapshotGeneration = gen
         return Result.success(
             Snapshot(
                 url = redactUrlForAgent(url),
@@ -2050,12 +2198,20 @@ class BrowserController(initialWebView: WebView) {
 
     private suspend fun readTextInternal(): Result<String> {
         chargeAction()?.let { return Result.failure(it) }
+        val epoch = sessionEpoch.get()
         val text = evalFixed(JS_READ_TEXT)
             .getOrElse { return Result.failure(it) }
             ?: return Result.failure(BrowserError.PageError("Could not read page text."))
         // Re-gate after evaluating (see snapshot): text read from a page
         // that landed on the LAN/cleartext mid-evaluation is not returned.
         gateCurrentPageResolved()?.let { return Result.failure(it) }
+        if (!sessionEpochCurrent(epoch)) {
+            return Result.failure(
+                BrowserError.PageError(
+                    "Browser session changed; read the current page again."
+                )
+            )
+        }
         return Result.success(text.take(MAX_TEXT_CHARS))
     }
 
@@ -2069,9 +2225,25 @@ class BrowserController(initialWebView: WebView) {
 
     private suspend fun screenshotInternal(): Result<Bitmap> {
         chargeAction()?.let { return Result.failure(it) }
+        val epoch = sessionEpoch.get()
         gateCurrentPageResolved()?.let { return Result.failure(it) }
+        if (!sessionEpochCurrent(epoch)) {
+            return Result.failure(
+                BrowserError.PageError(
+                    "Browser session changed; screenshot the current page again."
+                )
+            )
+        }
         return withContext(Dispatchers.Main) {
             if (paused) return@withContext Result.failure(BrowserError.Paused())
+            if (!sessionEpochCurrent(epoch)) {
+                return@withContext Result.failure(
+                    BrowserError.PageError(
+                        "Browser session changed; screenshot the " +
+                            "current page again."
+                    )
+                )
+            }
             // Gate and draw in the same main-thread block so the page
             // cannot swap to a LAN/cleartext page between check and draw.
             gateCurrentPage()?.let { return@withContext Result.failure(it) }
@@ -2101,6 +2273,15 @@ class BrowserController(initialWebView: WebView) {
                 full
             }
             if (scaled !== full) full.recycle()
+            if (!sessionEpochCurrent(epoch)) {
+                scaled.recycle()
+                return@withContext Result.failure(
+                    BrowserError.PageError(
+                        "Browser session changed; screenshot the " +
+                            "current page again."
+                    )
+                )
+            }
             Result.success(scaled)
         }
     }
@@ -2401,7 +2582,9 @@ class BrowserController(initialWebView: WebView) {
         if (dest.isBlank()) return ""
         val uri = runCatching { Uri.parse(dest) }.getOrNull()
         val host = uri?.host ?: return ""
-        val path = uri.path?.takeIf { it.isNotBlank() && it != "/" } ?: ""
+        val path = uri.path
+            ?.takeIf { it.isNotBlank() && it != "/" }
+            ?.let { cleanAgentText(it, 120) } ?: ""
         // Full origin (scheme+host+port): a LAN prompt on :8080 must not
         // look like the router's :80, and cleartext must be visible.
         val origin = originStringOf(dest) ?: host
@@ -2549,7 +2732,9 @@ class BrowserController(initialWebView: WebView) {
             )
         }
         val host = runCatching { Uri.parse(url).host?.lowercase() }.getOrNull()
-        if (host != null && cachedDnsVerdict(host) == false) {
+        if (host != null &&
+            cachedDnsVerdict(host, DNS_MAIN_FRAME_TTL_MS) == false
+        ) {
             return BrowserError.NavigationBlocked(
                 url,
                 "$host resolves to a private/local address; agent access is blocked",
@@ -2872,6 +3057,53 @@ class BrowserController(initialWebView: WebView) {
         }
 
         /**
+         * Pure: may this main-frame start/hop claim (or keep following)
+         * the registered navigation's waiter? Anchored at the expected
+         * origin for the first hop; once claimed, redirect hops at any
+         * origin keep the chain (audit M1).
+         */
+        internal fun waiterClaimMatches(
+            expectedUrl: String?,
+            url: String?,
+            claimed: Boolean,
+        ): Boolean =
+            !url.isNullOrBlank() && url != "about:blank" &&
+                (claimed || waiterMatchesUrl(expectedUrl, url))
+
+        /**
+         * Pure: does this finish complete the registered waiter? A
+         * claimed chain finishes at any origin (cross-origin server
+         * redirect); an unclaimed finish must still match the expected
+         * origin, and a user tap during the load means the finish is
+         * the user's page, never the waiter's.
+         */
+        internal fun waiterFinishMatches(
+            expectedUrl: String?,
+            url: String?,
+            claimed: Boolean,
+            userNavDuringActive: Boolean,
+        ): Boolean {
+            if (url.isNullOrBlank() || url == "about:blank") return false
+            if (userNavDuringActive) return false
+            return claimed || waiterMatchesUrl(expectedUrl, url)
+        }
+
+        /**
+         * Page dialog text for the user: bidi/control stripped (newlines
+         * kept), capped. A page must not spoof the dialog's meaning
+         * with direction overrides (audit L6).
+         */
+        internal fun cleanDialogText(raw: String, maxChars: Int): String =
+            raw.filter { c ->
+                c == '\n' || c == '\t' ||
+                    (c.code >= 0x20 && c.code != 0x7F &&
+                        c.code !in 0x202A..0x202E &&
+                        c.code !in 0x2066..0x2069 &&
+                        c.code != 0x200E && c.code != 0x200F &&
+                        c.code != 0xFEFF)
+            }.take(maxChars)
+
+        /**
          * Page-controlled text handed to the agent (title): bidi and
          * control characters stripped, whitespace collapsed, capped.
          */
@@ -3062,12 +3294,13 @@ class BrowserController(initialWebView: WebView) {
                 if (originStringOf(approvedUrl) != originStringOf(finalUrl)) {
                     return true
                 }
+                // Path AND query: a same-path redirect that swaps the
+                // query (different file/token) is a different download
+                // than approved (audit L6).
                 val approvedPath = approvedUrl.substringAfter("://", "")
-                    .substringAfter('/', "").substringBefore('?')
-                    .substringBefore('#')
+                    .substringAfter('/', "").substringBefore('#')
                 val finalPath = finalUrl.substringAfter("://", "")
-                    .substringAfter('/', "").substringBefore('?')
-                    .substringBefore('#')
+                    .substringAfter('/', "").substringBefore('#')
                 if (approvedPath != finalPath) return true
             }
             val aMime = approvedMime?.lowercase()?.substringBefore(';')?.trim()
@@ -3159,6 +3392,14 @@ class BrowserController(initialWebView: WebView) {
         )
         private val PAYMENT_TOKENS = setOf("cvv", "cvc", "cvn", "iban", "card")
 
+        // Bengali sensitive stems match as a word prefix: suffixes
+        // attach directly (পাসওয়ার্ডটি, কার্ডের), so whole-word
+        // matching missed them (audit L5). পিন stays whole-word only
+        // (it prefixes ordinary names).
+        private val BENGALI_SENSITIVE_STEMS = listOf(
+            "পাসওয়ার্ড", "ওটিপি", "গোপন", "কার্ড",
+        )
+
         private fun haystackSensitive(parts: List<String>): Boolean {
             // Strip trailing digits per word: otp1 / pin1 / pwd1 /
             // secret1 are the same fields as otp / pin / pwd / secret.
@@ -3166,6 +3407,10 @@ class BrowserController(initialWebView: WebView) {
                 .map { it.trimEnd { c -> c.isDigit() } }
                 .filter { it.isNotEmpty() }
             if (words.any { it in SENSITIVE_TOKENS }) return true
+            if (words.any { word ->
+                    BENGALI_SENSITIVE_STEMS.any { word.startsWith(it) }
+                }
+            ) return true
             val compact = words.joinToString("")
             return SENSITIVE_COMPACT.any { it in compact }
         }
@@ -3260,13 +3505,68 @@ class BrowserController(initialWebView: WebView) {
                 if (max != null && max in 3..8) {
                     return "short numeric code field (inputmode=${probe.inputmode}, maxlength=$max)"
                 }
-                if (probe.pattern.isNotBlank() &&
-                    Regex("""\[0-9\]|\\d""").containsMatchIn(probe.pattern)
-                ) {
+                if (numericPatternLooksLikeCode(probe.pattern)) {
                     return "numeric-pattern code field"
                 }
             }
             return null
+        }
+
+        /**
+         * Pure: a numeric pattern shaped like a short code
+         * (`[0-9]{6}`, `\d{4}`, `[0-9][0-9][0-9][0-9]`) vs an ordinary
+         * quantity/price/phone pattern (`[0-9]+`, `[0-9]{10}`), which
+         * the agent may type into (audit L5).
+         */
+        internal fun numericPatternLooksLikeCode(pattern: String): Boolean {
+            if (pattern.isBlank() || pattern.length > 256) return false
+            val digitClass = Regex("""\[0-9\]|\\d""")
+            if (!digitClass.containsMatchIn(pattern)) return false
+            val bounded = Regex("""\{(\d+)(,(\d*))?\}""")
+                .findAll(pattern)
+                .any { m ->
+                    val min = m.groupValues[1].toIntOrNull() ?: return@any false
+                    // {3,} is open-ended (quantity), not a short code.
+                    if (m.groupValues[2].isNotEmpty() &&
+                        m.groupValues[3].isEmpty()
+                    ) {
+                        return@any false
+                    }
+                    val max = m.groupValues[3].toIntOrNull() ?: min
+                    min in 3..8 && max in 3..8
+                }
+            if (bounded) return true
+            // Repeated single-digit classes with no open quantifier.
+            if ('+' in pattern || '*' in pattern) return false
+            val repeats = digitClass.findAll(pattern).count()
+            return repeats in 3..8 && pattern.length <= 40
+        }
+
+        /**
+         * Pure: does [label] name [host] as a host token, not merely
+         * contain it as a substring (`notexample.com` does not name
+         * `example.com`; `example.com.evil.example` does not either)?
+         */
+        internal fun labelNamesHost(label: String, host: String): Boolean {
+            val hay = label.lowercase()
+            val needle = host.lowercase()
+            if (needle.isBlank()) return false
+            var from = 0
+            while (true) {
+                val idx = hay.indexOf(needle, from)
+                if (idx < 0) return false
+                val before = if (idx == 0) null else hay[idx - 1]
+                val afterIdx = idx + needle.length
+                val after = if (afterIdx >= hay.length) null else hay[afterIdx]
+                val beforeOk = before == null ||
+                    !(before.isLetterOrDigit() || before == '.' || before == '-')
+                val afterOk = after == null ||
+                    !(after.isLetterOrDigit() || after == '-') &&
+                    !(after == '.' && afterIdx + 1 < hay.length &&
+                        hay[afterIdx + 1].isLetterOrDigit())
+                if (beforeOk && afterOk) return true
+                from = idx + 1
+            }
         }
 
         private val SENSITIVE_CLICK_PHRASES = listOf(
@@ -3415,7 +3715,7 @@ class BrowserController(initialWebView: WebView) {
                     // Full host only: a label saying "example" does
                     // not name example.evil.example (audit L5).
                     val namesDestination = labelSources.any { label ->
-                        destHost in label
+                        labelNamesHost(label, destHost)
                     }
                     if (!namesDestination) {
                         return "go to another site ($destOrigin)"
@@ -3515,6 +3815,12 @@ class BrowserController(initialWebView: WebView) {
             }
         }
 
+        /** Pure: single-flight key; main-frame lookups never queue
+         *  behind a subresource lookup for the same host (audit L1). */
+        internal fun dnsInFlightKey(host: String, mainFrame: Boolean): String =
+            host.lowercase() + if (mainFrame) "|main" else "|sub"
+
+
         /**
          * Single-flight resolution: parallel requests for one uncached
          * host share one lookup instead of filling the pool, and a
@@ -3522,8 +3828,9 @@ class BrowserController(initialWebView: WebView) {
          * (its result still lands in the cache).
          */
         private fun resolveBounded(host: String, mainFrame: Boolean): Boolean? {
+            val key = dnsInFlightKey(host, mainFrame)
             val mine = java.util.concurrent.CompletableFuture<Boolean?>()
-            val existing = dnsInFlight.putIfAbsent(host, mine)
+            val existing = dnsInFlight.putIfAbsent(key, mine)
             if (existing != null) {
                 return try {
                     existing.get(
@@ -3544,13 +3851,13 @@ class BrowserController(initialWebView: WebView) {
                     }
                     putDnsVerdict(host, verdict, System.currentTimeMillis())
                     mine.complete(verdict)
-                    dnsInFlight.remove(host, mine)
+                    dnsInFlight.remove(key, mine)
                 }
             } catch (e: Exception) {
                 // Pool+queue saturated: fail closed, cache nothing
                 // (a queued-unknown would block the host for the
                 // unknown TTL even though no lookup ran).
-                dnsInFlight.remove(host, mine)
+                dnsInFlight.remove(key, mine)
                 mine.complete(null)
                 return null
             }
@@ -3999,11 +4306,14 @@ class BrowserController(initialWebView: WebView) {
               }
               function capText(v,n){return (v||'').substring(0,n);}
               function txtOf(el){
-                // Containers: slice textContent instead of materialising
-                // full innerText of a huge subtree just to truncate it.
+                // Cap at source (audit L4): a huge subtree must not
+                // materialise full innerText (layout) per element just
+                // to truncate it to 240 chars.
+                var tc=el.textContent||'';
+                if(tc.length>2000)return capText(tc,240);
                 var leaf=!el.children||el.children.length===0||
                   /^(BUTTON|A|LABEL|H[1-6]|OPTION)$/.test(el.tagName);
-                var raw=leaf?(el.innerText||el.textContent||''):(el.textContent||'');
+                var raw=leaf?(el.innerText||tc):tc;
                 return capText(raw,240);
               }
               function clean(v){return (v||'').replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069\u200e\u200f\ufeff]+/g,' ').replace(/\s+/g,' ').trim();}
@@ -4086,14 +4396,18 @@ class BrowserController(initialWebView: WebView) {
                   state+=' submit';
                 }
                 var ac2=(el.getAttribute('autocomplete')||'').toLowerCase();
-                var hay2=((el.getAttribute('name')||'')+' '+(el.id||'')+' '+
-                  (el.getAttribute('aria-label')||'')+' '+(el.getAttribute('placeholder')||'')+' '+
-                  (typeof el.className==='string'?el.className:'')).toLowerCase();
+                var hay2=(capText(el.getAttribute('name'),160)+' '+
+                  capText(el.id,160)+' '+
+                  capText(el.getAttribute('aria-label'),160)+' '+
+                  capText(el.getAttribute('placeholder'),160)+' '+
+                  capText(typeof el.className==='string'?el.className:'',256))
+                  .toLowerCase().substring(0,512);
                 var compact2=hay2.replace(/[^a-z0-9]+/g,'');
                 if((el.tagName==='INPUT'&&(el.getAttribute('type')||'').toLowerCase()==='password')||
                    /(^|\s)(current-password|new-password|one-time-code|cc-[a-z-]+)(\s|$)/.test(ac2)||
                    /password|passwd|passphrase|userpass|credential|passcode|onetimecode|verificationcode|confirmationcode|securitycode|cardnumber|creditcard|cvv|cvc|bankaccount|privatekey|apikey|accesstoken|totp|expdate|expiry|expirationdate|sortcode|passportnumber/.test(compact2)||
-                   /(^|[^a-z])(pin|otp|totp|2fa|mfa|ssn|iban|pwd|pass|auth|credential)([0-9]*)([^a-z0-9]|$)/.test(hay2)){
+                   /(^|[^a-z])(pin|otp|totp|2fa|mfa|ssn|iban|pwd|pass|auth|credential)([0-9]*)([^a-z0-9]|$)/.test(hay2)||
+                   /পাসওয়ার্ড|ওটিপি|গোপন|কার্ড/.test(hay2)){
                   state+=' sensitive';
                 }
                 var line='- '+roleOf(el)+(name?' "'+name.replace(/"/g,"'")+'"':'')+' [ref='+ref+']'+state;
@@ -4138,9 +4452,11 @@ class BrowserController(initialWebView: WebView) {
             function wbAttr(el,n){try{return el.getAttribute?(el.getAttribute(n)||''):'';}catch(e){return '';}}
             function wbCap(v,n){return String(v==null?'':v).substring(0,n);}
             function wbText(el){
+              var tc=el.textContent||'';
+              if(tc.length>2000)return wbCap(tc,240);
               var leaf=!el.children||el.children.length===0||
                 /^(BUTTON|A|LABEL|H[1-6]|OPTION)$/.test(el.tagName);
-              var raw=leaf?(el.innerText||el.textContent||''):(el.textContent||'');
+              var raw=leaf?(el.innerText||tc):tc;
               return wbCap(raw,240);
             }
             function wbVisible(el){
@@ -4409,6 +4725,7 @@ class BrowserController(initialWebView: WebView) {
                  /(^|\s)(current-password|new-password|one-time-code|cc-[a-z-]+|transaction-amount)(\s|$)/.test(ac)||
                  /password|passwd|passphrase|userpass|credential|passcode|onetimecode|authcode|otpcode|verificationcode|confirmationcode|securitycode|cardnumber|creditcard|debitcard|cardholder|cardexpiry|cvv|cvc|bankaccount|accountnumber|routingnumber|sortcode|privatekey|apikey|secretkey|accesstoken|refreshtoken|socialsecurity|nationalid|passportnumber|paymentpin|transactionpin|mpin|totp|expdate|expiry|expirationdate/.test(compact)||
                  /(^|[^a-z])(pin|otp|totp|2fa|mfa|ssn|iban|pwd|pw|pass|secret|token|card|expiry|auth|credential)([0-9]*)([^a-z0-9]|$)/.test(hay)||
+                 /পাসওয়ার্ড|ওটিপি|গোপন|কার্ড/.test(hay)||
                  probe.name.toLowerCase()==='code'||probe.id.toLowerCase()==='code'){
                 return 'err password/OTP/payment/secret fields are never typed into by the agent; the user must enter it';
               }
@@ -4428,8 +4745,12 @@ class BrowserController(initialWebView: WebView) {
                  probe.maxlength&&+probe.maxlength>=3&&+probe.maxlength<=8){
                 return 'err short numeric code field; the user must enter it';
               }
-              if((probe.inputmode==='numeric'||probe.inputmode==='decimal')&&
-                 probe.pattern&&(/\[0-9\]|\\d/.test(probe.pattern))){
+              var pat=probe.pattern||'';
+              var patCode=/(\[0-9\]|\\d)\{([3-8])(,[3-8])?\}/.test(pat)||
+                (pat.length<=40&&!/[+*]/.test(pat)&&
+                 ((pat.match(/\[0-9\]|\\d/g)||[]).length>=3&&
+                  (pat.match(/\[0-9\]|\\d/g)||[]).length<=8));
+              if((probe.inputmode==='numeric'||probe.inputmode==='decimal')&&patCode){
                 return 'err numeric-pattern code field; the user must enter it';
               }
               if(el.disabled||el.readOnly)return 'err field is disabled or read-only';

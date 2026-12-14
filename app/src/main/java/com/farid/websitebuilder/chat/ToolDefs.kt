@@ -301,14 +301,57 @@ object ToolDefs {
      * subdomain labels), or a long search query. Short, ordinary
      * fetches/searches stay ungated.
      */
-    fun isExfilRisk(name: String, args: JsonValue.Obj): Boolean = when (name) {
-        WEB_FETCH, BROWSE_NAVIGATE -> {
-            val url = args.optString("url")
-            urlTailLength(url) > 40 || urlHostLength(url) > 48 ||
-                url.length > 160
+    /**
+     * Cumulative outbound budget after a private read (pass-5 H3):
+     * chunked short calls (39-char URL tails, 80-char queries)
+     * each stay under the per-call thresholds, so the gate also
+     * fires once the turn/session total of outbound characters
+     * would exceed this. Approval of a gated call resets the
+     * budget in the engine; ordinary short fetches/searches
+     * (a few chars of tail/query each) stay ungated for a long
+     * research turn.
+     */
+    const val EXFIL_OUTBOUND_BUDGET_CHARS = 80
+
+    /**
+     * Characters one outbound call could carry off-device: URL
+     * tail (path/query/fragment) plus host length beyond an
+     * ordinary hostname (subdomain-label channel), or the search
+     * query length. Zero for non-outbound tools.
+     */
+    fun outboundChars(name: String, args: JsonValue.Obj): Int =
+        when (name) {
+            WEB_FETCH, BROWSE_NAVIGATE -> {
+                val url = args.optString("url")
+                urlTailLength(url) +
+                    (urlHostLength(url) - 24).coerceAtLeast(0)
+            }
+            WEB_SEARCH -> args.optString("query").length
+            else -> 0
         }
-        WEB_SEARCH -> args.optString("query").length > 80
-        else -> false
+
+    fun isExfilRisk(
+        name: String,
+        args: JsonValue.Obj,
+        outboundCharsBefore: Int = 0,
+    ): Boolean {
+        // Cumulative chunking gate (pass-5 H3), checked first so
+        // a sequence of individually-short calls still gates.
+        if (outboundChars(name, args) > 0 &&
+            outboundCharsBefore + outboundChars(name, args) >
+            EXFIL_OUTBOUND_BUDGET_CHARS
+        ) {
+            return true
+        }
+        return when (name) {
+            WEB_FETCH, BROWSE_NAVIGATE -> {
+                val url = args.optString("url")
+                urlTailLength(url) > 40 || urlHostLength(url) > 48 ||
+                    url.length > 160
+            }
+            WEB_SEARCH -> args.optString("query").length > 80
+            else -> false
+        }
     }
 
     /**
@@ -326,12 +369,18 @@ object ToolDefs {
         args: JsonValue.Obj,
         writeTargetExists: Boolean = false,
         privateDataRead: Boolean = false,
+        outboundCharsBefore: Int = 0,
     ): Boolean {
         // After a private-data read, outbound calls carrying a
         // long URL tail / host / search query gate as possible
         // exfiltration even when their plain policy would not
-        // (pass-4 H2).
-        if (privateDataRead && isExfilRisk(name, args)) return true
+        // (pass-4 H2); the cumulative budget gates chunked short
+        // calls too (pass-5 H3).
+        if (privateDataRead &&
+            isExfilRisk(name, args, outboundCharsBefore)
+        ) {
+            return true
+        }
         return when (name) {
             DELETE_FILE -> true
             WRITE_FILE -> writeTargetExists ||
@@ -521,7 +570,7 @@ object ToolDefs {
             BROWSE_CLICK,
             "Click the element with the given ref from the latest " +
                 "browse_snapshot (e.g. \"e12\").",
-            props("ref" to str("Element ref from browse_snapshot.", 64)),
+            props("ref" to str("Element ref from browse_snapshot.", 128)),
             required = listOf("ref"),
         ),
         tool(
@@ -530,7 +579,7 @@ object ToolDefs {
                 "into the currently focused field). Set submit=true to press " +
                 "Enter / submit the form afterwards.",
             props(
-                "ref" to str("Element ref from browse_snapshot; optional.", 64),
+                "ref" to str("Element ref from browse_snapshot; optional.", 128),
                 "text" to str("Text to type.", 10_000),
                 "submit" to bool("Submit after typing. Default false."),
             ),
@@ -625,7 +674,8 @@ object ToolDefs {
                 "message" to str("Commit message.", 1_000),
                 "files" to mapOf(
                     "type" to "array",
-                    "description" to "1-50 files to write in this commit.",
+                    "description" to "1-50 files to write in this commit; " +
+                        "total content at most 512000 chars.",
                     "minItems" to 1,
                     "maxItems" to 50,
                     "items" to mapOf(

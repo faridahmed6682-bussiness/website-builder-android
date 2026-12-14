@@ -121,13 +121,74 @@ class App : Application() {
      * without waiting for a process restart. Safe signed-out: the
      * sync layer returns Unavailable immediately.
      */
+    private val restoreLock = Any()
+    private var restoreRunning = false
+    private var restoreRerun = false
+
     fun restoreCloudChats() {
+        // Coalesce (audit L6): onCreate + sign-in + account switch
+        // must not overlap restores; a call landing mid-restore
+        // requests exactly one rerun (the account may have changed)
+        // instead of launching a parallel restore+sync.
+        synchronized(restoreLock) {
+            if (restoreRunning) {
+                restoreRerun = true
+                return
+            }
+            restoreRunning = true
+        }
         CoroutineScope(Dispatchers.IO).launch {
-            runCatching { chatSync.restoreAll() }
-            // Push local-only chats/tombstones the restore could not
-            // cover (ChatSync hook: restore, then scheduleSyncAll).
-            runCatching { chatSync.scheduleSyncAll() }
-            broadcastSessionsChanged()
+            while (true) {
+                // Surface partial restore (pass-5 M9): skipped /
+                // truncated / failed docs were discarded, so chats
+                // silently never arrived.
+                val restore = runCatching { chatSync.restoreAll() }
+                    .getOrNull()
+                if (restore != null &&
+                    (restore.skippedDocCount > 0 ||
+                        restore.truncated ||
+                        restore.failures.isNotEmpty())
+                ) {
+                    val parts = mutableListOf<String>()
+                    if (restore.skippedDocCount > 0) {
+                        parts += "${restore.skippedDocCount}টি চ্যাট " +
+                            "পড়া যায়নি বলে বাদ গেছে"
+                    }
+                    if (restore.truncated) {
+                        parts += "চ্যাট অনেক বেশি বলে সবগুলো " +
+                            "আনা যায়নি"
+                    }
+                    if (restore.failures.isNotEmpty()) {
+                        parts += "${restore.failures.size}টি চ্যাট " +
+                            "আনতে সমস্যা হয়েছে"
+                    }
+                    runCatching {
+                        Notifications.notifySafe(
+                            this@App,
+                            Notifications.doneId("cloud-restore"),
+                            Notifications.agentDoneNotification(
+                                this@App, "cloud-restore", null,
+                                "চ্যাট ফিরিয়ে আনা আংশিক হয়েছে",
+                                parts.joinToString("। ") +
+                                    "। আবার সাইন ইন করলে আবার " +
+                                    "চেষ্টা হবে।",
+                                onlyAlertOnce = true,
+                            ),
+                        )
+                    }
+                }
+                // Push local-only chats/tombstones the restore could
+                // not cover (ChatSync hook: restore, then syncAll).
+                runCatching { chatSync.scheduleSyncAll() }
+                runCatching { broadcastSessionsChanged() }
+                synchronized(restoreLock) {
+                    if (!restoreRerun) {
+                        restoreRunning = false
+                        return@launch
+                    }
+                    restoreRerun = false
+                }
+            }
         }
     }
 
@@ -222,7 +283,28 @@ class App : Application() {
                             intent.getBooleanExtra(
                                 EXTRA_PRE_AUTHORIZED_EDITS, false,
                             ),
+                            intent.getStringExtra(EXTRA_JOB_ID),
                         )
+                    }
+                }
+                AgentWorkService.ACTION_TURN_REJECTED,
+                AgentWorkService.ACTION_CHECKPOINT_DISMISSED -> {
+                    // P5-BG-15: the send was rejected queue-full or
+                    // its resume prompt dismissed — drop the
+                    // in-memory stash so a later job in this chat
+                    // never polls the dead turn's text.
+                    val sendId = intent.getStringExtra(
+                        AgentWorkService.EXTRA_SEND_ID,
+                    )?.takeIf { it.isNotBlank() }
+                    val chatId = intent.getStringExtra(
+                        AgentWorkService.EXTRA_CHAT_ID,
+                    )?.takeIf { it.isNotBlank() }
+                    if (sendId != null) {
+                        pendingTurns.removeBySendId(sendId)
+                    } else if (chatId != null) {
+                        // No send binding: only the head could be
+                        // this job's, and only if it is unbound too.
+                        pendingTurns.removeUnboundHead(chatId)
                     }
                 }
                 MainActivity.ACTION_CALL_CONTROL -> {
@@ -245,6 +327,9 @@ class App : Application() {
         val filter = IntentFilter().apply {
             addAction(MainActivity.ACTION_SEND_MESSAGE)
             addAction(MainActivity.ACTION_CALL_CONTROL)
+            // P5-BG-15 stash-drop signals (package-scoped sends).
+            addAction(AgentWorkService.ACTION_TURN_REJECTED)
+            addAction(AgentWorkService.ACTION_CHECKPOINT_DISMISSED)
         }
         // Custom actions: RECEIVER_NOT_EXPORTED is mandatory on Android 13+.
         // Senders scope their broadcasts to our package, so delivery works.
@@ -255,21 +340,14 @@ class App : Application() {
 
     // ------------------------------------------------- resume after death
 
-    /** Label/options/error state for the in-flight rich live reply. */
-    @Volatile
-    private var pendingLiveReplyMeta: LiveReplyMeta? = null
+    /** Label/options/error state for in-flight rich live replies. */
+    private val pendingLiveReplyMeta = LiveReplyMetaStash()
 
-    private fun consumeLiveReplyMeta(text: String): LiveReplyMeta? {
-        val meta = pendingLiveReplyMeta ?: return null
-        pendingLiveReplyMeta = null
-        // Only the reply it was stashed for, and only promptly: a
-        // stale meta must never label a later, unrelated reply.
-        val fresh = System.currentTimeMillis() - meta.atMs in 0..60_000L
-        return meta.takeIf { fresh && it.text == text }
-    }
+    private fun consumeLiveReplyMeta(text: String): LiveReplyMeta? =
+        pendingLiveReplyMeta.consume(text)
 
-    /** Resume taps already handled this process, by job id. */
-    private val handledResumeJobs = ConcurrentHashMap.newKeySet<String>()
+    /** Resume taps already handled, by job id (expiring, audit L6). */
+    private val handledResumeJobs = HandledResumeJobs()
     /** FGS-refused resume attempts per job, with the tap's start time. */
     private val resumeAttempts = ConcurrentHashMap<String, Pair<Int, Long>>()
 
@@ -313,7 +391,14 @@ class App : Application() {
             AgentCheckpoint.findResumable(this, tappedJobId)
         } else {
             AgentCheckpoint.load(this)
-        } ?: return // stale prompt: that job is gone
+        }
+        if (checkpoint == null) {
+            // Stale prompt: that job is gone. Consume the flag
+            // (BG-06) or every later activity resume re-checks it
+            // and a future checkpoint could surprise-resume.
+            intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
+            return
+        }
         // Waiting on an answer is not resumable work; the chat (already
         // selected via bg_chat_id) is where the user replies. Consume
         // the flag so every later resume does not re-check (and a later
@@ -323,19 +408,31 @@ class App : Application() {
             return
         }
         val jobId = checkpoint.jobId
-        if (AgentWorkService.state.value.running) return // already running
+        if (AgentWorkService.state.value.running) {
+            // Another job is running (BG-06): consume this tap's
+            // flag and re-offer resume prompts for deferred jobs
+            // instead of silently swallowing the tap — and do NOT
+            // mark the job handled, so its prompt stays resumable.
+            intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
+            runCatching { ResumeCheckWorker.postResumePrompts(this) }
+            return
+        }
         // Prune stale attempt counters so the map cannot grow for
         // the process lifetime (audit L2).
         val pruneNow = System.currentTimeMillis()
         resumeAttempts.entries.removeIf { pruneNow - it.value.second > 60_000L }
-        if (!handledResumeJobs.add(jobId)) return
+        if (!handledResumeJobs.tryAcquire(jobId)) return
         val chatId = checkpoint.chatId?.takeIf { it.isNotBlank() }
-        val stored = chatId?.let { PendingTurnStore.load(this, it) }
+        // P5-BG-03: only THIS job's/send's text — never a newer
+        // same-chat send's.
+        val stored = chatId?.let {
+            PendingTurnStore.load(this, it, jobId, checkpoint.sendId)
+        }
         if (chatId == null || stored == null) {
             // Surface it instead of silently doing nothing: the job is
             // interrupted and its text is gone (pre-fix checkpoint or
             // over-cap prompt), so the user must re-send.
-            handledResumeJobs.remove(jobId)
+            handledResumeJobs.release(jobId)
             intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
             // Only THIS job: another job's slot/queue entry must
             // survive a dead tap for this one.
@@ -363,7 +460,7 @@ class App : Application() {
         // copy either way, and clear-on-Done uses the same text.
         stashPendingTurn(
             chatId, stored.text, stored.mode, stored.sendId,
-            stored.preAuthorizedProjectEdits,
+            stored.preAuthorizedProjectEdits, jobId = jobId,
         )
         // Promote a queued/deferred job into the checkpoint slot
         // before starting, so the service's own checkpoint saves and
@@ -373,7 +470,8 @@ class App : Application() {
         runCatching { AgentCheckpoint.promoteQueued(this, jobId) }
         broadcastAgentEvent(chatId, type = "status", text = "আগের কাজ আবার শুরু হচ্ছে…")
         val started = AgentWorkService.start(
-            this, AgentJob(jobId, chatId, checkpoint.label),
+            this,
+            AgentJob(jobId, chatId, checkpoint.label, checkpoint.sendId),
         )
         if (started) {
             intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
@@ -383,7 +481,7 @@ class App : Application() {
             // so started/resumed can retry this same tap). Only surface
             // the failure once created+started+resumed have all refused,
             // instead of erroring and then succeeding a beat later.
-            handledResumeJobs.remove(jobId)
+            handledResumeJobs.release(jobId)
             // Attempts count per tap, not per process: a stale counter
             // from an earlier tap (only 2 callbacks fired) must not
             // prime the next tap to give up early.
@@ -432,7 +530,7 @@ class App : Application() {
         // Every exit path releases the resume id (audit L2): the
         // pending-turn-missing return and non-cancellation throws
         // used to leak it, silently ignoring a later resume tap.
-        handledResumeJobs.remove(job.jobId)
+        handledResumeJobs.release(job.jobId)
     }
 
     private suspend fun runAgentTurnInner(
@@ -446,7 +544,10 @@ class App : Application() {
         // A cap-dropped turn fails THIS job explicitly (audit L1)
         // instead of shifting every queued job by one and letting
         // the last job re-run the persisted newest text.
-        val polled = sessionId?.let { pendingTurns.pollTurn(it) }
+        // P5-BG-03: match the job's send binding in memory too.
+        val polled = sessionId?.let {
+            pendingTurns.pollTurn(it, job.sendId)
+        }
         if (sessionId != null && polled is PendingTurnQueue.Poll.Dropped) {
             val message = "অনেকগুলো বার্তা একসাথে এসেছে — বার্তাটি আবার পাঠান।"
             broadcastAgentEvent(sessionId, type = "error", text = message)
@@ -455,7 +556,9 @@ class App : Application() {
         }
         val pending = sessionId?.let { id ->
             (polled as? PendingTurnQueue.Poll.Turn)?.turn
-                ?: PendingTurnStore.load(this, id)?.let {
+                ?: PendingTurnStore.load(
+                    this, id, job.jobId, job.sendId,
+                )?.let {
                     PendingTurn(
                         it.text, it.mode, it.sendId,
                         it.preAuthorizedProjectEdits,
@@ -479,7 +582,7 @@ class App : Application() {
         runCatching { Prefs.get(this).agentMode = mode }
         progress(job.label)
         val engine = newEngine(sessionId, mode)
-        registerActiveEngine(sessionId, engine)
+        registerActiveEngine(sessionId, engine, EngineKind.TYPED)
         val result = try {
             engine.runTurn(
                 TurnRequest(
@@ -500,7 +603,7 @@ class App : Application() {
         } catch (e: CancellationException) {
             // Timeout-cancel keeps the persisted turn; allow its resume
             // tap to re-run it (user-stop clears the turn in the service).
-            handledResumeJobs.remove(job.jobId)
+            handledResumeJobs.release(job.jobId)
             broadcastAgentEvent(sessionId, type = "status", text = "থামানো হয়েছে")
             broadcastAgentEvent(sessionId, type = "done")
             // Partial turn is persisted locally; sync it too.
@@ -525,7 +628,7 @@ class App : Application() {
         // debounced Firestore sync (no-op signed-out).
         runCatching { chatSync.markDirty(sessionId) }
         broadcastSessionsChanged()
-        handledResumeJobs.remove(job.jobId)
+        handledResumeJobs.release(job.jobId)
         val question = result.pendingQuestion
         return when {
             question != null -> {
@@ -553,6 +656,7 @@ class App : Application() {
                 // and NeedsInput keep theirs (resume tap / next answer).
                 PendingTurnStore.clearIfMatches(
                     this, sessionId, pending.text, pending.sendId,
+                    jobId = job.jobId,
                 )
                 // Clean finish: clear the workspace/sidecar/global
                 // checkpoint marks. NeedsInput and error keep theirs
@@ -636,7 +740,7 @@ class App : Application() {
         val sessionId = callSessionId()
         val mode = Prefs.get(this).agentMode
         val engine = newEngine(sessionId, mode, spoken = true)
-        registerActiveEngine(sessionId, engine)
+        registerActiveEngine(sessionId, engine, EngineKind.LIVE)
         try {
             val result = engine.runTurn(
                 TurnRequest(
@@ -647,7 +751,9 @@ class App : Application() {
                     // Spoken turn: destructive/external actions keep
                     // their confirmation gate (no screen review).
                     spoken = true,
-                    clientTurnId = UUID.randomUUID().toString(),
+                    clientTurnId = liveClientTurnId(sessionId, spoken),
+                    preAuthorizedProjectEdits =
+                        consumeLivePreAuthorizedEdits(sessionId),
                     // Same honest capability notes as a typed turn
                     // (image mode must say so on voice turns too).
                     systemPrompt = systemPromptFor(mode),
@@ -691,14 +797,14 @@ class App : Application() {
                 ?: result.text.ifBlank {
                     "দুঃখিত, উত্তর পাওয়া যায়নি। আবার বলুন।"
                 }
-            pendingLiveReplyMeta = LiveReplyMeta(
+            pendingLiveReplyMeta.offer(LiveReplyMeta(
                 sessionId = sessionId,
                 text = replyText,
                 options = result.pendingOptions,
                 trainsOnPrompts = result.trainsOnPrompts,
                 isError = isError,
                 atMs = System.currentTimeMillis(),
-            )
+            ))
             // Full reply returns to the bridge: chat gets it whole
             // via onReply, TTS speaks only the short summary.
             return LiveCallReply(
@@ -710,14 +816,14 @@ class App : Application() {
             throw e
         } catch (e: Exception) {
             val message = "দুঃখিত, কাজটি হয়নি। আবার বলুন।"
-            pendingLiveReplyMeta = LiveReplyMeta(
+            pendingLiveReplyMeta.offer(LiveReplyMeta(
                 sessionId = sessionId,
                 text = message,
                 options = emptyList(),
                 trainsOnPrompts = false,
                 isError = true,
                 atMs = System.currentTimeMillis(),
-            )
+            ))
             return LiveCallReply(text = message)
         } finally {
             unregisterActiveEngine(sessionId, engine)
@@ -726,8 +832,11 @@ class App : Application() {
         }
     }
 
-    private fun registerActiveEngine(sessionId: String, engine: AgentEngine) =
-        Companion.registerActiveEngine(sessionId, engine)
+    private fun registerActiveEngine(
+        sessionId: String,
+        engine: AgentEngine,
+        kind: EngineKind,
+    ) = Companion.registerActiveEngine(sessionId, engine, kind)
 
     private fun unregisterActiveEngine(sessionId: String, engine: AgentEngine) =
         Companion.unregisterActiveEngine(sessionId, engine)
@@ -913,6 +1022,9 @@ class App : Application() {
          */
         const val EXTRA_SEND_ID = "send_id"
 
+        /** Broadcast extra carrying the job id (P5-BG-03 binding). */
+        const val EXTRA_JOB_ID = "job_id"
+
         /** Broadcast/intent extra: user pre-approved project edits. */
         const val EXTRA_PRE_AUTHORIZED_EDITS = "pre_authorized_edits"
 
@@ -926,6 +1038,73 @@ class App : Application() {
          */
         @Volatile
         var activeCallSessionId: String? = null
+
+        // Spoken pre-authorisation (chat-engine M4): the
+        // approve-edits toggle arms the next LIVE turn for the
+        // same chat too, expiring after 30 minutes, consumed by
+        // that turn. Without it every background spoken edit was
+        // denied UNAVAILABLE with no way to pre-approve.
+        private val livePreAuthLock = Any()
+        private var livePreAuthSessionId: String? = null
+        private var livePreAuthExpiresAtMs: Long = 0L
+
+        fun armLivePreAuthorizedEdits(sessionId: String) {
+            synchronized(livePreAuthLock) {
+                livePreAuthSessionId = sessionId
+                livePreAuthExpiresAtMs =
+                    System.currentTimeMillis() + 30 * 60 * 1000L
+            }
+        }
+
+        fun disarmLivePreAuthorizedEdits(sessionId: String) {
+            synchronized(livePreAuthLock) {
+                if (livePreAuthSessionId == sessionId) {
+                    livePreAuthSessionId = null
+                    livePreAuthExpiresAtMs = 0L
+                }
+            }
+        }
+
+        internal fun consumeLivePreAuthorizedEdits(
+            sessionId: String,
+        ): Boolean = synchronized(livePreAuthLock) {
+            val armed = livePreAuthSessionId == sessionId &&
+                System.currentTimeMillis() <= livePreAuthExpiresAtMs
+            if (armed) {
+                livePreAuthSessionId = null
+                livePreAuthExpiresAtMs = 0L
+            }
+            armed
+        }
+
+        // Live-call idempotency (M3d): a bridge retry of the same
+        // utterance for the same chat inside the window reuses
+        // the turn id, so the engine returns the stored reply
+        // instead of re-executing side effects.
+        private val liveTurnLock = Any()
+        private var lastLiveTurnKey: String? = null
+        private var lastLiveTurnId: String? = null
+        private var lastLiveTurnAtMs: Long = 0L
+
+        internal fun liveClientTurnId(
+            sessionId: String,
+            spoken: String,
+        ): String = synchronized(liveTurnLock) {
+            val key = sessionId + "\n" + spoken.trim()
+            val now = System.currentTimeMillis()
+            val existing = lastLiveTurnId
+            if (existing != null && lastLiveTurnKey == key &&
+                now - lastLiveTurnAtMs in 0..90_000L
+            ) {
+                existing
+            } else {
+                val fresh = UUID.randomUUID().toString()
+                lastLiveTurnKey = key
+                lastLiveTurnId = fresh
+                lastLiveTurnAtMs = now
+                fresh
+            }
+        }
 
         private val pendingTurns = PendingTurnQueue()
 
@@ -950,6 +1129,7 @@ class App : Application() {
             mode: String,
             sendId: String? = null,
             preAuthorizedProjectEdits: Boolean = false,
+            jobId: String? = null,
         ) {
             if (sessionId.isBlank() || text.isBlank()) return
             // Queued per session: a rapid second send no longer
@@ -969,7 +1149,7 @@ class App : Application() {
                 runCatching {
                     PendingTurnStore.save(
                         instance, sessionId, text, mode, sendId,
-                        preAuthorizedProjectEdits,
+                        preAuthorizedProjectEdits, jobId = jobId,
                     )
                 }
             }
@@ -985,6 +1165,20 @@ class App : Application() {
         fun reEnableRouterKey(keyId: String) {
             if (::instance.isInitialized) {
                 runCatching { instance.router.reEnableKey(keyId) }
+            }
+        }
+
+        /**
+         * Pass-5 M4 (auth/keys): key test / health success. Clears
+         * the Router disabled flag + key-level park but keeps
+         * per-model quota parks, so a daily-exhausted key the pool
+         * deliberately keeps parked is not immediately re-sent.
+         * KeysUi test-success and ApiHealthChecker revive call
+         * this; manual re-enable keeps [reEnableRouterKey].
+         */
+        fun clearRouterKeyDisabledOnly(keyId: String) {
+            if (::instance.isInitialized) {
+                runCatching { instance.router.clearDisabledOnly(keyId) }
             }
         }
 
@@ -1017,49 +1211,41 @@ class App : Application() {
 
         // ---- active engines (Stop -> engine.cancel()/isRunning) ----
 
-        private val activeEngines =
-            ConcurrentHashMap<String, MutableSet<AgentEngine>>()
+        private val activeEngines = ActiveEngineRegistry<AgentEngine>(
+            isRunning = { it.isRunning },
+            cancel = { it.cancel() },
+        )
 
         internal fun registerActiveEngine(
             sessionId: String,
             engine: AgentEngine,
-        ) {
-            activeEngines.getOrPut(sessionId) {
-                ConcurrentHashMap.newKeySet()
-            }.add(engine)
-        }
+            kind: EngineKind,
+        ) = activeEngines.register(sessionId, engine, kind)
 
         internal fun unregisterActiveEngine(
             sessionId: String,
             engine: AgentEngine,
-        ) {
-            activeEngines[sessionId]?.remove(engine)
-            if (activeEngines[sessionId]?.isEmpty() == true) {
-                activeEngines.remove(sessionId)
-            }
-        }
+        ) = activeEngines.unregister(sessionId, engine)
 
         /**
          * Cancel the running engine turn(s) for a chat directly.
          * The service STOP still runs for queue/checkpoint cleanup;
          * this makes Stop bite even if the service state lags.
-         * True when an engine was actually running.
+         * [kind] scopes the cancel: ending a call must not cancel a
+         * typed background turn in the same chat, and the typed Stop
+         * must not cancel a voice turn (audit M2). Null (chat
+         * delete) cancels both. True when an engine was running.
          */
-        fun cancelActiveEngine(sessionId: String): Boolean {
-            val engines = activeEngines[sessionId] ?: return false
-            var cancelled = false
-            for (engine in engines) {
-                if (engine.isRunning) {
-                    engine.cancel()
-                    cancelled = true
-                }
-            }
-            return cancelled
-        }
+        fun cancelActiveEngine(
+            sessionId: String,
+            kind: EngineKind? = null,
+        ): Boolean = activeEngines.cancel(sessionId, kind)
 
         /** True while an engine turn for this chat is running. */
-        fun isEngineRunning(sessionId: String): Boolean =
-            activeEngines[sessionId]?.any { it.isRunning } == true
+        fun isEngineRunning(
+            sessionId: String,
+            kind: EngineKind? = null,
+        ): Boolean = activeEngines.isRunning(sessionId, kind)
     }
 }
 
@@ -1090,6 +1276,125 @@ internal data class LiveReplyMeta(
     val isError: Boolean,
     val atMs: Long,
 )
+
+/** Which surface a running engine turn belongs to (audit M2). */
+enum class EngineKind { TYPED, LIVE }
+
+/**
+ * Running engines per session, kind-tagged (audit M1/M2). Register
+ * and unregister are atomic per session ([ConcurrentHashMap]
+ * computeIfAbsent/compute): the previous getOrPut + remove-if-empty
+ * shape could lose a concurrently registered engine, making it
+ * invisible to Stop. Generic over the engine type so the registry
+ * is unit-testable without constructing an AgentEngine.
+ */
+internal class ActiveEngineRegistry<T>(
+    private val isRunning: (T) -> Boolean,
+    private val cancel: (T) -> Unit,
+) {
+    private val bySession =
+        ConcurrentHashMap<String, ConcurrentHashMap<T, EngineKind>>()
+
+    fun register(sessionId: String, engine: T, kind: EngineKind) {
+        bySession.computeIfAbsent(sessionId) { ConcurrentHashMap() }
+            .put(engine, kind)
+    }
+
+    fun unregister(sessionId: String, engine: T) {
+        bySession.compute(sessionId) { _, engines ->
+            engines?.apply { remove(engine) }
+                ?.takeIf { it.isNotEmpty() }
+        }
+    }
+
+    /** Cancel running engines for [sessionId]; null kind = both. */
+    fun cancel(sessionId: String, kind: EngineKind? = null): Boolean {
+        val engines = bySession[sessionId] ?: return false
+        var cancelled = false
+        for ((engine, engineKind) in engines) {
+            if ((kind == null || kind == engineKind) &&
+                isRunning(engine)
+            ) {
+                cancel(engine)
+                cancelled = true
+            }
+        }
+        return cancelled
+    }
+
+    fun isRunning(sessionId: String, kind: EngineKind? = null): Boolean =
+        bySession[sessionId]?.any { (engine, engineKind) ->
+            (kind == null || kind == engineKind) && isRunning(engine)
+        } == true
+
+    internal fun size(sessionId: String): Int =
+        bySession[sessionId]?.size ?: 0
+}
+
+/**
+ * FIFO stash of rich live-reply metas (audit M7). Overlapping voice
+ * turns (barge-in, an onReply that never fires) each keep their own
+ * meta; consume removes only the oldest FRESH meta whose text
+ * matches, so a mismatch no longer discards another turn's label.
+ * Stale metas (>60 s) are pruned on access; the queue is capped.
+ */
+internal class LiveReplyMetaStash(
+    private val nowMs: () -> Long = System::currentTimeMillis,
+) {
+    private val lock = Any()
+    private val queue = ArrayDeque<LiveReplyMeta>()
+
+    fun offer(meta: LiveReplyMeta) {
+        synchronized(lock) {
+            pruneLocked()
+            queue.addLast(meta)
+            while (queue.size > MAX_METAS) queue.removeFirst()
+        }
+    }
+
+    fun consume(text: String): LiveReplyMeta? = synchronized(lock) {
+        pruneLocked()
+        val index = queue.indexOfFirst { it.text == text }
+        if (index < 0) null else queue.removeAt(index)
+    }
+
+    private fun pruneLocked() {
+        val now = nowMs()
+        queue.removeAll { now - it.atMs !in 0..FRESH_MS }
+    }
+
+    companion object {
+        const val FRESH_MS = 60_000L
+        const val MAX_METAS = 8
+    }
+}
+
+/**
+ * Resume taps already handled, by job id, with expiry (audit L6):
+ * a job cancelled/dequeued before its runner ever ran used to keep
+ * its id for the process lifetime, silently ignoring a later resume
+ * tap for a re-created checkpoint with that id.
+ */
+internal class HandledResumeJobs(
+    private val nowMs: () -> Long = System::currentTimeMillis,
+) {
+    private val handled = ConcurrentHashMap<String, Long>()
+
+    /** True when this tap is the first handler for [jobId]. */
+    fun tryAcquire(jobId: String): Boolean {
+        val now = nowMs()
+        handled.entries.removeIf { now - it.value > TTL_MS }
+        return handled.putIfAbsent(jobId, now) == null
+    }
+
+    fun release(jobId: String) {
+        handled.remove(jobId)
+    }
+
+    companion object {
+        const val TTL_MS = 5L * 60L * 1_000L
+    }
+}
 
 /**
  * FIFO pending turns per session. Two sends in one session before the
@@ -1188,8 +1493,26 @@ internal class PendingTurnQueue(
      * Consume the next job's turn. A pending cap-drop tombstone is
      * consumed first ([Poll.Dropped]) so job/turn alignment holds.
      */
-    fun pollTurn(sessionId: String): Poll = synchronized(lock) {
+    fun pollTurn(
+        sessionId: String,
+        expectedSendId: String? = null,
+    ): Poll = synchronized(lock) {
         pruneLocked(nowMs())
+        // P5-BG-03: a job bound to a sendId gets ITS turn, never
+        // the queue head (a newer same-chat send). No match =
+        // Empty, so the runner falls back to the persisted
+        // per-job entry instead of running the wrong text.
+        if (!expectedSendId.isNullOrBlank()) {
+            val queue = queues[sessionId]
+                ?: return@synchronized Poll.Empty
+            val index = queue.indexOfFirst {
+                it.sendId == expectedSendId
+            }
+            if (index < 0) return@synchronized Poll.Empty
+            val turn = queue.removeAt(index)
+            if (queue.isEmpty()) queues.remove(sessionId)
+            return@synchronized Poll.Turn(turn)
+        }
         val dropped = droppedCounts[sessionId] ?: 0
         if (dropped > 0) {
             if (dropped == 1) droppedCounts.remove(sessionId)
@@ -1235,11 +1558,47 @@ internal class PendingTurnQueue(
 
     /**
      * Drop every queued turn for a session (cancel/delete). Dedupe
-     * records and drop tombstones stay: a late twin must not
-     * resurrect the chat, and job alignment must hold.
+     * records stay, so a late twin cannot resurrect the chat. Drop
+     * tombstones go too (audit M8): the cancel that calls this also
+     * dequeues the jobs that would have consumed them, so a kept
+     * tombstone would fail the user's NEXT send in the chat.
      */
+    /**
+     * P5-BG-15: drop the queued turn bound to [sendId] wherever it
+     * sits (rejected/dismissed send). Dedupe records stay, so a
+     * late broadcast twin cannot resurrect it.
+     */
+    fun removeBySendId(sendId: String): Boolean = synchronized(lock) {
+        if (sendId.isBlank()) return@synchronized false
+        pruneLocked(nowMs())
+        for ((sessionId, queue) in queues.entries.toList()) {
+            val index = queue.indexOfFirst { it.sendId == sendId }
+            if (index >= 0) {
+                queue.removeAt(index)
+                if (queue.isEmpty()) queues.remove(sessionId)
+                return@synchronized true
+            }
+        }
+        false
+    }
+
+    /** Drop the head turn only when it carries no send binding. */
+    fun removeUnboundHead(sessionId: String): Boolean =
+        synchronized(lock) {
+            pruneLocked(nowMs())
+            val queue = queues[sessionId]
+                ?: return@synchronized false
+            if (queue.firstOrNull()?.sendId.isNullOrBlank().not()) {
+                return@synchronized false
+            }
+            queue.removeFirstOrNull() ?: return@synchronized false
+            if (queue.isEmpty()) queues.remove(sessionId)
+            true
+        }
+
     fun removeAll(sessionId: String): Int = synchronized(lock) {
         pruneLocked(nowMs())
+        droppedCounts.remove(sessionId)
         queues.remove(sessionId)?.size ?: 0
     }
 

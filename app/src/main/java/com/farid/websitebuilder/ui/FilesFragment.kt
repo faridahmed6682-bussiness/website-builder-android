@@ -436,7 +436,11 @@ class FilesFragment : Fragment() {
                 // project's own files); dist/ stays visible so a built
                 // site can be inspected. Atomic-write temp files are
                 // not project files.
-                !(it.isDirectory && it.name in SKIPPED_UI_DIRS) &&
+                // Pass-5 L3: a symlinked dir with an innocent name
+                // pointing at .git/node_modules must not list its
+                // contents — check the canonical name too.
+                !(it.isDirectory && (it.name in SKIPPED_UI_DIRS ||
+                    it.canonicalFile.name in SKIPPED_UI_DIRS)) &&
                     !isTempFile(it.name) && isInside(root, it)
             }
             ?.sortedWith(
@@ -676,8 +680,24 @@ class FilesFragment : Fragment() {
                     editingFile?.canonicalPath == file.canonicalPath
                 if (ok) {
                     if (stillOpen) originalContent = content
-                    draftStash.remove(file.canonicalPath)
-                    toast("সংরক্ষিত হয়েছে।")
+                    // Pass-5 M5: only drop the stash when it still
+                    // holds exactly what was saved. A newer draft
+                    // stashed by a chat switch during the write is
+                    // preserved, re-baselined onto the saved content.
+                    val path = file.canonicalPath
+                    val remaining = stashAfterSave(draftStash[path], content)
+                    if (remaining == null) {
+                        draftStash.remove(path)
+                    } else {
+                        draftStash[path] = remaining
+                    }
+                    toast(
+                        if (remaining != null) {
+                            "সংরক্ষিত হয়েছে — নতুন খসড়াটি রাখা আছে।"
+                        } else {
+                            "সংরক্ষিত হয়েছে।"
+                        },
+                    )
                     rebuildRows()
                 } else {
                     toast("সংরক্ষণ করা গেল না।")
@@ -687,29 +707,45 @@ class FilesFragment : Fragment() {
         }.start()
     }
 
-    /** Writes via a temp file in the same folder, then renames over the target. */
+    /**
+     * Writes via a temp file in the same folder, then renames over
+     * the CANONICAL target (pass-5 L3): saving a file reached
+     * through a symlink must update the real file and keep the
+     * link, not rename over the link itself and silently fork the
+     * content.
+     */
     private fun writeAtomically(file: File, content: String) {
-        val parent = file.canonicalFile.parentFile
+        val target = file.canonicalFile
+        val parent = target.parentFile
             ?: throw IllegalStateException("no parent dir")
-        if (!isInsideRoot(parent)) throw IllegalStateException("outside project")
+        if (!isInsideRoot(parent) || !isInsideRoot(target)) {
+            throw IllegalStateException("outside project")
+        }
+        if (isProtectedEnvFile(target)) {
+            throw IllegalStateException("protected target")
+        }
         // createTempFile is O_EXCL: a predictable name could be
         // pre-planted as a symlink out of the project and writeText
         // would follow it.
-        val temp = File.createTempFile(".${file.name}.tmp-", ".part", parent)
+        val temp = File.createTempFile(".${target.name}.tmp-", ".part", parent)
         try {
             FileOutputStream(temp).use { out ->
                 out.write(content.toByteArray(Charsets.UTF_8))
                 out.fd.sync()
             }
-            if (file.canExecute()) temp.setExecutable(true, false)
-            if (!temp.renameTo(file)) {
+            if (target.canExecute()) temp.setExecutable(true, false)
+            if (!temp.renameTo(target)) {
                 // Rename can fail on some filesystems; fall back to
-                // direct write — but never through a symlink that
-                // now points at a protected secret (pass-4 H1).
-                if (isProtectedEnvFile(file)) {
+                // direct write — but only if the target still
+                // resolves to itself and is not protected (a swap
+                // to a symlink at a secret must never be followed,
+                // pass-4 H1).
+                if (target.canonicalPath != target.path ||
+                    isProtectedEnvFile(target)
+                ) {
                     throw IllegalStateException("protected target")
                 }
-                file.writeText(content, Charsets.UTF_8)
+                target.writeText(content, Charsets.UTF_8)
                 temp.delete()
             }
         } catch (e: Exception) {
@@ -781,6 +817,14 @@ class FilesFragment : Fragment() {
     }
 
     private fun confirmDiscardIfDirty(action: () -> Unit) {
+        // Pass-5 M5: discarding/closing/opening another file while
+        // a save write is in flight would let the discarded
+        // content land on disk anyway. Block the exit until the
+        // write settles (chat switch still stashes safely).
+        if (saving) {
+            toast("সংরক্ষণ চলছে — শেষ হলে আবার চেষ্টা করুন।")
+            return
+        }
         if (!isDirty()) {
             action()
             return
@@ -822,27 +866,18 @@ class FilesFragment : Fragment() {
         if (!path.startsWith(rootPath + File.separator)) return false
         val segments = path.removePrefix(rootPath + File.separator)
             .split(File.separatorChar)
-        return segments.any { segment ->
-            segment.equals(".git", ignoreCase = true) ||
-                isProtectedName(segment)
+        // Pass-5 L3: protect by basename (checked above for both
+        // the link name and the canonical name) plus any .git
+        // segment. A secret/ or credentials/ DIRECTORY no longer
+        // makes every site asset under it unopenable; a data-shaped
+        // secret file inside it is still caught by its basename.
+        return segments.dropLast(1).any { segment ->
+            segment.equals(".git", ignoreCase = true)
         }
     }
 
-    private fun isProtectedName(rawName: String): Boolean {
-        val name = rawName.lowercase()
-        if (name == ".env" || name == ".envrc" ||
-            name.startsWith(".env.") || name.startsWith(".env-") ||
-            name.endsWith(".env") || ".env." in name
-        ) {
-            return true
-        }
-        if (name in PROTECTED_FILENAMES) return true
-        if (name.startsWith("service-account")) return true
-        if (name.substringBefore('.') in PROTECTED_BASE_NAMES) return true
-        if ("private" in name && "key" in name) return true
-        val ext = name.substringAfterLast('.', "")
-        return ext in PROTECTED_EXTENSIONS
-    }
+    private fun isProtectedName(rawName: String): Boolean =
+        filesProtectedName(rawName)
 
     private fun isTextFile(file: File): Boolean {
         if (isProtectedEnvFile(file)) return false
@@ -938,18 +973,6 @@ class FilesFragment : Fragment() {
         private const val MAX_STASH_ENTRIES = 5
         private const val MAX_STASH_CHARS = 1_000_000
         private val SKIPPED_UI_DIRS = setOf(".git", "node_modules", ".gradle")
-        private val PROTECTED_FILENAMES = setOf(
-            "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
-            "credentials.json", ".npmrc", ".pypirc", ".netrc",
-            "auth.json", "env.json", "secrets.json", "secrets.yaml",
-            "secrets.yml", "keystore",
-        )
-        private val PROTECTED_BASE_NAMES = setOf(
-            "secret", "secrets", "token", "tokens", "credentials",
-        )
-        private val PROTECTED_EXTENSIONS = setOf(
-            "key", "pem", "p12", "pfx", "jks", "keystore",
-        )
 
         // NOTE: no "env" extension / ".env" filename here on purpose —
         // .env files are protected (see isProtectedEnvFile), not editable.
@@ -968,4 +991,74 @@ class FilesFragment : Fragment() {
                 arguments = Bundle().apply { putString(ARG_PROJECT_DIR, projectDir) }
             }
     }
+}
+
+private val FILES_PROTECTED_FILENAMES = setOf(
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+    "credentials.json", ".npmrc", ".pypirc", ".netrc",
+    "auth.json", "env.json", "secrets.json", "secrets.yaml",
+    "secrets.yml", "keystore",
+)
+private val FILES_PROTECTED_BASE_NAMES = setOf(
+    "secret", "secrets", "token", "tokens", "credentials",
+)
+private val FILES_PROTECTED_EXTENSIONS = setOf(
+    "key", "pem", "p12", "pfx", "jks", "keystore",
+)
+// Pass-5 L3: secret/token/credentials basenames only protect
+// data-shaped files; secret.html / token.js are site assets.
+private val FILES_SECRET_DATA_EXTENSIONS = setOf(
+    "", "json", "yaml", "yml", "toml", "ini", "properties",
+    "txt", "env", "xml", "csv",
+)
+
+/**
+ * Protected basename rule for the Files editor (pass-4 H1,
+ * pass-5 L3). Pure; unit-tested. Mirrors
+ * [PreviewFilePolicy.isProtectedRelativePath]'s basename half.
+ */
+internal fun filesProtectedName(rawName: String): Boolean {
+    val name = rawName.lowercase()
+    if (name == ".env" || name == ".envrc" ||
+        name.startsWith(".env.") || name.startsWith(".env-") ||
+        name.endsWith(".env") || ".env." in name
+    ) {
+        return true
+    }
+    if (name in FILES_PROTECTED_FILENAMES) return true
+    val ext = name.substringAfterLast('.', "")
+    if (name.startsWith("service-account") &&
+        ext in FILES_SECRET_DATA_EXTENSIONS
+    ) {
+        return true
+    }
+    if (name.substringBefore('.') in FILES_PROTECTED_BASE_NAMES &&
+        ext in FILES_SECRET_DATA_EXTENSIONS
+    ) {
+        return true
+    }
+    if ("private" in name && "key" in name &&
+        ext in FILES_SECRET_DATA_EXTENSIONS + FILES_PROTECTED_EXTENSIONS
+    ) {
+        return true
+    }
+    return ext in FILES_PROTECTED_EXTENSIONS
+}
+
+/**
+ * Draft-stash entry after a save completes (pass-5 M5). The stash
+ * holds (baseline on disk when stashed, draft). Returns null when
+ * there is nothing left to keep — no entry, or the draft is
+ * exactly what was just saved. A NEWER draft typed during the
+ * write is preserved, re-baselined onto the saved content so it
+ * still shows as unsaved against the new disk state. Pure;
+ * unit-tested.
+ */
+internal fun stashAfterSave(
+    entry: Pair<String, String>?,
+    savedContent: String,
+): Pair<String, String>? {
+    val draft = entry?.second ?: return null
+    if (draft == savedContent) return null
+    return savedContent to draft
 }

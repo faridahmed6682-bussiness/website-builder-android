@@ -5,6 +5,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -150,7 +152,11 @@ internal fun parseOAuthScopesHeader(
     token: String?,
 ): List<String>? {
     if (header == null) return null
-    val scopes = header.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+    // Pass-5 L2: drop scope elements without a scope shape
+    // (newline/control-bearing elements forge card lines).
+    val scopes = sanitizeGitHubGrantedScopes(
+        header.split(',').map { it.trim() }.filter { it.isNotEmpty() },
+    )
     if (scopes.isNotEmpty()) return scopes
     // Pass-4 L2: only a fine-grained PAT (`github_pat_`) has an
     // unknowable scope set. Every other credential type — classic
@@ -210,12 +216,23 @@ class GitHubClient(
         // Capture the credential ONCE (pass-4 L2): re-reading the
         // provider after the request could parse scopes against a
         // different token than the one that was sent.
-        val token = tokenProvider()?.takeIf { it.isNotBlank() }
+        // Under a credential pin the snapshot token is the one
+        // sent (requestWithHeaders enforces it); capture that one
+        // so scopes are parsed against the wire credential.
+        val token = currentCoroutineContext()[GitHubCredentialPin]?.token
+            ?: tokenProvider()?.takeIf { it.isNotBlank() }
             ?: throw GitHubException(401, "GitHub is not connected (no token stored)")
         val result = requestWithHeaders("GET", "/user", tokenOverride = token)
         val json = result.body.asObject()
         return GitHubUser(
-            login = json.str("login") ?: throw GitHubException(0, "GitHub user response missing login"),
+            // Pass-5 L2: never trust/render a login without
+            // GitHub's login shape (newline/token-shaped labels
+            // reached toasts and the store verbatim).
+            login = json.str("login")?.takeIf { isValidGitHubLogin(it) }
+                ?: throw GitHubException(
+                    0,
+                    "GitHub user response missing a valid login",
+                ),
             id = json.long("id") ?: 0L,
             name = json.str("name"),
             avatarUrl = safeGitHubUrl(json.str("avatar_url")),
@@ -398,26 +415,52 @@ class GitHubClient(
         // Existing modes of overwritten paths (pass-4 M1): a symlink
         // is never overwritten, an executable needs the
         // executable-config confirmation (its exec bit survives).
-        // Best-effort tree read: a truncated/failed read falls back
-        // to writing a regular 100644 file, which flattens a symlink
-        // to a plain file — the safe direction.
-        val existingModes: Map<String, String> = runCatching {
-            request(
+        // Pass-5 M5: a truncated/failed tree read makes modes
+        // UNKNOWN, not "regular file" — mirroring the Work path,
+        // unknown mode needs the executable-config confirmation
+        // instead of silently flattening a symlink/submodule/exec
+        // bit the user never confirmed replacing. Gitlink
+        // (`commit`, mode 160000) and tree entries are included,
+        // and cancellation is never swallowed by the tree read.
+        var modesUnknown = false
+        val existingModes: Map<String, String> = try {
+            val treeJson = request(
                 "GET",
                 "${repoPath(owner, repo)}/git/trees/${baseTreeSha.requireSha()}?recursive=1",
-            ).asObject()["tree"].asArray().mapNotNull { item ->
+            ).asObject()
+            if (treeJson.bool("truncated") == true) modesUnknown = true
+            treeJson["tree"].asArray().mapNotNull { item ->
                 val obj = item.asObjectOrNull() ?: return@mapNotNull null
                 val path = obj.str("path") ?: return@mapNotNull null
                 val mode = obj.str("mode") ?: return@mapNotNull null
-                if (obj.str("type") == "blob") path to mode else null
+                path to mode
             }.toMap()
-        }.getOrDefault(emptyMap())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: GitHubException) {
+            modesUnknown = true
+            emptyMap()
+        }
         for ((index, _) in files.withIndex()) {
-            requireExistingGitModeAllowed(
-                normalizedPaths[index],
-                existingModes[normalizedPaths[index]],
-                confirmExecutableConfig,
-            )
+            val path = normalizedPaths[index]
+            val mode = existingModes[path]
+            if (mode == null && modesUnknown) {
+                require(confirmExecutableConfig) {
+                    "Refused: '$path' may already exist and its git " +
+                        "mode could not be verified (truncated or " +
+                        "failed tree read; it may be a symlink, " +
+                        "submodule or executable). Pushing it needs " +
+                        "explicit user confirmation " +
+                        "(confirm_executable_config). Do not set " +
+                        "that flag yourself."
+                }
+            } else {
+                requireExistingGitModeAllowed(
+                    path,
+                    mode,
+                    confirmExecutableConfig,
+                )
+            }
         }
 
         val treeEntries = files.mapIndexed { index, file ->
@@ -482,11 +525,22 @@ class GitHubClient(
         requireValidGitRefName(base, "PR base branch")
         requireNoSecretMaterial(title, "the PR title")
         requireNoSecretMaterial(body, "the PR body")
+        // Pass-5 M4: fence the diff that will actually open.
+        // Capture head/base SHAs, compare SHA...SHA, and re-check
+        // both immediately before the POST; a branch that moved
+        // meanwhile refuses instead of opening an unchecked diff.
+        // (A move between the re-check and the POST remains
+        // possible in principle; the window is one request wide
+        // and GitHub offers no compare-and-create primitive.)
+        val headSha = branchSha(owner, repo, head)
+            ?: throw GitHubException(404, "Branch '$head' not found in $owner/$repo")
+        val baseSha = branchSha(owner, repo, base)
+            ?: throw GitHubException(404, "Branch '$base' not found in $owner/$repo")
         val compare = parseCompareChangedFiles(
             request(
                 "GET",
                 "${repoPath(owner, repo)}/compare/" +
-                    "${base.urlPath()}...${head.urlPath()}",
+                    "${baseSha.requireSha()}...${headSha.requireSha()}",
             ),
         )
         requirePullRequestDiffAllowed(
@@ -494,6 +548,15 @@ class GitHubClient(
             confirmExecutableConfig,
             unknownDiff = compare.unknownDiff,
         )
+        if (branchSha(owner, repo, head) != headSha ||
+            branchSha(owner, repo, base) != baseSha
+        ) {
+            throw GitHubException(
+                409,
+                "PR head/base branch moved while the diff was " +
+                    "being checked; re-check the diff and retry.",
+            )
+        }
         val json = request(
             "POST", "${repoPath(owner, repo)}/pulls",
             body = mapOf(
@@ -524,8 +587,25 @@ class GitHubClient(
         body: Any? = null,
         tokenOverride: String? = null,
     ): GitHubHttpResult {
-        val token = tokenOverride
-            ?: tokenProvider()?.takeIf { it.isNotBlank() }
+        // Pass-5 M2: under a credential pin (tool execute), every
+        // request — including the final mutating one of a
+        // multi-request push — re-checks the pinned credential is
+        // still the stored, verified one and uses the snapshot
+        // token, never whatever a mid-flight reconnect stored.
+        val pin = currentCoroutineContext()[GitHubCredentialPin]
+        // A pin outranks tokenOverride: me() captures the provider
+        // token and passes it as an override, which must not
+        // bypass the pin check or swap the wire credential.
+        val token = pin?.let {
+            if (!it.isCurrent()) {
+                throw GitHubException(
+                    401,
+                    "GitHub credential changed during the operation; " +
+                        "nothing further was sent. Retry the tool call.",
+                )
+            }
+            it.token
+        } ?: tokenOverride ?: tokenProvider()?.takeIf { it.isNotBlank() }
             ?: throw GitHubException(401, "GitHub is not connected (no token stored)")
         return gitHubApiRequest(http, baseUrl, token, method, path, body)
     }
@@ -552,10 +632,14 @@ class GitHubClient(
      * backslashes / surrounding spaces) would create wrongly named files.
      */
     private fun normalizeTreePath(path: String): String {
-        val normalized = path.trim().replace('\\', '/')
+        // Pass-5 L5: identical rules to GitHubWork.normalizeRepoPath
+        // (leading '/' tolerated, backslash rejected) so the same
+        // model-supplied path cannot succeed via one tool and fail
+        // via the other.
+        val normalized = path.trim().trimStart('/')
         val segments = normalized.split('/')
         require(
-            normalized.isNotEmpty() && !normalized.startsWith("/") &&
+            normalized.isNotEmpty() && '\\' !in normalized &&
                 segments.none {
                     it.isEmpty() || it == "." || it == ".." || it == ".git" ||
                         it.any { c -> c.code < 0x20 || c.code == 0x7f }
@@ -574,6 +658,24 @@ class GitHubClient(
         /** Shared guarded client (cleartext/downgrade/redirect rules). */
         fun defaultHttp(): OkHttpClient = Http.standard
     }
+}
+
+/**
+ * Pass-5 M2 credential pin for one tool execute: the snapshot
+ * token the availability/owned checks were evaluated under, plus
+ * a liveness check (same store generation, still connected +
+ * verified, same stored token). Carried in the coroutine context
+ * so both clients enforce it before EVERY request without
+ * threading a parameter through every call. The token is never
+ * rendered ([toString] is redacted).
+ */
+internal class GitHubCredentialPin(
+    val token: String,
+    val isCurrent: () -> Boolean,
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<GitHubCredentialPin>
+
+    override fun toString(): String = "GitHubCredentialPin(redacted)"
 }
 
 /** Compare-diff parse result: files plus "some entries unreadable". */
@@ -696,10 +798,13 @@ private suspend fun gitHubApiRequestOnce(
         builder.method(method, null)
     }
     val call = http.newCall(builder.build())
-    // Stop/disconnect must stop the wire call too, not just the wait (M9).
-    val cancelHandle = currentCoroutineContext().job.invokeOnCompletion {
-        cause -> if (cause is CancellationException) call.cancel()
-    }
+    // Stop/disconnect must stop the wire call too, not just the
+    // wait (M9). Pass-5 (google-audit pattern): the old
+    // invokeOnCompletion handler (onCancelling=false by default)
+    // fired only when the job COMPLETED, after the finally-dispose
+    // removed it — cancellation never cancelled the wire call.
+    // withCallCancellation's watcher child cancels it for real.
+    withCallCancellation({ call.cancel() }) {
     try {
         call.execute().use { response ->
             val text = readBodyCapped(response)
@@ -762,8 +867,7 @@ private suspend fun gitHubApiRequestOnce(
             "Network error talking to GitHub: " +
                 redactSecrets(e.message ?: e.javaClass.simpleName).take(200),
         )
-    } finally {
-        cancelHandle.dispose()
+    }
     }
 }
 

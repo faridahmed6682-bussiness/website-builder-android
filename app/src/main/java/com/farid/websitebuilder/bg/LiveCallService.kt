@@ -52,7 +52,9 @@ data class LiveCallUiState(
     val inCall: Boolean = false,
     val muted: Boolean = false,
     val phase: LiveCallPhase = LiveCallPhase.IDLE,
-    val startedAtWallMs: Long = 0L
+    val startedAtWallMs: Long = 0L,
+    /** Pass-5 M2: audio-focus suspension visible to the panel. */
+    val focusSuspended: Boolean = false
 )
 
 /**
@@ -86,11 +88,22 @@ class LiveCallService : Service() {
     private var noisyReceiver: BroadcastReceiver? = null
     /** Permanent focus loss awaiting re-request/delayed gain (M1). */
     @Volatile private var focusLostPermanently = false
+    /** Any focus loss awaiting GAIN/re-request (pass-5 L5 transient). */
+    @Volatile private var focusAwaitingGain = false
+    /**
+     * Pass-5 L5: focus/noisy events arriving during call setup (before
+     * [liveCall] is assigned) used to be dropped by the isCurrentCall
+     * gate — the call started unsuspended/unmuted. They are recorded
+     * here and replayed once the call is started.
+     */
+    @Volatile private var pendingSetupSuspend = false
+    @Volatile private var pendingSetupDuck = false
+    @Volatile private var pendingSetupNoisy = false
     private var focusRetryGeneration = -1
     private val focusRetry = object : Runnable {
         override fun run() {
             val gen = focusRetryGeneration
-            if (gen >= 0 && isCurrentCall(gen) && focusLostPermanently) {
+            if (gen >= 0 && isCurrentCall(gen) && focusAwaitingGain) {
                 requestAudioFocusAgain(gen)
             }
         }
@@ -261,6 +274,14 @@ class LiveCallService : Service() {
             return
         }
         val gen = ++callGeneration
+        // Clear BEFORE requesting focus/registering noisy (pass-5 L5):
+        // events recorded during setup must survive until replay.
+        callStatusText = null
+        focusLostPermanently = false
+        focusAwaitingGain = false
+        pendingSetupSuspend = false
+        pendingSetupDuck = false
+        pendingSetupNoisy = false
         try {
             acquireWakeLock()
             startWakeLockRenewal()
@@ -273,8 +294,6 @@ class LiveCallService : Service() {
             }
             registerNoisyReceiver(gen)
 
-            callStatusText = null
-            focusLostPermanently = false
             // Pass-4 L4: read the bridge providers PER TURN, not once
             // at call start — core wiring/replacing them mid-call used
             // to leave the whole call on the plain provider with
@@ -315,12 +334,56 @@ class LiveCallService : Service() {
             // Realtime Gemini Live is a stub today; this falls back honestly
             // to the tap-to-talk loop (see LiveCall.startWithTransport).
             call.startWithTransport(UnavailableGeminiLiveTransport())
+            replayPendingSetupEvents(gen)
         } catch (_: RuntimeException) {
             // BG-19: setup threw after promotion — tear down fully
             // instead of crashing with the mic FGS up or leaving a
             // promoted zombie holding WakeLock + audio mode.
             notifyCallFailed()
             endCall()
+        }
+    }
+
+    /**
+     * Pass-5 L5: apply focus/noisy events recorded during setup.
+     * Runs after start (LiveCall.start resets suspension state, so
+     * replaying before it would be wiped).
+     */
+    private fun replayPendingSetupEvents(gen: Int) {
+        if (!isCurrentCall(gen)) return
+        val call = liveCall ?: return
+        if (pendingSetupNoisy) {
+            pendingSetupNoisy = false
+            call.interruptSpeakingForNoisyRoute()
+            if (!muted) setMuted(true)
+        }
+        if (pendingSetupDuck && !pendingSetupSuspend) {
+            pendingSetupDuck = false
+            call.setDucked(true)
+        }
+        if (pendingSetupSuspend) {
+            pendingSetupSuspend = false
+            pendingSetupDuck = false
+            call.suspendForAudioFocus()
+            showFocusSuspendedStatus()
+            if (focusLostPermanently) requestAudioFocusAgain(gen)
+        } else if (focusAwaitingGain && !call.isFocusSuspended) {
+            // Loss delivered directly just before start, then wiped by
+            // LiveCall.start's reset: re-suspend (pass-5 L5).
+            call.suspendForAudioFocus()
+            showFocusSuspendedStatus()
+        }
+    }
+
+    /** Pass-5 M2: mirror suspension into UiState + notification. */
+    private fun setFocusSuspendedUi(suspended: Boolean) {
+        if (_state.value.inCall &&
+            _state.value.focusSuspended != suspended
+        ) {
+            _state.value = _state.value.copy(focusSuspended = suspended)
+        }
+        if (!suspended && callStatusText == FOCUS_SUSPENDED_TEXT) {
+            callStatusText = null
         }
     }
 
@@ -424,7 +487,17 @@ class LiveCallService : Service() {
             if (!isCurrentCall(gen)) return
             // Bridge detail (working on X / spoken summary) beats the
             // generic phase label on the background call notification.
-            callStatusText = text.takeIf { it.isNotBlank() }
+            // Pass-5 M2: but never overwrite the focus-suspended
+            // notice while suspended (long build + GSM call case).
+            if (VoiceCommands.shouldReplaceCallStatus(
+                    focusSuspended = _state.value.focusSuspended,
+                    incomingIsSuspensionNotice =
+                        text == FOCUS_SUSPENDED_TEXT ||
+                            text.startsWith("অন্য কলের জন্য লাইভ কল থেমে আছে"),
+                )
+            ) {
+                callStatusText = text.takeIf { it.isNotBlank() }
+            }
             if (_state.value.inCall) {
                 Notifications.notifyForegroundSafe(
                     this@LiveCallService, Notifications.ID_LIVE_CALL,
@@ -463,9 +536,17 @@ class LiveCallService : Service() {
             LiveCallBridge.listener?.onError(messageBn)
         }
 
-        override fun onRms(rmsDb: Float) {
+        override fun onFocusSuspendedChanged(suspended: Boolean) {
             if (!isCurrentCall(gen)) return
-            LiveCallBridge.listener?.onRms(rmsDb)
+            setFocusSuspendedUi(suspended)
+            if (suspended) showFocusSuspendedStatus()
+            if (_state.value.inCall) {
+                Notifications.notifyForegroundSafe(
+                    this@LiveCallService, Notifications.ID_LIVE_CALL,
+                    callNotification()
+                )
+            }
+            LiveCallBridge.listener?.onFocusSuspendedChanged(suspended)
         }
     }
 
@@ -569,25 +650,54 @@ class LiveCallService : Service() {
             .setAcceptsDelayedFocusGain(true)
             .setWillPauseWhenDucked(false)
             .setOnAudioFocusChangeListener { change ->
-                if (isCurrentCall(gen)) when (change) {
+                // Pass-5 L5: setup window (gen current, liveCall not
+                // yet assigned) records instead of dropping.
+                if (gen != callGeneration) return@setOnAudioFocusChangeListener
+                val setupWindow = liveCall == null
+                when (change) {
                     // Permanent loss: suspend AND re-request (delayed
                     // gain) instead of sitting deaf until the ceiling.
                     AudioManager.AUDIOFOCUS_LOSS -> {
                         focusLostPermanently = true
-                        liveCall?.suspendForAudioFocus()
-                        showFocusSuspendedStatus()
-                        requestAudioFocusAgain(gen)
+                        focusAwaitingGain = true
+                        if (setupWindow) {
+                            pendingSetupSuspend = true
+                        } else {
+                            liveCall?.suspendForAudioFocus()
+                            showFocusSuspendedStatus()
+                            requestAudioFocusAgain(gen)
+                        }
                     }
-                    // Transient loss: system sends GAIN itself.
-                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT ->
-                        liveCall?.suspendForAudioFocus()
+                    // Transient loss: system usually sends GAIN itself,
+                    // but pass-5 L5 also arms the bounded re-request —
+                    // relying solely on GAIN left a lost GAIN deaf.
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                        focusAwaitingGain = true
+                        if (setupWindow) {
+                            pendingSetupSuspend = true
+                        } else {
+                            liveCall?.suspendForAudioFocus()
+                            showFocusSuspendedStatus()
+                            focusRetryGeneration = gen
+                            mainHandler.removeCallbacks(focusRetry)
+                            mainHandler.postDelayed(focusRetry, FOCUS_RETRY_MS)
+                        }
+                    }
                     // Duckable loss (nav prompt): lower TTS, keep the
                     // call/mic up instead of suspending + re-speaking.
                     AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK ->
-                        liveCall?.setDucked(true)
+                        if (setupWindow) {
+                            pendingSetupDuck = true
+                        } else {
+                            liveCall?.setDucked(true)
+                        }
                     AudioManager.AUDIOFOCUS_GAIN -> {
                         focusLostPermanently = false
+                        focusAwaitingGain = false
+                        pendingSetupSuspend = false
+                        pendingSetupDuck = false
                         mainHandler.removeCallbacks(focusRetry)
+                        setFocusSuspendedUi(false)
                         // H1: resume is a no-op re-speak-wise after a
                         // mere duck; it only resumes a real suspension.
                         liveCall?.setDucked(false)
@@ -605,8 +715,8 @@ class LiveCallService : Service() {
 
     /** Notification-visible suspension state (pass-4 M1). */
     private fun showFocusSuspendedStatus() {
-        callStatusText =
-            "অন্য কলের জন্য লাইভ কল থেমে আছে — ওই কল শেষ হলে আবার চলবে।"
+        setFocusSuspendedUi(true)
+        callStatusText = FOCUS_SUSPENDED_TEXT
         if (_state.value.inCall) {
             Notifications.notifyForegroundSafe(
                 this, Notifications.ID_LIVE_CALL, callNotification(),
@@ -628,16 +738,20 @@ class LiveCallService : Service() {
         when (manager.requestAudioFocus(request)) {
             AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
                 focusLostPermanently = false
+                focusAwaitingGain = false
                 mainHandler.removeCallbacks(focusRetry)
+                setFocusSuspendedUi(false)
                 liveCall?.setDucked(false)
                 liveCall?.resumeAfterAudioFocus(resumeListening = !muted)
             }
             AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
                 focusLostPermanently = true
+                focusAwaitingGain = true
                 showFocusSuspendedStatus()
             }
             else -> {
                 focusLostPermanently = true
+                focusAwaitingGain = true
                 showFocusSuspendedStatus()
                 focusRetryGeneration = gen
                 mainHandler.removeCallbacks(focusRetry)
@@ -648,6 +762,10 @@ class LiveCallService : Service() {
 
     private fun abandonAudioFocus() {
         focusLostPermanently = false
+        focusAwaitingGain = false
+        pendingSetupSuspend = false
+        pendingSetupDuck = false
+        pendingSetupNoisy = false
         mainHandler.removeCallbacks(focusRetry)
         val manager = audioManager ?: return
         focusRequest?.let { manager.abandonAudioFocusRequest(it) }
@@ -690,10 +808,15 @@ class LiveCallService : Service() {
                 // Headset pulled: cut TTS at once (mute alone lets
                 // speech finish on the speaker) AND mute the mic.
                 if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY &&
-                    isCurrentCall(gen)
+                    gen == callGeneration
                 ) {
-                    liveCall?.interruptSpeakingForNoisyRoute()
-                    if (!muted) setMuted(true)
+                    if (liveCall == null) {
+                        // Pass-5 L5: setup window — replay after start.
+                        pendingSetupNoisy = true
+                    } else {
+                        liveCall?.interruptSpeakingForNoisyRoute()
+                        if (!muted) setMuted(true)
+                    }
                 }
             }
         }
@@ -726,6 +849,8 @@ class LiveCallService : Service() {
         const val ACTION_TAP_TO_TALK = "com.farid.websitebuilder.bg.CALL_TAP_TO_TALK"
         private const val WAKE_LOCK_TIMEOUT_MS = 60 * 60 * 1000L
         private const val FOCUS_RETRY_MS = 30_000L
+        private const val FOCUS_SUSPENDED_TEXT =
+            "অন্য কলের জন্য লাইভ কল থেমে আছে — ওই কল শেষ হলে আবার চলবে।"
         /** BG-10: generous call ceiling. */
         private const val CALL_WATCHDOG_MS = 6L * 60 * 60 * 1000
 

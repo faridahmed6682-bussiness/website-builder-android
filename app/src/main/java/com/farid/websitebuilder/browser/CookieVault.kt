@@ -111,7 +111,15 @@ class CookieVault(context: Context, private val uid: String) {
          */
         val overwriteKeys: Set<String> = emptySet(),
         val evictionKeys: Set<String> = emptySet(),
+        /** Clear/import epoch at preview; import aborts if it moved
+         *  (e.g. a clear executed first), even with zero overwrites. */
+        val vaultVersion: Long = -1L,
     )
+
+    /** Vault saved but jar injection unconfirmed: session must close
+     *  until a re-restore confirms the full set (audit M4). */
+    class ImportNotConfirmedException(message: String) :
+        IllegalStateException(message)
 
     /** Counts + domains only — safe to show in UI. Never carries values. */
     data class Status(val count: Int, val domains: List<String>, val earliestExpiryEpochSec: Long?)
@@ -171,6 +179,20 @@ class CookieVault(context: Context, private val uid: String) {
                 false
             }
         }
+
+    /** Clear the ready flag for [generation] (or this uid's jar when
+     *  [generation] is null) after an unconfirmed injection. */
+    private fun markJarNotReady(generation: Long?) {
+        synchronized(SESSION_LOCK) {
+            if (generation != null) {
+                if (JAR_READY_GENERATION == generation) {
+                    JAR_READY_GENERATION = -1L
+                }
+            } else if (JAR_OWNER_HASH == uidHash()) {
+                JAR_READY_GENERATION = -1L
+            }
+        }
+    }
 
     /**
      * End [generation] if it is still current (jar already cleared by the
@@ -260,6 +282,7 @@ class CookieVault(context: Context, private val uid: String) {
                 .map { it.domain.removePrefix(".") }.distinct().sorted(),
             overwriteKeys = overwriteKeys,
             evictionKeys = evictionKeys,
+            vaultVersion = vaultVersion(),
         )
     }
 
@@ -279,6 +302,7 @@ class CookieVault(context: Context, private val uid: String) {
         expectedOverwrites: Int? = null,
         expectedOverwriteKeys: Set<String>? = null,
         expectedEvictionKeys: Set<String>? = null,
+        expectedVaultVersion: Long? = null,
     ): ImportResult {
         require(text.length <= MAX_IMPORT_CHARS) { "cookies.txt is too large (max 2 MB)." }
         if (generation != null && !isSessionReady(generation)) {
@@ -294,6 +318,14 @@ class CookieVault(context: Context, private val uid: String) {
         synchronized(lock) {
             if (generation != null && !isSessionReady(generation)) {
                 throw IllegalStateException("The browser account changed; import cancelled.")
+            }
+            if (!importVersionCurrent(expectedVaultVersion, vaultVersion())) {
+                // A clear/import landed after the preview: importing
+                // now would resurrect sign-ins the user just cleared,
+                // even when the change sets still match (audit L7).
+                throw IllegalStateException(
+                    "Saved sign-ins changed while importing; review the import again."
+                )
             }
             val existing = loadLocked()
             val (overwriteKeys, evictionKeys) =
@@ -327,9 +359,14 @@ class CookieVault(context: Context, private val uid: String) {
             // sessions yet, so say so instead of reporting signed-in.
             val liveKeys = live.map { keyOf(it) }.toSet()
             if (!inject(capped.filter { keyOf(it) in liveKeys })) {
-                throw IllegalStateException(
+                // Partial jar under a READY session: the next
+                // authoritative harvest would delete vault rows that
+                // never landed (audit M4). Mark not-ready so harvest
+                // and navigation gate until a re-restore confirms.
+                markJarNotReady(generation)
+                throw ImportNotConfirmedException(
                     "Cookies were saved, but signing in with them could " +
-                        "not be confirmed; reopen the browser tab."
+                        "not be confirmed; tap Go to retry restoring them."
                 )
             }
             if (generation != null && !isCurrentSession(generation)) {
@@ -574,7 +611,7 @@ class CookieVault(context: Context, private val uid: String) {
             val lastMerged = LAST_MERGED_HARVEST[urlKey] ?: 0L
             if (!harvestCaptureAcceptable(
                     capture.vaultVersion, vaultVersion(),
-                    capture.sequence, lastMerged,
+                    capture.sequence, lastMerged, LAST_MERGED_WATERMARK,
                 )
             ) return 0
             val original = loadLocked()
@@ -589,7 +626,20 @@ class CookieVault(context: Context, private val uid: String) {
             if (!sameCookies(original, merged)) {
                 saveLocked(merged)
             }
-            if (LAST_MERGED_HARVEST.size > 512) LAST_MERGED_HARVEST.clear()
+            if (LAST_MERGED_HARVEST.size > 512) {
+                // Evict the oldest half and remember a watermark:
+                // clearing the whole map re-admitted stale captures
+                // for evicted URL sets (audit L8). A capture older
+                // than the watermark is dropped, never merged.
+                val evicted = LAST_MERGED_HARVEST.entries
+                    .sortedBy { it.value }
+                    .take(LAST_MERGED_HARVEST.size / 2)
+                evicted.forEach { LAST_MERGED_HARVEST.remove(it.key) }
+                val maxEvicted = evicted.maxOfOrNull { it.value } ?: 0L
+                if (maxEvicted > LAST_MERGED_WATERMARK) {
+                    LAST_MERGED_WATERMARK = maxEvicted
+                }
+            }
             LAST_MERGED_HARVEST[urlKey] = capture.sequence
         }
         runCatching { CookieManager.getInstance().flush() }
@@ -699,22 +749,27 @@ class CookieVault(context: Context, private val uid: String) {
             // which is what protects the values.
         }
         when {
-            generation == null -> clearRuntimeJarBlocking()
-            shouldClearJarFor(generation, JAR_GENERATION.get()) &&
-                isCurrentSession(generation) -> {
-                // Wait for the jar clear to be confirmed (call off main).
+            shouldClearJarOnVaultClear(
+                generation, JAR_GENERATION.get(), JAR_OWNER_HASH, uidHash(),
+            ) -> {
+                // Owner-aware (audit M3): a queued clear whose
+                // generation was superseded by the SAME uid re-claiming
+                // the jar (cancelled sign-out resume / view recreate)
+                // must still empty the jar, or the next harvest
+                // resurrects the deleted sign-ins. Only a different
+                // owner makes the jar untouchable.
                 val cleared = clearRuntimeJarBlocking()
                 if (cleared) {
                     synchronized(SESSION_LOCK) {
-                        if (JAR_READY_GENERATION == generation) {
+                        if (JAR_OWNER_HASH == uidHash()) {
                             JAR_READY_GENERATION = -1L
                         }
                     }
                 }
                 cleared
             }
-            // Superseded: the next account owns the jar; deleting this
-            // uid's vault was the whole job and it is done.
+            // Superseded by another account: it owns the jar; deleting
+            // this uid's vault was the whole job and it is done.
             else -> true
         }
     }
@@ -790,7 +845,7 @@ class CookieVault(context: Context, private val uid: String) {
      * no tabs/newlines at parse time.
      */
     private fun saveLocked(cookies: List<VaultCookie>) {
-        val capped = capCookies(cookies)
+        val capped = collapseHarvestDuplicates(capCookies(cookies))
         val sb = try {
             encryptAll(capped, secretKey())
         } catch (e: Exception) {
@@ -978,7 +1033,9 @@ class CookieVault(context: Context, private val uid: String) {
             // cookies themselves are still returned.
             runCatching { saveLocked(out) }
         }
-        return out
+        // Legacy narrow-path harvest duplicates collapse to one root
+        // row per host+name on every load (audit M2).
+        return collapseHarvestDuplicates(out)
     }
 
     private fun decryptRecord(
@@ -1016,6 +1073,10 @@ class CookieVault(context: Context, private val uid: String) {
         /** Capture ordering: a newer same-URL capture wins (M5). */
         private val HARVEST_SEQUENCE = AtomicLong(0)
         private val LAST_MERGED_HARVEST = ConcurrentHashMap<String, Long>()
+
+        /** Highest capture sequence evicted from [LAST_MERGED_HARVEST];
+         *  older captures are stale and dropped (audit L8). */
+        @Volatile private var LAST_MERGED_WATERMARK: Long = 0L
 
         /**
          * Clear the runtime jar and wait, without a vault instance.
@@ -1069,6 +1130,31 @@ class CookieVault(context: Context, private val uid: String) {
         ): Boolean = generation >= 0 && generation == currentGeneration
 
         /**
+         * Pure: may an explicit vault clear empty the jar? Yes when
+         * this uid still owns it — even if a same-uid resume/recreate
+         * claimed a newer generation after the clear was queued
+         * (audit M3) — or when nobody owns it (the next restore is
+         * serialised behind this clear on the vault lock and clears
+         * first anyway). A different owner is untouchable.
+         */
+        internal fun shouldClearJarOnVaultClear(
+            generation: Long?,
+            currentGeneration: Long,
+            ownerHash: String?,
+            thisHash: String,
+        ): Boolean =
+            generation == null || ownerHash == null ||
+                ownerHash == thisHash ||
+                (generation == currentGeneration && ownerHash == thisHash)
+
+        /** Pure: import preview epoch still current at import time? */
+        internal fun importVersionCurrent(
+            expectedVersion: Long?,
+            currentVersion: Long,
+        ): Boolean = expectedVersion == null ||
+            expectedVersion == currentVersion
+
+        /**
          * Pure harvest-capture gate: same clear/import epoch as at
          * capture, and not older than the last capture merged for the
          * same URL set.
@@ -1078,9 +1164,11 @@ class CookieVault(context: Context, private val uid: String) {
             currentVersion: Long,
             captureSequence: Long,
             lastMergedSequence: Long,
+            watermarkSequence: Long = 0L,
         ): Boolean =
             captureVersion == currentVersion &&
-                captureSequence > lastMergedSequence
+                captureSequence > lastMergedSequence &&
+                captureSequence > watermarkSequence
 
         /** Pure: a present vault file must carry the exact header. */
         internal fun requireVaultHeader(firstLine: String?) {
@@ -1152,6 +1240,61 @@ class CookieVault(context: Context, private val uid: String) {
             ).take(MAX_COOKIES)
         }
 
+        /**
+         * Pure: collapse host-only harvested rows to one root-path row
+         * per host+name (audit M2). Fresh harvests guess attributes
+         * from getCookie, which returns none: storing the observed
+         * URL path minted a duplicate row per visited path, kept stale
+         * values alive, and left the site root signed out after
+         * restart. Imported rows keep their explicit path/scope
+         * exactly (path-transplant protection is unchanged for them).
+         * Among duplicates the latest-expiring (most recently
+         * refreshed) value wins.
+         */
+        internal fun collapseHarvestDuplicates(
+            cookies: List<VaultCookie>,
+        ): List<VaultCookie> {
+            val best = linkedMapOf<String, VaultCookie>()
+            val out = mutableListOf<VaultCookie>()
+            for (cookie in cookies) {
+                if (cookie.source != SOURCE_HARVEST ||
+                    cookie.includeSubdomains
+                ) {
+                    out.add(cookie)
+                    continue
+                }
+                val key = cookie.domain.removePrefix(".").lowercase() +
+                    "|" + cookie.name
+                val widened = if (cookie.path == "/") {
+                    cookie
+                } else {
+                    VaultCookie(
+                        domain = cookie.domain.removePrefix("."),
+                        includeSubdomains = false,
+                        path = "/",
+                        secure = cookie.secure,
+                        httpOnly = cookie.httpOnly,
+                        expiresEpochSec = cookie.expiresEpochSec,
+                        name = cookie.name,
+                        value = cookie.value,
+                        source = cookie.source,
+                    )
+                }
+                val existing = best[key]
+                if (existing == null) {
+                    best[key] = widened
+                    out.add(widened)
+                } else if (widened.expiresEpochSec >
+                    existing.expiresEpochSec
+                ) {
+                    best[key] = widened
+                    val idx = out.indexOf(existing)
+                    if (idx >= 0) out[idx] = widened
+                }
+            }
+            return out
+        }
+
         /** RFC path match: a /admin cookie is not sent to /administrator. */
         internal fun pathMatches(cookiePath: String, urlPath: String): Boolean =
             urlPath == cookiePath ||
@@ -1210,7 +1353,11 @@ class CookieVault(context: Context, private val uid: String) {
             if (scheme != "https") return original to 0
             val urlPath = uri.path?.ifEmpty { "/" } ?: "/"
             var seen = 0
-            val merged = original.associateBy { cookieKey(it) }.toMutableMap()
+            // Legacy narrow-path duplicates collapse (and widen to
+            // root) before matching, so this harvest refreshes the
+            // one row instead of minting another sibling (audit M2).
+            val collapsed = collapseHarvestDuplicates(original)
+            val merged = collapsed.associateBy { cookieKey(it) }.toMutableMap()
             val pairs = mutableListOf<Pair<String, String>>()
             if (header != null) {
                 for (pair in header.split(';')) {
@@ -1282,18 +1429,15 @@ class CookieVault(context: Context, private val uid: String) {
                     }
                 } else {
                     // getCookie returns no attributes, so the real
-                    // path/flags are unknown. Keep the narrowest safe
-                    // shape: host-only, Secure+HttpOnly, bounded
-                    // lifetime, and the harvested URL's own path —
-                    // never widened to "/" (a cookie first seen under
-                    // /admin must not be re-injected for the whole
-                    // host; audit M11). Trade-off, accepted: a JS-set
-                    // cookie becomes HttpOnly on restore and site JS
-                    // that reads it may break after restart; the
-                    // alternative (persisting a session cookie as
-                    // script-readable) is the worse failure. A path
-                    // that cannot be stored safely (e.g. ';' matrix
-                    // params) is not widened to "/" either: skip it.
+                    // path/flags are unknown. Host-only, Secure+HttpOnly,
+                    // bounded lifetime, root path: the observed URL
+                    // path minted a duplicate per visited path and
+                    // broke root sign-in persistence (audit M2; the
+                    // earlier narrow-path shape was the over-correction).
+                    // Trade-off, accepted: a JS-set cookie becomes
+                    // HttpOnly on restore and site JS that reads it may
+                    // break after restart; the alternative (persisting a
+                    // session cookie as script-readable) is worse.
                     if (!isValidCookie(host, freshPath, name, value)) continue
                     val fresh = VaultCookie(
                         domain = host,
@@ -1312,33 +1456,39 @@ class CookieVault(context: Context, private val uid: String) {
             return merged.values.toList() to seen
         }
         /**
-         * Path for a freshly harvested cookie: the harvested URL's own
-         * path ("/" only when harvested at the root), capped to the
-         * vault path limit. Never wider than where the cookie was
-         * observed being sent.
+         * Path for a freshly harvested cookie: root. getCookie gives
+         * no Path attribute; the observed URL path is not evidence of
+         * a narrow scope (a normal Path=/ session cookie is sent to
+         * every path), and storing it duplicated rows per visited
+         * path and signed the user out at the root after restart
+         * (audit M2). Host-only + Secure + HttpOnly still bound it.
          */
-        internal fun harvestFreshPath(urlPath: String): String {
-            val path = urlPath.ifEmpty { "/" }
-            return if (path.startsWith("/") && path.length <= 512) {
-                path
-            } else {
-                // Over-long/odd path: fall back to its first segment
-                // rather than "/" (still no wider than observed).
-                val first = path.trimStart('/').substringBefore('/')
-                if (first.isEmpty()) "/" else "/$first"
-            }
-        }
+        internal fun harvestFreshPath(urlPath: String): String = "/"
 
         // Common public suffixes a Domain= attribute can never set;
         // Chromium refuses them, so counting them in an import preview
         // would promise sign-ins that never land (audit L8). Not the
         // full PSL — the common shapes an export can contain.
         private val PUBLIC_SUFFIXES = setOf(
-            "co.uk", "org.uk", "ac.uk", "com.au", "net.au", "org.au",
-            "com.bd", "net.bd", "org.bd", "co.in", "com.br", "com.cn",
+            "co.uk", "org.uk", "ac.uk", "gov.uk", "nhs.uk", "police.uk",
+            "sch.uk", "me.uk", "ltd.uk", "plc.uk",
+            "com.au", "net.au", "org.au", "gov.au", "edu.au", "asn.au",
+            "co.nz", "org.nz", "govt.nz", "ac.nz", "net.nz", "school.nz",
+            "com.bd", "net.bd", "org.bd", "gov.bd", "ac.bd", "edu.bd",
+            "co.in", "com.br", "com.cn", "gov.cn", "edu.cn",
             "co.jp", "co.kr", "com.mx", "com.tr", "co.za", "com.sg",
             "com.hk", "com.tw", "github.io", "appspot.com",
             "herokuapp.com", "netlify.app", "vercel.app",
+            "blogspot.com", "wordpress.com", "firebaseapp.com",
+            "web.app", "pages.dev", "workers.dev", "s3.amazonaws.com",
+        )
+
+        // Second-level public-suffix shapes under a ccTLD (gov.uk,
+        // co.nz, com.bd, ...): a bare two-label domain of this shape
+        // is a suffix, not a registrable host (audit L7).
+        private val CC_SUFFIX_SHAPE = Regex(
+            "^(gov|gob|go|co|com|org|or|net|ne|ac|edu|ed|sch|mil|info)" +
+                "\\.[a-z]{2}$",
         )
 
         /**
@@ -1355,6 +1505,7 @@ class CookieVault(context: Context, private val uid: String) {
             if (bare == "localhost") return true
             if ('.' !in bare) return false
             if (bare in PUBLIC_SUFFIXES) return false
+            if (CC_SUFFIX_SHAPE.matches(bare)) return false
             val isIpLiteral = bare.all { it.isDigit() || it == '.' } ||
                 ':' in bare
             if (isIpLiteral && includeSubdomains) return false

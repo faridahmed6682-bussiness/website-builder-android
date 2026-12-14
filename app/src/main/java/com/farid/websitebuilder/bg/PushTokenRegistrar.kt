@@ -17,9 +17,6 @@ import java.security.MessageDigest
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
-import kotlin.coroutines.resume
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * FCM registration-token storage + upload.
@@ -61,6 +58,12 @@ object PushTokenRegistrar {
     // to sign-out/process death is retried at that uid's next sign-in.
     private const val KEY_PENDING_DELETE_UID = "fcm_pending_delete_uid"
     private const val KEY_PENDING_DELETE_HASH = "fcm_pending_delete_hash"
+    /**
+     * P5-BG-07: pending deletes per uid, `uid=hash,hash;uid=hash`.
+     * The single uid/hash pair overwrote a previous account's
+     * unconfirmed delete when another account signed out.
+     */
+    private const val KEY_PENDING_DELETES = "fcm_pending_deletes"
 
     /** True when Firebase initialised in this build (google-services.json). */
     fun isFirebaseConfigured(context: Context): Boolean {
@@ -93,16 +96,23 @@ object PushTokenRegistrar {
                     FirebaseAuth.getInstance().currentUser?.uid
                 }.getOrNull()
                 if (isFirebaseConfigured(context) && currentUid == uploadedUid) {
+                    // P5-BG-07: record the pending delete FIRST and
+                    // clear the marker only on confirmed delete (via
+                    // clearPendingDelete). Fire-and-forget with the
+                    // marker cleared immediately relied solely on
+                    // server pruning when the delete was lost.
+                    recordPendingDelete(
+                        context, uploadedUid, setOf(uploadedHash)
+                    )
                     runCatching {
                         devicesRef(uploadedUid).document(uploadedHash).delete()
+                            .addOnSuccessListener {
+                                clearPendingDelete(
+                                    context, uploadedUid, uploadedHash
+                                )
+                            }
+                            .addOnFailureListener { /* pending stays */ }
                     }
-                    writeStrings(
-                        context,
-                        mapOf(
-                            KEY_UPLOADED_UID to null,
-                            KEY_UPLOADED_HASH to null,
-                        )
-                    )
                 }
                 // P3-BG-12: rotation while signed out / as another
                 // account cannot delete the old doc from here (rules
@@ -152,27 +162,70 @@ object PushTokenRegistrar {
      * new token); deleting only the stored hash orphaned the old
      * doc. Hashes only; the token itself never leaves the store.
      */
-    private fun hashesToDelete(context: Context): Set<String> = buildSet {
-        storedToken(context)?.let { add(tokenHash(it)) }
-        readString(context, KEY_UPLOADED_HASH)?.let { add(it) }
-        // An earlier unconfirmed delete may name a hash neither of
-        // the above still points at (rotation since sign-out).
-        addAll(pendingDeleteHashes(context))
+    private fun hashesToDelete(context: Context, uid: String): Set<String> =
+        buildSet {
+            storedToken(context)?.let { add(tokenHash(it)) }
+            // Only this account's marker/pending hashes: another
+            // account's pending delete cannot be issued under this
+            // uid (rules see the wrong user) and must not be merged
+            // into — or overwritten by — this account's record.
+            if (readString(context, KEY_UPLOADED_UID) == uid) {
+                readString(context, KEY_UPLOADED_HASH)?.let { add(it) }
+            }
+            // An earlier unconfirmed delete may name a hash neither
+            // of the above still points at (rotation since sign-out).
+            addAll(pendingDeleteHashes(context, uid))
+        }
+
+    /** Pending deletes by uid, legacy single-pair record merged in. */
+    private fun pendingDeletes(context: Context): MutableMap<String, MutableSet<String>> {
+        val map = mutableMapOf<String, MutableSet<String>>()
+        readString(context, KEY_PENDING_DELETES)
+            ?.split(';')?.filter { it.isNotBlank() }?.forEach { part ->
+                val uid = part.substringBefore('=', "")
+                val hashes = part.substringAfter('=', "")
+                    .split(',').filter { it.isNotBlank() }
+                if (uid.isNotBlank() && hashes.isNotEmpty()) {
+                    map.getOrPut(uid) { mutableSetOf() }.addAll(hashes)
+                }
+            }
+        val legacyUid = readString(context, KEY_PENDING_DELETE_UID)
+        val legacyHashes = readString(context, KEY_PENDING_DELETE_HASH)
+            ?.split(',')?.filter { it.isNotBlank() } ?: emptyList()
+        if (!legacyUid.isNullOrBlank() && legacyHashes.isNotEmpty()) {
+            map.getOrPut(legacyUid) { mutableSetOf() }.addAll(legacyHashes)
+        }
+        return map
     }
 
-    /** Pending-delete hashes, stored comma-joined (P4-BG-09: both). */
-    private fun pendingDeleteHashes(context: Context): List<String> =
-        readString(context, KEY_PENDING_DELETE_HASH)
-            ?.split(',')?.filter { it.isNotBlank() } ?: emptyList()
-
-    private fun recordPendingDelete(context: Context, uid: String, hashes: Set<String>) {
+    private fun writePendingDeletes(
+        context: Context, map: Map<String, Set<String>>
+    ) {
+        val encoded = map.entries
+            .filter { it.value.isNotEmpty() }
+            .joinToString(";") { (uid, hashes) ->
+                uid + "=" + hashes.joinToString(",")
+            }
         writeStrings(
             context,
             mapOf(
-                KEY_PENDING_DELETE_UID to uid,
-                KEY_PENDING_DELETE_HASH to hashes.joinToString(",")
+                KEY_PENDING_DELETES to encoded.takeIf { it.isNotBlank() },
+                // Legacy pair migrated into the map above.
+                KEY_PENDING_DELETE_UID to null,
+                KEY_PENDING_DELETE_HASH to null,
             )
         )
+    }
+
+    /** Pending-delete hashes for [uid] (P4-BG-09: both candidates). */
+    private fun pendingDeleteHashes(context: Context, uid: String): List<String> =
+        pendingDeletes(context)[uid]?.toList() ?: emptyList()
+
+    private fun recordPendingDelete(context: Context, uid: String, hashes: Set<String>) {
+        // P5-BG-07: merge, never overwrite another uid's record.
+        val map = pendingDeletes(context)
+        map.getOrPut(uid) { mutableSetOf() }.addAll(hashes)
+        writePendingDeletes(context, map)
     }
 
     private fun clearMarker(context: Context) {
@@ -200,7 +253,7 @@ object PushTokenRegistrar {
      */
     fun unregisterCurrentDevice(context: Context, uid: String?) {
         val cleanUid = uid?.trim()?.takeIf { it.isNotEmpty() } ?: return
-        val hashes = hashesToDelete(context)
+        val hashes = hashesToDelete(context, cleanUid)
         if (hashes.isEmpty()) {
             clearMarker(context)
             return
@@ -242,7 +295,7 @@ object PushTokenRegistrar {
         timeoutMs: Long = 5_000L
     ): Boolean {
         val cleanUid = uid?.trim()?.takeIf { it.isNotEmpty() } ?: return true
-        val hashes = hashesToDelete(context)
+        val hashes = hashesToDelete(context, cleanUid)
         if (hashes.isEmpty()) {
             clearMarker(context)
             return true
@@ -281,16 +334,10 @@ object PushTokenRegistrar {
     }
 
     private fun clearPendingDelete(context: Context, uid: String, hash: String) {
-        if (readString(context, KEY_PENDING_DELETE_UID) == uid) {
-            val remaining = pendingDeleteHashes(context).filter { it != hash }
-            writeStrings(
-                context,
-                mapOf(
-                    KEY_PENDING_DELETE_UID to if (remaining.isEmpty()) null else uid,
-                    KEY_PENDING_DELETE_HASH to
-                        if (remaining.isEmpty()) null else remaining.joinToString(",")
-                )
-            )
+        val map = pendingDeletes(context)
+        if (map[uid]?.remove(hash) == true) {
+            if (map[uid]?.isEmpty() == true) map.remove(uid)
+            writePendingDeletes(context, map)
         }
         if (readString(context, KEY_UPLOADED_UID) == uid &&
             readString(context, KEY_UPLOADED_HASH) == hash
@@ -318,6 +365,24 @@ object PushTokenRegistrar {
     ): Boolean {
         val uid = currentUidOrNull(context) ?: return true
         return unregisterCurrentDeviceAwait(context, uid, timeoutMs)
+    }
+
+    /**
+     * Pass-5 M3 (auth/keys): sign-out bound to the OUTGOING uid.
+     * If a different account is signed in by the time this runs,
+     * do nothing — unregistering then would delete the new
+     * account's device doc. The outgoing account's pending-delete
+     * retry on its next sign-in covers the missed delete.
+     */
+    suspend fun unregisterForSignOutAwait(
+        context: Context,
+        expectedUid: String?,
+        timeoutMs: Long = 8_000L,
+    ): Boolean {
+        val expected = expectedUid?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return true
+        if (currentUidOrNull(context) != expected) return false
+        return unregisterCurrentDeviceAwait(context, expected, timeoutMs)
     }
 
     /**
@@ -392,9 +457,8 @@ object PushTokenRegistrar {
         // Audit H4 / P4-BG-08 retry: pending deletes for THIS uid
         // (lost at sign-out) are issued now that rules see the
         // right user, before any re-upload of the same token.
-        val pendingUid = readString(context, KEY_PENDING_DELETE_UID)
-        val pendingHashes = pendingDeleteHashes(context)
-        if (pendingUid == uid && pendingHashes.isNotEmpty()) {
+        val pendingHashes = pendingDeleteHashes(context, uid)
+        if (pendingHashes.isNotEmpty()) {
             for (pendingHash in pendingHashes) {
                 runCatching {
                     devicesRef(uid).document(pendingHash).delete()
@@ -498,7 +562,14 @@ object PushTokenRegistrar {
         return null
     }
 
-    /** Values of null remove the key. */
+    /**
+     * Values of null remove the key. P5-BG-07: commit(), not apply()
+     * — the pending-delete/marker record exists for process death,
+     * and an async flush lost to a kill right after a failed
+     * sign-out delete orphaned the old account's device doc. These
+     * writes are rare (token/sign-in/sign-out), so the synchronous
+     * write is cheap.
+     */
     private fun writeStrings(context: Context, values: Map<String, String?>) {
         repeat(2) { attempt ->
             try {
@@ -506,7 +577,9 @@ object PushTokenRegistrar {
                 for ((key, value) in values) {
                     if (value == null) editor.remove(key) else editor.putString(key, value)
                 }
-                editor.apply()
+                if (!editor.commit()) {
+                    Log.w("PushTokenRegistrar", "prefs commit failed")
+                }
                 return
             } catch (_: RuntimeException) {
                 if (attempt == 0) resetPrefs(context) else return

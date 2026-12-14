@@ -68,6 +68,7 @@ import com.farid.websitebuilder.connectors.ConnectorStore
 import com.farid.websitebuilder.connectors.connectorOAuthResultToastBn
 import com.farid.websitebuilder.core.AgentMode
 import com.farid.websitebuilder.core.App
+import com.farid.websitebuilder.core.EngineKind
 import com.farid.websitebuilder.core.MessageRole
 import com.farid.websitebuilder.core.Prefs
 import com.farid.websitebuilder.core.Session
@@ -93,7 +94,10 @@ import org.json.JSONObject
 import java.io.File
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.Locale
 import java.util.UUID
@@ -164,6 +168,19 @@ class MainActivity : AppCompatActivity() {
 
     /** "Is working" bottom sheet, while open (header avatar tap). */
     private var workingPanel: WorkingPanelHandle? = null
+    /** Uid the open working panel captured (stale-panel check). */
+    private var workingPanelUid: String? = null
+
+    /** Account actually changed: ui-only empty chats and one-turn
+     *  approvals belong to the old account; never carry them into
+     *  the next account's drawer (M9/L2). */
+    private fun clearAccountScopedUiState() {
+        if (uiOnlySessionIds.isNotEmpty()) {
+            uiOnlySessionIds.clear()
+            persistSessionSets()
+        }
+        approveEditsNextTurn.clear()
+    }
 
     // Field, so the photo-picker launcher registers before STARTED.
     private val avatarPicker = AvatarPickerController(this) {
@@ -182,31 +199,24 @@ class MainActivity : AppCompatActivity() {
      *  the old ui-prefs drafts_json mirror is migrated once and
      *  deleted. Attachment chips stay in-memory only:
      *  AttachmentPicker exposes no bucket snapshot (known gap). */
-    private val composerDrafts = mutableMapOf<String, String>()
-    /** Draft ids known written to the workspace store this process,
-     *  so persistDrafts can clear ones removed from the cache. */
-    private val persistedDraftIds = mutableSetOf<String>()
-    /** Draft held while a delete outcome is unknown: restored if
-     *  the delete is refused/failed, discarded on success. */
-    private val pendingDeleteDrafts = mutableMapOf<String, String>()
+    // composerDrafts / persistedDraftIds / pendingDeleteDrafts are
+    // companion (process) state: a delete finishing after a recreate
+    // must restore into the live instance's cache, not a dead one.
     /** Per-session draft-save debounce jobs. */
     private val draftSaveJobs = mutableMapOf<String, Job>()
     /** Per-session message-cache persist jobs (cancel on delete). */
     private val cachePersistJobs =
         ConcurrentHashMap<String, MutableSet<Job>>()
-    /** Chats whose next send pre-approves project edits (one turn). */
-    private val approveEditsNextTurn = mutableSetOf<String>()
-
-    /** Mode per chat session, persisted (modes_json). */
-    private val modeBySession = mutableMapOf<String, String>()
+    // approveEditsNextTurn / modeBySession: companion state (a
+    // recreate must not evaporate the approval or let a dead
+    // instance's mode snapshot overwrite the live one).
     private var paintModes: (() -> Unit)? = null
 
     /** Chats deleted here: late events / merges must not resurrect
      *  them. Persisted so a kill mid-delete still retries the
      *  ChatSync tombstone + workspace delete on next launch. */
-    // Concurrent set: read from IO (load/persist/delete) and main.
-    private val deletedSessionIds: MutableSet<String> =
-        Collections.newSetFromMap(ConcurrentHashMap())
+    // deletedSessionIds: companion state (H4) — a dead instance's
+    // stale snapshot must never overwrite the live instance's set.
 
     /** Open confirmation dialog + its chat, so delete/stop of that
      *  chat dismisses (denies) it instead of leaving it tappable. */
@@ -215,13 +225,11 @@ class MainActivity : AppCompatActivity() {
 
     /** UI-only empty chats the store does not know yet; sessions-changed
      *  merges keep only these, so a chat deleted elsewhere stays gone. */
-    private val uiOnlySessionIds: MutableSet<String> =
-        Collections.newSetFromMap(ConcurrentHashMap())
+    // uiOnlySessionIds: companion state, same reason as deleted.
 
     /** Tool-step cards per chat, kept across chat switches in-process
      *  (current chat's also ride saved-instance state). */
-    private val toolStepsBySession =
-        mutableMapOf<String, List<ChatItem.ToolStep>>()
+    // toolStepsBySession: companion (delete-outcome restore).
 
     /** In-memory prefs message cache per chat (write-through, debounced). */
     private val messageCache =
@@ -294,17 +302,37 @@ class MainActivity : AppCompatActivity() {
         override suspend fun confirmDetailed(
             request: ToolConfirmationRequest,
         ): ConfirmationOutcome {
-            if (confirmationMutex.isLocked) {
+            val toastKey = request.sessionId + "|" +
+                request.toolName + "|" + request.turnId
+            if (confirmationMutex.isLocked &&
+                confirmationQueueToasted.add(toastKey)
+            ) {
                 // A second destructive tool waits behind the open
-                // dialog; say so instead of timing out unseen.
+                // dialog; name it, once, instead of timing out
+                // unseen behind a generic repeated toast (M10).
                 runOnUiThread {
                     if (!isDestroyed) {
-                        toast("আরেকটি অনুমতির অপেক্ষা চলছে…")
+                        val title = sessions
+                            .firstOrNull { it.id == request.sessionId }
+                            ?.title
+                            ?: cachedStoredSessions
+                                .firstOrNull {
+                                    it.id == request.sessionId
+                                }?.title
+                            ?: "অন্য চ্যাট"
+                        toast(
+                            "অনুমতির অপেক্ষায়: $title — " +
+                                request.toolName,
+                        )
                     }
                 }
             }
-            return confirmationMutex.withLock {
-                confirmToolAction(request)
+            try {
+                return confirmationMutex.withLock {
+                    confirmToolAction(request)
+                }
+            } finally {
+                confirmationQueueToasted.remove(toastKey)
             }
         }
     }
@@ -324,9 +352,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Last observed stored-key count; -1 = not observed yet. */
-    @Volatile
-    private var lastKnownKeyCount = -1
+    // lastKnownKeyCount: companion AtomicInteger (L5 race).
 
     /** Uid the hosted browser fragment's cookie vault is keyed by. */
     private var browserUid: String = "local"
@@ -363,10 +389,9 @@ class MainActivity : AppCompatActivity() {
     /** Chats with a turn sent from here not yet confirmed finished
      *  (covers the gap before the service state flow catches up and
      *  turns queued behind another chat's). */
-    private val localWorkingChatIds = mutableSetOf<String>()
-
-    /** When each local-working chat was sent (stuck-state watchdog). */
-    private val localWorkingSinceMs = mutableMapOf<String, Long>()
+    // localWorkingChatIds / localWorkingSinceMs: companion (M6) —
+    // a recreate during a queued turn must still show queued state,
+    // or a second send overwrites the retained turn.
 
     /** Last send that never reached the service, per chat: a re-send
      *  of the same text must not duplicate the user bubble. Expires:
@@ -513,6 +538,30 @@ class MainActivity : AppCompatActivity() {
         // intent returns, but its code/state are already consumed.
         handleLaunchIntent(intent, freshLaunch = savedInstanceState == null)
         selectSession(currentSessionId, closeDrawer = false)
+        // Seed local-working from the service (BG-04): after
+        // process death the companion set is empty but queued /
+        // deferred jobs survive in the service state — without
+        // seeding, those chats show Send and invite a duplicate
+        // send. Deferred entries get cleared by their watchdog
+        // with the resume message; queued keep waiting.
+        runCatching {
+            val serviceState = AgentWorkService.state.value
+            (serviceState.queuedChatIds + serviceState.deferredChatIds)
+                .forEach { chatId ->
+                    if (chatId.isNotBlank() &&
+                        chatId !in deletedSessionIds
+                    ) {
+                        localWorkingChatIds.add(chatId)
+                        localWorkingSinceMs.putIfAbsent(
+                            chatId, System.currentTimeMillis(),
+                        )
+                    }
+                }
+        }
+        // Recreate during queued turns: re-arm their watchdogs.
+        localWorkingChatIds.forEach { watchLocalWorking(it) }
+        loadDraftAsync(currentSessionId)
+        refreshWorkingUi()
         if (savedInstanceState?.getBoolean(STATE_DRAWER_OPEN) == true) {
             drawer.openDrawer(Gravity.START)
         }
@@ -606,26 +655,75 @@ class MainActivity : AppCompatActivity() {
                 val migrated = mutableMapOf<String, String>()
                 drafts.keys().forEach { id ->
                     drafts.optString(id).takeIf { it.isNotEmpty() }
-                        ?.let {
-                            composerDrafts[id] = it
-                            migrated[id] = it
-                        }
+                        ?.let { migrated[id] = it }
                 }
-                persistedDraftIds.addAll(migrated.keys)
-                // One-time migration: workspace store is the single
-                // draft store now. Remove the prefs mirror only
-                // after the writes land, so a kill mid-migration
-                // retries next launch instead of losing drafts.
-                val appContext = applicationContext
-                appScope.launch {
-                    val sync = ChatSync(appContext)
-                    migrated.forEach { (id, text) ->
-                        runCatching { sync.saveDraft(id, text) }
+                // No ungated in-memory preload: a foreign chat's
+                // draft must not render in the composer. Migrated
+                // drafts load back through draftFor (owner-gated).
+                // Once per account per process, not per recreate.
+                val ownerKey = runCatching {
+                    ChatSync(applicationContext).currentOwnerHash()
+                }.getOrNull() ?: ""
+                val shouldRun = synchronized(persistLock) {
+                    if (draftMigrationOwner == ownerKey) {
+                        false
+                    } else {
+                        draftMigrationOwner = ownerKey
+                        true
                     }
-                    runCatching {
-                        appContext.getSharedPreferences(
-                            PREFS, Context.MODE_PRIVATE,
-                        ).edit().remove(KEY_DRAFTS).apply()
+                }
+                if (shouldRun && migrated.isNotEmpty()) {
+                    val appContext = applicationContext
+                    appScope.launch {
+                        val sync = ChatSync(appContext)
+                        val remaining = mutableMapOf<String, String>()
+                        migrated.forEach { (id, text) ->
+                            // A newer workspace draft wins; never
+                            // overwrite it with the stale mirror.
+                            val existing = runCatching {
+                                sync.draftFor(id)
+                            }.getOrDefault("")
+                            when {
+                                existing.isNotEmpty() ->
+                                    persistedDraftIds.add(id)
+                                else -> {
+                                    // H3: drop the mirror entry
+                                    // only where saveDraft returned
+                                    // true (durably stored) AND the
+                                    // read-back verifies. Refused
+                                    // entries stay for a later
+                                    // signed-in launch.
+                                    val saved = runCatching {
+                                        sync.saveDraft(id, text)
+                                    }.getOrDefault(false)
+                                    val verified = saved &&
+                                        runCatching {
+                                            sync.draftFor(id)
+                                        }.getOrDefault("") == text
+                                    if (verified) {
+                                        persistedDraftIds.add(id)
+                                    } else {
+                                        remaining[id] = text
+                                    }
+                                }
+                            }
+                        }
+                        runCatching {
+                            val editor = appContext
+                                .getSharedPreferences(
+                                    PREFS, Context.MODE_PRIVATE,
+                                ).edit()
+                            if (remaining.isEmpty()) {
+                                editor.remove(KEY_DRAFTS)
+                            } else {
+                                val obj = JSONObject()
+                                remaining.forEach { (id, text) ->
+                                    obj.put(id, text)
+                                }
+                                editor.putString(KEY_DRAFTS, obj.toString())
+                            }
+                            editor.apply()
+                        }
                     }
                 }
             }
@@ -653,23 +751,54 @@ class MainActivity : AppCompatActivity() {
     // snapshot predates a newer one (e.g. the delete's commit) is
     // dropped instead of resurrecting the deleted draft/mode/
     // session row from its older whole-map snapshot.
-    private val persistLock = Any()
-    private val draftsSeq = AtomicLong(0)
-    private val modesSeq = AtomicLong(0)
-    private val sessionSetsSeq = AtomicLong(0)
-    private val sessionsSeq = AtomicLong(0)
-
+    // persistLock + *Seq counters live in the companion (H1).
     private fun enqueuePersist(
         seq: AtomicLong,
         mySeq: Long,
         commit: Boolean,
+        seqGuarded: Boolean = true,
         write: () -> Unit,
     ) {
+        // Check + write under ONE lock hold: a write that started
+        // before a newer snapshot was taken must not land after it
+        // and revert prefs/workspace to the older whole-map state.
+        // Single-id draft writes opt out (pass-5 M2): their
+        // snapshot covers one chat, so a newer write for ANOTHER
+        // chat must not drop them; saveDraft's deleted/foreign
+        // refusal covers the delete/sign-out ordering instead.
         val task = {
-            if (mySeq == seq.get()) write()
+            synchronized(persistLock) {
+                if (!seqGuarded || mySeq == seq.get()) write()
+            }
             Unit
         }
-        if (commit) task() else persistScope.launch { task() }
+        when {
+            // Commit (delete path): run on the ordered persist
+            // thread and wait bounded — durability without doing
+            // whole-map IO inline on the main thread (M8). Ordering
+            // vs queued writes is by seq + lock either way; a wait
+            // timeout only delays the flush, never reorders it.
+            commit && Thread.currentThread().name != "ui-persist" -> {
+                val latch = CountDownLatch(1)
+                persistScope.launch {
+                    try {
+                        task()
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                runCatching { latch.await(2, TimeUnit.SECONDS) }
+            }
+            commit -> task()
+            else -> persistScope.launch { task() }
+        }
+    }
+
+    /** Mark a chat's draft locally changed (load-race guard, M5). */
+    private fun noteDraftChanged(sessionId: String) {
+        if (sessionId.isNotBlank()) {
+            draftGenerations.merge(sessionId, 1L, Long::plus)
+        }
     }
 
     /**
@@ -681,15 +810,42 @@ class MainActivity : AppCompatActivity() {
      * runs inline for the delete path; workspace writes are file
      * writes, durable either way.
      */
-    private fun persistDrafts(commit: Boolean = false) {
+    private fun persistDrafts(
+        commit: Boolean = false,
+        changedId: String? = null,
+    ) {
+        // Pass-5 M2: single-chat edits persist only that chat —
+        // whole-map saveDraft per keystroke-debounce re-read every
+        // workspace draft on the A07. Whole-map remains for
+        // onPause/sign-out flushes (changedId == null).
         val (snapshot, mySeq) = synchronized(persistLock) {
-            composerDrafts.toMap() to draftsSeq.incrementAndGet()
+            val snap = if (changedId != null) {
+                composerDrafts[changedId]
+                    ?.let { mapOf(changedId to it) }
+                    ?: emptyMap()
+            } else {
+                composerDrafts.toMap()
+            }
+            snap to draftsSeq.incrementAndGet()
         }
         val appContext = applicationContext
-        enqueuePersist(draftsSeq, mySeq, commit) {
+        enqueuePersist(
+            draftsSeq, mySeq, commit,
+            seqGuarded = changedId == null,
+        ) {
             val sync = ChatSync(appContext)
             val cleared = synchronized(persistLock) {
-                (persistedDraftIds - snapshot.keys).toList()
+                if (changedId != null) {
+                    if (changedId in persistedDraftIds &&
+                        changedId !in snapshot
+                    ) {
+                        listOf(changedId)
+                    } else {
+                        emptyList()
+                    }
+                } else {
+                    (persistedDraftIds - snapshot.keys).toList()
+                }
             }
             cleared.forEach { id ->
                 runCatching { sync.saveDraft(id, "") }
@@ -698,7 +854,10 @@ class MainActivity : AppCompatActivity() {
                 runCatching { sync.saveDraft(id, text) }
             }
             synchronized(persistLock) {
-                persistedDraftIds.clear()
+                // Merge, never replace: an id loadDraftAsync added
+                // during these writes must survive, or its later
+                // removal is never cleared from the workspace (M5).
+                persistedDraftIds.removeAll(cleared.toSet())
                 persistedDraftIds.addAll(snapshot.keys)
             }
         }
@@ -707,7 +866,8 @@ class MainActivity : AppCompatActivity() {
     /** Load a chat's workspace draft into the cache/composer when
      *  the cache misses (synced draft, fresh process). */
     private fun loadDraftAsync(sessionId: String) {
-        if (sessionId.isBlank() || sessionId in composerDrafts) return
+        if (sessionId.isBlank() || composerDrafts.containsKey(sessionId)) return
+        val generationAtStart = draftGenerations[sessionId] ?: 0L
         val appContext = applicationContext
         lifecycleScope.launch {
             val draft = withContext(Dispatchers.IO) {
@@ -715,8 +875,15 @@ class MainActivity : AppCompatActivity() {
                     .getOrDefault("")
             }
             if (draft.isEmpty() || isDestroyed) return@launch
+            // Typed-and-cleared while the load was in flight: the
+            // cache miss is genuine, do not resurrect the draft.
+            if ((draftGenerations[sessionId] ?: 0L) != generationAtStart ||
+                sessionId in deletedSessionIds
+            ) {
+                return@launch
+            }
             synchronized(persistLock) { persistedDraftIds.add(sessionId) }
-            if (sessionId !in composerDrafts) {
+            if (!composerDrafts.containsKey(sessionId)) {
                 composerDrafts[sessionId] = draft
             }
             if (sessionId == currentSessionId &&
@@ -815,19 +982,21 @@ class MainActivity : AppCompatActivity() {
             }
         }
         // Account-scoping notices (quarantined/restored keys) reach
-        // the user even outside sign-in / the Keys tab. KeysUi shows
-        // its own notice while that tab is open, so skip then to
-        // avoid a duplicate toast.
+        // the user even outside sign-in / the Keys tab. Claim the
+        // toast via consumeScopeNotice (auth-keys M1): KeysUi
+        // claims it while that tab is open, so exactly one surface
+        // toasts — no tab check needed here.
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                WorkingPanel.auth(this@MainActivity)
-                    .scopeNoticeEvents.collect { notice ->
-                        if (notice.isNotBlank() &&
-                            currentTab != TAB_KEYS && !isDestroyed
-                        ) {
-                            toast(notice)
-                        }
+                val auth = WorkingPanel.auth(this@MainActivity)
+                auth.scopeNoticeEvents.collect { notice ->
+                    if (notice.isNotBlank() &&
+                        auth.consumeScopeNotice(notice) &&
+                        !isDestroyed
+                    ) {
+                        toast(notice)
                     }
+                }
             }
         }
         // One-time-per-process startup work must not re-run on every
@@ -875,6 +1044,9 @@ class MainActivity : AppCompatActivity() {
         if ((lastSeenUid != null && lastSeenUid != uid) ||
             uid != browserUid
         ) {
+            if (lastSeenUid != null && lastSeenUid != uid) {
+                clearAccountScopedUiState()
+            }
             rehostBrowserIfUidChanged()
             refreshStoredSessionsAsync()
         }
@@ -893,8 +1065,15 @@ class MainActivity : AppCompatActivity() {
         sideMenu?.refresh()
         // Returning from system app settings (permissions tab) or the
         // photo picker: re-read panel state instead of showing stale
-        // permission/identity rows.
-        if (workingPanel?.isShowing == true) workingPanel?.refresh()
+        // permission/identity rows. A panel opened under another
+        // account captured that uid's cookie vault: recreate it.
+        if (workingPanel?.isShowing == true) {
+            if (workingPanelUid != null && workingPanelUid != uid) {
+                refreshPanelAfterAuthChange()
+            } else {
+                workingPanel?.refresh()
+            }
+        }
         checkKeyCountForHealth()
     }
 
@@ -983,9 +1162,12 @@ class MainActivity : AppCompatActivity() {
                 etComposer.setText(parked)
                 etComposer.setSelection(parked.length)
                 composerDrafts[currentSessionId] = parked
-                persistDrafts()
+                persistDrafts(changedId = currentSessionId)
                 toast("আগের কাজটি শেষ হলে পাঠান — উত্তরটি লেখার ঘরে রাখা আছে।")
             } else {
+                if (currentSessionId in approveEditsNextTurn) {
+                    toast("আগাম অনুমতি এই উত্তরেই ব্যবহার হচ্ছে।")
+                }
                 sendUserText(option)
             }
         })
@@ -1142,23 +1324,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun appendItem(item: ChatItem, persist: Boolean = true) {
-        displayedSessionId = currentSessionId
-        if (::chatAdapter.isInitialized) {
-            chatAdapter.boundSessionId = currentSessionId
+        // H2: displayed/bound change only when that session's items
+        // are submitted. During the post-switch load window the
+        // adapter still shows the previous chat; rebinding here made
+        // its option buttons capture the NEW chat and send there.
+        if (displayedSessionId.isBlank()) {
+            displayedSessionId = currentSessionId
+            if (::chatAdapter.isInitialized) {
+                chatAdapter.boundSessionId = currentSessionId
+            }
         }
         val wasNearBottom = run {
             val lm = rvChat.layoutManager as? LinearLayoutManager
             val lastVisible = lm?.findLastVisibleItemPosition() ?: -1
             lastVisible >= chatAdapter.itemCount - 3
         }
-        chatAdapter.add(item)
+        val added = chatAdapter.add(item, currentSessionId)
         refreshEmptyState()
         if (wasNearBottom || item is ChatItem.Message &&
             item.role == ChatItem.Role.USER
         ) {
             rvChat.scrollToPosition(chatAdapter.itemCount - 1)
         }
-        if (persist && item is ChatItem.Message) persistMessage(item)
+        if (persist && added is ChatItem.Message) persistMessage(added)
     }
 
     private fun refreshEmptyState() {
@@ -1195,7 +1383,7 @@ class MainActivity : AppCompatActivity() {
             etComposer.text.toString().trim() == text
         ) {
             composerDrafts.remove(currentSessionId)
-            persistDrafts()
+            persistDrafts(changedId = currentSessionId)
         }
         Prefs.get(this).unsentDraft = ""
 
@@ -1268,10 +1456,12 @@ class MainActivity : AppCompatActivity() {
                 )
             }
             retainedTurnBySession[currentSessionId] =
-                RetainedTurn(promptText, sendId, jobId)
+                RetainedTurn(
+                    promptText, sendId, jobId, preAuthorizedEdits,
+                )
             App.stashPendingTurn(
                 currentSessionId, promptText, currentMode, sendId,
-                preAuthorizedEdits,
+                preAuthorizedEdits, jobId = jobId,
             )
         }
         sendBroadcast(
@@ -1281,6 +1471,7 @@ class MainActivity : AppCompatActivity() {
                 .putExtra(EXTRA_TEXT, promptText)
                 .putExtra(EXTRA_MODE, currentMode)
                 .putExtra(App.EXTRA_SEND_ID, sendId)
+                .putExtra(App.EXTRA_JOB_ID, jobId)
                 .putExtra(App.EXTRA_PRE_AUTHORIZED_EDITS, preAuthorizedEdits)
         )
         val sent = startAgentService(
@@ -1422,8 +1613,34 @@ class MainActivity : AppCompatActivity() {
                 val serviceState = AgentWorkService.state.value
                 if (sessionId in serviceState.queuedChatIds) {
                     // Legitimately queued behind the running turn:
-                    // keep waiting, however long the queue takes.
+                    // it will run on its own — keep waiting.
                     continue
+                }
+                if (sessionId in serviceState.deferredChatIds) {
+                    // Deferred (BG-04): NOT queued — it only runs
+                    // from its resume prompt. Keeping local-working
+                    // forever pinned the chat on Stop with no way
+                    // out. Clear local-working, keep the retained
+                    // turn (resume tap still runs it; a re-send
+                    // clears it first in sendUserText), and say so.
+                    localWorkingChatIds.remove(sessionId)
+                    localWorkingSinceMs.remove(sessionId)
+                    if (retainedTurnBySession[sessionId]
+                            ?.preAuthorizedEdits == true
+                    ) {
+                        approveEditsNextTurn.add(sessionId)
+                    }
+                    statusBySession[sessionId] =
+                        "কাজটি অপেক্ষমাণ — নোটিফিকেশন থেকে চালান, " +
+                        "নয়তো আবার পাঠান।"
+                    refreshWorkingUi()
+                    if (sessionId == currentSessionId &&
+                        lifecycle.currentState
+                            .isAtLeast(Lifecycle.State.STARTED)
+                    ) {
+                        toast(statusBySession[sessionId].orEmpty())
+                    }
+                    break
                 }
                 if (!serviceState.running) {
                     // Idle does not prove the job is gone (deferred
@@ -1434,6 +1651,13 @@ class MainActivity : AppCompatActivity() {
                     // so the two cannot both run the old text.
                     localWorkingChatIds.remove(sessionId)
                     localWorkingSinceMs.remove(sessionId)
+                    // The approved turn never ran: restore the
+                    // approval for the re-send (L2).
+                    if (retainedTurnBySession[sessionId]
+                            ?.preAuthorizedEdits == true
+                    ) {
+                        approveEditsNextTurn.add(sessionId)
+                    }
                     statusBySession[sessionId] =
                         "কাজটি এখন চলছে না — নোটিফিকেশন এলে " +
                         "সেখান থেকে চালান, নয়তো আবার পাঠান।"
@@ -1453,6 +1677,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun onAgentEvent(intent: Intent) {
         val sessionId = intent.getStringExtra(EXTRA_SESSION_ID)
+        // A malformed broadcast with no session must not append to
+        // or clear the open chat (L5).
+        if (sessionId.isNullOrBlank()) return
         if (!sessionId.isNullOrBlank() && sessionId in deletedSessionIds) {
             // Deleted chat: never resurrect it in the UI. Its job
             // ending is the moment a tombstone held back by the
@@ -1549,7 +1776,8 @@ class MainActivity : AppCompatActivity() {
                             "info" -> ChatItem.ToolStatus.INFO
                             else -> ChatItem.ToolStatus.RUNNING
                         },
-                    )
+                    ),
+                    currentSessionId,
                 )
                 refreshEmptyState()
                 scrollChatToBottomIfNear()
@@ -1561,6 +1789,9 @@ class MainActivity : AppCompatActivity() {
                 if (currentSessionId in cancelledQueuedSessionIds &&
                     currentSessionId !in localWorkingChatIds
                 ) {
+                    // Consume the marker: leaving it swallowed a
+                    // later genuine error for this chat (M2).
+                    cancelledQueuedSessionIds.remove(currentSessionId)
                     return
                 }
                 localWorkingChatIds.remove(currentSessionId)
@@ -1603,13 +1834,10 @@ class MainActivity : AppCompatActivity() {
                 val status = intent.getStringExtra(EXTRA_TEXT)
                     ?: intent.getStringExtra(EXTRA_STATUS)
                     ?: getString(R.string.agent_working)
-                if (status == getString(R.string.agent_working)) {
-                    // A new turn started: denial from an earlier
-                    // stopped turn does not carry into it.
-                    confirmationDeniedSessionIds.remove(currentSessionId)
-                }
+                // Denial clearing is by service job id in the
+                // collector (M10), not by matching status text.
                 statusBySession[currentSessionId] = status
-                tvStatus.text = status
+                refreshWorkingUi(serviceStatus = status)
             }
             else -> {
                 // Unknown event types are ignored, never persisted as
@@ -1632,8 +1860,15 @@ class MainActivity : AppCompatActivity() {
         // with a per-chat service STOP (chat_id honoured), so the
         // running chat and other queued jobs are untouched.
         val currentRunning = runningChatId == currentSessionId
-        val currentQueued = !currentRunning &&
-            currentSessionId in localWorkingChatIds
+        // Queued vs deferred from service state (BG-04): deferred
+        // is not "সারিতে আছে" — it waits for a resume tap, so the
+        // composer stays Send and the label says how to run it.
+        val serviceState = AgentWorkService.state.value
+        val currentDeferred = !currentRunning &&
+            currentSessionId in serviceState.deferredChatIds
+        val currentQueued = !currentRunning && !currentDeferred &&
+            (currentSessionId in localWorkingChatIds ||
+                currentSessionId in serviceState.queuedChatIds)
         val otherRunning = (runningChatId != null &&
             runningChatId != currentSessionId) ||
             localWorkingChatIds.any { it != currentSessionId }
@@ -1657,6 +1892,8 @@ class MainActivity : AppCompatActivity() {
                 currentRunning -> serviceStatus?.takeIf { it.isNotBlank() }
                     ?: getString(R.string.agent_working)
                 currentQueued -> "সারিতে আছে — আগের কাজ শেষ হলে চলবে"
+                currentDeferred ->
+                    "কাজটি অপেক্ষমাণ — নোটিফিকেশন থেকে চালান"
                 otherRunning -> "অন্য চ্যাটে কাজ চলছে"
                 else -> statusBySession[currentSessionId] ?: "প্রস্তুত"
             }
@@ -1722,24 +1959,47 @@ class MainActivity : AppCompatActivity() {
      * in-flight refresh cannot resurrect a deleted chat in a list.
      */
     private fun providerSessions(): List<Session> {
-        val mine = runCatching {
-            ChatSync(applicationContext).currentOwnerHash()
-        }.getOrNull()
-        return (cachedStoredSessions + uiSessionSnapshot)
+        val storedIds = cachedStoredSessions.map { it.id }.toSet()
+        val rows = (cachedStoredSessions + uiSessionSnapshot)
             .filter { it.id !in deletedSessionIds }
-            .filter { session ->
-                // Known-foreign chats never serve, even in the
-                // window before an owner-filtered refresh lands.
-                val owner = ownerHashBySession[session.id]
-                    ?: sessionOwnerCache[session.id].orEmpty()
-                owner.isBlank() || owner == mine
-            }
             .distinctBy { it.id }
+        // Store rows (already owner-filtered by visibleSessions)
+        // and ui-only chats created here serve directly; every
+        // other UI row goes through filterVisibleByOwnerCache
+        // (pass-5 M11: cache miss = foreign until a refresh
+        // resolves it). OWNER_UNOWNED normalises to blank.
+        val (direct, needsOwner) = rows.partition { session ->
+            session.id in storedIds || session.id in uiOnlySessionIds
+        }
+        if (needsOwner.isEmpty()) return direct
+        val ownerCache = HashMap<String, String>()
+        needsOwner.forEach { session ->
+            val owner = ownerHashBySession[session.id]
+                ?: sessionOwnerCache[session.id]
+            if (owner != null) {
+                ownerCache[session.id] =
+                    if (owner == OWNER_UNOWNED) "" else owner
+            }
+        }
+        val filtered = runCatching {
+            ChatSync(applicationContext)
+                .filterVisibleByOwnerCache(needsOwner, ownerCache)
+        }.getOrDefault(emptyList())
+        return (direct + filtered)
+            .sortedByDescending { it.updatedAtMs }
     }
 
     /** Make sure a SessionStore chat exists in the UI session list. */
     private fun ensureUiSession(session: Session) {
         if (session.id in deletedSessionIds) return
+        val knownOwner = ownerHashBySession[session.id]
+            ?: sessionOwnerCache[session.id].orEmpty()
+        if (knownOwner.isNotBlank() && knownOwner != OWNER_UNOWNED) {
+            val mine = runCatching {
+                ChatSync(applicationContext).currentOwnerHash()
+            }.getOrNull()
+            if (knownOwner != mine) return
+        }
         uiOnlySessionIds.remove(session.id)
         if (sessions.none { it.id == session.id }) {
             sessions.add(
@@ -1771,7 +2031,12 @@ class MainActivity : AppCompatActivity() {
             "থিম (লাইট / ডার্ক)",
             "নোটিফিকেশন অনুমতি",
             "অ্যাপ সেটিংস (ফোনের)",
-            "ফাইল সম্পাদনার আগাম অনুমতি (পরের বার্তা)",
+            "ফাইল সম্পাদনার আগাম অনুমতি (পরের বার্তা) — " +
+                if (currentSessionId in approveEditsNextTurn) {
+                    "চালু"
+                } else {
+                    "বন্ধ"
+                },
         )
         trackDialog(AlertDialog.Builder(this)
             .setTitle("সেটিংস")
@@ -1826,9 +2091,12 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (approveEditsNextTurn.remove(sessionId)) {
+            App.disarmLivePreAuthorizedEdits(sessionId)
             toast("আগাম অনুমতি বন্ধ করা হয়েছে।")
         } else {
             approveEditsNextTurn.add(sessionId)
+            // Arm the next live-call turn for this chat too (M4).
+            App.armLivePreAuthorizedEdits(sessionId)
             toast(
                 "পরের বার্তার জন্য ফাইল সম্পাদনার আগাম অনুমতি চালু — " +
                     "মুছে ফেলা, GitHub, ব্রাউজার ও সংবেদনশীল ফাইলে " +
@@ -2026,8 +2294,7 @@ class MainActivity : AppCompatActivity() {
             val count = runCatching {
                 KeyStore(applicationContext).count()
             }.getOrNull() ?: return@launch
-            val previous = lastKnownKeyCount
-            lastKnownKeyCount = count
+            val previous = lastKnownKeyCount.getAndSet(count)
             if (previous >= 0 && count > previous) {
                 runCatching {
                     HealthScheduler.runNow(applicationContext)
@@ -2082,6 +2349,7 @@ class MainActivity : AppCompatActivity() {
             workingPanel?.refresh()
             return
         }
+        workingPanelUid = currentUid()
         workingPanel = WorkingPanel.show(
             this,
             WorkingPanelHooks(
@@ -2198,6 +2466,11 @@ class MainActivity : AppCompatActivity() {
                         )
                         // Account-scoping notice arrives via the
                         // scopeNoticeEvents collector (startup).
+                        if (lastSeenUid != null &&
+                            lastSeenUid != currentUid()
+                        ) {
+                            clearAccountScopedUiState()
+                        }
                         lastSeenUid = currentUid()
                         rehostBrowserIfUidChanged()
                         refreshStoredSessionsAsync()
@@ -2258,13 +2531,29 @@ class MainActivity : AppCompatActivity() {
      *  cannot leave account state half-cleared. */
     private fun startSignOut() {
         val appContext = applicationContext
-        val uid = currentUid().takeIf { it != "local" }
-        // Chats owned by the outgoing account: only their drafts /
-        // caches are cleared; local unowned chats keep theirs.
+        // The account the user tapped sign-out FOR (M11): if a
+        // queued sign-in changed the account while this waited on
+        // the mutex, abort instead of signing out the new account.
+        val tappedUid = currentUid().takeIf { it != "local" }
+        if (tappedUid == null) {
+            toast("সাইন ইন করা নেই।")
+            return
+        }
         var ownedIds = emptySet<String>()
-        val fragmentAtSignOut = browserFragment
         appScope.launch {
             authMutex.withLock {
+            if (currentUid() != tappedUid) {
+                withContext(Dispatchers.Main) {
+                    if (!isDestroyed) {
+                        toast("অ্যাকাউন্ট বদলে গেছে — সাইন আউট হয়নি।")
+                        refreshStoredSessionsAsync()
+                        refreshPanelAfterAuthChange()
+                    }
+                }
+                return@withLock
+            }
+            // Resolve the browser fragment inside the lock too.
+            val fragmentAtSignOut = browserFragment
             // Owned ids from ANY store (sidecar/session/workspace),
             // captured before prepareSignOut clears drafts.
             ownedIds = runCatching {
@@ -2290,20 +2579,47 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             WorkingPanel.auth(appContext).signOut()
+            // No unconditional SiteClient.clearPairing() here
+            // (auth-keys): AuthManager.signOut already clears the
+            // pairing owner-guarded (clearPairingIfOwner). An
+            // unconditional clear after a cancelled switch — or
+            // after a queued sign-in bound a new pairing — would
+            // wipe a pairing that is not the outgoing account's.
             // prepareSignOut already bumped the sync epoch; a second
             // cancelPending here could cancel a new account's sync
             // scheduled in between.
-            runCatching { SiteClient(appContext).clearPairing() }
             // Cancelled switch: sign-out did not take (same uid
-            // still signed in) and the host keeps this fragment —
-            // resume it instead of leaving the jar CLOSED forever.
-            if (uid != null && currentUid() == uid &&
-                fragmentAtSignOut != null &&
-                fragmentAtSignOut === browserFragment
-            ) {
-                runCatching {
-                    fragmentAtSignOut.resumeAfterCancelledSwitch()
+            // still signed in). Resume the browser and STOP: do
+            // not clear account prefs/drafts/caches or toast
+            // success for a sign-out that did not happen (M3).
+            // (prepareSignOut already cleared owned workspace
+            // drafts; that part cannot be undone from here.)
+            if (currentUid() == tappedUid) {
+                var resumed = true
+                if (fragmentAtSignOut != null &&
+                    fragmentAtSignOut === browserFragment
+                ) {
+                    resumed = runCatching {
+                        fragmentAtSignOut.resumeAfterCancelledSwitch()
+                    }.getOrDefault(false)
                 }
+                withContext(Dispatchers.Main) {
+                    if (!isDestroyed) {
+                        toast(
+                            if (resumed) {
+                                "সাইন আউট হয়নি — আবার চেষ্টা করুন।"
+                            } else {
+                                "সাইন আউট হয়নি, ব্রাউজারও ফেরানো " +
+                                    "যায়নি — অ্যাপ আবার খুলুন।"
+                            },
+                        )
+                        lastSeenUid = currentUid()
+                        refreshStoredSessionsAsync()
+                        refreshPanelAfterAuthChange()
+                        sideMenu?.refresh()
+                    }
+                }
+                return@withLock
             }
             val prefs = Prefs.get(appContext)
             prefs.clearAccount()
@@ -2316,7 +2632,9 @@ class MainActivity : AppCompatActivity() {
                 editor.apply()
             }
             withContext(Dispatchers.Main) {
+                clearAccountScopedUiState()
                 ownedIds.forEach { id ->
+                    noteDraftChanged(id)
                     composerDrafts.remove(id)
                     // prepareSignOut already cleared workspace
                     // drafts; forgetting the id stops persistDrafts
@@ -2360,11 +2678,19 @@ class MainActivity : AppCompatActivity() {
     private fun stashComposerDraft() {
         if (!::etComposer.isInitialized) return
         // Only for a chat that still exists (not a just-deleted one).
-        if (sessions.none { it.id == currentSessionId }) return
+        // Even if the chat vanished from the list (merge-switch),
+        // its composer text is stashed, not lost (L3). Only a
+        // deleted/blank chat has nowhere to stash to.
+        if (currentSessionId.isBlank() ||
+            currentSessionId in deletedSessionIds
+        ) {
+            return
+        }
         val text = etComposer.text.toString()
+        noteDraftChanged(currentSessionId)
         if (text.isEmpty()) composerDrafts.remove(currentSessionId)
         else composerDrafts[currentSessionId] = text
-        persistDrafts()
+        persistDrafts(changedId = currentSessionId)
     }
 
     private fun newSession(space: SideMenuSpace? = null) {
@@ -2387,15 +2713,22 @@ class MainActivity : AppCompatActivity() {
             // Create the store row off the main thread under the
             // same id the UI already selected.
             val appContext = applicationContext
+            val uidAtCreate = currentUid()
             appScope.launch {
                 // Delete-before-upsert must win: upsertSession is the
-                // explicit-revive path and clears the tombstone.
-                if (session.id !in deletedSessionIds) {
+                // explicit-revive path and clears the tombstone. An
+                // account switch before the upsert must not stamp
+                // the row under the new account (L3).
+                if (session.id !in deletedSessionIds &&
+                    currentUid() == uidAtCreate
+                ) {
                     runCatching {
                         SessionStore(appContext).upsertSession(
                             Session(
                                 id = session.id,
-                                title = DEFAULT_SESSION_TITLE,
+                                // Live title: the user may already
+                                // have sent (title from first text).
+                                title = session.title,
                                 projectId = space.id,
                                 updatedAtMs = session.updatedAt,
                             )
@@ -2430,10 +2763,43 @@ class MainActivity : AppCompatActivity() {
 
     private fun selectSession(sessionId: String, closeDrawer: Boolean) {
         val session = sessions.firstOrNull { it.id == sessionId }
-            ?: sessions.firstOrNull()
         if (session == null) {
-            newSession()
+            // Unknown/pruned id: never silently open an unrelated
+            // chat. (Empty list at startup is handled by
+            // loadSessions creating a fresh chat first.)
+            if (sessions.isEmpty()) {
+                newSession()
+            } else if (sessionId.isNotBlank()) {
+                toast("এই চ্যাটটি আর পাওয়া যাচ্ছে না।")
+                refreshStoredSessionsAsync()
+            }
             return
+        }
+        // Unknown-owner row never opens (pass-5 H4): only rows a
+        // refresh resolved (owner map/cache), store-visible rows,
+        // or ui-only chats created here may open. Anything else
+        // waits for the owner-filtered refresh to resolve it.
+        val ownerResolved = session.id in ownerHashBySession ||
+            sessionOwnerCache.containsKey(session.id) ||
+            session.id in uiOnlySessionIds ||
+            cachedStoredSessions.any { it.id == session.id }
+        if (!ownerResolved) {
+            toast("এই চ্যাটটি যাচাই করা যাচ্ছে না — একটু পরে আবার চেষ্টা করুন।")
+            refreshStoredSessionsAsync()
+            return
+        }
+        // Known-foreign chat never opens under this account (H3).
+        val knownOwner = ownerHashBySession[session.id]
+            ?: sessionOwnerCache[session.id].orEmpty()
+        if (knownOwner.isNotBlank() && knownOwner != OWNER_UNOWNED) {
+            val mine = runCatching {
+                ChatSync(applicationContext).currentOwnerHash()
+            }.getOrNull()
+            if (knownOwner != mine) {
+                toast("এই চ্যাট অন্য অ্যাকাউন্টের।")
+                refreshStoredSessionsAsync()
+                return
+            }
         }
         val switching = session.id != currentSessionId
         if (switching) navigationGeneration++
@@ -2510,6 +2876,11 @@ class MainActivity : AppCompatActivity() {
         } else {
             emptySet()
         }
+        val snapshotSteps = if (::chatAdapter.isInitialized) {
+            chatAdapter.toolSteps().associateBy { it.id }
+        } else {
+            emptyMap()
+        }
         // Reading anchor for same-chat reloads.
         val layoutManager = rvChat.layoutManager as? LinearLayoutManager
         val anchorPos = layoutManager?.findFirstVisibleItemPosition() ?: -1
@@ -2538,21 +2909,25 @@ class MainActivity : AppCompatActivity() {
             // switch, which bumped the generation and dropped us.)
             val loadedMessages = items.filterIsInstance<ChatItem.Message>()
             val loadedIds = loadedMessages.map { it.id }.toSet()
+            // Dedupe by id only: text+time matching dropped a
+            // genuinely new identical bubble appended in the window.
             val appendedTail = chatAdapter.snapshot().filter { item ->
                 item is ChatItem.Message &&
                     item.id !in snapshotIds &&
-                    item.id !in loadedIds &&
-                    loadedMessages.none { loaded ->
-                        loaded.role == item.role &&
-                            loaded.text == item.text &&
-                            kotlin.math.abs(
-                                loaded.timestampMs - item.timestampMs,
-                            ) <= 5_000L
-                    }
+                    item.id !in loadedIds
             }
-            val steps = toolStepsBySession[sessionId].orEmpty()
+            // Tool steps appended/updated during the load survive:
+            // merge them over the switch-time snapshot by id.
+            val liveSteps = chatAdapter.toolSteps().filter { step ->
+                snapshotSteps[step.id] != step
+            }
+            val stepsById = LinkedHashMap<String, ChatItem.ToolStep>()
+            toolStepsBySession[sessionId].orEmpty()
+                .forEach { stepsById[it.id] = it }
+            liveSteps.forEach { stepsById[it.id] = it }
+            val steps = stepsById.values.toList()
             chatAdapter.boundSessionId = sessionId
-            chatAdapter.submit(items + appendedTail + steps)
+            chatAdapter.submit(items + appendedTail + steps, sessionId)
             displayedSessionId = sessionId
             refreshEmptyState()
             when {
@@ -2609,24 +2984,42 @@ class MainActivity : AppCompatActivity() {
      *  drawer; signed out, only unowned local chats show. */
     private fun refreshStoredSessionsAsync() {
         val generation = ++refreshGeneration
+        val uidAtRead = currentUid()
         val appContext = applicationContext
         lifecycleScope.launch {
-            val (stored, owners) = withContext(Dispatchers.IO) {
+            val refreshed = withContext(Dispatchers.IO) {
                 runCatching {
                     // Drawer listing from ChatSync.visibleSessions:
                     // owner across ALL stores, fail-closed — never
                     // an unfiltered list filtered by one stamp.
                     val sync = ChatSync(appContext)
                     val visible = sync.visibleSessions()
-                    val ownerMap = visible.associate {
-                        it.id to sync.ownerHashOf(it.id)
-                    }
-                    visible to ownerMap
+                    // Batch owner read (pass-5 M3): per-row
+                    // ownerHashOf re-parsed every store per chat.
+                    val ownerMap = sync.ownerHashesOf(
+                        visible.map { it.id },
+                    )
+                    // Corrupt-owner rows are hidden fail-closed;
+                    // surface them (H6) instead of losing them
+                    // silently.
+                    val corrupt = runCatching {
+                        sync.corruptOwnerSessions(
+                            SessionStore(appContext).listSessions(),
+                        )
+                    }.getOrDefault(emptyList())
+                    Triple(visible, ownerMap, corrupt)
                 }.getOrNull()
             } ?: return@launch // read failed: keep current list
+            val (stored, owners, corruptRows) = refreshed
             // Stale refresh (a newer one started, or a delete landed
             // meanwhile) must not repopulate the cache.
             if (isDestroyed || generation != refreshGeneration) {
+                return@launch
+            }
+            // Read under account A, landed after a switch: merging
+            // would re-list A's chats under B/signed-out (M9).
+            if (currentUid() != uidAtRead) {
+                refreshStoredSessionsAsync()
                 return@launch
             }
             ownerHashBySession = owners
@@ -2636,6 +3029,29 @@ class MainActivity : AppCompatActivity() {
             }
             cachedStoredSessions =
                 stored.filter { it.id !in deletedSessionIds }
+            if (!lifecycle.currentState
+                    .isAtLeast(Lifecycle.State.STARTED)
+            ) {
+                // Merge side-effects (switch/toast) wait for STARTED;
+                // onResume re-refreshes via this flag (M9).
+                eventsMissedWhileStopped = true
+                return@launch
+            }
+            // H6 recovery surface: corrupt-owner chats stay hidden
+            // (fail-closed) but the user is told they exist and
+            // are not deleted — once per distinct set per process.
+            val corruptIds = corruptRows.map { it.id }
+                .filter { it !in deletedSessionIds }.toSet()
+            if (corruptIds.isNotEmpty() &&
+                corruptIds != corruptNoticeShownFor
+            ) {
+                corruptNoticeShownFor = corruptIds
+                toast(
+                    "কিছু চ্যাটের মালিকানা যাচাই করা যাচ্ছে না বলে " +
+                        "সেগুলো লুকানো আছে — মুছে যায়নি। " +
+                        "অ্যাকাউন্টে আবার সাইন ইন করে দেখুন।",
+                )
+            }
             mergeStoredSessions(cachedStoredSessions)
         }
     }
@@ -2702,18 +3118,12 @@ class MainActivity : AppCompatActivity() {
             // refresh. On ownership refusal deleteChatEverywhere
             // retires the tombstone and refreshes instead.
             val appContext = applicationContext
-            runCatching {
-                val uiPrefs = appContext.getSharedPreferences(
-                    PREFS, Context.MODE_PRIVATE,
-                )
-                val deleted = uiPrefs
-                    .getStringSet(KEY_DELETED, emptySet())
-                    ?.toMutableSet() ?: mutableSetOf()
-                deleted.add(sessionId)
-                uiPrefs.edit().putStringSet(KEY_DELETED, deleted)
-                    .commit()
-            }
+            // Companion set + sequence-stamped commit: a prefs
+            // read-modify-write here raced the live instance's
+            // whole-set write and could erase its tombstones (H4).
             deletedSessionIds.add(sessionId)
+            uiOnlySessionIds.remove(sessionId)
+            persistSessionSets(commit = true)
             clearRetainedTurn(sessionId)
             App.clearPendingTurn(sessionId)
             appScope.launch {
@@ -2729,22 +3139,31 @@ class MainActivity : AppCompatActivity() {
             return true
         }
         // Ownership first, from the stores (ChatSync.canDelete),
-        // not the owner cache: the cache is empty until a refresh
-        // lands, and a cache miss read as "unowned" let a signed-out
-        // delete destroy an owned chat. Another account's chat (or
-        // an owned chat while signed out) is not ours to delete —
-        // destroying its local copy would tombstone it for its owner.
-        val canDelete = runCatching {
-            ChatSync(applicationContext).canDelete(sessionId)
-        }.getOrDefault(false)
-        if (!canDelete) {
-            toast(
-                "এই চ্যাট অন্য অ্যাকাউন্টের — " +
-                    "সেই অ্যাকাউন্টে সাইন ইন করে মুছুন।"
-            )
-            refreshStoredSessionsAsync()
-            return false
+        // not the owner cache — but off the main thread (M8: it
+        // reads three stores). The destructive steps run on Main
+        // only after the check passes.
+        val appContext = applicationContext
+        lifecycleScope.launch {
+            // Pre-check via canDeleteAsync (pass-5 M12).
+            val canDelete = runCatching {
+                ChatSync(appContext).canDeleteAsync(sessionId)
+            }.getOrDefault(false)
+            if (isDestroyed) return@launch
+            if (!canDelete) {
+                toast(
+                    "এই চ্যাট অন্য অ্যাকাউন্টের — " +
+                        "সেই অ্যাকাউন্টে সাইন ইন করে মুছুন।"
+                )
+                refreshStoredSessionsAsync()
+            } else {
+                performDeleteSession(sessionId)
+            }
         }
+        return true
+    }
+
+    /** Destructive delete steps, after ownership is proven. */
+    private fun performDeleteSession(sessionId: String) {
         // Deny/dismiss any pending tool confirmation for this chat.
         dismissConfirmationFor(sessionId)
         // Clear the queued turn from App's in-memory pending queue
@@ -2788,22 +3207,23 @@ class MainActivity : AppCompatActivity() {
         // refused/failed delete must keep chat AND draft. Removing
         // it from persistedDraftIds stops persistDrafts clearing
         // the workspace draft before the outcome.
+        noteDraftChanged(sessionId)
         composerDrafts.remove(sessionId)?.let { draft ->
             pendingDeleteDrafts[sessionId] = draft
         }
         synchronized(persistLock) { persistedDraftIds.remove(sessionId) }
         draftSaveJobs.remove(sessionId)?.cancel()
         cachePersistJobs.remove(sessionId)?.forEach { it.cancel() }
-        approveEditsNextTurn.remove(sessionId)
-        modeBySession.remove(sessionId)
-        toolStepsBySession.remove(sessionId)
-        messageCache.remove(sessionId)
         projectPathCache.remove(sessionId)
-        attachmentPicker?.discardChat(sessionId)
-        // commit(), not apply(): a kill before flush must not
-        // resurrect the deleted chat or its draft.
-        prefs.edit().remove(messagesKey(sessionId)).commit()
-        persistDrafts(commit = true)
+        // Mode/tool-steps/message-cache/attachments/approval are
+        // NOT destroyed yet (M4): a refused/failed outcome must
+        // restore the chat whole. deleteChatEverywhere destroys
+        // them on a definitive outcome; meanwhile the tombstone
+        // gates every read path.
+        // Invalidate any queued whole-map draft snapshot taken
+        // before the delete (it still holds this chat's draft);
+        // rewriting every draft inline was main-thread IO (M8).
+        synchronized(persistLock) { draftsSeq.incrementAndGet() }
         persistModes(commit = true)
         persistSessionSets(commit = true)
         saveSessions(commit = true)
@@ -2816,9 +3236,6 @@ class MainActivity : AppCompatActivity() {
             else selectSession(sessions.first().id, closeDrawer = false)
         }
         refreshWorkingUi()
-        // The tombstone/delete was performed even if the row was
-        // already gone from the lists (stale menu row).
-        return true
     }
 
     /**
@@ -2835,30 +3252,70 @@ class MainActivity : AppCompatActivity() {
             val outcome = runCatching {
                 ChatSync(appContext).deleteChat(sessionId)
             }.getOrNull()
-            // Typed ownership refusal / failure (pass-4 C1): keep
-            // the chat — no workspace/session/draft delete by us.
-            // RefusedOwnership touched nothing. Failed may be a
-            // pre-delete exception (chat intact; refresh restores
-            // the row) or a post-local-delete cloud-push failure
-            // (row already gone; tombstones in the stores push on
-            // the next scheduleSyncAll/restore). Either way the UI
-            // tombstone retires so the delete is not retried every
-            // launch, and a held draft goes back.
-            if (outcome is ChatSyncOutcome.RefusedOwnership ||
-                outcome is ChatSyncOutcome.Failed
+            // Pass-5 H6 split. Failed(retryDelete): nothing local
+            // was touched — KEEP the persisted deleted-id and the
+            // held draft so the launch retry re-attempts; retiring
+            // here silently un-deleted the chat. Failed with
+            // localDeleteApplied: local delete landed, only the
+            // cloud push failed — retire the UI id and DROP the
+            // held draft (never restore into a dead chat).
+            if (outcome is ChatSyncOutcome.Failed &&
+                outcome.retryDelete
+            ) {
+                withContext(Dispatchers.Main) {
+                    if (!isDestroyed) {
+                        toast(
+                            "চ্যাটটি মোছা যায়নি — অ্যাপ আবার খুললে " +
+                                "আবার চেষ্টা হবে।",
+                        )
+                        refreshStoredSessionsAsync()
+                        sideMenu?.refresh()
+                    }
+                }
+                return@withContext
+            }
+            if (outcome is ChatSyncOutcome.Failed &&
+                outcome.localDeleteApplied
             ) {
                 if (deletedSessionIds.remove(sessionId)) {
                     persistSessionSets()
                 }
                 confirmationDeniedSessionIds.remove(sessionId)
                 withContext(Dispatchers.Main) {
+                    pendingDeleteDrafts.remove(sessionId)
+                    approveEditsNextTurn.remove(sessionId)
+                    modeBySession.remove(sessionId)
+                    toolStepsBySession.remove(sessionId)
+                    messageCache.remove(sessionId)
+                    attachmentPicker?.discardChat(sessionId)
+                    prefs.edit().remove(messagesKey(sessionId)).apply()
+                    persistModes()
+                    if (!isDestroyed) {
+                        refreshStoredSessionsAsync()
+                        sideMenu?.refresh()
+                    }
+                }
+                return@withContext
+            }
+            // Typed ownership refusal (pass-4 C1): touched
+            // nothing — retire the UI tombstone, held draft goes
+            // back, refresh restores the row.
+            if (outcome is ChatSyncOutcome.RefusedOwnership) {
+                if (deletedSessionIds.remove(sessionId)) {
+                    persistSessionSets()
+                }
+                confirmationDeniedSessionIds.remove(sessionId)
+                withContext(Dispatchers.Main) {
                     pendingDeleteDrafts.remove(sessionId)?.let { draft ->
-                        if (sessionId !in composerDrafts) {
+                        if (!composerDrafts.containsKey(sessionId)) {
                             composerDrafts[sessionId] = draft
                         }
                         synchronized(persistLock) {
                             persistedDraftIds.add(sessionId)
                         }
+                        // Persist the restore: memory-only lost the
+                        // draft if the process died before reopen.
+                        persistDrafts(changedId = sessionId)
                     }
                     if (!isDestroyed) {
                         refreshStoredSessionsAsync()
@@ -2867,6 +3324,14 @@ class MainActivity : AppCompatActivity() {
                 }
                 return@withContext
             }
+            // Unavailable (signed out / unconfigured / account
+            // changed after local delete) and Queued (tombstone
+            // push unacknowledged): the cloud copy may still
+            // exist, so the UI tombstone stays for launch retry
+            // instead of retiring as if definitive (M4).
+            val keepTombstone =
+                outcome is ChatSyncOutcome.Unavailable ||
+                    outcome is ChatSyncOutcome.Queued
             if (outcome == null) {
                 // Exception (e.g. corrupt sidecar): nothing is
                 // proven deleted. Keep the tombstone for launch
@@ -2910,16 +3375,31 @@ class MainActivity : AppCompatActivity() {
             // retries this delete); otherwise locally-verified
             // deletes retire the id so it is never re-deleted on
             // every launch. The held draft is discarded with it.
+            val serviceState = AgentWorkService.state.value
             val jobStillPresent =
-                runningChatId == sessionId ||
+                (serviceState.running &&
+                    serviceState.chatId == sessionId) ||
+                    sessionId in serviceState.queuedChatIds ||
+                    sessionId in serviceState.deferredChatIds ||
                     sessionId in localWorkingChatIds ||
                     retainedTurnBySession.containsKey(sessionId)
-            if (workspaceOk && sessionOk) {
+            if (workspaceOk && sessionOk && !keepTombstone) {
                 withContext(Dispatchers.Main) {
                     pendingDeleteDrafts.remove(sessionId)
+                    // Definitive: now destroy what performDelete
+                    // deferred (M4).
+                    approveEditsNextTurn.remove(sessionId)
+                    modeBySession.remove(sessionId)
+                    toolStepsBySession.remove(sessionId)
+                    messageCache.remove(sessionId)
+                    attachmentPicker?.discardChat(sessionId)
+                    prefs.edit().remove(messagesKey(sessionId)).apply()
+                    persistModes()
                 }
             }
-            if (workspaceOk && sessionOk && !jobStillPresent) {
+            if (workspaceOk && sessionOk && !jobStillPresent &&
+                !keepTombstone
+            ) {
                 if (deletedSessionIds.remove(sessionId)) {
                     persistSessionSets()
                 }
@@ -3246,8 +3726,18 @@ class MainActivity : AppCompatActivity() {
                         ?.getString(BrowserFragment.ARG_UID)
                         ?.takeIf { it.isNotBlank() } ?: "local")
                 ) {
-                    runCatching {
+                    val resumed = runCatching {
                         oldFragment.resumeAfterCancelledSwitch()
+                    }.getOrDefault(false)
+                    if (!resumed) {
+                        withContext(Dispatchers.Main) {
+                            if (!isDestroyed) {
+                                toast(
+                                    "ব্রাউজার ফেরানো যায়নি — " +
+                                        "অ্যাপ আবার খুলুন।",
+                                )
+                            }
+                        }
                     }
                 }
                 withContext(Dispatchers.Main) {
@@ -3462,7 +3952,7 @@ class MainActivity : AppCompatActivity() {
                 composerDrafts[currentSessionId].isNullOrEmpty()
             ) {
                 composerDrafts[currentSessionId] = legacyDraft
-                persistDrafts()
+                persistDrafts(changedId = currentSessionId)
             }
             Prefs.get(this).unsentDraft = ""
         }
@@ -3488,6 +3978,7 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
                 val value = editable?.toString().orEmpty()
+                noteDraftChanged(sessionId)
                 if (value.isEmpty()) composerDrafts.remove(sessionId)
                 else composerDrafts[sessionId] = value
                 // Per-session debounce: typing in chat B must not
@@ -3495,7 +3986,7 @@ class MainActivity : AppCompatActivity() {
                 draftSaveJobs.remove(sessionId)?.cancel()
                 draftSaveJobs[sessionId] = lifecycleScope.launch {
                     delay(400)
-                    persistDrafts()
+                    persistDrafts(changedId = sessionId)
                 }
             }
         })
@@ -3526,17 +4017,33 @@ class MainActivity : AppCompatActivity() {
                     localWorkingChatIds.remove(target)
                     localWorkingSinceMs.remove(target)
                     dismissConfirmationFor(target)
+                    val wasPreAuthorized =
+                        retainedTurnBySession[target]
+                            ?.preAuthorizedEdits == true
                     clearRetainedTurn(target)
                     App.clearPendingTurn(target)
-                    startAgentService(
+                    val stopSent = startAgentService(
                         Intent(ACTION_AGENT_STOP)
                             .putExtra(EXTRA_SESSION_ID, target)
                             .putExtra(EXTRA_CHAT_ID, target)
                     )
+                    if (wasPreAuthorized) {
+                        approveEditsNextTurn.add(target)
+                    }
                     cancelledQueuedSessionIds.add(target)
                     statusBySession[target] = "সারির কাজ বাতিল হয়েছে"
                     refreshWorkingUi()
-                    toast("সারিতে থাকা কাজটি বাতিল হয়েছে।")
+                    toast(
+                        if (stopSent) {
+                            "সারিতে থাকা কাজটি বাতিল হয়েছে।"
+                        } else {
+                            // Stash is cleared, so the queued job
+                            // fails honestly when reached; say the
+                            // STOP itself did not get through (M2).
+                            "বাতিলের অনুরোধ পৌঁছায়নি — লেখা সরিয়ে " +
+                                "দেওয়া হয়েছে, কাজটি চলবে না।"
+                        },
+                    )
                     return@setOnClickListener
                 }
                 // Stop only the open chat's turn, and only flip the
@@ -3548,7 +4055,7 @@ class MainActivity : AppCompatActivity() {
                 val stopJobId = AgentWorkService.state.value.jobId
                 // Direct engine cancel as well as the service STOP:
                 // Stop must bite even if service state lags.
-                App.cancelActiveEngine(target)
+                App.cancelActiveEngine(target, EngineKind.TYPED)
                 val sent = startAgentService(
                     Intent(ACTION_AGENT_STOP)
                         .putExtra(EXTRA_SESSION_ID, target)
@@ -3589,7 +4096,7 @@ class MainActivity : AppCompatActivity() {
                     val sendSessionId = currentSessionId
                     etComposer.text.clear()
                     composerDrafts.remove(sendSessionId)
-                    persistDrafts()
+                    persistDrafts(changedId = sendSessionId)
                     picker.prepareForSend(
                         projectRoot = currentProjectPath()?.let { File(it) },
                         onReady = { promptNote, displayNote, attachments ->
@@ -3667,7 +4174,7 @@ class MainActivity : AppCompatActivity() {
             // Append to that chat's draft, never overwrite it.
             composerDrafts[sessionId] =
                 appended(composerDrafts[sessionId].orEmpty())
-            persistDrafts()
+            persistDrafts(changedId = sessionId)
         } else {
             // Deleted chat: keep the text recoverable in the open
             // composer (appended, not dropped when non-blank).
@@ -3677,12 +4184,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private var voiceSessionId: String = ""
-
-    /** Chat that asked for the call (permission dialog may span a
-     *  chat switch; the call binds to the requester, not the
-     *  chat open at grant time). */
-    private var callRequestSessionId: String = ""
+    // voiceSessionId / callRequestSessionId: companion (M6) — a
+    // permission/dictation result delivered to a recreated instance
+    // must still bind to the requesting chat.
 
     private val voiceLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -3707,7 +4211,7 @@ class MainActivity : AppCompatActivity() {
             val existing = composerDrafts[voiceSessionId].orEmpty()
             composerDrafts[voiceSessionId] =
                 if (existing.isEmpty()) spoken else "$existing $spoken"
-            persistDrafts()
+            persistDrafts(changedId = voiceSessionId)
         }
     }
 
@@ -3715,9 +4219,8 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
-            // Moved from the launch site: toasting before the
-            // permission dialog showed it over/under the dialog.
-            toast(getString(R.string.mic_permission_needed))
+            // No toast: the "permission needed" string after a
+            // grant only confused (L1).
             startCall(callRequestSessionId)
         } else {
             toast(getString(R.string.mic_permission_denied))
@@ -3796,11 +4299,19 @@ class MainActivity : AppCompatActivity() {
         val known = sessions.any { it.id == sessionId } ||
             cachedStoredSessions.any { it.id == sessionId }
         val owner = ownerHashBySession[sessionId]
-            ?: sessionOwnerCache[sessionId].orEmpty()
+            ?: sessionOwnerCache[sessionId]
         val mine = runCatching {
             ChatSync(applicationContext).currentOwnerHash()
         }.getOrNull()
-        if (!known || (owner.isNotBlank() && owner != mine)) {
+        // Unknown owner (never resolved, not a store/ui-only row)
+        // is not "unowned": refuse until a refresh resolves it.
+        val ownerResolved = owner != null ||
+            sessionId in uiOnlySessionIds ||
+            cachedStoredSessions.any { it.id == sessionId }
+        if (!known || !ownerResolved ||
+            (!owner.isNullOrBlank() && owner != OWNER_UNOWNED &&
+                owner != mine)
+        ) {
             toast("এই চ্যাটটি আর পাওয়া যাচ্ছে না — কল শুরু করা যায়নি।")
             refreshStoredSessionsAsync()
             return
@@ -3850,7 +4361,7 @@ class MainActivity : AppCompatActivity() {
             ?: currentSessionId
         // Cancel a live engine turn directly too (service state
         // can lag the actual turn).
-        App.cancelActiveEngine(boundSessionId)
+        App.cancelActiveEngine(boundSessionId, EngineKind.LIVE)
         val sent = startNamedService(
             LIVE_CALL_SERVICE_CLASS,
             Intent(ACTION_CALL_STOP)
@@ -4013,11 +4524,15 @@ class MainActivity : AppCompatActivity() {
                     runningChatId =
                         if (state.running) state.chatId else null
                     if (state.running && state.chatId != null &&
-                        state.chatId != previousRunning
+                        state.jobId != null &&
+                        state.jobId != lastSeenRunningJobId
                     ) {
-                        // A new job started for this chat (e.g. the
-                        // queued second turn): denial recorded for
-                        // an earlier stopped turn does not carry in.
+                        // A DIFFERENT job started: denial recorded
+                        // for an earlier stopped turn does not carry
+                        // in — even if this collector was stopped
+                        // across the stop->restart (M10). Same job
+                        // re-emissions never clear a stop denial.
+                        lastSeenRunningJobId = state.jobId
                         confirmationDeniedSessionIds.remove(state.chatId)
                     }
                     if (!state.running) {
@@ -4171,11 +4686,16 @@ class MainActivity : AppCompatActivity() {
             val mine = runCatching {
                 ChatSync(applicationContext).currentOwnerHash()
             }.getOrNull()
-            if (knownOwner.isNotBlank() && knownOwner != mine) {
+            if (knownOwner.isNotBlank() &&
+                knownOwner != OWNER_UNOWNED && knownOwner != mine
+            ) {
                 // Stale notification for another account's chat:
                 // never open it under this account.
                 refreshStoredSessionsAsync()
-            } else if (sessions.any { it.id == id }) {
+            } else if (sessions.any { it.id == id } &&
+                (knownOwner.isNotBlank() || id in uiOnlySessionIds ||
+                    cachedStoredSessions.any { it.id == id })
+            ) {
                 selectSession(id, closeDrawer = false)
             } else {
                 // Chat created in background after onCreate: look it
@@ -4248,13 +4768,24 @@ class MainActivity : AppCompatActivity() {
                 val obj = array.getJSONObject(i)
                 val id = obj.getString("id")
                 if (id in deletedSessionIds) continue
-                val hasOwnerField = obj.has("owner")
                 val owner = obj.optString("owner")
-                if (owner.isNotBlank()) {
-                    sessionOwnerCache[id] = owner
-                    if (owner != mine) continue
-                } else if (!hasOwnerField) {
-                    unknownOwnerIds.add(id)
+                when {
+                    owner == OWNER_UNOWNED -> {
+                        sessionOwnerCache[id] = owner
+                    }
+                    owner.isNotBlank() -> {
+                        sessionOwnerCache[id] = owner
+                        if (owner != mine) continue
+                    }
+                    else -> {
+                        // Unknown owner (legacy row, or a blank
+                        // owner persisted before ownership was
+                        // resolved): do not list or auto-open it.
+                        // The owner-filtered store refresh re-adds
+                        // it if it is really ours/unowned (H3).
+                        unknownOwnerIds.add(id)
+                        continue
+                    }
                 }
                 sessions.add(
                     UiSession(
@@ -4281,17 +4812,18 @@ class MainActivity : AppCompatActivity() {
             sessions.add(fresh)
             uiOnlySessionIds.add(fresh.id)
             persistSessionSets()
-            saveSessions()
+            // Publish the provider snapshot without overwriting
+            // prefs: unknown-owner rows dropped above must survive
+            // in prefs until the owner-filtered refresh resolves
+            // them (a failed refresh must not erase them).
+            uiSessionSnapshot = sessions.map {
+                Session(id = it.id, title = it.title, updatedAtMs = it.updatedAt)
+            }
         }
         val preferred = prefs.getString(KEY_CURRENT_SESSION, null)
             ?.takeIf { id -> sessions.any { it.id == id } }
-        currentSessionId = when {
-            preferred != null && preferred !in unknownOwnerIds ->
-                preferred
-            else -> sessions.firstOrNull { it.id !in unknownOwnerIds }?.id
-                ?: preferred
-                ?: sessions.first().id
-        }
+        currentSessionId = preferred
+            ?: sessions.first().id
     }
 
     private fun saveSessions(commit: Boolean = false) {
@@ -4301,8 +4833,17 @@ class MainActivity : AppCompatActivity() {
         }
         val (snapshot, mySeq) = synchronized(persistLock) {
             sessions.map {
-                val owner = ownerHashBySession[it.id]
-                    ?: sessionOwnerCache[it.id].orEmpty()
+                val resolved = ownerHashBySession[it.id]
+                val owner = when {
+                    !resolved.isNullOrBlank() -> resolved
+                    // Refresh resolved this row as unowned, or it
+                    // is a ui-only chat created here: persist the
+                    // explicit unowned marker, never a bare blank
+                    // that reads as "unknown" next launch.
+                    resolved != null || it.id in uiOnlySessionIds ->
+                        OWNER_UNOWNED
+                    else -> sessionOwnerCache[it.id].orEmpty()
+                }
                 if (owner.isNotBlank()) {
                     sessionOwnerCache[it.id] = owner
                 }
@@ -4317,7 +4858,14 @@ class MainActivity : AppCompatActivity() {
                         .put("id", row.id)
                         .put("title", row.title)
                         .put("updated_at", row.updatedAt)
-                        .put("owner", row.owner)
+                        .apply {
+                            // Unresolved ownership: omit the field
+                            // entirely so next launch treats the
+                            // row as unknown, not as unowned (H3).
+                            if (row.owner.isNotBlank()) {
+                                put("owner", row.owner)
+                            }
+                        }
                 )
             }
             val editor =
@@ -4417,16 +4965,18 @@ class MainActivity : AppCompatActivity() {
         // Prefs cache serves only when the chat is not deleted /
         // foreign-owned (ChatSync gate): another account's cached
         // bubbles must never render after a switch.
-        val cached = if (runCatching {
-                ChatSync(context).canServeCachedMessages(sessionId)
-            }.getOrDefault(false)
-        ) {
-            loadCachedMessages(sessionId).toList()
-        } else {
-            emptyList()
-        }
+        // Same gate for cache AND stored history: gating only the
+        // cache rendered the other account's full transcript.
+        val sync = ChatSync(context)
+        val canServe = runCatching {
+            sync.canOpenChat(sessionId)
+        }.getOrDefault(false)
+        if (!canServe) return emptyList()
+        val cached = loadCachedMessages(sessionId).toList()
         val stored = runCatching {
-            SessionStore(context).messages(sessionId, MAX_CACHED_MESSAGES)
+            sync.storedMessagesForCurrentAccount(
+                sessionId, MAX_CACHED_MESSAGES,
+            )
                 .filter { it.content.isNotBlank() }
                 .map { message ->
                     ChatItem.Message(
@@ -4649,6 +5199,8 @@ class MainActivity : AppCompatActivity() {
         private const val STATE_SCROLL_OFFSET = "state_scroll_offset"
         private const val STATE_TOOL_STEPS = "state_tool_steps"
         private const val DEFAULT_SESSION_TITLE = "নতুন চ্যাট"
+        /** Persisted owner marker: ownership resolved as unowned. */
+        private const val OWNER_UNOWNED = "unowned"
         private const val MAX_CACHED_MESSAGES = 200
 
         /** Process scope for work activity death must not cancel:
@@ -4701,6 +5253,7 @@ class MainActivity : AppCompatActivity() {
             val promptText: String,
             val sendId: String,
             val jobId: String,
+            val preAuthorizedEdits: Boolean = false,
         )
         private val retainedTurnBySession =
             ConcurrentHashMap<String, RetainedTurn>()
@@ -4712,5 +5265,57 @@ class MainActivity : AppCompatActivity() {
             Collections.newSetFromMap(ConcurrentHashMap())
 
         private const val FAILED_SEND_WINDOW_MS = 10 * 60 * 1000L
+
+        // ---- Process-scope UI state (pass 5 H1/H4/M6) ----
+        // Persist serialisation: lock + sequence counters are
+        // process-wide, so an old instance's queued write and a new
+        // instance's delete commit order against ONE counter set.
+        private val persistLock = Any()
+        private val draftsSeq = AtomicLong(0)
+        private val modesSeq = AtomicLong(0)
+        private val sessionSetsSeq = AtomicLong(0)
+        private val sessionsSeq = AtomicLong(0)
+
+        private val composerDrafts = ConcurrentHashMap<String, String>()
+        private val persistedDraftIds: MutableSet<String> =
+            Collections.newSetFromMap(ConcurrentHashMap())
+        private val pendingDeleteDrafts =
+            ConcurrentHashMap<String, String>()
+        /** Bumped on every local draft edit/clear, so an async draft
+         *  load that started earlier cannot resurrect cleared text. */
+        private val draftGenerations = ConcurrentHashMap<String, Long>()
+        /** Owner hash the legacy-draft migration last ran for in
+         *  this process (retry when the account changes). */
+        @Volatile
+        private var draftMigrationOwner: String? = null
+
+        private val approveEditsNextTurn: MutableSet<String> =
+            Collections.newSetFromMap(ConcurrentHashMap())
+        private val modeBySession = ConcurrentHashMap<String, String>()
+        private val deletedSessionIds: MutableSet<String> =
+            Collections.newSetFromMap(ConcurrentHashMap())
+        private val uiOnlySessionIds: MutableSet<String> =
+            Collections.newSetFromMap(ConcurrentHashMap())
+        private val toolStepsBySession =
+            ConcurrentHashMap<String, List<ChatItem.ToolStep>>()
+        private val localWorkingChatIds: MutableSet<String> =
+            Collections.newSetFromMap(ConcurrentHashMap())
+        private val localWorkingSinceMs = ConcurrentHashMap<String, Long>()
+        /** Corrupt-owner ids already surfaced this process (H6). */
+        @Volatile
+        private var corruptNoticeShownFor: Set<String> = emptySet()
+        @Volatile
+        private var voiceSessionId: String = ""
+        @Volatile
+        private var callRequestSessionId: String = ""
+        private val lastKnownKeyCount = AtomicInteger(-1)
+        /** Last service job id the collector saw running: a denial
+         *  clears only when a DIFFERENT job starts (M10), even if
+         *  the collector was stopped across the restart. */
+        @Volatile
+        private var lastSeenRunningJobId: String? = null
+        /** Confirmation queue toasts already shown (session|tool|turn). */
+        private val confirmationQueueToasted: MutableSet<String> =
+            Collections.newSetFromMap(ConcurrentHashMap())
     }
 }

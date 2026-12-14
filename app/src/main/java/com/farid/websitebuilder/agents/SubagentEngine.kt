@@ -9,7 +9,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
@@ -136,6 +135,14 @@ data class SliceState(
      * [qualifiedId], never the bare [id].
      */
     val batchId: String = "",
+    /**
+     * Coder finished running but its staging has NOT merged yet
+     * (pass-5 H-1). Status stays RUNNING (non-terminal) while this
+     * is true, so per-slice stop, stop-all, the panel stop button
+     * and the terminal-linger timer all treat it as live work —
+     * a DONE state here let stop-all merge it anyway.
+     */
+    val mergePending: Boolean = false,
 ) {
     /** Session/batch-qualified identity: `"<batchId>/<sliceId>"`. */
     val qualifiedId: String get() = if (batchId.isBlank()) id else "$batchId/$id"
@@ -231,6 +238,8 @@ class SliceContext internal constructor(
     private val progress: (
         detail: String, currentTool: String?, filesDone: Int?,
         trainsOnPrompts: Boolean,
+        tokensIn: Int?, tokensOut: Int?,
+        roundsRun: Int?, roundsWithUsage: Int?,
     ) -> Unit,
 ) {
     val role: AgentRole get() = slice.role
@@ -289,16 +298,28 @@ class SliceContext internal constructor(
     /**
      * Progress at round/tool boundaries only — never per token
      * (R6 §2.3). Report [trainsOnPrompts] as soon as a round returns
-     * from a trains lane (M-4): if the slice is then stopped/times
-     * out mid-call, the label is already on its state instead of
-     * being lost with the never-returned outcome.
+     * from a trains lane (M-4) — ideally before/at send via the
+     * Router attempt callback (pass-5 M-1) — and report cumulative
+     * attempt [tokensIn]/[tokensOut]/[roundsRun]/[roundsWithUsage]
+     * after every round: if the slice is then stopped/times out
+     * mid-call, the label AND the spend are already in the engine
+     * ledger instead of being lost with the never-returned outcome
+     * (which released the whole budget reservation uncharged).
+     * Token/round values are cumulative for THIS attempt.
      */
     fun reportProgress(
         detail: String,
         currentTool: String? = null,
         filesDone: Int? = null,
         trainsOnPrompts: Boolean = false,
-    ) = progress(detail, currentTool, filesDone, trainsOnPrompts)
+        tokensIn: Int? = null,
+        tokensOut: Int? = null,
+        roundsRun: Int? = null,
+        roundsWithUsage: Int? = null,
+    ) = progress(
+        detail, currentTool, filesDone, trainsOnPrompts,
+        tokensIn, tokensOut, roundsRun, roundsWithUsage,
+    )
 }
 
 data class SliceOutcome(
@@ -384,9 +405,80 @@ data class MergeOutcome(
  * file atomically (tmp + rename), hold back files whose current hash differs
  * from the slice-start base hash, and stop between files when cancelled —
  * never mid-file (R6 §6).
+ *
+ * Implementations SHOULD override the three-arg [merge] and call
+ * `onApplied(path)` immediately after each file lands (pass-5 M-2):
+ * if cancellation then arrives, the engine settles with the true
+ * applied/held-back split instead of reporting every written file
+ * held back. The default delegates to the two-arg form, so existing
+ * SAM-lambda mergers keep working (with the old all-held-back
+ * report on a cancelled merge until they adopt the callback).
  */
 fun interface SliceMerger {
     suspend fun merge(slice: SliceSpec, result: SliceResult): MergeOutcome
+
+    suspend fun merge(
+        slice: SliceSpec,
+        result: SliceResult,
+        onApplied: (String) -> Unit,
+    ): MergeOutcome = merge(slice, result)
+}
+
+/** One round's usage accounting (pass-5 M-3); see [accountUsageRound]. */
+data class UsageRoundAccounting(
+    val tokensIn: Int,
+    val tokensOut: Int,
+    /** True only when the provider reported a usable token count. */
+    val hasUsage: Boolean,
+)
+
+/**
+ * Account one routed round's usage (pass-5 M-3). A usage object
+ * that is present but empty (`"usage": {}`), all-zero, or carries
+ * only `total_tokens` must not count as a usage-reporting round
+ * while contributing 0 tokens — that evaded the per-round floor.
+ * Split counts win when present; a total-only report is charged
+ * as input; no usable count ⇒ [UsageRoundAccounting.hasUsage]
+ * false, so the engine floors the round.
+ */
+fun accountUsageRound(
+    promptTokens: Int?,
+    completionTokens: Int?,
+    totalTokens: Int?,
+): UsageRoundAccounting {
+    val prompt = promptTokens?.coerceAtLeast(0)
+    val completion = completionTokens?.coerceAtLeast(0)
+    val total = totalTokens?.coerceAtLeast(0)
+    if ((prompt ?: 0) + (completion ?: 0) > 0) {
+        return UsageRoundAccounting(prompt ?: 0, completion ?: 0, true)
+    }
+    if ((total ?: 0) > 0) {
+        return UsageRoundAccounting(total ?: 0, 0, true)
+    }
+    // Fields present but all zero/null: no usable report.
+    return UsageRoundAccounting(0, 0, false)
+}
+
+/**
+ * Trains-on-prompts label carried by a runner/Router exception
+ * (pass-5 M-1): `PartialStreamException` / `NoProviderAvailableException`
+ * expose a `trainsOnPrompts` property, but a bare rethrow through
+ * the runner discarded it. Read it (and the cause chain) without
+ * an agents→net dependency. Never throws.
+ */
+internal fun trainsOnPromptsFromThrowable(error: Throwable?): Boolean {
+    var current = error
+    var depth = 0
+    while (current != null && depth < 8) {
+        val carried = runCatching {
+            current.javaClass.getMethod("getTrainsOnPrompts")
+                .invoke(current) as? Boolean
+        }.getOrNull()
+        if (carried == true) return true
+        current = current.cause
+        depth++
+    }
+    return false
 }
 
 // ---------------------------------------------------------------------------
@@ -672,6 +764,14 @@ class SubagentEngine(
 ) {
     private val maxConcurrent = maxConcurrent.coerceIn(1, MAX_SLICES)
 
+    init {
+        // Qualified ids split on the first '/' (pass-5 L-3): a
+        // caller batchId containing one would misroute every stop.
+        require(batchId.isNotBlank() && '/' !in batchId) {
+            "batchId must be non-blank and contain no '/'"
+        }
+    }
+
     private val _states = MutableStateFlow<List<SliceState>>(emptyList())
 
     /** Live slice snapshots for the team strip / slice list / persistence. */
@@ -683,8 +783,33 @@ class SubagentEngine(
     /** Reserved-then-reconciled token spend of the current batch. */
     private val batchTokensUsed = AtomicLong(0L)
 
+    /**
+     * Stop requested before [delegate] published any states
+     * (pass-5 M-6): an engine registered early (before staging
+     * prune/mkdirs) can be stopped in that window; delegate()
+     * honours these at start instead of running to completion.
+     */
+    private val pendingStopped = ConcurrentHashMap.newKeySet<String>()
+
     @Volatile
-    private var runJob: Job? = null
+    private var stopAllRequested = false
+
+    @Volatile
+    private var delegateSettled = false
+
+    /** Current-attempt spend reported via progress (pass-5 M-1). */
+    private data class AttemptLedger(
+        /** Prior attempts + this attempt's reported tokens. */
+        val totalIn: Int,
+        val totalOut: Int,
+        val reportedIn: Int,
+        val reportedOut: Int,
+        val roundsRun: Int,
+        val roundsWithUsage: Int,
+    )
+
+    private val attemptLedgers =
+        ConcurrentHashMap<String, AttemptLedger>()
 
     /**
      * Stop one slice; siblings and the coordinator continue (R6 §6.2).
@@ -707,11 +832,49 @@ class SubagentEngine(
         } else {
             raw
         }
-        val state = _states.value.firstOrNull { it.id == id } ?: return false
+        val state = _states.value.firstOrNull { it.id == id }
+        if (state == null) {
+            // Pre-delegate window (M-6): only a batch-qualified id
+            // proves this engine is the target; record it and let
+            // delegate() settle that slice CANCELLED without running.
+            if ('/' in raw && !delegateSettled && id.isNotBlank()) {
+                pendingStopped += id
+                return true
+            }
+            return false
+        }
+        // Merge-pending coders are RUNNING, not DONE (H-1), so this
+        // also stops a finished-but-unmerged slice before merge.
         if (state.status.isTerminal) return false
         individuallyStopped += id
         activeJobs[id]?.cancel()
         return true
+    }
+
+    /** Live (non-terminal, merge-pending included) slice count. */
+    fun stoppableCount(): Int =
+        _states.value.count { !it.status.isTerminal }
+
+    /**
+     * Stop every live slice in this batch, including merge-pending
+     * coders (H-1) and — when called before [delegate] publishes
+     * states (M-6) — the whole batch once it starts. Returns how
+     * many published slices were stopped; a pre-delegate request
+     * returns 0 but is still honoured. Coordinators should derive
+     * any confirm-dialog count from [stoppableCount] summed over
+     * the same engines this acts on.
+     */
+    fun requestStopAll(): Int {
+        if (!delegateSettled) stopAllRequested = true
+        var stopped = 0
+        for (state in _states.value) {
+            if (!state.status.isTerminal &&
+                stopSlice(state.qualifiedId)
+            ) {
+                stopped++
+            }
+        }
+        return stopped
     }
 
     /** True when [sliceId] (bare or qualified) names a live slice here. */
@@ -737,7 +900,15 @@ class SubagentEngine(
             return DelegateResult(slices = emptyList(), validationErrors = validation.errors)
         }
         val normalised = validation.normalised
+        delegateSettled = false
         individuallyStopped.clear()
+        // Honour stops recorded before states existed (M-6).
+        individuallyStopped += pendingStopped
+        pendingStopped.clear()
+        if (stopAllRequested) {
+            individuallyStopped += normalised.slices.map { it.id }
+        }
+        attemptLedgers.clear()
         batchTokensUsed.set(0L)
         _states.value = normalised.slices.map { slice ->
             SliceState(
@@ -748,7 +919,6 @@ class SubagentEngine(
                 batchId = batchId,
             )
         }
-        runJob = currentCoroutineContext()[Job]
         try {
             val results = LinkedHashMap<String, SliceResult>()
             val appliedSliceIds = mutableSetOf<String>() // merge ledger (idempotent)
@@ -849,20 +1019,35 @@ class SubagentEngine(
                         // merger must stop between files when
                         // cancelled (SliceMerger contract), and the
                         // unapplied remainder settles held back.
-                        val mergeDeferred = supervisorScope {
-                            async(dispatcher) { mergeOne(slice, result) }
-                                .also { activeJobs[slice.id] = it }
-                        }
-                        results[slice.id] = try {
-                            mergeDeferred.await()
-                        } catch (e: CancellationException) {
-                            if (slice.id in individuallyStopped) {
-                                mergeStoppedResult(slice, result)
-                            } else {
-                                throw e
+                        // Await INSIDE the supervisorScope (pass-5
+                        // M-2): the old shape only assigned the
+                        // Deferred after the merge had finished, so
+                        // stop worked solely via the activeJobs
+                        // registration side effect. Applied files are
+                        // ledgered incrementally via onApplied.
+                        val appliedLedger =
+                            java.util.Collections.synchronizedList(
+                                mutableListOf<String>(),
+                            )
+                        results[slice.id] = supervisorScope {
+                            val mergeDeferred = async(dispatcher) {
+                                mergeOne(slice, result, appliedLedger)
                             }
-                        } finally {
-                            activeJobs.remove(slice.id, mergeDeferred)
+                            activeJobs[slice.id] = mergeDeferred
+                            try {
+                                mergeDeferred.await()
+                            } catch (e: CancellationException) {
+                                if (slice.id in individuallyStopped) {
+                                    mergeStoppedResult(
+                                        slice, result,
+                                        appliedSoFar(appliedLedger, result),
+                                    )
+                                } else {
+                                    throw e
+                                }
+                            } finally {
+                                activeJobs.remove(slice.id, mergeDeferred)
+                            }
                         }
                         appliedSliceIds += slice.id
                     }
@@ -879,29 +1064,53 @@ class SubagentEngine(
                     status = SliceStatus.CANCELLED,
                     stopReason = StopReason.CANCELLED,
                     finishedAtMs = clock(),
+                    mergePending = false,
                 )
             }
             throw e
         } finally {
             activeJobs.clear()
-            if (runJob === currentCoroutineContext()[Job]) runJob = null
+            delegateSettled = true
+            stopAllRequested = false
         }
     }
 
-    /** Slice stopped at/before merge: applied nothing (or stopped
-     *  between files — already-applied files cannot be unapplied, so
-     *  every written file is reported held back / not complete). */
+    /** Applied files from the incremental ledger, assigned spelling. */
+    private fun appliedSoFar(
+        ledger: List<String>,
+        result: SliceResult,
+    ): List<String> {
+        val snapshot = synchronized(ledger) { ledger.toList() }
+        return snapshot.mapNotNull { path ->
+            result.filesWritten.firstOrNull {
+                it.equals(path, ignoreCase = true)
+            }
+        }.distinctBy { it.lowercase() }
+    }
+
+    /**
+     * Slice stopped at/before/during merge (pass-5 M-2): files the
+     * merger already applied are reported merged — they cannot be
+     * unapplied — and only the remainder is held back. Status stays
+     * CANCELLED / not complete, so dependents do not run.
+     */
     private fun mergeStoppedResult(
         slice: SliceSpec,
         result: SliceResult,
+        applied: List<String> = emptyList(),
     ): SliceResult {
+        val heldBack = result.filesWritten.filter { written ->
+            applied.none { it.equals(written, ignoreCase = true) }
+        }
         updateState(slice.id) {
             it.copy(
                 status = SliceStatus.CANCELLED,
                 detail = "বন্ধ করা হয়েছে",
                 currentTool = null,
                 finishedAtMs = clock(),
+                filesDone = applied.size,
                 stopReason = StopReason.CANCELLED,
+                mergePending = false,
                 trainsOnPrompts = it.trainsOnPrompts ||
                     result.trainsOnPrompts,
             )
@@ -909,29 +1118,77 @@ class SubagentEngine(
         return result.copy(
             status = SliceStatus.CANCELLED,
             stopReason = StopReason.CANCELLED,
-            filesMerged = emptyList(),
-            filesHeldBack = result.filesWritten,
+            filesMerged = applied,
+            filesHeldBack = heldBack,
         )
     }
 
-    private suspend fun mergeOne(slice: SliceSpec, result: SliceResult): SliceResult {
+    private suspend fun mergeOne(
+        slice: SliceSpec,
+        result: SliceResult,
+        appliedLedger: MutableList<String>,
+    ): SliceResult {
         updateState(slice.id) {
-            it.copy(status = SliceStatus.MERGING, detail = "মার্জ হচ্ছে…")
+            it.copy(
+                status = SliceStatus.MERGING,
+                detail = "মার্জ হচ্ছে…",
+                mergePending = false,
+            )
         }
         return try {
-            val outcome = merger!!.merge(slice, result)
+            val outcome = merger!!.merge(slice, result) { path ->
+                appliedLedger += path
+            }
+            if (slice.id in individuallyStopped) {
+                // Stop landed during the last file's blocking write,
+                // which completed anyway (M-2): settle CANCELLED
+                // with the merger's true applied/held-back split.
+                val applied = (outcome.applied +
+                    appliedSoFar(appliedLedger, result))
+                    .distinctBy { it.lowercase() }
+                val heldBack = (outcome.heldBack +
+                    result.filesWritten.filter { written ->
+                        applied.none {
+                            it.equals(written, ignoreCase = true)
+                        } && outcome.heldBack.none {
+                            it.equals(written, ignoreCase = true)
+                        }
+                    }).distinctBy { it.lowercase() }
+                updateState(slice.id) {
+                    it.copy(
+                        status = SliceStatus.CANCELLED,
+                        detail = "বন্ধ করা হয়েছে",
+                        currentTool = null,
+                        finishedAtMs = clock(),
+                        filesDone = applied.size,
+                        stopReason = StopReason.CANCELLED,
+                        mergePending = false,
+                    )
+                }
+                return result.copy(
+                    status = SliceStatus.CANCELLED,
+                    stopReason = StopReason.CANCELLED,
+                    filesMerged = applied,
+                    filesHeldBack = heldBack,
+                )
+            }
             updateState(slice.id) {
                 it.copy(
                     status = SliceStatus.DONE,
                     detail = if (outcome.heldBack.isEmpty()) "শেষ" else
                         outcome.heldBack.size.toString() + "টি ফাইল আটকে আছে",
                     filesDone = outcome.applied.size,
+                    finishedAtMs = clock(),
+                    mergePending = false,
                 )
             }
             result.copy(filesMerged = outcome.applied, filesHeldBack = outcome.heldBack)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            // Partial apply before the failure is real (M-2): report
+            // it merged, only the remainder held back.
+            val applied = appliedSoFar(appliedLedger, result)
             val message = "merge failed: ${e.message ?: e.javaClass.simpleName}"
             updateState(slice.id) {
                 it.copy(
@@ -939,13 +1196,18 @@ class SubagentEngine(
                     error = message,
                     stopReason = StopReason.MERGE_ERROR,
                     finishedAtMs = clock(),
+                    filesDone = applied.size,
+                    mergePending = false,
                 )
             }
             result.copy(
                 status = SliceStatus.FAILED,
                 stopReason = StopReason.MERGE_ERROR,
                 error = message,
-                filesHeldBack = result.filesWritten,
+                filesMerged = applied,
+                filesHeldBack = result.filesWritten.filter { written ->
+                    applied.none { it.equals(written, ignoreCase = true) }
+                },
             )
         }
     }
@@ -996,6 +1258,23 @@ class SubagentEngine(
         var tokensInTotal = 0
         var tokensOutTotal = 0
         var trainsOnPrompts = false
+        // Fold progress-reported current-attempt spend into the
+        // totals (pass-5 M-1): max(), never add, so an outcome /
+        // exception carrying the same spend cannot double-charge.
+        // The per-round floor applies to the ledger's rounds too.
+        fun incorporateLedger() {
+            val ledger = attemptLedgers[slice.id] ?: return
+            val floor = if (reservation > 0L) {
+                unknownUsageFloorTokens(
+                    ledger.reportedIn + ledger.reportedOut,
+                    ledger.roundsRun, ledger.roundsWithUsage,
+                )
+            } else {
+                0
+            }
+            tokensInTotal = maxOf(tokensInTotal, ledger.totalIn + floor)
+            tokensOutTotal = maxOf(tokensOutTotal, ledger.totalOut)
+        }
         try {
             updateState(slice.id) {
                 it.copy(status = SliceStatus.RUNNING, startedAtMs = startedAt, detail = "চলছে…")
@@ -1028,6 +1307,8 @@ class SubagentEngine(
                             stateTrainsOnPrompts(slice.id),
                     )
                 }
+                val attemptBaseIn = tokensInTotal
+                val attemptBaseOut = tokensOutTotal
                 try {
                     val outcome = withTimeout(remainingMs) {
                         runner.run(
@@ -1048,7 +1329,42 @@ class SubagentEngine(
                                     dir.takeIf { it.parentFile == rootCanonical }
                                 },
                                 attempt = attempt,
-                                progress = { detail, tool, filesDone, trains ->
+                                progress = { detail, tool, filesDone, trains,
+                                    progIn, progOut, progRounds,
+                                    progRoundsUsage ->
+                                    if (progIn != null || progOut != null ||
+                                        progRounds != null
+                                    ) {
+                                        val prev = attemptLedgers[slice.id]
+                                        val reportedIn = maxOf(
+                                            prev?.reportedIn ?: 0,
+                                            (progIn ?: 0).coerceAtLeast(0),
+                                        )
+                                        val reportedOut = maxOf(
+                                            prev?.reportedOut ?: 0,
+                                            (progOut ?: 0).coerceAtLeast(0),
+                                        )
+                                        attemptLedgers[slice.id] =
+                                            AttemptLedger(
+                                                totalIn = attemptBaseIn +
+                                                    reportedIn,
+                                                totalOut = attemptBaseOut +
+                                                    reportedOut,
+                                                reportedIn = reportedIn,
+                                                reportedOut = reportedOut,
+                                                roundsRun = maxOf(
+                                                    prev?.roundsRun ?: 0,
+                                                    (progRounds ?: 0)
+                                                        .coerceAtLeast(0),
+                                                ),
+                                                roundsWithUsage = maxOf(
+                                                    prev?.roundsWithUsage
+                                                        ?: 0,
+                                                    (progRoundsUsage ?: 0)
+                                                        .coerceAtLeast(0),
+                                                ),
+                                            )
+                                    }
                                     updateState(slice.id) { state ->
                                         state.copy(
                                             detail = detail,
@@ -1056,6 +1372,18 @@ class SubagentEngine(
                                             filesDone = filesDone ?: state.filesDone,
                                             trainsOnPrompts =
                                                 state.trainsOnPrompts || trains,
+                                            tokensIn = maxOf(
+                                                state.tokensIn,
+                                                attemptBaseIn +
+                                                    (progIn ?: 0)
+                                                        .coerceAtLeast(0),
+                                            ),
+                                            tokensOut = maxOf(
+                                                state.tokensOut,
+                                                attemptBaseOut +
+                                                    (progOut ?: 0)
+                                                        .coerceAtLeast(0),
+                                            ),
                                         )
                                     }
                                 },
@@ -1073,6 +1401,8 @@ class SubagentEngine(
                             outcome.roundsRun, outcome.roundsWithUsage,
                         )
                     }
+                    incorporateLedger()
+                    attemptLedgers.remove(slice.id)
                     trainsOnPrompts = trainsOnPrompts || outcome.trainsOnPrompts ||
                         stateTrainsOnPrompts(slice.id)
                     // Intersect with the assigned set (M-8): a runner
@@ -1131,22 +1461,42 @@ class SubagentEngine(
                             filesWritten = written,
                         )
                     }
+                    // Pass-5 H-1: a coder with a merger is NOT done
+                    // until its staging merges. Keep it RUNNING +
+                    // mergePending (stoppable, counted by stop-all,
+                    // no terminal linger) until merge settles;
+                    // mergeOne flips it DONE/CANCELLED/FAILED.
+                    val awaitingMerge = merger != null &&
+                        slice.role.writesAllowed
                     updateState(slice.id) {
                         it.copy(
-                            status = SliceStatus.DONE,
-                            detail = "শেষ",
+                            status = if (awaitingMerge) {
+                                SliceStatus.RUNNING
+                            } else {
+                                SliceStatus.DONE
+                            },
+                            detail = if (awaitingMerge) {
+                                "মার্জের অপেক্ষায়…"
+                            } else {
+                                "শেষ"
+                            },
                             currentTool = null,
                             filesDone = if (slice.role.writesAllowed) {
                                 written.size
                             } else {
                                 it.filesDone
                             },
-                            finishedAtMs = clock(),
+                            finishedAtMs = if (awaitingMerge) {
+                                null
+                            } else {
+                                clock()
+                            },
                             tokensIn = tokensInTotal,
                             tokensOut = tokensOutTotal,
                             summary = summary,
                             stopReason = outcome.stopReason,
                             trainsOnPrompts = trainsOnPrompts,
+                            mergePending = awaitingMerge,
                         )
                     }
                     return SliceResult(
@@ -1163,6 +1513,8 @@ class SubagentEngine(
                         trainsOnPrompts = trainsOnPrompts,
                     )
                 } catch (e: TimeoutCancellationException) {
+                    incorporateLedger()
+                    attemptLedgers.remove(slice.id)
                     // withTimeout fired (whole-run cancel arrives as a plain
                     // CancellationException and propagates below; if both race,
                     // the cancelled Deferred's await() still propagates it).
@@ -1185,6 +1537,11 @@ class SubagentEngine(
                             stateTrainsOnPrompts(slice.id),
                     )
                 } catch (e: CancellationException) {
+                    // Charge progress-reported spend even on whole-run
+                    // cancel, or the finally reconcile releases the
+                    // reservation for rounds already spent (M-1).
+                    incorporateLedger()
+                    attemptLedgers.remove(slice.id)
                     if (slice.id in individuallyStopped) {
                         return settleFailed(
                             slice, startedAt, attempt,
@@ -1209,7 +1566,10 @@ class SubagentEngine(
                             e.roundsRun, e.roundsWithUsage,
                         )
                     }
+                    incorporateLedger()
+                    attemptLedgers.remove(slice.id)
                     trainsOnPrompts = trainsOnPrompts || e.trainsOnPrompts ||
+                        trainsOnPromptsFromThrowable(e) ||
                         stateTrainsOnPrompts(slice.id)
                     if (attempt >= 2) {
                         return settleFailed(
@@ -1280,6 +1640,8 @@ class SubagentEngine(
                             e.roundsRun, e.roundsWithUsage,
                         )
                     }
+                    incorporateLedger()
+                    attemptLedgers.remove(slice.id)
                     return settleFailed(
                         slice, startedAt, attempt,
                         status = SliceStatus.FAILED,
@@ -1289,6 +1651,7 @@ class SubagentEngine(
                         tokensOut = tokensOutTotal,
                         trainsOnPrompts = trainsOnPrompts ||
                             e.trainsOnPrompts ||
+                            trainsOnPromptsFromThrowable(e) ||
                             stateTrainsOnPrompts(slice.id),
                         filesWritten = e.filesWritten
                             .mapNotNull { canonicalisePath(it) }
@@ -1299,6 +1662,11 @@ class SubagentEngine(
                             },
                     )
                 } catch (e: Exception) {
+                    // Bare runner/Router throw (M-1): progress ledger
+                    // spend + any trains label on the exception chain
+                    // (PartialStreamException etc.) still count.
+                    incorporateLedger()
+                    attemptLedgers.remove(slice.id)
                     return settleFailed(
                         slice, startedAt, attempt,
                         status = SliceStatus.FAILED,
@@ -1307,6 +1675,7 @@ class SubagentEngine(
                         tokensIn = tokensInTotal,
                         tokensOut = tokensOutTotal,
                         trainsOnPrompts = trainsOnPrompts ||
+                            trainsOnPromptsFromThrowable(e) ||
                             stateTrainsOnPrompts(slice.id),
                     )
                 }
@@ -1328,6 +1697,25 @@ class SubagentEngine(
     /** Settles a slice whose Deferred was cancelled by [stopSlice]. */
     private fun cancelledResult(slice: SliceSpec): SliceResult {
         val state = _states.value.firstOrNull { it.id == slice.id }
+        // Progress ledger (M-1): state tokens carry reported spend;
+        // add the per-round floor for usage-less rounds run.
+        val ledger = attemptLedgers.remove(slice.id)
+        val floor = if (ledger != null && batchTokenBudget > 0L) {
+            unknownUsageFloorTokens(
+                ledger.reportedIn + ledger.reportedOut,
+                ledger.roundsRun, ledger.roundsWithUsage,
+            )
+        } else {
+            0
+        }
+        val tokensIn = maxOf(
+            state?.tokensIn ?: 0,
+            (ledger?.totalIn ?: 0) + floor,
+        )
+        val tokensOut = maxOf(
+            state?.tokensOut ?: 0,
+            ledger?.totalOut ?: 0,
+        )
         if (state?.status != SliceStatus.CANCELLED) {
             updateState(slice.id) {
                 it.copy(
@@ -1336,6 +1724,9 @@ class SubagentEngine(
                     currentTool = null,
                     finishedAtMs = clock(),
                     stopReason = StopReason.CANCELLED,
+                    mergePending = false,
+                    tokensIn = tokensIn,
+                    tokensOut = tokensOut,
                 )
             }
         }
@@ -1344,8 +1735,8 @@ class SubagentEngine(
             role = slice.role,
             status = SliceStatus.CANCELLED,
             stopReason = StopReason.CANCELLED,
-            tokensIn = state?.tokensIn ?: 0,
-            tokensOut = state?.tokensOut ?: 0,
+            tokensIn = tokensIn,
+            tokensOut = tokensOut,
             elapsedMs = state?.elapsedMs(clock()) ?: 0L,
             trainsOnPrompts = state?.trainsOnPrompts ?: false,
         )
@@ -1378,6 +1769,7 @@ class SubagentEngine(
                 summary = summary.takeIf { text -> text.isNotBlank() } ?: it.summary,
                 error = error,
                 stopReason = stopReason,
+                mergePending = false,
                 trainsOnPrompts = it.trainsOnPrompts || trainsOnPrompts,
             )
         }

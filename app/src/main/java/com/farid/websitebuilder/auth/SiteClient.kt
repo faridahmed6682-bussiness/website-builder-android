@@ -2,7 +2,9 @@ package com.farid.websitebuilder.auth
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.farid.websitebuilder.keys.MemoryPrefs
 import com.farid.websitebuilder.keys.encryptedPrefs
+import com.farid.websitebuilder.keys.encryptedPrefsAcknowledgeReset
 import com.farid.websitebuilder.keys.encryptedPrefsIsMemoryOnly
 import com.farid.websitebuilder.keys.encryptedPrefsWasReset
 import com.google.firebase.auth.FirebaseAuth
@@ -14,6 +16,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
@@ -219,9 +224,21 @@ class SiteClient internal constructor(
     val pairingStorageWasReset: Boolean
         get() = encryptedPrefsWasReset(PAIRING_PREFS_FILE)
 
-    /** True when the pairing would vanish on process death (M3). */
+    /**
+     * True when the pairing would vanish on process death (M3).
+     * Resolves the prefs first so a due ESP recovery retry runs
+     * (pass-5 M8); call off the main thread.
+     */
     val pairingStorageIsMemoryOnly: Boolean
-        get() = encryptedPrefsIsMemoryOnly(PAIRING_PREFS_FILE)
+        get() = pairingPrefs is MemoryPrefs ||
+            encryptedPrefsIsMemoryOnly(PAIRING_PREFS_FILE)
+
+    /**
+     * The reset warning was shown (pass-5 M2/M8): stop re-noticing
+     * it on every scope. Recovery also clears the flag by itself.
+     */
+    fun acknowledgePairingStorageReset() =
+        encryptedPrefsAcknowledgeReset(PAIRING_PREFS_FILE)
 
     /** Signed-in Firebase uid, or null. The ONLY uid trusted here. */
     private fun currentUid(): String? = currentUidProvider()
@@ -326,6 +343,24 @@ class SiteClient internal constructor(
         clearPairingLocked()
     }
 
+    /**
+     * Forget the pairing only if it belongs to [expectedUid] (or is
+     * legacy-unbound) — pass-5 M3: a late sign-out cleanup must not
+     * clear a NEWER account's pairing that was stored while the old
+     * sign-out was still awaiting push-unregister. Returns true
+     * when no pairing for another account was harmed (cleared, or
+     * kept because it is someone else's).
+     */
+    fun clearPairingIfOwner(expectedUid: String?): Boolean =
+        synchronized(pairingLock) {
+            val owner = pairingOwnerResult().getOrElse { return false }
+            if (owner != null && owner != expectedUid) {
+                true // newer account's pairing: leave it alone
+            } else {
+                clearPairingLocked()
+            }
+        }
+
     private fun clearPairingLocked(): Boolean {
         val ok = runCatching {
             pairingPrefs.edit()
@@ -383,6 +418,15 @@ class SiteClient internal constructor(
                 )
             // Serialized (M3): concurrent sign-ins / a sign-in racing
             // sign-out's clear resolve in order, never interleaved.
+            // Pass-5 L6: the lock is held across the network call
+            // (up to the 120 s Http timeout, Render wake included),
+            // so a second sign-in QUEUES behind a hung first instead
+            // of racing it — deliberate: both then complete in order
+            // and the pairing ends bound to the latest verified uid.
+            // Sign-out is NOT blocked by this lock (it takes only
+            // pairingLock via clearPairingIfOwner), which is the
+            // right asymmetry: leaving must never wait on a hung
+            // sign-in.
             synchronized(signInLock) {
                 if (currentUid() != expected) {
                     throw SiteException(
@@ -408,8 +452,11 @@ class SiteClient internal constructor(
                         // Server verified a different (or no) account
                         // than the one signed in locally (M3): keep no
                         // pairing from it and FAIL loudly instead of
-                        // returning a masked success.
-                        clearPairing()
+                        // returning a masked success. Pass-5 L6: clear
+                        // only a pairing that is NOT the expected
+                        // account's — a token mix-up race must not
+                        // delete the expected account's own pairing.
+                        clearPairingIfOwnerMismatch(expected)
                         throw SiteException(
                             null,
                             "The site verified a different account than " +
@@ -571,6 +618,14 @@ class SiteClient internal constructor(
                                     parsed is SiteChatEvent.AgentStatus ||
                                     parsed is SiteChatEvent.Unknown
                                 if (!droppable) {
+                                    // Pass-5 L1: closing locally
+                                    // alone freed the slot while the
+                                    // server turn (paused
+                                    // ask-question included) kept
+                                    // running. Issue the server
+                                    // cancel and hold the slot until
+                                    // it acks/times out.
+                                    requestServerCancel(mine)
                                     close(
                                         SiteException(
                                             null,
@@ -603,8 +658,13 @@ class SiteClient internal constructor(
             // Clear ALL active state, only if it is still this
             // stream's — a stale session/turn id must never let a
             // later Stop cancel an unrelated turn (audit M7).
+            // Pass-5 L1: while a server cancel is pending the slot
+            // stays claimed; requestServerCancel frees it after the
+            // cancel acks/times out.
             synchronized(sharedActiveChatLock) {
-                if (sharedActiveChat === mine) sharedActiveChat = null
+                if (sharedActiveChat === mine && !mine.cancelPending) {
+                    sharedActiveChat = null
+                }
             }
             call.cancel()
         }
@@ -644,11 +704,43 @@ class SiteClient internal constructor(
             if (current == null || current.uid != currentUid()) {
                 return
             }
-            sharedActiveChat = null
+            // Pass-5 L1: keep the slot claimed until the server
+            // cancel acks/times out — freeing it first let a new
+            // stream start over a still-running server turn, and a
+            // failed cancel was silently forgotten.
+            current.cancelPending = true
             current
         }
         active.call.cancel()
-        active.sessionId?.let { cancelTurn(it, active.turnId) }
+        try {
+            active.sessionId?.let { cancelTurn(it, active.turnId) }
+        } finally {
+            synchronized(sharedActiveChatLock) {
+                if (sharedActiveChat === active) sharedActiveChat = null
+            }
+        }
+    }
+
+    /**
+     * Fire-and-forget server cancel for terminal-overflow close
+     * (pass-5 L1): holds the single-flight slot until the cancel
+     * acks/times out, then frees it. No session id = nothing the
+     * server can cancel; the slot frees on stream close as before.
+     */
+    private fun requestServerCancel(active: ActiveChat) {
+        val sessionId = active.sessionId ?: return
+        synchronized(sharedActiveChatLock) { active.cancelPending = true }
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                cancelTurn(sessionId, active.turnId)
+            } finally {
+                synchronized(sharedActiveChatLock) {
+                    if (sharedActiveChat === active) {
+                        sharedActiveChat = null
+                    }
+                }
+            }
+        }
     }
 
     // -- internals ---------------------------------------------------------
@@ -803,7 +895,16 @@ class SiteClient internal constructor(
             @Volatile var turnId: String? = null,
             /** Account that started the turn (audit M8). */
             val uid: String? = null,
-        )
+        ) {
+            /**
+             * Pass-5 L1: a server cancel is in flight; the
+             * single-flight slot must stay claimed until it acks /
+             * times out, or a new stream starts while the old
+             * server turn still runs.
+             */
+            @Volatile
+            var cancelPending: Boolean = false
+        }
 
         @Volatile
         private var sharedActiveChat: ActiveChat? = null

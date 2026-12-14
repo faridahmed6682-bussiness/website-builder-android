@@ -1234,3 +1234,221 @@ class KeysPass4FixesTest {
         assertEquals("okevil nextline", cleaned)
     }
 }
+
+class KeysPass5FixesTest {
+
+    @org.junit.After
+    fun clearBlock() {
+        com.farid.websitebuilder.keys.clearKeyScopeBlock()
+    }
+
+    private fun store(prefs: FakePrefs = FakePrefs()) =
+        com.farid.websitebuilder.keys.KeyStore { prefs }
+
+    @Test
+    fun `bulk remainder reconstructs token straddling char cap`() {
+        // Pass-5 M6: the straddling token was in neither parseBulk
+        // nor remainder, and the clipboard was cleared over it.
+        val straddle = "AIza" + "S".repeat(40)
+        val start = KeyCodec.MAX_BULK_CHARS - 10
+        val pasted = " ".repeat(start - 1) + "\n" + straddle +
+            "\n" + GROQ_1
+        assertEquals(emptyList<String>(), KeyCodec.parseBulk(pasted))
+        val remainder = KeyCodec.bulkRemainder(pasted, emptyList())
+        assertEquals(listOf(straddle, GROQ_1), remainder)
+        // Token ending exactly at the cap is remainder too.
+        val exact = " ".repeat(KeyCodec.MAX_BULK_CHARS - straddle.length - 1) +
+            "\n" + straddle + "\n" + GROQ_1
+        assertEquals(
+            listOf(straddle, GROQ_1),
+            KeyCodec.bulkRemainder(exact, emptyList()),
+        )
+    }
+
+    @Test
+    fun `verdict ordering late success and weaker failure keep newer park`() {
+        val store = store()
+        val added = store.addKey(GEMINI_1) as AddKeyResult.Added
+        var now = 1_000_000L
+        val poolPrefs = FakePrefs()
+        val pool = com.farid.websitebuilder.keys.KeyPool(
+            store,
+            { poolPrefs },
+            nowMs = { now },
+        )
+        // 403 parks 15 min; a later 500 must not shorten it (M7).
+        assertTrue(pool.recordFailure(added.key.id, httpCode = 403))
+        assertEquals(
+            now + KeyPoolRules.FORBIDDEN_PARK_MS,
+            pool.statuses().single().cooldownUntilMs,
+        )
+        now += 1_000L
+        assertTrue(pool.recordFailure(added.key.id, httpCode = 500))
+        assertEquals(
+            1_000_000L + KeyPoolRules.FORBIDDEN_PARK_MS,
+            pool.statuses().single().cooldownUntilMs,
+        )
+        // RPM park set at T: success from a call started before T
+        // must not clear it; one started after may.
+        now = 2_000_000L
+        assertTrue(
+            pool.recordFailure(
+                added.key.id,
+                httpCode = 429,
+                retryAfterSec = 600,
+                explicitDaily = false,
+            ),
+        )
+        val parkUntil = pool.statuses().single().cooldownUntilMs
+        assertEquals(now + 600_000L, parkUntil)
+        pool.recordSuccess(added.key.id, callStartedMs = now - 1_000L)
+        assertEquals(parkUntil, pool.statuses().single().cooldownUntilMs)
+        pool.recordSuccess(added.key.id, callStartedMs = now + 1_000L)
+        assertEquals(0L, pool.statuses().single().cooldownUntilMs)
+        // Pure-rule anchors.
+        assertFalse(
+            KeyPoolRules.successClearsPark(KeyLimitKind.RPM, 200L, 100L),
+        )
+        assertTrue(
+            KeyPoolRules.successClearsPark(KeyLimitKind.RPM, 100L, 200L),
+        )
+        assertFalse(
+            KeyPoolRules.successClearsPark(KeyLimitKind.RPD, 100L, 200L),
+        )
+    }
+
+    @Test
+    fun `lease is bound to leasing account`() {
+        val store = store()
+        store.scopeToAccount("uid-a")
+        store.addKey(GEMINI_1)
+        val poolPrefs = FakePrefs()
+        val pool = com.farid.websitebuilder.keys.KeyPool(
+            store,
+            { poolPrefs },
+        )
+        val lease = pool.acquire(KeyProvider.GEMINI)!!
+        assertEquals(KeyCodec.uidHash("uid-a"), lease.ownerUidHash)
+        assertTrue(lease.acquiredAtMs > 0L)
+        assertTrue(pool.leaseStillValid(lease))
+        // Account switch: the old lease must not send (M9).
+        store.scopeToAccount("uid-b")
+        assertFalse(pool.leaseStillValid(lease))
+        store.scopeToAccount("uid-a")
+        assertTrue(pool.leaseStillValid(lease))
+        // Sign-out invalidates it too.
+        store.noteSignedOut("uid-a")
+        assertFalse(pool.leaseStillValid(lease))
+    }
+
+    @Test
+    fun `noteSignedOut keeps a newer sessions stamp`() {
+        val store = store()
+        store.scopeToAccount("uid-a")
+        // Late cleanup for another account (pass-5 M3).
+        store.noteSignedOut("uid-b")
+        assertEquals(
+            KeyCodec.uidHash("uid-a"),
+            store.currentSessionUidHash(),
+        )
+        store.noteSignedOut("uid-a")
+        assertEquals("", store.currentSessionUidHash())
+    }
+
+    @Test
+    fun `undecodable rows quarantine under bad prefix not deleted`() {
+        val prefs = FakePrefs()
+        val store = store(prefs)
+        store.scopeToAccount("uid-a")
+        store.addKey(GEMINI_1)
+        prefs.edit().putString("k:key-bad", "v9|future|x").commit()
+        val result = store.scopeToAccount("uid-a")
+        assertEquals(1, result.corruptDropped)
+        assertFalse(prefs.all.containsKey("k:key-bad"))
+        assertEquals("v9|future|x", prefs.all["bad:k:key-bad"])
+        // Verdicts must not record against the unusable row (L3).
+        assertEquals(false, store.existsAnywhere("key-bad"))
+        assertEquals(1, store.listMasked().size)
+    }
+
+    @Test
+    fun `memory prefs migrate into recovered esp with deletions`() {
+        val memory = com.farid.websitebuilder.keys.MemoryPrefs()
+        val target = com.farid.websitebuilder.keys.MemoryPrefs()
+        target.edit()
+            .putString("k:row", "real-row")
+            .putString("pairing_id", "old")
+            .putString("deleted-row", "gone")
+            .commit()
+        memory.edit()
+            .putString("pairing_id", "new")
+            .putString("pairing_owner_uid", "uid-a")
+            .remove("deleted-row")
+            .commit()
+        assertTrue(
+            com.farid.websitebuilder.keys.migrateMemoryPrefs(memory, target),
+        )
+        assertEquals("real-row", target.getString("k:row", null))
+        assertEquals("new", target.getString("pairing_id", null))
+        assertEquals("uid-a", target.getString("pairing_owner_uid", null))
+        assertFalse(target.contains("deleted-row"))
+    }
+
+    @Test
+    fun `scope notice tracker dedupes preserves and consumes once`() {
+        val tracker = com.farid.websitebuilder.auth.ScopeNoticeTracker()
+        val first = tracker.publish("uid-a", "notice", 1_000L, 300_000L)
+        assertEquals("notice", first.emitText)
+        assertEquals("notice", tracker.pending()!!.text)
+        // Repeat within the window: no second emission.
+        val repeat = tracker.publish("uid-a", "notice", 2_000L, 300_000L)
+        assertNull(repeat.emitText)
+        assertEquals("notice", repeat.stateText)
+        // Idempotent re-scope preserves; consume is one-shot (M1).
+        val blank = tracker.publish("uid-a", null, 3_000L, 300_000L)
+        assertEquals("notice", blank.stateText)
+        assertTrue(tracker.consume("notice"))
+        assertFalse(tracker.consume("notice"))
+        assertNull(tracker.pending())
+        // A different account's notice is new again.
+        val other = tracker.publish("uid-b", "notice", 4_000L, 300_000L)
+        assertEquals("notice", other.emitText)
+    }
+
+    @Test
+    fun `router clearDisabledOnly keeps quota parks manual clears all`() {
+        val cooldowns = com.farid.websitebuilder.net.CooldownStore()
+        val keyEntry = cooldowns.entry("key-1")
+        keyEntry.disabled = true
+        keyEntry.cooldownUntilMs = 9_999_999L
+        val quotaEntry = cooldowns.entry("quota:key-1:gemini:model-x")
+        quotaEntry.disabled = true
+        quotaEntry.cooldownUntilMs = 8_888_888L
+        // Pass-5 M4: test/health success keeps the quota (daily) park.
+        cooldowns.clearDisabledOnly("key-1")
+        assertFalse(keyEntry.disabled)
+        assertEquals(0L, keyEntry.cooldownUntilMs)
+        assertFalse(quotaEntry.disabled)
+        assertEquals(8_888_888L, quotaEntry.cooldownUntilMs)
+        // Manual re-enable clears everything.
+        cooldowns.reEnableKey("key-1")
+        assertEquals(0L, quotaEntry.cooldownUntilMs)
+    }
+
+    @Test
+    fun `prune deletes orphans keeps live state`() {
+        val store = store()
+        val added = store.addKey(GEMINI_1) as AddKeyResult.Added
+        val poolPrefs = FakePrefs()
+        val pool = com.farid.websitebuilder.keys.KeyPool(
+            store,
+            { poolPrefs },
+        )
+        pool.recordProbe(added.key.id)
+        poolPrefs.edit().putString("s:key-orphan", "1|d|0|0|NONE|0")
+            .commit()
+        assertTrue(pool.prune())
+        assertFalse(poolPrefs.all.containsKey("s:key-orphan"))
+        assertTrue(poolPrefs.all.containsKey("s:${added.key.id}"))
+    }
+}

@@ -126,23 +126,25 @@ class SessionStoreTest {
         // unreadable (storage hiccup shape). Reads/writes must fail,
         // never treat the store as empty and rewrite it.
         val index = File(dir, "sessions.json")
-        val saved = index.readText()
         assertTrue(index.delete())
         assertTrue(index.mkdir())
+        // Pass 5 L1: an empty directory in place restores the
+        // committed .bak instead of failing/wiping.
+        assertEquals(
+            listOf(session.id), store.listSessions().map { it.id },
+        )
+        // A NON-empty directory cannot restore and must throw.
+        assertTrue(index.delete())
+        assertTrue(index.mkdir())
+        File(index, "child").writeText("x")
         try {
             store.listSessions()
             fail("unreadable index must throw")
         } catch (expected: IOException) {
             // expected
         }
-        try {
-            store.appendMessage(message("m-2", session.id, "wipe?"))
-            fail("write after failed read must throw")
-        } catch (expected: IOException) {
-            // expected
-        }
+        File(index, "child").delete()
         assertTrue(index.delete())
-        index.writeText(saved)
         assertEquals("Keep me", store().getSession(session.id)?.title)
         assertEquals(1, store().messages(session.id).size)
     }
@@ -367,4 +369,77 @@ class SessionStoreTest {
         assertTrue(store.messages(session.id).isEmpty())
     }
 
+    @Test
+    fun `crafted chat created first is never read or deleted as legacy copy`() {
+        // Pass 5 H1 reverse order: crafted safe id first.
+        val store = store()
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("a/b".toByteArray(Charsets.UTF_8))
+            .take(16).joinToString("") { "%02x".format(it) }
+        val crafted = "a_b-$digest"
+        store.replaceMessages(crafted, listOf(message("m-b", crafted, "crafted")))
+        assertTrue(store.messages("a/b").isEmpty())
+        store.replaceMessages("a/b", listOf(message("m-a", "a/b", "unsafe")))
+        assertEquals("crafted", store.messages(crafted)[0].content)
+        assertEquals("unsafe", store.messages("a/b")[0].content)
+        store.deleteSession("a/b")
+        assertEquals("crafted", store().messages(crafted)[0].content)
+        store.pruneTombstones(Long.MAX_VALUE)
+        assertEquals("crafted", store().messages(crafted)[0].content)
+    }
+
+    @Test
+    fun `absent primary restores committed backup and uncommitted backup is refused`() {
+        val dir = File(tmp.root, "chat-l1")
+        val store = SessionStore(dir)
+        val a = store.createSession(title = "A")
+        File(dir, "sessions.json").delete()
+        assertEquals(listOf(a.id), SessionStore(dir).listSessions().map { it.id })
+        // Tamper .bak into an uncommitted generation (M1): a torn
+        // primary must throw, not resurrect the tampered backup.
+        File(dir, "sessions.json.bak").writeText("[]")
+        File(dir, "sessions.json").writeText("{torn")
+        try {
+            SessionStore(dir).listSessions()
+            fail("uncommitted backup must not restore")
+        } catch (expected: IOException) {
+        }
+    }
+
+    @Test
+    fun `corrupt message file throws instead of empty overwrite`() {
+        val dir = File(tmp.root, "chat-m5")
+        val store = SessionStore(dir)
+        val a = store.createSession(title = "A")
+        store.appendMessage(message("m-1", a.id, "keep"))
+        val file = dir.listFiles()!!.first {
+            it.name.startsWith("messages-") && it.name.endsWith(".json")
+        }
+        file.writeText("{torn")
+        File(dir, file.name + ".bak").writeText("{torn")
+        File(dir, file.name + ".gen").delete()
+        try {
+            store.messages(a.id)
+            fail("both-corrupt history must throw")
+        } catch (expected: IOException) {
+        }
+        try {
+            store.appendMessage(message("m-2", a.id, "new"))
+            fail("append must not overwrite corrupt history")
+        } catch (expected: IOException) {
+        }
+    }
+
+    @Test
+    fun `duplicate index rows dedupe to newest`() {
+        val dir = File(tmp.root, "chat-l2")
+        dir.mkdirs()
+        File(dir, "sessions.json").writeText(
+            """[{"id":"chat-1","title":"old","updatedAtMs":100},""" +
+                """{"id":"chat-1","title":"new","updatedAtMs":200}]""",
+        )
+        val rows = SessionStore(dir).listSessions()
+        assertEquals(1, rows.size)
+        assertEquals("new", rows[0].title)
+    }
 }

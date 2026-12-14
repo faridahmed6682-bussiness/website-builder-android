@@ -122,6 +122,13 @@ class KeysFragment : Fragment() {
     private var globalLayoutListener:
         android.view.ViewTreeObserver.OnGlobalLayoutListener? = null
 
+    // Pass-5 L7: the window we actually hold FLAG_SECURE on (after
+    // rotation activity.window is a different window) and the last
+    // applied shown-state, so layout passes that change nothing do
+    // no synchronized-map / isShown work.
+    private var heldWindow: android.view.Window? = null
+    private var secureShown: Boolean? = null
+
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
@@ -141,7 +148,11 @@ class KeysFragment : Fragment() {
         // change (audit M5).
         val listener =
             android.view.ViewTreeObserver.OnGlobalLayoutListener {
-                updateSecureFlag()
+                // Pass-5 L7: once the tab host drives visibility
+                // explicitly (hostVisible != null), global layout
+                // passes of the whole activity need no flag work —
+                // select/leave/resume/attach cover every transition.
+                if (hostVisible == null) updateSecureFlag()
             }
         globalLayoutListener = listener
         root.viewTreeObserver.addOnGlobalLayoutListener(listener)
@@ -181,8 +192,11 @@ class KeysFragment : Fragment() {
         }
         globalLayoutListener = null
         panelRoot = null
-        // Release only OUR hold (audit M5 refcount).
-        SecureWindows.release(activity?.window, this)
+        // Release only OUR hold, on the window we acquired it on
+        // (audit M5 refcount; pass-5 L7 rotation).
+        SecureWindows.release(heldWindow, this)
+        heldWindow = null
+        secureShown = null
         super.onDestroyView()
     }
 
@@ -196,6 +210,14 @@ class KeysFragment : Fragment() {
         val window = activity?.window ?: return
         val shown = resumed && !isHidden &&
             (hostVisible ?: (panelRoot?.isShown == true))
+        // Pass-5 L7: nothing changed — skip the refcount map work
+        // on every layout pass.
+        if (shown == secureShown && window === heldWindow) return
+        if (window !== heldWindow) {
+            SecureWindows.release(heldWindow, this)
+            heldWindow = window
+        }
+        secureShown = shown
         if (shown) {
             // Keys on screen: no screenshots / recording (M6).
             SecureWindows.acquire(window, this)
@@ -206,6 +228,10 @@ class KeysFragment : Fragment() {
 }
 
 class KeysDialogFragment : DialogFragment() {
+    // Windows actually held (pass-5 L7): release exactly these,
+    // not whatever activity.window happens to be at onStop.
+    private val heldWindows = mutableListOf<android.view.Window>()
+
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
@@ -216,8 +242,14 @@ class KeysDialogFragment : DialogFragment() {
         super.onStart()
         // Secure BOTH windows (audit M5): the wrap-content dialog
         // left the activity behind it screenshot-able.
-        dialog?.window?.let { SecureWindows.acquire(it, this) }
-        activity?.window?.let { SecureWindows.acquire(it, this) }
+        dialog?.window?.let {
+            SecureWindows.acquire(it, this)
+            heldWindows += it
+        }
+        activity?.window?.let {
+            SecureWindows.acquire(it, this)
+            heldWindows += it
+        }
         dialog?.window?.setLayout(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -225,8 +257,8 @@ class KeysDialogFragment : DialogFragment() {
     }
 
     override fun onStop() {
-        SecureWindows.release(dialog?.window, this)
-        SecureWindows.release(activity?.window, this)
+        heldWindows.forEach { SecureWindows.release(it, this) }
+        heldWindows.clear()
         super.onStop()
     }
 }
@@ -496,8 +528,16 @@ private class KeysPanel(
                                 "করা হয়েছে — কীগুলো আবার যোগ করুন।",
                         )
                 }
+                // Capture the account the first refresh renders
+                // (pass-5 L5): observeAuth compares against THIS,
+                // so an account change during IO init / between
+                // refresh and subscription is not skipped as the
+                // "first emission".
+                val uidAtRefresh =
+                    (AuthManager.shared(appContext).state.value
+                        as? AuthState.SignedIn)?.user?.uid
                 refresh()
-                observeAuth()
+                observeAuth(uidAtRefresh)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -511,29 +551,53 @@ private class KeysPanel(
      * under an open panel (audits H2/L10): quarantined/restored
      * keys must never leave stale rows or a silent move.
      */
-    private fun observeAuth() {
+    private fun observeAuth(uidAtRefresh: String?) {
         // Shared instance (audit M2): a new AuthManager per panel
         // leaked a Firebase listener + executor and re-scoped on
         // every auth change for the life of the process.
         val auth = AuthManager.shared(appContext)
-        var lastUid: String? = null
-        var first = true
+        var lastUid: String? = uidAtRefresh
         scope.launch {
             auth.state.collect { state ->
                 val uid = (state as? AuthState.SignedIn)?.user?.uid
-                if (!first && uid != lastUid) refresh()
-                first = false
+                // Pass-5 L5: compare against the uid the initial
+                // refresh rendered, not a blind first-emission skip.
+                if (uid != lastUid) refresh()
                 lastUid = uid
             }
         }
         scope.launch {
-            // One-shot events (audit H1/M2): no stale notice replay
-            // when a panel opens long after scoping.
-            auth.scopeNoticeEvents.collect { notice ->
-                if (notice.isNotBlank()) {
-                    showStatus(notice)
-                    refresh()
+            // Pass-5 M1: collect the preserved StateFlow (catches a
+            // notice published before this panel subscribed — the
+            // replay=0 event was lost in the init window) and toast
+            // only when this panel is actually shown AND wins the
+            // consume claim. A hidden tab panel updates its status
+            // line without toasting (MainActivity toasts then), and
+            // tab + dialog together toast exactly once.
+            auth.scopeNoticeBn.collect { notice ->
+                if (notice.isNullOrBlank()) return@collect
+                val pending = auth.pendingScopeNotice()
+                if (pending == null || pending.first != notice) {
+                    return@collect // already toasted elsewhere
                 }
+                val ageMs = System.currentTimeMillis() - pending.second
+                if (ageMs > NOTICE_CATCH_UP_MS) {
+                    // Stale unconsumed notice: drop it silently
+                    // instead of toasting old news on panel open.
+                    auth.consumeScopeNotice(notice)
+                    return@collect
+                }
+                // Only a SHOWN panel consumes+toasts. A hidden panel
+                // must not consume: with the Keys tab selected
+                // MainActivity skips its toast, so consuming here
+                // could suppress the only toast (dialog shown over
+                // the tab). Hidden panels just keep the status line
+                // current; MainActivity toasts on other tabs, and a
+                // first-opened panel catch-up toasts within the
+                // window above.
+                val toast = root.isShown && auth.consumeScopeNotice(notice)
+                showStatus(notice, toast = toast)
+                refresh()
             }
         }
     }
@@ -541,14 +605,6 @@ private class KeysPanel(
     private fun onAddClicked() {
         if (!ready) {
             showStatus("একটু অপেক্ষা করুন, কী সংরক্ষণ খুলছে।")
-            return
-        }
-        if (store.storageIsMemoryOnly) {
-            // Refuse before touching box/clipboard (audit M3/M4).
-            showStatus(
-                "এনক্রিপ্ট করা সংরক্ষণ কাজ করছে না বলে কী যোগ করা " +
-                    "যাচ্ছে না — যোগ করলে হারিয়ে যেত। অ্যাপ আবার চালু করুন।",
-            )
             return
         }
         val pasted = bulkInput.text.toString()
@@ -565,11 +621,31 @@ private class KeysPanel(
         }
         val group = groupInput.text.toString()
         // Clear the paste box immediately: full keys should not stay
-        // on screen while the add runs.
+        // on screen while the add runs. Pass-5 M5: lock the inputs
+        // for the duration — a next batch pasted mid-add was
+        // silently overwritten by the remainder/exception restore.
         bulkInput.text.clear()
-        addButton.isEnabled = false
+        setAddInputsEnabled(false)
         scope.launch {
             try {
+                // Pass-5 M8: probe storage on IO first — resolving
+                // it triggers the throttled ESP recovery retry, so a
+                // recovered store accepts the add instead of
+                // refusing until an unrelated read retries. Refuse
+                // before touching the clipboard (audit M3/M4) and
+                // restore the paste into the box.
+                val memoryOnly = withContext(Dispatchers.IO) {
+                    store.storageIsMemoryOnly
+                }
+                if (memoryOnly) {
+                    restoreIntoBox(pasted)
+                    showStatus(
+                        "এনক্রিপ্ট করা সংরক্ষণ কাজ করছে না বলে কী যোগ করা " +
+                            "যাচ্ছে না — যোগ করলে হারিয়ে যেত। " +
+                            "অ্যাপ আবার চালু করুন।",
+                    )
+                    return@launch
+                }
                 // Decrypt + commit off the main thread (audit M5).
                 val result = withContext(Dispatchers.IO) {
                     store.addBulk(
@@ -587,10 +663,11 @@ private class KeysPanel(
                 if (result.added + result.exists > 0 && remainder.isEmpty()) {
                     clearClipboardIfHolds(pasted)
                 } else if (remainder.isNotEmpty()) {
-                    bulkInput.setText(
-                        remainder.joinToString("\n")
-                            .take(KeyCodec.MAX_BULK_CHARS),
-                    )
+                    // Full remainder, never silently truncated
+                    // (pass-5 M5): the next add re-caps and the
+                    // boundary token is reconstructed (M6), and the
+                    // clipboard is kept either way.
+                    restoreIntoBox(remainder.joinToString("\n"))
                 }
                 val parts = mutableListOf<String>()
                 if (result.added > 0) parts += "যোগ হয়েছে ${result.added}টি"
@@ -635,10 +712,10 @@ private class KeysPanel(
                 // Never crash on a storage throw (audit M4): restore
                 // the paste (masked box) so the user can retry, and
                 // leave the clipboard untouched.
-                bulkInput.setText(pasted)
+                restoreIntoBox(pasted)
                 showStatus("কী যোগ করা যায়নি। আবার চেষ্টা করুন।")
             } finally {
-                addButton.isEnabled = ready
+                setAddInputsEnabled(ready)
             }
         }
     }
@@ -683,8 +760,15 @@ private class KeysPanel(
             // Re-check storage health on every refresh (audit M6): a
             // read-time reset after panel init must surface, not
             // just manifest as an empty list.
+            // Pass-5 L5: warn per EPISODE, not once per panel life
+            // (a second, later reset never warned), and acknowledge
+            // only the file that actually reset.
+            val memoryOnly = store.storageIsMemoryOnly ||
+                pool.storageIsMemoryOnly
+            val storeReset = store.storageWasReset
+            val poolReset = pool.storageWasReset
             when {
-                store.storageIsMemoryOnly || pool.storageIsMemoryOnly ->
+                memoryOnly -> {
                     if (!resetWarningShown) {
                         resetWarningShown = true
                         showStatus(
@@ -692,15 +776,16 @@ private class KeysPanel(
                                 "করলে অ্যাপ বন্ধ হলেই হারিয়ে যাবে।",
                         )
                     }
-                (store.storageWasReset || pool.storageWasReset) &&
-                    !resetWarningShown -> {
-                    resetWarningShown = true
+                }
+                storeReset || poolReset -> {
                     showStatus(
                         "সংরক্ষিত কী পড়া যায়নি — তালিকা অসম্পূর্ণ হতে পারে।",
                     )
-                    store.acknowledgeStorageReset()
-                    pool.acknowledgeStorageReset()
+                    if (storeReset) store.acknowledgeStorageReset()
+                    if (poolReset) pool.acknowledgeStorageReset()
+                    resetWarningShown = false
                 }
+                else -> resetWarningShown = false
             }
             purgeButton.text = if (quarantined > 0) {
                 "অন্য অ্যাকাউন্টের রাখা কী মুছুন ($quarantined" + "টি)"
@@ -806,8 +891,12 @@ private class KeysPanel(
         val state = when {
             status.key.disabled -> "অবস্থা: বন্ধ (ভুল কী অথবা নিজে বন্ধ করেছেন)"
             status.isParked(nowMs) -> {
-                val until = SimpleDateFormat("HH:mm", Locale.getDefault())
-                    .format(Date(status.cooldownUntilMs))
+                // Date included (pass-5 L5): an RPD park until
+                // Pacific midnight read as "today HH:mm" otherwise.
+                val until = SimpleDateFormat(
+                    "d MMM HH:mm",
+                    Locale.getDefault(),
+                ).format(Date(status.cooldownUntilMs))
                 val kind = when (status.limitKind) {
                     KeyLimitKind.RPD -> "দৈনিক লিমিট শেষ"
                     KeyLimitKind.RPM -> "মিনিটের লিমিট"
@@ -856,7 +945,11 @@ private class KeysPanel(
                     code in 200..299 -> {
                         withContext(Dispatchers.IO) {
                             pool.recordTestSuccess(key.id)
-                            App.reEnableRouterKey(key.id)
+                            // Pass-5 M4: test success must NOT clear
+                            // Router quota parks — recordTestSuccess
+                            // deliberately preserves an unexpired RPD
+                            // park, and the full re-enable undid it.
+                            App.clearRouterKeyDisabledOnly(key.id)
                         }
                         showStatus(
                             "✅ ${key.provider.displayName} ${key.masked} — কী ঠিক আছে।",
@@ -1022,9 +1115,31 @@ private class KeysPanel(
             .show()
     }
 
-    private fun showStatus(message: String) {
+    private fun setAddInputsEnabled(enabled: Boolean) {
+        addButton.isEnabled = enabled
+        bulkInput.isEnabled = enabled
+        groupInput.isEnabled = enabled
+        providerSpinner.isEnabled = enabled
+    }
+
+    /**
+     * Restore unadded text into the masked box WITHOUT overwriting
+     * anything already there (pass-5 M5): append below existing
+     * content instead of replacing it.
+     */
+    private fun restoreIntoBox(text: String) {
+        if (text.isEmpty()) return
+        val existing = bulkInput.text.toString()
+        bulkInput.setText(
+            if (existing.isBlank()) text else "$existing\n$text",
+        )
+    }
+
+    private fun showStatus(message: String, toast: Boolean = true) {
         statusText.text = message
-        Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show()
+        if (toast) {
+            Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun text(
@@ -1056,5 +1171,8 @@ private class KeysPanel(
     private companion object {
         val sharedTestingIds: MutableSet<String> =
             java.util.Collections.synchronizedSet(mutableSetOf())
+
+        /** Scope-notice catch-up window on panel open (pass-5 M1). */
+        const val NOTICE_CATCH_UP_MS = 5 * 60_000L
     }
 }

@@ -1,6 +1,7 @@
 package com.farid.websitebuilder.net
 
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.URLEncoder
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
@@ -112,6 +113,13 @@ class ApiException(
      * candidate into the same local bug.
      */
     val isLocalRequest: Boolean = false,
+    /**
+     * A trains-on-prompts lane was actually sent the prompt before
+     * this failure (pass-5 L10). Router sets it on exit paths that
+     * propagate the exception itself (local-request abort), where
+     * no RoutedResult/Partial/NoProvider wrapper carries the label.
+     */
+    var trainsOnPrompts: Boolean = false,
 ) : Exception(
     buildString {
         append(providerId).append('/').append(model)
@@ -391,10 +399,17 @@ class OpenAiCompatClient(
     fun listModels(apiKey: String?): List<String> {
         val response = try {
             discoveryHttp.newCall(buildModelsRequest(apiKey)).execute()
+        } catch (e: ApiException) {
+            throw e
         } catch (e: IOException) {
             throw ApiException(
                 provider.id, "", null,
                 scrub(e.message ?: "network error", apiKey), cause = e,
+            )
+        } catch (e: RuntimeException) {
+            // Pass-5 L10: contract is ApiException-only.
+            throw ApiException(
+                provider.id, "", null, "models list failed", cause = e,
             )
         }
         response.use { return parseModels(it, apiKey) }
@@ -413,9 +428,20 @@ class OpenAiCompatClient(
             } catch (e: ApiException) {
                 if (cont.isActive) cont.resumeWithException(e)
                 return@suspendCancellableCoroutine
+            } catch (e: RuntimeException) {
+                if (cont.isActive) {
+                    cont.resumeWithException(
+                        ApiException(
+                            provider.id, "", null,
+                            "models list failed", cause = e,
+                        ),
+                    )
+                }
+                return@suspendCancellableCoroutine
             }
             cont.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : Callback {
+            try {
+                call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     if (cont.isActive) {
                         cont.resumeWithException(
@@ -458,7 +484,18 @@ class OpenAiCompatClient(
                         }
                     }
                 }
-            })
+                })
+            } catch (e: RuntimeException) {
+                // Pass-5 L10: enqueue itself can throw Runtime.
+                if (cont.isActive) {
+                    cont.resumeWithException(
+                        ApiException(
+                            provider.id, "", null,
+                            "models list failed", cause = e,
+                        ),
+                    )
+                }
+            }
         }
 
     private fun buildModelsRequest(apiKey: String?): Request = try {
@@ -503,10 +540,14 @@ class OpenAiCompatClient(
                 "models list exceeded $MAX_MODELS_BODY_BYTES bytes",
             )
         }
-        val text = String(
-            bytes,
-            peeked.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8,
-        )
+        // Pass-5 L10: a bogus charset label must not escape as a
+        // raw RuntimeException; fall back to UTF-8.
+        val charset = try {
+            peeked.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+        } catch (e: RuntimeException) {
+            Charsets.UTF_8
+        }
+        val text = String(bytes, charset)
         // A 200 with a non-JSON body (HTML error/login page) is a
         // provider failure: ApiException 502, never MiniJson's
         // IllegalArgumentException (which crashed the health probe).
@@ -619,7 +660,14 @@ class OpenAiCompatClient(
             "reasoning_effort" to request.reasoningEffort
                 ?.takeIf { it in REASONING_EFFORTS }
                 ?.let {
-                    if (it == "xhigh") "high" else it // compat cap is high (R8 §2)
+                    when {
+                        it == "xhigh" -> "high" // compat cap is high (R8 §2)
+                        // Gemini compat rejects "minimal" (pass-5 L8
+                        // residual); low is the nearest accepted.
+                        it == "minimal" &&
+                            provider.id == Providers.GEMINI.id -> "low"
+                        else -> it
+                    }
                 },
         )
         val builder = Request.Builder()
@@ -749,7 +797,7 @@ class OpenAiCompatClient(
                         existing.forEach { (k, v) ->
                             val key = k.toString()
                             seeded[key] = v
-                            val size = key.length + approxSize(v) + 4
+                            val size = escapedLength(key) + approxSize(v) + 2
                             structuredKeySizes[key] = size
                             structuredEstimate += size
                         }
@@ -759,7 +807,7 @@ class OpenAiCompatClient(
             map.forEach { (k, v) ->
                 val key = k.toString()
                 current[key] = v
-                val size = key.length + approxSize(v) + 4
+                val size = escapedLength(key) + approxSize(v) + 2
                 structuredEstimate += size - (structuredKeySizes[key] ?: 0)
                 structuredKeySizes[key] = size
             }
@@ -875,6 +923,12 @@ class OpenAiCompatClient(
         // deltas forever and grow these builders without bound. Fail
         // the turn (502 -> Router fallback/park) rather than truncate:
         // silently shortened content/tool arguments are corrupt.
+        // Pass-5 L1: activity from a cancelled attempt must not
+        // refresh any clock (Router also generation-guards deltas).
+        fun activity() {
+            if (!handle.markCancelled()) callback.onActivity()
+        }
+
         fun capExceeded(what: String): ApiException = ApiException(
             provider.id, model, 502,
             "provider response exceeded the $what size cap",
@@ -1083,7 +1137,7 @@ class OpenAiCompatClient(
             }
         }
 
-        if (looksLikeJsonBody(source) { callback.onActivity() }) {
+        if (looksLikeJsonBody(source) { activity() }) {
             // Lane ignored stream:true and returned a bare JSON
             // completion (M11) or NDJSON, one object per line
             // (pass-3 L6): parse each object as a chunk instead of
@@ -1099,7 +1153,7 @@ class OpenAiCompatClient(
                 source,
                 capExceeded("response body"),
                 readToEof = isNdjson,
-                onActivity = { callback.onActivity() },
+                onActivity = { activity() },
             )
             val wholeParses = try {
                 MiniJson.parse(body) is Map<*, *>
@@ -1109,16 +1163,16 @@ class OpenAiCompatClient(
             if (wholeParses) {
                 handleChunk(body)
             } else {
-                body.lineSequence()
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                    .forEach { handleChunk(it) }
+                // Pass-5 M5: split into top-level objects, not
+                // lines — whitespace-separated and pretty-printed
+                // multi-line NDJSON objects survive.
+                splitTopLevelObjects(body).forEach { handleChunk(it) }
             }
         } else {
             readSseEvents(
                 source,
                 isCancelled = { handle.markCancelled() },
-                onActivity = { callback.onActivity() },
+                onActivity = { activity() },
             ) { event ->
                 handleChunk(event.data)
                 true
@@ -1146,6 +1200,41 @@ class OpenAiCompatClient(
             usage = usage,
             model = responseModel,
         )
+    }
+
+    /** Top-level `{...}` objects in [body], ignoring inter-object ws. */
+    private fun splitTopLevelObjects(body: String): List<String> {
+        val out = mutableListOf<String>()
+        var depth = 0
+        var start = -1
+        var inString = false
+        var escaped = false
+        for (i in body.indices) {
+            val c = body[i]
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    c == '\\' -> escaped = true
+                    c == '"' -> inString = false
+                }
+                continue
+            }
+            when (c) {
+                '"' -> if (depth > 0) inString = true
+                '{' -> {
+                    if (depth == 0) start = i
+                    depth++
+                }
+                '}' -> if (depth > 0) {
+                    depth--
+                    if (depth == 0 && start >= 0) {
+                        out.add(body.substring(start, i + 1))
+                        start = -1
+                    }
+                }
+            }
+        }
+        return out
     }
 
     /**
@@ -1176,6 +1265,49 @@ class OpenAiCompatClient(
             return b == '{'.code.toByte()
         }
         return false
+    }
+
+    /**
+     * True when a non-whitespace byte exists at/after [from] in the
+     * buffer, waiting up to [NDJSON_GRACE_MS] for one to arrive
+     * (pass-5 M5). False on EOF or grace expiry.
+     */
+    private fun awaitNextObjectByte(
+        source: okio.BufferedSource,
+        from: Long,
+    ): Boolean {
+        fun hasNonWs(): Boolean {
+            var j = from
+            while (j < source.buffer.size) {
+                val rb = source.buffer[j]
+                if (rb != ' '.code.toByte() && rb != '\t'.code.toByte() &&
+                    rb != '\r'.code.toByte() && rb != '\n'.code.toByte()
+                ) {
+                    return true
+                }
+                j++
+            }
+            return false
+        }
+        if (hasNonWs()) return true
+        val deadlineNs = System.nanoTime() +
+            NDJSON_GRACE_MS * 1_000_000L
+        try {
+            while (System.nanoTime() < deadlineNs) {
+                source.timeout().deadlineNanoTime(deadlineNs)
+                // Force one more read past what is buffered.
+                if (!source.request(source.buffer.size + 1)) {
+                    return false // EOF: bare JSON complete
+                }
+                if (hasNonWs()) return true
+                // Only whitespace arrived; keep waiting out grace.
+            }
+        } catch (e: InterruptedIOException) {
+            return false // grace expired on a held-open lane
+        } finally {
+            source.timeout().clearDeadline()
+        }
+        return hasNonWs()
     }
 
     /**
@@ -1231,35 +1363,18 @@ class OpenAiCompatClient(
                             // still be in flight; keep scanning.
                             started = false
                         } else if (started && depth == 0) {
-                            // One complete object. Peek one more
-                            // byte without blocking long: if only
-                            // whitespace/EOF follows we are done;
-                            // NDJSON continues to the next object.
-                            // request() here would block on a held
-                            // connection, so only inspect what is
-                            // already buffered; a held-open lane
-                            // with nothing buffered is finished.
-                            val rest = source.buffer.size - scanned
-                            if (rest == 0L) {
+                            // One complete object. Pass-5 M5: an
+                            // NDJSON lane mislabelled application/json
+                            // flushes objects separately, so buffered-
+                            // only detection truncated to object one.
+                            // Grace-wait briefly for a next
+                            // non-whitespace byte; EOF or grace expiry
+                            // means a bare-JSON reply (held-open lanes
+                            // pay at most the grace).
+                            if (!awaitNextObjectByte(source, scanned)) {
                                 return source.readUtf8(scanned)
                             }
-                            var j = scanned
-                            var onlyWs = true
-                            while (j < source.buffer.size) {
-                                val rb = source.buffer[j]
-                                if (rb != ' '.code.toByte() &&
-                                    rb != '\t'.code.toByte() &&
-                                    rb != '\r'.code.toByte() &&
-                                    rb != '\n'.code.toByte()
-                                ) {
-                                    onlyWs = false
-                                    break
-                                }
-                                j++
-                            }
-                            if (onlyWs) return source.readUtf8(scanned)
-                            // More content buffered: NDJSON, keep
-                            // scanning the next object.
+                            onActivity()
                             started = false
                         }
                     }
@@ -1513,6 +1628,30 @@ class OpenAiCompatClient(
             if (urlEncoded != apiKey) {
                 out = out.replace(urlEncoded, "***")
                 out = out.replace(urlEncoded.replace("+", "%20"), "***")
+                // Pass-5 L7: lowercase %xx hex echoes.
+                out = out.replace(urlEncoded.lowercase(), "***")
+                out = out.replace(
+                    urlEncoded.replace("+", "%20").lowercase(), "***",
+                )
+            }
+            // Pass-5 L7: JSON \/ and \uXXXX escaped echoes.
+            val slashEscaped = jsonEscaped.replace("/", "\\/")
+            if (slashEscaped != jsonEscaped) {
+                out = out.replace(slashEscaped, "***")
+            }
+            for (hexFormat in listOf("\\u%04x", "\\u%04X")) {
+                val unicodeEscaped = buildString {
+                    for (c in apiKey) {
+                        if (c.isLetterOrDigit() || c in "._~-") {
+                            append(c)
+                        } else {
+                            append(hexFormat.format(c.code))
+                        }
+                    }
+                }
+                if (unicodeEscaped != apiKey) {
+                    out = out.replace(unicodeEscaped, "***")
+                }
             }
         }
         out = out.replace(BEARER_REGEX, "Bearer ***")
@@ -1551,6 +1690,7 @@ class OpenAiCompatClient(
         const val MAX_ERROR_BODY_BYTES = 65_536L // 64 KiB error peek
         const val MAX_NON_SSE_BODY_BYTES = 4_194_304L // 4 MiB bare-JSON body
         const val MAX_JSON_LEADING_WS_BYTES = 65_536L
+        const val NDJSON_GRACE_MS = 300L
         const val MAX_RETRY_AFTER_SECONDS = 7L * 24 * 60 * 60
         val QUOTA_ID_REGEX = Regex("[A-Za-z0-9._/-]+")
 

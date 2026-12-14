@@ -238,4 +238,16 @@ class ProjectFilesTest {
         assertFalse(files.list().any { it.path.startsWith("dist") })
     }
 
+    @Test
+    fun `list and search report truncation`() {
+        val files = project()
+        for (i in 1..5) files.write("f$i.txt", "needle $i")
+        val listed = files.listWithTruncation(maxEntries = 2)
+        assertEquals(2, listed.entries.size)
+        assertTrue(listed.truncated)
+        val searched = files.searchWithTruncation("needle", maxResults = 2)
+        assertEquals(2, searched.matches.size)
+        assertTrue(searched.truncated)
+        assertFalse(files.listWithTruncation().truncated)
+    }
 }

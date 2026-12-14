@@ -40,6 +40,7 @@ import com.farid.websitebuilder.R
 import com.farid.websitebuilder.net.Http
 import okhttp3.Request
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.security.SecureRandom
 import java.util.Base64
 
@@ -171,6 +172,39 @@ fun createConnectorsView(
     return scroll
 }
 
+// Pass-5 L5: in-flight state keyed by connector id OUTSIDE the
+// view tree. Every status emission rebuilds all cards, so a
+// per-button isEnabled guard was defeated by its enabled twin;
+// these survive rerender and are checked in click handlers and
+// reflected at render.
+private val connectorUiInFlight: MutableSet<String> =
+    ConcurrentHashMap.newKeySet()
+private val connectorDialogLastOpenedAt =
+    ConcurrentHashMap<String, Long>()
+
+/** Acquire an async-action slot; false when already running. Pure-ish. */
+internal fun tryAcquireConnectorUiAction(
+    inFlight: MutableSet<String>,
+    key: String,
+): Boolean = inFlight.add(key)
+
+/**
+ * Dialog-open guard (pass-5 L5): rapid taps / rerender twins must
+ * not stack duplicate dialogs. Returns true (and records [nowMs])
+ * when the dialog may open. Pure; unit-tested.
+ */
+internal fun connectorDialogMayOpen(
+    lastOpenedAt: MutableMap<String, Long>,
+    key: String,
+    nowMs: Long,
+    windowMs: Long = 1_500L,
+): Boolean {
+    val previous = lastOpenedAt[key]
+    if (previous != null && nowMs - previous < windowMs) return false
+    lastOpenedAt[key] = nowMs
+    return true
+}
+
 private fun connectorCard(
     context: Context,
     def: ConnectorDef,
@@ -231,6 +265,23 @@ private fun connectorCard(
         textSize = 13f
         setPadding(0, dp(context, 6), 0, dp(context, 8))
     })
+    if (isGitHub && status.connected) {
+        // Pass-5 M1/L6: granted scopes are visible on the card —
+        // or honestly "unknown" (legacy credential / fine-grained
+        // PAT), with re-verify offered below to learn them. Scope
+        // strings are one-lined (pass-5 L2).
+        card.addView(TextView(context).apply {
+            text = if (status.grantedScopes.isEmpty()) {
+                "অনুমতি: অজানা — আবার যাচাই করে জানুন"
+            } else {
+                "অনুমতি: " + status.grantedScopes.joinToString(", ") {
+                    oneLineGitHubText(it, 60)
+                }
+            }
+            textSize = 12f
+            setPadding(0, 0, 0, dp(context, 8))
+        })
+    }
     if (def.isGoogle) {
         // Pass-3 M4: content leaves the phone to the model provider.
         card.addView(TextView(context).apply {
@@ -239,25 +290,35 @@ private fun connectorCard(
             setPadding(0, 0, 0, dp(context, 8))
         })
     }
-    // Pass-3 L6: legacy credentials must not sit silently. GitHub
-    // too: excess scopes beyond repo/read:user warn, except the
-    // explicit workflow opt-in, which is a deliberate grant.
+    // Pass-3 L6: legacy credentials must not sit silently.
+    // Pass-5 M1: GitHub excess scopes warn INCLUDING workflow,
+    // unless the persisted opt-in flag says the workflow grant
+    // was deliberate — a legacy grant was previously invisible.
     val legacyExcess = if ((def.isGoogle || isGitHub) && status.connected) {
-        excessGrantedScopes(def, status.grantedScopes)
-            .filter { !(isGitHub && it == "workflow") }
+        if (isGitHub) {
+            gitHubLegacyExcessScopes(
+                status.grantedScopes,
+                status.gitHubWorkflowOptIn,
+            )
+        } else {
+            excessGrantedScopes(def, status.grantedScopes)
+        }
     } else {
         emptyList()
     }
     val legacyNotice = when {
         legacyExcess.isNotEmpty() && isGitHub ->
             "⚠ পুরনো বেশি অনুমতির সংযোগ (" +
-                legacyExcess.joinToString(", ") { it.substringAfterLast('/') } +
+                legacyExcess.joinToString(", ") {
+                    oneLineGitHubText(it.substringAfterLast('/'), 60)
+                } +
                 ") — নিরাপত্তার জন্য বিচ্ছিন্ন করে আবার যুক্ত করুন; " +
-                "সাধারণ কাজে repo, read:user-ই যথেষ্ট " +
-                "(workflow অনুমতি এই সতর্কতায় ধরা হয় না)।"
+                "সাধারণ কাজে repo, read:user-ই যথেষ্ট।"
         legacyExcess.isNotEmpty() ->
             "⚠ পুরনো বেশি অনুমতির সংযোগ (" +
-                legacyExcess.joinToString(", ") { it.substringAfterLast('/') } +
+                legacyExcess.joinToString(", ") {
+                    oneLineGitHubText(it.substringAfterLast('/'), 60)
+                } +
                 ") — নিরাপত্তার জন্য বিচ্ছিন্ন করে আবার যুক্ত করুন, এখন শুধু পড়ার অনুমতি লাগবে।"
         status.connected && !def.available ->
             "⚠ পুরনো টোকেন সংরক্ষিত আছে, কিন্তু এই সার্ভিসের টুল এখনো আসেনি — " +
@@ -283,6 +344,13 @@ private fun connectorCard(
     // An expired connection must offer reconnect (the status line says
     // "আবার যুক্ত করুন"), not only disconnect.
     fun connect() {
+        if (!connectorDialogMayOpen(
+                connectorDialogLastOpenedAt, "connect:" + def.id,
+                System.currentTimeMillis(),
+            )
+        ) {
+            return
+        }
         when {
             // No consumer/exchange yet: explain, never start a doomed
             // flow or store a dead token (pass-2 H1/H3).
@@ -316,18 +384,23 @@ private fun connectorCard(
         }
         setOnClickListener {
             if (status.connected && !needsReconnect) {
-                confirmDisconnect(context, def, store, config, scope, this)
+                confirmDisconnect(context, def, store, config, scope, this, rerender)
             } else {
                 connect()
             }
         }
+        // Reflect out-of-tree in-flight state (pass-5 L5).
+        isEnabled = "disconnect:" + def.id !in connectorUiInFlight &&
+            "pat-save:" + def.id !in connectorUiInFlight &&
+            !(isGitHub && "device-flow" in connectorUiInFlight)
     }
     buttons.add(mainButton)
     if (needsReconnect && status.connected) {
         buttons.add(AppCompatButton(context).apply {
             text = "বিচ্ছিন্ন করুন"
+            isEnabled = "disconnect:" + def.id !in connectorUiInFlight
             setOnClickListener {
-                confirmDisconnect(context, def, store, config, scope, this)
+                confirmDisconnect(context, def, store, config, scope, this, rerender)
             }
         })
     }
@@ -337,37 +410,80 @@ private fun connectorCard(
     if (def.isGoogle && status.connected && !status.verified && !needsReconnect) {
         buttons.add(AppCompatButton(context).apply {
             text = "আবার যাচাই করুন"
+            // Pass-5 L5 (ui-rest): in-flight guard outside the
+            // view tree; a rerender twin must not start a second
+            // verify coroutine.
+            isEnabled = "verify:" + def.id !in connectorUiInFlight
             setOnClickListener {
-                // Pass-4 L11: no parallel verify coroutines.
+                if (!tryAcquireConnectorUiAction(
+                        connectorUiInFlight, "verify:" + def.id,
+                    )
+                ) {
+                    return@setOnClickListener
+                }
                 isEnabled = false
+                // Pass-5 M3: capture the generation BEFORE the
+                // network verify, like the callback path — a
+                // disconnect+reconnect (different account) during
+                // the verify must not get the old account's label
+                // or failure reason written onto it.
+                val generation = store.generation(def.id)
                 scope.launch {
                     try {
                         val label = GoogleApiClient(context).verify(def)
-                        if (store.markVerified(def.id, label)) {
-                            toast(context, def.name + " যাচাই হয়েছে ✓")
-                        } else {
-                            toast(context, def.name + " যাচাই সংরক্ষণ করা যায়নি — আবার চেষ্টা করুন")
+                        when {
+                            store.markVerified(def.id, label, generation) ->
+                                toast(context, def.name + " যাচাই হয়েছে ✓")
+                            !generationStillCurrent(
+                                generation, store.generation(def.id),
+                            ) -> toast(
+                                context,
+                                def.name + "-এর সংযোগ বদলে গেছে — কার্ড থেকে অবস্থা দেখুন",
+                            )
+                            else -> toast(
+                                context,
+                                def.name + " যাচাই সংরক্ষণ করা যায়নি — আবার চেষ্টা করুন",
+                            )
                         }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
                         val reason = e.message ?: "যাচাই করা যায়নি"
-                        store.markUnverified(def.id, reason)
-                        toast(context, def.name + " যাচাই হয়নি — " + reason)
+                        if (store.markUnverified(def.id, reason, generation)) {
+                            toast(context, def.name + " যাচাই হয়নি — " + reason)
+                        } else {
+                            toast(
+                                context,
+                                def.name + "-এর সংযোগ বদলে গেছে — কার্ড থেকে অবস্থা দেখুন",
+                            )
+                        }
                     } finally {
-                        isEnabled = true
+                        connectorUiInFlight.remove("verify:" + def.id)
+                        rerender()
                     }
                 }
             }
         })
     }
 
-    // GitHub connected-but-unverified: re-verify without
-    // disconnecting; tools stay off until it passes (status line).
-    if (isGitHub && status.connected && !status.verified && !needsReconnect) {
+    // GitHub re-verify without disconnecting: unverified, scopes
+    // unknown (pass-5 M1 — learn them before any opt-in), or
+    // expired-but-refreshable (pass-5 M8 — refresh may now fail
+    // permanently and the card must not dead-end).
+    if (isGitHub && status.connected && !needsReconnect &&
+        (!status.verified || status.grantedScopes.isEmpty() ||
+            status.expiredButRefreshable)
+    ) {
         buttons.add(AppCompatButton(context).apply {
             text = "আবার যাচাই করুন"
+            isEnabled = "verify:" + def.id !in connectorUiInFlight
             setOnClickListener {
+                if (!tryAcquireConnectorUiAction(
+                        connectorUiInFlight, "verify:" + def.id,
+                    )
+                ) {
+                    return@setOnClickListener
+                }
                 isEnabled = false
                 scope.launch {
                     try {
@@ -376,7 +492,7 @@ private fun connectorCard(
                         toast(
                             context,
                             "GitHub যাচাই হয়েছে ✓" +
-                                (verified.accountLabel?.let { " ($it)" }
+                                (verified.accountLabel?.let { " (" + oneLineGitHubText(it, 100) + ")" }
                                     ?: ""),
                         )
                     } catch (e: CancellationException) {
@@ -389,7 +505,8 @@ private fun connectorCard(
                             ),
                         )
                     } finally {
-                        isEnabled = true
+                        connectorUiInFlight.remove("verify:" + def.id)
+                        rerender()
                     }
                 }
             }
@@ -399,12 +516,25 @@ private fun connectorCard(
     // and only while not already granted. Dialog first — this
     // scope can push CI workflow files that run with Actions
     // secrets, so it is never part of the default connect.
-    if (isGitHub && gitHubClientIdSet &&
-        "workflow" !in status.grantedScopes
+    // Pass-5 M1/M8: never offer opt-in while disconnected,
+    // unverified, expired, or while granted scopes are UNKNOWN
+    // (a fine-grained PAT may already hold Workflows R/W;
+    // accepting would silently replace it with an OAuth token).
+    if (workflowOptInVisible(isGitHub, gitHubClientIdSet, status.grantedScopes) &&
+        status.connected && status.verified && !status.expired &&
+        status.grantedScopes.isNotEmpty()
     ) {
         buttons.add(AppCompatButton(context).apply {
-            text = "Workflow অনুমতি যোগ করুন"
+            // Shorter label: the long one ellipsised at 360dp (L4).
+            text = "Workflow যোগ করুন"
             setOnClickListener {
+                if (!connectorDialogMayOpen(
+                        connectorDialogLastOpenedAt, "workflow:" + def.id,
+                        System.currentTimeMillis(),
+                    )
+                ) {
+                    return@setOnClickListener
+                }
                 AlertDialog.Builder(context)
                     .setTitle("Workflow অনুমতি যোগ করবেন?")
                     .setMessage(
@@ -415,8 +545,16 @@ private fun connectorCard(
                             "পুশ/বদলাতে চাইলে যোগ করুন; সাধারণ " +
                             "repo কাজে লাগে না।" +
                             if (status.connected) {
-                                "\n\nআবার সাইন-ইন করে নতুন অনুমতিসহ " +
-                                    "সংযোগটি বদলে যাবে।"
+                                // Pass-5 L4: say plainly that the
+                                // current credential — a PAT
+                                // included — is replaced by a broad
+                                // OAuth token.
+                                "\n\nআবার সাইন-ইন হবে এবং বর্তমান " +
+                                    "সংযোগটি (টোকেন/PAT থাকলে সেটিসহ) " +
+                                    "বদলে repo, read:user, workflow " +
+                                    "অনুমতির OAuth টোকেন বসবে। " +
+                                    "ভিন্ন GitHub অ্যাকাউন্টে সাইন-ইন " +
+                                    "করলে সংযোগ সেই অ্যাকাউন্টের হয়ে যাবে।"
                             } else {
                                 ""
                             },
@@ -442,6 +580,19 @@ private fun connectorCard(
             setOnClickListener {
                 showClientIdDialog(context, def, store, config, scope, rerender)
             }
+        })
+    }
+    if (isGitHub && status.connected && status.expiredButRefreshable) {
+        // Pass-5 M8: expired-but-refreshable must not dead-end at
+        // Disconnect when refresh permanently fails — reconnect
+        // and PAT fallback stay one tap away.
+        buttons.add(AppCompatButton(context).apply {
+            text = "আবার যুক্ত করুন"
+            setOnClickListener { connect() }
+        })
+        buttons.add(AppCompatButton(context).apply {
+            text = "টোকেন দিয়ে"
+            setOnClickListener { showPatDialog(context, def, store, config, scope) }
         })
     }
     if (isGitHub && (!status.connected || needsReconnect)) {
@@ -481,7 +632,18 @@ private fun connectorCard(
     return card
 }
 
-private fun statusLineBn(
+/**
+ * Workflow opt-in button visibility (pass-5 L11): GitHub only,
+ * device-flow Client ID present, scope not already granted.
+ * Pure; unit-tested.
+ */
+internal fun workflowOptInVisible(
+    isGitHub: Boolean,
+    clientIdSet: Boolean,
+    grantedScopes: List<String>,
+): Boolean = isGitHub && clientIdSet && "workflow" !in grantedScopes
+
+internal fun statusLineBn(
     def: ConnectorDef,
     status: ConnectorStatus,
     needsConfig: Boolean,
@@ -492,11 +654,18 @@ private fun statusLineBn(
         "শর্টকাট মাত্র — WhatsApp খুলে নিজে পাঠাতে হবে; বার্তা গ্রহণ/এজেন্ট চ্যানেল নেই"
     status.expiredButRefreshable -> buildString {
         append("✓ যুক্ত আছে — টোকেনের মেয়াদ শেষ হলে নিজে থেকে নবায়ন হবে")
-        status.accountLabel?.let { append(" (").append(it).append(")") }
+        status.accountLabel?.let {
+            append(" (").append(oneLineGitHubText(it, 100)).append(")")
+        }
         if (!status.verified) {
             append(" — ⚠ যাচাই হয়নি")
-            status.verifyErrorBn?.let { append(": ").append(it) }
+            status.verifyErrorBn?.let {
+                append(": ").append(oneLineGitHubText(it, 300))
+            }
             append(" (এজেন্ট টুল বন্ধ আছে)")
+        }
+        if ("workflow" in status.grantedScopes) {
+            append(" — ⚠ workflow অনুমতি দেওয়া আছে")
         }
         if (googleAccountMismatch) append(" — ⚠ অন্য Google সংযোগে ভিন্ন অ্যাকাউন্ট")
     }
@@ -505,7 +674,9 @@ private fun statusLineBn(
     status.connected -> buildString {
         append("✓ যুক্ত আছে")
         if (!status.accountLabel.isNullOrBlank()) {
-            append(" (").append(status.accountLabel).append(")")
+            append(" (")
+                .append(oneLineGitHubText(status.accountLabel, 100))
+                .append(")")
         } else if (def.id == Connectors.GOOGLE_DRIVE.id) {
             // drive.file exposes no identity (pass-3 L5): say so instead
             // of implying the account is known/matching.
@@ -513,12 +684,20 @@ private fun statusLineBn(
         }
         if (!status.verified) {
             append(" — ⚠ টোকেন যাচাই হয়নি")
-            status.verifyErrorBn?.let { append(": ").append(it) }
+            status.verifyErrorBn?.let {
+                append(": ").append(oneLineGitHubText(it, 300))
+            }
             if (def.isGoogle || def.id == Connectors.GITHUB.id) {
                 append(" (এজেন্ট টুল বন্ধ আছে)")
             }
         }
         if (!def.available) append(" — এই সার্ভিসের টুল এখনো আসেনি")
+        // Pass-5 L4: a granted workflow scope must stay visible;
+        // it is excluded from the excess-scope warning by design,
+        // so without this badge it persisted invisibly.
+        if ("workflow" in status.grantedScopes) {
+            append(" — ⚠ workflow অনুমতি দেওয়া আছে")
+        }
         if (googleAccountMismatch) append(" — ⚠ অন্য Google সংযোগে ভিন্ন অ্যাকাউন্ট")
     }
     !def.available -> "⏳ " + def.unavailableReasonBn
@@ -628,6 +807,13 @@ private fun showGitHubDeviceFlow(
     scope: LifecycleCoroutineScope,
     scopes: List<String> = GitHubOAuth.DEFAULT_SCOPES,
 ) {
+    // Pass-5 L5: one device-flow dialog/poll at a time, guarded
+    // outside the view tree (rerender twins cannot stack polls
+    // that supersede each other with error toasts).
+    if (!tryAcquireConnectorUiAction(connectorUiInFlight, "device-flow")) {
+        toast(context, "GitHub সাইন-ইন ইতিমধ্যে চলছে — আগের জানালাটি শেষ করুন")
+        return
+    }
     val oauth = GitHubOAuth(context, store, config)
     val codeText = TextView(context).apply {
         text = "কোড আসছে…"
@@ -677,7 +863,7 @@ private fun showGitHubDeviceFlow(
             toast(
                 context,
                 "GitHub যুক্ত হয়েছে ✓" +
-                    (status.accountLabel?.let { " ($it)" } ?: ""),
+                    (status.accountLabel?.let { " (" + oneLineGitHubText(it, 100) + ")" } ?: ""),
             )
         } catch (e: CancellationException) {
             oauth.markCancelled()
@@ -690,6 +876,8 @@ private fun showGitHubDeviceFlow(
                     e.message ?: "যুক্ত করা যায়নি", 300,
                 ),
             )
+        } finally {
+            connectorUiInFlight.remove("device-flow")
         }
     }
     dialog.setOnShowListener {
@@ -713,9 +901,22 @@ private fun confirmDisconnect(
     config: ConnectorConfig,
     scope: LifecycleCoroutineScope,
     trigger: AppCompatButton? = null,
+    rerender: () -> Unit = {},
 ) {
-    // Pass-4 L11: one disconnect dialog/coroutine at a time.
-    if (trigger?.isEnabled == false) return
+    // Pass-5 L5: one disconnect dialog at a time, guarded
+    // outside the view tree — a rerender twin of the disabled
+    // trigger must not stack a second dialog. The in-flight key
+    // is taken only for the erase coroutine (below), not held
+    // across the dialog: rotation destroying the dialog without
+    // a dismiss callback would strand it and disable the button
+    // for the process lifetime.
+    if (!connectorDialogMayOpen(
+            connectorDialogLastOpenedAt, "disconnect-dialog:" + def.id,
+            System.currentTimeMillis(),
+        ) || "disconnect:" + def.id in connectorUiInFlight
+    ) {
+        return
+    }
     trigger?.isEnabled = false
     var confirmed = false
     val otherGoogleConnected = def.isGoogle && ConnectorDef.GOOGLE_IDS.any { otherId ->
@@ -737,7 +938,22 @@ private fun confirmDisconnect(
             },
         )
         .setPositiveButton("বিচ্ছিন্ন করুন") { _, _ ->
+            if (!tryAcquireConnectorUiAction(
+                    connectorUiInFlight, "disconnect:" + def.id,
+                )
+            ) {
+                return@setPositiveButton
+            }
             confirmed = true
+            // Pass-5 M3: pin the credential being disconnected at
+            // confirm time. Revoke-then-erase must act on THIS
+            // credential, not whatever a racing reconnect stored
+            // while the revoke network call ran.
+            val generation = store.generation(def.id)
+            val connectedAt = store.status(def.id).connectedAtEpochMs
+            val siblingGenerations = ConnectorDef.GOOGLE_IDS
+                .filter { it != def.id }
+                .associateWith { store.generation(it) }
             scope.launch {
               try {
                 // Provider-side revocation FIRST (pass-2 H4): a local-only
@@ -755,11 +971,16 @@ private fun confirmDisconnect(
                     store.markUnverified(
                         def.id,
                         "বিচ্ছিন্ন করা হচ্ছে — আবার যুক্ত বা যাচাই করুন",
+                        expectedGeneration = generation,
                     )
                 }
                 val revoked = if (def.isGoogle) {
                     try {
-                        GoogleOAuth(context, store).revoke(def)
+                        GoogleOAuth(context, store).revoke(
+                            def,
+                            expectedConnectedAtEpochMs =
+                                connectedAt.takeIf { it > 0L },
+                        )
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -771,23 +992,38 @@ private fun confirmDisconnect(
                 // GitHub routes through GitHubOAuth so the
                 // generation bump cancels any in-flight poll/PAT
                 // save (github M3); erased = token actually gone.
-                val erased = if (def.id == Connectors.GITHUB.id) {
-                    GitHubOAuth(context, store, config).disconnect()
-                    !store.isConnected(def.id)
-                } else {
-                    store.disconnect(def.id)
+                // Pass-5 M3: erase only the confirmed credential —
+                // a generation mismatch means a reconnect won and
+                // must survive untouched.
+                val connectionChanged = !generationStillCurrent(
+                    generation, store.generation(def.id),
+                )
+                val erased = when {
+                    connectionChanged -> false
+                    def.id == Connectors.GITHUB.id -> {
+                        GitHubOAuth(context, store, config).disconnect()
+                        !store.isConnected(def.id)
+                    }
+                    else -> store.disconnectIfGeneration(def.id, generation)
                 }
-                if (def.isGoogle && revoked) {
+                if (def.isGoogle && (revoked || erased)) {
                     // Pass-3 L5 + pass-4 M1: revoking one Google grant
                     // can kill the sibling grants too; stop claiming
                     // they are fine until each re-verifies (tools
                     // unadvertise meanwhile) — regardless of whether
                     // the local erase of THIS connector succeeded.
+                    // Pass-5 L2: also when revoke reported failure
+                    // but the erase proceeded — a 400 "already dead"
+                    // grant means the siblings died with it, yet
+                    // they stayed claimed-verified. Sibling marks
+                    // are generation-guarded (M3) so a fresh sibling
+                    // reconnect is not un-verified by this stale flow.
                     for (otherId in ConnectorDef.GOOGLE_IDS) {
                         if (otherId != def.id && store.status(otherId).connected) {
                             store.markUnverified(
                                 otherId,
                                 def.name + " বাতিল হয়েছে — এই সংযোগও প্রভাবিত হতে পারে, আবার যাচাই করুন",
+                                expectedGeneration = siblingGenerations[otherId],
                             )
                         }
                     }
@@ -795,6 +1031,8 @@ private fun confirmDisconnect(
                 toast(
                     context,
                     when {
+                        connectionChanged ->
+                            def.name + "-এর সংযোগ বদলে গেছে — কার্ড থেকে অবস্থা দেখুন"
                         !erased ->
                             def.name + " বিচ্ছিন্ন করা যায়নি — আবার চেষ্টা করুন"
                         def.isGoogle && revoked ->
@@ -808,7 +1046,8 @@ private fun confirmDisconnect(
                     },
                 )
               } finally {
-                trigger?.isEnabled = true
+                connectorUiInFlight.remove("disconnect:" + def.id)
+                rerender()
               }
             }
         }
@@ -816,7 +1055,7 @@ private fun confirmDisconnect(
         .create()
         .apply {
             setOnDismissListener {
-                if (!confirmed) trigger?.isEnabled = true
+                if (!confirmed) rerender()
             }
             show()
         }
@@ -833,6 +1072,13 @@ private fun showPatDialog(
     // or verified (pass-2 H3). GitHub is the only available PAT path.
     if (!def.available) {
         showUnavailableDialog(context, def)
+        return
+    }
+    if (!connectorDialogMayOpen(
+            connectorDialogLastOpenedAt, "pat:" + def.id,
+            System.currentTimeMillis(),
+        ) || "pat-save:" + def.id in connectorUiInFlight
+    ) {
         return
     }
     val input = EditText(context).apply {
@@ -879,6 +1125,12 @@ private fun showPatDialog(
                 Toast.makeText(context, "টোকেন খালি — কিছু পেস্ট করুন", Toast.LENGTH_SHORT).show()
                 return@setPositiveButton
             }
+            if (!tryAcquireConnectorUiAction(
+                    connectorUiInFlight, "pat-save:" + def.id,
+                )
+            ) {
+                return@setPositiveButton
+            }
             scope.launch {
                 try {
                     if (def.id == Connectors.GITHUB.id) {
@@ -888,7 +1140,7 @@ private fun showPatDialog(
                         toast(
                             context,
                             "GitHub যুক্ত হয়েছে ✓" +
-                                (status.accountLabel?.let { " ($it)" } ?: ""),
+                                (status.accountLabel?.let { " (" + oneLineGitHubText(it, 100) + ")" } ?: ""),
                         )
                     } else {
                         store.saveToken(def.id, token, verified = false)
@@ -898,11 +1150,13 @@ private fun showPatDialog(
                     throw e
                 } catch (e: Exception) {
                     toast(
-                context,
-                "যুক্ত করা যায়নি: " + oneLineGitHubText(
-                    e.message ?: "যুক্ত করা যায়নি", 300,
-                ),
-            )
+                        context,
+                        "যুক্ত করা যায়নি: " + oneLineGitHubText(
+                            e.message ?: "যুক্ত করা যায়নি", 300,
+                        ),
+                    )
+                } finally {
+                    connectorUiInFlight.remove("pat-save:" + def.id)
                 }
             }
         }
@@ -918,6 +1172,13 @@ private fun showClientIdDialog(
     scope: LifecycleCoroutineScope,
     rerender: () -> Unit,
 ) {
+    if (!connectorDialogMayOpen(
+            connectorDialogLastOpenedAt, "client-id:" + def.id,
+            System.currentTimeMillis(),
+        )
+    ) {
+        return
+    }
     val input = EditText(context).apply {
         hint = "OAuth Client ID"
         setText(config.clientId(def.id).orEmpty())
@@ -1041,14 +1302,18 @@ private fun showClientIdDialog(
             // them. Changing the id under a live connection strands it
             // in a preserved-forever config failure, so disconnect the
             // affected connector(s) first — with explicit confirmation.
-            val affected = when {
-                !changed -> emptyList()
-                def.isGoogle -> ConnectorDef.GOOGLE_IDS
-                    .mapNotNull { Connectors.byId(it) }
-                    .filter { store.status(it.id).connected }
-                store.status(def.id).connected -> listOf(def)
-                else -> emptyList()
-            }
+            // This snapshot is only for the confirmation message;
+            // pass-5 M4 recomputes it inside the coroutine below.
+            fun affectedNow(): List<ConnectorDef> =
+                clientIdChangeAffectedIds(
+                    isGoogle = def.isGoogle,
+                    defId = def.id,
+                    googleIds = ConnectorDef.GOOGLE_IDS,
+                    connectedIds = Connectors.ALL
+                        .filter { store.status(it.id).connected }
+                        .map { it.id }.toSet(),
+                ).mapNotNull { Connectors.byId(it) }
+            val affected = if (!changed) emptyList() else affectedNow()
             if (affected.isEmpty()) {
                 save(rawValue)
             } else {
@@ -1066,22 +1331,64 @@ private fun showClientIdDialog(
                             " বিচ্ছিন্ন হয়ে যাবে, তারপর আবার যুক্ত করতে হবে।",
                     )
                     .setPositiveButton("বিচ্ছিন্ন করে সংরক্ষণ করুন") { _, _ ->
-                        // Pass-4 M7 (ui-rest): persist the pending
-                        // disconnect BEFORE saving, so rotation /
-                        // process death mid-flow is replayed on the
-                        // next card render instead of stranding
-                        // tokens under the new Client ID.
-                        if (!writePendingDisconnect(
-                                context, def, rawValue, affected,
-                            )
-                        ) {
+                        // Pass-5 M1 (ui-rest): in-process flow-active
+                        // token. render() replays the marker on every
+                        // render and this flow itself renders
+                        // (markUnverified emissions, save()'s
+                        // rerender) — without the token replay raced
+                        // the live loop (double revoke/erase) and a
+                        // render between writePendingDisconnect and
+                        // save() concluded "save never landed" and
+                        // cleared the marker, stranding tokens on
+                        // process death exactly as pass-4 M7 feared.
+                        if (!pendingFlowActive.compareAndSet(false, true)) {
                             toast(
                                 context,
-                                "সংরক্ষণ শুরু করা যায়নি — আবার চেষ্টা করুন",
+                                "আগের Client ID বদল এখনো চলছে — শেষ হলে আবার চেষ্টা করুন",
                             )
                             return@setPositiveButton
                         }
-                        scope.launch {
+                        val flowJob = scope.launch {
+                            // Pass-5 M4: recompute the affected set
+                            // NOW, immediately before un-verify/save
+                            // — not the snapshot from when the first
+                            // dialog was tapped. A Google callback
+                            // completing while the confirmation sat
+                            // open is in this set, not stranded
+                            // verified under the old client. (A
+                            // callback saving after the save below
+                            // is refused by its launch generation.)
+                            if (normalizeClientId(def, rawValue) ==
+                                config.clientId(def.id)
+                            ) {
+                                save(rawValue)
+                                return@launch
+                            }
+                            var victims = affectedNow()
+                            var identities = victims.associate {
+                                it.id to store.status(it.id).connectedAtEpochMs
+                            }
+                            var generations = victims.associate {
+                                it.id to store.generation(it.id)
+                            }
+                            // Pass-4 M7 + pass-5 M2: persist the
+                            // pending disconnect (with each victim's
+                            // connectedAt identity) BEFORE saving, so
+                            // rotation / process death mid-flow is
+                            // replayed on the next card render
+                            // instead of stranding tokens under the
+                            // new Client ID — and replay can tell
+                            // these victims from a fresh reconnect.
+                            if (victims.isNotEmpty() && !writePendingDisconnect(
+                                    context, def, rawValue, victims, identities,
+                                )
+                            ) {
+                                toast(
+                                    context,
+                                    "সংরক্ষণ শুরু করা যায়নি — আবার চেষ্টা করুন",
+                                )
+                                return@launch
+                            }
                             // Pass-4 M1: un-verify every affected Google
                             // connector BEFORE saving the new id, so
                             // cancellation/process death anywhere below
@@ -1091,11 +1398,12 @@ private fun showClientIdDialog(
                             // claimed connected). Tools unadvertise
                             // immediately; re-verify/reconnect recovers
                             // if the save itself fails.
-                            for (victim in affected) {
+                            for (victim in victims) {
                                 if (victim.isGoogle) {
                                     store.markUnverified(
                                         victim.id,
                                         "Client ID বদলেছে — আবার যুক্ত করুন",
+                                        expectedGeneration = generations[victim.id],
                                     )
                                 }
                             }
@@ -1109,6 +1417,40 @@ private fun showClientIdDialog(
                                 clearPendingDisconnect(context)
                                 return@launch
                             }
+                            // Pass-5 M4 sweep: anything that connected
+                            // between the recompute and the save is
+                            // still bound to the old client. (A fresh
+                            // sign-in launched after the save cannot
+                            // have completed a browser round-trip in
+                            // this synchronous window, and a pre-save
+                            // callback saving now is generation-
+                            // refused.) Fold it into the marker and
+                            // the loop below.
+                            val swept = affectedNow()
+                                .filter { it.id !in identities }
+                            if (swept.isNotEmpty()) {
+                                victims = victims + swept
+                                identities = identities + swept.associate {
+                                    it.id to
+                                        store.status(it.id).connectedAtEpochMs
+                                }
+                                generations = generations + swept.associate {
+                                    it.id to store.generation(it.id)
+                                }
+                                writePendingDisconnect(
+                                    context, def, rawValue, victims, identities,
+                                )
+                                for (victim in swept) {
+                                    if (victim.isGoogle) {
+                                        store.markUnverified(
+                                            victim.id,
+                                            "Client ID বদলেছে — আবার যুক্ত করুন",
+                                            expectedGeneration =
+                                                generations[victim.id],
+                                        )
+                                    }
+                                }
+                            }
                             var revokeFailed = false
                             var eraseFailed = false
                             var googleGrantRevoked = false
@@ -1116,10 +1458,36 @@ private fun showClientIdDialog(
                             // strand the loop halfway; the marker
                             // is the process-death backstop.
                             withContext(NonCancellable) {
-                            for (victim in affected) {
+                            for (victim in victims) {
+                                // Pass-5 M2: act only on the exact
+                                // credential recorded above. A fresh
+                                // reconnect (different connectedAt)
+                                // is skipped silently; a legacy
+                                // credential with no recorded
+                                // connectedAt is left for a manual
+                                // disconnect rather than guessed at.
+                                val expectedAt = identities[victim.id]
+                                val current = store.status(victim.id)
+                                if (!pendingVictimIdentityMatches(
+                                        expectedAt,
+                                        current.connectedAtEpochMs,
+                                        current.connected,
+                                    )
+                                ) {
+                                    if (current.connected &&
+                                        (expectedAt == null || expectedAt <= 0L)
+                                    ) {
+                                        eraseFailed = true
+                                    }
+                                    continue
+                                }
                                 if (victim.isGoogle) {
                                     val revoked = try {
-                                        GoogleOAuth(context, store).revoke(victim)
+                                        GoogleOAuth(context, store).revoke(
+                                            victim,
+                                            expectedConnectedAtEpochMs =
+                                                expectedAt,
+                                        )
                                     } catch (e: CancellationException) {
                                         throw e
                                     } catch (e: Exception) {
@@ -1127,34 +1495,56 @@ private fun showClientIdDialog(
                                     }
                                     if (revoked) {
                                         googleGrantRevoked = true
+                                        // Pass-5 L2: an earlier victim's
+                                        // failure is not a manual-revoke
+                                        // alarm once any sibling revoke
+                                        // succeeded — the shared grant
+                                        // is already dead.
+                                        revokeFailed = false
                                     } else if (!googleGrantRevoked) {
-                                        // A later sibling reporting
-                                        // failure after an earlier revoke
-                                        // succeeded is usually already
-                                        // revoked by that first call —
-                                        // not a false-alarm manual-revoke
-                                        // warning.
                                         revokeFailed = true
                                     }
                                 }
+                                // Conditional erase (M2): re-checked
+                                // atomically in the store, so a
+                                // reconnect during the revoke above
+                                // survives. This also covers the
+                                // GitHub victim — setClientId already
+                                // bumped its OAuth generation.
                                 val victimErased =
-                                    if (victim.id == Connectors.GITHUB.id) {
-                                        GitHubOAuth(context, store, config)
-                                            .disconnect()
-                                        !store.isConnected(victim.id)
-                                    } else {
-                                        store.disconnect(victim.id)
-                                    }
-                                if (!victimErased) eraseFailed = true
+                                    store.disconnectIfConnectedAt(
+                                        victim.id, expectedAt!!,
+                                    )
+                                if (!victimErased &&
+                                    pendingVictimIdentityMatches(
+                                        expectedAt,
+                                        store.status(victim.id)
+                                            .connectedAtEpochMs,
+                                        store.status(victim.id).connected,
+                                    )
+                                ) {
+                                    eraseFailed = true
+                                }
                             }
                             }
-                            clearPendingDisconnect(context)
+                            // Pass-5 M1: clear the marker only on
+                            // confirmed erase. On failure it stays
+                            // for replay retry (backoff below), so
+                            // a stranded victim is not forgotten.
+                            if (eraseFailed) {
+                                pendingReplayRetryAfterMs.set(
+                                    System.currentTimeMillis() +
+                                        PENDING_REPLAY_RETRY_MS,
+                                )
+                            } else {
+                                clearPendingDisconnect(context)
+                            }
                             rerender()
                             toast(
                                 context,
                                 when {
                                     eraseFailed ->
-                                        "কিছু সংযোগ বিচ্ছিন্ন করা যায়নি — কার্ড থেকে আবার চেষ্টা করুন"
+                                        "কিছু সংযোগ বিচ্ছিন্ন করা যায়নি — নিজে থেকে আবার চেষ্টা হবে, কার্ড থেকেও করা যাবে"
                                     revokeFailed ->
                                         "সংযোগ বিচ্ছিন্ন হয়েছে, কিন্তু Google থেকে অনুমতি " +
                                             "তোলা যায়নি — Google অ্যাকাউন্টের Third-party " +
@@ -1162,6 +1552,11 @@ private fun showClientIdDialog(
                                     else -> "পুরনো সংযোগ বিচ্ছিন্ন হয়েছে — নতুন Client ID দিয়ে আবার যুক্ত করুন"
                                 },
                             )
+                        }
+                        // Runs even if the job is cancelled before
+                        // its body starts, so the token never sticks.
+                        flowJob.invokeOnCompletion {
+                            pendingFlowActive.set(false)
                         }
                     }
                     .setNegativeButton("বাতিল", null)
@@ -1177,32 +1572,87 @@ private fun showClientIdDialog(
 // connections bound to the old id. If the process dies between the
 // two, tokens would sit stranded under an id that did not issue
 // them. The marker (edited connector id + new client id + victim
-// ids; a client id is not a secret) is committed before saving and
-// cleared after the loop; the next card render replays it. Replay
-// only disconnects when the stored client id matches the marker —
-// death before save() leaves connections untouched.
+// ids + each victim's connectedAt identity; a client id is not a
+// secret) is committed before saving and cleared after the loop;
+// the next card render replays it. Replay only disconnects when
+// the stored client id matches the marker — death before save()
+// leaves connections untouched — and, pass-5 M2, only the exact
+// credential the marker recorded: a fresh reconnect under the new
+// id (different connectedAt) is never revoked or erased by a
+// stale replay, and the clear is commit()ed so process death
+// cannot resurrect the marker against a later reconnect.
 
 private const val PENDING_PREFS = "connector_pending_disconnect"
 private val pendingReplayInFlight =
     java.util.concurrent.atomic.AtomicBoolean(false)
+// Pass-5 M1 (ui-rest): true while the live Client-ID flow that
+// wrote the marker is running in this process; replay must not
+// race it. Process death resets it, which is exactly when replay
+// is wanted.
+private val pendingFlowActive =
+    java.util.concurrent.atomic.AtomicBoolean(false)
+// Erase-failure retry backoff so a retained marker does not
+// replay in a render loop.
+private val pendingReplayRetryAfterMs =
+    java.util.concurrent.atomic.AtomicLong(0L)
+private const val PENDING_REPLAY_RETRY_MS = 60_000L
+
+internal enum class PendingReplayDecision {
+    SKIP_FLOW_ACTIVE, SKIP_BACKOFF, CLEAR_SAVE_NOT_LANDED, REPLAY,
+}
+
+/**
+ * Replay gate (pass-5 M1). Pure; unit-tested. A live flow in this
+ * process always wins; a retained marker retries only after its
+ * backoff; "save never landed" may clear only when no live flow
+ * could still land it.
+ */
+internal fun pendingReplayDecision(
+    flowActive: Boolean,
+    nowMs: Long,
+    retryAfterMs: Long,
+    clientIdMatchesMarker: Boolean,
+): PendingReplayDecision = when {
+    flowActive -> PendingReplayDecision.SKIP_FLOW_ACTIVE
+    nowMs < retryAfterMs -> PendingReplayDecision.SKIP_BACKOFF
+    !clientIdMatchesMarker ->
+        PendingReplayDecision.CLEAR_SAVE_NOT_LANDED
+    else -> PendingReplayDecision.REPLAY
+}
 
 private fun writePendingDisconnect(
     context: Context,
     def: ConnectorDef,
     rawNewClientId: String?,
     affected: List<ConnectorDef>,
-): Boolean = context.applicationContext
+    identities: Map<String, Long>,
+): Boolean {
+    // Pass-5 M3: never persist a rejected-shape GitHub client id
+    // (pasted PAT/secret) in the plain-prefs marker.
+    if (def.id == Connectors.GITHUB.id &&
+        !rawNewClientId.isNullOrBlank() &&
+        clientIdValidationErrorBn(def, rawNewClientId) != null
+    ) {
+        return false
+    }
+    return context.applicationContext
     .getSharedPreferences(PENDING_PREFS, Context.MODE_PRIVATE)
     .edit()
     .putString("def_id", def.id)
     .putString("new_client_id", normalizeClientId(def, rawNewClientId) ?: "")
     .putStringSet("victim_ids", affected.map { it.id }.toSet())
+    // Pass-5 M2: victim credential identity (connectedAt per id).
+    .putString("victim_identities", encodePendingVictimIdentities(identities))
     .commit()
+}
 
 private fun clearPendingDisconnect(context: Context) {
+    // Pass-5 M2: commit(), not apply() — process death right after
+    // a completed loop must not resurrect the marker and replay it
+    // against a later reconnect.
     context.applicationContext
         .getSharedPreferences(PENDING_PREFS, Context.MODE_PRIVATE)
-        .edit().clear().apply()
+        .edit().clear().commit()
 }
 
 private fun maybeReplayPendingDisconnect(
@@ -1221,49 +1671,113 @@ private fun maybeReplayPendingDisconnect(
         clearPendingDisconnect(context)
         return
     }
-    if (!pendingReplayInFlight.compareAndSet(false, true)) return
     val expectedNewId = prefs.getString("new_client_id", "")
         ?.takeIf { it.isNotEmpty() }
-    scope.launch {
+    // Pass-5 M3: a marker written by an older build may hold a
+    // pasted PAT/secret as the "client id" — purge it, never use it.
+    if (defId == Connectors.GITHUB.id && expectedNewId != null &&
+        !isValidGitHubClientId(expectedNewId)
+    ) {
+        clearPendingDisconnect(context)
+        return
+    }
+    // Pass-5 M1: never race the live flow, never spin on a
+    // retained marker, and only conclude "save never landed"
+    // when no live flow could still land it.
+    when (
+        pendingReplayDecision(
+            flowActive = pendingFlowActive.get(),
+            nowMs = System.currentTimeMillis(),
+            retryAfterMs = pendingReplayRetryAfterMs.get(),
+            clientIdMatchesMarker =
+                config.clientId(defId) == expectedNewId,
+        )
+    ) {
+        PendingReplayDecision.SKIP_FLOW_ACTIVE,
+        PendingReplayDecision.SKIP_BACKOFF -> return
+        PendingReplayDecision.CLEAR_SAVE_NOT_LANDED -> {
+            clearPendingDisconnect(context)
+            return
+        }
+        PendingReplayDecision.REPLAY -> Unit
+    }
+    if (!pendingReplayInFlight.compareAndSet(false, true)) return
+    // Pass-5 M2: recorded victim identities. A marker from an
+    // older build has none — its victims then never match and are
+    // left untouched (fail-safe; the card still offers manual
+    // disconnect) rather than risking a fresh reconnect.
+    val identities = decodePendingVictimIdentities(
+        prefs.getString("victim_identities", null),
+    )
+    val replayJob = scope.launch {
         try {
-            if (config.clientId(defId) != expectedNewId) {
-                // Save never landed: connections are still bound to
-                // the stored id, nothing to disconnect.
-                clearPendingDisconnect(context)
-                return@launch
-            }
             var acted = false
             var eraseFailed = false
             withContext(NonCancellable) {
                 for (victimId in victimIds) {
                     val victim = Connectors.byId(victimId) ?: continue
-                    if (!store.status(victim.id).connected) continue
+                    // Pass-5 M2: only the exact credential the
+                    // marker recorded. Cards stay usable during
+                    // this async replay, so a disconnect+reconnect
+                    // under the new client id — in this process or
+                    // a previous one — must survive untouched, with
+                    // no toast blaming the old client-ID change.
+                    val expectedAt = identities[victim.id]
+                    val current = store.status(victim.id)
+                    if (!pendingVictimIdentityMatches(
+                            expectedAt,
+                            current.connectedAtEpochMs,
+                            current.connected,
+                        )
+                    ) {
+                        continue
+                    }
                     acted = true
                     if (victim.isGoogle) {
                         try {
-                            GoogleOAuth(context, store).revoke(victim)
+                            GoogleOAuth(context, store).revoke(
+                                victim,
+                                expectedConnectedAtEpochMs = expectedAt,
+                            )
                         } catch (e: CancellationException) {
                             throw e
                         } catch (_: Exception) {
                             // Best effort; local erase still runs.
                         }
                     }
-                    val erased = if (victim.id == Connectors.GITHUB.id) {
-                        GitHubOAuth(context, store, config).disconnect()
-                        !store.isConnected(victim.id)
-                    } else {
-                        store.disconnect(victim.id)
+                    // Conditional erase, re-checked atomically in
+                    // the store immediately before erasing (M2) —
+                    // a reconnect during the revoke above wins.
+                    val erased = store.disconnectIfConnectedAt(
+                        victim.id, expectedAt!!,
+                    )
+                    if (!erased &&
+                        pendingVictimIdentityMatches(
+                            expectedAt,
+                            store.status(victim.id).connectedAtEpochMs,
+                            store.status(victim.id).connected,
+                        )
+                    ) {
+                        eraseFailed = true
                     }
-                    if (!erased) eraseFailed = true
                 }
             }
-            clearPendingDisconnect(context)
+            // Pass-5 M1: clear only on confirmed erase; a failed
+            // erase retains the marker for a backed-off retry
+            // instead of forgetting the stranded victim.
+            if (eraseFailed) {
+                pendingReplayRetryAfterMs.set(
+                    System.currentTimeMillis() + PENDING_REPLAY_RETRY_MS,
+                )
+            } else {
+                clearPendingDisconnect(context)
+            }
             if (acted) {
                 toast(
                     context,
                     if (eraseFailed) {
                         "আগের Client ID বদলের কিছু সংযোগ বিচ্ছিন্ন করা " +
-                            "যায়নি — কার্ড থেকে আবার চেষ্টা করুন"
+                            "যায়নি — নিজে থেকে আবার চেষ্টা হবে"
                     } else {
                         "আগের Client ID বদলের পুরনো সংযোগ বিচ্ছিন্ন " +
                             "হয়েছে — নতুন Client ID দিয়ে আবার যুক্ত করুন"
@@ -1275,6 +1789,9 @@ private fun maybeReplayPendingDisconnect(
             pendingReplayInFlight.set(false)
         }
     }
+    // If the job is cancelled before its body starts, the finally
+    // above never runs; completion always releases the slot.
+    replayJob.invokeOnCompletion { pendingReplayInFlight.set(false) }
 }
 
 /**
@@ -1396,8 +1913,16 @@ object ConnectorOAuth {
         val verifier = randomUrlSafe(48)
         // Pin redirect + client id in the handshake: the code exchange
         // must repeat both exactly, even if config is edited mid-flow.
+        // Pass-5 M4: pin the connect generation too — a disconnect /
+        // reconnect / client-ID change while the browser is open
+        // bumps it, and the callback then refuses to save a grant
+        // issued under the old state.
         // If the handshake did not hit disk, do not launch (pass-2 L4).
-        if (!store.saveOAuthHandshake(def.id, state, verifier, redirectUri, clientId)) {
+        if (!store.saveOAuthHandshake(
+                def.id, state, verifier, redirectUri, clientId,
+                connectGeneration = store.generation(def.id),
+            )
+        ) {
             Toast.makeText(
                 context,
                 "সাইন-ইন শুরু করা যায়নি — আবার চেষ্টা করুন",
@@ -1480,11 +2005,21 @@ object ConnectorOAuth {
             }
             val handshake = store.consumeOAuthHandshake(def.id, expectedState = pending.state)
                 ?: throw IllegalStateException("চলমান সাইন-ইন পাওয়া যায়নি — আবার চেষ্টা করুন")
-            // Pass-4 M3: capture the connect generation before the
-            // network exchange. A disconnect/reconnect/client-ID
-            // change during the exchange bumps it, and the guarded
-            // saveToken below then refuses to resurrect/clobber.
-            val generation = store.generation(def.id)
+            // Pass-5 M4: the generation pinned at LAUNCH, not one
+            // captured here — a disconnect/reconnect/client-ID
+            // change between launch and callback bumps it, and this
+            // callback (grant issued under the old client/state)
+            // must refuse before exchanging, not save + verify.
+            // The same value guards saveToken below against changes
+            // during the exchange (pass-4 M3). Null = handshake from
+            // an older build; fall back to capturing now.
+            val generation = handshake.connectGeneration
+                ?: store.generation(def.id)
+            if (!generationStillCurrent(generation, store.generation(def.id))) {
+                throw IllegalStateException(
+                    "সংযোগ বদলে গেছে — কার্ড থেকে আবার যুক্ত করুন",
+                )
+            }
             val verifier = handshake.codeVerifier
             uri.getQueryParameter("error")?.let { providerError ->
                 throw IllegalStateException(
@@ -1517,17 +2052,23 @@ object ConnectorOAuth {
                 .add("code_verifier", verifier)
                 .build()
             val request = Request.Builder().url(tokenEndpoint).post(form).build()
-            // Pass-4 M3/L5: coroutine cancellation cancels the
-            // exchange socket too (blocking execute() alone ignored
-            // it and the save below still ran).
+            // Pass-4 M3/L5 + pass-5 M1: coroutine cancellation
+            // cancels the exchange socket too, via the shared
+            // withCallCancellation watcher; the old default
+            // invokeOnCompletion never fired on cancellation.
             val exchangeCall = http.newCall(request)
-            val cancelHandle = currentCoroutineContext()[Job]
-                ?.invokeOnCompletion { cause ->
-                    if (cause is CancellationException) exchangeCall.cancel()
-                }
+            // Pass-5 L1: captured before saveToken overwrites them;
+            // the previous refresh token is restored after verify
+            // only if the account label proves it is the same
+            // account (see shouldRestorePreviousRefreshToken).
+            var previousAccountLabel: String? = null
+            var previousRefreshToken: String? = null
+            var issuedRefreshToken: String? = null
             try {
+            withCallCancellation(cancelCall = { exchangeCall.cancel() }) {
             exchangeCall.execute().use { response ->
-                val text = response.body?.string().orEmpty()
+                val text = response.body?.byteStream()
+                    ?.let { readBodyCapped(it) }.orEmpty()
                 val json = runCatching { MiniJson.parse(text).asObjectOrNull() }.getOrNull()
                 if (!response.isSuccessful) {
                     throw IllegalStateException(
@@ -1551,6 +2092,11 @@ object ConnectorOAuth {
                     )
                 }
                 ensureActive()
+                if (def.isGoogle) {
+                    previousAccountLabel = store.status(def.id).accountLabel
+                    previousRefreshToken = store.refreshTokenFor(def.id)
+                }
+                issuedRefreshToken = json.str("refresh_token")
                 val saved = store.saveToken(
                     connectorId = def.id,
                     token = accessToken,
@@ -1561,11 +2107,15 @@ object ConnectorOAuth {
                         System.currentTimeMillis(),
                     ),
                     // Google normally issues a refresh token here
-                    // (access_type=offline + prompt=consent). If it omits
-                    // one on a reconnect, keep the previously stored one
-                    // rather than erasing it and dying at first expiry.
-                    refreshToken = json.str("refresh_token")
-                        ?: if (def.isGoogle) store.refreshTokenFor(def.id) else null,
+                    // (access_type=offline + prompt=consent). Pass-5
+                    // L1: if it omits one on a reconnect, do NOT
+                    // blindly keep the previous one — the user may
+                    // have picked a different account in the browser,
+                    // and pairing its access token with the old
+                    // account's refresh token would silently read
+                    // the old account. It is restored below only
+                    // after verify proves the same account label.
+                    refreshToken = issuedRefreshToken,
                     grantedScopes = grantedScope
                         ?.split(' ')?.filter { it.isNotBlank() } ?: emptyList(),
                     expectedGeneration = generation,
@@ -1576,11 +2126,10 @@ object ConnectorOAuth {
                     )
                 }
             }
+            }
             } catch (e: java.io.IOException) {
                 ensureActive()
                 throw e
-            } finally {
-                cancelHandle?.dispose()
             }
             if (def.isGoogle) {
                 // H1: verified means Google actually answered a real
@@ -1594,6 +2143,27 @@ object ConnectorOAuth {
                 val savedGeneration = store.generation(def.id)
                 try {
                     val label = GoogleApiClient(context).verify(def)
+                    // Pass-5 L1: restore the previous refresh token
+                    // only now that verify proves the same account.
+                    // Failure to persist it is a verify failure —
+                    // the connection would die at first expiry while
+                    // claiming verified.
+                    if (shouldRestorePreviousRefreshToken(
+                            issuedRefreshToken,
+                            previousAccountLabel,
+                            label,
+                        ) && previousRefreshToken != null &&
+                        !store.restoreRefreshToken(
+                            def.id, previousRefreshToken!!, savedGeneration,
+                        )
+                    ) {
+                        val reason = "refresh token সংরক্ষণ করা যায়নি — আবার যুক্ত করুন"
+                        store.markUnverified(def.id, reason, savedGeneration)
+                        throw IllegalStateException(
+                            def.name + " সংযুক্ত হয়েছে, কিন্তু যাচাই হয়নি — " + reason +
+                                "। কানেক্টর কার্ড থেকে ‘আবার যাচাই করুন’ চাপুন।",
+                        )
+                    }
                     if (!store.markVerified(def.id, label, savedGeneration)) {
                         val reason = "যাচাইয়ের ফল সংরক্ষণ করা যায়নি"
                         store.markUnverified(def.id, reason, savedGeneration)

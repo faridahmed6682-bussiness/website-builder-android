@@ -43,6 +43,13 @@ data class ConnectorStatus(
      * never attempted. Tools are not advertised while unverified.
      */
     val verifyErrorBn: String? = null,
+    /**
+     * Pass-5 M1 (GitHub): true only when the workflow scope was
+     * granted through the explicit workflow opt-in flow (or a
+     * workflow-scoped PAT paste). A legacy workflow grant without
+     * this flag warns as excess scope on the card.
+     */
+    val gitHubWorkflowOptIn: Boolean = false,
 ) {
     val expired: Boolean
         get() = connected && expiresAtEpochMs in 1 until System.currentTimeMillis()
@@ -62,6 +69,17 @@ data class OAuthHandshake(
     val codeVerifier: String,
     val redirectUri: String?,
     val clientId: String? = null,
+    /**
+     * Connect generation at launch (pass-5 M4). A disconnect /
+     * reconnect / client-ID change while the browser is open bumps
+     * the generation, and the callback must then refuse to save —
+     * capturing the generation only at callback time (pass-4) made
+     * everything between launch and callback invisible to the guard.
+     * Generations are persisted (see [ConnectorStore.bumpGeneration])
+     * so this survives the process death the handshake itself is
+     * designed to survive. Null = handshake saved by an older build.
+     */
+    val connectGeneration: Long? = null,
 )
 
 class ConnectorStore(context: Context) {
@@ -77,6 +95,7 @@ class ConnectorStore(context: Context) {
     val statuses: StateFlow<Map<String, ConnectorStatus>> = sharedStatuses.asStateFlow()
 
     init {
+        noteContext(appContext)
         refresh()
     }
 
@@ -98,6 +117,8 @@ class ConnectorStore(context: Context) {
         refreshToken: String? = null,
         grantedScopes: List<String> = emptyList(),
         expectedGeneration: Long? = null,
+        // Pass-5 M1 (GitHub): explicit workflow opt-in flag.
+        workflowOptIn: Boolean = false,
     ): Boolean = synchronized(credentialLock) {
         // Pass-4 M3: a callback that captured the generation before
         // its network exchange must not resurrect a connection the
@@ -115,11 +136,29 @@ class ConnectorStore(context: Context) {
         bumpGeneration(connectorId)
         val editor = prefs.edit()
             .putString(key(connectorId, SUFFIX_TOKEN), token.trim())
-            .putString(key(connectorId, SUFFIX_LABEL), accountLabel)
+            // Pass-5 L2: a GitHub label is only stored with a
+            // valid login shape; scopes are shape-sanitised so a
+            // newline-bearing element cannot forge card lines.
+            .putString(
+                key(connectorId, SUFFIX_LABEL),
+                if (connectorId == Connectors.GITHUB.id) {
+                    accountLabel?.takeIf { isValidGitHubLogin(it) }
+                } else {
+                    accountLabel
+                },
+            )
             .putLong(key(connectorId, SUFFIX_CONNECTED_AT), System.currentTimeMillis())
             .putBoolean(key(connectorId, SUFFIX_VERIFIED), verified)
             .putLong(key(connectorId, SUFFIX_EXPIRES_AT), expiresAtEpochMs)
-            .putString(key(connectorId, SUFFIX_GRANTED_SCOPES), grantedScopes.joinToString(" "))
+            .putString(
+                key(connectorId, SUFFIX_GRANTED_SCOPES),
+                sanitizeStoredScopes(connectorId, grantedScopes)
+                    .joinToString(" "),
+            )
+            .putBoolean(
+                key(connectorId, SUFFIX_WORKFLOW_OPT_IN),
+                workflowOptIn && connectorId == Connectors.GITHUB.id,
+            )
             .remove(key(connectorId, SUFFIX_VERIFY_ERROR))
             .apply {
                 if (!refreshToken.isNullOrBlank()) {
@@ -133,7 +172,15 @@ class ConnectorStore(context: Context) {
             }
         // commit(), not apply(): the process may be killed right after an
         // OAuth redirect returns, and an async write could lose the token.
-        check(editor.commit()) { "Could not save token to encrypted storage" }
+        // Pass-5 L3: on commit failure Android has already updated
+        // in-memory prefs — refresh status before throwing so the
+        // status flow never diverges from what tokenFor() returns.
+        if (!editor.commit()) {
+            refresh()
+            throw IllegalStateException(
+                "Could not save token to encrypted storage",
+            )
+        }
         refresh()
         true
     }
@@ -164,16 +211,30 @@ class ConnectorStore(context: Context) {
             .putBoolean(key(connectorId, SUFFIX_VERIFIED), true)
             .remove(key(connectorId, SUFFIX_VERIFY_ERROR))
         if (accountLabel != null) {
-            editor.putString(key(connectorId, SUFFIX_LABEL), accountLabel)
+            editor.putString(
+                key(connectorId, SUFFIX_LABEL),
+                if (connectorId == Connectors.GITHUB.id) {
+                    accountLabel.takeIf { isValidGitHubLogin(it) }
+                } else {
+                    accountLabel
+                },
+            )
         }
         if (grantedScopes != null) {
             editor.putString(
                 key(connectorId, SUFFIX_GRANTED_SCOPES),
-                grantedScopes.joinToString(" "),
+                sanitizeStoredScopes(connectorId, grantedScopes)
+                    .joinToString(" "),
             )
         }
         val ok = editor.commit()
-        if (ok) refresh()
+        // Pass-5 L3: refresh even on commit failure (in-memory
+        // prefs already moved); a GitHub verify-state change bumps
+        // the generation so pinned tool work refuses (pass-5 M2).
+        refresh()
+        if (ok && connectorId == Connectors.GITHUB.id) {
+            bumpGeneration(connectorId)
+        }
         ok
     }
 
@@ -200,7 +261,10 @@ class ConnectorStore(context: Context) {
             .putBoolean(key(connectorId, SUFFIX_VERIFIED), false)
             .putString(key(connectorId, SUFFIX_VERIFY_ERROR), reasonBn)
             .commit()
-        if (ok) refresh()
+        refresh()
+        if (ok && connectorId == Connectors.GITHUB.id) {
+            bumpGeneration(connectorId)
+        }
         ok
     }
 
@@ -257,11 +321,25 @@ class ConnectorStore(context: Context) {
         if (!grantedScopes.isNullOrEmpty()) {
             editor.putString(
                 key(connectorId, SUFFIX_GRANTED_SCOPES),
-                grantedScopes.joinToString(" "),
+                sanitizeStoredScopes(connectorId, grantedScopes)
+                    .joinToString(" "),
             )
         }
-        check(editor.commit()) { "Could not save refreshed token to encrypted storage" }
+        if (!editor.commit()) {
+            refresh()
+            throw IllegalStateException(
+                "Could not save refreshed token to encrypted storage",
+            )
+        }
         refresh()
+        // Pass-5 L3/M2: a GitHub refresh write bumps the
+        // generation, so work pinned to the pre-refresh credential
+        // refuses instead of writing under a changed token. (Google
+        // keeps its generation: its refresh path guards a
+        // subsequent markUnverified with the captured value.)
+        if (connectorId == Connectors.GITHUB.id) {
+            bumpGeneration(connectorId)
+        }
         true
     }
 
@@ -291,6 +369,82 @@ class ConnectorStore(context: Context) {
         }
     }
 
+    /**
+     * Disconnect only if the stored credential is still the one
+     * connected at [expectedConnectedAtEpochMs] (pass-5 M2).
+     * connectedAt survives process death (unlike a generation
+     * captured before death in older builds), so the
+     * pending-disconnect replay can tell the old-client credential
+     * it must erase from a fresh reconnect it must not touch.
+     * Check + erase are atomic under credentialLock. Returns false
+     * (nothing erased) on an identity mismatch.
+     */
+    fun disconnectIfConnectedAt(
+        connectorId: String,
+        expectedConnectedAtEpochMs: Long,
+    ): Boolean = synchronized(credentialLock) {
+        if (!pendingVictimIdentityMatches(
+                expectedConnectedAtEpochMs,
+                prefs.getLong(key(connectorId, SUFFIX_CONNECTED_AT), 0L),
+                tokenFor(connectorId) != null,
+            )
+        ) {
+            false
+        } else {
+            disconnectLocked(connectorId)
+        }
+    }
+
+    /**
+     * The token to revoke (refresh, else access) ONLY if the stored
+     * credential is still the one connected at
+     * [expectedConnectedAtEpochMs] (pass-5 M2): capturing it under
+     * credentialLock means a reconnect racing the revoke can never
+     * have its fresh token read out and revoked at the provider.
+     * Null on identity mismatch or no token. Same handling rules
+     * as [tokenFor].
+     */
+    fun revokeTokenIfConnectedAt(
+        connectorId: String,
+        expectedConnectedAtEpochMs: Long,
+    ): String? = synchronized(credentialLock) {
+        if (!pendingVictimIdentityMatches(
+                expectedConnectedAtEpochMs,
+                prefs.getLong(key(connectorId, SUFFIX_CONNECTED_AT), 0L),
+                tokenFor(connectorId) != null,
+            )
+        ) {
+            null
+        } else {
+            refreshTokenFor(connectorId) ?: tokenFor(connectorId)
+        }
+    }
+
+    /**
+     * Put back a previous refresh token after a reconnect whose
+     * token response omitted one (pass-5 L1) — only when the
+     * caller has verified the new credential belongs to the same
+     * account label as the old one, and only onto the credential
+     * [expectedGeneration] captured. Returns the commit result.
+     */
+    fun restoreRefreshToken(
+        connectorId: String,
+        refreshToken: String,
+        expectedGeneration: Long,
+    ): Boolean = synchronized(credentialLock) {
+        if (refreshToken.isBlank() ||
+            generation(connectorId) != expectedGeneration ||
+            tokenFor(connectorId) == null
+        ) {
+            return@synchronized false
+        }
+        val ok = prefs.edit()
+            .putString(key(connectorId, SUFFIX_REFRESH), refreshToken)
+            .commit()
+        if (ok) refresh()
+        ok
+    }
+
     private fun disconnectLocked(connectorId: String): Boolean {
         // Bump FIRST (pass-4 M3): in-flight refresh/callback work for
         // this credential is stale even if the erase commit fails.
@@ -306,7 +460,9 @@ class ConnectorStore(context: Context) {
 
     /** Current connect generation for [connectorId] (pass-4 M3). */
     fun generation(connectorId: String): Long =
-        generations.computeIfAbsent(connectorId) { AtomicLong(0L) }.get()
+        generations.computeIfAbsent(connectorId) {
+            AtomicLong(persistedGeneration(connectorId))
+        }.get()
 
     /**
      * The stored token, for API clients ONLY. Never render, log, copy to the
@@ -333,8 +489,10 @@ class ConnectorStore(context: Context) {
         codeVerifier: String,
         redirectUri: String? = null,
         clientId: String? = null,
+        connectGeneration: Long? = null,
     ): Boolean = synchronized(handshakeLock) { saveOAuthHandshakeLocked(
         connectorId, state, codeVerifier, redirectUri, clientId,
+        connectGeneration,
     ) }
 
     private fun saveOAuthHandshakeLocked(
@@ -343,6 +501,7 @@ class ConnectorStore(context: Context) {
         codeVerifier: String,
         redirectUri: String? = null,
         clientId: String? = null,
+        connectGeneration: Long? = null,
     ): Boolean {
         // commit(): the user now leaves for the browser and Android may kill
         // this process; the verifier must already be on disk when the
@@ -360,6 +519,12 @@ class ConnectorStore(context: Context) {
             editor.remove(key(connectorId, SUFFIX_OAUTH_CLIENT_ID))
         } else {
             editor.putString(key(connectorId, SUFFIX_OAUTH_CLIENT_ID), clientId)
+        }
+        // Pass-5 M4: pin the launch generation alongside state/PKCE.
+        if (connectGeneration == null) {
+            editor.remove(key(connectorId, SUFFIX_OAUTH_GENERATION))
+        } else {
+            editor.putLong(key(connectorId, SUFFIX_OAUTH_GENERATION), connectGeneration)
         }
         return editor.commit()
     }
@@ -392,6 +557,16 @@ class ConnectorStore(context: Context) {
                 codeVerifier = verifier,
                 redirectUri = redirectUri?.takeIf { it.isNotBlank() },
                 clientId = clientId?.takeIf { it.isNotBlank() },
+                // contains(), not a 0 default: generation 0 is a
+                // real launch generation (never bumped yet), and
+                // only a pre-pass-5 handshake lacks the key.
+                connectGeneration = if (
+                    prefs.contains(key(connectorId, SUFFIX_OAUTH_GENERATION))
+                ) {
+                    prefs.getLong(key(connectorId, SUFFIX_OAUTH_GENERATION), 0L)
+                } else {
+                    null
+                },
             )
         }
     }
@@ -431,24 +606,49 @@ class ConnectorStore(context: Context) {
             editor.commit()
         }
 
-    private fun refresh() {
+    private fun refresh() = synchronized(credentialLock) {
+        // Pass-5 L3: refresh under credentialLock (re-entrant for
+        // callers already holding it) — an init-time refresh racing
+        // a save/disconnect could otherwise publish a stale/mixed
+        // snapshot (ghost connected+verified after disconnect).
         sharedStatuses.value = Connectors.ALL.associate { def ->
             val connected = prefs.getString(key(def.id, SUFFIX_TOKEN), null)?.isNotBlank() == true
             def.id to ConnectorStatus(
                 connectorId = def.id,
                 connected = connected,
-                accountLabel = if (connected) prefs.getString(key(def.id, SUFFIX_LABEL), null) else null,
+                accountLabel = if (connected) {
+                    prefs.getString(key(def.id, SUFFIX_LABEL), null)
+                        ?.let { label ->
+                            if (def.id == Connectors.GITHUB.id) {
+                                label.takeIf { isValidGitHubLogin(it) }
+                            } else {
+                                label
+                            }
+                        }
+                } else {
+                    null
+                },
                 connectedAtEpochMs = if (connected) prefs.getLong(key(def.id, SUFFIX_CONNECTED_AT), 0L) else 0L,
                 verified = connected && prefs.getBoolean(key(def.id, SUFFIX_VERIFIED), false),
                 expiresAtEpochMs = if (connected) prefs.getLong(key(def.id, SUFFIX_EXPIRES_AT), 0L) else 0L,
                 hasRefreshToken = connected &&
                     prefs.getString(key(def.id, SUFFIX_REFRESH), null)?.isNotBlank() == true,
                 grantedScopes = if (connected) {
-                    prefs.getString(key(def.id, SUFFIX_GRANTED_SCOPES), null)
-                        ?.split(' ')?.filter { it.isNotBlank() } ?: emptyList()
+                    sanitizeStoredScopes(
+                        def.id,
+                        prefs.getString(
+                            key(def.id, SUFFIX_GRANTED_SCOPES), null,
+                        )?.split(' ')?.filter { it.isNotBlank() }
+                            ?: emptyList(),
+                    )
                 } else {
                     emptyList()
                 },
+                gitHubWorkflowOptIn = connected &&
+                    def.id == Connectors.GITHUB.id &&
+                    prefs.getBoolean(
+                        key(def.id, SUFFIX_WORKFLOW_OPT_IN), false,
+                    ),
                 verifyErrorBn = if (connected) {
                     prefs.getString(key(def.id, SUFFIX_VERIFY_ERROR), null)
                         ?.takeIf { it.isNotBlank() }
@@ -457,6 +657,26 @@ class ConnectorStore(context: Context) {
                 },
             )
         }
+    }
+
+    /**
+     * Pass-5 L2: scopes as stored/rendered. GitHub scopes get the
+     * strict shape check; other providers (Google scope URLs)
+     * only lose whitespace/control-bearing elements, which could
+     * forge card lines after the space-joined round-trip.
+     */
+    private fun sanitizeStoredScopes(
+        connectorId: String,
+        scopes: List<String>,
+    ): List<String> = if (connectorId == Connectors.GITHUB.id) {
+        sanitizeGitHubGrantedScopes(scopes)
+    } else {
+        scopes.map { it.trim() }
+            .filter { scope ->
+                scope.isNotEmpty() &&
+                    scope.none { it.isWhitespace() || it.code < 0x20 }
+            }
+            .distinct()
     }
 
     private fun key(connectorId: String, suffix: String) = "connector.$connectorId.$suffix"
@@ -478,13 +698,60 @@ class ConnectorStore(context: Context) {
         // like sharedStatuses: bumped by saveToken/disconnect and by
         // a Google client-ID change (ConnectorConfig.setClientId).
         // Refresh/callback capture it before networking and abort
-        // their store write if it moved. Process death resets it,
-        // which is safe: in-flight work dies with the process too.
+        // their store write if it moved.
+        //
+        // Pass-5 M4: the counter is PERSISTED (plain prefs — a
+        // monotonic number is not a secret) and re-seeded on first
+        // use after process death. The OAuth handshake pins the
+        // launch generation and is itself designed to survive the
+        // browser round-trip killing the process; an in-memory-only
+        // counter resetting to 0 would refuse every such callback
+        // (or, worse, coincidentally match a stale one).
         private val generations = ConcurrentHashMap<String, AtomicLong>()
 
+        @Volatile
+        private var appContextRef: Context? = null
+
+        internal fun noteContext(context: Context) {
+            if (appContextRef == null) {
+                appContextRef = context.applicationContext
+            }
+        }
+
+        private const val GENERATION_PREFS_NAME = "connector_generations"
+
+        private fun persistedGeneration(connectorId: String): Long =
+            runCatching {
+                appContextRef
+                    ?.getSharedPreferences(GENERATION_PREFS_NAME, Context.MODE_PRIVATE)
+                    ?.getLong(connectorId, 0L)
+            }.getOrNull() ?: 0L
+
         internal fun bumpGeneration(connectorId: String): Long =
-            generations.computeIfAbsent(connectorId) { AtomicLong(0L) }
-                .incrementAndGet()
+            // Serialised so two concurrent bumps cannot persist out
+            // of order (a lower value overwriting a higher one would
+            // resurrect a stale generation after process death).
+            // Re-entrant for saveToken/disconnect, which already
+            // hold credentialLock.
+            synchronized(credentialLock) {
+                val next = generations.computeIfAbsent(connectorId) {
+                    AtomicLong(persistedGeneration(connectorId))
+                }.incrementAndGet()
+                // commit(): the bump must be durable before the
+                // credential write it guards, or process death could
+                // rewind the counter under a pinned handshake. A
+                // failed commit fails closed — the in-memory value
+                // still guards this process, and a post-death
+                // callback mismatch just asks the user to retry.
+                runCatching {
+                    appContextRef
+                        ?.getSharedPreferences(
+                            GENERATION_PREFS_NAME, Context.MODE_PRIVATE,
+                        )
+                        ?.edit()?.putLong(connectorId, next)?.commit()
+                }
+                next
+            }
 
         /** Pending OAuth handshakes older than this are treated as absent. */
         private const val OAUTH_HANDSHAKE_MAX_AGE_MS = 10 * 60 * 1000L
@@ -498,19 +765,22 @@ class ConnectorStore(context: Context) {
         private const val SUFFIX_EXPIRES_AT = "expires_at"
         private const val SUFFIX_GRANTED_SCOPES = "granted_scopes"
         private const val SUFFIX_VERIFY_ERROR = "verify_error"
+        private const val SUFFIX_WORKFLOW_OPT_IN = "workflow_opt_in"
         private const val SUFFIX_OAUTH_STATE = "oauth_state"
         private const val SUFFIX_OAUTH_VERIFIER = "oauth_verifier"
         private const val SUFFIX_OAUTH_AT = "oauth_started_at"
         private const val SUFFIX_OAUTH_REDIRECT = "oauth_redirect_uri"
         private const val SUFFIX_OAUTH_CLIENT_ID = "oauth_client_id"
+        private const val SUFFIX_OAUTH_GENERATION = "oauth_generation"
         private val OAUTH_SUFFIXES = listOf(
             SUFFIX_OAUTH_STATE, SUFFIX_OAUTH_VERIFIER, SUFFIX_OAUTH_AT,
             SUFFIX_OAUTH_REDIRECT, SUFFIX_OAUTH_CLIENT_ID,
+            SUFFIX_OAUTH_GENERATION,
         )
         private val ALL_SUFFIXES = listOf(
             SUFFIX_TOKEN, SUFFIX_REFRESH, SUFFIX_LABEL, SUFFIX_CONNECTED_AT,
             SUFFIX_VERIFIED, SUFFIX_EXPIRES_AT, SUFFIX_GRANTED_SCOPES,
-            SUFFIX_VERIFY_ERROR,
+            SUFFIX_VERIFY_ERROR, SUFFIX_WORKFLOW_OPT_IN,
         ) + OAUTH_SUFFIXES
 
         @Volatile
@@ -616,6 +886,12 @@ class ConnectorConfig(context: Context) {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    init {
+        // setClientId bumps generations without a store instance;
+        // the persisted counter needs a context (pass-5 M4).
+        ConnectorStore.noteContext(context)
+    }
+
     fun clientId(connectorId: String): String? {
         val def = Connectors.byId(connectorId)
         val raw = if (def?.isGoogle == true) {
@@ -628,10 +904,20 @@ class ConnectorConfig(context: Context) {
         }
         // Normalise on read too, so a value stored before normalisation
         // existed is still sent in canonical form (pass-2 L3).
-        return if (def != null) {
+        val normalized = if (def != null) {
             normalizeClientId(def, raw)
         } else {
             raw?.trim()?.takeIf { it.isNotEmpty() }
+        }
+        // Pass-5 M3: a GitHub value stored before shape validation
+        // (e.g. a pasted PAT) is never read back, pre-filled, or
+        // sent as client_id.
+        return if (def?.id == Connectors.GITHUB.id &&
+            normalized != null && !isValidGitHubClientId(normalized)
+        ) {
+            null
+        } else {
+            normalized
         }
     }
 
@@ -641,6 +927,15 @@ class ConnectorConfig(context: Context) {
      */
     fun setClientId(connectorId: String, clientId: String?): Boolean {
         val def = Connectors.byId(connectorId)
+        // Pass-5 M3: never persist a rejected-shape GitHub value
+        // (pasted PAT/client secret) in plaintext prefs, whoever
+        // the caller is. Blank (clear) stays allowed.
+        if (def?.id == Connectors.GITHUB.id &&
+            !clientId.isNullOrBlank() &&
+            clientIdValidationErrorBn(def, clientId) != null
+        ) {
+            return false
+        }
         val normalized = if (def != null) {
             normalizeClientId(def, clientId)
         } else {
@@ -728,3 +1023,75 @@ internal fun refreshWriteAllowed(
     (expectedGeneration == null || expectedGeneration == currentGeneration) &&
         (expectedRefreshToken == null ||
             expectedRefreshToken == currentRefreshToken)
+
+/**
+ * Pass-5 M3/M4: work that captured a connect generation before
+ * networking (re-verify, disconnect, OAuth callback) may only
+ * write its result while that generation is still current. A null
+ * capture (handshake saved by an older build) is unguarded, like
+ * [refreshWriteAllowed]. Pure; unit-tested.
+ */
+internal fun generationStillCurrent(
+    capturedGeneration: Long?,
+    currentGeneration: Long,
+): Boolean = capturedGeneration == null ||
+    capturedGeneration == currentGeneration
+
+/**
+ * Pass-5 M2: a pending-disconnect victim is still the credential
+ * the marker was written for only when it is connected with the
+ * exact connectedAt the marker recorded. A missing/zero recorded
+ * identity (marker from an older build, or a credential that never
+ * recorded connectedAt) never matches — replay must not guess and
+ * revoke/erase what may be a fresh reconnect. Pure; unit-tested.
+ */
+internal fun pendingVictimIdentityMatches(
+    expectedConnectedAtEpochMs: Long?,
+    currentConnectedAtEpochMs: Long,
+    connected: Boolean,
+): Boolean = connected &&
+    expectedConnectedAtEpochMs != null &&
+    expectedConnectedAtEpochMs > 0L &&
+    expectedConnectedAtEpochMs == currentConnectedAtEpochMs
+
+/**
+ * Pass-5 M2 marker encoding: victim id to connectedAt, as
+ * "id=epochMs,id=epochMs" in one prefs string (connector ids
+ * contain neither ',' nor '='). Pure; unit-tested.
+ */
+internal fun encodePendingVictimIdentities(
+    identities: Map<String, Long>,
+): String = identities.entries
+    .filter { it.key.isNotBlank() && it.value > 0L }
+    .joinToString(",") { it.key + "=" + it.value }
+
+internal fun decodePendingVictimIdentities(
+    encoded: String?,
+): Map<String, Long> = encoded.orEmpty().split(',')
+    .mapNotNull { entry ->
+        val id = entry.substringBefore('=', "").trim()
+        val at = entry.substringAfter('=', "").trim().toLongOrNull()
+        if (id.isBlank() || at == null || at <= 0L) null else id to at
+    }.toMap()
+
+/**
+ * Pass-5 M4: connectors a client-ID change must disconnect, from
+ * the CURRENT connected set — recomputed immediately before the
+ * save, not snapshotted when the first dialog was tapped, so a
+ * connection completing while the confirmation dialog sat open is
+ * not stranded verified under the old client. Google ids share
+ * one client id, so every connected Google connector is affected;
+ * other providers only themselves. Pure; unit-tested.
+ */
+internal fun clientIdChangeAffectedIds(
+    isGoogle: Boolean,
+    defId: String,
+    googleIds: List<String>,
+    connectedIds: Set<String>,
+): List<String> = if (isGoogle) {
+    googleIds.filter { it in connectedIds }
+} else if (defId in connectedIds) {
+    listOf(defId)
+} else {
+    emptyList()
+}

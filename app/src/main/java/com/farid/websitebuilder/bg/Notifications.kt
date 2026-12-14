@@ -79,6 +79,13 @@ object Notifications {
      */
     fun doneId(jobId: String): Int = 2000 + (jobId.hashCode() and 0xFFFFF)
 
+    /**
+     * P5-BG-11: push alerts get their OWN id range. Sharing doneId
+     * let a server push replace the local resume/needs-input prompt
+     * for the same job, dropping its delete/resume behaviour.
+     */
+    fun pushId(seed: String): Int = 1_400_000 + (seed.hashCode() and 0xFFFFF)
+
     /** Resume-prompt PendingIntent request code; range distinct from doneId. */
     fun resumeRequestCode(jobId: String?): Int =
         2_000_000 + ((jobId?.hashCode() ?: 0) and 0xFFFFF)
@@ -299,8 +306,9 @@ object Notifications {
      * BG-08: swipe-dismissing a resume / needs-input / failed prompt
      * clears that job's checkpoint (via [CheckpointDismissReceiver],
      * declared exported=false in the manifest), so boot/update does
-     * not re-post it forever. Until the manifest entry lands the
-     * broadcast simply has no receiver and dismiss stays visual-only.
+     * not re-post it forever. P5-BG-02: the dismiss is tombstoned
+     * and routed into the live service, so it cannot be resurrected
+     * by a later queue persist.
      */
     fun checkpointDismissPendingIntent(
         context: Context,

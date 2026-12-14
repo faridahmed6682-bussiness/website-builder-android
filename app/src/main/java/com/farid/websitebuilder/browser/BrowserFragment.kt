@@ -80,6 +80,9 @@ class BrowserFragment : Fragment() {
     @Volatile private var prepareResult: Boolean? = null
     private val prepareMutex = Mutex()
     @Volatile private var clearInProgress: Boolean = false
+    // Page open when a switch was prepared, so a cancelled switch can
+    // reload it instead of leaving a blank tab (audit L3).
+    @Volatile private var preparedPageUrl: String? = null
     private val dialogMutex = Mutex()
 
     private enum class RestoreState { PENDING, READY, FAILED, CLOSED }
@@ -195,6 +198,7 @@ class BrowserFragment : Fragment() {
                             expectedOverwrites = preview.overwriteCount,
                             expectedOverwriteKeys = preview.overwriteKeys,
                             expectedEvictionKeys = preview.evictionKeys,
+                            expectedVaultVersion = preview.vaultVersion,
                         )
                     }
                 }
@@ -216,6 +220,15 @@ class BrowserFragment : Fragment() {
                     )
                     controller?.reloadUser()
                 }.onFailure { e ->
+                    if (e is CookieVault.ImportNotConfirmedException &&
+                        generation == sessionGeneration &&
+                        restoreState == RestoreState.READY
+                    ) {
+                        // Partial jar: close the session so navigation
+                        // and authoritative harvest gate until Go
+                        // re-restores the full set (audit M4).
+                        setRestoreState(RestoreState.FAILED)
+                    }
                     toast("Cookie import failed: ${e.message ?: "unknown error"}")
                 }
             }
@@ -268,6 +281,12 @@ class BrowserFragment : Fragment() {
      */
     suspend fun resumeAfterCancelledSwitch(): Boolean =
         prepareMutex.withLock {
+            // No live tab: do not inject the jar for a preview/other
+            // WebView to share; a recreated view restores itself
+            // (audit L3).
+            if (view == null || controller == null) {
+                return@withLock false
+            }
             if (restoreState != RestoreState.CLOSED) {
                 return@withLock restoreState == RestoreState.READY
             }
@@ -275,7 +294,10 @@ class BrowserFragment : Fragment() {
             sessionGeneration = currentVault.beginSession()
             prepareResult = null
             switchPrepared = false
-            harvestSuppressed = false
+            // A queued clear must not be undone by resuming: keep
+            // harvest suppressed until it lands (the vault clear is
+            // owner-aware and empties this jar; audit M3).
+            harvestSuppressed = clearInProgress
             clearBlankSeen = false
             setRestoreState(RestoreState.PENDING)
             val generation = sessionGeneration
@@ -287,6 +309,20 @@ class BrowserFragment : Fragment() {
                 false
             } else {
                 setRestoreState(RestoreState.READY)
+                val reloadUrl = resumeReloadUrl(
+                    preparedPageUrl, clearInProgress, view != null,
+                )
+                preparedPageUrl = null
+                val ctrl = controller
+                if (reloadUrl != null && ctrl != null) {
+                    // Reload the pre-prepare page instead of leaving a
+                    // blank tab with a stale address bar (audit L3).
+                    viewLifecycleOwner.lifecycleScope.launch {
+                        ctrl.navigateUser(reloadUrl)
+                    }
+                } else if (addressBar?.text?.toString() == "about:blank") {
+                    addressBar?.setText("")
+                }
                 true
             }
         }
@@ -297,6 +333,8 @@ class BrowserFragment : Fragment() {
         val wasReady = restoreState == RestoreState.READY
         // Capture jar headers synchronously while this generation still
         // owns the jar; the merge below is generation/version-checked.
+        preparedPageUrl = controller?.currentUrl
+            ?.takeIf { it.isNotBlank() && it != "about:blank" }
         val capture = if (wasReady && !harvestSuppressed && currentVault != null) {
             controller?.currentUrl
                 ?.takeIf { it.isNotBlank() && it != "about:blank" }
@@ -417,6 +455,14 @@ class BrowserFragment : Fragment() {
             }.getOrDefault(false)
             withContext(Dispatchers.Main) {
                 clearInProgress = false
+                if (cleared && generation != sessionGeneration) {
+                    // A same-uid resume re-claimed the jar while this
+                    // clear was queued; it has now emptied jar+vault.
+                    // Keep harvest suppressed until blank+navigation
+                    // so the live page cannot resurrect sign-ins.
+                    harvestSuppressed = true
+                    clearBlankSeen = false
+                }
                 // Jar is confirmed empty by clear(); browsing may resume
                 // (harvest stays suppressed until the next navigation).
                 // If clearing failed, stay closed rather than browse
@@ -456,6 +502,7 @@ class BrowserFragment : Fragment() {
         switchPrepared = false
         prepareResult = null
         clearInProgress = false
+        preparedPageUrl = null
         harvestSuppressed = false
         clearBlankSeen = false
         restoreState = RestoreState.PENDING
@@ -1122,6 +1169,25 @@ class BrowserFragment : Fragment() {
                 runCatching { CookieVault.clearJarAndInvalidateBlocking() }
                     .getOrDefault(false)
             }
+        }
+
+        /**
+         * Pure: page to reload after a cancelled switch, or null.
+         * Never reload while a clear is in flight (it would re-open
+         * the signed-in page the user asked to delete) or with no
+         * live view.
+         */
+        internal fun resumeReloadUrl(
+            savedUrl: String?,
+            clearInProgress: Boolean,
+            viewPresent: Boolean,
+        ): String? {
+            if (clearInProgress || !viewPresent) return null
+            val url = savedUrl?.takeIf {
+                it.isNotBlank() && it != "about:blank"
+            } ?: return null
+            val scheme = url.substringBefore("://", "").lowercase()
+            return if (scheme == "http" || scheme == "https") url else null
         }
 
         const val ARG_UID = "uid"

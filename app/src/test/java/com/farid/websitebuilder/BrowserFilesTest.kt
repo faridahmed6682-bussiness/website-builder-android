@@ -1,6 +1,7 @@
 package com.farid.websitebuilder
 
 import com.farid.websitebuilder.browser.BrowserController
+import com.farid.websitebuilder.browser.BrowserFragment
 import com.farid.websitebuilder.browser.CookieVault
 import com.farid.websitebuilder.chat.ProjectFileException
 import com.farid.websitebuilder.chat.ProjectFiles
@@ -1034,9 +1035,13 @@ class BrowserFilesTest {
     @Test
     fun `harvest merge refuses path transplant and cleartext refresh`() {
         val now = 1_700_000_000L
-        // /-path jar cookie must not transplant into the /admin row; it
-        // becomes its own host-only / row and the /admin row survives.
-        val admin = vaultCookie(path = "/admin", value = "admin-old")
+        // /-path jar cookie must not transplant into an imported
+        // /admin row; it becomes its own host-only / row and the
+        // /admin row survives. (Harvested rows dedupe to root: pass 5.)
+        val admin = vaultCookie(
+            path = "/admin", value = "admin-old",
+            source = CookieVault.SOURCE_IMPORT,
+        )
         val (merged, _) = CookieVault.mergeHarvest(
             listOf(admin), "https://example.com/", "session=jar-value", now,
         )
@@ -1136,25 +1141,68 @@ class BrowserFilesTest {
     // ============================================================ pass 4
 
     @Test
-    fun `fresh harvest keeps observed path and never widens to root`() {
+    fun `fresh harvest is root scoped and dedupes per host and name`() {
         val now = 1_700_000_000L
+        // First seen deep: stored at root so the site root stays
+        // signed in after restart (audit M2).
         val (merged, _) = CookieVault.mergeHarvest(
             emptyList(), "https://example.com/admin/dashboard",
             "session=fresh", now,
         )
-        assertEquals("/admin/dashboard", merged.single().path)
-        assertFalse(
-            CookieVault.inScopeFor(
-                merged.single(), "example.com", "/other", "https",
-            )
-        )
+        assertEquals("/", merged.single().path)
         assertTrue(
             CookieVault.inScopeFor(
-                merged.single(), "example.com", "/admin/dashboard", "https",
+                merged.single(), "example.com", "/", "https",
             )
         )
+        // Same cookie at other paths refreshes the one row, never
+        // mints a sibling per visited path.
+        var rows = merged
+        for (path in listOf("/settings", "/profile", "/admin/users")) {
+            val (next, _) = CookieVault.mergeHarvest(
+                rows, "https://example.com$path", "session=rotated", now,
+            )
+            rows = next
+            assertEquals(path, 1, rows.size)
+            assertEquals("rotated", rows.single().value)
+        }
+        assertEquals("/", CookieVault.harvestFreshPath("/admin/dashboard"))
         assertEquals("/", CookieVault.harvestFreshPath("/"))
-        assertEquals("/admin", CookieVault.harvestFreshPath("/admin"))
+        // Legacy narrow duplicates collapse to one root row, latest
+        // expiry wins; imported explicit paths are untouched.
+        val legacy = listOf(
+            vaultCookie(path = "/admin/dashboard", value = "stale",
+                expires = now + 100),
+            vaultCookie(path = "/settings", value = "newer",
+                expires = now + 200),
+            vaultCookie(path = "/admin", value = "imported",
+                name = "other", source = CookieVault.SOURCE_IMPORT),
+        )
+        val collapsed = CookieVault.collapseHarvestDuplicates(legacy)
+        assertEquals(2, collapsed.size)
+        assertEquals(
+            "newer",
+            collapsed.single { it.name == "session" }.value,
+        )
+        assertEquals(
+            "/",
+            collapsed.single { it.name == "session" }.path,
+        )
+        assertEquals(
+            "/admin",
+            collapsed.single { it.name == "other" }.path,
+        )
+        // Harvesting over legacy duplicates refreshes, not duplicates.
+        val (overLegacy, _) = CookieVault.mergeHarvest(
+            legacy, "https://example.com/profile", "session=live", now,
+        )
+        assertEquals(
+            1, overLegacy.count { it.name == "session" },
+        )
+        assertEquals(
+            "live",
+            overLegacy.single { it.name == "session" }.value,
+        )
     }
 
     @Test
@@ -1341,6 +1389,46 @@ class BrowserFilesTest {
         assertFalse(
             BrowserController.waiterMatchesUrl("https://example.com/", null)
         )
+        // Redirect sequence (audit M1): apex start claims the waiter,
+        // www finish completes it cross-origin.
+        assertTrue(
+            BrowserController.waiterClaimMatches(
+                "https://example.com/", "https://example.com/",
+                claimed = false,
+            )
+        )
+        assertTrue(
+            BrowserController.waiterFinishMatches(
+                "https://example.com/", "https://www.example.com/home",
+                claimed = true, userNavDuringActive = false,
+            )
+        )
+        // Unclaimed cross-origin finish (user/page navigation) does
+        // not complete the waiter; neither does a user tap's finish.
+        assertFalse(
+            BrowserController.waiterFinishMatches(
+                "https://example.com/", "https://evil.example/",
+                claimed = false, userNavDuringActive = false,
+            )
+        )
+        assertFalse(
+            BrowserController.waiterFinishMatches(
+                "https://example.com/", "https://example.com/",
+                claimed = true, userNavDuringActive = true,
+            )
+        )
+        assertFalse(
+            BrowserController.waiterClaimMatches(
+                "https://example.com/", "https://evil.example/",
+                claimed = false,
+            )
+        )
+        assertTrue(
+            BrowserController.waiterClaimMatches(
+                "https://example.com/", "https://www.example.com/",
+                claimed = true,
+            )
+        )
     }
 
     @Test
@@ -1410,4 +1498,177 @@ class BrowserFilesTest {
             )
         )
     }
+
+    // ============================================================ pass 5
+
+    @Test
+    fun `clear is owner aware and import preview epoch gates`() {
+        // Same uid re-claimed with a newer generation: queued clear
+        // still empties the jar (audit M3).
+        assertTrue(
+            CookieVault.shouldClearJarOnVaultClear(3, 5, "hashA", "hashA")
+        )
+        // Different owner: jar untouchable.
+        assertFalse(
+            CookieVault.shouldClearJarOnVaultClear(3, 5, "hashB", "hashA")
+        )
+        // Nobody owns it / legacy null generation: clear.
+        assertTrue(
+            CookieVault.shouldClearJarOnVaultClear(3, 5, null, "hashA")
+        )
+        assertTrue(
+            CookieVault.shouldClearJarOnVaultClear(null, 5, "hashB", "hashA")
+        )
+        // Import after a clear moved the epoch: abort (audit L7).
+        assertTrue(CookieVault.importVersionCurrent(4, 4))
+        assertFalse(CookieVault.importVersionCurrent(4, 5))
+        assertTrue(CookieVault.importVersionCurrent(null, 5))
+        // Watermark: evicted-map stale capture dropped (audit L8).
+        assertFalse(
+            CookieVault.harvestCaptureAcceptable(3, 3, 10, 0, 20)
+        )
+        assertTrue(
+            CookieVault.harvestCaptureAcceptable(3, 3, 21, 0, 20)
+        )
+        // Import inject failure type closes the session in fragment.
+        assertTrue(
+            CookieVault.ImportNotConfirmedException("x") is
+                IllegalStateException
+        )
+    }
+
+    @Test
+    fun `dns single flight keys split main and subresource`() {
+        assertFalse(
+            BrowserController.dnsInFlightKey("Example.com", true) ==
+                BrowserController.dnsInFlightKey("example.com", false)
+        )
+        assertEquals(
+            BrowserController.dnsInFlightKey("example.com", true),
+            BrowserController.dnsInFlightKey("EXAMPLE.COM", true),
+        )
+    }
+
+    @Test
+    fun `judgement lows numeric pattern bengali and host naming`() {
+        fun sensitive(fields: Map<String, String>): Boolean =
+            BrowserController.sensitiveFieldReason(probe(fields)) != null
+        // Ordinary quantity/price/phone patterns are typeable.
+        for (pattern in listOf("[0-9]+", "[0-9]{10}", "\\d{11}", "[0-9]*")) {
+            assertFalse(
+                pattern,
+                BrowserController.numericPatternLooksLikeCode(pattern),
+            )
+            assertFalse(
+                pattern,
+                sensitive(
+                    mapOf(
+                        "tag" to "input", "type" to "text",
+                        "name" to "quantity", "inputmode" to "numeric",
+                        "pattern" to pattern,
+                    )
+                ),
+            )
+        }
+        // Short-code patterns still refuse.
+        for (pattern in listOf("[0-9]{6}", "\\d{4}", "[0-9][0-9][0-9][0-9]")) {
+            assertTrue(
+                pattern,
+                BrowserController.numericPatternLooksLikeCode(pattern),
+            )
+        }
+        // Bengali suffix-attached labels are sensitive.
+        assertTrue(
+            sensitive(
+                mapOf(
+                    "tag" to "input", "type" to "text",
+                    "labelText" to "পাসওয়ার্ডটি দিন",
+                )
+            )
+        )
+        // Host naming needs a host token, not a substring.
+        assertFalse(
+            BrowserController.labelNamesHost(
+                "go to notexample.com", "example.com",
+            )
+        )
+        assertFalse(
+            BrowserController.labelNamesHost(
+                "example.com.evil.example", "example.com",
+            )
+        )
+        assertTrue(
+            BrowserController.labelNamesHost(
+                "go to example.com now", "example.com",
+            )
+        )
+        assertTrue(
+            BrowserController.labelNamesHost(
+                "example.com.", "example.com",
+            )
+        )
+    }
+
+    @Test
+    fun `prompt text capped and download query change reconfirms`() {
+        assertEquals(
+            "hello world",
+            BrowserController.cleanDialogText("hello\u202E world", 200),
+        )
+        assertEquals(
+            5, BrowserController.cleanDialogText("123456789", 5).length,
+        )
+        assertTrue(
+            BrowserController.downloadNeedsReconfirm(
+                "example.com", "application/pdf", "report.pdf",
+                "example.com", "application/pdf", "report.pdf",
+                approvedUrl = "https://example.com/f/report.pdf?v=1",
+                finalUrl = "https://example.com/f/report.pdf?v=2",
+            )
+        )
+    }
+
+    @Test
+    fun `import suffix shapes and resume reload decision`() {
+        for (domain in listOf("gov.uk", "co.nz", "com.bd", "gov.au")) {
+            assertFalse(domain, CookieVault.isImportableDomain(domain, true))
+        }
+        assertTrue(CookieVault.isImportableDomain("example.gov.uk", false))
+        assertTrue(CookieVault.isImportableDomain("example.co.nz", false))
+        assertEquals(
+            "https://example.com/admin",
+            BrowserFragment.resumeReloadUrl(
+                "https://example.com/admin",
+                clearInProgress = false, viewPresent = true,
+            ),
+        )
+        assertNull(
+            BrowserFragment.resumeReloadUrl(
+                "https://example.com/admin",
+                clearInProgress = true, viewPresent = true,
+            )
+        )
+        assertNull(
+            BrowserFragment.resumeReloadUrl(
+                "https://example.com/admin",
+                clearInProgress = false, viewPresent = false,
+            )
+        )
+        assertNull(
+            BrowserFragment.resumeReloadUrl(
+                "about:blank", clearInProgress = false, viewPresent = true,
+            )
+        )
+    }
+
+    @Test
+    fun `snapshot and type js cap at source and mirror judgement`() {
+        val snapshot = BrowserController.JS_SNAPSHOT
+        assertTrue(snapshot.contains("capText(el.getAttribute('name'),160)"))
+        assertTrue(snapshot.contains("tc.length>2000"))
+        assertTrue(snapshot.contains("পাসওয়ার্ড"))
+        val probeFn = BrowserController.JS_WB_PROBE_FN
+        assertTrue(probeFn.contains("tc.length>2000"))
+    }
+
 }

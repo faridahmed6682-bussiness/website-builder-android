@@ -55,6 +55,8 @@ data class ActivityStep(
     val error: String? = null,
     val startedAtMs: Long? = null,
     val finishedAtMs: Long? = null,
+    /** Pass-5 M3: disclosure must be visible collapsed, not only in detail. */
+    val trainsOnPrompts: Boolean = false,
 ) {
     fun elapsedMs(nowMs: Long): Long? {
         val start = startedAtMs ?: return null
@@ -79,14 +81,12 @@ data class ActivityStep(
                 SliceStatus.CANCELLED -> ActivityStepStatus.CANCELLED
             },
             detail = listOfNotNull(
+                // Pass-5 M3: label first so the 2,000-char cap can
+                // never truncate the disclosure away.
+                if (state.trainsOnPrompts) TRAINS_LABEL_BN else null,
                 state.summary?.takeIf { it.isNotBlank() },
                 state.currentTool?.takeIf { it.isNotBlank() }?.let { "টুল: $it" },
                 state.detail.takeIf { it.isNotBlank() },
-                if (state.trainsOnPrompts) {
-                    "প্রম্পটে প্রশিক্ষণ নিতে পারে এমন লেন"
-                } else {
-                    null
-                },
                 if (state.filesTotal > 0) {
                     "ফাইল: " + WorkingPanelData.bnNumber(state.filesDone) + "/" +
                         WorkingPanelData.bnNumber(state.filesTotal)
@@ -98,16 +98,33 @@ data class ActivityStep(
                 ?.let { capText(it, 2_000) },
             startedAtMs = state.startedAtMs,
             finishedAtMs = state.finishedAtMs,
+            trainsOnPrompts = state.trainsOnPrompts,
         )
 
-        /** Cap without splitting a surrogate pair at the cut. */
+        /** Trains-on-prompts disclosure (pass-5 M3), shared wording. */
+        const val TRAINS_LABEL_BN =
+            "⚠ প্রম্পটে প্রশিক্ষণ নিতে পারে এমন লেন"
+
+        /**
+         * Cap without splitting a grapheme cluster at the cut
+         * (pass-5 L8): a Bengali virama/vowel-sign cluster cut in
+         * half renders as a broken glyph. BreakIterator backs the
+         * cut off to the last cluster boundary at or before the cap.
+         */
         internal fun capText(text: String, maxChars: Int): String {
             if (text.length <= maxChars) return text
-            var cut = text.take(maxChars)
-            if (cut.isNotEmpty() && cut.last().isHighSurrogate()) {
-                cut = cut.dropLast(1)
+            if (maxChars <= 0) return "…"
+            val iterator = java.text.BreakIterator.getCharacterInstance(
+                java.util.Locale.forLanguageTag("bn-BD"),
+            )
+            iterator.setText(text)
+            val boundary = iterator.preceding(maxChars)
+            // Cap smaller than the first cluster: ellipsis only,
+            // never half a cluster/surrogate pair.
+            if (boundary == java.text.BreakIterator.DONE || boundary <= 0) {
+                return "…"
             }
-            return cut + "…"
+            return text.substring(0, boundary) + "…"
         }
     }
 }
@@ -233,17 +250,13 @@ class ActivityFeedView @JvmOverloads constructor(
         val running = steps.any { it.status == ActivityStepStatus.RUNNING }
         val failed = steps.count { it.status == ActivityStepStatus.FAILED }
         val cancelled = steps.count { it.status == ActivityStepStatus.CANCELLED }
-        val doneBn = WorkingPanelData.bnNumber(done)
-        val sizeBn = WorkingPanelData.bnNumber(steps.size)
-        progressLabel.text = when {
-            steps.isEmpty() -> ""
-            running -> "$doneBn/$sizeBn শেষ — চলছে…"
-            failed > 0 -> "$doneBn/$sizeBn শেষ, " +
-                WorkingPanelData.bnNumber(failed) + "টি ব্যর্থ"
-            cancelled > 0 && done == 0 -> "$doneBn/$sizeBn শেষ, " +
-                WorkingPanelData.bnNumber(cancelled) + "টি বন্ধ"
-            else -> "$doneBn/$sizeBn শেষ"
-        }
+        progressLabel.text = activityProgressLabelBn(
+            done = done,
+            total = steps.size,
+            running = running,
+            failed = failed,
+            cancelled = cancelled,
+        )
         // Terminal rows (done+failed+cancelled) drive the bar so a
         // finished batch with failures still reaches 100%.
         val terminal = done + failed + cancelled
@@ -352,9 +365,16 @@ class ActivityFeedAdapter :
                     },
                 ),
             )
-            agentView.text = step.agentLabel.orEmpty()
+            // Pass-5 M3: disclosure first on the always-visible
+            // agent line; ellipsise may eat the role, never the label.
+            agentView.text = when {
+                step.trainsOnPrompts && !step.agentLabel.isNullOrBlank() ->
+                    ActivityStep.TRAINS_LABEL_BN + " • " + step.agentLabel
+                step.trainsOnPrompts -> ActivityStep.TRAINS_LABEL_BN
+                else -> step.agentLabel.orEmpty()
+            }
             agentView.visibility =
-                if (step.agentLabel.isNullOrBlank()) View.GONE else View.VISIBLE
+                if (agentView.text.isNullOrBlank()) View.GONE else View.VISIBLE
 
             val statusColor = color(
                 context,
@@ -413,6 +433,9 @@ class ActivityFeedAdapter :
                 onStepClick?.invoke(step)
             }
             itemView.contentDescription = buildString {
+                if (step.trainsOnPrompts) {
+                    append(ActivityStep.TRAINS_LABEL_BN).append(", ")
+                }
                 step.agentLabel?.let { append(it).append(": ") }
                 append(step.title).append(", ").append(step.status.labelBn)
                 step.elapsedMs(nowMs)?.let {
@@ -457,5 +480,33 @@ class ActivityFeedAdapter :
 
     private companion object {
         const val PAYLOAD_ELAPSED = "elapsed"
+    }
+}
+
+/**
+ * Header progress label (pass-5 L8): cancelled is mentioned whenever
+ * any row was cancelled, not only when nothing finished — a stopped
+ * batch must not read as plain "x/y শেষ".
+ */
+internal fun activityProgressLabelBn(
+    done: Int,
+    total: Int,
+    running: Boolean,
+    failed: Int,
+    cancelled: Int,
+): String {
+    if (total <= 0) return ""
+    return buildString {
+        append(WorkingPanelData.bnNumber(done)).append("/")
+            .append(WorkingPanelData.bnNumber(total)).append(" শেষ")
+        if (failed > 0) {
+            append(", ").append(WorkingPanelData.bnNumber(failed))
+                .append("টি ব্যর্থ")
+        }
+        if (cancelled > 0) {
+            append(", ").append(WorkingPanelData.bnNumber(cancelled))
+                .append("টি বন্ধ")
+        }
+        if (running) append(" — চলছে…")
     }
 }

@@ -375,18 +375,30 @@ class AgentEngine(
     val isRunning: Boolean get() = activeJobs.any { it.isActive }
 
     /**
+     * Stop pressed while no job was registered yet (pass-5 M6):
+     * the wiring registers the engine before runTurn, so a Stop
+     * in that window found nothing to cancel and the turn then
+     * started. The intent is remembered briefly and consumed by
+     * a turn starting immediately after; it expires so an idle
+     * Stop can never poison an unrelated later turn.
+     */
+    @Volatile
+    private var pendingCancelAtMs: Long = 0L
+
+    /**
      * Stop running/queued turns (no-op when idle). Cancels only
      * the turns' own child jobs: the caller's scope and its
      * siblings (queue loops, sibling turns) keep running.
      */
     fun cancel() {
-        for (job in activeJobs.toList()) {
+        val jobs = activeJobs.toList()
+        if (jobs.none { it.isActive }) {
+            pendingCancelAtMs = System.currentTimeMillis()
+        }
+        for (job in jobs) {
             job.cancel(CancellationException("Stopped by user"))
         }
     }
-
-    /** Latest checkpoint across chats (legacy single-slot pointer). */
-    fun loadCheckpoint(): TurnCheckpoint? = readCheckpoint(null)
 
     /** This chat's own checkpoint, immune to other chats' turns. */
     fun loadCheckpoint(sessionId: String): TurnCheckpoint? =
@@ -416,12 +428,14 @@ class AgentEngine(
             ?: STATE_INTERRUPTED
         val updatedAt = prefs.getLong(prefix + "updated_at_ms", 0L)
         if (turnId.isBlank() || round < 0 || updatedAt < 0L) return null
-        // Legacy/global slots are never written any more (pass-4
-        // M4): an ancient one must not resurrect forever. Past the
-        // age cap it is deleted, not offered for resume.
-        if (prefix != cpPrefix(storedSession) &&
-            System.currentTimeMillis() - updatedAt >
-            MAX_LEGACY_CHECKPOINT_AGE_MS
+        // No slot resurrects forever (pass-4 M4, pass-5 L2):
+        // legacy/global slots are never written any more, and a
+        // hashed checkpoint months old must not still offer
+        // resume. Past the age cap (or implausibly future-dated)
+        // it is deleted, not offered.
+        val ageMs = System.currentTimeMillis() - updatedAt
+        if (ageMs > MAX_CHECKPOINT_AGE_MS ||
+            ageMs < -MAX_CHECKPOINT_FUTURE_SKEW_MS
         ) {
             removeCheckpointKeys(prefix)
             return null
@@ -435,20 +449,6 @@ class AgentEngine(
             updatedAtMs = updatedAt,
             partialTextTail = prefs.getString(prefix + "partial_tail", "") ?: "",
         )
-    }
-
-    /**
-     * Clear the latest checkpoint (and its chat's workspace mirror).
-     * Removes only checkpoint keys, never the whole prefs file.
-     */
-    fun clearCheckpoint() {
-        val sessionId = checkpointPrefs?.getString(KEY_CP_SESSION, null)
-        val turnId = checkpointPrefs?.getString(KEY_CP_TURN, null)
-        if (sessionId != null && turnId != null) {
-            clearCheckpointFor(sessionId, turnId)
-        } else {
-            removeCheckpointKeys(KEY_CP_PREFIX)
-        }
     }
 
     /**
@@ -539,6 +539,16 @@ class AgentEngine(
         // so a stale queued turn cannot run a fresh 45 minutes.
         val turnJob = Job(currentCoroutineContext()[Job])
         activeJobs.add(turnJob)
+        // Consume a just-pressed Stop that landed before this
+        // turn registered (pass-5 M6); stale intent is dropped.
+        val pendingCancel = pendingCancelAtMs
+        pendingCancelAtMs = 0L
+        if (pendingCancel > 0L &&
+            System.currentTimeMillis() - pendingCancel <=
+            PENDING_CANCEL_WINDOW_MS
+        ) {
+            turnJob.cancel(CancellationException("Stopped by user"))
+        }
         try {
             return withContext(turnJob) {
                 sessionMutex.withLock {
@@ -587,15 +597,68 @@ class AgentEngine(
         // True once a private-data read ran; gates outbound
         // calls as exfiltration channels (H2). Seeded from
         // history (pass-4 H2): private results replayed from an
-        // earlier turn are just as exfiltratable this turn.
+        // earlier turn are just as exfiltratable this turn. Also
+        // seeded from a persisted per-session flag (pass-5 H3):
+        // the supplied history is a window, so a private read
+        // older than the window must still arm the gate, and the
+        // cumulative outbound total survives across turns (24h
+        // window) so chunking cannot reset by ending the turn.
+        val exfilPrefs = checkpointPrefs
+        val exfilPrefix = "exfil_" +
+            AgentToolPolicy.hashText(request.sessionId).take(32) + "_"
+        val exfilNow = System.currentTimeMillis()
+        val persistedPrivateAt = exfilPrefs
+            ?.getLong(exfilPrefix + "private_at_ms", 0L) ?: 0L
+        val persistedOutboundAt = exfilPrefs
+            ?.getLong(exfilPrefix + "outbound_at_ms", 0L) ?: 0L
         val privateDataRead = AtomicBoolean(
             request.history.any { message ->
                 message.toolCalls.any {
                     it.name in ToolDefs.PRIVATE_READ_TOOLS &&
-                        !it.resultJson.isNullOrBlank()
+                        (!it.resultJson.isNullOrBlank() ||
+                            it.status == ToolCallStatus.SUCCEEDED)
                 }
+            } || (persistedPrivateAt > 0L &&
+                exfilNow - persistedPrivateAt <=
+                MAX_PRIVATE_SEED_AGE_MS),
+        )
+        val outboundChars = AtomicInteger(
+            if (persistedOutboundAt > 0L &&
+                exfilNow - persistedOutboundAt <=
+                OUTBOUND_BUDGET_WINDOW_MS
+            ) {
+                exfilPrefs?.getInt(exfilPrefix + "chars", 0) ?: 0
+            } else {
+                0
             },
         )
+        fun persistExfilState() {
+            val prefs = exfilPrefs ?: return
+            runCatching {
+                val editor = prefs.edit()
+                if (privateDataRead.get()) {
+                    editor.putLong(
+                        exfilPrefix + "private_at_ms",
+                        System.currentTimeMillis(),
+                    )
+                }
+                editor.putInt(exfilPrefix + "chars", outboundChars.get())
+                editor.putLong(
+                    exfilPrefix + "outbound_at_ms",
+                    System.currentTimeMillis(),
+                )
+                editor.apply()
+            }
+        }
+        // Pre-authorised edit budget for this turn (pass-5 M4):
+        // "approve edits for this build" must not cover unlimited
+        // overwrites across a 45-minute turn.
+        val preAuthorizedEditsUsed = AtomicInteger(0)
+        val preAuthorizedCharsUsed = AtomicInteger(0)
+        // User declined a gated outbound call this turn: later
+        // gated outbound calls deny without a fresh card, so
+        // varied chunks cannot prompt-spam (pass-5 H1/H3).
+        val outboundDeclined = AtomicBoolean(false)
         // Cap BEFORE redacting/persisting (pass-4 M9): a multi-MB
         // paste must not be regex-scanned and stored whole. The
         // same capped copy is what idempotency compares against.
@@ -663,7 +726,30 @@ class AgentEngine(
             // before anything ran) may retry for real.
             val clientTurnId = request.clientTurnId?.takeIf { it.isNotBlank() }
             if (clientTurnId != null) {
-                val storedUser = request.history.lastOrNull {
+                // Store lookup beyond the supplied window (M3c):
+                // App passes only the last 40 messages, so a resume
+                // after 40+ intervening messages re-executed side
+                // effects. Merge this turn's stored rows from the
+                // store when the window misses them.
+                val idempotencyHistory =
+                    if (request.history.any {
+                            it.id == "user-$clientTurnId" ||
+                                it.id == "assistant-$clientTurnId"
+                        }
+                    ) {
+                        request.history
+                    } else {
+                        val storedRows = runCatching {
+                            sessions?.messages(request.sessionId)
+                                .orEmpty()
+                                .filter {
+                                    it.id == "user-$clientTurnId" ||
+                                        it.id == "assistant-$clientTurnId"
+                                }
+                        }.getOrDefault(emptyList())
+                        request.history + storedRows
+                    }
+                val storedUser = idempotencyHistory.lastOrNull {
                     it.id == "user-$clientTurnId"
                 }
                 val promptMismatch = storedUser != null && (
@@ -681,21 +767,39 @@ class AgentEngine(
                         toolCalls = emptyList(), finishReason = "error",
                     )
                 }
-                val done = request.history.lastOrNull {
+                val done = idempotencyHistory.lastOrNull {
                     it.id == "assistant-$clientTurnId" &&
                         it.role == MessageRole.ASSISTANT &&
                         (!it.isError || it.toolCalls.isNotEmpty())
                 }
                 if (done != null) {
+                    var pendingOptions: List<String> = emptyList()
                     val pending = done.toolCalls.firstNotNullOfOrNull { call ->
                         val result = call.resultJson?.let {
                             Json.parseOrNull(it)?.asObject()
                                 ?.optString("result")
                         } ?: call.resultJson
-                        result?.substringAfter(
+                        val tail = result?.substringAfter(
                             "QUESTION_PENDING: waiting for the user " +
                                 "to answer: ", "",
                         )?.takeIf { it.isNotBlank() }
+                            ?: return@firstNotNullOfOrNull null
+                        // Options ride in the stored result
+                        // (pass-5 M3) so a duplicate return keeps
+                        // the resumed bubble's choices.
+                        val marker = "\nOPTIONS_JSON: "
+                        val markerAt = tail.lastIndexOf(marker)
+                        if (markerAt >= 0) {
+                            pendingOptions = Json.parseOrNull(
+                                tail.substring(markerAt + marker.length),
+                            )?.asArray()?.items
+                                ?.mapNotNull { it.asStringOrNull() }
+                                ?.take(4) ?: emptyList()
+                            tail.substring(0, markerAt)
+                                .takeIf { it.isNotBlank() }
+                        } else {
+                            tail
+                        }
                     }
                     // Finished duplicate: a stale checkpoint for
                     // this turn must not offer a resume (L1).
@@ -716,6 +820,7 @@ class AgentEngine(
                         },
                         model = done.model,
                         pendingQuestion = pending,
+                        pendingOptions = pendingOptions,
                     )
                 }
             }
@@ -794,17 +899,23 @@ class AgentEngine(
                     request.systemPrompt ?: config.systemPrompt,
                 ),
             )
-            // Retry dedupe: if the caller's history already ends with
-            // this turn's user message, do not send the prompt twice.
-            val historyForWire = if (
-                clientTurnId != null &&
-                request.history.lastOrNull()?.let {
-                    it.role == MessageRole.USER &&
-                        (it.id == "user-$clientTurnId" ||
-                            it.content == request.userText)
-                } == true
-            ) {
-                request.history.dropLast(1)
+            // Retry dedupe (pass-5 M3): drop this turn's stored
+            // user row WHEREVER it sits — on the one retry that
+            // re-runs (error row, no tool calls) it is not last,
+            // and keeping it sent prompt, error, prompt. The
+            // content-only match stays last-row-only so an older
+            // identical message is never dropped.
+            val historyForWire = if (clientTurnId != null) {
+                request.history.filterIndexed { index, message ->
+                    val isStoredPrompt = message.role ==
+                        MessageRole.USER &&
+                        message.id == "user-$clientTurnId"
+                    val isTrailingEcho = index ==
+                        request.history.lastIndex &&
+                        message.role == MessageRole.USER &&
+                        message.content == request.userText
+                    !isStoredPrompt && !isTrailingEcho
+                }
             } else {
                 request.history
             }
@@ -828,6 +939,11 @@ class AgentEngine(
 
             // Canonical call signatures seen this turn (loop guard).
             val callSignatureCounts = HashMap<String, Int>()
+            // Declined/unavailable/failed attempts (pass-5 H1):
+            // a declined identical call must not re-prompt.
+            val declinedSignatureCounts = HashMap<String, Int>()
+            val unavailableSignatureCounts = HashMap<String, Int>()
+            val failedSignatureCounts = HashMap<String, Int>()
             val callSignatureResults = HashMap<String, String>()
             var blockedDuplicateCount = 0
 
@@ -837,7 +953,7 @@ class AgentEngine(
                 round++
                 saveCheckpoint(
                     request.sessionId, turnId, round, STATE_RUNNING,
-                    snapshotVisible(),
+                    snapshotVisible(), persist = request.persist,
                 )
                 // Bound the wire before every send: history results and
                 // earlier rounds' results shrink to stubs, newest kept.
@@ -914,16 +1030,25 @@ class AgentEngine(
                         }
                         appendVisible(delta)
                         val toEmit = synchronized(textLock) {
-                            deltaHoldback.append(delta)
-                            if (deltaHoldback.length <=
-                                DELTA_HOLDBACK_CHARS
-                            ) {
+                            // Cap one delta's holdback append
+                            // (pass-5 L3): text beyond the visible
+                            // cap is never shown, so it must not
+                            // be buffered/regex-scanned whole.
+                            val room = config.maxVisibleTextChars -
+                                visibleText.length + DELTA_HOLDBACK_CHARS
+                            if (room > 0) {
+                                deltaHoldback.append(delta.take(room))
+                            }
+                            val emitLength =
+                                AgentToolPolicy.deltaEmitLength(
+                                    deltaHoldback.toString(),
+                                    DELTA_HOLDBACK_CHARS,
+                                )
+                            if (emitLength <= 0) {
                                 ""
                             } else {
                                 val emitText = deltaHoldback.substring(
-                                    0,
-                                    deltaHoldback.length -
-                                        DELTA_HOLDBACK_CHARS,
+                                    0, emitLength,
                                 )
                                 deltaHoldback.delete(
                                     0, emitText.length,
@@ -940,7 +1065,13 @@ class AgentEngine(
                             )
                         }
                     },
-                    onAttempt = { provider, attemptModel ->
+                    onAttempt = { provider, attemptModel, attemptTrains ->
+                        // Pass-5 integration (agents M-1): ledger the
+                        // trains label at send time; if this round is
+                        // then stopped/times out mid-call, the turn
+                        // accounting already carries it.
+                        trainsOnPrompts =
+                            trainsOnPrompts || attemptTrains
                         // Provider fallback after partial streaming:
                         // roll this round's text back so attempt B's
                         // deltas never append onto attempt A's prefix
@@ -1184,10 +1315,18 @@ class AgentEngine(
                         val signature = AgentToolPolicy.loopSignature(
                             call.name, call.argumentsJson,
                         )
-                        // Only SUCCESSFUL executions count (pass-4
-                        // M2): a declined/failed call must not burn
-                        // the one allowed attempt, or an identical
-                        // retry after a transient failure is blocked.
+                        // Attempt budgets (pass-5 H1, refining
+                        // pass-4 M2): success keeps its limit;
+                        // DECLINED consumes the attempt (1 per
+                        // signature per turn — re-issuing the
+                        // identical refused call never re-prompts);
+                        // UNAVAILABLE gets 2 (nobody was asked, so
+                        // one retry after foregrounding is sane);
+                        // FAILED gets 3 identical attempts
+                        // (transient errors may clear). A TOCTOU
+                        // refund (target appeared during approval)
+                        // counts as none of these, and a later
+                        // success clears failed/unavailable counts.
                         val successCount = callSignatureCounts[signature] ?: 0
                         val repeatLimit = if (
                             call.name in ToolDefs.SIDE_EFFECTING_TOOLS
@@ -1196,13 +1335,19 @@ class AgentEngine(
                         } else {
                             MAX_IDENTICAL_CALLS - 1
                         }
-                        if (successCount >= repeatLimit) {
+                        val attemptExhausted =
+                            successCount >= repeatLimit ||
+                                (declinedSignatureCounts[signature] ?: 0) >= 1 ||
+                                (unavailableSignatureCounts[signature] ?: 0) >= 2 ||
+                                (failedSignatureCounts[signature] ?: 0) >= 3
+                        if (attemptExhausted) {
                             blockedDuplicateCount++
                             recordBlocked(
                                 "ERROR: identical ${call.name} call " +
-                                    "already ran this turn; duplicate " +
-                                    "blocked to avoid repeating side " +
-                                    "effects. Change the arguments or " +
+                                    "already ran, was declined, or " +
+                                    "failed repeatedly this turn; " +
+                                    "duplicate blocked without asking " +
+                                    "again. Change the arguments or " +
                                     "finish with a summary.",
                             )
                             if (blockedDuplicateCount >= MAX_BLOCKED_DUPLICATES) {
@@ -1243,6 +1388,13 @@ class AgentEngine(
                             originalName = originalCalls[index].name,
                             privateDataRead = privateDataRead,
                             turnStartedAtMs = startedAt,
+                            outboundChars = outboundChars,
+                            outboundDeclined = outboundDeclined,
+                            onExfilStateChanged = ::persistExfilState,
+                            preAuthorizedEditsUsed =
+                                preAuthorizedEditsUsed,
+                            preAuthorizedCharsUsed =
+                                preAuthorizedCharsUsed,
                         )
                         executed.add(record.toolCall)
                         executedCallCount++
@@ -1256,6 +1408,29 @@ class AgentEngine(
                             blockedDuplicateCount = 0
                             callSignatureCounts[signature] =
                                 (callSignatureCounts[signature] ?: 0) + 1
+                            // Success refunds failed/unavailable
+                            // attempts for this signature (H1).
+                            failedSignatureCounts.remove(signature)
+                            unavailableSignatureCounts.remove(signature)
+                        } else if (!record.refundAttempt) {
+                            when (record.confirmationOutcome) {
+                                ConfirmationOutcome.DECLINED ->
+                                    declinedSignatureCounts[signature] =
+                                        (declinedSignatureCounts[signature]
+                                            ?: 0) + 1
+                                ConfirmationOutcome.UNAVAILABLE ->
+                                    unavailableSignatureCounts[signature] =
+                                        (unavailableSignatureCounts[signature]
+                                            ?: 0) + 1
+                                else -> if (
+                                    record.toolCall.status ==
+                                    ToolCallStatus.FAILED
+                                ) {
+                                    failedSignatureCounts[signature] =
+                                        (failedSignatureCounts[signature]
+                                            ?: 0) + 1
+                                }
+                            }
                         }
                         // Read-only progress resets the repeat count:
                         // re-reading a file whose content changed is
@@ -1303,6 +1478,7 @@ class AgentEngine(
                             saveCheckpoint(
                                 request.sessionId, turnId, round,
                                 STATE_QUESTION, snapshotVisible(),
+                                persist = request.persist,
                             )
                             return finish(
                                 request, turnId, snapshotVisible(), round,
@@ -1401,7 +1577,10 @@ class AgentEngine(
                 startedAt = startedAt, emit = ::emit,
             )
         } catch (e: CancellationException) {
-            saveCheckpoint(request.sessionId, turnId, round, STATE_INTERRUPTED, snapshotVisible())
+            saveCheckpoint(
+                request.sessionId, turnId, round, STATE_INTERRUPTED,
+                snapshotVisible(), persist = request.persist,
+            )
             // Persist what already ran before rethrowing: files may
             // already be written, and dropping the executed calls
             // (and partial text) would leave the next turn's history
@@ -1469,6 +1648,7 @@ class AgentEngine(
                 saveCheckpoint(
                     request.sessionId, turnId, round,
                     STATE_INTERRUPTED, snapshotVisible(),
+                    persist = request.persist,
                 )
             }
             return TurnResult(
@@ -1558,7 +1738,8 @@ class AgentEngine(
             clearCheckpointFor(request.sessionId, turnId)
         } else if (clearCheckpoint) {
             saveCheckpoint(
-                request.sessionId, turnId, rounds, STATE_INTERRUPTED, safeText,
+                request.sessionId, turnId, rounds, STATE_INTERRUPTED,
+                safeText, persist = request.persist,
             )
         }
         emit(AgentEvent.done(request.sessionId, turnId))
@@ -1583,7 +1764,11 @@ class AgentEngine(
         round: Int,
         state: String,
         visibleText: String,
+        persist: Boolean = true,
     ) {
+        // A persist=false turn leaves no resume point (pass-5
+        // L2): error/cancel paths used to save one anyway.
+        if (!persist) return
         val now = System.currentTimeMillis()
         val tail = AgentToolPolicy.redactSecrets(visibleText)
             .takeLast(MAX_PARTIAL_TAIL_CHARS)
@@ -1591,9 +1776,8 @@ class AgentEngine(
             val editor = prefs.edit()
             // Per-session slot only (M7): the old global "latest"
             // slot was overwritten by every chat, so
-            // loadCheckpoint() could point at another chat. The
-            // legacy slot is still read/cleared, never written;
-            // callers should use loadCheckpoint(sessionId).
+            // a global load could point at another chat. The
+            // legacy slot is still read/cleared, never written.
             val prefix = cpPrefix(sessionId)
             // Migration cleanup (pass-4 M4): saving the hashed
             // slot retires this session's legacy/global slots.
@@ -1642,6 +1826,14 @@ class AgentEngine(
          * out of order (M2).
          */
         val stopTurnReason: String? = null,
+        /** Set when confirmation denied this call (pass-5 H1). */
+        val confirmationOutcome: ConfirmationOutcome? = null,
+        /**
+         * True when the attempt must not consume loop budget:
+         * the TOCTOU re-check refused after approval and told
+         * the model to re-issue for a fresh card.
+         */
+        val refundAttempt: Boolean = false,
     )
 
     private suspend fun executeTool(
@@ -1654,6 +1846,11 @@ class AgentEngine(
         originalName: String = call.name,
         privateDataRead: AtomicBoolean = AtomicBoolean(false),
         turnStartedAtMs: Long = System.currentTimeMillis(),
+        outboundChars: AtomicInteger = AtomicInteger(0),
+        outboundDeclined: AtomicBoolean = AtomicBoolean(false),
+        onExfilStateChanged: () -> Unit = {},
+        preAuthorizedEditsUsed: AtomicInteger = AtomicInteger(0),
+        preAuthorizedCharsUsed: AtomicInteger = AtomicInteger(0),
     ): ToolOutcome {
         val callId = call.id.ifBlank { "call-" + UUID.randomUUID().toString() }
         val startedAt = System.currentTimeMillis()
@@ -1689,6 +1886,8 @@ class AgentEngine(
         var pendingOptions: List<String> = emptyList()
         var failed = false
         var declined = false
+        var confirmationOutcome: ConfirmationOutcome? = null
+        var refundAttempt = false
         var cancellation: CancellationException? = null
         var stopTurnReason: String? = null
         fun remainingTurnMs(): Long = config.maxTurnDurationMs -
@@ -1770,14 +1969,44 @@ class AgentEngine(
             // Scoped pre-authorisation (pass-4 H3): user approved
             // project edits for this turn, so edit / non-sensitive
             // write run in the background. Sensitive paths, delete,
-            // GitHub, browser and delegate still gate below.
+            // GitHub, browser and delegate still gate below. The
+            // bypass is budgeted (pass-5 M4): past the edit/char
+            // cap the normal card returns.
+            val preAuthPayloadChars = args.optString("content").length +
+                args.optString("new_text").length
             val preAuthorized = request.preAuthorizedProjectEdits &&
                 !sensitiveTarget &&
-                call.name in setOf(ToolDefs.EDIT_FILE, ToolDefs.WRITE_FILE)
+                call.name in setOf(ToolDefs.EDIT_FILE, ToolDefs.WRITE_FILE) &&
+                preAuthorizedEditsUsed.get() < MAX_PREAUTHORIZED_EDITS &&
+                preAuthorizedCharsUsed.get() + preAuthPayloadChars <=
+                MAX_PREAUTHORIZED_CHARS
+            if (preAuthorized) {
+                preAuthorizedEditsUsed.incrementAndGet()
+                preAuthorizedCharsUsed.addAndGet(preAuthPayloadChars)
+            }
+            // Cumulative exfiltration state (pass-5 H3).
+            val outbound = ToolDefs.outboundChars(call.name, args)
+            val exfilGated = privateDataRead.get() &&
+                ToolDefs.isExfilRisk(
+                    call.name, args, outboundChars.get(),
+                )
+            if (exfilGated && outboundDeclined.get()) {
+                // No fresh card for varied chunks after a decline.
+                declined = true
+                confirmationOutcome = ConfirmationOutcome.DECLINED
+                throw ProjectFileException(
+                    "user declined: outbound ${call.name} was NOT " +
+                        "run; the user already declined a similar " +
+                        "outbound call after private data was read " +
+                        "this turn. Do not retry outbound calls " +
+                        "unless the user asks again in a new message.",
+                )
+            }
             var confirmationGranted = false
             if (!preAuthorized && ToolDefs.requiresConfirmation(
                     call.name, args, writeTargetExists,
                     privateDataRead = privateDataRead.get(),
+                    outboundCharsBefore = outboundChars.get(),
                 ) || (!preAuthorized && sensitiveTarget &&
                     call.name == ToolDefs.WRITE_FILE)
             ) {
@@ -1826,6 +2055,19 @@ class AgentEngine(
                 }
                 if (outcome != ConfirmationOutcome.APPROVED) {
                     declined = true
+                    confirmationOutcome = outcome
+                    if (outcome == ConfirmationOutcome.DECLINED &&
+                        exfilGated
+                    ) {
+                        outboundDeclined.set(true)
+                    }
+                    // A declined/unavailable outbound attempt
+                    // still counts toward the cumulative budget,
+                    // so varied chunks stay gated (pass-5 H3).
+                    if (privateDataRead.get() && outbound > 0) {
+                        outboundChars.addAndGet(outbound)
+                        onExfilStateChanged()
+                    }
                     throw ProjectFileException(
                         when (outcome) {
                             ConfirmationOutcome.DECLINED ->
@@ -1858,8 +2100,12 @@ class AgentEngine(
                     }
                     if (nowExists) {
                         declined = true
+                        // Refund (pass-5 H1): nobody declined;
+                        // the re-issue this message asks for
+                        // must not be loop-blocked.
+                        refundAttempt = true
                         throw ProjectFileException(
-                            "user declined: ${call.name} was NOT run " +
+                            "not run: ${call.name} was NOT run " +
                                 "because the target file appeared " +
                                 "while approval was pending; " +
                                 "re-issue it so the user can approve " +
@@ -1867,6 +2113,19 @@ class AgentEngine(
                         )
                     }
                 }
+            }
+
+            // Count the outbound attempt before dispatch: the
+            // characters leave the device even if the fetch then
+            // fails. Approving a gated call resets the budget
+            // first — the user knowingly allowed this channel.
+            if (privateDataRead.get() && outbound > 0) {
+                if (confirmationGranted && exfilGated) {
+                    outboundChars.set(0)
+                    outboundDeclined.set(false)
+                }
+                outboundChars.addAndGet(outbound)
+                onExfilStateChanged()
             }
 
             // Tool deadline capped at remaining turn time (M2):
@@ -1896,7 +2155,7 @@ class AgentEngine(
                     val question = args.optString("question")
                     pendingQuestion = question
                     pendingOptions = askOptionsOf(args)
-                    "QUESTION_PENDING: waiting for the user to answer: $question"
+                    questionPendingText(question, pendingOptions)
                 }
                 else -> {
                     // Side-effecting AND lock-holding reads
@@ -1972,6 +2231,7 @@ class AgentEngine(
             call.name in ToolDefs.PRIVATE_READ_TOOLS
         ) {
             privateDataRead.set(true)
+            onExfilStateChanged()
         }
         emit(
             AgentEvent(
@@ -1983,6 +2243,8 @@ class AgentEngine(
         return ToolOutcome(
             finished, resultText, pendingQuestion, pendingOptions,
             cancellation, stopTurnReason,
+            confirmationOutcome = confirmationOutcome,
+            refundAttempt = refundAttempt,
         )
     }
 
@@ -1997,6 +2259,22 @@ class AgentEngine(
         ToolDefs.WEB_SEARCH, ToolDefs.WEB_FETCH -> 90_000L
         else -> 60_000L
     }
+
+    /**
+     * Stored question-pending result; options ride along as JSON
+     * (pass-5 M3) so an idempotent duplicate return can rebuild
+     * the bubble's choices. Stored arguments stub options out.
+     */
+    private fun questionPendingText(
+        question: String,
+        options: List<String>,
+    ): String = "QUESTION_PENDING: waiting for the user to " +
+        "answer: $question" +
+        if (options.isEmpty()) {
+            ""
+        } else {
+            "\nOPTIONS_JSON: " + Json.stringify(options)
+        }
 
     private fun askOptionsOf(args: JsonValue.Obj): List<String> =
         (args["options"]?.asArray()?.items ?: emptyList())
@@ -2090,7 +2368,9 @@ class AgentEngine(
                     " (no submit)"
                 }
             ToolDefs.BROWSE_NAVIGATE -> "Open in the signed-in " +
-                "browser: " + stripUrlSecrets(args.optString("url")) +
+                "browser: " + AgentToolPolicy.cardField(
+                    stripUrlSecrets(args.optString("url")), 300,
+                ) +
                 " (url tail " +
                 ToolDefs.urlTailLength(args.optString("url")) +
                 " chars, query hidden)"
@@ -2098,7 +2378,9 @@ class AgentEngine(
             ToolDefs.BROWSE_RELOAD -> "Reload the current page in " +
                 "the signed-in browser"
             ToolDefs.WEB_FETCH -> "Fetch " +
-                stripUrlSecrets(args.optString("url")) + " (url tail " +
+                AgentToolPolicy.cardField(
+                    stripUrlSecrets(args.optString("url")), 300,
+                ) + " (url tail " +
                 ToolDefs.urlTailLength(args.optString("url")) +
                 " chars, query hidden)"
             ToolDefs.WEB_SEARCH -> "Search the web for a " +
@@ -2106,21 +2388,23 @@ class AgentEngine(
                 field("query", 160) + "\""
             ToolDefs.DELEGATE_SLICES -> {
                 val slices = args["slices"]?.asArray()?.items ?: emptyList()
-                // Per-slice caps sized to fit the card (pass-4
-                // M1): every slice stays visible, none is cut
-                // off by a total-length truncation.
+                // Per-slice caps sized from the REAL total
+                // (pass-5 H2): 8 slices x (role 24 + title 80 +
+                // files 100 + prompt 200 + separators) + goal/
+                // architecture 160 each stays under the card
+                // cap, so no slice is truncation-cut.
                 val promptCap = if (slices.isEmpty()) {
                     200
                 } else {
-                    (1_600 / slices.size).coerceIn(60, 300)
+                    (1_600 / slices.size).coerceIn(40, 200)
                 }
                 val parts = slices.mapNotNull { item ->
                     val obj = item.asObject() ?: return@mapNotNull null
                     val role = AgentToolPolicy.cardField(
-                        obj.optString("role"), 40,
+                        obj.optString("role"), 24,
                     )
                     val title = AgentToolPolicy.cardField(
-                        obj.optString("title"), 120,
+                        obj.optString("title"), 80,
                     )
                     val prompt = AgentToolPolicy.cardField(
                         obj.optString("prompt"), promptCap,
@@ -2133,7 +2417,7 @@ class AgentEngine(
                         if (files.isNotBlank()) {
                             append(" [files: ")
                                 .append(
-                                    AgentToolPolicy.cardField(files, 160),
+                                    AgentToolPolicy.cardField(files, 100),
                                 )
                                 .append(']')
                         }
@@ -2143,15 +2427,31 @@ class AgentEngine(
                 buildString {
                     append("Run ").append(slices.size)
                         .append(" subagent slice(s). Goal: ")
-                        .append(field("goal", 240))
-                    val architecture = field("architecture", 240)
+                        .append(field("goal", 160))
+                    val architecture = field("architecture", 160)
                     if (architecture.isNotBlank()) {
                         append(" Architecture: ").append(architecture)
                     }
                     append(" Slices: ").append(parts.joinToString(" | "))
                 }
             }
-            in ToolDefs.GITHUB_WRITE_TOOLS -> buildString {
+            in ToolDefs.GITHUB_WRITE_TOOLS -> {
+                // Risk lines FIRST, budget reserved (pass-5 H2):
+                // previews/file lists truncate, never the risks
+                // approval grants.
+                val assessment = AgentToolPolicy.githubRiskAssessment(
+                    name, args,
+                )
+                val riskLine = "Approving confirms for this one " +
+                    "call: " +
+                    if (assessment.lines.isEmpty()) {
+                        "no default-branch, executable-config or " +
+                            "non-owned-repo confirmation applies " +
+                            "to this call"
+                    } else {
+                        assessment.lines.joinToString("; ")
+                    } + "."
+                val body = buildString {
                 append(name)
                 val owner = field("owner", 100)
                 val repo = field("repo", 100)
@@ -2163,9 +2463,24 @@ class AgentEngine(
                 val branch = field("branch", 120)
                     .ifBlank { field("head", 120) }
                 if (branch.isNotBlank()) append(" branch ").append(branch)
+                // Create-branch target named (pass-5 H2).
+                val newBranch = field("new_branch", 120)
+                if (newBranch.isNotBlank()) {
+                    append(" new branch ").append(newBranch)
+                }
                 val fromBranch = field("from_branch", 120)
                 if (fromBranch.isNotBlank()) {
                     append(" from ").append(fromBranch)
+                }
+                val labels = (args["labels"]?.asArray()?.items
+                    ?: emptyList())
+                    .mapNotNull { it.asStringOrNull() }
+                if (labels.isNotEmpty()) {
+                    append(" labels ").append(
+                        AgentToolPolicy.cardField(
+                            labels.joinToString(", "), 200,
+                        ),
+                    )
                 }
                 val base = field("base", 120)
                 if (base.isNotBlank()) append(" into ").append(base)
@@ -2184,46 +2499,68 @@ class AgentEngine(
                     if (args.optString(key).isNotBlank()) {
                         append(". ").append(key).append(" (")
                             .append(payloadInfo(key)).append("): ")
-                            .append(payloadPreview(key))
+                            .append(
+                                payloadPreview(
+                                    key,
+                                    if (name ==
+                                        ToolDefs.GITHUB_PUSH_FILES
+                                    ) {
+                                        120
+                                    } else {
+                                        240
+                                    },
+                                ),
+                            )
                     }
                 }
                 if (name == ToolDefs.GITHUB_PUSH_FILES) {
                     val files = args["files"]?.asArray()?.items
                         ?: emptyList()
+                    // Every file named with size + content hash
+                    // (pass-5 H2); path cap shrinks as the list
+                    // grows so all 50 fit the card budget.
+                    val pathCap = when {
+                        files.size <= 10 -> 100
+                        files.size <= 25 -> 64
+                        else -> 48
+                    }
                     append(". Files (").append(files.size).append("): ")
                     append(
-                        files.take(20).joinToString(", ") { item ->
+                        files.joinToString(", ") { item ->
                             val obj = item.asObject()
                             val filePath = AgentToolPolicy.cardField(
-                                obj?.optString("path") ?: "?", 160,
+                                obj?.optString("path") ?: "?", pathCap,
                             )
-                            val size = obj?.optString("content")
-                                ?.length ?: 0
-                            "$filePath ($size chars)"
+                            val content = obj?.optString("content")
+                                ?: ""
+                            "$filePath (${content.length} ch, sha " +
+                                AgentToolPolicy.hashText(content)
+                                    .take(8) + ")"
                         },
                     )
-                    if (files.size > 20) {
-                        append(", +").append(files.size - 20).append(" more")
+                    val firstContent = files.firstOrNull()
+                        ?.asObject()?.optString("content") ?: ""
+                    if (firstContent.isNotBlank()) {
+                        append(". First file preview: \"")
+                            .append(
+                                AgentToolPolicy.cardField(
+                                    firstContent, 160,
+                                ),
+                            ).append("\"")
                     }
                 }
-                val assessment = AgentToolPolicy.githubRiskAssessment(
-                    name, args,
+                }
+                // Reserve the risk budget: body truncates to
+                // whatever the card cap leaves after the risks.
+                riskLine + " | " + body.take(
+                    (CARD_DETAIL_MAX_CHARS - riskLine.length - 3)
+                        .coerceAtLeast(0),
                 )
-                append(". Approving confirms for this one call: ")
-                append(
-                    if (assessment.lines.isEmpty()) {
-                        "no default-branch, executable-config or " +
-                            "non-owned-repo confirmation applies " +
-                            "to this call"
-                    } else {
-                        assessment.lines.joinToString("; ")
-                    },
-                )
-                append('.')
             }
             else -> name
         }
-        return AgentToolPolicy.redactSecrets(detail).take(4_000)
+        return AgentToolPolicy.redactSecrets(detail)
+            .take(CARD_DETAIL_MAX_CHARS)
     }
 
     private suspend fun dispatchTool(
@@ -2276,7 +2613,7 @@ class AgentEngine(
                 // Dismissed / blank: pause as pending, never feed a
                 // blank "User answered: " back to the model.
                 onPendingQuestion(question, options)
-                "QUESTION_PENDING: waiting for the user to answer: $question"
+                questionPendingText(question, options)
             } else {
                 "User answered: ${answer.trim().take(2_000)}"
             }
@@ -2354,10 +2691,11 @@ class AgentEngine(
             "Edited ${info.path} (${info.sizeBytes} bytes)."
         }
         ToolDefs.LIST_FILES -> {
-            val entries = files.list(
+            val result = files.listWithTruncation(
                 path = args.strictStringOr("path", ".").ifBlank { "." },
                 recursive = args.strictBoolean("recursive", true),
             )
+            val entries = result.entries
             if (entries.isEmpty()) {
                 "(empty project)"
             } else {
@@ -2368,15 +2706,16 @@ class AgentEngine(
                             .append(entry.sizeBytes).append(" B)")
                         append('\n')
                     }
-                    if (entries.size >= ProjectFiles.MAX_LIST_ENTRIES) {
-                        append("# … listing capped at ")
-                            .append(ProjectFiles.MAX_LIST_ENTRIES).append(" entries")
+                    if (result.truncated) {
+                        append("# … listing truncated at ")
+                            .append(entries.size)
+                            .append(" entries; narrow the path")
                     }
                 }
             }
         }
         ToolDefs.SEARCH_FILES -> {
-            val matches = files.search(
+            val result = files.searchWithTruncation(
                 query = args.requireString("query"),
                 path = args.strictStringOr("path", ".").ifBlank { "." },
                 isRegex = args.strictBoolean("is_regex", false),
@@ -2384,10 +2723,22 @@ class AgentEngine(
                     "max_results", ProjectFiles.DEFAULT_SEARCH_RESULTS,
                 ),
             )
+            val matches = result.matches
             if (matches.isEmpty()) {
                 "No matches."
             } else {
-                matches.joinToString("\n") { "${it.path}:${it.line}: ${it.text}" }
+                buildString {
+                    append(
+                        matches.joinToString("\n") {
+                            "${it.path}:${it.line}: ${it.text}"
+                        },
+                    )
+                    if (result.truncated) {
+                        append("\n# … search truncated at ")
+                            .append(matches.size)
+                            .append(" matches; narrow the query/path")
+                    }
+                }
             }
         }
         ToolDefs.DELETE_FILE -> {
@@ -2604,14 +2955,22 @@ class AgentEngine(
                 args?.optString("path", "") ?: "",
                 args?.optString("name", "") ?: "",
                 args?.optString("branch", "") ?: "",
+                args?.optString("new_branch", "") ?: "",
+                args?.optString("from_branch", "") ?: "",
+                args?.optString("head", "") ?: "",
+                args?.optString("base", "") ?: "",
             ).filter { it.isNotBlank() }.joinToString(" ")
             else -> ""
         }
-        val safeDetail = AgentToolPolicy.redactSecrets(detail)
+        // Control-stripped like card detail (pass-5 M5): a
+        // newline in path/branch must not forge card lines in
+        // the summary above the detail, or in history.
+        val safeDetail = AgentToolPolicy.cardField(detail, 200)
+        val safeName = AgentToolPolicy.cardField(name, 128)
         return if (safeDetail.isBlank()) {
-            name
+            safeName
         } else {
-            "$name $safeDetail".take(120)
+            "$safeName $safeDetail".take(160)
         }
     }
 
@@ -2643,8 +3002,22 @@ class AgentEngine(
         history: List<ChatMessage>,
         usedIds: MutableSet<String>,
         allowedToolNames: Set<String> = ToolDefs.ALL_TOOL_NAMES,
-    ): List<WireMessage> =
-        history.takeLast(config.maxHistoryMessages).flatMapIndexed { msgIndex, message ->
+    ): List<WireMessage> {
+        val window = history.takeLast(config.maxHistoryMessages)
+        // Echo budget across the whole window, newest first
+        // (pass-5 M2): one turn may store 240 calls on a single
+        // assistant row; capping that row at the per-round batch
+        // size hid most of its own results next turn. Result
+        // chars are still pruned to budget before each round.
+        val echoQuota = IntArray(window.size)
+        var quotaLeft = MAX_HISTORY_ECHO_CALLS
+        for (i in window.indices.reversed()) {
+            if (quotaLeft <= 0) break
+            val take = minOf(window[i].toolCalls.size, quotaLeft)
+            echoQuota[i] = take
+            quotaLeft -= take
+        }
+        return window.flatMapIndexed { msgIndex, message ->
             val content = AgentToolPolicy.redactSecrets(
                 message.content.take(MAX_HISTORY_CHARS),
             )
@@ -2655,11 +3028,11 @@ class AgentEngine(
                 MessageRole.ASSISTANT -> {
                     val paired = ArrayList<Pair<WireToolCall, String>>()
                     val omittedNames = ArrayList<String>()
-                    // Cap echoed calls per stored message (H4):
-                    // unbounded stored toolCalls must not replay
-                    // wholesale subject only to later pruning.
+                    // Newest calls of the row within its quota
+                    // (pass-5 M2); older ones collapse to the
+                    // omitted note below.
                     val storedCalls = message.toolCalls
-                        .take(config.maxToolCallsPerRound)
+                        .takeLast(echoQuota[msgIndex])
                     if (message.toolCalls.size > storedCalls.size) {
                         omittedNames.add(
                             "${message.toolCalls.size - storedCalls.size} " +
@@ -2734,6 +3107,7 @@ class AgentEngine(
                 MessageRole.ERROR -> emptyList() // error bubbles are UI, not context
             }
         }
+    }
 
     /**
      * The tool-result text stored on a finished [ToolCall]
@@ -3012,8 +3386,11 @@ class AgentEngine(
         private const val MAX_QUESTIONS_PER_TURN = 3
         private const val MAX_USER_WIRE_CHARS = 32_000
         private const val MAX_PERSISTED_USER_CHARS = 64_000
-        /** Streamed chars held back for split-secret redaction (M6). */
-        private const val DELTA_HOLDBACK_CHARS = 64
+        /**
+         * Streamed chars held back for split-secret redaction:
+         * longer than a JWT/Bearer credential, not 64 (pass-5 M7).
+         */
+        private const val DELTA_HOLDBACK_CHARS = 512
         private const val MAX_ASSISTANT_ECHO_CHARS = 4_000
         private const val MAX_STORED_RESULT_CHARS = 4_000
         private const val MAX_ROUND_DEADLINE_MS = 180_000L
@@ -3071,6 +3448,7 @@ class AgentEngine(
         /** Small fields kept when arguments must be stubbed wholesale. */
         private val IDENTIFYING_ARG_KEYS = listOf(
             "path", "owner", "repo", "branch", "name",
+            "new_branch", "from_branch", "head", "base",
         )
 
         // Wire pruning (see pruneWireToolResults).
@@ -3081,16 +3459,31 @@ class AgentEngine(
         private const val PRUNED_HEAD_KEEP_RESULTS = 12
         private const val MIN_KEPT_TOOL_RESULT_CHARS = 2_000
 
-        /** Legacy/global checkpoints older than this never resume (M4). */
-        private const val MAX_LEGACY_CHECKPOINT_AGE_MS =
+        /** Checkpoints older than this never resume (M4/L2). */
+        private const val MAX_CHECKPOINT_AGE_MS =
             7L * 24L * 60L * 60L * 1_000L
+        private const val MAX_CHECKPOINT_FUTURE_SKEW_MS =
+            24L * 60L * 60L * 1_000L
+        /** Stop-before-register intent window (pass-5 M6). */
+        private const val PENDING_CANCEL_WINDOW_MS = 5_000L
+        /** Persisted private-read seed lifetime (pass-5 H3). */
+        private const val MAX_PRIVATE_SEED_AGE_MS =
+            7L * 24L * 60L * 60L * 1_000L
+        /** Cumulative outbound budget window (pass-5 H3). */
+        private const val OUTBOUND_BUDGET_WINDOW_MS =
+            24L * 60L * 60L * 1_000L
+        /** Pre-authorised edits per turn (pass-5 M4). */
+        private const val MAX_PREAUTHORIZED_EDITS = 100
+        private const val MAX_PREAUTHORIZED_CHARS = 2_000_000
+        /** Confirmation card detail cap; risks reserve first. */
+        private const val CARD_DETAIL_MAX_CHARS = 6_000
+        /** History tool calls echoed per turn, newest (M2). */
+        private const val MAX_HISTORY_ECHO_CALLS = 160
         private const val STATE_RUNNING = "running"
         private const val STATE_INTERRUPTED = "interrupted"
         private const val STATE_QUESTION = "question_pending"
 
         private const val KEY_CP_PREFIX = "cp_"
-        private const val KEY_CP_SESSION = "cp_session_id"
-        private const val KEY_CP_TURN = "cp_turn_id"
         private val CP_SUFFIXES = listOf(
             "session_id", "turn_id", "round", "state",
             "updated_at_ms", "partial_tail",
@@ -3309,6 +3702,40 @@ object AgentToolPolicy {
             .trim()
             .take(cap)
 
+    /**
+     * How much of the streamed-text [holdback] may emit now
+     * (pass-5 M7): keep the last [holdbackChars] unemitted, and
+     * never cut inside a private-key block or a long unbroken
+     * token (JWT/Bearer form) — emitting its prefix leaks most
+     * of the secret before redaction can match the whole shape.
+     * A pathological single token over 4k chars emits anyway so
+     * the buffer cannot grow without bound.
+     */
+    fun deltaEmitLength(holdback: String, holdbackChars: Int): Int {
+        if (holdback.length <= holdbackChars) return 0
+        var cut = holdback.length - holdbackChars
+        val beginAt = holdback.lastIndexOf("-----BEGIN", cut)
+        if (beginAt >= 0 &&
+            !holdback.substring(beginAt, cut)
+                .contains("-----END")
+        ) {
+            cut = beginAt
+        }
+        if (cut <= 0) return 0
+        val tokenStart = holdback.lastIndexOfAny(
+            charArrayOf(' ', '\n', '\t', '\r'), cut - 1,
+        ) + 1
+        // Cut lands inside a long token: hold the whole token
+        // even if its end already arrived in the holdback —
+        // redaction only sees the emitted prefix otherwise.
+        if (!holdback[cut].isWhitespace() && cut - tokenStart > 32 &&
+            !(tokenStart == 0 && holdback.length > 4_096)
+        ) {
+            cut = tokenStart
+        }
+        return cut.coerceAtLeast(0)
+    }
+
     /** Structured GitHub confirmation risks (pass-4 H1/L4). */
     data class GitHubRiskAssessment(
         /** confirm_* flag names to inject after approval. */
@@ -3470,15 +3897,28 @@ object AgentToolPolicy {
             val identifying = LinkedHashMap<String, JsonValue>(
                 parsed.entries.filterKeys { it in IDENTIFYING_FIELDS }
                     .mapValues { (key, value) ->
-                        if (value is JsonValue.Str &&
-                            key in setOf("title", "name")
-                        ) {
-                            JsonValue.Str(normalizeTitle(value.value))
-                        } else {
-                            normalizeForLoop(value)
+                        when {
+                            value is JsonValue.Str && key == "title" ->
+                                JsonValue.Str(normalizeTitle(value.value))
+                            // Repo names: digits are identity
+                            // (app1 != app2, pass-5 M1); only
+                            // case/whitespace normalise.
+                            value is JsonValue.Str && key == "name" ->
+                                JsonValue.Str(
+                                    value.value.trim().lowercase(),
+                                )
+                            else -> normalizeForLoop(value)
                         }
                     },
             )
+            // Labels distinguish otherwise-identical issues.
+            (parsed["labels"]?.asArray()?.items ?: emptyList())
+                .mapNotNull { it.asStringOrNull() }
+                .takeIf { it.isNotEmpty() }?.let { labels ->
+                    identifying["labels"] = JsonValue.Arr(
+                        labels.sorted().map { JsonValue.Str(it) },
+                    )
+                }
             val body = parsed.optString("body")
                 .ifBlank { parsed.optString("description") }
             if (body.isNotBlank()) {
@@ -3505,10 +3945,25 @@ object AgentToolPolicy {
                                     .sorted()
                                     .map { JsonValue.Str(it) },
                             ),
+                            // Different prompt = different work
+                            // (pass-5 M1), even with same titles.
+                            "prompt_hash" to JsonValue.Str(
+                                hashText(
+                                    (obj?.optString("prompt") ?: "")
+                                        .trim(),
+                                ),
+                            ),
                         ),
                     )
                 }
-            JsonValue.Obj(linkedMapOf("slices" to JsonValue.Arr(slices)))
+            JsonValue.Obj(
+                linkedMapOf(
+                    "goal_hash" to JsonValue.Str(
+                        hashText(parsed.optString("goal").trim()),
+                    ),
+                    "slices" to JsonValue.Arr(slices),
+                ),
+            )
         } else {
             normalizeForLoop(parsed)
         }
@@ -3524,7 +3979,7 @@ object AgentToolPolicy {
     )
     private val IDENTIFYING_FIELDS = setOf(
         "owner", "repo", "path", "branch", "head", "base", "title",
-        "name", "new_branch", "issue_number",
+        "name", "new_branch", "from_branch", "issue_number",
     )
 
     private fun normalizeTitle(title: String): String =
@@ -3545,9 +4000,13 @@ object AgentToolPolicy {
             LinkedHashMap(
                 value.entries.mapValues { (entryKey, entry) ->
                     if (entry is JsonValue.Str &&
-                        entryKey in setOf("title", "name", "goal")
+                        entryKey in setOf("title", "goal")
                     ) {
                         JsonValue.Str(normalizeTitle(entry.value))
+                    } else if (entry is JsonValue.Str &&
+                        entryKey == "name"
+                    ) {
+                        JsonValue.Str(entry.value.trim().lowercase())
                     } else {
                         normalizeForLoop(entry, entryKey)
                     }
@@ -3617,6 +4076,12 @@ object AgentToolPolicy {
         "message_id" to 200, "name_query" to 200,
         "status" to 50, "goal" to 2_000, "architecture" to 8_000,
         "question" to 1_000,
+    )
+    /** Identifying fields that must never carry control chars. */
+    private val NO_CONTROL_FIELDS = setOf(
+        "path", "owner", "repo", "name", "branch", "new_branch",
+        "from_branch", "head", "base", "ref", "url", "state",
+        "status", "message_id",
     )
     private const val MAX_PAYLOAD_CHARS = 2_000_000
     /** GitHub handler caps, mirrored so validation fails early (M10). */
@@ -3736,6 +4201,14 @@ object AgentToolPolicy {
                         return "Argument $key for $name is too long " +
                             "(${text.length} chars, max $cap)."
                     }
+                    // Newline forging via identifying fields
+                    // (pass-5 M5) fails before any card.
+                    if (key in NO_CONTROL_FIELDS &&
+                        text.any { it.code < 0x20 || it.code == 0x7f }
+                    ) {
+                        return "Argument $key for $name must not " +
+                            "contain control characters."
+                    }
                 }
                 key in BOOLEAN_FIELDS -> {
                     if (value.asBooleanOrNull() == null) {
@@ -3818,6 +4291,13 @@ object AgentToolPolicy {
                         if (text.length > 50) {
                             return "Each label must be at most 50 chars."
                         }
+                        if (text.any {
+                                it.code < 0x20 || it.code == 0x7f
+                            }
+                        ) {
+                            return "Labels must not contain " +
+                                "control characters."
+                        }
                     }
                 }
             }
@@ -3828,6 +4308,7 @@ object AgentToolPolicy {
                     return "Argument files must contain 1-50 files."
                 }
                 val seenPaths = HashSet<String>()
+                var totalContentChars = 0
                 for (item in files) {
                     val obj = item.asObject()
                         ?: return "Each files entry must be an object."
@@ -3846,6 +4327,10 @@ object AgentToolPolicy {
                     if (path.length > 512) {
                         return "A files entry path is too long (max 512)."
                     }
+                    if (path.any { it.code < 0x20 || it.code == 0x7f }) {
+                        return "A files entry path must not " +
+                            "contain control characters."
+                    }
                     if (!seenPaths.add(path)) {
                         return "Duplicate files entry path: $path."
                     }
@@ -3855,6 +4340,13 @@ object AgentToolPolicy {
                         return "A files entry content is too large " +
                             "(max $MAX_GITHUB_CONTENT_CHARS chars)."
                     }
+                    totalContentChars += content.length
+                }
+                // Handler total cap, enforced pre-card (pass-5 L1).
+                if (totalContentChars > MAX_GITHUB_CONTENT_CHARS) {
+                    return "Argument files total content is too " +
+                        "large ($totalContentChars chars, max " +
+                        "$MAX_GITHUB_CONTENT_CHARS). Split the push."
                 }
             }
             ToolDefs.DELEGATE_SLICES -> {

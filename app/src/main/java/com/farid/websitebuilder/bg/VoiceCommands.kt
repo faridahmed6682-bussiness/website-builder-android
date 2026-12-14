@@ -210,20 +210,29 @@ object VoiceCommands {
     private fun stripFillers(normalized: String): String {
         if (normalized.isEmpty()) return normalized
         val words = normalized.split(' ').toMutableList()
-        // Multi-word fillers ("ঠিক আছে থামো", pass-4 L11) never matched
-        // the single-word set; check the two-word form first.
-        while (words.size > 2 &&
-            "${words[0]} ${words[1]}" in FILLERS
-        ) {
-            words.removeAt(0); words.removeAt(0)
+        // Interleave multi-word ("ঠিক আছে", pass-4 L11) and single-word
+        // fillers until stable (pass-5 L8): "please ঠিক আছে থামো" used
+        // to miss because the two-word check ran before "please" went.
+        var changed = true
+        while (changed && words.size > 1) {
+            changed = false
+            if (words.size > 2 &&
+                "${words[0]} ${words[1]}" in FILLERS
+            ) {
+                words.removeAt(0); words.removeAt(0); changed = true
+            } else if (words.first() in FILLERS) {
+                words.removeAt(0); changed = true
+            }
+            if (words.size > 2 &&
+                "${words[words.lastIndex - 1]} ${words.last()}" in FILLERS
+            ) {
+                words.removeAt(words.lastIndex)
+                words.removeAt(words.lastIndex)
+                changed = true
+            } else if (words.size > 1 && words.last() in FILLERS) {
+                words.removeAt(words.lastIndex); changed = true
+            }
         }
-        while (words.size > 2 &&
-            "${words[words.lastIndex - 1]} ${words.last()}" in FILLERS
-        ) {
-            words.removeAt(words.lastIndex); words.removeAt(words.lastIndex)
-        }
-        while (words.size > 1 && words.first() in FILLERS) words.removeAt(0)
-        while (words.size > 1 && words.last() in FILLERS) words.removeAt(words.lastIndex)
         return words.joinToString(" ")
     }
 
@@ -357,7 +366,10 @@ object VoiceCommands {
     /** Last [budget] chars of [text], cut at a word/grapheme boundary. */
     private fun tailCut(text: String, budget: Int): String {
         if (text.length <= budget) return text
-        val window = text.substring(text.length - budget)
+        if (budget <= 1) return "…".take(budget.coerceAtLeast(0))
+        // Pass-5 L8: the leading "…" counts against the budget; taking
+        // a full-budget window first returned budget+1 chars.
+        val window = text.substring(text.length - (budget - 1))
         val space = window.indexOf(' ')
         val cut = if (space in 1 until budget / 2) {
             window.substring(space + 1)
@@ -552,9 +564,9 @@ object VoiceCommands {
      * Pass-4 M3(b): a short final while a question is pending is an
      * answer, UNLESS it is recognizably an echo slice of the spoken
      * options line itself — numbered ("১ হ্যাঁ"), the intro
-     * ("বিকল্পগুলো হলো…"), or a >=3-word verbatim run from the line.
-     * A bare one/two-word answer ("হ্যাঁ", "বন্ধ করো") stays an answer
-     * even though the options contain those words.
+     * ("বিকল্পগুলো হলো…"), or a >=2-word verbatim run from the line
+     * (pass-5 M5b). A bare one-word answer ("হ্যাঁ") stays an answer
+     * even though the options contain that word.
      */
     fun isOptionsEcho(heard: String, optionsLine: String?): Boolean {
         if (optionsLine.isNullOrBlank()) return false
@@ -571,14 +583,141 @@ object VoiceCommands {
         ) {
             return true
         }
-        if (heardTokens.size < 3) return false
-        // Contiguous verbatim run of >=3 tokens inside the options line.
+        // Contiguous verbatim run inside the options line. Pass-5 M5(b):
+        // a two-word verbatim option ("চালু রাখো") heard while the
+        // options are still speaking is echo, not the answer — the old
+        // <3-token exemption submitted it and cleared questionPending.
+        // (Callers only ask while speech is playing; a genuine answer
+        // repeated after speech ends is not checked here.) Single-word
+        // answers stay exempt above: "হ্যাঁ" is too likely genuine.
+        if (heardTokens.size > optionTokens.size) return false
         return (0..optionTokens.size - heardTokens.size).any { start ->
             optionTokens.subList(start, start + heardTokens.size) == heardTokens
         }
     }
 
     private val OPTION_INTRO_TOKENS = setOf("বিকল্পগুলো", "options")
+
+    /**
+     * Pass-5 M5(a): a command final/partial that is an exact-phrase
+     * slice of the speech currently playing is TTS echo, not the user —
+     * the help line itself contains থামো/আবার বলো/কল শেষ করো, and its
+     * echo used to stop/repeat/end the call. Containment is on the
+     * filler-stripped, repeat-collapsed command core, token-wise.
+     * Callers only ask while speaking; the same words after speech
+     * ends are genuine commands again.
+     */
+    fun isCommandEcho(heard: String, spoken: String?): Boolean {
+        if (spoken.isNullOrBlank()) return false
+        val core = collapseRepeats(stripFillers(normalize(heard)))
+        if (core.isEmpty()) return false
+        if (classify(core) == VoiceIntent.AGENT_TURN) return false
+        val coreTokens = core.split(' ').filter { it.isNotEmpty() }
+        val spokenTokens = normalize(spoken)
+            .split(' ').filter { it.isNotEmpty() }
+        if (coreTokens.size > spokenTokens.size) return false
+        return (0..spokenTokens.size - coreTokens.size).any { start ->
+            spokenTokens.subList(start, start + coreTokens.size) == coreTokens
+        }
+    }
+
+    /**
+     * Pass-5 M5(c): a long (>8-word) answer to a pending question that
+     * merely overlaps the question is genuine unless it is near-verbatim
+     * echo (>=90% shared words) or an options-line slice. The old
+     * 60%-overlap drop lost exactly these answers.
+     */
+    fun isLongPendingAnswerExempt(
+        heard: String,
+        spoken: String?,
+        optionsLine: String?,
+    ): Boolean {
+        val words = normalize(heard).split(' ').filter { it.isNotEmpty() }
+        if (words.size <= 8) return false
+        if (isOptionsEcho(heard, optionsLine)) return false
+        if (spoken.isNullOrBlank()) return true
+        val heardWords = words.filter { it.length > 1 }.toSet()
+        if (heardWords.isEmpty()) return false
+        val spokenWords = normalize(spoken)
+            .split(' ').filter { it.length > 1 }.toSet()
+        val overlap = heardWords.count { it in spokenWords }
+        return overlap * 10 < heardWords.size * 9 // < 90% shared
+    }
+
+    // ------------------------------------------------------------------
+    // Pass-5 pure decisions (M1/M2/M3, unit-tested)
+    // ------------------------------------------------------------------
+
+    enum class RouteHoldAction { NONE, WARN, DROP }
+
+    /** Noisy-route held speech: warn once, then drop stale speech. */
+    fun routeHoldAction(
+        heldElapsedMs: Long,
+        alreadyWarned: Boolean,
+        warnMs: Long,
+        maxMs: Long,
+    ): RouteHoldAction = when {
+        heldElapsedMs > maxMs -> RouteHoldAction.DROP
+        heldElapsedMs > warnMs && !alreadyWarned -> RouteHoldAction.WARN
+        else -> RouteHoldAction.NONE
+    }
+
+    /** Only hold the route when speech exists or is on its way (M1). */
+    fun shouldSetRouteHold(
+        hasCurrentSpeech: Boolean,
+        bridgeSpeaking: Boolean,
+        runningTurn: Boolean,
+        queuedTurns: Int,
+    ): Boolean =
+        hasCurrentSpeech || bridgeSpeaking || runningTurn || queuedTurns > 0
+
+    /**
+     * Watchdog activity (M1): a running turn counts even route-held
+     * (the build is progressing), but held-not-playing speech does not
+     * — it used to defeat the muted idle timeout forever.
+     */
+    fun isWatchdogActivity(
+        runningTurn: Boolean,
+        speaking: Boolean,
+        routeHeld: Boolean,
+    ): Boolean = runningTurn || (speaking && !routeHeld)
+
+    enum class TapAction { UNMUTE_ONLY, FORWARD_TO_SERVICE }
+
+    /**
+     * Panel tap routing (M3): muted unmutes only; everything else —
+     * including THINKING and focus-suspended — forwards to the service,
+     * which owns suspended re-request and thinking feedback. The old
+     * panel THINKING early-return blocked both recoveries.
+     */
+    fun tapAction(muted: Boolean, focusSuspended: Boolean): TapAction =
+        if (muted && !focusSuspended) {
+            TapAction.UNMUTE_ONLY
+        } else {
+            // Muted+suspended forwards too: the service tap handler
+            // unmutes AND re-requests focus; a plain unmute would
+            // leave the call suspended with the mic open.
+            TapAction.FORWARD_TO_SERVICE
+        }
+
+    /**
+     * Notification status guard (M2): bridge progress/summary lines
+     * must not overwrite the focus-suspended notice while suspended.
+     */
+    fun shouldReplaceCallStatus(
+        focusSuspended: Boolean,
+        incomingIsSuspensionNotice: Boolean,
+    ): Boolean = !focusSuspended || incomingIsSuspensionNotice
+
+    /**
+     * Truncate without splitting a surrogate pair / grapheme (L8):
+     * status activity `take(80)` could leave a lone high surrogate.
+     */
+    fun truncateGraphemeSafe(text: String, maxChars: Int): String {
+        if (maxChars <= 0) return ""
+        if (text.length <= maxChars) return text
+        return graphemeSafeEnd(text.substring(0, maxChars))
+    }
 
     /** Fixed spoken lines, in the language of the user's last utterance. */
     fun line(kind: VoiceLine, language: VoiceLanguage): String = when (language) {

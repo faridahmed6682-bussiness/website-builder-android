@@ -322,7 +322,10 @@ class GitHubOAuth(
                     }
                     throw e
                 }
+                // Pass-5 M7: an `error` field wins over any token
+                // riding in the same body.
                 val accessToken = json.str("access_token")
+                    ?.takeIf { json.str("error") == null }
                 if (!accessToken.isNullOrBlank()) {
                     val tokenType = json.str("token_type")
                     if (!tokenType.isNullOrBlank() &&
@@ -340,9 +343,11 @@ class GitHubOAuth(
                     // Pass-4 M6: persist the scopes GitHub actually
                     // granted, so excess-scope warnings can fire.
                     val grantedScopes = if (json.containsKey("scope")) {
-                        (json.str("scope") ?: "")
-                            .split(' ', ',').map { it.trim() }
-                            .filter { it.isNotEmpty() }
+                        sanitizeGitHubGrantedScopes(
+                            (json.str("scope") ?: "")
+                                .split(' ', ',').map { it.trim() }
+                                .filter { it.isNotEmpty() },
+                        )
                             .also {
                                 requireRepoWriteScope(it, device.generation)
                             }
@@ -361,13 +366,15 @@ class GitHubOAuth(
                 when (val error = json.str("error")) {
                     "authorization_pending" -> Unit // keep polling
                     "slow_down" -> {
-                        // Adopt the server-sent interval when present (L3).
-                        val serverInterval = json.long("interval")
-                        intervalSec = if (serverInterval != null) {
-                            serverInterval.coerceIn(1L, 60L)
-                        } else {
-                            (intervalSec + SLOW_DOWN_EXTRA_SEC).coerceAtMost(60L)
-                        }
+                        // Pass-5 L6: slow_down only ever RAISES the
+                        // interval — a server-sent interval lower
+                        // than the current one must not make the
+                        // poll hammer the token endpoint.
+                        val serverInterval = json.long("interval") ?: 0L
+                        intervalSec = maxOf(
+                            intervalSec + SLOW_DOWN_EXTRA_SEC,
+                            serverInterval,
+                        ).coerceAtMost(60L)
                     }
                     "expired_token" -> throw fail(
                         error,
@@ -487,6 +494,10 @@ class GitHubOAuth(
             accountLabel = user.login,
             verified = true,
             grantedScopes = user.oauthScopes ?: emptyList(),
+            // Pass-5 M1: pasting a workflow-scoped PAT is itself
+            // the explicit opt-in (help text says so); scopes are
+            // still displayed on the card.
+            workflowOptIn = user.oauthScopes?.contains("workflow") == true,
             expectedGeneration = snapshotGeneration,
         )
         if (!saved) throw superseded()
@@ -609,9 +620,11 @@ class GitHubOAuth(
             )
         }
         val grantedScopes = if (json.containsKey("scope")) {
-            (json.str("scope") ?: "")
-                .split(' ', ',').map { it.trim() }
-                .filter { it.isNotEmpty() }
+            sanitizeGitHubGrantedScopes(
+                (json.str("scope") ?: "")
+                    .split(' ', ',').map { it.trim() }
+                    .filter { it.isNotEmpty() },
+            )
                 .also { requireRepoWriteScope(it, generation) }
         } else {
             null
@@ -772,6 +785,11 @@ class GitHubOAuth(
             refreshToken = refreshToken,
             grantedScopes = grantedScopes ?: user?.oauthScopes
                 ?: emptyList(),
+            // Pass-5 M1: opt-in is recorded only when THIS flow
+            // requested workflow (the explicit opt-in button). A
+            // workflow grant appearing on a default-scope flow
+            // (legacy grant) warns as excess instead.
+            workflowOptIn = device?.scopes?.contains("workflow") == true,
             expectedGeneration = device?.snapshotGeneration,
         )
         if (!saved) throw superseded()
@@ -912,9 +930,12 @@ class GitHubOAuth(
             .post(body)
             .build()
         val call = http.newCall(request)
-        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion {
-            cause -> if (cause is CancellationException) call.cancel()
-        }
+        // Pass-5 (google-audit pattern): the old
+        // invokeOnCompletion handler (onCancelling=false by
+        // default) fired only on job completion, after the
+        // finally-dispose — cancellation never cancelled the
+        // call. withCallCancellation's watcher child does.
+        withCallCancellation({ call.cancel() }) {
         try {
             call.execute().use { response ->
                 val text = readBodyCapped(response)
@@ -923,11 +944,15 @@ class GitHubOAuth(
                 }.getOrNull()
                 // GitHub reports device-flow errors as JSON (often HTTP
                 // 200 with an "error" field); hand those to the caller.
-                // A token in an error-status response is not trusted.
-                if (json != null &&
-                    (response.isSuccessful || json.str("error") != null)
-                ) {
-                    json
+                // Pass-5 M7: a token/device code in an ERROR-status
+                // response is stripped, never honoured — only the
+                // error survives (sanitizeGitHubOAuthResponse).
+                val sanitized = sanitizeGitHubOAuthResponse(
+                    response.isSuccessful,
+                    json,
+                )
+                if (sanitized != null) {
+                    sanitized
                 } else {
                     throw GitHubOAuthException(
                         "http_${response.code}",
@@ -958,8 +983,7 @@ class GitHubOAuth(
                 setFailedState(wrapped.message!!)
             }
             throw wrapped
-        } finally {
-            cancelHandle.dispose()
+        }
         }
     }
 

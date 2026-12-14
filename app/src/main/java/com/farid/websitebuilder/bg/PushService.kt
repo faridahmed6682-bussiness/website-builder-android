@@ -31,7 +31,11 @@ import com.google.firebase.messaging.RemoteMessage
  * background notification-payload push is displayed by FCM itself and
  * its tap intent carries raw data keys, not `bg_chat_id`, so deep
  * linking is lost), and send needs_input pushes at high FCM priority
- * so they break Doze.
+ * so they break Doze. P5-BG-11: do NOT duplicate a local
+ * resume/needs-input prompt for the same job — pushes post on their
+ * own id range ([Notifications.pushId]) so they cannot replace the
+ * local prompt, and an `interrupted`/`resume` type push carries the
+ * resume flag so its tap resumes instead of only opening the chat.
  *
  * Notification-payload messages received while the app is backgrounded are
  * displayed by the system/FCM itself (on the manifest's
@@ -66,6 +70,11 @@ class PushService : FirebaseMessagingService() {
         val jobId = data["job_id"]?.takeIf { it.isNotBlank() }
         val needsInput = data["needs_input"]?.equals("true", ignoreCase = true) == true ||
             data["type"] == "needs_input"
+        // P5-BG-11: interrupted/resume pushes resume on tap, like the
+        // local resume prompt; other types only open the chat.
+        val resumeJob = data["type"] in setOf(
+            "interrupted", "agent_interrupted", "resume"
+        )
 
         // Forward the whole data payload as push_* extras so future
         // deep-link types need no service change; bg_chat_id / bg_job_id
@@ -117,12 +126,14 @@ class PushService : FirebaseMessagingService() {
                     requestCode = Notifications.pushRequestCode(idSeed),
                     chatId = chatId,
                     jobId = jobId,
+                    resumeJob = resumeJob,
                     extras = extras,
                 )
             )
             .build()
 
-        Notifications.notifySafe(this, Notifications.doneId(idSeed), notification)
+        // P5-BG-11: own id range — never replace the local prompt.
+        Notifications.notifySafe(this, Notifications.pushId(idSeed), notification)
     }
 
     /**
@@ -150,7 +161,7 @@ class PushService : FirebaseMessagingService() {
             )
             .build()
         Notifications.notifySafe(
-            this, Notifications.doneId("push-deleted"), notification
+            this, Notifications.pushId("push-deleted"), notification
         )
         BootReceiver.enqueueResumeCheck(this)
     }

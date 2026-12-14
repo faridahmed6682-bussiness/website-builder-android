@@ -120,20 +120,18 @@ class SessionStore(private val dir: File) {
         val zombies = sessions.filter { it.id in tombstones }
         if (zombies.isEmpty()) return
         writeIndex(sessions.filterNot { it.id in tombstones })
-        for (zombie in zombies) {
-            runCatching { messagesFile(zombie.id).delete() }
-            runCatching { previousMessagesFile(zombie.id).delete() }
-            runCatching { legacyMessagesFile(zombie.id).delete() }
-            deleteQuarantineOf(messagesFile(zombie.id).name)
-            deleteQuarantineOf(previousMessagesFile(zombie.id).name)
-            deleteQuarantineOf(legacyMessagesFile(zombie.id).name)
-        }
+        val liveIds = sessions.filterNot { it.id in tombstones }
+            .map { it.id }.toSet()
+        for (zombie in zombies) deleteOwnMessageFiles(zombie.id, liveIds)
     }
 
     /** Owning account uid hash for [sessionId], or "" when unowned. */
     fun ownerHash(sessionId: String): String = synchronized(LOCK) {
         readOwners()[sessionId] ?: ""
     }
+
+    /** All owner stamps in ONE parse (pass 5 M3 batch filtering). */
+    fun ownersMap(): Map<String, String> = synchronized(LOCK) { readOwners() }
 
     /** Stamp the owning account (ChatSync, on push/pull). Hash only. */
     fun stampOwner(sessionId: String, ownerUidHash: String) {
@@ -224,14 +222,9 @@ class SessionStore(private val dir: File) {
             if (zombies.isNotEmpty()) {
                 writeIndex(sessions.filterNot { it.id in pruned })
             }
-            for (id in pruned) {
-                runCatching { messagesFile(id).delete() }
-                runCatching { previousMessagesFile(id).delete() }
-                runCatching { legacyMessagesFile(id).delete() }
-                deleteQuarantineOf(messagesFile(id).name)
-                deleteQuarantineOf(previousMessagesFile(id).name)
-                deleteQuarantineOf(legacyMessagesFile(id).name)
-            }
+            val liveAfterPrune = sessions.filterNot { it.id in pruned }
+                .map { it.id }.toSet()
+            for (id in pruned) deleteOwnMessageFiles(id, liveAfterPrune)
             pruned.forEach { tombstones.remove(it) }
             writeJsonAtomic(tombstoneFile, tombstones)
             val liveIds = readIndex().map { it.id }.toSet()
@@ -361,10 +354,18 @@ class SessionStore(private val dir: File) {
     ): Boolean = synchronized(LOCK) {
         require(sessionId.isNotBlank()) { "sessionId must not be blank" }
         val sessions = readIndex()
+        val otherLiveIds = sessions.map { it.id }
+            .filter { it != sessionId }.toSet()
         val existed = sessions.any { it.id == sessionId } ||
             messagesFile(sessionId).isFile ||
-            previousMessagesFile(sessionId).isFile ||
-            legacyMessagesFile(sessionId).isFile
+            (previousMessagesFile(sessionId).isFile &&
+                !isAnotherRowsCurrentFile(
+                    previousMessagesFile(sessionId), sessionId, otherLiveIds,
+                )) ||
+            (legacyMessagesFile(sessionId).isFile &&
+                !isAnotherRowsCurrentFile(
+                    legacyMessagesFile(sessionId), sessionId, otherLiveIds,
+                ))
         // Stamp rule (pass 3 C1): an explicit stamp wins only when
         // newer; no stamp + already tombstoned + no live row reuses
         // the ORIGINAL delete stamp, so launch retries are
@@ -381,12 +382,7 @@ class SessionStore(private val dir: File) {
         if (sessions.any { it.id == sessionId }) {
             writeIndex(sessions.filterNot { it.id == sessionId })
         }
-        runCatching { messagesFile(sessionId).delete() }
-        runCatching { previousMessagesFile(sessionId).delete() }
-        runCatching { legacyMessagesFile(sessionId).delete() }
-        deleteQuarantineOf(messagesFile(sessionId).name)
-        deleteQuarantineOf(previousMessagesFile(sessionId).name)
-        deleteQuarantineOf(legacyMessagesFile(sessionId).name)
+        deleteOwnMessageFiles(sessionId, otherLiveIds)
         existed
     }
 
@@ -414,10 +410,14 @@ class SessionStore(private val dir: File) {
     ) {
         val row = readIndex().firstOrNull { it.id == sessionId } ?: return
         if (row.messageCount == all.size) return
+        val otherLiveIds = readIndex().map { it.id }
+            .filter { it != sessionId }.toSet()
         val file = listOf(
             messagesFile(sessionId), previousMessagesFile(sessionId),
             legacyMessagesFile(sessionId),
-        ).firstOrNull { it.isFile }
+        ).firstOrNull {
+            it.isFile && !isAnotherRowsCurrentFile(it, sessionId, otherLiveIds)
+        }
         val fileStamp = file?.lastModified() ?: 0L
         val stamp = maxOf(
             row.updatedAtMs,
@@ -624,23 +624,67 @@ class SessionStore(private val dir: File) {
                 }
             }
         } ?: return emptyList()
-        return root.mapNotNull { item ->
+        val parsed = root.mapNotNull { item ->
             val map = item as? Map<*, *> ?: return@mapNotNull null
             @Suppress("UNCHECKED_CAST")
             sessionFromMap(map as Map<String, Any?>)
         }
+        // Duplicate ids (pass 5 L2): keep the newest row per id so
+        // the drawer never shows duplicates and upsert is unambiguous.
+        val byId = LinkedHashMap<String, Session>()
+        for (session in parsed) {
+            val existing = byId[session.id]
+            if (existing == null || session.updatedAtMs > existing.updatedAtMs) {
+                byId[session.id] = session
+            }
+        }
+        return byId.values.toList()
     }
 
     private fun writeIndex(sessions: List<Session>) {
         writeJsonAtomic(indexFile, sessions.map { sessionToMap(it) })
     }
 
+    /**
+     * Pass 5 H1: a previous/legacy stem is a verbatim safe id shape,
+     * so the file at that name may be ANOTHER live chat's current
+     * message file (crafted id created first). It is only this
+     * chat's migrated copy when no other live row's current file
+     * is that path.
+     */
+    private fun isAnotherRowsCurrentFile(
+        candidate: File,
+        sessionId: String,
+        liveIds: Set<String>? = null,
+    ): Boolean {
+        if (candidate.path == messagesFile(sessionId).path) return false
+        val ids = liveIds ?: runCatching {
+            readIndex().map { it.id }.toSet()
+        }.getOrDefault(emptySet())
+        return ids.any { it != sessionId && messagesFile(it).path == candidate.path }
+    }
+
+    private fun deleteOwnMessageFiles(sessionId: String, liveIds: Set<String>) {
+        for (file in listOf(
+            messagesFile(sessionId), previousMessagesFile(sessionId),
+            legacyMessagesFile(sessionId),
+        ).distinctBy { it.path }) {
+            if (isAnotherRowsCurrentFile(file, sessionId, liveIds)) continue
+            runCatching { file.delete() }
+            deleteQuarantineOf(file.name)
+        }
+    }
+
     private fun readMessages(sessionId: String): List<ChatMessage> {
         var file = messagesFile(sessionId)
-        if (!file.exists() && previousMessagesFile(sessionId).exists()) {
+        if (!file.exists() && previousMessagesFile(sessionId).exists() &&
+            !isAnotherRowsCurrentFile(previousMessagesFile(sessionId), sessionId)
+        ) {
             file = previousMessagesFile(sessionId)
         }
-        if (!file.exists() && legacyMessagesFile(sessionId).exists()) {
+        if (!file.exists() && legacyMessagesFile(sessionId).exists() &&
+            !isAnotherRowsCurrentFile(legacyMessagesFile(sessionId), sessionId)
+        ) {
             file = legacyMessagesFile(sessionId)
         }
         // Lenient per-chat: backup restore first, else quarantine
@@ -664,11 +708,14 @@ class SessionStore(private val dir: File) {
 
     private fun writeMessages(sessionId: String, messages: List<ChatMessage>) {
         writeJsonAtomic(messagesFile(sessionId), messages.map { messageToMap(it) })
-        // Migrated: older-named copies must not shadow or linger.
+        // Migrated: older-named copies must not shadow or linger —
+        // unless that name is another live chat's current file (H1).
         for (old in listOf(
             previousMessagesFile(sessionId), legacyMessagesFile(sessionId),
         )) {
-            if (old.path != messagesFile(sessionId).path) {
+            if (old.path != messagesFile(sessionId).path &&
+                !isAnotherRowsCurrentFile(old, sessionId)
+            ) {
                 runCatching { old.delete() }
                 deleteQuarantineOf(old.name)
             }
@@ -738,7 +785,17 @@ class SessionStore(private val dir: File) {
      * store over every other chat.
      */
     private fun <T> readJsonStrict(file: File, parse: (String) -> T?): T? {
-        val text = readFileTextOrNull(file) ?: return null
+        // Absent primary / directory in place (pass 5 L1): a good
+        // committed .bak still restores instead of reading empty.
+        val text = runCatching { readFileTextOrNull(file) }.getOrNull()
+        if (text == null) {
+            restoreFromBackup(file, parse)?.let { return it }
+            if (!file.exists()) return null
+            throw IOException(
+                "Corrupt store file ${file.name} and no good backup; " +
+                    "refusing to treat it as empty.",
+            )
+        }
         if (text.isNotBlank()) parse(text)?.let { return it }
         restoreFromBackup(file, parse)?.let { return it }
         // Do NOT quarantine here (pass 4 C2): moving the corrupt
@@ -752,13 +809,29 @@ class SessionStore(private val dir: File) {
         )
     }
 
-    /** Lenient read (per-chat message files): see [readJsonStrict]. */
+    /**
+     * Per-chat message read: absent restores a committed .bak (L1);
+     * corrupt with no good backup THROWS and leaves the file in
+     * place (pass 5 M5) — reading empty let the next append
+     * overwrite the whole history with one message.
+     */
     private fun <T> readJsonLenient(file: File, parse: (String) -> T?): T? {
-        val text = readFileTextOrNull(file) ?: return null
+        val text = runCatching { readFileTextOrNull(file) }.getOrNull()
+        if (text == null) {
+            restoreFromBackup(file, parse)?.let { return it }
+            if (!file.exists()) return null
+            throw IOException(
+                "Corrupt message file ${file.name} and no good backup; " +
+                    "refusing to treat history as empty.",
+            )
+        }
         if (text.isNotBlank()) parse(text)?.let { return it }
         restoreFromBackup(file, parse)?.let { return it }
-        quarantine(file)
-        return null
+        quarantineCopy(file)
+        throw IOException(
+            "Corrupt message file ${file.name} and no good backup; " +
+                "refusing to treat history as empty.",
+        )
     }
 
     /**
@@ -774,8 +847,26 @@ class SessionStore(private val dir: File) {
         val backupText = runCatching { readFileTextOrNull(backup) }
             .getOrNull() ?: return null
         if (backupText.isBlank()) return null
+        // Pass 5 M1: .bak is written before the primary, so it can
+        // hold an UNCOMMITTED generation (kill/IO failure between
+        // the writes). Only restore when the commit marker (.gen,
+        // written after the primary lands) matches the backup hash.
+        // No marker = legacy backup-first file, allowed once.
+        val gen = File(dir, file.name + GEN_SUFFIX)
+        if (gen.isFile) {
+            val committed = runCatching { gen.readText().trim() }
+                .getOrNull()
+            if (committed != sha256Hex(backupText.toByteArray(Charsets.UTF_8))) {
+                return null
+            }
+        }
         val parsed = parse(backupText) ?: return null
         quarantineCopy(file)
+        if (file.isDirectory) {
+            // Directory in place of the primary (L1): only an EMPTY
+            // directory may be removed to restore into.
+            if (!file.list().isNullOrEmpty() || !file.delete()) return null
+        }
         writeBytesAtomic(file, backupText.toByteArray(Charsets.UTF_8))
         return parsed
     }
@@ -869,6 +960,7 @@ class SessionStore(private val dir: File) {
         // Quarantined copies AND the .bak of a deleted chat's
         // messages must not survive the delete.
         runCatching { File(dir, baseName + BACKUP_SUFFIX).delete() }
+        runCatching { File(dir, baseName + GEN_SUFFIX).delete() }
         dir.listFiles()
             ?.filter { it.name.startsWith("$baseName.corrupt-") }
             ?.forEach { runCatching { it.delete() } }
@@ -900,7 +992,17 @@ class SessionStore(private val dir: File) {
         // fails the write before the primary changes.
         writeBytesAtomic(File(dir, file.name + BACKUP_SUFFIX), bytes)
         writeBytesAtomic(file, bytes)
+        // Commit marker LAST (M1): until this lands, restore will
+        // not resurrect the backup generation above.
+        writeBytesAtomic(
+            File(dir, file.name + GEN_SUFFIX),
+            sha256Hex(bytes).toByteArray(Charsets.UTF_8),
+        )
     }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
 
     private fun writeBytesAtomic(file: File, bytes: ByteArray) {
         if (!dir.exists()) dir.mkdirs()
@@ -950,12 +1052,25 @@ class SessionStore(private val dir: File) {
     private fun sessionFromMap(m: Map<String, Any?>): Session? {
         val id = m["id"] as? String ?: return null
         if (id.isBlank() || id.length > MAX_ID_CHARS) return null
+        // Wrong-typed fields are semantic corruption (pass 5 L2),
+        // not ""/0 defaults that a later write would cement.
+        for (k in listOf("title", "mode", "lastMessagePreview")) {
+            if (m[k] != null && m[k] !is String) return null
+        }
+        for (k in listOf("createdAtMs", "updatedAtMs", "messageCount")) {
+            if (m[k] != null && m[k] !is Number) return null
+        }
+        for (k in listOf("projectId", "previewUrl")) {
+            if (m[k] != null && m[k] !is String) return null
+        }
+        if (m["isRunning"] != null && m["isRunning"] !is Boolean) return null
+        val now = System.currentTimeMillis()
         return Session(
             id = id,
             title = m.str("title").take(MAX_TITLE_CHARS),
             mode = enumOr(m.str("mode"), AgentMode.CODER),
-            createdAtMs = m.long("createdAtMs").coerceAtLeast(0L),
-            updatedAtMs = m.long("updatedAtMs").coerceAtLeast(0L),
+            createdAtMs = m.long("createdAtMs").coerceIn(0L, now),
+            updatedAtMs = m.long("updatedAtMs").coerceIn(0L, now),
             messageCount = m.long("messageCount")
                 .coerceIn(0L, MAX_MESSAGES_PER_CHAT.toLong()).toInt(),
             projectId = (m["projectId"] as? String)?.take(500),
@@ -1003,6 +1118,21 @@ class SessionStore(private val dir: File) {
     private fun messageFromMap(m: Map<String, Any?>, sessionId: String): ChatMessage? {
         val id = m["id"] as? String ?: return null
         if (id.isBlank()) return null
+        for (k in listOf("role", "content", "model")) {
+            if (m[k] != null && m[k] !is String) return null
+        }
+        for (k in listOf("createdAtMs", "durationMs")) {
+            if (m[k] != null && m[k] !is Number) return null
+        }
+        if (m["isError"] != null && m["isError"] !is Boolean) return null
+        if (m["checkpointId"] != null && m["checkpointId"] !is String) return null
+        if (m["toolCalls"] != null &&
+            (m["toolCalls"] as? List<*>)?.all { it is Map<*, *> } != true
+        ) return null
+        if (m["attachments"] != null &&
+            (m["attachments"] as? List<*>)?.all { it is Map<*, *> } != true
+        ) return null
+        val now = System.currentTimeMillis()
         return ChatMessage(
             id = id,
             // Force the file's session (pass 4 M8): a copied/collided
@@ -1010,7 +1140,7 @@ class SessionStore(private val dir: File) {
             sessionId = sessionId,
             role = enumOr(m.str("role"), MessageRole.ASSISTANT),
             content = m.str("content"),
-            createdAtMs = m.long("createdAtMs"),
+            createdAtMs = m.long("createdAtMs").coerceIn(0L, now),
             model = m.str("model"),
             toolCalls = (m["toolCalls"] as? List<*>)?.take(100)?.mapNotNull { item ->
                 val tc = item as? Map<*, *> ?: return@mapNotNull null
@@ -1023,8 +1153,8 @@ class SessionStore(private val dir: File) {
                     status = enumOr(map.str("status"), ToolCallStatus.SUCCEEDED),
                     resultJson = map["resultJson"] as? String,
                     summary = map.str("summary"),
-                    startedAtMs = map.long("startedAtMs"),
-                    finishedAtMs = map.long("finishedAtMs"),
+                    startedAtMs = map.long("startedAtMs").coerceIn(0L, now),
+                    finishedAtMs = map.long("finishedAtMs").coerceIn(0L, now),
                 )
             } ?: emptyList(),
             attachments = (m["attachments"] as? List<*>)?.take(20)?.mapNotNull { item ->
@@ -1036,13 +1166,13 @@ class SessionStore(private val dir: File) {
                     name = map.str("name"),
                     mimeType = map.str("mimeType"),
                     uri = map.str("uri"),
-                    sizeBytes = map.long("sizeBytes"),
+                    sizeBytes = map.long("sizeBytes").coerceAtLeast(0L),
                 )
             } ?: emptyList(),
             isStreaming = false,
             isError = m["isError"] as? Boolean ?: false,
             checkpointId = m["checkpointId"] as? String,
-            durationMs = m.long("durationMs"),
+            durationMs = m.long("durationMs").coerceAtLeast(0L),
         )
     }
 
@@ -1063,6 +1193,7 @@ class SessionStore(private val dir: File) {
         private const val MAX_QUARANTINE_TOTAL = 12
         private const val QUARANTINE_MAX_AGE_MS = 30L * 24 * 60 * 60 * 1000
         private const val BACKUP_SUFFIX = ".bak"
+        private const val GEN_SUFFIX = ".gen"
         private const val MAX_ID_CHARS = 500
         private const val MAX_MESSAGES_PER_CHAT = 1_000_000
         private const val STALE_TMP_MS = 60L * 60L * 1000L

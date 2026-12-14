@@ -7,6 +7,8 @@ import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.util.Base64
 import okhttp3.OkHttpClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 
 /**
  * S14 — GitHub work API: the everyday repo operations the agent needs,
@@ -110,7 +112,13 @@ data class GhReleaseAsset(
     /** API asset URL (needs auth + octet-stream Accept; for private repos). */
     val apiUrl: String?,
 ) {
-    val isApk: Boolean get() = name.endsWith(".apk", ignoreCase = true)
+    // Pass-5 L6: an ".apk" name alone is not an APK — require a
+    // plausible size and, when reported, an APK-ish content type.
+    val isApk: Boolean
+        get() = name.endsWith(".apk", ignoreCase = true) &&
+            sizeBytes in 1..MAX_APK_BYTES &&
+            (contentType == null ||
+                contentType in APK_CONTENT_TYPES)
 }
 
 data class GhRelease(
@@ -129,6 +137,14 @@ data class GhRelease(
     val firstApkDownloadUrl: String?
         get() = apkAssets.firstOrNull { !it.downloadUrl.isNullOrBlank() }?.downloadUrl
 }
+
+private const val MAX_APK_BYTES = 500L * 1024 * 1024
+private val APK_CONTENT_TYPES: Set<String> = setOf(
+    "application/vnd.android.package-archive",
+    "application/octet-stream",
+    "application/zip",
+    "application/x-zip-compressed",
+)
 
 class GitHubWork(
     private val tokenProvider: () -> String?,
@@ -248,6 +264,15 @@ class GitHubWork(
         // An env template with real values is a secret file (H4).
         if (contentText != null) {
             requireEnvTemplatePlaceholdersOnly(safePath, contentText)
+        } else if (isEnvTemplatePath(safePath)) {
+            // Pass-5 L6: a binary/oversized env template cannot be
+            // placeholder-checked, so its download URL must not be
+            // handed out as if it were a safe template.
+            throw IllegalArgumentException(
+                "Refused: '$safePath' is an env template whose " +
+                    "content could not be read as text, so its " +
+                    "values cannot be verified as placeholders.",
+            )
         }
         return GhFileContent(
             path = json.str("path") ?: safePath,
@@ -467,6 +492,8 @@ class GitHubWork(
                 if (obj.str("path") == safePath) obj.str("mode") else null
             }
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: GitHubException) {
         null
     }
@@ -515,6 +542,10 @@ class GitHubWork(
         var currentPage = page.coerceIn(1, MAX_PAGE)
         var hasNext = false
         var fetched = 0
+        // Pass-5 M6: track the last RAW page actually fetched.
+        // Deriving nextPage from currentPage after the scan-cap
+        // exit skipped one raw page forever.
+        var lastFetchedPage = currentPage - 1
         while (fetched < MAX_ISSUE_PAGES) {
             val result = requestWithHeaders(
                 "GET",
@@ -522,6 +553,7 @@ class GitHubWork(
                     "&per_page=$wanted&page=$currentPage",
             )
             fetched++
+            lastFetchedPage = currentPage
             hasNext = result.hasNextPage
             val raw = result.body.asArray()
                 .mapNotNull { parseIssue(it.asObjectOrNull()) }
@@ -536,7 +568,11 @@ class GitHubWork(
         return GitHubPage(
             items = collected,
             hasNext = hasNext,
-            nextPage = if (hasNext) currentPage + 1 else null,
+            nextPage = if (hasNext) {
+                (lastFetchedPage + 1).coerceAtMost(MAX_PAGE)
+            } else {
+                null
+            },
         )
     }
 
@@ -660,6 +696,15 @@ class GitHubWork(
         requireValidGitRefName(base, "PR base branch")
         requireNoSecretMaterial(title, "the PR title")
         requireNoSecretMaterial(body, "the PR body")
+        // Pass-5 M4: fence the diff that will actually open —
+        // capture head/base SHAs, compare SHA...SHA, re-check both
+        // immediately before the POST, refuse on movement. (A move
+        // between re-check and POST remains possible in principle;
+        // GitHub has no compare-and-create primitive.)
+        val headSha = branchSha(owner, repo, head)
+            ?: throw GitHubException(404, "Branch '$head' not found in $owner/$repo")
+        val baseSha = branchSha(owner, repo, base)
+            ?: throw GitHubException(404, "Branch '$base' not found in $owner/$repo")
         // Always compare, even when executable config is confirmed:
         // secret-path files in the diff are refused outright, renames
         // are checked by previous name too, and a diff at the compare
@@ -668,7 +713,7 @@ class GitHubWork(
             request(
                 "GET",
                 "${repoPath(owner, repo)}/compare/" +
-                    "${base.urlPath()}...${head.urlPath()}",
+                    "${baseSha.urlPath()}...${headSha.urlPath()}",
             ),
         )
         requirePullRequestDiffAllowed(
@@ -676,6 +721,15 @@ class GitHubWork(
             confirmExecutableConfig,
             unknownDiff = compare.unknownDiff,
         )
+        if (branchSha(owner, repo, head) != headSha ||
+            branchSha(owner, repo, base) != baseSha
+        ) {
+            throw GitHubException(
+                409,
+                "PR head/base branch moved while the diff was " +
+                    "being checked; re-check the diff and retry.",
+            )
+        }
         return parsePullRequest(
             request(
                 "POST",
@@ -689,6 +743,24 @@ class GitHubWork(
                 ),
             ).asObjectOrNull(),
         ) ?: throw GitHubException(0, "Unexpected GitHub pull request response")
+    }
+
+    /** HEAD sha of [branch], or null if it does not exist (pass-5 M4). */
+    private suspend fun branchSha(
+        owner: String,
+        repo: String,
+        branch: String,
+    ): String? {
+        requireValidGitRefName(branch)
+        return try {
+            request(
+                "GET",
+                "${repoPath(owner, repo)}/git/ref/heads/${branch.urlPath()}",
+            ).asObject().obj("object")?.str("sha")
+                ?.takeIf { Regex("[0-9a-fA-F]{7,64}").matches(it) }
+        } catch (e: GitHubException) {
+            if (e.statusCode == 404) null else throw e
+        }
     }
 
     // --- Actions ----------------------------------------------------------------
@@ -777,9 +849,16 @@ class GitHubWork(
             val result = listReleasesPage(owner, repo, page = page, perPage = 30)
             // Published releases only: a prerelease APK is not the
             // newest stable build (pass-4 L4).
-            result.items.filter { !it.draft && !it.prerelease }
-                .firstNotNullOfOrNull { it.firstApkDownloadUrl }
-                ?.let { return it }
+            // Pass-5 L6: the FIRST published release carrying an
+            // APK decides — if its URL failed the safe-URL check,
+            // return null instead of silently falling back to an
+            // older release's APK.
+            val newestWithApk = result.items
+                .filter { !it.draft && !it.prerelease }
+                .firstOrNull { it.apkAssets.isNotEmpty() }
+            if (newestWithApk != null) {
+                return newestWithApk.firstApkDownloadUrl
+            }
             if (!result.hasNext) break
         }
         return null
@@ -792,7 +871,9 @@ class GitHubWork(
         val fullName = json.str("full_name") ?: return null
         return GitHubRepo(
             fullName = fullName,
-            owner = json.obj("owner")?.str("login") ?: fullName.substringBefore('/'),
+            owner = json.obj("owner")?.str("login")
+                ?.takeIf { isValidGitHubLogin(it) }
+                ?: fullName.substringBefore('/'),
             name = json.str("name") ?: fullName.substringAfter('/'),
             private = json.bool("private") ?: false,
             // Pass-4 L2: never guess "main" for the default branch.
@@ -813,7 +894,8 @@ class GitHubWork(
             state = json.str("state") ?: "open",
             body = json.str("body"),
             htmlUrl = safeGitHubUrl(json.str("html_url")),
-            authorLogin = json.obj("user")?.str("login"),
+            authorLogin = json.obj("user")?.str("login")
+                ?.takeIf { isValidGitHubLogin(it) },
             labels = json["labels"].asArray().mapNotNull {
                 it.asObjectOrNull()?.str("name") ?: (it as? String)
             },
@@ -829,7 +911,8 @@ class GitHubWork(
         return GhComment(
             id = json.long("id") ?: 0L,
             body = redactSecrets(json.str("body") ?: ""),
-            authorLogin = json.obj("user")?.str("login"),
+            authorLogin = json.obj("user")?.str("login")
+                ?.takeIf { isValidGitHubLogin(it) },
             htmlUrl = safeGitHubUrl(json.str("html_url")),
             createdAt = json.str("created_at"),
         )
@@ -844,7 +927,8 @@ class GitHubWork(
             state = json.str("state") ?: "open",
             draft = json.bool("draft") ?: false,
             htmlUrl = safeGitHubUrl(json.str("html_url")),
-            authorLogin = json.obj("user")?.str("login"),
+            authorLogin = json.obj("user")?.str("login")
+                ?.takeIf { isValidGitHubLogin(it) },
             headRef = json.obj("head")?.str("ref"),
             baseRef = json.obj("base")?.str("ref"),
             createdAt = json.str("created_at"),
@@ -915,7 +999,18 @@ class GitHubWork(
         path: String,
         body: Any? = null,
     ): GitHubHttpResult {
-        val token = tokenProvider()?.takeIf { it.isNotBlank() }
+        // Pass-5 M2: credential pin — see GitHubClient.
+        val pin = currentCoroutineContext()[GitHubCredentialPin]
+        val token = pin?.let {
+            if (!it.isCurrent()) {
+                throw GitHubException(
+                    401,
+                    "GitHub credential changed during the operation; " +
+                        "nothing further was sent. Retry the tool call.",
+                )
+            }
+            it.token
+        } ?: tokenProvider()?.takeIf { it.isNotBlank() }
             ?: throw GitHubException(401, "GitHub is not connected (no token stored)")
         return gitHubApiRequest(http, baseUrl, token, method, path, body)
     }

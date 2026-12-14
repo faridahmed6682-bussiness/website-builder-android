@@ -477,19 +477,25 @@ class ChatSyncTest {
         assertTrue(entry.activityLines.isEmpty())
         assertNull(entry.checkpoint)
         assertEquals("hash-a", entry.ownerUidHash)
-        // Unreadable state file: fail, never rewrite as one entry.
+        // Directory in place: empty dir restores .bak (pass 5 L1);
+        // non-empty dir fails, never rewrites as one entry.
         val file = File(dir, "state.json")
-        val saved = file.readText()
         assertTrue(file.delete())
         assertTrue(file.mkdir())
+        assertEquals(200L, ChatSyncLocalState(dir).get("chat-1").deletedAtMs)
+        assertTrue(file.delete())
+        assertTrue(file.mkdir())
+        File(file, "child").writeText("x")
         try {
             ChatSyncLocalState(dir).update("chat-3") { it }
             fail("unreadable sidecar must throw")
         } catch (expected: IOException) {
             // expected
         }
+        File(file, "child").delete()
         assertTrue(file.delete())
-        file.writeText(saved)
+        // Restore from backup again for the assertions below.
+        ChatSyncLocalState(dir).get("chat-1")
         assertEquals(200L, ChatSyncLocalState(dir).get("chat-1").deletedAtMs)
         assertEquals("hash-a", ChatSyncLocalState(dir).get("chat-2").ownerUidHash)
         assertFalse(ChatSyncLocalState(dir).all().containsKey("chat-3"))
@@ -672,4 +678,80 @@ class ChatSyncTest {
         )
     }
 
+    @Test
+    fun mergeDuringPullHonoursSameIdEditDeleteAndAdd() {
+        val decision = listOf(
+            message("m-1", "old"), message("m-2", "gone"),
+            message("m-3", "same"),
+        )
+        val current = listOf(
+            message("m-1", "edited fuller"), message("m-3", "same"),
+            message("m-4", "added"),
+        )
+        val pulled = listOf(
+            message("m-1", "old"), message("m-2", "gone"),
+            message("m-3", "cloud"),
+        )
+        val merged = ChatSyncCodec.mergeDuringPull(
+            decision, current, pulled, cloudTruncated = false,
+        )
+        assertEquals(listOf("m-1", "m-3", "m-4"), merged.map { it.id })
+        assertEquals("edited fuller", merged[0].content)
+        assertEquals("cloud", merged[1].content)
+        val notes = ChatSyncCodec.mergeNotesDuringPull(
+            decision = listOf(
+                ChatMemoryNote(id = "n1", text = "x", updatedAtMs = 1),
+            ),
+            current = emptyList(),
+            pulled = listOf(
+                ChatMemoryNote(id = "n1", text = "x", updatedAtMs = 1),
+            ),
+        )
+        assertTrue(notes.isEmpty())
+    }
+
+    @Test
+    fun futureChunkStampsAssembleAndRawStampPreserved() {
+        val future = System.currentTimeMillis() + 365L * 24 * 60 * 60 * 1000
+        val good = ChatSyncCodec.chunkMessages(
+            listOf(message("m-1", "hi")),
+        ).chunks
+        val assembled = ChatSyncCodec.assembleChunks(
+            1, ChatSyncCodec.contentHash(good), "local-chat-1",
+            ChatSyncCodec.clampCloudStamp(future),
+            listOf(
+                ChatSyncCodec.ChunkData(0, "local-chat-1", future, good[0]),
+            ),
+        )
+        assertEquals(good, assembled)
+        assertTrue(
+            ChatSyncCodec.clampCloudStamp(future) <=
+                System.currentTimeMillis(),
+        )
+        val doc = ChatSyncCodec.mainDocToMap(
+            uid = "uid-1",
+            snapshot = ChatSnapshot(
+                session = Session(id = "local-chat-1", updatedAtMs = future),
+                updatedAtMs = future,
+            ),
+            chunkCount = 0, contentHash = "",
+            truncatedMessageCount = 0, droppedOlderMessageCount = 0,
+        )
+        val restored = ChatSyncCodec.mainDocFromMap(doc, "uid-1")!!
+        assertEquals(future, restored.rawUpdatedAtMs)
+        assertTrue(restored.updatedAtMs <= System.currentTimeMillis())
+    }
+
+    @Test
+    fun failedDeleteStageDistinguishesRetry() {
+        val pre = com.farid.websitebuilder.chat.ChatSyncOutcome.Failed(
+            "chat-1", "corrupt",
+        )
+        assertTrue(pre.retryDelete)
+        assertFalse(pre.localDeleteApplied)
+        val post = com.farid.websitebuilder.chat.ChatSyncOutcome.Failed(
+            "chat-1", "push failed", localDeleteApplied = true,
+        )
+        assertFalse(post.retryDelete)
+    }
 }

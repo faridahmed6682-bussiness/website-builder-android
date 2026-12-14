@@ -7,6 +7,7 @@ import com.farid.websitebuilder.core.JsonValue
 import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 /**
  * Agent-facing GitHub tools: the [ToolDefs.GITHUB_TOOLS] schemas executed
@@ -153,7 +154,7 @@ class GitHubToolExecutor(
         if (dedupeKey != null) {
             when (val claim = GitHubCreateDedupe.claim(
                 dedupeKey,
-                System.currentTimeMillis(),
+                monotonicMs(),
             )) {
                 is GitHubCreateDedupe.Claim.Cached -> return claim.text
                 GitHubCreateDedupe.Claim.InFlight -> return (
@@ -163,6 +164,15 @@ class GitHubToolExecutor(
                     )
                 GitHubCreateDedupe.Claim.Started -> Unit
             }
+        }
+
+        // Pin BEFORE pacing (pass-5 M2): the pacing wait is the
+        // widest credential-swap window.
+        val pin = try {
+            captureCredentialPin()
+        } catch (e: IllegalStateException) {
+            dedupeKey?.let { GitHubCreateDedupe.abandon(it) }
+            throw e
         }
 
         // Pacing AFTER dedupe/validation (pass-4 L5): a cached or
@@ -176,15 +186,25 @@ class GitHubToolExecutor(
             )
         }
 
+        // Re-check immediately before dispatch (pass-5 M2);
+        // clients keep re-checking before every request. Nothing
+        // was sent, so the dedupe claim is abandoned, not cached.
+        if (!pin.isCurrent()) {
+            dedupeKey?.let { GitHubCreateDedupe.abandon(it) }
+            throw IllegalStateException(
+                "GitHub credential changed before the tool ran; " +
+                    "nothing was sent. Retry the tool call.",
+            )
+        }
         val result = try {
-            dispatchWithRefreshRetry(toolName, args)
+            dispatchWithRefreshRetry(toolName, args, pin)
         } catch (e: CancellationException) {
             // The create may have landed before cancellation: mark it
             // ambiguous so a retry verifies instead of duplicating.
             dedupeKey?.let {
                 GitHubCreateDedupe.finishAmbiguous(
                     it,
-                    System.currentTimeMillis(),
+                    monotonicMs(),
                 )
             }
             throw e
@@ -196,7 +216,7 @@ class GitHubToolExecutor(
                 if (e.statusCode == 0 || e.statusCode >= 500) {
                     GitHubCreateDedupe.finishAmbiguous(
                         dedupeKey,
-                        System.currentTimeMillis(),
+                        monotonicMs(),
                     )
                 } else {
                     GitHubCreateDedupe.abandon(dedupeKey)
@@ -216,7 +236,7 @@ class GitHubToolExecutor(
             dedupeKey?.let {
                 GitHubCreateDedupe.finishAmbiguous(
                     it,
-                    System.currentTimeMillis(),
+                    monotonicMs(),
                 )
             }
             throw IllegalStateException(
@@ -230,10 +250,50 @@ class GitHubToolExecutor(
             GitHubCreateDedupe.finish(
                 dedupeKey,
                 redacted,
-                System.currentTimeMillis(),
+                monotonicMs(),
             )
         }
         return redacted
+    }
+
+    /**
+     * Monotonic milliseconds for dedupe/pacing TTLs (pass-5 L5):
+     * wall clock set backwards must not cache a create forever or
+     * wedge pacing.
+     */
+    private fun monotonicMs(): Long = System.nanoTime() / 1_000_000L
+
+    /**
+     * Pass-5 M2: pin the credential this execute was checked
+     * under. Captured AFTER any pre-dispatch refresh; re-checked
+     * by both clients before every request (see
+     * [GitHubCredentialPin]), so a disconnect/reconnect — even to
+     * an unverified credential — during pacing or mid-push
+     * refuses instead of executing under the new credential.
+     */
+    private fun captureCredentialPin(): GitHubCredentialPin {
+        val generation = store.generation(Connectors.GITHUB.id)
+        val token = store.tokenFor(Connectors.GITHUB.id)
+            ?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException(
+                "GitHub is not connected. Tell the user to connect " +
+                    "it from the menu → Connectors → GitHub.",
+            )
+        val status = store.status(Connectors.GITHUB.id)
+        if (!status.connected || !status.verified) {
+            throw IllegalStateException(
+                "GitHub is connected but not verified, so its " +
+                    "tools are disabled. Tell the user to re-verify " +
+                    "or reconnect it from the menu → Connectors → " +
+                    "GitHub. Never ask the user for a token in chat.",
+            )
+        }
+        return GitHubCredentialPin(token) {
+            val now = store.status(Connectors.GITHUB.id)
+            store.generation(Connectors.GITHUB.id) == generation &&
+                now.connected && now.verified &&
+                store.tokenFor(Connectors.GITHUB.id) == token
+        }
     }
 
     /**
@@ -243,7 +303,7 @@ class GitHubToolExecutor(
      */
     private suspend fun paceMutations(): Boolean {
         val wait = GitHubMutationPacing.reserve(
-            System.currentTimeMillis(),
+            monotonicMs(),
             MUTATION_SPACING_MS,
             MAX_PACING_WAIT_MS,
         )
@@ -282,17 +342,22 @@ class GitHubToolExecutor(
     private suspend fun dispatchWithRefreshRetry(
         toolName: String,
         args: JsonValue.Obj,
+        pin: GitHubCredentialPin,
     ): String = try {
-        dispatch(toolName, args)
+        withContext(pin) { dispatch(toolName, args) }
     } catch (e: GitHubException) {
         val refresher = oauth
         if (e.statusCode != 401 || refresher == null ||
-            !store.status(Connectors.GITHUB.id).hasRefreshToken
+            !store.status(Connectors.GITHUB.id).hasRefreshToken ||
+            // A pin refusal is also a 401: never "refresh" past a
+            // credential swap (pass-5 M2).
+            !pin.isCurrent()
         ) {
             throw e
         }
         refresher.refreshAccessToken()
-        dispatch(toolName, args)
+        // Same grant, new access token: re-pin and retry once.
+        withContext(captureCredentialPin()) { dispatch(toolName, args) }
     }
 
     /** Actionable, redacted error text per status class (M7/M8). */
@@ -608,7 +673,7 @@ class GitHubToolExecutor(
                             buildString {
                                 append("#").append(issue.number).append(' ')
                                 append(oneLineGitHubText(issue.title))
-                                append(" [").append(issue.state).append(']')
+                                append(" [").append(oneLineGitHubText(issue.state, 50)).append(']')
                                 issue.authorLogin?.let { append(" by ").append(oneLineGitHubText(it, 100)) }
                                 if (issue.labels.isNotEmpty()) {
                                     append(" labels=")
@@ -703,12 +768,13 @@ class GitHubToolExecutor(
                             buildString {
                                 append("#").append(pr.number).append(' ')
                                 append(oneLineGitHubText(pr.title))
-                                append(" [").append(pr.state)
+                                append(" [").append(oneLineGitHubText(pr.state, 50))
                                 if (pr.draft) append(", draft")
                                 append(']')
                                 if (pr.headRef != null || pr.baseRef != null) {
-                                    append(' ').append(pr.headRef ?: "?")
-                                        .append(" → ").append(pr.baseRef ?: "?")
+                                    append(' ').append(oneLineGitHubText(pr.headRef ?: "?", 200))
+                                        .append(" → ")
+                                        .append(oneLineGitHubText(pr.baseRef ?: "?", 200))
                                 }
                                 pr.authorLogin?.let { append(" by ").append(oneLineGitHubText(it, 100)) }
                                 safeGitHubUrl(pr.htmlUrl)?.let { append(' ').append(it) }
@@ -780,12 +846,23 @@ class GitHubToolExecutor(
                                         run.displayTitle ?: run.name ?: "workflow",
                                     ),
                                 )
-                                append(" [").append(run.status ?: "?")
-                                run.conclusion?.let { append('/').append(it) }
+                                append(" [").append(oneLineGitHubText(run.status ?: "?", 50))
+                                run.conclusion?.let {
+                                    append('/').append(oneLineGitHubText(it, 50))
+                                }
                                 append(']')
-                                run.branch?.let { append(" branch=").append(it) }
-                                run.event?.let { append(" event=").append(it) }
-                                run.createdAt?.let { append(" at ").append(it) }
+                                run.branch?.let {
+                                    append(" branch=")
+                                        .append(oneLineGitHubText(it, 200))
+                                }
+                                run.event?.let {
+                                    append(" event=")
+                                        .append(oneLineGitHubText(it, 100))
+                                }
+                                run.createdAt?.let {
+                                    append(" at ")
+                                        .append(oneLineGitHubText(it, 50))
+                                }
                                 safeGitHubUrl(run.htmlUrl)?.let { append(' ').append(it) }
                             }
                         },
@@ -820,7 +897,8 @@ class GitHubToolExecutor(
                                 if (release.draft) append(" [draft]")
                                 if (release.prerelease) append(" [prerelease]")
                                 release.publishedAt?.let {
-                                    append(" published ").append(it)
+                                    append(" published ")
+                                        .append(oneLineGitHubText(it, 50))
                                 }
                                 for (asset in release.assets) {
                                     append("\n  asset ")

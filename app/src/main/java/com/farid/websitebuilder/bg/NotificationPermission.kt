@@ -101,10 +101,12 @@ object NotificationPermission {
                 }
                 .setNegativeButton(R.string.notification_permission_later, null)
                 .show()
-        } else {
-            launch(activity, launcher)
+            return true
         }
-        return true
+        // P5-BG-13: report the launch result honestly — a throwing
+        // launch used to return true, so callers could skip a
+        // fallback for a prompt that never showed.
+        return launch(activity, launcher)
     }
 
     /**
@@ -185,7 +187,9 @@ object NotificationPermission {
         runCatching { context.startActivity(intent) }
     }
 
-    private fun launch(activity: Activity, launcher: ActivityResultLauncher<String>) {
+    private fun launch(
+        activity: Activity, launcher: ActivityResultLauncher<String>
+    ): Boolean {
         // P4-BG-10: launch FIRST, mark asked only on success. Marking
         // before a launch that throws (activity finishing/destroyed
         // between the rationale tap and here) spent the one
@@ -194,10 +198,13 @@ object NotificationPermission {
         val launched = runCatching {
             launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }.isSuccess
-        if (!launched) return
+        if (!launched) return false
         // Mark as asked here too, so isPermanentlyDenied works even when
-        // the caller used requestInContext directly.
+        // the caller used requestInContext directly. P5-BG-13:
+        // commit(), not apply() — process death before the async
+        // flush spent nothing and the automatic ask could repeat.
         activity.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_ASKED_ONCE, true).apply()
+            .edit().putBoolean(KEY_ASKED_ONCE, true).commit()
+        return true
     }
 }

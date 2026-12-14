@@ -35,6 +35,7 @@ import com.farid.websitebuilder.R
 import com.farid.websitebuilder.bg.LiveCallPhase
 import com.farid.websitebuilder.bg.LiveCallService
 import com.farid.websitebuilder.bg.LiveCallUiState
+import com.farid.websitebuilder.bg.VoiceCommands
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -203,6 +204,11 @@ class CallPanel private constructor(
         // (pass-2 M12): minimized choice, speaker auto-choice, route
         // snapshot and transcript are keyed by the call's start time.
         val current = LiveCallService.state.value
+        // Pass-5 L3: a persisted transcript from a PREVIOUS call must
+        // never show in a new one (recreated panel path).
+        if (current.inCall && persistedStartedAt != current.startedAtWallMs) {
+            persistedTranscript = null
+        }
         if (current.inCall && persistedStartedAt == current.startedAtWallMs) {
             minimizedForStartedAt = persistedMinimizedFor
             speakerAutoForStartedAt = persistedSpeakerAutoFor
@@ -566,6 +572,12 @@ class CallPanel private constructor(
         val wasInCall = lastState.inCall
         lastState = state
         if (state.inCall && !wasInCall) {
+            // Pass-5 L3: capture "genuinely new call" BEFORE the
+            // auto-speaker block overwrites persistedStartedAt — the
+            // old order made the transcript-clear check always false
+            // for a new call after panel recreate.
+            val transcriptFromOtherCall =
+                persistedStartedAt != state.startedAtWallMs
             // নতুন কল: স্পিকার নিজে চালু (একবারই, তারপর ব্যবহারকারীর হাতে)।
             // Headset already routing the call: leave it alone (M11).
             if (speakerAutoForStartedAt != state.startedAtWallMs) {
@@ -579,9 +591,7 @@ class CallPanel private constructor(
             }
             // Clear only for a genuinely new call, not a recreated
             // panel rejoining the same call (pass-2 M12).
-            if (persistedStartedAt != state.startedAtWallMs ||
-                persistedTranscript == null
-            ) {
+            if (transcriptFromOtherCall || persistedTranscript == null) {
                 transcriptText.text = ""
                 transcriptText.visibility = View.GONE
                 persistedTranscript = null
@@ -632,6 +642,14 @@ class CallPanel private constructor(
 
         statusText.text = when {
             !state.inCall -> activity.getString(R.string.call_idle_status)
+            // Pass-5 M2: suspension explained on the panel at once,
+            // not IDLE -> "কথা বলতে ট্যাপ করুন" with no reason.
+            // (Hardcoded like other panel lines; a strings.xml entry
+            // is on the wiring list.)
+            state.focusSuspended ->
+                "অন্য কলের জন্য থেমে আছে — ওই কল শেষ হলে আবার চলবে"
+            state.muted && state.phase == LiveCallPhase.THINKING ->
+                activity.getString(R.string.call_muted_status)
             state.phase == LiveCallPhase.SPEAKING ->
                 activity.getString(R.string.call_speaking)
             state.phase == LiveCallPhase.THINKING ->
@@ -674,6 +692,12 @@ class CallPanel private constructor(
         )
 
         tapButton.text = when {
+            // Pass-5 M2/M3: suspended/muted tap is a recovery action,
+            // label it as such even while a turn is thinking.
+            state.focusSuspended ->
+                "🎤  ট্যাপ করে আবার শুরু করুন"
+            state.muted ->
+                "🎤  ${activity.getString(R.string.call_unmute)}"
             state.phase == LiveCallPhase.THINKING ->
                 "⏳  ${activity.getString(R.string.agent_thinking)}"
             state.phase == LiveCallPhase.LISTENING && !state.muted ->
@@ -683,7 +707,9 @@ class CallPanel private constructor(
             else -> "🎤  ${activity.getString(R.string.call_tap_to_talk)}"
         }
         tapButton.alpha =
-            if (state.phase == LiveCallPhase.THINKING) 0.55f else 1f
+            if (state.phase == LiveCallPhase.THINKING &&
+                !state.muted && !state.focusSuspended
+            ) 0.55f else 1f
 
         // No call running (overlay opened standalone): mute/speaker/
         // end/tap-to-talk must not look tappable while doing nothing.
@@ -704,15 +730,19 @@ class CallPanel private constructor(
     private fun onTapToTalk() {
         val state = LiveCallService.state.value
         if (!state.inCall) return
-        if (state.phase == LiveCallPhase.THINKING) return // উত্তর আসছে
-        // Pass-4 M6: muted tap unmutes ONLY. Unmute already opens
-        // the mic; also sending tapToTalk hit LiveCall's LISTENING
-        // branch and stopped listening at once (empty utterance).
-        if (state.muted) {
-            LiveCallService.toggleMute(activity)
-            return
+        // Pass-5 M3: no THINKING early-return — it blocked muted and
+        // focus-suspended recovery during a running turn (suspend only
+        // demotes LISTENING/SPEAKING), leaving only the notification
+        // tap. Muted unmutes only (pass-4 M6: unmute already opens
+        // the mic; also sending tapToTalk stopped it at once);
+        // everything else forwards to the service, which re-requests
+        // focus when suspended and gives thinking feedback itself.
+        when (VoiceCommands.tapAction(state.muted, state.focusSuspended)) {
+            VoiceCommands.TapAction.UNMUTE_ONLY ->
+                LiveCallService.toggleMute(activity)
+            VoiceCommands.TapAction.FORWARD_TO_SERVICE ->
+                LiveCallService.tapToTalk(activity)
         }
-        LiveCallService.tapToTalk(activity)
     }
 
     /** মিনি-বারের অবস্থা-বিন্দু পর্যায় অনুযায়ী রঙিন করা। */
@@ -724,6 +754,7 @@ class CallPanel private constructor(
         val dot = stripDot ?: return
         val tint = when {
             !state.inCall -> R.color.text_hint
+            state.focusSuspended -> R.color.warning
             state.muted -> R.color.warning
             state.phase == LiveCallPhase.LISTENING -> R.color.tertiary
             state.phase == LiveCallPhase.SPEAKING -> R.color.primary
@@ -738,7 +769,7 @@ class CallPanel private constructor(
 
     private fun updatePulse(state: LiveCallUiState) {
         val bucket = when {
-            !state.inCall || state.muted -> null
+            !state.inCall || state.muted || state.focusSuspended -> null
             state.phase == LiveCallPhase.LISTENING -> "listening"
             state.phase == LiveCallPhase.SPEAKING -> "speaking"
             state.phase == LiveCallPhase.THINKING -> "thinking"

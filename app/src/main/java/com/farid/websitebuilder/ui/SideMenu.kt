@@ -25,6 +25,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.farid.websitebuilder.R
+import com.farid.websitebuilder.chat.ChatSync
 import com.farid.websitebuilder.chat.SessionStore
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.core.Prefs
@@ -290,7 +291,11 @@ class SpaceStore(context: Context) {
         } else {
             editor.putString(KEY_SELECTED_SPACE, spaceId)
         }
-        editor.apply()
+        // Pass-5 L7: commit, not apply — selection must not be
+        // lost to process death right after the tap. The value is
+        // tiny; create/rename/delete already commit.
+        editor.commit()
+        Unit
     }
 
     companion object {
@@ -765,7 +770,11 @@ class SideMenuView(
                 runCatching { spaceStore.spacesAndSelected() }
                     .getOrDefault(emptyList<SideMenuSpace>() to null)
             val loaded = runCatching {
-                (sessionsProvider?.invoke() ?: sessionStore.listSessions())
+                // Default provider owner-filtered (pass-5 M11):
+                // unfiltered listSessions listed another account's
+                // chats whenever the host passed no provider.
+                (sessionsProvider?.invoke()
+                    ?: ChatSync(context).visibleSessions())
                     .sortedByDescending { it.updatedAtMs }
             }
             post {
@@ -836,6 +845,25 @@ class SideMenuView(
         // tap would post its stale selected id over the user's
         // choice. Invalidate its post and queue one rerun, which
         // re-reads the persisted selection.
+        refreshGeneration.incrementAndGet()
+        synchronized(refreshLock) { refreshPending = true }
+        renderSections()
+    }
+
+    /**
+     * Pass-5 L7: apply a create/rename/delete to the cached
+     * list/selection SYNCHRONOUSLY, before the async refresh
+     * lands — compose tapped in that window must create the chat
+     * inside the just-created space, not outside it (or inside a
+     * just-deleted one). Invalidates any in-flight refresh post
+     * (pass-4 M5) and queues its rerun.
+     */
+    private fun applySpaceMutation(
+        newSpaces: List<SideMenuSpace>,
+        newSelectedId: String?,
+    ) {
+        spaces = newSpaces
+        cachedSelectedSpaceId = newSelectedId
         refreshGeneration.incrementAndGet()
         synchronized(refreshLock) { refreshPending = true }
         renderSections()
@@ -1258,6 +1286,14 @@ class SideMenuView(
             .setPositiveButton("মুছুন") { _, _ ->
                 if (spaceStore.deleteSpace(space.id)) {
                     toast("স্পেস মুছে ফেলা হয়েছে।")
+                    applySpaceMutation(
+                        spacesAfterDelete(spaces, space.id),
+                        if (cachedSelectedSpaceId == space.id) {
+                            null
+                        } else {
+                            cachedSelectedSpaceId
+                        },
+                    )
                     refresh()
                     callbacks.onSpaceDeleted?.invoke(space)
                 } else {
@@ -1375,6 +1411,11 @@ class SideMenuView(
                             } else {
                                 dialog.dismiss()
                                 toast("“${created.name}” স্পেস তৈরি হয়েছে।")
+                                // createSpace also selects it.
+                                applySpaceMutation(
+                                    spacesAfterCreate(spaces, created),
+                                    created.id,
+                                )
                                 refresh()
                                 callbacks.onSpaceCreated?.invoke(created)
                             }
@@ -1390,6 +1431,10 @@ class SideMenuView(
                             } else {
                                 dialog.dismiss()
                                 toast("স্পেসের নাম বদলানো হয়েছে।")
+                                applySpaceMutation(
+                                    spacesAfterRename(spaces, renamed),
+                                    cachedSelectedSpaceId,
+                                )
                                 refresh()
                             }
                         }
@@ -1529,6 +1574,9 @@ class SideMenuView(
                     isClickable = true
                     isFocusable = true
                     contentDescription = trailing
+                    // Pass-5 L7: 48dp touch target (was ~30dp).
+                    minHeight = dp(48)
+                    gravity = Gravity.CENTER_VERTICAL
                     setPaddingRelative(dp(8), dp(6), dp(8), dp(6))
                     setOnClickListener { onTrailingClick() }
                 }
@@ -1652,3 +1700,25 @@ class SideMenuView(
         }.joinToString("")
     }
 }
+
+/** Cached spaces after a create (pass-5 L7). Pure; unit-tested. */
+internal fun spacesAfterCreate(
+    spaces: List<SideMenuSpace>,
+    created: SideMenuSpace,
+): List<SideMenuSpace> =
+    (spaces.filterNot { it.id == created.id } + created)
+        .sortedByDescending { it.updatedAtMs }
+
+/** Cached spaces after a rename (pass-5 L7). Pure; unit-tested. */
+internal fun spacesAfterRename(
+    spaces: List<SideMenuSpace>,
+    renamed: SideMenuSpace,
+): List<SideMenuSpace> =
+    spaces.map { if (it.id == renamed.id) renamed else it }
+        .sortedByDescending { it.updatedAtMs }
+
+/** Cached spaces after a delete (pass-5 L7). Pure; unit-tested. */
+internal fun spacesAfterDelete(
+    spaces: List<SideMenuSpace>,
+    deletedId: String,
+): List<SideMenuSpace> = spaces.filterNot { it.id == deletedId }

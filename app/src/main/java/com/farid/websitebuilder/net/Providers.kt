@@ -268,8 +268,8 @@ object Providers {
     }
 
     private val PAID_GEMINI_MARKERS = listOf(
-        "-pro", "-ultra", "argon", "neon", "carbon", "nano-banana", "imagen",
-        "veo", "lyria", "deep-research",
+        "-pro", "-ultra", "-max", "-premium", "argon", "neon", "carbon",
+        "nano-banana", "imagen", "veo", "lyria", "deep-research",
     )
 
     private val NON_CHAT_MARKERS = listOf(

@@ -63,8 +63,11 @@ class BootReceiver : BroadcastReceiver() {
                     // work when the expedited quota is exhausted (R5 §8).
                     .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                     .build()
+                // P5-BG-09: REPLACE, not KEEP — a check enqueued
+                // during a live turn (queued entries skipped) must
+                // not block a later check that would prompt them.
                 WorkManager.getInstance(context.applicationContext)
-                    .enqueueUniqueWork(UNIQUE_WORK_NAME, ExistingWorkPolicy.KEEP, request)
+                    .enqueueUniqueWork(UNIQUE_WORK_NAME, ExistingWorkPolicy.REPLACE, request)
             }
         }
     }
@@ -76,12 +79,10 @@ class BootReceiver : BroadcastReceiver() {
  * the dismissed job only, so ignoring a prompt is a permanent "no"
  * instead of a re-post on every boot/update.
  *
- * Manifest (owned by the manifest slice — must be declared or the
- * delete intent is a no-op):
- * ```
- * <receiver android:name=".bg.CheckpointDismissReceiver" android:exported="false" />
- * ```
- * Explicit intents only; no intent-filter needed.
+ * Declared exported=false in the manifest; explicit intents only,
+ * no intent-filter. P5-BG-02: the dismiss is tombstoned in
+ * [AgentCheckpoint] and routed into the live [AgentWorkService], so
+ * a later queue persist cannot resurrect the dismissed prompt.
  */
 class CheckpointDismissReceiver : BroadcastReceiver() {
 
@@ -96,49 +97,39 @@ class CheckpointDismissReceiver : BroadcastReceiver() {
         )
         runCatching {
             val appContext = context.applicationContext
-            val checkpoint = AgentCheckpoint.load(appContext)
-            val queued = AgentCheckpoint.loadQueue(appContext)
-            val dismissedChatIds = mutableSetOf<String>()
-            var changed = false
-            // P3-BG-10: only clear the entry this prompt was posted
-            // for. If the job was re-queued / re-checkpointed after
-            // the prompt (newer updatedAtMs), the dismiss is stale
-            // and the newer entry must survive.
-            val checkpointCleared = checkpoint != null &&
-                checkpoint.jobId == jobId &&
-                (promptedAtMs == 0L || checkpoint.updatedAtMs <= promptedAtMs)
-            if (checkpointCleared) {
-                checkpoint?.chatId?.let { dismissedChatIds.add(it) }
-                changed = true
-            }
-            val queuedEntry = queued.firstOrNull { it.job.jobId == jobId }
-            val queuedRemoved = queuedEntry != null &&
-                (promptedAtMs == 0L || queuedEntry.updatedAtMs <= promptedAtMs)
-            if (queuedRemoved) {
-                queuedEntry?.job?.chatId?.let { dismissedChatIds.add(it) }
-                changed = true
-            }
-            if (!changed) return@runCatching
-            // P4-BG-06: slot + queue entry in ONE commit.
-            AgentCheckpoint.clearCheckpointAndQueued(
-                appContext,
-                clearCheckpoint = checkpointCleared,
-                removeJobId = if (queuedRemoved) jobId else null
+            // P5-BG-02: tombstone + slot/queue clear atomically in
+            // AgentCheckpoint, then route into the live service so
+            // its in-memory queues drop the job too. Clearing only
+            // the persisted copy let the next service persist
+            // resurrect the dismissed prompt (dismiss resurrection).
+            val result = AgentCheckpoint.dismissJob(
+                appContext, jobId, promptedAtMs
+            )
+            AgentWorkService.dismissJob(appContext, jobId, result.cutoffMs)
+            if (!result.changed) return@runCatching
+            // P5-BG-15: let core/App drop the in-memory stashed turn
+            // for this job/send as well (broadcast wiring in App).
+            appContext.sendBroadcast(
+                Intent(AgentWorkService.ACTION_CHECKPOINT_DISMISSED)
+                    .setPackage(appContext.packageName)
+                    .putExtra(AgentWorkService.EXTRA_JOB_ID, jobId)
+                    .putExtra(
+                        AgentWorkService.EXTRA_CHAT_ID,
+                        result.dismissedChatIds.firstOrNull()
+                    )
+                    .putExtra(AgentWorkService.EXTRA_SEND_ID, result.sendId)
             )
             // P3-BG-10: dismissing is a permanent "no" for this job,
-            // so its persisted turn text goes too — unless another
+            // so its persisted turn text goes too — per-job entry
+            // always (P5-BG-03), the legacy chat slot only when no
             // remaining checkpoint/queue entry for the same chat
-            // still needs that chat's single PendingTurnStore slot
-            // (a newer send for the same chat overwrote it).
-            val remainingChatIds = buildSet {
-                if (!checkpointCleared) checkpoint?.chatId?.let { add(it) }
-                for (entry in queued) {
-                    if (queuedRemoved && entry.job.jobId == jobId) continue
-                    entry.job.chatId?.let { add(it) }
-                }
-            }
-            for (chatId in dismissedChatIds) {
-                if (chatId !in remainingChatIds) {
+            // still needs it.
+            PendingTurnStore.clearForJobAsync(
+                appContext, jobId,
+                result.dismissedChatIds.firstOrNull(), result.sendId
+            )
+            for (chatId in result.dismissedChatIds) {
+                if (chatId !in result.remainingChatIds) {
                     PendingTurnStore.clearAsync(appContext, chatId)
                 }
             }
@@ -216,7 +207,12 @@ class ResumeCheckWorker(
          * mid-turn. Deferred needs-input/interrupted outcomes are
          * finished jobs and are prompted in both variants.
          */
-        fun postResumePrompts(context: Context, ownerDead: Boolean = false) {
+        fun postResumePrompts(
+            context: Context,
+            ownerDead: Boolean = false,
+            /** Jobs whose prompt the caller just posted (finish tail). */
+            excludeJobIds: Set<String> = emptySet(),
+        ) {
             var checkpoint = AgentCheckpoint.load(context)
             val queued = AgentCheckpoint.loadQueue(context)
             if (checkpoint == null && queued.isEmpty()) return
@@ -239,7 +235,10 @@ class ResumeCheckWorker(
                     // agree, instead of leaving a stale `running`.
                     AgentCheckpoint.save(
                         context,
-                        AgentJob(checkpoint.jobId, checkpoint.chatId, checkpoint.label),
+                        AgentJob(
+                            checkpoint.jobId, checkpoint.chatId,
+                            checkpoint.label, checkpoint.sendId
+                        ),
                         AgentCheckpoint.STATE_INTERRUPTED,
                     )
                     // Reload so the prompt carries the post-save
@@ -248,12 +247,19 @@ class ResumeCheckWorker(
                 }
             }
 
-            val prompted = mutableSetOf<String>()
+            // P5-BG-09: the running/excluded jobs are skipped WITHOUT
+            // counting against MAX_PROMPTS (the live variant used to
+            // post only 2 real prompts while a turn ran).
+            val skipped = mutableSetOf<String>()
+            skipped.addAll(excludeJobIds)
             if (turnRunning && !ownerDead) {
                 // Never prompt for the job that is running right now.
-                serviceState.jobId?.let { prompted.add(it) }
+                serviceState.jobId?.let { skipped.add(it) }
             }
-            if (checkpoint != null && prompted.add(checkpoint.jobId)) {
+            var promptedCount = 0
+            if (checkpoint != null && checkpoint.jobId !in skipped) {
+                promptedCount++
+                skipped.add(checkpoint.jobId)
                 postPrompt(
                     context, checkpoint.jobId, checkpoint.chatId,
                     checkpoint.state, checkpoint.updatedAtMs
@@ -268,11 +274,12 @@ class ResumeCheckWorker(
             // them mid-turn would be a dead tap, so the live variant
             // skips them until the turn ends.
             for (entry in queued) {
-                if (prompted.size >= MAX_PROMPTS) break
+                if (promptedCount >= MAX_PROMPTS) break
                 if (entry.state == AgentCheckpoint.STATE_QUEUED &&
                     turnRunning && !ownerDead
                 ) continue
-                if (!prompted.add(entry.job.jobId)) continue
+                if (!skipped.add(entry.job.jobId)) continue
+                promptedCount++
                 postPrompt(
                     context, entry.job.jobId, entry.job.chatId,
                     entry.state, entry.updatedAtMs
@@ -297,9 +304,11 @@ class ResumeCheckWorker(
         private const val MAX_PROMPTS = 3
 
         /**
-         * Post one resume / needs-input prompt. Public so
-         * App.surfaceInterruptedCheckpoint can surface queued jobs at
-         * process start (P3-BG-02) with the same builders/ids.
+         * Post one resume / needs-input prompt. Process-start
+         * surfacing goes through [surfaceAtProcessStart] (App wiring);
+         * this stays public for single-job re-posts (e.g. App
+         * re-offering a deferred prompt after a resume tap that
+         * arrived while another turn was running, P5-BG-06).
          */
         fun postPrompt(
             context: Context,

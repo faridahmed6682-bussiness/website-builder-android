@@ -46,8 +46,19 @@ data class KeyStatus(
 }
 
 /**
- * A leased key for one provider call. [value] is for the Authorization
- * header only — never log it. [toString] is redacted on purpose.
+ * A leased key for ONE provider call. [value] is for the
+ * Authorization header only — never log it. [toString] is redacted.
+ *
+ * Pass-5 M9: the lease is bound to the account that leased it
+ * ([ownerUidHash], "" when leased signed-out/unbound) and stamped
+ * with [acquiredAtMs]. The call path MUST re-check
+ * [KeyPool.leaseStillValid] immediately before sending — an account
+ * switch / sign-out between acquire and send must not burn the
+ * previous account's key under the new session — and pass
+ * [acquiredAtMs] as the call-start stamp to
+ * [KeyPool.recordSuccess] / [KeyPool.recordFailure] so verdict
+ * ordering (pass-5 M7) can tell newer parks from older ones. A
+ * lease must never be reused across calls or turns.
  */
 class KeyLease internal constructor(
     val id: String,
@@ -55,6 +66,8 @@ class KeyLease internal constructor(
     val group: String,
     val hint: String,
     val value: String,
+    val ownerUidHash: String = "",
+    val acquiredAtMs: Long = 0L,
 ) {
     override fun toString(): String =
         "KeyLease(id=$id, provider=${provider.id}, hint=$hint••••)"
@@ -66,6 +79,8 @@ internal data class KeyState(
     val lastUsedAtMs: Long = 0L,
     val cooldownUntilMs: Long = 0L,
     val limitKind: KeyLimitKind = KeyLimitKind.NONE,
+    /** When the current park was recorded (pass-5 M7 ordering). */
+    val parkSetMs: Long = 0L,
 )
 
 /** Pure rotation / timing rules, unit-testable without Android. */
@@ -217,6 +232,39 @@ internal object KeyPoolRules {
         kind == KeyLimitKind.RPM || kind == KeyLimitKind.ERROR
 
     /**
+     * Pass-5 M7: a success clears a park only when the park was set
+     * BEFORE the successful call started. A 429 park recorded by a
+     * later call that finished first is newer information and must
+     * survive an earlier call's late success. [callStartedMs] 0 =
+     * legacy caller with no start stamp (clears, old behaviour);
+     * [parkSetMs] 0 = pre-ordering row (clears).
+     */
+    fun successClearsPark(
+        kind: KeyLimitKind,
+        parkSetMs: Long,
+        callStartedMs: Long,
+    ): Boolean = successClearsPark(kind) &&
+        (callStartedMs <= 0L || parkSetMs <= callStartedMs)
+
+    /**
+     * Pass-5 M7: a failure verdict must never move an unexpired
+     * park's expiry EARLIER (a 500's 60 s overwriting a 403's
+     * 15-minute park, a generic error shortening a long
+     * Retry-After RPM park) unless it disables the key. Returns
+     * true when the existing park should be kept as-is.
+     */
+    fun existingParkSurvivesFailure(
+        existingKind: KeyLimitKind,
+        existingUntilMs: Long,
+        decision: FailureDecision,
+        nowMs: Long,
+    ): Boolean = !decision.disable &&
+        existingKind != KeyLimitKind.NONE &&
+        existingKind != KeyLimitKind.DISABLED &&
+        existingUntilMs > nowMs &&
+        existingUntilMs >= decision.cooldownUntilMs
+
+    /**
      * Park surviving a successful explicit test (audit M7): a
      * models-endpoint 200 proves the key is alive (clear disable /
      * RPM / ERROR) but NOT that daily generation quota is back, so
@@ -305,10 +353,14 @@ class KeyPool internal constructor(
     /** True when pool-state storage had to be reset (audit M3). */
     val storageWasReset: Boolean get() = encryptedPrefsWasReset(PREFS_FILE)
 
-    /** True when pool state would vanish on process death (M3). */
+    /**
+     * True when pool state would vanish on process death (M3).
+     * Resolves [prefs] first so a due ESP recovery retry runs
+     * (pass-5 M8); call off the main thread.
+     */
     val storageIsMemoryOnly: Boolean
-        get() = encryptedPrefsIsMemoryOnly(PREFS_FILE) ||
-            prefs is MemoryPrefs
+        get() = prefs is MemoryPrefs ||
+            encryptedPrefsIsMemoryOnly(PREFS_FILE)
 
     /** UI showed the reset warning; do not warn forever (M6). */
     fun acknowledgeStorageReset() = encryptedPrefsAcknowledgeReset(PREFS_FILE)
@@ -410,7 +462,24 @@ class KeyPool internal constructor(
             group = chosen.group,
             hint = KeyCodec.hintFor(chosen.provider, chosen.value),
             value = chosen.value,
+            ownerUidHash = chosen.ownerUidHash,
+            acquiredAtMs = now,
         )
+    }
+
+    /**
+     * Pass-5 M9: true only while [lease] still belongs to the
+     * current session — no scope-block pending, and the session uid
+     * hash still equals the lease's owner hash. The call path
+     * (Wiring recording interceptor) must check this immediately
+     * before sending and refuse/re-pick when false, so an account
+     * switch between acquire and send never burns the previous
+     * account's key. Unreadable session state fails closed.
+     */
+    fun leaseStillValid(lease: KeyLease): Boolean {
+        if (store.isScopeBlocked()) return false
+        val sessionHash = store.currentSessionUidHash() ?: return false
+        return sessionHash == lease.ownerUidHash
     }
 
     /**
@@ -471,22 +540,34 @@ class KeyPool internal constructor(
      * those need the Pacific-midnight expiry, [reEnable], or a
      * successful explicit key test via [recordTestSuccess].
      */
-    fun recordSuccess(id: String) {
+    /**
+     * [callStartedMs] is when the successful call started (the
+     * lease's acquiredAtMs): a park recorded after that by a later
+     * call is newer and survives (pass-5 M7). Returns the commit
+     * result when a park was cleared (pass-5 L4), true otherwise.
+     */
+    fun recordSuccess(id: String, callStartedMs: Long = 0L): Boolean =
         synchronized(lock) {
-            if (store.existsAnywhere(id) != true) return // deleted/unreadable: no orphan row (L5/M4)
-            if (safeAllOrNull() == null) return // unreadable state: never overwrite a park (H2)
+            if (store.existsAnywhere(id) != true) return false // deleted/unreadable: no orphan row (L5/M4)
+            if (safeAllOrNull() == null) return false // unreadable state: never overwrite a park (H2)
             val bucket = KeyPoolRules.pacificDayBucket(nowMs())
             val state = stateLocked(id, bucket)
-            if (KeyPoolRules.successClearsPark(state.limitKind) &&
-                state.cooldownUntilMs != 0L
+            if (KeyPoolRules.successClearsPark(
+                    state.limitKind, state.parkSetMs, callStartedMs,
+                ) && state.cooldownUntilMs != 0L
             ) {
                 saveLocked(
                     id,
-                    state.copy(cooldownUntilMs = 0L, limitKind = KeyLimitKind.NONE),
+                    state.copy(
+                        cooldownUntilMs = 0L,
+                        limitKind = KeyLimitKind.NONE,
+                        parkSetMs = 0L,
+                    ),
                 )
+            } else {
+                true
             }
         }
-    }
 
     /**
      * Counts a test/health probe against today's budget (audit L2):
@@ -527,65 +608,80 @@ class KeyPool internal constructor(
      * [explicitDaily] lets a strict caller classifier decide the
      * daily-vs-minute verdict directly.
      */
+    /**
+     * Returns false when the verdict could not be recorded /
+     * committed (pass-5 L4) so callers can tell a failed durable
+     * park from success. [callStartedMs] is accepted for symmetry
+     * with [recordSuccess]; park-shortening protection below does
+     * not need it.
+     */
     fun recordFailure(
         id: String,
         httpCode: Int,
         retryAfterSec: Long? = null,
         errorText: String? = null,
         explicitDaily: Boolean? = null,
-    ) {
-        synchronized(lock) {
-            if (store.existsAnywhere(id) != true) return // deleted/unreadable: no orphan row (L5/M4)
-            if (safeAllOrNull() == null) return // unreadable state: never overwrite a park (H2)
-            val now = nowMs()
-            val bucket = KeyPoolRules.pacificDayBucket(now)
-            val state = stateLocked(id, bucket)
-            val decision = KeyPoolRules.failureDecision(
-                httpCode, retryAfterSec, errorText, now, explicitDaily,
-            )
-            if (decision.limitKind == KeyLimitKind.NONE) {
-                // 400/404: not the key's fault, leave state untouched.
-                return
-            }
-            // A weaker later failure must not shorten an RPD park.
-            if (state.limitKind == KeyLimitKind.RPD &&
-                state.cooldownUntilMs > now &&
-                decision.limitKind != KeyLimitKind.RPD &&
-                !decision.disable
-            ) {
-                return
-            }
-            if (decision.disable) {
-                // Invalid / leaked key: disabled until re-enabled.
-                store.setDisabled(id, true)
-            }
-            // Committed (audit M4): a park/disable lost to process
-            // death resurrects a daily-exhausted or leaked key.
-            saveLocked(
-                id,
-                state.copy(
-                    cooldownUntilMs = decision.cooldownUntilMs,
-                    limitKind = decision.limitKind,
-                ),
-                durable = true,
-            )
+        callStartedMs: Long = 0L,
+    ): Boolean = synchronized(lock) {
+        if (store.existsAnywhere(id) != true) return false // deleted/unreadable: no orphan row (L5/M4)
+        if (safeAllOrNull() == null) return false // unreadable state: never overwrite a park (H2)
+        val now = nowMs()
+        val bucket = KeyPoolRules.pacificDayBucket(now)
+        val state = stateLocked(id, bucket)
+        val decision = KeyPoolRules.failureDecision(
+            httpCode, retryAfterSec, errorText, now, explicitDaily,
+        )
+        if (decision.limitKind == KeyLimitKind.NONE) {
+            // 400/404: not the key's fault, leave state untouched.
+            return true
         }
+        // Pass-5 M7: a weaker/later failure must not shorten ANY
+        // unexpired park (RPD included), not just daily parks.
+        if (KeyPoolRules.existingParkSurvivesFailure(
+                state.limitKind, state.cooldownUntilMs, decision, now,
+            )
+        ) {
+            return true
+        }
+        var ok = true
+        if (decision.disable) {
+            // Invalid / leaked key: disabled until re-enabled.
+            ok = store.setDisabled(id, true)
+        }
+        // Committed (audit M4): a park/disable lost to process
+        // death resurrects a daily-exhausted or leaked key.
+        val saved = saveLocked(
+            id,
+            state.copy(
+                cooldownUntilMs = decision.cooldownUntilMs,
+                limitKind = decision.limitKind,
+                parkSetMs = now,
+            ),
+            durable = true,
+        )
+        ok && saved
     }
 
-    /** Explicit user re-enable: clears disable + any park. */
-    fun reEnable(id: String) {
-        synchronized(lock) {
-            if (store.existsAnywhere(id) != true) return // deleted/unreadable: no orphan row (L5/M4)
-            if (safeAllOrNull() == null) return // unreadable state: never overwrite a park (H2)
-            store.setDisabled(id, false)
-            val bucket = KeyPoolRules.pacificDayBucket(nowMs())
-            val state = stateLocked(id, bucket)
-            saveLocked(
-                id,
-                state.copy(cooldownUntilMs = 0L, limitKind = KeyLimitKind.NONE),
-                durable = true,
-            )
-        }
+    /**
+     * Explicit user re-enable: clears disable + any park.
+     * Returns commit success (pass-5 L4).
+     */
+    fun reEnable(id: String): Boolean = synchronized(lock) {
+        if (store.existsAnywhere(id) != true) return false // deleted/unreadable: no orphan row (L5/M4)
+        if (safeAllOrNull() == null) return false // unreadable state: never overwrite a park (H2)
+        val enabled = store.setDisabled(id, false)
+        val bucket = KeyPoolRules.pacificDayBucket(nowMs())
+        val state = stateLocked(id, bucket)
+        val saved = saveLocked(
+            id,
+            state.copy(
+                cooldownUntilMs = 0L,
+                limitKind = KeyLimitKind.NONE,
+                parkSetMs = 0L,
+            ),
+            durable = true,
+        )
+        enabled && saved
     }
 
     /**
@@ -595,19 +691,29 @@ class KeyPool internal constructor(
      * endpoint answering 200 does not prove daily quota is back.
      * Manual re-enable ([reEnable]) still clears everything.
      */
-    fun recordTestSuccess(id: String) {
-        synchronized(lock) {
-            if (store.existsAnywhere(id) != true) return
-            if (safeAllOrNull() == null) return
-            store.setDisabled(id, false)
-            val now = nowMs()
-            val bucket = KeyPoolRules.pacificDayBucket(now)
-            val state = stateLocked(id, bucket)
-            val (kind, until) = KeyPoolRules.parkAfterTestSuccess(
-                state.limitKind, state.cooldownUntilMs, now,
-            )
-            saveLocked(id, state.copy(cooldownUntilMs = until, limitKind = kind), durable = true)
-        }
+    /** Returns commit success (pass-5 L4). */
+    fun recordTestSuccess(id: String): Boolean = synchronized(lock) {
+        if (store.existsAnywhere(id) != true) return false
+        if (safeAllOrNull() == null) return false
+        val enabled = store.setDisabled(id, false)
+        val now = nowMs()
+        val bucket = KeyPoolRules.pacificDayBucket(now)
+        val state = stateLocked(id, bucket)
+        val (kind, until) = KeyPoolRules.parkAfterTestSuccess(
+            state.limitKind, state.cooldownUntilMs, now,
+        )
+        val saved = saveLocked(
+            id,
+            state.copy(
+                cooldownUntilMs = until,
+                limitKind = kind,
+                // Preserved RPD park keeps its set stamp; a cleared
+                // park has none (pass-5 M7).
+                parkSetMs = if (until > 0L) state.parkSetMs else 0L,
+            ),
+            durable = true,
+        )
+        enabled && saved
     }
 
     /** Drops persisted state for a key that was deleted from the store. */
@@ -628,12 +734,26 @@ class KeyPool internal constructor(
         // row. Same for an unreadable state file.
         val liveIds = store.knownIds() ?: return false
         val all = safeAllOrNull() ?: return false
-        val orphans = all.keys
+        val candidates = all.keys
             .filter { it.startsWith("s:") && it.removePrefix("s:") !in liveIds }
-        if (orphans.isEmpty()) return true
-        val editor = prefs.edit()
-        orphans.forEach { editor.remove(it) }
-        runCatching { editor.commit() }.getOrDefault(false)
+        if (candidates.isEmpty()) return true
+        // Pass-5 L4: re-check each candidate and commit under the
+        // store lock — a key added (and probed) between the
+        // knownIds snapshot and this commit must not have its fresh
+        // state row deleted as an orphan. Unreadable re-check
+        // (null) keeps the row.
+        store.withSharedLock {
+            val orphans = candidates.filter { name ->
+                store.existsAnywhere(name.removePrefix("s:")) == false
+            }
+            if (orphans.isEmpty()) {
+                true
+            } else {
+                val editor = prefs.edit()
+                orphans.forEach { editor.remove(it) }
+                runCatching { editor.commit() }.getOrDefault(false)
+            }
+        }
     }
 
     /** All state rows, or null when the read threw (audit H2). */
@@ -649,7 +769,8 @@ class KeyPool internal constructor(
 
     private fun prefKey(id: String): String = "s:$id"
 
-    // State line: usesToday|dayBucket|lastUsedAtMs|cooldownUntilMs|limitKind
+    // State line: usesToday|dayBucket|lastUsedAtMs|cooldownUntilMs|
+    // limitKind|parkSetMs (parkSetMs absent in pre-pass-5 rows)
     private fun stateLocked(id: String, currentBucket: String): KeyState {
         val line = safeGet(prefKey(id)) ?: return KeyState(
             dayBucket = currentBucket,
@@ -674,6 +795,8 @@ class KeyPool internal constructor(
                     cooldown
                 },
                 limitKind = kind,
+                parkSetMs = p.getOrNull(5)?.toLongOrNull()
+                    ?.coerceAtLeast(0L) ?: 0L,
             )
         }.getOrNull() ?: return KeyState(dayBucket = currentBucket)
         // New Pacific day: daily counters reset; an RPD park whose
@@ -685,26 +808,32 @@ class KeyPool internal constructor(
         }
     }
 
+    /**
+     * Returns commit success for durable writes (pass-5 L4: a
+     * failed durable park/disable must be distinguishable from
+     * success); apply() writes report true once queued.
+     */
     private fun saveLocked(
         id: String,
         state: KeyState,
         durable: Boolean = false,
-    ) {
+    ): Boolean {
         val line = listOf(
             state.usesToday.toString(),
             state.dayBucket,
             state.lastUsedAtMs.toString(),
             state.cooldownUntilMs.toString(),
             state.limitKind.name,
+            state.parkSetMs.toString(),
         ).joinToString("|")
         // Guarded (audit M4): an ESP encrypt throw must not
         // propagate into acquire/record callers. Park/disable
         // transitions commit; use-counting applies (loss on crash
         // only undercounts today's uses by the in-flight calls).
-        runCatching {
+        return runCatching {
             val editor = prefs.edit().putString(prefKey(id), line)
-            if (durable) editor.commit() else editor.apply()
-        }
+            if (durable) editor.commit() else { editor.apply(); true }
+        }.getOrDefault(false)
     }
 
     private companion object {

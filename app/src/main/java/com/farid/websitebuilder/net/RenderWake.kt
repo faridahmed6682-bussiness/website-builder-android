@@ -175,7 +175,17 @@ class RenderWakePinger(
      */
     fun start(force: Boolean = false) {
         synchronized(lock) {
-            if (job?.isActive == true) return
+            if (job?.isActive == true) {
+                // Pass-5 L10: Ready/Failed already published but the
+                // loop has not quite exited — a forced start must
+                // not be swallowed by that finishing window.
+                val finishing = _state.value is RenderWakeState.Ready ||
+                    _state.value is RenderWakeState.Failed
+                if (!force || !finishing) return
+                generation++ // invalidate the finishing loop's writes
+                job?.cancel()
+                job = null
+            }
             if (!force) {
                 val ageMs = nowMs() - lastFinishedAtMs
                 when (_state.value) {
@@ -267,7 +277,11 @@ class RenderWakePinger(
                                 ping(RenderWake.API_HEALTH_URL)
                             } catch (e: kotlinx.coroutines.CancellationException) {
                                 throw e
-                            } catch (e: Exception) {
+                            } catch (e: VirtualMachineError) {
+                                throw e
+                            } catch (e: Throwable) {
+                                // Pass-5 L10: an Error from ping is a
+                                // failed round, not a stuck Waking.
                                 null
                             }
                         }
@@ -276,7 +290,11 @@ class RenderWakePinger(
                                 ping(RenderWake.WORKER_HEALTH_URL)
                             } catch (e: kotlinx.coroutines.CancellationException) {
                                 throw e
-                            } catch (e: Exception) {
+                            } catch (e: VirtualMachineError) {
+                                throw e
+                            } catch (e: Throwable) {
+                                // Pass-5 L10: an Error from ping is a
+                                // failed round, not a stuck Waking.
                                 null
                             }
                         }

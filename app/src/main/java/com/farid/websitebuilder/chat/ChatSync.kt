@@ -38,8 +38,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -220,6 +225,8 @@ data class ChatSnapshot(
     val workspaceUi: ChatUiState? = null,
     /** True when [fileManifest] hit its cap (pass 3 M7). */
     val fileManifestTruncated: Boolean = false,
+    /** Unclamped cloud stamp (pass 5 H5 future-stamp repair). */
+    val rawUpdatedAtMs: Long = updatedAtMs,
 )
 
 /** Outcome of one chat sync. Never an exception. */
@@ -269,7 +276,21 @@ sealed interface ChatSyncOutcome {
         val signedOut: Boolean = false,
     ) : ChatSyncOutcome
 
-    data class Failed(val chatId: String?, val message: String) : ChatSyncOutcome
+    /**
+     * Failure with stage (pass 5 H6): [localDeleteApplied] false =
+     * nothing local was touched, the caller must KEEP its persisted
+     * deleted-id and retry; true = local delete landed and only the
+     * cloud push failed, the caller may retire the UI id and must
+     * DROP any held draft (never restore it into a dead chat).
+     */
+    data class Failed(
+        val chatId: String?,
+        val message: String,
+        val localDeleteApplied: Boolean = false,
+    ) : ChatSyncOutcome {
+        /** True when a launch retry must re-attempt the delete. */
+        val retryDelete: Boolean get() = !localDeleteApplied
+    }
 }
 
 /** Aggregate result of [ChatSync.restoreAll]. */
@@ -350,10 +371,61 @@ class ChatSync(
      * WorkingPanel must use this (or [ownerHashOf] per id), never
      * an unfiltered list or a possibly-empty UI cache (H3/C1).
      */
+    /**
+     * Owner hashes for many chats in a constant number of file
+     * parses (pass 5 M3): sidecar + owners read once, workspace
+     * markers only for ids still unresolved. Fail-closed: a corrupt
+     * store marks every unresolved id foreign.
+     */
+    fun ownerHashesOf(chatIds: Collection<String>): Map<String, String> {
+        val sidecar = runCatching { localState.all() }.getOrNull()
+            ?: return chatIds.associateWith { FOREIGN_OWNER }
+        val sessionOwners = runCatching { sessions.ownersMap() }
+            .getOrNull()
+            ?: return chatIds.associateWith { FOREIGN_OWNER }
+        val unresolved = ArrayList<String>()
+        val out = HashMap<String, String>()
+        for (id in chatIds) {
+            val entry = sidecar[id]
+            val owner = entry?.ownerUidHash?.ifBlank {
+                entry.pendingOwnerUidHash
+            }?.takeIf { it.isNotBlank() }
+                ?: sessionOwners[id]?.takeIf { it.isNotBlank() }
+            if (owner != null) out[id] = owner else unresolved.add(id)
+        }
+        if (unresolved.isNotEmpty()) {
+            val workspaceOwners = runCatching {
+                workspaces.ownerHashes(unresolved)
+            }.getOrElse {
+                unresolved.associateWith { FOREIGN_OWNER }
+            }
+            out.putAll(workspaceOwners)
+        }
+        return out
+    }
+
     fun visibleSessions(): List<Session> {
         val hash = currentOwnerHash()
-        return sessions.listSessions().filter { session ->
-            val owner = ownerHashOf(session.id)
+        val rows = sessions.listSessions()
+        val owners = ownerHashesOf(rows.map { it.id })
+        return rows.filter { session ->
+            val owner = owners[session.id] ?: FOREIGN_OWNER
+            owner.isBlank() || (hash != null && owner == hash)
+        }
+    }
+
+    /**
+     * Filter an already-loaded row list by an owner cache, treating
+     * a cache MISS as foreign until a refresh lands (pass 5 M11):
+     * the pre-refresh window must not list unknown-owner chats.
+     */
+    fun filterVisibleByOwnerCache(
+        rows: List<Session>,
+        ownerCache: Map<String, String>,
+    ): List<Session> {
+        val hash = currentOwnerHash()
+        return rows.filter { session ->
+            val owner = ownerCache[session.id] ?: return@filter false
             owner.isBlank() || (hash != null && owner == hash)
         }
     }
@@ -370,7 +442,8 @@ class ChatSync(
             .getOrDefault(emptySet()).forEach { ids.add(it) }
         runCatching { workspaces.knownSessionIds() }
             .getOrDefault(emptyList()).forEach { ids.add(it) }
-        return ids.filter { ownerHashOf(it) == hash }.toSet()
+        val owners = ownerHashesOf(ids)
+        return ids.filter { owners[it] == hash }.toSet()
     }
 
     /** True when a prefs message cache may be served for [chatId] (M9). */
@@ -380,19 +453,64 @@ class ChatSync(
         }.getOrDefault(false)
 
     /**
+     * History owner gate (pass 5 H4): stored transcripts and tool
+     * tasks must be gated exactly like the prefs cache. UI wiring:
+     * loadMessages/selectSession/WorkingPanel call [canOpenChat]
+     * before rendering and read via [storedMessagesForCurrentAccount]
+     * instead of SessionStore.messages directly.
+     */
+    fun canOpenChat(chatId: String): Boolean = canServeCachedMessages(chatId)
+
+    /** Stored messages, empty for a foreign/deleted/corrupt chat (H4). */
+    fun storedMessagesForCurrentAccount(
+        chatId: String,
+        limit: Int = 0,
+    ): List<ChatMessage> =
+        if (!canOpenChat(chatId)) {
+            emptyList()
+        } else {
+            runCatching { sessions.messages(chatId, limit) }
+                .getOrDefault(emptyList())
+        }
+
+    /** Async [canDelete] off the main thread (pass 5 M12). */
+    suspend fun canDeleteAsync(chatId: String): Boolean =
+        withContext(Dispatchers.IO) { canDelete(chatId) }
+
+    /**
      * Single draft store (pass 4 H1): composer writes go to the
      * workspace (the store sync pushes/pulls), never a prefs mirror.
      */
-    fun saveDraft(chatId: String, draft: String) {
+    /**
+     * Returns true only when the draft is durably stored (pass 5
+     * H3): migration callers must keep their prefs copy for every
+     * id returning false. An unchanged draft is a no-op success
+     * with no write and no sync round (M2).
+     */
+    fun saveDraft(chatId: String, draft: String): Boolean {
         if (chatId.isBlank() || runCatching {
                 isDeletedLocally(chatId) || foreignOwned(chatId)
             }.getOrDefault(true)
         ) {
-            return
+            return false
         }
-        runCatching { workspaces.ensureWorkspace(chatId) }
-        runCatching { workspaces.patchUiState(chatId, draft = draft) }
+        val current = runCatching {
+            if (workspaces.workspaceExists(chatId)) {
+                workspaces.uiState(chatId, currentOwnerHash()).draft
+            } else {
+                null
+            }
+        }.getOrNull()
+        if (current == draft) return true
+        // patchUiState -> writeStateLocked ensures the workspace;
+        // a separate ensure here doubled the IO per keystroke (M2).
+        val stored = runCatching {
+            workspaces.patchUiState(chatId, draft = draft)
+        }.getOrNull() ?: return false
+        if (stored.updatedAtMs <= 0L) return false
+        if (draft.isNotEmpty() && stored.draft.isEmpty()) return false
         markDirty(chatId)
+        return true
     }
 
     /** Draft for [chatId] from the single workspace store (H1). */
@@ -411,11 +529,27 @@ class ChatSync(
      * `running` checkpoint is never re-pushed/re-pulled forever.
      */
     fun clearCheckpoint(chatId: String) {
+        val hadCheckpoint = runCatching {
+            workspaces.checkpoint(chatId) != null ||
+                localState.get(chatId).checkpoint != null
+        }.getOrDefault(false)
         runCatching { workspaces.markTurnFinished(chatId) }
         runCatching {
-            localState.update(chatId) { it.copy(checkpoint = null) }
+            localState.update(chatId) {
+                it.copy(
+                    checkpoint = null,
+                    // Bump the LWW key so the clear syncs on its
+                    // own (pass 5 M8), not piggybacked on an edit.
+                    updatedAtMs = if (hadCheckpoint) {
+                        System.currentTimeMillis()
+                    } else {
+                        it.updatedAtMs
+                    },
+                )
+            }
         }
         clearGlobalCheckpointIf(chatId)
+        if (hadCheckpoint) markDirty(chatId)
     }
 
     /**
@@ -434,6 +568,20 @@ class ChatSync(
         if (owner.isBlank()) return true
         val hash = currentOwnerHash() ?: return false
         return owner == hash
+    }
+
+    /**
+     * True when an owner store is corrupt for [chatId] (pass 5 H6):
+     * the chat is hidden + undeletable fail-closed; UI should
+     * surface it in a recovery list instead of losing it silently.
+     */
+    fun isOwnerStoreCorrupt(chatId: String): Boolean =
+        ownerHashOf(chatId) == FOREIGN_OWNER
+
+    /** Rows whose owner store is corrupt, for a recovery surface. */
+    fun corruptOwnerSessions(rows: List<Session>): List<Session> {
+        val owners = ownerHashesOf(rows.map { it.id })
+        return rows.filter { owners[it.id] == FOREIGN_OWNER }
     }
 
     private val _status = MutableStateFlow<ChatSyncStatus>(ChatSyncStatus.Idle)
@@ -501,9 +649,13 @@ class ChatSync(
             // notes), once, into the workspace.
             val sidecar = localState.get(chatId)
             if (sidecar.memoryNotes.isEmpty()) return emptyList()
+            // Notes-slice stamp incl. deletions (pass 5 M7); the
+            // snapshot stamp is only the legacy fallback.
             val workspaceStamp = runCatching {
-                workspaces.snapshot(chatId, includeFileManifest = false)
-                    .updatedAtMs
+                workspaces.memoryNotesUpdatedAtMs(chatId)
+                    .takeIf { it > 0L }
+                    ?: workspaces.snapshot(chatId, includeFileManifest = false)
+                        .updatedAtMs
             }.getOrDefault(0L)
             if (sidecar.updatedAtMs <= workspaceStamp) {
                 runCatching {
@@ -536,10 +688,24 @@ class ChatSync(
      * and schedule a debounced cloud push. Works signed-out; the
      * notes ride along on the first sync after sign-in.
      */
+    /** Cap sidecar notes/activity like the workspace does (M7). */
+    private fun capNotes(notes: List<ChatMemoryNote>): List<ChatMemoryNote> =
+        notes.takeLast(200).map {
+            it.copy(
+                id = it.id.take(500), text = it.text.take(10_000),
+                source = it.source.take(32),
+            )
+        }
+
+    private fun capLines(lines: List<String>): List<String> =
+        lines.takeLast(ChatSyncCodec.MAX_ACTIVITY_LINES)
+            .map { it.take(500) }
+
     fun setMemoryNotes(chatId: String, notes: List<ChatMemoryNote>) {
         if (isDeletedLocally(chatId) || foreignOwned(chatId)) return
+        val capped = capNotes(notes)
         localState.update(chatId) {
-            it.copy(memoryNotes = notes, updatedAtMs = System.currentTimeMillis())
+            it.copy(memoryNotes = capped, updatedAtMs = System.currentTimeMillis())
         }
         // Mirror into the workspace (primary store) when one exists;
         // never create a workspace just to hold notes.
@@ -547,7 +713,7 @@ class ChatSync(
             runCatching {
                 workspaces.replaceMemoryNotes(
                     chatId,
-                    notes.map {
+                    capped.map {
                         WorkspaceMemoryNote(
                             id = it.id, sessionId = chatId, text = it.text,
                             source = it.source, pinned = it.pinned,
@@ -566,7 +732,7 @@ class ChatSync(
         if (isDeletedLocally(chatId) || foreignOwned(chatId)) return
         localState.update(chatId) {
             it.copy(
-                activityLines = lines.takeLast(ChatSyncCodec.MAX_ACTIVITY_LINES),
+                activityLines = capLines(lines),
                 updatedAtMs = System.currentTimeMillis(),
             )
         }
@@ -598,9 +764,10 @@ class ChatSync(
         if (memoryNotes != null || activityLines != null || checkpoint != null) {
             localState.update(chatId) { state ->
                 state.copy(
-                    memoryNotes = memoryNotes ?: state.memoryNotes,
+                    memoryNotes = memoryNotes?.let { capNotes(it) }
+                        ?: state.memoryNotes,
                     activityLines = activityLines
-                        ?.takeLast(ChatSyncCodec.MAX_ACTIVITY_LINES)
+                        ?.let { capLines(it) }
                         ?: state.activityLines,
                     checkpoint = checkpoint ?: state.checkpoint,
                     // Checkpoint-only updates are lifecycle noise, not
@@ -648,8 +815,12 @@ class ChatSync(
         scope.launch {
             // Only this account's + unowned chats (H2): scheduling
             // another account's chats only produces refusals.
-            sessions.listSessionsForOwner(currentOwnerHash())
-                .forEach { markDirty(it.id) }
+            val ids = sessions.listSessionsForOwner(currentOwnerHash())
+                .map { it.id }.toMutableSet()
+            // Draft-only chats have no session row yet (H2).
+            runCatching { workspaces.knownSessionIds() }
+                .getOrDefault(emptyList()).forEach { ids.add(it) }
+            ids.forEach { markDirty(it) }
             tombstoneIdsForCurrentAccount().forEach { markDirty(it) }
         }
     }
@@ -658,9 +829,12 @@ class ChatSync(
     private fun tombstoneIdsForCurrentAccount(): Set<String> {
         val hash = currentOwnerHash()
         val ids = sessions.tombstones().keys +
-            localState.all().filterValues { it.deletedAtMs > 0L }.keys
+            localState.all().filterValues { it.deletedAtMs > 0L }.keys +
+            runCatching { workspaces.deletedTombstones().keys }
+                .getOrDefault(emptySet())
+        val owners = ownerHashesOf(ids)
         return ids.filter { chatId ->
-            val owner = ownerHashOf(chatId)
+            val owner = owners[chatId] ?: FOREIGN_OWNER
             owner.isBlank() || owner == hash
         }.toSet()
     }
@@ -686,8 +860,11 @@ class ChatSync(
         val uid = cleanUid()
         val epoch = ACCOUNT_EPOCH.get()
         flush()
-        sessions.listSessionsForOwner(currentOwnerHash())
-            .forEach { syncChatExpected(it.id, uid, epoch) }
+        val ids = sessions.listSessionsForOwner(currentOwnerHash())
+            .map { it.id }.toMutableSet()
+        runCatching { workspaces.knownSessionIds() }
+            .getOrDefault(emptyList()).forEach { ids.add(it) }
+        ids.forEach { syncChatExpected(it, uid, epoch) }
         tombstoneIdsForCurrentAccount()
             .forEach { syncChatExpected(it, uid, epoch) }
     }
@@ -714,10 +891,12 @@ class ChatSync(
     suspend fun prepareSignOut(timeoutMs: Long): Boolean {
         val hash = currentOwnerHash()
         val ownedIds = ownedChatIdsForCurrentAccount()
-        val flushed = withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) {
-            flushAll()
-            true
-        } == true
+        // Clear drafts FIRST, then flush (pass 5 M4/H2): the cleared
+        // draft stamp now feeds the LWW key, so the flush pushes
+        // the clear instead of the cloud resurrecting it next
+        // sign-in. A batch already handed to Firestore's offline
+        // queue cannot be recalled by any epoch check — the bounded
+        // flush is the mitigation, and its result says so.
         if (hash != null) {
             runCatching { workspaces.clearDraftsForOwner(hash) }
             for (chatId in ownedIds) {
@@ -730,6 +909,10 @@ class ChatSync(
                 }
             }
         }
+        val flushed = withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) {
+            flushAll()
+            true
+        } == true
         cancelPending()
         return flushed
     }
@@ -777,6 +960,7 @@ class ChatSync(
         chatId: String,
         expectedUid: String?,
         epoch: Long,
+        prefetchedMeta: ChatSnapshot? = null,
     ): ChatSyncOutcome {
         if (expectedUid == null || cleanUid() != expectedUid ||
             epoch != ACCOUNT_EPOCH.get()
@@ -784,7 +968,7 @@ class ChatSync(
             return unavailable("Account changed during sync.")
         }
         return mutexFor(chatId).withLock {
-            syncChatSerialised(chatId, expectedUid, epoch)
+            syncChatSerialised(chatId, expectedUid, epoch, prefetchedMeta)
         }
     }
 
@@ -792,6 +976,7 @@ class ChatSync(
         chatId: String,
         expectedUid: String? = null,
         expectedEpoch: Long? = null,
+        prefetchedMeta: ChatSnapshot? = null,
     ): ChatSyncOutcome {
         val epoch = expectedEpoch ?: ACCOUNT_EPOCH.get()
         val uid = cleanUid() ?: return unavailable("Not signed in.")
@@ -808,7 +993,9 @@ class ChatSync(
             return refused
         }
         _status.value = ChatSyncStatus.Syncing(chatId)
-        val outcome = runCatching { syncChatLocked(uid, chatId, epoch) }
+        val outcome = runCatching {
+            syncChatLocked(uid, chatId, epoch, prefetchedMeta)
+        }
             .getOrElse { ChatSyncOutcome.Failed(chatId, plainMessage(it)) }
         _status.value = when (outcome) {
             is ChatSyncOutcome.Pushed, is ChatSyncOutcome.Pulled,
@@ -857,6 +1044,7 @@ class ChatSync(
         uid: String,
         chatId: String,
         epoch: Long,
+        prefetchedMeta: ChatSnapshot? = null,
     ): ChatSyncOutcome {
         // Re-read inside the per-chat lock: tombstone/owner data
         // snapshotted before queueing on the mutex may be stale.
@@ -874,7 +1062,29 @@ class ChatSync(
         } else {
             buildLocalSnapshot(chatId, state)
         }
-        val cloudMeta = pullMainDoc(uid, chatId)
+        // Restore passes its paged meta (M9: no second pull per doc).
+        val pulledMeta = prefetchedMeta?.takeIf { it.session.id == chatId }
+            ?: pullMainDoc(uid, chatId)
+        // Future-stamp fixed point (pass 5 H5): a cloud doc stamped
+        // far future decodes to now on EVERY read, always beating
+        // local edits. If we already pulled this exact raw stamp,
+        // its effective stamp is the clamp from that pull
+        // (lastSynced), so a later local edit can out-stamp it.
+        val cloudMeta = if (pulledMeta != null &&
+            pulledMeta.rawUpdatedAtMs >
+            System.currentTimeMillis() + FUTURE_STAMP_TOLERANCE_MS &&
+            state.futureCloudRawStamp == pulledMeta.rawUpdatedAtMs &&
+            state.lastSyncedUpdatedAtMs > 0L
+        ) {
+            pulledMeta.copy(
+                updatedAtMs = state.lastSyncedUpdatedAtMs,
+                session = pulledMeta.session.copy(
+                    updatedAtMs = state.lastSyncedUpdatedAtMs,
+                ),
+            )
+        } else {
+            pulledMeta
+        }
         if (epoch != ACCOUNT_EPOCH.get() || cleanUid() != uid) {
             return ChatSyncOutcome.Unavailable("Account changed during sync.")
         }
@@ -885,10 +1095,13 @@ class ChatSync(
         // at this stamp always re-pulls; a truncated cloud copy we
         // already synced at this stamp is up-to-date (the local
         // full history hashing differently is expected, not a tie).
+        // Marker + matching cloud stamp re-pulls regardless of the
+        // local stamp (pass 5 H7): a superset crash left local
+        // stamped newer with the workspace slice unapplied, and
+        // PUSH would overwrite the cloud slice permanently.
         val pendingApply = state.pendingApplyUpdatedAtMs > 0L &&
             cloudMeta != null && !cloudMeta.deleted &&
-            state.pendingApplyUpdatedAtMs == cloudMeta.updatedAtMs &&
-            local != null && local.updatedAtMs == cloudMeta.updatedAtMs
+            state.pendingApplyUpdatedAtMs == cloudMeta.updatedAtMs
         val cloudTruncated = cloudMeta != null &&
             (cloudMeta.truncatedMessageCount > 0 ||
                 cloudMeta.droppedOlderMessageCount > 0)
@@ -984,7 +1197,21 @@ class ChatSync(
                     )
                 }
                 val needsPush = applyPulled(uid, snapshot, local)
-                if (needsPush) {
+                if (snapshot.rawUpdatedAtMs >
+                    System.currentTimeMillis() + FUTURE_STAMP_TOLERANCE_MS
+                ) {
+                    // Repair the future-stamped cloud doc now (H5):
+                    // push the applied copy at its clamped stamp so
+                    // the cloud stops decoding to a receding now.
+                    val repaired = buildLocalSnapshot(
+                        chatId, localState.get(chatId),
+                    )
+                    if (repaired != null &&
+                        epoch == ACCOUNT_EPOCH.get() && cleanUid() == uid
+                    ) {
+                        runCatching { pushSnapshot(uid, repaired, epoch) }
+                    }
+                } else if (needsPush) {
                     // Truncated union produced a superset: push it
                     // once so other devices get the full history
                     // (M3). Debounced; alreadySyncedTruncated stops
@@ -1094,31 +1321,66 @@ class ChatSync(
         }
 
         val cloudIds = cloudMetas.map { it.session.id }.toSet()
-        for (meta in cloudMetas) {
-            if (!accountStillCurrent()) {
-                failures += "Account changed during restore."
-                break
+        // Bounded-parallel restore with the paged meta prefetched
+        // (pass 5 M9): no sequential 15s-per-chat re-pull. Result
+        // (skipped/truncated/failures) is returned for the UI to
+        // surface — callers must not discard it.
+        if (accountStillCurrent()) {
+            val gate = Semaphore(4)
+            val outcomes = coroutineScope {
+                cloudMetas.map { meta ->
+                    async {
+                        gate.withPermit {
+                            if (!accountStillCurrent()) {
+                                meta.session.id to ChatSyncOutcome.Unavailable(
+                                    "Account changed during restore.",
+                                )
+                            } else {
+                                meta.session.id to runCatching {
+                                    syncChatExpected(
+                                        meta.session.id, uid, epoch,
+                                        prefetchedMeta = meta,
+                                    )
+                                }.getOrElse {
+                                    ChatSyncOutcome.Failed(
+                                        meta.session.id, plainMessage(it),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }.map { it.await() }
             }
-            when (val outcome = syncChatExpected(meta.session.id, uid, epoch)) {
-                is ChatSyncOutcome.Pulled -> restored += meta.session.id
-                is ChatSyncOutcome.Pushed, is ChatSyncOutcome.Queued,
-                is ChatSyncOutcome.TombstonePushed,
-                -> pushed += meta.session.id
-                is ChatSyncOutcome.DeletedLocally -> deleted += meta.session.id
-                is ChatSyncOutcome.UpToDate -> upToDate++
-                is ChatSyncOutcome.Unavailable -> failures += outcome.reason
-                is ChatSyncOutcome.RefusedOwnership ->
-                    failures += outcome.reason
-                is ChatSyncOutcome.Failed -> failures += outcome.message
+            for ((chatId, outcome) in outcomes) {
+                when (outcome) {
+                    is ChatSyncOutcome.Pulled -> restored += chatId
+                    is ChatSyncOutcome.Pushed, is ChatSyncOutcome.Queued,
+                    is ChatSyncOutcome.TombstonePushed,
+                    -> pushed += chatId
+                    is ChatSyncOutcome.DeletedLocally -> deleted += chatId
+                    is ChatSyncOutcome.UpToDate -> upToDate++
+                    is ChatSyncOutcome.Unavailable ->
+                        failures += outcome.reason
+                    is ChatSyncOutcome.RefusedOwnership ->
+                        failures += outcome.reason
+                    is ChatSyncOutcome.Failed -> failures += outcome.message
+                }
             }
+        } else {
+            failures += "Account changed during restore."
         }
         // Local-only chats (created signed-out, or never synced) go
         // up — this account's and unowned only (H2); local
         // tombstones the cloud never saw go up as tombstones.
         if (accountStillCurrent()) {
-            for (session in sessions.listSessionsForOwner(uidHash(uid))) {
+            val localIds = sessions.listSessionsForOwner(uidHash(uid))
+                .map { it.id }.toMutableSet()
+            runCatching { workspaces.knownSessionIds() }
+                .getOrDefault(emptyList()).forEach { localIds.add(it) }
+            for (localId in localIds) {
                 if (!accountStillCurrent()) break
-                if (session.id in cloudIds) continue
+                if (localId in cloudIds) continue
+                val session = Session(id = localId)
                 when (val outcome = syncChatExpected(session.id, uid, epoch)) {
                     is ChatSyncOutcome.Pushed, is ChatSyncOutcome.Queued ->
                         pushed += session.id
@@ -1187,24 +1449,29 @@ class ChatSync(
             .forEach { tombstoneIds.add(it) }
         runCatching { sessions.tombstones().keys }
             .getOrDefault(emptySet()).forEach { tombstoneIds.add(it) }
-        // Workspace tombstones have no list API; known ids + the
-        // ids above cover the cross-store check via deletedAtMs.
+        // Workspace-only tombstones included (pass 5 M6).
+        val workspaceTombstones = runCatching {
+            workspaces.deletedTombstones()
+        }.getOrDefault(emptyMap())
+        workspaceTombstones.keys.forEach { tombstoneIds.add(it) }
+        val sessionTombstones = runCatching { sessions.tombstones() }
+            .getOrDefault(emptyMap())
         val keep = tombstoneIds.filter { chatId ->
             val entry = entries[chatId]
             val deletedAt = maxOf(
                 entry?.deletedAtMs ?: 0L,
-                runCatching { sessions.deletedAtMs(chatId) }
-                    .getOrDefault(0L),
-                runCatching { workspaces.deletedAtMs(chatId) }
-                    .getOrDefault(0L),
+                sessionTombstones[chatId] ?: 0L,
+                workspaceTombstones[chatId] ?: 0L,
             )
             if (deletedAt <= 0L) return@filter false
             val acknowledged = entry != null &&
-                entry.lastSyncedUpdatedAtMs >= deletedAt
+                entry.lastSyncedUpdatedAtMs >= deletedAt &&
+                entry.lastSyncedUpdatedAtMs > 0L
             if (acknowledged) return@filter false
-            // Unacknowledged + any owner stamp anywhere, or no
-            // sidecar entry at all (never proven synced): keep.
-            entry == null || ownerHashOf(chatId).isNotBlank()
+            // Unacknowledged deletes are ALWAYS kept (pass 5 M6):
+            // blank-owner / never-synced deletes may still exist on
+            // another device; ageing them out resurrects the chat.
+            true
         }.toSet()
         sessions.pruneTombstones(cutoff, keep)
         workspaces.pruneDeletedTombstones(cutoff, keep)
@@ -1250,17 +1517,26 @@ class ChatSync(
         // Never throws (pass 4 C1): an exception outcome must be a
         // typed Failed the caller can honour, not a null/exception
         // that falls through to a local delete.
+        var localDeleteApplied = false
         return runCatching {
             mutexFor(chatId).withLock {
-                deleteChatLocked(chatId, deletedAtMs, confirmedOwnedDelete)
+                deleteChatLocked(
+                    chatId, deletedAtMs, confirmedOwnedDelete,
+                ) { localDeleteApplied = true }
             }
-        }.getOrElse { ChatSyncOutcome.Failed(chatId, plainMessage(it)) }
+        }.getOrElse {
+            ChatSyncOutcome.Failed(
+                chatId, plainMessage(it),
+                localDeleteApplied = localDeleteApplied,
+            )
+        }
     }
 
     private suspend fun deleteChatLocked(
         chatId: String,
         deletedAtMs: Long?,
         confirmedOwnedDelete: Boolean,
+        onLocalDeleteApplied: () -> Unit = {},
     ): ChatSyncOutcome {
         val uid = cleanUid()
         val state = localState.get(chatId)
@@ -1307,6 +1583,8 @@ class ChatSync(
             else -> System.currentTimeMillis()
         }
         sessions.deleteSession(chatId, stamp)
+        // Local delete has landed from here (H6 stage marker).
+        onLocalDeleteApplied()
         runCatching { workspaces.deleteWorkspace(chatId, deletedAtMs = stamp) }
         localState.recordTombstone(
             chatId, stamp, uid?.let { uidHash(it) } ?: state.ownerUidHash,
@@ -1333,7 +1611,11 @@ class ChatSync(
             }
         }
         return runCatching { pushTombstone(uid, chatId, stamp) }
-            .getOrElse { ChatSyncOutcome.Failed(chatId, plainMessage(it)) }
+            .getOrElse {
+                ChatSyncOutcome.Failed(
+                    chatId, plainMessage(it), localDeleteApplied = true,
+                )
+            }
     }
 
     /** Ids minted on this device (`local-<uuid>`); see H7. */
@@ -1564,7 +1846,9 @@ class ChatSync(
             expectedCount = chunkCount,
             expectedHash = meta.contentHash,
             chatId = meta.session.id,
-            updatedAtMs = meta.updatedAtMs,
+            // Chunk docs carry the RAW stamp (H5); the meta stamp
+            // is clamped, so compare against raw.
+            updatedAtMs = meta.rawUpdatedAtMs,
             chunks = chunks,
         ) ?: return null
         val messages = ArrayList<ChatMessage>()
@@ -1607,58 +1891,60 @@ class ChatSync(
         // that was absent/older at the decision point is unioned
         // in and pushed back as a superset.
         val localMessages = sessions.messages(chatId)
-        val decisionIds = decisionLocal?.messages?.map { it.id }?.toSet()
-        val addedDuringPull = if (decisionIds == null) {
-            emptyList()
-        } else {
-            localMessages.filter { it.id !in decisionIds }
-        }
-        val mergedBase = ChatSyncCodec.mergePulledMessages(
-            local = localMessages,
+        val cloudTruncated = snapshot.truncatedMessageCount > 0 ||
+            snapshot.droppedOlderMessageCount > 0
+        val merged = ChatSyncCodec.mergeDuringPull(
+            decision = decisionLocal?.messages,
+            current = localMessages,
             pulled = snapshot.messages,
-            cloudTruncated = snapshot.truncatedMessageCount > 0 ||
-                snapshot.droppedOlderMessageCount > 0,
+            cloudTruncated = cloudTruncated,
         )
-        val merged = if (addedDuringPull.isEmpty()) {
-            mergedBase
-        } else {
-            val byId = LinkedHashMap<String, ChatMessage>()
-            for (m in mergedBase) byId[m.id] = m
-            for (m in addedDuringPull) byId[m.id] = m
-            byId.values.sortedWith(
-                compareBy<ChatMessage> { it.createdAtMs }.thenBy { it.id },
-            )
-        }
-        // Notes edited/added during the pull survive the same way.
-        val decisionNotes = decisionLocal?.memoryNotes
-            ?.associateBy { it.id } ?: emptyMap()
         val currentNotes = runCatching { memoryNotes(chatId) }
             .getOrDefault(emptyList())
-        val localNoteEdits = currentNotes.filter { note ->
-            val before = decisionNotes[note.id]
-            before == null || note.updatedAtMs > before.updatedAtMs
+        val mergedNotes = ChatSyncCodec.mergeNotesDuringPull(
+            decision = decisionLocal?.memoryNotes,
+            current = currentNotes,
+            pulled = snapshot.memoryNotes,
+        )
+        // Activity/draft/checkpoint edits during the pull (H7/M8).
+        val currentActivityLines = runCatching {
+            localState.get(chatId).activityLines
+        }.getOrDefault(emptyList())
+        val activityEditedDuringPull = decisionLocal != null &&
+            currentActivityLines != decisionLocal.activity.lines
+        val mergedActivityLines = if (activityEditedDuringPull) {
+            currentActivityLines
+        } else {
+            snapshot.activity.lines
         }
-        val mergedNotes = runCatching {
-            val byId = LinkedHashMap<String, ChatMemoryNote>()
-            for (n in snapshot.memoryNotes) byId[n.id] = n
-            for (n in localNoteEdits) {
-                val pulled = byId[n.id]
-                if (pulled == null || n.updatedAtMs >= pulled.updatedAtMs) {
-                    byId[n.id] = n
-                }
+        val localUi = runCatching {
+            if (workspaces.workspaceExists(chatId)) {
+                workspaces.uiState(chatId, currentOwnerHash())
+            } else {
+                null
             }
-            byId.values.toList()
-        }.getOrDefault(snapshot.memoryNotes)
-        val superset = merged.size != snapshot.messages.size ||
-            merged.zip(snapshot.messages).any { (a, b) ->
-                a.id != b.id || a.content != b.content
-            } || mergedNotes.size != snapshot.memoryNotes.size ||
-            localNoteEdits.any { edit ->
-                snapshot.memoryNotes.none {
-                    it.id == edit.id && it.updatedAtMs >= edit.updatedAtMs
-                }
-            }
-        val rowStamp = if (superset) {
+        }.getOrNull()
+        val draftEditedDuringPull = localUi != null &&
+            decisionLocal?.workspaceUi != null &&
+            localUi.updatedAtMs > decisionLocal.workspaceUi.updatedAtMs &&
+            localUi.draft != (snapshot.workspaceUi?.draft ?: "")
+        val localCheckpointBefore = runCatching {
+            workspaces.checkpoint(chatId)
+        }.getOrNull()
+        val decisionCheckpoint = decisionLocal?.checkpoint
+        val localCheckpointIsNew = localCheckpointBefore != null &&
+            (decisionCheckpoint == null ||
+                localCheckpointBefore.updatedAtMs >
+                decisionCheckpoint.updatedAtMs)
+        val superset = merged != snapshot.messages ||
+            mergedNotes != snapshot.memoryNotes ||
+            activityEditedDuringPull || draftEditedDuringPull
+        // Row stays at the CLOUD stamp until the workspace slice
+        // lands (H7): a crash before that leaves the pending
+        // marker matching and the next round re-pulls. The
+        // superset stamp is applied after the slice, below.
+        val rowStamp = snapshot.updatedAtMs
+        val supersetStamp = if (superset) {
             maxOf(System.currentTimeMillis(), snapshot.updatedAtMs + 1)
         } else {
             snapshot.updatedAtMs
@@ -1698,20 +1984,12 @@ class ChatSync(
                             updatedAtMs = it.updatedAtMs,
                         )
                     },
+                    stampMs = if (superset) supersetStamp
+                    else snapshot.updatedAtMs,
                 )
                 snapshot.workspaceUi?.let {
                     workspaces.restoreUiState(chatId, it)
                 }
-                // Checkpoint into the workspace as interrupted (M4),
-                // unless a newer local checkpoint appeared mid-pull.
-                val localCheckpoint = runCatching {
-                    workspaces.checkpoint(chatId)
-                }.getOrNull()
-                val decisionCheckpoint = decisionLocal?.checkpoint
-                val localCheckpointIsNew = localCheckpoint != null &&
-                    (decisionCheckpoint == null ||
-                        localCheckpoint.updatedAtMs >
-                        decisionCheckpoint.updatedAtMs)
                 when {
                     localCheckpointIsNew -> Unit
                     pulledCheckpoint != null ->
@@ -1722,18 +2000,40 @@ class ChatSync(
         } else {
             workspaces.clearDeletedTombstone(chatId)
         }
+        // Workspace slice landed: now the superset stamp may land.
+        if (superset) {
+            runCatching {
+                sessions.upsertSession(
+                    sessionRow.copy(updatedAtMs = supersetStamp),
+                )
+            }
+        }
         // Marker clears LAST, after every slice is durable (H2).
         localState.update(chatId) {
             it.copy(
                 ownerUidHash = uidHash(uid),
                 pendingOwnerUidHash = "",
                 pendingApplyUpdatedAtMs = 0L,
-                memoryNotes = mergedNotes,
-                activityLines = snapshot.activity.lines,
-                checkpoint = pulledCheckpoint,
+                memoryNotes = capNotes(mergedNotes),
+                activityLines = capLines(mergedActivityLines),
+                // A newer local checkpoint preserved in the
+                // workspace is not overwritten in the sidecar (M8).
+                checkpoint = if (localCheckpointIsNew) {
+                    localCheckpointBefore
+                } else {
+                    pulledCheckpoint
+                },
                 deletedAtMs = 0L,
-                updatedAtMs = rowStamp,
+                updatedAtMs = supersetStamp,
                 lastSyncedUpdatedAtMs = snapshot.updatedAtMs,
+                futureCloudRawStamp = if (
+                    snapshot.rawUpdatedAtMs >
+                    System.currentTimeMillis() + FUTURE_STAMP_TOLERANCE_MS
+                ) {
+                    snapshot.rawUpdatedAtMs
+                } else {
+                    0L
+                },
             )
         }
         stampOwners(chatId, uid)
@@ -1749,7 +2049,34 @@ class ChatSync(
         // Messages first: reading them reconciles a stale row
         // stamp/count from the crash window (pass 4 M8).
         val messages = sessions.messages(chatId)
-        val session = sessions.getSession(chatId) ?: return null
+        val storedSession = sessions.getSession(chatId)
+        // Draft-only chat (pass 5 H2): no row yet, but a workspace
+        // draft/UI state exists — synthesise the row so the draft
+        // is pushable instead of reading UP_TO_DATE forever.
+        val earlyUi = if (storedSession == null &&
+            workspaces.workspaceExists(chatId)
+        ) {
+            runCatching {
+                workspaces.uiState(chatId, currentOwnerHash())
+            }.getOrNull()
+        } else {
+            null
+        }
+        if (storedSession == null &&
+            (earlyUi == null ||
+                (earlyUi.draft.isEmpty() && earlyUi.updatedAtMs <= 0L &&
+                    state.memoryNotes.isEmpty() &&
+                    state.checkpoint == null && messages.isEmpty()))
+        ) {
+            return null
+        }
+        val session = storedSession ?: Session(
+            id = chatId,
+            createdAtMs = earlyUi?.updatedAtMs?.takeIf { it > 0L }
+                ?: System.currentTimeMillis(),
+            updatedAtMs = earlyUi?.updatedAtMs ?: 0L,
+            mode = earlyUi?.mode ?: AgentMode.CODER,
+        )
         // Checkpoint from the WORKSPACE (pass 4 M4) — the per-chat
         // resume store. The sidecar/global copies are only a
         // fallback for chats with no workspace; a workspace with
@@ -1784,7 +2111,21 @@ class ChatSync(
             }
         }
         val stateStamp = minOf(state.updatedAtMs, now)
-        val updatedAtMs = maxOf(sessionStamp, stateStamp)
+        val workspaceUi = earlyUi ?: if (workspaces.workspaceExists(chatId)) {
+            runCatching {
+                workspaces.uiState(chatId, currentOwnerHash())
+            }.getOrNull()
+        } else {
+            null
+        }
+        // Draft/mode/scroll edits bump only the workspace UI stamp;
+        // it MUST feed the LWW key or draft-only edits never sync
+        // (pass 5 H2). Notes-slice stamp likewise (M7 deletions).
+        val uiStamp = minOf(workspaceUi?.updatedAtMs ?: 0L, now)
+        val notesStamp = runCatching {
+            minOf(workspaces.memoryNotesUpdatedAtMs(chatId), now)
+        }.getOrDefault(0L)
+        val updatedAtMs = maxOf(sessionStamp, stateStamp, uiStamp, notesStamp)
         // Notes/activity/draft: workspace primary, sidecar fallback.
         val notes = memoryNotes(chatId)
         val activityLines = state.activityLines.ifEmpty {
@@ -1797,13 +2138,6 @@ class ChatSync(
             } else {
                 emptyList()
             }
-        }
-        val workspaceUi = if (workspaces.workspaceExists(chatId)) {
-            runCatching {
-                workspaces.uiState(chatId, currentOwnerHash())
-            }.getOrNull()
-        } else {
-            null
         }
         val manifest = readFileManifest(chatId)
         return ChatSnapshot(
@@ -1901,6 +2235,7 @@ class ChatSync(
         const val MAX_RESTORE_PAGES = 100
         private const val FOREIGN_OWNER = "foreign-or-corrupt-store"
         private const val SIGN_OUT_FLUSH_TIMEOUT_MS = 10_000L
+        private const val FUTURE_STAMP_TOLERANCE_MS = 60_000L
         private const val MAX_STALE_CHUNK_ROUNDS = 20
 
         /**
@@ -2115,7 +2450,15 @@ object ChatSyncCodec {
             if (chunk.index >= expectedCount) continue
             if (chunk.index < 0) return null
             if (chunk.chatId != chatId) return null
-            if (chunk.updatedAtMs != updatedAtMs) return null
+            // Future stamps clamp to now on both sides (H5); the
+            // content hash below is the real generation guard.
+            if (chunk.updatedAtMs != updatedAtMs &&
+                clampCloudStamp(chunk.updatedAtMs) !=
+                clampCloudStamp(updatedAtMs) &&
+                !(chunk.updatedAtMs > System.currentTimeMillis() &&
+                    updatedAtMs > System.currentTimeMillis() -
+                    5L * 60L * 1000L)
+            ) return null
             if (byIndex.put(chunk.index, chunk.json) != null) return null
         }
         if (byIndex.size != expectedCount) return null
@@ -2356,6 +2699,79 @@ object ChatSyncCodec {
         )
     }
 
+    /**
+     * Pull-apply merge honouring edits/deletes made DURING the pull
+     * (pass 5 H7): a same-id local edit since the decision point
+     * wins over the pulled copy, a message deleted since the
+     * decision point stays deleted, additions union in. Unchanged
+     * local messages absent from the pulled copy were deleted in
+     * the cloud and do not resurrect (unless the cloud copy is
+     * truncated, where the full local history unions).
+     */
+    fun mergeDuringPull(
+        decision: List<ChatMessage>?,
+        current: List<ChatMessage>,
+        pulled: List<ChatMessage>,
+        cloudTruncated: Boolean,
+    ): List<ChatMessage> {
+        if (decision == null) {
+            return mergePulledMessages(current, pulled, cloudTruncated)
+        }
+        val decisionById = decision.associateBy { it.id }
+        val currentById = current.associateBy { it.id }
+        val deletedDuringPull = decisionById.keys - currentById.keys
+        val pulledIds = pulled.map { it.id }.toSet()
+        val out = LinkedHashMap<String, ChatMessage>()
+        for (message in pulled) {
+            if (message.id in deletedDuringPull) continue
+            val local = currentById[message.id]
+            val edited = local != null &&
+                decisionById[message.id] != null &&
+                local != decisionById[message.id]
+            out[message.id] = if (edited) local else message
+        }
+        val localOnly = current.filter { message ->
+            message.id !in pulledIds && (
+                cloudTruncated ||
+                    decisionById[message.id] == null ||
+                    message != decisionById[message.id]
+                )
+        }.sortedWith(
+            compareBy<ChatMessage> { it.createdAtMs }.thenBy { it.id },
+        )
+        for (message in localOnly) out[message.id] = message
+        return out.values.toList()
+    }
+
+    /** Notes version of [mergeDuringPull] (deletions honoured). */
+    fun mergeNotesDuringPull(
+        decision: List<ChatMemoryNote>?,
+        current: List<ChatMemoryNote>,
+        pulled: List<ChatMemoryNote>,
+    ): List<ChatMemoryNote> {
+        if (decision == null) return pulled
+        val decisionById = decision.associateBy { it.id }
+        val currentById = current.associateBy { it.id }
+        val deletedDuringPull = decisionById.keys - currentById.keys
+        val out = LinkedHashMap<String, ChatMemoryNote>()
+        for (note in pulled) {
+            if (note.id in deletedDuringPull) continue
+            out[note.id] = note
+        }
+        for (note in current) {
+            val before = decisionById[note.id]
+            if (before == null || note.updatedAtMs > before.updatedAtMs) {
+                val pulledNote = out[note.id]
+                if (pulledNote == null ||
+                    note.updatedAtMs >= pulledNote.updatedAtMs
+                ) {
+                    out[note.id] = note
+                }
+            }
+        }
+        return out.values.toList()
+    }
+
     // ---------------------------------------------------------- main doc
 
     /**
@@ -2480,6 +2896,7 @@ object ChatSyncCodec {
             droppedOlderMessageCount = dropped.toInt(),
             chunkCount = chunkCount.toInt(),
             contentHash = contentHash,
+            rawUpdatedAtMs = data.long("updatedAtMs").coerceAtLeast(0L),
             workspaceUi = (data["workspaceUiJson"] as? String)
                 ?.takeIf {
                     it.isNotBlank() &&
@@ -2905,6 +3322,8 @@ internal class ChatSyncLocalState(private val dir: File) {
         val deletedAtMs: Long = 0L,
         val updatedAtMs: Long = 0L,
         val lastSyncedUpdatedAtMs: Long = 0L,
+        /** Raw future cloud stamp already pulled (pass 5 H5). */
+        val futureCloudRawStamp: Long = 0L,
     ) {
         /** Unowned chats (never synced) may be adopted by any account. */
         fun ownedBy(uid: String): Boolean {
@@ -2982,8 +3401,19 @@ internal class ChatSyncLocalState(private val dir: File) {
         }
 
     private fun readAll(): Map<String, Entry> {
-        if (!file.exists()) return emptyMap()
-        if (!file.isFile) throw IOException("Not a readable file: ${file.name}")
+        // Absent primary / directory in place (pass 5 L1): a good
+        // committed .bak restores instead of reading empty.
+        if (!file.isFile) {
+            val restored = restoreFromBackup()
+            if (restored != null) {
+                return restored.entries.associate { (chatId, value) ->
+                    @Suppress("UNCHECKED_CAST")
+                    chatId to entryFromMap(value as Map<String, Any?>)
+                }
+            }
+            if (!file.exists()) return emptyMap()
+            throw IOException("Not a readable file: ${file.name}")
+        }
         // IOException propagates: never read as empty and then write
         // back a one-entry file over every chat's tombstones/owners.
         // Corrupt incl. wrong-typed entries (pass 4 C2/M1): restore
@@ -3016,6 +3446,7 @@ internal class ChatSyncLocalState(private val dir: File) {
             val numberKeys = listOf(
                 "pendingApplyUpdatedAtMs", "deletedAtMs",
                 "updatedAtMs", "lastSyncedUpdatedAtMs",
+                "futureCloudRawStamp",
             )
             stringKeys.all { k -> m[k] == null || m[k] is String } &&
                 numberKeys.all { k -> m[k] == null || m[k] is Number } &&
@@ -3036,12 +3467,25 @@ internal class ChatSyncLocalState(private val dir: File) {
         val backupText = runCatching { backup.readText(Charsets.UTF_8) }
             .getOrNull() ?: return null
         if (backupText.isBlank()) return null
+        // Commit-marker check (pass 5 M1): an uncommitted backup
+        // generation is never restored.
+        val gen = File(dir, STATE_FILE + GEN_SUFFIX)
+        if (gen.isFile) {
+            val committed = runCatching { gen.readText().trim() }
+                .getOrNull()
+            val hash = MessageDigest.getInstance("SHA-256")
+                .digest(backupText.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            if (committed != hash) return null
+        }
         val parsed = Json.parseObjectOrNull(backupText)
             ?.takeIf(::validRoot) ?: return null
-        // Copy corrupt aside, overwrite atomically, propagate a
-        // restore-write failure (C2) — never return the backup
-        // while the primary is absent/corrupt.
         quarantineCopy()
+        if (file.isDirectory &&
+            (!file.list().isNullOrEmpty() || !file.delete())
+        ) {
+            return null
+        }
         writeBytesAtomic(file, backupText.toByteArray(Charsets.UTF_8))
         return parsed
     }
@@ -3081,11 +3525,15 @@ internal class ChatSyncLocalState(private val dir: File) {
     private fun writeAll(all: Map<String, Entry>) {
         val bytes = Json.stringify(all.mapValues { entryToMap(it.value) })
             .toByteArray(Charsets.UTF_8)
-        // Backup FIRST with the new bytes (pass 4 M2): a kill
-        // between writes leaves a valid old primary + newer backup,
-        // never a generation-behind backup resurrecting a delete.
+        // Backup, primary, .gen commit marker LAST (pass 5 M1).
         writeBytesAtomic(File(dir, STATE_FILE + BACKUP_SUFFIX), bytes)
         writeBytesAtomic(file, bytes)
+        val hash = MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+        writeBytesAtomic(
+            File(dir, STATE_FILE + GEN_SUFFIX),
+            hash.toByteArray(Charsets.UTF_8),
+        )
     }
 
     private fun writeBytesAtomic(target: File, bytes: ByteArray) {
@@ -3133,6 +3581,7 @@ internal class ChatSyncLocalState(private val dir: File) {
         "deletedAtMs" to e.deletedAtMs,
         "updatedAtMs" to e.updatedAtMs,
         "lastSyncedUpdatedAtMs" to e.lastSyncedUpdatedAtMs,
+        "futureCloudRawStamp" to e.futureCloudRawStamp,
     )
 
     private fun entryFromMap(m: Map<String, Any?>): Entry = Entry(
@@ -3175,11 +3624,15 @@ internal class ChatSyncLocalState(private val dir: File) {
         lastSyncedUpdatedAtMs =
             ((m["lastSyncedUpdatedAtMs"] as? Number)?.toLong() ?: 0L)
                 .coerceAtLeast(0L),
+        futureCloudRawStamp =
+            ((m["futureCloudRawStamp"] as? Number)?.toLong() ?: 0L)
+                .coerceAtLeast(0L),
     )
 
     private companion object {
         const val STATE_FILE = "state.json"
         const val BACKUP_SUFFIX = ".bak"
+        const val GEN_SUFFIX = ".gen"
         const val MAX_QUARANTINE_TOTAL = 12
         const val QUARANTINE_MAX_AGE_MS = 30L * 24 * 60 * 60 * 1000
         const val STALE_TMP_MS = 60L * 60L * 1000L
