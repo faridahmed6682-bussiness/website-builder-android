@@ -51,6 +51,8 @@ if (!hasPinnedSigning) {
 val pinnedStoreType = System.getenv("ANDROID_KEYSTORE_TYPE")
     ?.trim()?.uppercase()?.takeIf { it == "PKCS12" || it == "JKS" }
     ?: "PKCS12"
+// Release only: debug builds always use the debug key (below), so a
+// pinned release certificate can never leak into a debuggable APK.
 val chosenSigningConfig = if (hasPinnedSigning) "pinned" else "debug"
 
 // CI passes the run number so every release has a strictly increasing
@@ -144,7 +146,9 @@ android {
 
     buildTypes {
         debug {
-            signingConfig = signingConfigs.getByName(chosenSigningConfig)
+            // Always the ephemeral debug key, even when pinned
+            // signing is configured for release.
+            signingConfig = signingConfigs.getByName("debug")
         }
         release {
             isMinifyEnabled = true
@@ -162,9 +166,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Pinned key when the full env set is present, ephemeral debug
-            // key otherwise (see chosenSigningConfig above) — same config
-            // as debug so both APKs always share one certificate.
+            // Pinned key when the full env set is present, ephemeral
+            // debug key otherwise (see chosenSigningConfig above).
+            // Debug builds never use the pinned key.
             signingConfig = signingConfigs.getByName(chosenSigningConfig)
         }
     }

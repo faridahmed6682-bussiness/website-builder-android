@@ -1,12 +1,17 @@
 package com.farid.websitebuilder.connectors
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.Base64
 import com.farid.websitebuilder.net.Http
@@ -29,6 +34,25 @@ data class GitHubUser(
     val name: String?,
     val avatarUrl: String?,
     val htmlUrl: String?,
+    /**
+     * Granted classic-OAuth scopes from `X-OAuth-Scopes`, or null when
+     * the header was absent (fine-grained PATs send none, so absence
+     * means "unknown", not "no access"). See M1 scope verification.
+     */
+    val oauthScopes: List<String>? = null,
+)
+
+/** One page of a list endpoint plus whether more pages exist (M6). */
+data class GitHubPage<T>(
+    val items: List<T>,
+    val hasNext: Boolean,
+    val totalCount: Int? = null,
+)
+
+/** Result of createBranch: [created] is false for a pre-existing branch (M10). */
+data class GitHubBranchResult(
+    val sha: String,
+    val created: Boolean,
 )
 
 data class GitHubRepo(
@@ -86,11 +110,19 @@ class GitHubException(
  */
 internal fun requireGitHubBaseUrl(baseUrl: String): String {
     val parsed = baseUrl.trim().toHttpUrlOrNull()
+    val isGitHub = parsed?.host == "api.github.com"
     require(
         parsed != null && Http.isAllowedUrl(baseUrl.trim()) &&
-            (parsed.host == "api.github.com" || Http.isLoopbackHost(parsed.host)) &&
+            (isGitHub || Http.isLoopbackHost(parsed.host)) &&
             parsed.username.isEmpty() && parsed.password.isEmpty() &&
-            parsed.query == null && parsed.fragment == null,
+            parsed.query == null && parsed.fragment == null &&
+            // No path prefix and no non-standard port on the real host:
+            // the token must go to exactly https://api.github.com (L2).
+            // Loopback stays allowed for a local test double; gating it
+            // behind a debug flag needs BuildConfig, which this app does
+            // not generate (buildFeatures has viewBinding only).
+            parsed.encodedPath in listOf("", "/") &&
+            (!isGitHub || parsed.port == 443),
     ) { "GitHub base URL must be https://api.github.com" }
     return baseUrl.trim().trimEnd('/')
 }
@@ -100,14 +132,25 @@ internal fun gitHubErrorDetail(text: String): String? {
     val json = runCatching { MiniJson.parse(text).asObjectOrNull() }.getOrNull()
         ?: return null
     val message = json.str("message")
-    val detail = json["errors"].asArray().firstNotNullOfOrNull { item ->
+    val details = json["errors"].asArray().mapNotNull { item ->
         val obj = item.asObjectOrNull()
-        obj?.str("message") ?: obj?.str("code") ?: (item as? String)
+        if (obj == null) {
+            item as? String
+        } else {
+            listOfNotNull(obj.str("field"), obj.str("code"), obj.str("message"))
+                .joinToString(" ")
+                .takeIf { it.isNotBlank() }
+        }
+    }.distinct()
+    val joined = details.joinToString("; ").takeIf { it.isNotBlank() }
+    val combined = when {
+        message != null && joined != null && joined !in message ->
+            "$message ($joined)"
+        else -> message ?: joined
     }
-    return when {
-        message != null && detail != null && detail !in message -> "$message ($detail)"
-        else -> message ?: detail
-    }
+    // Server text is untrusted and may echo submitted content: redact
+    // token shapes and cap length before it reaches the model (M8).
+    return combined?.let { redactSecrets(it).take(500) }
 }
 
 class GitHubClient(
@@ -132,23 +175,32 @@ class GitHubClient(
 
     /** GET /user — also the PAT validation call used by the connect dialog. */
     suspend fun me(): GitHubUser {
-        val json = request("GET", "/user").asObject()
+        val result = requestWithHeaders("GET", "/user")
+        val json = result.body.asObject()
         return GitHubUser(
             login = json.str("login") ?: throw GitHubException(0, "GitHub user response missing login"),
             id = json.long("id") ?: 0L,
             name = json.str("name"),
             avatarUrl = json.str("avatar_url"),
             htmlUrl = json.str("html_url"),
+            oauthScopes = result.headers["x-oauth-scopes"]?.let { header ->
+                header.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            },
         )
     }
 
     /** GET /user/repos — repos the token owner can access, newest first. */
-    suspend fun listRepos(page: Int = 1, perPage: Int = 50): List<GitHubRepo> {
-        val arr = request(
+    suspend fun listRepos(page: Int = 1, perPage: Int = 50): List<GitHubRepo> =
+        listReposPage(page, perPage).items
+
+    /** [listRepos] with the Link-header has-next signal kept (M6). */
+    suspend fun listReposPage(page: Int = 1, perPage: Int = 50): GitHubPage<GitHubRepo> {
+        val result = requestWithHeaders(
             "GET",
             "/user/repos?sort=updated&per_page=${perPage.coerceIn(1, 100)}&page=${page.coerceAtLeast(1)}",
-        ).asArray()
-        return arr.mapNotNull { item ->
+        )
+        val arr = result.body.asArray()
+        val repos = arr.mapNotNull { item ->
             val repo = item.asObjectOrNull() ?: return@mapNotNull null
             val fullName = repo.str("full_name") ?: return@mapNotNull null
             GitHubRepo(
@@ -162,29 +214,43 @@ class GitHubClient(
                 updatedAt = repo.str("updated_at"),
             )
         }
+        return GitHubPage(repos, hasNext = result.hasNextPage)
     }
 
+    /** Default branch of a repo, for the default-branch write fence. */
+    suspend fun defaultBranch(owner: String, repo: String): String =
+        request("GET", repoPath(owner, repo)).asObject()
+            .str("default_branch") ?: "main"
+
     /** HEAD sha of [branch], or null if the branch does not exist. */
-    suspend fun branchSha(owner: String, repo: String, branch: String): String? = try {
-        request("GET", "${repoPath(owner, repo)}/git/ref/heads/${branch.urlPath()}")
-            .asObject().obj("object")?.str("sha")
-    } catch (e: GitHubException) {
-        if (e.statusCode == 404) null else throw e
+    suspend fun branchSha(owner: String, repo: String, branch: String): String? {
+        requireValidGitRefName(branch)
+        return try {
+            request("GET", "${repoPath(owner, repo)}/git/ref/heads/${branch.urlPath()}")
+                .asObject().obj("object")?.str("sha")
+        } catch (e: GitHubException) {
+            if (e.statusCode == 404) null else throw e
+        }
     }
 
     /**
      * Create [newBranch] from [fromBranch] (default: the repo default branch
      * is NOT assumed — pass it explicitly, e.g. from [GitHubRepo.defaultBranch]).
-     * Returns the new branch head sha. If the branch already exists, returns
-     * its current sha instead of failing.
+     * If the branch already exists, returns its current sha with
+     * [GitHubBranchResult.created] false instead of failing, so callers
+     * never claim a stale branch was freshly created (M10).
      */
     suspend fun createBranch(
         owner: String,
         repo: String,
         newBranch: String,
         fromBranch: String,
-    ): String {
-        branchSha(owner, repo, newBranch)?.let { return it }
+    ): GitHubBranchResult {
+        requireValidGitRefName(newBranch, "new branch")
+        requireValidGitRefName(fromBranch, "source branch")
+        branchSha(owner, repo, newBranch)?.let {
+            return GitHubBranchResult(it, created = false)
+        }
         val fromSha = branchSha(owner, repo, fromBranch)
             ?: throw GitHubException(404, "Branch '$fromBranch' not found in $owner/$repo")
         val json = try {
@@ -196,17 +262,28 @@ class GitHubClient(
             // Created concurrently between the existence check and the POST:
             // the documented contract is to return its sha, not fail.
             if (e.statusCode == 422) {
-                return branchSha(owner, repo, newBranch) ?: throw e
+                val existing = branchSha(owner, repo, newBranch) ?: throw e
+                return GitHubBranchResult(existing, created = false)
             }
             throw e
         }
-        return json.obj("object")?.str("sha") ?: fromSha
+        return GitHubBranchResult(
+            json.obj("object")?.str("sha") ?: fromSha,
+            created = true,
+        )
     }
 
     /**
      * Push [files] to [branch] as ONE commit via the Git Trees API
      * (blobs → tree → commit → fast-forward ref). The branch must already
      * exist (see [createBranch]). Returns the new commit sha.
+     *
+     * Fenced here, not only in the tool layer (M4): secret paths/content
+     * are refused, executable CI config needs [confirmExecutableConfig]
+     * (H2), and pushing straight to the repo's default branch needs
+     * [confirmDefaultBranch] (H1). Both flags default to false and are
+     * meant to be set only after the user confirmed in the UI — never
+     * from model-supplied arguments alone.
      */
     suspend fun pushFiles(
         owner: String,
@@ -214,19 +291,63 @@ class GitHubClient(
         branch: String,
         files: List<GitHubFilePush>,
         message: String,
+        confirmDefaultBranch: Boolean = false,
+        confirmExecutableConfig: Boolean = false,
     ): String {
         require(files.isNotEmpty()) { "No files to push" }
+        requireValidGitRefName(branch)
+        requireNoSecretMaterial(message, "the commit message")
         // Validate + normalize every path BEFORE creating any blob, so a
         // bad path late in the list cannot leave a half-prepared push.
         val normalizedPaths = files.map { normalizeTreePath(it.path) }
         require(normalizedPaths.distinct().size == normalizedPaths.size) {
             "Duplicate file paths in one push"
         }
+        for ((index, file) in files.withIndex()) {
+            requireNotSecretPath(normalizedPaths[index])
+            requireExecutableConfigAllowed(
+                normalizedPaths[index],
+                confirmExecutableConfig,
+            )
+            requireNoSecretMaterial(
+                file.content,
+                "the content of ${normalizedPaths[index]}",
+            )
+            requireEnvTemplatePlaceholdersOnly(
+                normalizedPaths[index],
+                file.content,
+            )
+        }
+        if (!confirmDefaultBranch) {
+            val default = defaultBranch(owner, repo)
+            require(branch != default) {
+                "Refused: '$branch' is the default branch of " +
+                    "$owner/$repo. Push to a work branch and open a " +
+                    "draft PR, or get explicit user confirmation " +
+                    "(confirm_default_branch). Do not set that flag " +
+                    "yourself."
+            }
+        }
         val headSha = branchSha(owner, repo, branch)
             ?: throw GitHubException(404, "Branch '$branch' not found in $owner/$repo")
         val headCommit = request("GET", "${repoPath(owner, repo)}/git/commits/${headSha.requireSha()}").asObject()
         val baseTreeSha = headCommit.obj("tree")?.str("sha")
             ?: throw GitHubException(0, "Could not read base tree of $owner/$repo@$branch")
+
+        // Preserve the existing mode of overwritten paths (executable
+        // bit, symlink) instead of silently flattening to 100644 (L5).
+        // Best-effort: a truncated/failed tree read falls back to 100644.
+        val existingModes: Map<String, String> = runCatching {
+            request(
+                "GET",
+                "${repoPath(owner, repo)}/git/trees/${baseTreeSha.requireSha()}?recursive=1",
+            ).asObject()["tree"].asArray().mapNotNull { item ->
+                val obj = item.asObjectOrNull() ?: return@mapNotNull null
+                val path = obj.str("path") ?: return@mapNotNull null
+                val mode = obj.str("mode") ?: return@mapNotNull null
+                if (obj.str("type") == "blob") path to mode else null
+            }.toMap()
+        }.getOrDefault(emptyMap())
 
         val treeEntries = files.mapIndexed { index, file ->
             val blob = request(
@@ -238,7 +359,7 @@ class GitHubClient(
             ).asObject()
             mapOf(
                 "path" to normalizedPaths[index],
-                "mode" to "100644",
+                "mode" to (existingModes[normalizedPaths[index]] ?: "100644"),
                 "type" to "blob",
                 "sha" to (blob.str("sha") ?: throw GitHubException(0, "Blob creation failed for ${file.path}")),
             )
@@ -272,6 +393,11 @@ class GitHubClient(
         base: String,
         body: String = "",
     ): GitHubPullRequest {
+        // Ref validation rejects cross-fork "user:branch" heads (M10).
+        requireValidGitRefName(head, "PR head branch")
+        requireValidGitRefName(base, "PR base branch")
+        requireNoSecretMaterial(title, "the PR title")
+        requireNoSecretMaterial(body, "the PR body")
         val json = request(
             "POST", "${repoPath(owner, repo)}/pulls",
             body = mapOf(
@@ -293,35 +419,17 @@ class GitHubClient(
 
     // --- transport -------------------------------------------------------
 
-    private suspend fun request(method: String, path: String, body: Any? = null): Any? {
+    private suspend fun request(method: String, path: String, body: Any? = null): Any? =
+        requestWithHeaders(method, path, body).body
+
+    private suspend fun requestWithHeaders(
+        method: String,
+        path: String,
+        body: Any? = null,
+    ): GitHubHttpResult {
         val token = tokenProvider()?.takeIf { it.isNotBlank() }
             ?: throw GitHubException(401, "GitHub is not connected (no token stored)")
-        return withContext(Dispatchers.IO) {
-            val builder = Request.Builder()
-                .url(baseUrl + path)
-                .header("Authorization", "Bearer $token")
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .header("User-Agent", "WebsiteBuilder-Android")
-            if (body != null) {
-                builder.method(method, MiniJson.stringify(body).toRequestBody(JSON_MEDIA))
-            } else {
-                builder.method(method, null)
-            }
-            http.newCall(builder.build()).execute().use { response ->
-                val text = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    throw GitHubException(
-                        statusCode = response.code,
-                        message = gitHubErrorDetail(text)
-                            ?: "GitHub request failed (HTTP ${response.code})",
-                        rateLimitResetEpochSec = response.header("X-RateLimit-Reset")?.toLongOrNull(),
-                        retryAfterSec = response.header("Retry-After")?.toLongOrNull(),
-                    )
-                }
-                if (text.isBlank()) null else MiniJson.parse(text)
-            }
-        }
+        return gitHubApiRequest(http, baseUrl, token, method, path, body)
     }
 
     private fun String.urlPath(): String =
@@ -350,8 +458,11 @@ class GitHubClient(
         val segments = normalized.split('/')
         require(
             normalized.isNotEmpty() && !normalized.startsWith("/") &&
-                segments.none { it.isEmpty() || it == "." || it == ".." || it == ".git" },
-        ) { "Unsafe repo file path: $path" }
+                segments.none {
+                    it.isEmpty() || it == "." || it == ".." || it == ".git" ||
+                        it.any { c -> c.code < 0x20 || c.code == 0x7f }
+                },
+        ) { "Unsafe repo file path" }
         return normalized
     }
 
@@ -359,11 +470,169 @@ class GitHubClient(
         private val OWNER_OR_REPO = Regex("[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?")
         private val REPO = Regex("\\.?[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?")
         private val SHA = Regex("[0-9a-fA-F]{7,64}")
-        private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
         /** Shared guarded client (cleartext/downgrade/redirect rules). */
         fun defaultHttp(): OkHttpClient = Http.standard
     }
+}
+
+/** Parsed response body plus lower-cased response headers. */
+internal data class GitHubHttpResult(
+    val body: Any?,
+    val headers: Map<String, String>,
+) {
+    /** True when the Link header advertises a next page (M6). */
+    val hasNextPage: Boolean
+        get() = headers["link"]?.contains("rel=\"next\"") == true
+}
+
+private val GITHUB_JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+private const val MAX_GITHUB_RESPONSE_BYTES = 4 * 1024 * 1024
+private const val MAX_RATE_LIMIT_WAIT_SEC = 20L
+
+/**
+ * The one GitHub API transport shared by [GitHubClient] and [GitHubWork]
+ * (L5: the duplicated copies were already drifting). Handles, for both:
+ * coroutine cancellation cancelling the HTTP call (M9), a response-size
+ * cap (L4), redacted/capped server error text (M8), malformed-JSON
+ * wrapping (M8), and bounded retry of idempotent GETs on rate limits
+ * (M7). Mutating calls are never auto-retried: a retry could duplicate
+ * an issue/comment/commit whose first attempt actually landed.
+ */
+internal suspend fun gitHubApiRequest(
+    http: OkHttpClient,
+    baseUrl: String,
+    token: String,
+    method: String,
+    path: String,
+    body: Any? = null,
+): GitHubHttpResult {
+    var attempt = 0
+    while (true) {
+        try {
+            return gitHubApiRequestOnce(http, baseUrl, token, method, path, body)
+        } catch (e: GitHubException) {
+            val waitSec = e.retryAfterSec ?: e.rateLimitResetEpochSec?.let {
+                it - System.currentTimeMillis() / 1_000L
+            }
+            if (method != "GET" || !e.isRateLimited || attempt >= 2 ||
+                waitSec == null || waitSec !in 0..MAX_RATE_LIMIT_WAIT_SEC
+            ) {
+                throw e
+            }
+            attempt++
+            if (waitSec > 0) delay(waitSec * 1_000L)
+        }
+    }
+}
+
+private suspend fun gitHubApiRequestOnce(
+    http: OkHttpClient,
+    baseUrl: String,
+    token: String,
+    method: String,
+    path: String,
+    body: Any?,
+): GitHubHttpResult = withContext(Dispatchers.IO) {
+    val builder = Request.Builder()
+        .url(baseUrl + path)
+        .header("Authorization", "Bearer $token")
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("User-Agent", Http.USER_AGENT)
+    if (body != null) {
+        builder.method(
+            method,
+            MiniJson.stringify(body).toRequestBody(GITHUB_JSON_MEDIA),
+        )
+    } else {
+        builder.method(method, null)
+    }
+    val call = http.newCall(builder.build())
+    // Stop/disconnect must stop the wire call too, not just the wait (M9).
+    val cancelHandle = currentCoroutineContext().job.invokeOnCompletion {
+        cause -> if (cause is CancellationException) call.cancel()
+    }
+    try {
+        call.execute().use { response ->
+            val text = readBodyCapped(response)
+            val headers = response.headers.names()
+                .associate { name -> name.lowercase() to (response.header(name) ?: "") }
+            if (!response.isSuccessful) {
+                val detail = gitHubErrorDetail(text)
+                val retryAfter = response.header("Retry-After")?.toLongOrNull()
+                    ?: if (
+                        (response.code == 403 || response.code == 429) &&
+                        detail?.contains("rate limit", ignoreCase = true) == true
+                    ) {
+                        // Secondary rate limit without timing headers:
+                        // tell the caller to back off instead of hammering.
+                        60L
+                    } else {
+                        null
+                    }
+                throw GitHubException(
+                    statusCode = response.code,
+                    message = detail
+                        ?: "GitHub request failed (HTTP ${response.code})",
+                    rateLimitResetEpochSec =
+                        response.header("X-RateLimit-Reset")?.toLongOrNull(),
+                    retryAfterSec = retryAfter,
+                )
+            }
+            val parsed = if (text.isBlank()) {
+                null
+            } else {
+                try {
+                    MiniJson.parse(text)
+                } catch (e: IllegalArgumentException) {
+                    throw GitHubException(
+                        0,
+                        "Malformed GitHub response (HTTP ${response.code})",
+                    )
+                }
+            }
+            GitHubHttpResult(parsed, headers)
+        }
+    } catch (e: IOException) {
+        if (e is GitHubException) throw e
+        // A cancelled call surfaces as IOException("Canceled"); report
+        // real cancellation as cancellation, not as a network error.
+        if (!currentCoroutineContext().job.isActive) {
+            throw CancellationException("GitHub request cancelled")
+        }
+        throw GitHubException(
+            0,
+            "Network error talking to GitHub: " +
+                redactSecrets(e.message ?: e.javaClass.simpleName).take(200),
+        )
+    } finally {
+        cancelHandle.dispose()
+    }
+}
+
+/** Read a response body with a hard byte cap (L4). */
+internal fun readBodyCapped(response: okhttp3.Response): String {
+    val stream = response.body?.byteStream() ?: return ""
+    val out = ByteArrayOutputStream()
+    val buffer = ByteArray(8192)
+    var total = 0
+    stream.use { input ->
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > MAX_GITHUB_RESPONSE_BYTES) {
+                throw GitHubException(
+                    0,
+                    "GitHub response too large (over " +
+                        "${MAX_GITHUB_RESPONSE_BYTES / (1024 * 1024)} MB)",
+                )
+            }
+            out.write(buffer, 0, read)
+        }
+    }
+    return out.toString(Charsets.UTF_8.name())
 }
 
 // --- typed accessors over MiniJson values -----------------------------------
@@ -391,6 +660,9 @@ internal fun Map<String, Any?>.obj(key: String): Map<String, Any?>? = this[key].
 internal object MiniJson {
 
     fun parse(text: String): Any? {
+        // Breadth cap to match the depth cap: a multi-MB body must fail
+        // as a parse error, not OOM a 4 GB phone (L4).
+        require(text.length <= MAX_INPUT_CHARS) { "JSON input too large" }
         val parser = Parser(text)
         val value = parser.parseValue()
         parser.skipWhitespace()
@@ -457,6 +729,7 @@ internal object MiniJson {
     }
 
     private const val MAX_DEPTH = 256
+    private const val MAX_INPUT_CHARS = 4_000_000
 
     private class Parser(private val text: String) {
         private var pos = 0

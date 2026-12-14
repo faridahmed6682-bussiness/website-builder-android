@@ -47,12 +47,14 @@ import java.util.Base64
  * device flow ([GitHubOAuth]: show a short code, open github.com/login/device,
  * poll — needs a one-time OAuth App Client ID with Device Flow enabled),
  * with a PAT paste fallback; either credential is verified against
- * GET /user and stored encrypted, never displayed. Other PAT connectors open
- * a password-style entry dialog (saved honestly marked "যাচাই হয়নি" until a
- * client checks them). OAuth connectors open the provider sign-in in a Custom Tab (falling
- * back to the browser) with authorization-code + PKCE; the client id comes
- * from preferences ([ConnectorConfig]) and, until one is set, the card shows
- * an honest "কনফিগ দরকার" (config needed) state instead of pretending to work.
+ * GET /user and stored encrypted, never displayed. Google connectors open
+ * the provider sign-in in the system browser (this project has no
+ * androidx.browser/Custom Tabs dependency — the doc must not claim
+ * otherwise, pass-2 L2) with authorization-code + PKCE, and are marked
+ * verified only after a real read-only API call answers (pass-2 H1).
+ * Connectors with no working consumer/exchange yet (Facebook, the PAT
+ * services) show an honest "এখনো আসছে" state and never start a flow
+ * that cannot succeed; WhatsApp is a wa.me share shortcut only.
  *
  * The stored token is never displayed anywhere in this UI.
  */
@@ -114,6 +116,16 @@ fun createConnectorsView(
     }
     val scroll = ScrollView(context).apply { addView(list) }
 
+    // One-time explanation when a corrupted keyset wiped stored tokens
+    // (pass-2 M6) instead of silently showing everything disconnected.
+    if (ConnectorStore.consumeWipeNotice()) {
+        Toast.makeText(
+            context,
+            "সংরক্ষিত সংযোগগুলো পড়া যায়নি বলে মুছে গেছে — দরকারি সার্ভিস আবার যুক্ত করুন।",
+            Toast.LENGTH_LONG,
+        ).show()
+    }
+
     fun render() {
         list.removeAllViews()
         list.addView(TextView(context).apply {
@@ -122,7 +134,7 @@ fun createConnectorsView(
             setTypeface(typeface, Typeface.BOLD)
         })
         list.addView(TextView(context).apply {
-            text = "যে সার্ভিসগুলো যুক্ত করবেন, এজেন্ট সেগুলো ব্যবহার করতে পারবে। " +
+            text = "যুক্ত ও যাচাই হওয়া সার্ভিসগুলো এজেন্ট ব্যবহার করতে পারবে। " +
                 "টোকেন এই ফোনেই এনক্রিপ্ট করে রাখা হয়, কোথাও দেখানো হয় না।"
             textSize = 13f
             setPadding(0, dp(context, 4), 0, dp(context, 12))
@@ -194,8 +206,20 @@ private fun connectorCard(
     })
     val isGitHub = def.id == Connectors.GITHUB.id
     val gitHubClientIdSet = isGitHub && config.clientId(def.id) != null
+    // Pass-2 M2: the three Google connectors can silently be three
+    // different accounts; warn when known labels disagree.
+    val googleAccountMismatch = def.isGoogle && status.connected &&
+        !status.accountLabel.isNullOrBlank() &&
+        ConnectorDef.GOOGLE_IDS.any { otherId ->
+            val other = store.status(otherId)
+            otherId != def.id && other.connected &&
+                !other.accountLabel.isNullOrBlank() &&
+                other.accountLabel != status.accountLabel
+        }
     card.addView(TextView(context).apply {
-        text = statusLineBn(def, status, needsConfig, gitHubClientIdSet)
+        text = statusLineBn(
+            def, status, needsConfig, gitHubClientIdSet, googleAccountMismatch,
+        )
         textSize = 13f
         setPadding(0, dp(context, 6), 0, dp(context, 8))
     })
@@ -206,13 +230,17 @@ private fun connectorCard(
     // "আবার যুক্ত করুন"), not only disconnect.
     fun connect() {
         when {
+            // No consumer/exchange yet: explain, never start a doomed
+            // flow or store a dead token (pass-2 H1/H3).
+            !def.available -> showUnavailableDialog(context, def)
+            def.isShareOnly -> showWhatsAppShareDialog(context, def)
             // GitHub one-click: device flow when a Client ID exists;
             // otherwise explain the one-time setup, PAT still offered.
             isGitHub && gitHubClientIdSet ->
                 showGitHubDeviceFlow(context, store, config, scope)
             isGitHub ->
                 showGitHubConnectOptions(context, def, store, config, scope, rerender)
-            needsConfig -> showClientIdDialog(context, def, config, rerender)
+            needsConfig -> showClientIdDialog(context, def, store, config, rerender)
             def.isOAuth -> ConnectorOAuth.launch(context, def, store, config)
             else -> showPatDialog(context, def, store, config, scope)
         }
@@ -222,32 +250,41 @@ private fun connectorCard(
     val needsReconnect = status.expired && !status.expiredButRefreshable
     val mainButton = AppCompatButton(context).apply {
         text = when {
+            // A legacy stored token on a now-unavailable connector can
+            // still be disconnected; it just cannot be (re)connected.
+            status.connected && !needsReconnect -> "বিচ্ছিন্ন করুন"
+            !def.available -> "এখনো আসছে"
+            def.isShareOnly -> "WhatsApp-এ পাঠান"
             needsReconnect -> "আবার যুক্ত করুন"
-            status.connected -> "বিচ্ছিন্ন করুন"
             isGitHub -> "এক ক্লিকে যুক্ত করুন"
             needsConfig -> "কনফিগ করুন"
             else -> "যুক্ত করুন"
         }
         setOnClickListener {
             if (status.connected && !needsReconnect) {
-                confirmDisconnect(context, def, store)
+                confirmDisconnect(context, def, store, scope)
             } else {
                 connect()
             }
         }
     }
     row.addView(mainButton)
-    if (needsReconnect) {
+    if (needsReconnect && status.connected) {
         row.addView(AppCompatButton(context).apply {
             text = "বিচ্ছিন্ন করুন"
-            setOnClickListener { confirmDisconnect(context, def, store) }
+            setOnClickListener { confirmDisconnect(context, def, store, scope) }
         })
     }
 
-    if (def.isOAuth && !status.connected && !needsConfig) {
+    // Always offer Client ID editing for OAuth connectors, connected
+    // or not (pass-2 M3: hiding it trapped users with a wrong id).
+    // Changing it while connected asks to disconnect first.
+    if (def.isOAuth && def.available) {
         row.addView(AppCompatButton(context).apply {
-            text = "Client ID বদলান"
-            setOnClickListener { showClientIdDialog(context, def, config, rerender) }
+            text = if (needsConfig) "Client ID বসান" else "Client ID বদলান"
+            setOnClickListener {
+                showClientIdDialog(context, def, store, config, rerender)
+            }
         })
     }
     if (isGitHub && (!status.connected || needsReconnect)) {
@@ -259,7 +296,9 @@ private fun connectorCard(
         })
         row.addView(AppCompatButton(context).apply {
             text = if (gitHubClientIdSet) "Client ID বদলান" else "Client ID বসান"
-            setOnClickListener { showClientIdDialog(context, def, config, rerender) }
+            setOnClickListener {
+                showClientIdDialog(context, def, store, config, rerender)
+            }
         })
     }
     card.addView(row)
@@ -271,16 +310,25 @@ private fun statusLineBn(
     status: ConnectorStatus,
     needsConfig: Boolean,
     gitHubClientIdSet: Boolean = false,
+    googleAccountMismatch: Boolean = false,
 ): String = when {
-    status.expiredButRefreshable ->
-        "✓ যুক্ত আছে — টোকেনের মেয়াদ শেষ হলে নিজে থেকে নবায়ন হবে"
+    def.isShareOnly ->
+        "শর্টকাট মাত্র — WhatsApp খুলে নিজে পাঠাতে হবে; বার্তা গ্রহণ/এজেন্ট চ্যানেল নেই"
+    status.expiredButRefreshable -> buildString {
+        append("✓ যুক্ত আছে — টোকেনের মেয়াদ শেষ হলে নিজে থেকে নবায়ন হবে")
+        status.accountLabel?.let { append(" (").append(it).append(")") }
+        if (googleAccountMismatch) append(" — ⚠ অন্য Google সংযোগে ভিন্ন অ্যাকাউন্ট")
+    }
     status.connected && status.expired ->
         "⚠ সংযোগের মেয়াদ শেষ — আবার যুক্ত করুন"
     status.connected -> buildString {
         append("✓ যুক্ত আছে")
-        status.accountLabel?.let { append(" ($it)") }
+        status.accountLabel?.let { append(" (").append(it).append(")") }
         if (!status.verified) append(" — টোকেন এখনো যাচাই হয়নি")
+        if (!def.available) append(" — এই সার্ভিসের টুল এখনো আসেনি")
+        if (googleAccountMismatch) append(" — ⚠ অন্য Google সংযোগে ভিন্ন অ্যাকাউন্ট")
     }
+    !def.available -> "⏳ " + def.unavailableReasonBn
     needsConfig ->
         "⚙ কনফিগ দরকার: আগে OAuth Client ID বসাতে হবে, তারপর সাইন-ইন করা যাবে"
     def.id == Connectors.GITHUB.id && gitHubClientIdSet ->
@@ -289,6 +337,61 @@ private fun statusLineBn(
         "যুক্ত নয় — এক ক্লিকের জন্য একবার Client ID লাগবে, অথবা টোকেন দিয়ে এখনই যুক্ত করুন"
     def.isOAuth -> "যুক্ত নয় — সাইন-ইন করে যুক্ত করুন"
     else -> "যুক্ত নয় — টোকেন দিয়ে যুক্ত করুন"
+}
+
+/** Honest unavailable state: reason + what is needed, no dead flow. */
+private fun showUnavailableDialog(context: Context, def: ConnectorDef) {
+    AlertDialog.Builder(context)
+        .setTitle(def.name + " — এখনো আসছে")
+        .setMessage(def.unavailableReasonBn + "\n\n" + def.tokenHelpBn)
+        .setPositiveButton("বুঝেছি", null)
+        .show()
+}
+
+/**
+ * WhatsApp stopgap (pass-2 WhatsApp gap, option c): collect an optional
+ * number + message and hand off to WhatsApp via wa.me. Nothing is
+ * stored, nothing is received, and the copy says so plainly.
+ */
+private fun showWhatsAppShareDialog(context: Context, def: ConnectorDef) {
+    val phoneInput = EditText(context).apply {
+        hint = "নম্বর (দেশের কোডসহ, যেমন +8801…; খালি রাখলে WhatsApp জিজ্ঞেস করবে)"
+        inputType = InputType.TYPE_CLASS_PHONE
+        setSingleLine(true)
+    }
+    val messageInput = EditText(context).apply {
+        hint = "বার্তা লিখুন"
+        inputType = InputType.TYPE_CLASS_TEXT or
+            InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+            InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        minLines = 3
+    }
+    val container = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(context, 20), dp(context, 8), dp(context, 20), 0)
+        addView(TextView(context).apply {
+            text = def.tokenHelpBn
+            textSize = 13f
+        })
+        addView(phoneInput)
+        addView(messageInput)
+    }
+    AlertDialog.Builder(context)
+        .setTitle("WhatsApp-এ পাঠান")
+        .setView(container)
+        .setPositiveButton("WhatsApp খুলুন") { _, _ ->
+            val url = whatsAppShareUrl(
+                phoneInput.text?.toString(),
+                messageInput.text?.toString().orEmpty(),
+            )
+            if (url == null) {
+                toast(context, "নম্বর ঠিক নেই — দেশের কোডসহ পুরো নম্বর দিন")
+            } else {
+                openUrl(context, url)
+            }
+        }
+        .setNegativeButton("বাতিল", null)
+        .show()
 }
 
 
@@ -310,7 +413,7 @@ private fun showGitHubConnectOptions(
                 "অথবা এখনই Personal Access Token দিয়ে যুক্ত করতে পারেন।",
         )
         .setPositiveButton("Client ID বসান") { _, _ ->
-            showClientIdDialog(context, def, config, rerender)
+            showClientIdDialog(context, def, store, config, rerender)
         }
         .setNeutralButton("টোকেন দিয়ে যুক্ত করুন") { _, _ ->
             showPatDialog(context, def, store, config, scope)
@@ -404,13 +507,59 @@ private fun showGitHubDeviceFlow(
     dialog.show()
 }
 
-private fun confirmDisconnect(context: Context, def: ConnectorDef, store: ConnectorStore) {
+private fun confirmDisconnect(
+    context: Context,
+    def: ConnectorDef,
+    store: ConnectorStore,
+    scope: LifecycleCoroutineScope,
+) {
+    val otherGoogleConnected = def.isGoogle && ConnectorDef.GOOGLE_IDS.any { otherId ->
+        otherId != def.id && store.status(otherId).connected
+    }
     AlertDialog.Builder(context)
-        .setTitle("${def.name} বিচ্ছিন্ন করবেন?")
-        .setMessage("সংরক্ষিত টোকেন এই ফোন থেকে মুছে যাবে। আবার যুক্ত করতে নতুন করে টোকেন/সাইন-ইন লাগবে।")
+        .setTitle(def.name + " বিচ্ছিন্ন করবেন?")
+        .setMessage(
+            buildString {
+                append("সংরক্ষিত টোকেন এই ফোন থেকে মুছে যাবে। ")
+                if (def.isGoogle) {
+                    append("Google অ্যাকাউন্ট থেকেও অনুমতি তুলে নেওয়ার চেষ্টা করা হবে। ")
+                    if (otherGoogleConnected) {
+                        append("অন্য Google সংযোগও এতে প্রভাবিত হতে পারে — " +
+                            "দরকার হলে সেগুলো আবার যুক্ত করুন। ")
+                    }
+                }
+                append("আবার যুক্ত করতে নতুন করে টোকেন/সাইন-ইন লাগবে।")
+            },
+        )
         .setPositiveButton("বিচ্ছিন্ন করুন") { _, _ ->
-            store.disconnect(def.id)
-            Toast.makeText(context, "${def.name} বিচ্ছিন্ন হয়েছে", Toast.LENGTH_SHORT).show()
+            scope.launch {
+                // Provider-side revocation FIRST (pass-2 H4): a local-only
+                // erase leaves the refresh token live at Google. Best
+                // effort — local erase happens either way, and the toast
+                // says honestly whether revocation succeeded.
+                val revoked = if (def.isGoogle) {
+                    runCatching { GoogleOAuth(context, store).revoke(def) }
+                        .getOrDefault(false)
+                } else {
+                    false
+                }
+                val erased = store.disconnect(def.id)
+                toast(
+                    context,
+                    when {
+                        !erased ->
+                            def.name + " বিচ্ছিন্ন করা যায়নি — আবার চেষ্টা করুন"
+                        def.isGoogle && revoked ->
+                            def.name + " বিচ্ছিন্ন হয়েছে — Google অ্যাকাউন্ট থেকেও " +
+                                "অনুমতি তুলে নেওয়া হয়েছে"
+                        def.isGoogle ->
+                            def.name + " এই ফোন থেকে বিচ্ছিন্ন হয়েছে, কিন্তু Google " +
+                                "থেকে অনুমতি তোলা যায়নি — Google অ্যাকাউন্টের " +
+                                "Third-party access থেকে নিজে তুলে নিন"
+                        else -> def.name + " বিচ্ছিন্ন হয়েছে"
+                    },
+                )
+            }
         }
         .setNegativeButton("বাতিল", null)
         .show()
@@ -423,6 +572,12 @@ private fun showPatDialog(
     config: ConnectorConfig,
     scope: LifecycleCoroutineScope,
 ) {
+    // No consumer yet: never collect/store a token that cannot be used
+    // or verified (pass-2 H3). GitHub is the only available PAT path.
+    if (!def.available) {
+        showUnavailableDialog(context, def)
+        return
+    }
     val input = EditText(context).apply {
         hint = "টোকেন পেস্ট করুন"
         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or
@@ -435,7 +590,8 @@ private fun showPatDialog(
         orientation = LinearLayout.VERTICAL
         setPadding(dp(context, 20), dp(context, 8), dp(context, 20), 0)
         addView(TextView(context).apply {
-            text = def.tokenHelpBn + "\n\nপ্রয়োজনীয় অনুমতি: " + def.scopes.joinToString(", ")
+            text = def.tokenHelpBn + "\n\nটোকেন বানানোর সময় নির্দেশনা: " +
+                def.scopes.joinToString(", ")
             textSize = 13f
         })
         addView(input)
@@ -487,12 +643,20 @@ private fun showPatDialog(
 private fun showClientIdDialog(
     context: Context,
     def: ConnectorDef,
+    store: ConnectorStore,
     config: ConnectorConfig,
     rerender: () -> Unit,
 ) {
     val input = EditText(context).apply {
         hint = "OAuth Client ID"
         setText(config.clientId(def.id).orEmpty())
+        // Same hardening as the PAT dialog (pass-2 M5): a client id —
+        // and especially a mistakenly pasted secret — must never be
+        // offered to autofill or learned by the keyboard.
+        inputType = InputType.TYPE_CLASS_TEXT or
+            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
+            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
         setSingleLine(true)
     }
     val container = LinearLayout(context).apply {
@@ -517,7 +681,7 @@ private fun showClientIdDialog(
                     // Google can never accept.
                     "\n\nClient Secret এখানে লাগবে না, দেবেনও না।"
                 } else {
-                    "\n\nRedirect URI হিসেবে বসান: ${def.redirectUri}" +
+                    "\n\nRedirect URI হিসেবে বসান: " + def.redirectUri +
                         "\nClient Secret এখানে লাগবে না, দেবেনও না।"
                 }
             }
@@ -542,21 +706,99 @@ private fun showClientIdDialog(
         }
     }
 
+    fun save(rawValue: String?) {
+        // Validate BEFORE storing (pass-2 M5): reject secrets and
+        // malformed ids here, not later in the browser.
+        val error = clientIdValidationErrorBn(def, rawValue)
+        if (error != null) {
+            toast(context, error)
+            return
+        }
+        if (!config.setClientId(def.id, rawValue)) {
+            toast(context, "Client ID সংরক্ষণ করা যায়নি — আবার চেষ্টা করুন")
+            return
+        }
+        rerender()
+        val saved = config.clientId(def.id)
+        toast(
+            context,
+            when {
+                saved == null -> "Client ID মোছা হয়েছে"
+                // Pass-2 H2: warn immediately when this build's manifest
+                // scheme cannot deliver the redirect for the saved id.
+                def.isGoogle && !googleRedirectResolvesToThisApp(context, def, saved) ->
+                    "Client ID সংরক্ষিত, কিন্তু এই অ্যাপ বিল্ডের সঙ্গে তা মেলে না — " +
+                        "সাইন-ইন শেষে অ্যাপে ফিরতে পারবে না। অ্যাপ বানানোর সময় " +
+                        "দেওয়া GOOGLE_OAUTH_CLIENT_ID-ই এখানে বসাতে হবে।"
+                else -> "Client ID সংরক্ষিত — এখন যুক্ত করুন চাপুন"
+            },
+        )
+    }
+
     AlertDialog.Builder(context)
-        .setTitle("${def.name} — কনফিগ")
+        .setTitle(def.name + " — কনফিগ")
         .setView(container)
         .setPositiveButton("সংরক্ষণ করুন") { _, _ ->
-            config.setClientId(def.id, input.text?.toString())
-            rerender()
-            Toast.makeText(
-                context,
-                if (config.clientId(def.id) == null) "Client ID মোছা হয়েছে"
-                else "Client ID সংরক্ষিত — এখন যুক্ত করুন চাপুন",
-                Toast.LENGTH_SHORT,
-            ).show()
+            val rawValue = input.text?.toString()
+            input.text?.clear()
+            val changed = normalizeClientId(def, rawValue) != config.clientId(def.id)
+            // Pass-2 M3: tokens are bound to the client that issued
+            // them. Changing the id under a live connection strands it
+            // in a preserved-forever config failure, so disconnect the
+            // affected connector(s) first — with explicit confirmation.
+            val affected = when {
+                !changed -> emptyList()
+                def.isGoogle -> ConnectorDef.GOOGLE_IDS
+                    .mapNotNull { Connectors.byId(it) }
+                    .filter { store.status(it.id).connected }
+                store.status(def.id).connected -> listOf(def)
+                else -> emptyList()
+            }
+            if (affected.isEmpty()) {
+                save(rawValue)
+            } else {
+                AlertDialog.Builder(context)
+                    .setTitle("Client ID বদলালে সংযোগ বিচ্ছিন্ন হবে")
+                    .setMessage(
+                        "সংরক্ষিত টোকেন পুরনো Client ID-এর সঙ্গে বাঁধা। নতুন ID " +
+                            "সংরক্ষণ করলে " +
+                            affected.joinToString(", ") { it.name } +
+                            " বিচ্ছিন্ন হয়ে যাবে, তারপর আবার যুক্ত করতে হবে।",
+                    )
+                    .setPositiveButton("বিচ্ছিন্ন করে সংরক্ষণ করুন") { _, _ ->
+                        affected.forEach { store.disconnect(it.id) }
+                        save(rawValue)
+                    }
+                    .setNegativeButton("বাতিল", null)
+                    .show()
+            }
         }
         .setNegativeButton("বাতিল", null)
         .show()
+}
+
+/**
+ * True when this build's manifest actually claims the Google redirect
+ * scheme derived from [clientId] (pass-2 H2). The scheme is baked in
+ * at build time from GOOGLE_OAUTH_CLIENT_ID (or a placeholder), while
+ * the client id is pasted at runtime; asking PackageManager whether
+ * the redirect intent resolves to this app compares the two without
+ * needing a BuildConfig field. Own-package visibility always applies.
+ */
+internal fun googleRedirectResolvesToThisApp(
+    context: Context,
+    def: ConnectorDef,
+    clientId: String?,
+): Boolean {
+    val redirectUri = def.redirectUriFor(clientId) ?: return false
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(redirectUri))
+        .addCategory(Intent.CATEGORY_DEFAULT)
+        .addCategory(Intent.CATEGORY_BROWSABLE)
+    @Suppress("DEPRECATION")
+    val resolved = runCatching {
+        context.packageManager.queryIntentActivities(intent, 0)
+    }.getOrDefault(emptyList())
+    return resolved.any { it.activityInfo?.packageName == context.packageName }
 }
 
 private fun openUrl(context: Context, url: String) {
@@ -579,25 +821,39 @@ private fun dp(context: Context, value: Int): Int =
 /**
  * OAuth 2.0 authorization-code + PKCE flow (public client, no secret).
  *
- * [launch] opens the provider sign-in in a Custom Tab when a supporting
- * browser is present, otherwise the default browser. Note: this project has
- * no androidx.browser dependency, so the Custom Tab is requested via the
- * well-known intent extras; adding `androidx.browser:browser` and switching
- * to CustomTabsIntent is a drop-in improvement.
+ * [launch] opens the provider sign-in in the system browser via
+ * ACTION_VIEW. This project has no androidx.browser dependency, so this
+ * is NOT a Custom Tab (pass-2 L2) — adding `androidx.browser:browser`
+ * and switching to CustomTabsIntent is a host/build change.
  *
  * The provider redirects to [ConnectorDef.redirectUriFor] (Google:
  * `com.googleusercontent.apps.<prefix>:/oauth2redirect/<connectorId>`,
  * others: `websitebuilder://oauth/<connectorId>`); the host activity
- * must declare a matching intent-filter and forward the URI to
+ * declares matching intent-filters and forwards the URI to
  * [handleCallback] (or [ConnectorsFragment.handleOAuthCallback]).
- * The Google scheme is client-id-derived — see the manifest gap noted
- * in GoogleOAuth's doc before assuming the round-trip lands.
+ * For Google the manifest scheme is build-time, so [launch] first
+ * checks the runtime client id resolves back to this app and refuses
+ * with a clear message instead of stranding the user in the browser.
  */
 object ConnectorOAuth {
 
     private val http get() = Http.standard
 
     fun launch(context: Context, def: ConnectorDef, store: ConnectorStore, config: ConnectorConfig) {
+        // Never launch a flow that cannot succeed (pass-2 H1/H3):
+        // Facebook needs a server-side secret exchange; share-only and
+        // unavailable connectors have no OAuth at all.
+        if (!def.available || !def.isOAuth) {
+            toast(
+                context,
+                if (def.unavailableReasonBn.isNotBlank()) {
+                    def.unavailableReasonBn
+                } else {
+                    def.name + " এভাবে যুক্ত করা যায় না"
+                },
+            )
+            return
+        }
         val clientId = config.clientId(def.id)
         val endpoint = def.authorizationEndpoint
         // Google: reversed-client-ID redirect (see ConnectorDef.redirectUriFor);
@@ -621,11 +877,34 @@ object ConnectorOAuth {
             ).show()
             return
         }
+        // Pass-2 H2: runtime id vs build-time manifest scheme. If this
+        // build cannot receive the redirect (placeholder or different
+        // id baked in), Google would dead-end in the browser with no
+        // error anywhere. Refuse here, in Bengali, before leaving.
+        if (def.isGoogle && !googleRedirectResolvesToThisApp(context, def, clientId)) {
+            Toast.makeText(
+                context,
+                "এই Client ID এই অ্যাপ বিল্ডের সঙ্গে মেলে না — সাইন-ইন শেষে " +
+                    "অ্যাপে ফিরতে পারবে না। অ্যাপ বানানোর সময় দেওয়া " +
+                    "GOOGLE_OAUTH_CLIENT_ID-ই এখানে বসাতে হবে, অথবা সেই ID দিয়ে " +
+                    "অ্যাপ আবার বানাতে হবে।",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
         val state = randomUrlSafe(24)
         val verifier = randomUrlSafe(48)
-        // Pin the redirect in the handshake: the code exchange must repeat
-        // it exactly, even if the client id is edited mid-flow.
-        store.saveOAuthHandshake(def.id, state, verifier, redirectUri)
+        // Pin redirect + client id in the handshake: the code exchange
+        // must repeat both exactly, even if config is edited mid-flow.
+        // If the handshake did not hit disk, do not launch (pass-2 L4).
+        if (!store.saveOAuthHandshake(def.id, state, verifier, redirectUri, clientId)) {
+            Toast.makeText(
+                context,
+                "সাইন-ইন শুরু করা যায়নি — আবার চেষ্টা করুন",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
 
         val uri = Uri.parse(endpoint).buildUpon()
             .appendQueryParameter("client_id", clientId)
@@ -633,7 +912,7 @@ object ConnectorOAuth {
             .appendQueryParameter("response_type", "code")
             .appendQueryParameter("scope", def.scopes.joinToString(" "))
             .appendQueryParameter("state", state)
-            .appendQueryParameter("code_challenge", pkceChallenge(verifier))
+            .appendQueryParameter("code_challenge", pkceChallengeS256(verifier))
             .appendQueryParameter("code_challenge_method", "S256")
             .apply {
                 if (def.isGoogle) {
@@ -647,8 +926,6 @@ object ConnectorOAuth {
             .build()
 
         val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-            // Request a Custom Tab (see class doc); harmless if unsupported.
-            putExtra("android.support.customtabs.extra.TITLE_VISIBILITY", 1)
             if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         try {
@@ -660,10 +937,11 @@ object ConnectorOAuth {
 
     /**
      * Exchange the authorization code from the redirect URI for tokens and
-     * store them encrypted. Verifies the state nonce (CSRF) first.
-     * Some providers (e.g. Facebook) may require a client secret for this
-     * exchange — that secret must never ship in the app, so such a failure
-     * is reported honestly instead of worked around.
+     * store them encrypted. The handshake is only consumed after the
+     * state nonce matches (pass-2 L1), granted scopes are checked
+     * (M2), and Google connectors are marked verified only after a real
+     * read-only API call answers (H1). Provider error text is mapped to
+     * fixed Bengali strings, never reflected into the UI.
      */
     suspend fun handleCallback(
         context: Context,
@@ -675,33 +953,49 @@ object ConnectorOAuth {
             val connectorId = uri.lastPathSegment
                 ?: throw IllegalArgumentException("Redirect URI-তে connector id নেই")
             val def = Connectors.byId(connectorId)
-                ?: throw IllegalArgumentException("অজানা connector: $connectorId")
-            // Consume the handshake FIRST, whatever this redirect carries:
-            // it is single-use, and leaving it pending after an error/cancel
-            // would keep the state+verifier valid for a later injected code.
-            val handshake = store.consumeOAuthHandshake(def.id)
-                ?: throw IllegalStateException("চলমান সাইন-ইন পাওয়া যায়নি — আবার চেষ্টা করুন")
-            val expectedState = handshake.state
-            val verifier = handshake.codeVerifier
-            uri.getQueryParameter("error")?.let {
-                throw IllegalStateException("সাইন-ইন বাতিল/ব্যর্থ: $it")
+                ?: throw IllegalArgumentException("অজানা connector")
+            if (!def.available || !def.isOAuth) {
+                throw IllegalStateException(
+                    def.name + " এখন যুক্ত করা যাবে না — " + def.unavailableReasonBn,
+                )
             }
-            val code = uri.getQueryParameter("code")
-                ?: throw IllegalStateException("Redirect-এ authorization code নেই")
+            // Peek first, consume only on a matching state: any app or
+            // website can fire the BROWSABLE custom-scheme intent, and
+            // consume-first let a bogus redirect kill a legitimate
+            // in-progress sign-in (pass-2 L1). A matching state is
+            // single-use whatever happens next.
+            val pending = store.peekOAuthHandshake(def.id)
+                ?: throw IllegalStateException("চলমান সাইন-ইন পাওয়া যায়নি — আবার চেষ্টা করুন")
             val givenState = uri.getQueryParameter("state").orEmpty()
             require(
                 MessageDigest.isEqual(
                     givenState.toByteArray(Charsets.UTF_8),
-                    expectedState.toByteArray(Charsets.UTF_8),
+                    pending.state.toByteArray(Charsets.UTF_8),
                 ),
             ) {
                 "State মেলেনি — নিরাপত্তার জন্য বাতিল করা হলো"
             }
-            val clientId = config.clientId(def.id)
+            val handshake = store.consumeOAuthHandshake(def.id)
+                ?: throw IllegalStateException("চলমান সাইন-ইন পাওয়া যায়নি — আবার চেষ্টা করুন")
+            val verifier = handshake.codeVerifier
+            uri.getQueryParameter("error")?.let { providerError ->
+                throw IllegalStateException(
+                    if (providerError == "access_denied") {
+                        "সাইন-ইন বাতিল করা হয়েছে — অনুমতি না দিলে যুক্ত হবে না"
+                    } else {
+                        "সাইন-ইন ব্যর্থ হয়েছে — আবার চেষ্টা করুন"
+                    },
+                )
+            }
+            val code = uri.getQueryParameter("code")
+                ?: throw IllegalStateException("Redirect-এ authorization code নেই")
+            // Pinned at launch; config edits mid-flow cannot break the
+            // exchange or mix a new client_id with an old redirect (M3).
+            val clientId = handshake.clientId ?: config.clientId(def.id)
                 ?: throw IllegalStateException("Client ID কনফিগ করা নেই")
             val tokenEndpoint = def.tokenEndpoint
                 ?.takeIf { Http.isAllowedUrl(it) }
-                ?: throw IllegalStateException("${def.name}-এর token endpoint নেই")
+                ?: throw IllegalStateException(def.name + "-এর token endpoint নেই")
             // Must repeat the authorization request's redirect_uri
             // byte-for-byte; the handshake pinned it at launch time.
             val redirectUri = handshake.redirectUri ?: def.redirectUriFor(clientId)
@@ -719,32 +1013,58 @@ object ConnectorOAuth {
                 val text = response.body?.string().orEmpty()
                 val json = runCatching { MiniJson.parse(text).asObjectOrNull() }.getOrNull()
                 if (!response.isSuccessful) {
-                    val err = json?.str("error_description") ?: json?.str("error")
                     throw IllegalStateException(
-                        "Token নেওয়া যায়নি (HTTP ${response.code})" +
-                            (err?.let { ": $it" } ?: "") +
-                            " — এই provider-এ client secret লাগলে অ্যাপে তা রাখা যাবে না",
+                        "Token নেওয়া যায়নি (HTTP " + response.code + ") — " +
+                            "Client ID ও Cloud Console সেটআপ দেখে আবার চেষ্টা করুন",
                     )
                 }
-                val accessToken = json?.str("access_token")
-                    ?: throw IllegalStateException("Token response-এ access_token নেই")
-                val expiresInSec = json.long("expires_in") ?: 0L
+                val accessToken = json?.str("access_token")?.takeIf { it.isNotBlank() }
+                    ?: throw IllegalStateException(
+                        "Token পাওয়া যায়নি — আবার সাইন-ইন করে চেষ্টা করুন",
+                    )
+                // Granular consent: the user may have unchecked scopes.
+                // A partial grant is a failed connect, not a verified
+                // one that 403s later (pass-2 M2).
+                val grantedScope = json.str("scope")
+                val missing = missingGrantedScopes(def.scopes, grantedScope)
+                if (missing.isNotEmpty()) {
+                    throw IllegalStateException(
+                        "সব অনুমতিতে টিক দেওয়া হয়নি — আবার যুক্ত করুন এবং " +
+                            "সব অনুমতি দিন",
+                    )
+                }
                 store.saveToken(
                     connectorId = def.id,
                     token = accessToken,
-                    verified = true,
-                    expiresAtEpochMs = if (expiresInSec > 0) {
-                        System.currentTimeMillis() + expiresInSec * 1000
-                    } else {
-                        0L
-                    },
+                    // Verified only after the real API call below.
+                    verified = false,
+                    expiresAtEpochMs = tokenExpiryEpochMs(
+                        json.long("expires_in") ?: 0L,
+                        System.currentTimeMillis(),
+                    ),
                     // Google normally issues a refresh token here
                     // (access_type=offline + prompt=consent). If it omits
                     // one on a reconnect, keep the previously stored one
                     // rather than erasing it and dying at first expiry.
                     refreshToken = json.str("refresh_token")
                         ?: if (def.isGoogle) store.refreshTokenFor(def.id) else null,
+                    grantedScopes = grantedScope
+                        ?.split(' ')?.filter { it.isNotBlank() } ?: emptyList(),
                 )
+            }
+            if (def.isGoogle) {
+                // H1: verified means Google actually answered a real
+                // read call. Failure (e.g. API not enabled) keeps the
+                // credential honestly unverified; the status line and
+                // the next tool call surface the mapped Bengali error.
+                try {
+                    val label = GoogleApiClient(context).verify(def)
+                    store.markVerified(def.id, label)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // Stay connected-but-unverified (see above).
+                }
             }
             Result.success(def)
         } catch (e: CancellationException) {
@@ -760,11 +1080,5 @@ object ConnectorOAuth {
         val bytes = ByteArray(byteCount)
         SecureRandom().nextBytes(bytes)
         return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
-    }
-
-    private fun pkceChallenge(verifier: String): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest(verifier.toByteArray(Charsets.US_ASCII))
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
     }
 }

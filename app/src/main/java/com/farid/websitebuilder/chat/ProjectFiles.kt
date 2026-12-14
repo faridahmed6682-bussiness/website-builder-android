@@ -3,8 +3,11 @@ package com.farid.websitebuilder.chat
 import android.content.Context
 import java.io.File
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
 
 /** Showable file-tool failure; the message goes back to the model verbatim. */
 class ProjectFileException(message: String) : Exception(message)
@@ -52,16 +55,18 @@ data class SearchMatch(
  * listings and searches are result-capped with an explicit truncation
  * note in the tool result text built by [AgentEngine].
  *
- * All operations are synchronised on one lock: tool calls run
- * sequentially in the engine, but subagent slices may share an instance.
- * Pure `java.io` (plus a [Context] factory) so it is JVM-unit-testable.
+ * All operations are synchronised on a lock striped by canonical
+ * root (process-wide): instances are created per call all over the
+ * app, and a per-instance lock would let two of them interleave
+ * writes to the same project. Pure `java.io` (plus a [Context]
+ * factory) so it is JVM-unit-testable.
  */
 class ProjectFiles(rootDir: File) {
 
     /** Canonical project root; created on first use. */
     val root: File = rootDir.canonicalFile
 
-    private val lock = Any()
+    private val lock: Any = lockFor(root)
 
     init {
         if (!root.exists()) root.mkdirs()
@@ -152,6 +157,38 @@ class ProjectFiles(rootDir: File) {
      * next git command. Reads/edits/deletes there are already refused
      * via [throwIfSecret] (`.git` is a secret dir).
      */
+    /**
+     * Refuse a write whose path (or a parent component) is a symlink
+     * pointing at a secret name — including a DANGLING link, whose
+     * canonical path does not resolve to the target, so the
+     * canonical checks alone would miss creating the secret file
+     * through an innocent name.
+     */
+    private fun throwIfSymlinkToSecret(rawPath: String) {
+        val segments = segmentsOf(rawPath)
+        var lexical = root
+        for (segment in segments) {
+            lexical = File(lexical, segment)
+            if (!Files.isSymbolicLink(lexical.toPath())) continue
+            val target = runCatching {
+                Files.readSymbolicLink(lexical.toPath()).toFile()
+            }.getOrNull() ?: continue
+            val targetFile = if (target.isAbsolute) {
+                target
+            } else {
+                File(lexical.parentFile, target.path)
+            }
+            if (isSecretSegments(listOf(targetFile.name)) ||
+                isSecretSegments(relative(targetFile).split('/'))
+            ) {
+                throw ProjectFileException(
+                    "Access to secret files (.env, key and credentials " +
+                        "files) is not allowed: $rawPath",
+                )
+            }
+        }
+    }
+
     private fun throwIfGitPath(rawPath: String, file: File) {
         val rawSegments = rawPath.trim().replace('\\', '/')
             .split('/').filter { it.isNotEmpty() && it != "." }
@@ -228,7 +265,16 @@ class ProjectFiles(rootDir: File) {
         }
         val file = resolve(path)
         throwIfGitPath(path, file)
-        if (file.exists()) throwIfSecret(path, file)
+        throwIfSymlinkToSecret(path)
+        // Existing secret: refused. Canonical target differing from
+        // the supplied path means a symlink is involved — a dangling
+        // link to a secret name must not create the secret target
+        // through an innocent name, so check regardless of existence.
+        // Only a brand-new secret file at its own literal path is
+        // allowed (writing a first .env).
+        if (file.exists() || relative(file) != segmentsOf(path).joinToString("/")) {
+            throwIfSecret(path, file)
+        }
         if (file.isDirectory) throw ProjectFileException("$path is a folder.")
         val parent = file.parentFile
             ?: throw ProjectFileException("Cannot write at the project root itself: $path")
@@ -240,14 +286,22 @@ class ProjectFiles(rootDir: File) {
         // target into an existing secret / `.git` file meanwhile.
         val checked = resolve(path)
         throwIfGitPath(path, checked)
-        if (checked.exists()) throwIfSecret(path, checked)
+        throwIfSymlinkToSecret(path)
+        if (checked.exists() ||
+            relative(checked) != segmentsOf(path).joinToString("/")
+        ) {
+            throwIfSecret(path, checked)
+        }
         val tmp = File(parent, ".${checked.name}.tmp-${System.nanoTime()}")
         try {
             tmp.writeBytes(bytes)
             if (!tmp.renameTo(checked)) {
-                // Some filesystems refuse rename-over; fall back to copy.
-                checked.writeBytes(bytes)
-                tmp.delete()
+                // Rename-over refused: move-replace, never truncate
+                // the live file in place (a crash would tear it).
+                Files.move(
+                    tmp.toPath(), checked.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
             }
         } catch (e: IOException) {
             tmp.delete()
@@ -278,7 +332,18 @@ class ProjectFiles(rootDir: File) {
         if (file.length() > MAX_READ_BYTES) {
             throw ProjectFileException("$path is too large to edit (${file.length()} bytes).")
         }
-        val original = String(file.readBytes(), Charsets.UTF_8)
+        val original = try {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(file.readBytes())).toString()
+        } catch (e: Exception) {
+            // Lossy decoding would silently mangle a non-UTF-8 file
+            // on rewrite; refuse instead.
+            throw ProjectFileException(
+                "$path is not valid UTF-8 text; refusing to edit it.",
+            )
+        }
         val occurrences = countOccurrences(original, oldText)
         if (occurrences == 0) {
             throw ProjectFileException(
@@ -313,9 +378,15 @@ class ProjectFiles(rootDir: File) {
         if (start.isFile) return listOf(infoOf(start))
         val out = ArrayList<ProjectFileInfo>()
         val stack = ArrayDeque<File>()
+        val visitedDirs = HashSet<String>()
         stack.addLast(start)
         while (stack.isNotEmpty() && out.size < maxEntries) {
             val dir = stack.removeLast()
+            // A symlinked dir to an ancestor must not loop the walk
+            // (or duplicate the subtree): each canonical folder is
+            // entered once, and symlinked folders are listed but
+            // never descended into.
+            if (!visitedDirs.add(dir.canonicalFile.path)) continue
             // Skip symlinks escaping the root: listing must not even reveal
             // names/sizes outside the project (audit A5). Secret files and
             // folders are likewise neither listed nor descended into;
@@ -334,7 +405,11 @@ class ProjectFiles(rootDir: File) {
             // Push reversed so traversal stays alphabetical.
             for (child in children.asReversed()) {
                 if (child.name in SKIPPED_DIRS && child.isDirectory) continue
-                if (child.isDirectory && recursive) stack.addLast(child)
+                if (child.isDirectory && recursive &&
+                    !Files.isSymbolicLink(child.toPath())
+                ) {
+                    stack.addLast(child)
+                }
             }
             for (child in children) {
                 if (child.name in SKIPPED_DIRS && child.isDirectory) continue
@@ -369,20 +444,45 @@ class ProjectFiles(rootDir: File) {
         val cap = maxResults.coerceIn(1, MAX_SEARCH_RESULTS)
         val matches = ArrayList<SearchMatch>()
         var filesScanned = 0
-        val candidates: Sequence<File> = if (start.isFile) {
-            sequenceOf(start)
+        // Manual stack walk: symlinked folders are never descended
+        // into and each canonical folder is entered once, so a
+        // symlink cycle (a/link -> ..) terminates instead of hanging
+        // the turn. Every file candidate counts toward the scan cap
+        // BEFORE secret/containment filtering, so a tree of outside
+        // or secret files cannot keep the walk alive forever either.
+        val candidates = ArrayList<File>()
+        if (start.isFile) {
+            candidates.add(start)
         } else {
-            start.walkTopDown()
-                .onEnter { dir ->
-                    dir == start ||
-                        (dir.name !in SKIPPED_DIRS &&
-                            !isSecretSegments(listOf(dir.name)) &&
-                            !isSecretSegments(relative(dir).split('/')))
+            val visitedDirs = HashSet<String>()
+            val stack = ArrayDeque<File>()
+            stack.addLast(start)
+            while (stack.isNotEmpty() && candidates.size < MAX_SEARCH_FILES &&
+                visitedDirs.size < MAX_SEARCH_FILES
+            ) {
+                val dir = stack.removeLast()
+                if (!visitedDirs.add(dir.canonicalFile.path)) continue
+                val children = dir.listFiles()
+                    ?.sortedBy { it.name.lowercase() } ?: continue
+                for (child in children.asReversed()) {
+                    if (child.isDirectory &&
+                        !Files.isSymbolicLink(child.toPath()) &&
+                        child.name !in SKIPPED_DIRS &&
+                        !isSecretSegments(listOf(child.name)) &&
+                        !isSecretSegments(relative(child).split('/'))
+                    ) {
+                        stack.addLast(child)
+                    }
                 }
-                .filter { it.isFile }
+                for (child in children) {
+                    if (child.isFile) candidates.add(child)
+                    if (candidates.size >= MAX_SEARCH_FILES) break
+                }
+            }
         }
         for (file in candidates) {
             if (matches.size >= cap || filesScanned >= MAX_SEARCH_FILES) break
+            filesScanned++
             // Never scan secret files, whether named as such or reached
             // through an innocently-named symlink (canonical check).
             if (isSecretSegments(listOf(file.name)) ||
@@ -394,7 +494,6 @@ class ProjectFiles(rootDir: File) {
             // A symlinked file could point outside; never read through it.
             val canonical = file.canonicalFile
             if (!canonical.path.startsWith(root.path + File.separator)) continue
-            filesScanned++
             val bytes = try {
                 file.readBytes()
             } catch (e: IOException) {
@@ -519,13 +618,32 @@ class ProjectFiles(rootDir: File) {
         return file.delete() && ok
     }
 
+    /** False for secret paths too: existence itself must not leak. */
     fun exists(path: String): Boolean = synchronized(lock) {
-        runCatching { resolve(path, allowRoot = true).exists() }.getOrDefault(false)
+        val file = runCatching { resolve(path, allowRoot = true) }.getOrNull()
+            ?: return false
+        val rawSegments = runCatching { segmentsOf(path) }.getOrNull()
+            ?: return false
+        if (isSecretSegments(rawSegments) ||
+            isSecretSegments(relative(file).split('/'))
+        ) {
+            false
+        } else {
+            file.exists()
+        }
     }
 
+    /** Null for secret paths too: size/mtime must not leak. */
     fun info(path: String): ProjectFileInfo? = synchronized(lock) {
         val file = runCatching { resolve(path, allowRoot = true) }.getOrNull()
             ?: return null
+        val rawSegments = runCatching { segmentsOf(path) }.getOrNull()
+            ?: return null
+        if (isSecretSegments(rawSegments) ||
+            isSecretSegments(relative(file).split('/'))
+        ) {
+            return null
+        }
         if (!file.exists()) null else infoOf(file)
     }
 
@@ -558,6 +676,12 @@ class ProjectFiles(rootDir: File) {
     }
 
     companion object {
+        /** Striped process-wide locks, keyed by canonical root path. */
+        private val LOCKS: Array<Any> = Array(64) { Any() }
+
+        private fun lockFor(root: File): Any =
+            LOCKS[(root.path.hashCode() and Int.MAX_VALUE) % LOCKS.size]
+
         const val MAX_WRITE_BYTES = 2 * 1024 * 1024
         const val MAX_READ_BYTES = 512 * 1024
         const val DEFAULT_READ_LINES = 400
@@ -590,6 +714,12 @@ class ProjectFiles(rootDir: File) {
             ".yarnrc", ".yarnrc.yml", ".yarnrc.yaml",
             "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
             "id_ecdsa_sk", "id_ed25519_sk", "private_key", "private-key",
+            // Firebase/Google client config carries a real API key;
+            // wp-config.php holds DB credentials; the rest are
+            // well-known credential dotfiles.
+            "google-services.json", "googleservice-info.plist",
+            "wp-config.php", ".pgpass", ".my.cnf", ".flaskenv",
+            "access_key.json", "access-key.json",
         )
 
         /**
@@ -599,7 +729,7 @@ class ProjectFiles(rootDir: File) {
          */
         private val SECRET_EXTENSIONS: List<String> = listOf(
             ".env", ".key", ".pem", ".p12", ".pfx", ".keystore", ".jks",
-            ".ppk", ".keytab", ".kdbx",
+            ".ppk", ".keytab", ".kdbx", ".p8", ".credentials", ".secret",
             // `*.properties` routinely holds passwords/API keys
             // (application.properties, gradle.properties, local.properties);
             // Terraform vars/state embed plaintext secrets and outputs.
@@ -616,6 +746,7 @@ class ProjectFiles(rootDir: File) {
             "credentials", "credential", "secrets", "secret",
             "token", "tokens", "password", "passwords", "passwd",
             "auth", "apikey", "api-key", "api_key", "tfstate",
+            "access-key", "access_key", "accesskey",
         )
 
         /** Extensions for which a `credentials*` name is a secret store. */

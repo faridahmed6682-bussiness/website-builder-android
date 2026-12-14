@@ -6,12 +6,7 @@ import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.util.Base64
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 
 /**
  * S14 — GitHub work API: the everyday repo operations the agent needs,
@@ -155,25 +150,38 @@ class GitHubWork(
 
     /** GET /user/repos — repos the credential can access, newest activity first. */
     suspend fun listRepos(page: Int = 1, perPage: Int = 50): List<GitHubRepo> =
-        request(
+        listReposPage(page, perPage).items
+
+    /** [listRepos] with the Link-header has-next signal kept (M6). */
+    suspend fun listReposPage(
+        page: Int = 1,
+        perPage: Int = 50,
+    ): GitHubPage<GitHubRepo> {
+        val result = requestWithHeaders(
             "GET",
             "/user/repos?sort=updated&per_page=${perPage.coerceIn(1, 100)}" +
                 "&page=${page.coerceAtLeast(1)}",
-        ).asArray().mapNotNull { parseRepo(it.asObjectOrNull()) }
+        )
+        return GitHubPage(
+            result.body.asArray().mapNotNull { parseRepo(it.asObjectOrNull()) },
+            hasNext = result.hasNextPage,
+        )
+    }
 
     suspend fun getRepo(owner: String, repo: String): GitHubRepo =
         parseRepo(request("GET", repoPath(owner, repo)).asObjectOrNull())
             ?: throw GitHubException(0, "Unexpected GitHub repo response")
 
     /**
-     * POST /user/repos. Defaults are the safe ones for agent work: private,
-     * with an initial commit ([autoInit]) so file writes work immediately
-     * (an empty repo has no branch to write to via the contents API).
+     * POST /user/repos. Always PRIVATE with an initial commit ([autoInit])
+     * so file writes work immediately (an empty repo has no branch to
+     * write to via the contents API). There is deliberately no `private`
+     * parameter to flip (M4): making a repo public is the user's own
+     * action on GitHub.
      */
     suspend fun createRepo(
         name: String,
         description: String? = null,
-        private: Boolean = true,
         autoInit: Boolean = true,
     ): GitHubRepo {
         require(
@@ -182,9 +190,15 @@ class GitHubWork(
         ) {
             "Repo name may only contain letters, digits, '.', '-' and '_'"
         }
+        // Name/description publish immediately: scan both (H4).
+        requireNoSecretMaterial(name, "the repo name")
+        description?.let {
+            require(it.length <= 350) { "Repo description is too long (max 350 chars)" }
+            requireNoSecretMaterial(it, "the repo description")
+        }
         val body = mutableMapOf<String, Any?>(
             "name" to name,
-            "private" to private,
+            "private" to true,
             "auto_init" to autoInit,
         )
         if (!description.isNullOrBlank()) body["description"] = description
@@ -205,6 +219,9 @@ class GitHubWork(
         path: String,
         ref: String? = null,
     ): GhFileContent {
+        // Fenced here, not only in the tool layer (M4).
+        requireNotSecretPath(path)
+        if (!ref.isNullOrBlank()) requireValidGitRefName(ref, "ref")
         val safePath = normalizeRepoPath(path)
         val query = if (ref.isNullOrBlank()) "" else "?ref=${ref.urlQuery()}"
         val raw = request("GET", "${repoPath(owner, repo)}/contents/${safePath.urlPath()}$query")
@@ -225,11 +242,16 @@ class GitHubWork(
             encoded.isEmpty() -> if (sizeBytes == 0L) ByteArray(0) else null
             else -> runCatching { Base64.getDecoder().decode(encoded) }.getOrNull()
         }
+        val contentText = bytes?.let { decodeUtf8OrNull(it) }
+        // An env template with real values is a secret file (H4).
+        if (contentText != null) {
+            requireEnvTemplatePlaceholdersOnly(safePath, contentText)
+        }
         return GhFileContent(
             path = json.str("path") ?: safePath,
             sha = json.str("sha") ?: "",
             sizeBytes = sizeBytes,
-            contentText = bytes?.let { decodeUtf8OrNull(it) },
+            contentText = contentText,
             htmlUrl = json.str("html_url"),
             downloadUrl = json.str("download_url"),
         )
@@ -243,13 +265,23 @@ class GitHubWork(
         contentText: String,
         message: String,
         branch: String? = null,
+        confirmDefaultBranch: Boolean = false,
+        confirmExecutableConfig: Boolean = false,
     ): GhFileWriteResult = writeFileBytes(
-        owner, repo, path, contentText.toByteArray(Charsets.UTF_8), message, branch,
+        owner, repo, path, contentText.toByteArray(Charsets.UTF_8), message,
+        branch, confirmDefaultBranch, confirmExecutableConfig,
     )
 
     /**
      * Create or update a file. The current blob sha is looked up first so
      * updates succeed; a 404 there simply means "new file".
+     *
+     * Fenced here, not only in the tool layer (M4): secret paths/content
+     * are refused, executable CI config needs [confirmExecutableConfig]
+     * (H2), and writing to the repo's default branch — including the
+     * implicit default when [branch] is null — needs
+     * [confirmDefaultBranch] (H1). Both flags default to false and are
+     * meant to be set only after the user confirmed in the UI.
      */
     suspend fun writeFileBytes(
         owner: String,
@@ -258,11 +290,39 @@ class GitHubWork(
         content: ByteArray,
         message: String,
         branch: String? = null,
+        confirmDefaultBranch: Boolean = false,
+        confirmExecutableConfig: Boolean = false,
     ): GhFileWriteResult {
         require(message.isNotBlank()) { "Commit message must not be blank" }
+        require(message.length <= 10_000) { "Commit message is too long" }
+        require(content.size <= MAX_WRITE_BYTES) {
+            "File content is too large for one write " +
+                "(${content.size} bytes, max $MAX_WRITE_BYTES). Split it."
+        }
+        requireNoSecretMaterial(message, "the commit message")
         // Same path rules as the tree push: no traversal, no .git internals,
         // no backslash ambiguity. Normalized form is used everywhere below.
         val safePath = normalizeRepoPath(path)
+        requireNotSecretPath(safePath)
+        requireExecutableConfigAllowed(safePath, confirmExecutableConfig)
+        val contentText = decodeUtf8OrNull(content)
+            ?: String(content, Charsets.UTF_8)
+        requireNoSecretMaterial(contentText, "the file content")
+        requireEnvTemplatePlaceholdersOnly(safePath, contentText)
+        if (!branch.isNullOrBlank()) requireValidGitRefName(branch)
+        if (!confirmDefaultBranch) {
+            // A null branch IS the default branch; a named branch needs
+            // one lookup to tell. Either way: no silent default writes.
+            val isDefault = branch.isNullOrBlank() ||
+                branch == getRepo(owner, repo).defaultBranch
+            require(!isDefault) {
+                "Refused: writing to the default branch of $owner/$repo " +
+                    "needs explicit user confirmation " +
+                    "(confirm_default_branch). Write to a work branch " +
+                    "and open a draft PR instead. Do not set that flag " +
+                    "yourself."
+            }
+        }
         val existingSha = try {
             readFile(owner, repo, safePath, ref = branch).sha.takeIf { it.isNotBlank() }
         } catch (e: GitHubException) {
@@ -301,15 +361,47 @@ class GitHubWork(
         page: Int = 1,
         perPage: Int = 50,
         includePullRequests: Boolean = false,
-    ): List<GhIssue> {
+    ): List<GhIssue> =
+        listIssuesPage(owner, repo, state, page, perPage, includePullRequests).items
+
+    /**
+     * [listIssues] with has-next kept (M6). PR filtering happens after
+     * paging on GitHub's side, so keep fetching (bounded) until [perPage]
+     * real issues are collected or pages run out — a page full of PRs
+     * must not read as "no issues".
+     */
+    suspend fun listIssuesPage(
+        owner: String,
+        repo: String,
+        state: String = "open",
+        page: Int = 1,
+        perPage: Int = 50,
+        includePullRequests: Boolean = false,
+    ): GitHubPage<GhIssue> {
         require(state in VALID_STATES) { "Issue state must be open, closed or all" }
-        return request(
-            "GET",
-            "${repoPath(owner, repo)}/issues?state=${state.urlQuery()}" +
-                "&per_page=${perPage.coerceIn(1, 100)}&page=${page.coerceAtLeast(1)}",
-        ).asArray()
-            .mapNotNull { parseIssue(it.asObjectOrNull()) }
-            .filter { includePullRequests || !it.isPullRequest }
+        val wanted = perPage.coerceIn(1, 100)
+        val collected = mutableListOf<GhIssue>()
+        var currentPage = page.coerceAtLeast(1)
+        var hasNext = false
+        var fetched = 0
+        while (fetched < MAX_ISSUE_PAGES) {
+            val result = requestWithHeaders(
+                "GET",
+                "${repoPath(owner, repo)}/issues?state=${state.urlQuery()}" +
+                    "&per_page=$wanted&page=$currentPage",
+            )
+            fetched++
+            hasNext = result.hasNextPage
+            val raw = result.body.asArray()
+                .mapNotNull { parseIssue(it.asObjectOrNull()) }
+            collected += raw.filter { includePullRequests || !it.isPullRequest }
+            if (collected.size >= wanted || !hasNext || raw.isEmpty()) break
+            currentPage++
+        }
+        return GitHubPage(
+            items = collected.take(wanted),
+            hasNext = hasNext || collected.size > wanted,
+        )
     }
 
     suspend fun createIssue(
@@ -320,6 +412,14 @@ class GitHubWork(
         labels: List<String> = emptyList(),
     ): GhIssue {
         require(title.isNotBlank()) { "Issue title must not be blank" }
+        require(title.length <= 256) { "Issue title is too long (max 256 chars)" }
+        require((body?.length ?: 0) <= 65_536) { "Issue body is too long" }
+        require(labels.size <= 20 && labels.all { it.length <= 50 }) {
+            "Too many labels (max 20, each max 50 chars)"
+        }
+        requireNoSecretMaterial(title, "the issue title")
+        body?.let { requireNoSecretMaterial(it, "the issue body") }
+        labels.forEach { requireNoSecretMaterial(it, "an issue label") }
         val payload = mutableMapOf<String, Any?>("title" to title)
         if (!body.isNullOrBlank()) payload["body"] = body
         if (labels.isNotEmpty()) payload["labels"] = labels
@@ -352,6 +452,8 @@ class GitHubWork(
     ): GhComment {
         require(issueNumber > 0) { "Issue number must be positive" }
         require(body.isNotBlank()) { "Comment body must not be blank" }
+        require(body.length <= 65_536) { "Comment body is too long" }
+        requireNoSecretMaterial(body, "the comment body")
         return parseComment(
             request(
                 "POST",
@@ -369,16 +471,34 @@ class GitHubWork(
         state: String = "open",
         page: Int = 1,
         perPage: Int = 50,
-    ): List<GhPullRequest> {
+    ): List<GhPullRequest> = listPullRequestsPage(owner, repo, state, page, perPage).items
+
+    /** [listPullRequests] with the Link-header has-next signal kept (M6). */
+    suspend fun listPullRequestsPage(
+        owner: String,
+        repo: String,
+        state: String = "open",
+        page: Int = 1,
+        perPage: Int = 50,
+    ): GitHubPage<GhPullRequest> {
         require(state in VALID_STATES) { "PR state must be open, closed or all" }
-        return request(
+        val result = requestWithHeaders(
             "GET",
             "${repoPath(owner, repo)}/pulls?state=${state.urlQuery()}" +
                 "&per_page=${perPage.coerceIn(1, 100)}&page=${page.coerceAtLeast(1)}",
-        ).asArray().mapNotNull { parsePullRequest(it.asObjectOrNull()) }
+        )
+        return GitHubPage(
+            result.body.asArray().mapNotNull { parsePullRequest(it.asObjectOrNull()) },
+            hasNext = result.hasNextPage,
+        )
     }
 
-    /** Open a DRAFT pull request [head] → [base] (never ready-for-review). */
+    /**
+     * Open a DRAFT pull request [head] → [base] (never ready-for-review).
+     * Same-repo PR workflows run with secrets, so if the diff touches
+     * executable CI config it needs [confirmExecutableConfig] (H2) —
+     * checked via the compare API before the PR exists.
+     */
     suspend fun createDraftPullRequest(
         owner: String,
         repo: String,
@@ -386,9 +506,29 @@ class GitHubWork(
         head: String,
         base: String,
         body: String = "",
+        confirmExecutableConfig: Boolean = false,
     ): GhPullRequest {
         require(title.isNotBlank() && head.isNotBlank() && base.isNotBlank()) {
             "PR title, head and base must not be blank"
+        }
+        require(title.length <= 256) { "PR title is too long (max 256 chars)" }
+        require(body.length <= 65_536) { "PR body is too long" }
+        // Ref validation rejects cross-fork "user:branch" heads (M10).
+        requireValidGitRefName(head, "PR head branch")
+        requireValidGitRefName(base, "PR base branch")
+        requireNoSecretMaterial(title, "the PR title")
+        requireNoSecretMaterial(body, "the PR body")
+        if (!confirmExecutableConfig) {
+            val changed = request(
+                "GET",
+                "${repoPath(owner, repo)}/compare/" +
+                    "${base.urlPath()}...${head.urlPath()}",
+            ).asObject()["files"].asArray().mapNotNull {
+                it.asObjectOrNull()?.str("filename")
+            }
+            changed.firstOrNull { isExecutableConfigPath(it) }?.let { path ->
+                requireExecutableConfigAllowed(path, confirmed = false)
+            }
         }
         return parsePullRequest(
             request(
@@ -415,17 +555,39 @@ class GitHubWork(
         status: String? = null,
         page: Int = 1,
         perPage: Int = 30,
-    ): List<GhActionsRun> {
+    ): List<GhActionsRun> =
+        listActionsRunsPage(owner, repo, branch, status, page, perPage).items
+
+    /** [listActionsRuns] with total_count / has-next kept (M6). */
+    suspend fun listActionsRunsPage(
+        owner: String,
+        repo: String,
+        branch: String? = null,
+        status: String? = null,
+        page: Int = 1,
+        perPage: Int = 30,
+    ): GitHubPage<GhActionsRun> {
+        if (!branch.isNullOrBlank()) requireValidGitRefName(branch)
         val query = StringBuilder(
             "?per_page=${perPage.coerceIn(1, 100)}&page=${page.coerceAtLeast(1)}",
         )
         if (!branch.isNullOrBlank()) query.append("&branch=").append(branch.urlQuery())
         if (!status.isNullOrBlank()) query.append("&status=").append(status.urlQuery())
-        val json = request(
+        val result = requestWithHeaders(
             "GET",
             "${repoPath(owner, repo)}/actions/runs$query",
-        ).asObjectOrNull() ?: return emptyList()
-        return (json["workflow_runs"].asArray()).mapNotNull { parseRun(it.asObjectOrNull()) }
+        )
+        val json = result.body.asObjectOrNull()
+            ?: return GitHubPage(emptyList(), hasNext = false)
+        val runs = (json["workflow_runs"].asArray())
+            .mapNotNull { parseRun(it.asObjectOrNull()) }
+        val total = json.long("total_count")?.toInt()
+        return GitHubPage(
+            items = runs,
+            hasNext = result.hasNextPage ||
+                (total != null && page.coerceAtLeast(1) * perPage.coerceIn(1, 100) < total),
+            totalCount = total,
+        )
     }
 
     // --- releases ---------------------------------------------------------------
@@ -435,22 +597,43 @@ class GitHubWork(
         repo: String,
         page: Int = 1,
         perPage: Int = 30,
-    ): List<GhRelease> =
-        request(
+    ): List<GhRelease> = listReleasesPage(owner, repo, page, perPage).items
+
+    /** [listReleases] with the Link-header has-next signal kept (M6). */
+    suspend fun listReleasesPage(
+        owner: String,
+        repo: String,
+        page: Int = 1,
+        perPage: Int = 30,
+    ): GitHubPage<GhRelease> {
+        val result = requestWithHeaders(
             "GET",
             "${repoPath(owner, repo)}/releases" +
                 "?per_page=${perPage.coerceIn(1, 100)}&page=${page.coerceAtLeast(1)}",
-        ).asArray().mapNotNull { parseRelease(it.asObjectOrNull()) }
+        )
+        return GitHubPage(
+            result.body.asArray().mapNotNull { parseRelease(it.asObjectOrNull()) },
+            hasNext = result.hasNextPage,
+        )
+    }
 
     /**
      * Download URL of the newest published (non-draft) release's first APK
      * asset, or null when no release carries an APK. This is the URL to
      * hand to a downloader/browser for installing the built app.
      */
-    suspend fun latestApkDownloadUrl(owner: String, repo: String): String? =
-        listReleases(owner, repo)
-            .filter { !it.draft }
-            .firstNotNullOfOrNull { it.firstApkDownloadUrl }
+    suspend fun latestApkDownloadUrl(owner: String, repo: String): String? {
+        // Scan a few pages: the newest APK is not always in the first
+        // screen of releases (M6).
+        for (page in 1..3) {
+            val result = listReleasesPage(owner, repo, page = page, perPage = 30)
+            result.items.filter { !it.draft }
+                .firstNotNullOfOrNull { it.firstApkDownloadUrl }
+                ?.let { return it }
+            if (!result.hasNext) break
+        }
+        return null
+    }
 
     // --- parsing ------------------------------------------------------------------
 
@@ -562,42 +745,25 @@ class GitHubWork(
     // --- transport ------------------------------------------------------------------
 
     private fun repoPath(owner: String, repo: String): String {
+        // No echo of the rejected values: they are model-supplied and
+        // could themselves be secret-shaped (M8).
         require(OWNER_OR_REPO.matches(owner) && REPO.matches(repo)) {
-            "Invalid GitHub owner/repo: $owner/$repo"
+            "Invalid GitHub owner/repo"
         }
         return "/repos/$owner/$repo"
     }
 
-    private suspend fun request(method: String, path: String, body: Any? = null): Any? {
+    private suspend fun request(method: String, path: String, body: Any? = null): Any? =
+        requestWithHeaders(method, path, body).body
+
+    private suspend fun requestWithHeaders(
+        method: String,
+        path: String,
+        body: Any? = null,
+    ): GitHubHttpResult {
         val token = tokenProvider()?.takeIf { it.isNotBlank() }
             ?: throw GitHubException(401, "GitHub is not connected (no token stored)")
-        return withContext(Dispatchers.IO) {
-            val builder = Request.Builder()
-                .url(baseUrl + path)
-                .header("Authorization", "Bearer $token")
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .header("User-Agent", Http.USER_AGENT)
-            if (body != null) {
-                builder.method(method, MiniJson.stringify(body).toRequestBody(JSON_MEDIA))
-            } else {
-                builder.method(method, null)
-            }
-            http.newCall(builder.build()).execute().use { response ->
-                val text = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    throw GitHubException(
-                        statusCode = response.code,
-                        message = gitHubErrorDetail(text)
-                            ?: "GitHub request failed (HTTP ${response.code})",
-                        rateLimitResetEpochSec =
-                            response.header("X-RateLimit-Reset")?.toLongOrNull(),
-                        retryAfterSec = response.header("Retry-After")?.toLongOrNull(),
-                    )
-                }
-                if (text.isBlank()) null else MiniJson.parse(text)
-            }
-        }
+        return gitHubApiRequest(http, baseUrl, token, method, path, body)
     }
 
     private fun decodeUtf8OrNull(bytes: ByteArray): String? = try {
@@ -621,8 +787,11 @@ class GitHubWork(
         val segments = normalized.split('/')
         require(
             normalized.isNotEmpty() && '\\' !in normalized &&
-                segments.none { it.isEmpty() || it == "." || it == ".." || it == ".git" },
-        ) { "Unsafe repo file path: $path" }
+                segments.none {
+                    it.isEmpty() || it == "." || it == ".." || it == ".git" ||
+                        it.any { c -> c.code < 0x20 || c.code == 0x7f }
+                },
+        ) { "Unsafe repo file path" }
         return normalized
     }
 
@@ -639,7 +808,8 @@ class GitHubWork(
         URLEncoder.encode(this, "UTF-8").replace("+", "%20")
 
     companion object {
-        private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+        private const val MAX_WRITE_BYTES = 512_000
+        private const val MAX_ISSUE_PAGES = 5
         private val OWNER_OR_REPO = Regex("[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?")
         private val REPO = Regex("\\.?[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?")
         private val REPO_NAME = Regex("[A-Za-z0-9_.-]{1,100}")

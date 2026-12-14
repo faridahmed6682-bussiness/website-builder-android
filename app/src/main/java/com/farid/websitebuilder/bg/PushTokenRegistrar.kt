@@ -3,6 +3,8 @@ package com.farid.websitebuilder.bg
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.google.firebase.FirebaseApp
@@ -66,6 +68,29 @@ object PushTokenRegistrar {
      */
     fun onNewToken(context: Context, token: String) {
         val clean = token.trim().takeIf { it.isNotEmpty() } ?: return
+        // BG-15: token rotation must not leave the old device doc
+        // behind. If the previous token was uploaded for the account
+        // still signed in, delete its doc and clear the marker before
+        // storing the new token (server-side pruning is only a backstop).
+        val previous = storedToken(context)
+        if (previous != null && previous != clean) {
+            val uploadedUid = readString(context, KEY_UPLOADED_UID)
+            val uploadedHash = readString(context, KEY_UPLOADED_HASH)
+            if (uploadedUid != null && uploadedHash == tokenHash(previous)) {
+                val currentUid = runCatching {
+                    FirebaseAuth.getInstance().currentUser?.uid
+                }.getOrNull()
+                if (isFirebaseConfigured(context) && currentUid == uploadedUid) {
+                    runCatching {
+                        devicesRef(uploadedUid).document(uploadedHash).delete()
+                    }
+                }
+                writeStrings(
+                    context,
+                    mapOf(KEY_UPLOADED_UID to null, KEY_UPLOADED_HASH to null)
+                )
+            }
+        }
         storeToken(context, clean)
         uploadIfSignedIn(context, clean)
     }
@@ -86,11 +111,13 @@ object PushTokenRegistrar {
         runCatching {
             FirebaseMessaging.getInstance().token
                 .addOnSuccessListener { token ->
+                    tokenFetchAttempts = 0
                     if (!token.isNullOrBlank()) onNewToken(appContext, token)
                 }
-                // Failure (no Play services, offline first run, ...) is
-                // non-fatal: onNewToken / the next app start retries.
-                .addOnFailureListener { /* deliberately silent */ }
+                // BG-15: failure (no Play services, offline first run)
+                // retries with backoff in-process instead of waiting
+                // for the next app start / auth change / token refresh.
+                .addOnFailureListener { scheduleTokenRetry(appContext) }
         }
     }
 
@@ -102,15 +129,50 @@ object PushTokenRegistrar {
      */
     fun unregisterCurrentDevice(context: Context, uid: String?) {
         val cleanUid = uid?.trim()?.takeIf { it.isNotEmpty() } ?: return
-        if (!isFirebaseConfigured(context)) return
-        val token = storedToken(context) ?: return
-        runCatching {
-            devicesRef(cleanUid).document(tokenHash(token)).delete()
+        // BG-02: fall back to the uploaded hash when the token itself
+        // is gone (prefs reset), and always clear the marker — an
+        // early return here left the previous account's doc live.
+        val hash = storedToken(context)?.let { tokenHash(it) }
+            ?: readString(context, KEY_UPLOADED_HASH)
+        if (hash != null && isFirebaseConfigured(context)) {
+            runCatching {
+                devicesRef(cleanUid).document(hash).delete()
+            }
         }
-        prefs(context)?.edit()
-            ?.remove(KEY_UPLOADED_UID)
-            ?.remove(KEY_UPLOADED_HASH)
-            ?.apply()
+        writeStrings(
+            context,
+            mapOf(KEY_UPLOADED_UID to null, KEY_UPLOADED_HASH to null)
+        )
+    }
+
+    /**
+     * BG-02 sign-out hook: capture the current uid and unregister this
+     * device BEFORE FirebaseAuth.signOut() runs (afterwards Firestore
+     * rules no longer let this device delete the old account's doc,
+     * and that account's pushes would keep arriving here). One-line
+     * wiring for AuthManager.signOut():
+     * `PushTokenRegistrar.unregisterForSignOut(appContext)` as the
+     * first statement, before `FirebaseAuth.getInstance().signOut()`.
+     */
+    fun unregisterForSignOut(context: Context) {
+        val uid = runCatching {
+            if (isFirebaseConfigured(context)) {
+                FirebaseAuth.getInstance().currentUser?.uid
+            } else {
+                null
+            }
+        }.getOrNull()
+        if (uid != null) {
+            unregisterCurrentDevice(context, uid)
+        } else {
+            // Already signed out / unconfigured: the doc (if any) can no
+            // longer be deleted from here; at least forget the marker
+            // so the next sign-in re-uploads under its own uid.
+            writeStrings(
+                context,
+                mapOf(KEY_UPLOADED_UID to null, KEY_UPLOADED_HASH to null)
+            )
+        }
     }
 
     /** True when a token is stored on-device (value itself never exposed). */
@@ -124,10 +186,12 @@ object PushTokenRegistrar {
     /**
      * One process-wide auth listener: a token minted while signed out is
      * uploaded the moment sign-in completes, without waiting for the next
-     * app start or token refresh. Sign-out needs no action here — the
-     * device doc stays (tokens are per-install, not per-account) and the
-     * sender prunes tokens FCM reports as unregistered; a different
-     * account signing in re-uploads under its own uid.
+     * app start or token refresh. Sign-out CANNOT be handled here
+     * (BG-02): by the time the listener sees a null user, Firestore
+     * rules no longer allow deleting the old account's device doc, and
+     * FCM still considers the per-install token registered, so the old
+     * account's pushes would keep arriving. AuthManager.signOut() must
+     * call [unregisterForSignOut] before FirebaseAuth.signOut().
      */
     private fun ensureAuthListener(appContext: Context) {
         if (authListenerInstalled) return
@@ -153,9 +217,8 @@ object PushTokenRegistrar {
             ?.takeIf { it.isNotEmpty() }
             ?: return // Signed out: token stays local until next sign-in.
         val hash = tokenHash(token)
-        val store = prefs(context)
-        if (store?.getString(KEY_UPLOADED_UID, null) == uid &&
-            store.getString(KEY_UPLOADED_HASH, null) == hash
+        if (readString(context, KEY_UPLOADED_UID) == uid &&
+            readString(context, KEY_UPLOADED_HASH) == hash
         ) {
             return // Already uploaded for this account + token.
         }
@@ -172,10 +235,10 @@ object PushTokenRegistrar {
             devicesRef(uid).document(hash)
                 .set(fields, SetOptions.merge())
                 .addOnSuccessListener {
-                    prefs(appContext)?.edit()
-                        ?.putString(KEY_UPLOADED_UID, uid)
-                        ?.putString(KEY_UPLOADED_HASH, hash)
-                        ?.apply()
+                    writeStrings(
+                        appContext,
+                        mapOf(KEY_UPLOADED_UID to uid, KEY_UPLOADED_HASH to hash)
+                    )
                 }
                 // Offline / rules failure: marker stays unset, so the
                 // next registerCurrentToken() retries. Never logged with
@@ -190,11 +253,81 @@ object PushTokenRegistrar {
             .collection("devices")
 
     private fun storeToken(context: Context, token: String) {
-        prefs(context)?.edit()?.putString(KEY_TOKEN, token)?.apply()
+        writeStrings(context, mapOf(KEY_TOKEN to token))
     }
 
     private fun storedToken(context: Context): String? =
-        prefs(context)?.getString(KEY_TOKEN, null)?.takeIf { it.isNotBlank() }
+        readString(context, KEY_TOKEN)?.takeIf { it.isNotBlank() }
+
+    // ------------------------------------------------ BG-06 guarded prefs
+    // EncryptedSharedPreferences creation was guarded, but reads/writes
+    // on it were not: a corrupted prefs file or invalidated keystore
+    // key (lock-screen change, OEM keystore bugs) made getString /
+    // putString throw out of onNewToken and the auth listener — a
+    // crash loop, since the corrupt file was never deleted. Every
+    // access now goes through these helpers: on failure, drop the
+    // cached instance, delete the prefs file, recreate once, retry.
+    // Token loss is acceptable (FCM re-delivers); a crash loop is not.
+
+    private fun readString(context: Context, key: String): String? {
+        repeat(2) { attempt ->
+            try {
+                return prefs(context)?.getString(key, null)
+            } catch (_: RuntimeException) {
+                if (attempt == 0) resetPrefs(context) else return null
+            }
+        }
+        return null
+    }
+
+    /** Values of null remove the key. */
+    private fun writeStrings(context: Context, values: Map<String, String?>) {
+        repeat(2) { attempt ->
+            try {
+                val editor = prefs(context)?.edit() ?: return
+                for ((key, value) in values) {
+                    if (value == null) editor.remove(key) else editor.putString(key, value)
+                }
+                editor.apply()
+                return
+            } catch (_: RuntimeException) {
+                if (attempt == 0) resetPrefs(context) else return
+            }
+        }
+    }
+
+    private fun resetPrefs(context: Context) {
+        synchronized(this) {
+            cachedPrefs = null
+            runCatching {
+                context.applicationContext.deleteSharedPreferences(PREFS_FILE)
+            }
+        }
+    }
+
+    // ------------------------------------------------ BG-15 token retry
+
+    @Volatile
+    private var tokenFetchAttempts = 0
+
+    @Volatile
+    private var tokenRetryScheduled = false
+
+    private fun scheduleTokenRetry(appContext: Context) {
+        if (tokenRetryScheduled) return
+        val attempt = tokenFetchAttempts++
+        val delayMs = when (attempt) {
+            0 -> 30_000L
+            1 -> 120_000L
+            2 -> 600_000L
+            else -> return // next app start / auth change retries
+        }
+        tokenRetryScheduled = true
+        Handler(Looper.getMainLooper()).postDelayed({
+            tokenRetryScheduled = false
+            registerCurrentToken(appContext)
+        }, delayMs)
+    }
 
     /**
      * Encrypted store, or null if the keystore is unavailable on this

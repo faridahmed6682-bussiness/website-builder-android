@@ -1,12 +1,16 @@
 package com.farid.websitebuilder.ui
 
+import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
+import android.text.InputFilter
 import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
@@ -25,8 +29,6 @@ import com.farid.websitebuilder.chat.SessionStore
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.core.Prefs
 import com.farid.websitebuilder.core.Session
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
@@ -169,7 +171,9 @@ class SpaceStore(context: Context) {
 
     private val prefs = context.applicationContext
         .getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
-    private val lock = Any()
+    // Shared across instances: create() makes a new store per call,
+    // a per-instance lock let concurrent instances lose spaces.
+    private val lock: Any get() = SHARED_LOCK
 
     /** All spaces, most recently updated first. */
     fun listSpaces(): List<SideMenuSpace> = synchronized(lock) {
@@ -200,8 +204,11 @@ class SpaceStore(context: Context) {
                 createdAtMs = now,
                 updatedAtMs = now,
             )
-            writeSpaces(existing + space)
-            prefs.edit().putString(KEY_SELECTED_SPACE, space.id).apply()
+            // One editor + commit: create+select land together.
+            prefs.edit()
+                .putString(KEY_SPACES, encodeSpaces(existing + space))
+                .putString(KEY_SELECTED_SPACE, space.id)
+                .commit()
             space
         }
 
@@ -227,7 +234,12 @@ class SpaceStore(context: Context) {
                 ?: current.description,
             updatedAtMs = System.currentTimeMillis(),
         )
-        writeSpaces(existing.map { if (it.id == spaceId) updated else it })
+        prefs.edit()
+            .putString(
+                KEY_SPACES,
+                encodeSpaces(existing.map { if (it.id == spaceId) updated else it }),
+            )
+            .commit()
         updated
     }
 
@@ -235,10 +247,14 @@ class SpaceStore(context: Context) {
     fun deleteSpace(spaceId: String): Boolean = synchronized(lock) {
         val existing = decodeSpaces(prefs.getString(KEY_SPACES, null))
         if (existing.none { it.id == spaceId }) return false
-        writeSpaces(existing.filterNot { it.id == spaceId })
-        if (selectedSpaceId() == spaceId) {
-            prefs.edit().remove(KEY_SELECTED_SPACE).apply()
+        val editor = prefs.edit().putString(
+            KEY_SPACES,
+            encodeSpaces(existing.filterNot { it.id == spaceId }),
+        )
+        if (prefs.getString(KEY_SELECTED_SPACE, null) == spaceId) {
+            editor.remove(KEY_SELECTED_SPACE)
         }
+        editor.commit()
         true
     }
 
@@ -256,7 +272,7 @@ class SpaceStore(context: Context) {
         selectedSpaceId()?.let { getSpace(it) }
 
     /** Persist the selection; null clears it ("সব চ্যাট"). */
-    fun selectSpace(spaceId: String?) {
+    fun selectSpace(spaceId: String?) = synchronized(lock) {
         val editor = prefs.edit()
         if (spaceId.isNullOrBlank()) {
             editor.remove(KEY_SELECTED_SPACE)
@@ -266,11 +282,8 @@ class SpaceStore(context: Context) {
         editor.apply()
     }
 
-    private fun writeSpaces(spaces: List<SideMenuSpace>) {
-        prefs.edit().putString(KEY_SPACES, encodeSpaces(spaces)).apply()
-    }
-
     companion object {
+        private val SHARED_LOCK = Any()
         private const val PREFS_FILE = "side_menu"
         private const val KEY_SPACES = "spaces_json"
         private const val KEY_SELECTED_SPACE = "selected_space_id"
@@ -294,20 +307,26 @@ internal fun encodeSpaces(spaces: List<SideMenuSpace>): String =
     )
 
 internal fun decodeSpaces(json: String?): List<SideMenuSpace> {
+    // Cap everything: tampered/restored prefs must not OOM or flood
+    // the drawer with unbounded rows parsed on the main thread.
+    if (json != null && json.length > 512_000) return emptyList()
     val array = Json.parseOrNull(json)?.asArray() ?: return emptyList()
-    return array.items.mapNotNull { item ->
-        val id = item.optString("id").takeIf { it.isNotBlank() }
-            ?: return@mapNotNull null
-        val name = item.optString("name").takeIf { it.isNotBlank() }
-            ?: return@mapNotNull null
+    return array.items.take(200).mapNotNull { item ->
+        val id = item.optString("id").trim().take(128)
+            .takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val name = item.optString("name").trim()
+            .take(SpaceStore.MAX_NAME_CHARS)
+            .takeIf { it.isNotBlank() } ?: return@mapNotNull null
         SideMenuSpace(
             id = id,
             name = name,
-            description = item.optString("description"),
+            description = item.optString("description").trim()
+                .take(SpaceStore.MAX_DESCRIPTION_CHARS),
             createdAtMs = item.optLong("createdAtMs"),
             updatedAtMs = item.optLong("updatedAtMs"),
         )
     }.distinctBy { it.id }
+        .distinctBy { it.name.lowercase(Locale.ROOT) }
 }
 
 /** Entry points for the host activity. */
@@ -390,6 +409,11 @@ class SideMenuView(
     private var currentSessionIdOverride: String? = null
     private var whatsAppStatusOverride: WhatsAppStatus? = null
     private var whatsAppDetail: String = ""
+    private var cachedSelectedSpaceId: String? = null
+    private var refreshGeneration = 0
+    private var chatRowLimit = MAX_CHAT_ROWS
+    private val searchHandler = Handler(Looper.getMainLooper())
+    private var pendingSearchRender: Runnable? = null
 
     // Palette from res/values/colors.xml (+ values-night twin), resolved
     // once per view creation so light/dark both work. Never hard-code
@@ -526,7 +550,13 @@ class SideMenuView(
                         .orEmpty()
                     clearSearchButton.visibility =
                         if (query.isEmpty()) GONE else VISIBLE
-                    renderSections()
+                    chatRowLimit = MAX_CHAT_ROWS
+                    // Debounce: rebuilding every row per keystroke
+                    // lagged typing with a few hundred chats.
+                    pendingSearchRender?.let { searchHandler.removeCallbacks(it) }
+                    val render = Runnable { renderSections() }
+                    pendingSearchRender = render
+                    searchHandler.postDelayed(render, 150L)
                 }
             })
         }
@@ -664,16 +694,34 @@ class SideMenuView(
 
     // ------------------------------------------------------------ public
 
-    /** Re-read spaces + sessions + WhatsApp state and re-render. */
+    /** Re-read spaces + sessions + WhatsApp state and re-render.
+     *  Disk reads run on IO; only the render lands on the main thread. */
     fun refresh() {
-        spaces = runCatching { spaceStore.listSpaces() }
-            .getOrDefault(emptyList())
-        val loaded = runCatching {
-            (sessionsProvider?.invoke() ?: sessionStore.listSessions())
-                .sortedByDescending { it.updatedAtMs }
-        }
-        sessionsLoadFailed = loaded.isFailure
-        sessions = loaded.getOrDefault(emptyList())
+        val generation = ++refreshGeneration
+        chatRowLimit = MAX_CHAT_ROWS
+        Thread {
+            val loadedSpaces = runCatching { spaceStore.listSpaces() }
+                .getOrDefault(emptyList())
+            val loaded = runCatching {
+                (sessionsProvider?.invoke() ?: sessionStore.listSessions())
+                    .sortedByDescending { it.updatedAtMs }
+            }
+            val selected = runCatching { spaceStore.selectedSpaceId() }
+                .getOrNull()
+            post {
+                if (generation != refreshGeneration) return@post
+                spaces = loadedSpaces
+                sessionsLoadFailed = loaded.isFailure
+                sessions = loaded.getOrDefault(emptyList())
+                cachedSelectedSpaceId = selected
+                renderSections()
+            }
+        }.start()
+    }
+
+    private fun selectSpaceCached(spaceId: String?) {
+        spaceStore.selectSpace(spaceId)
+        cachedSelectedSpaceId = spaceId
         renderSections()
     }
 
@@ -692,9 +740,10 @@ class SideMenuView(
 
     /** Currently selected space, or null for "all chats". */
     fun selectedSpace(): SideMenuSpace? =
-        spaces.firstOrNull { it.id == spaceStore.selectedSpaceId() }
+        spaces.firstOrNull { it.id == cachedSelectedSpaceId }
 
     fun clearSearch() {
+        pendingSearchRender?.let { searchHandler.removeCallbacks(it) }
         if (searchInput.text.isNotEmpty()) searchInput.text.clear()
         query = ""
         clearSearchButton.visibility = GONE
@@ -710,15 +759,15 @@ class SideMenuView(
 
     private fun renderSections() {
         scrollContent.removeAllViews()
-        val selectedSpaceId = spaceStore.selectedSpaceId()
+        val selectedSpaceId = cachedSelectedSpaceId
         val searching = query.isNotEmpty()
         // The pinned connectors row joins search like every other
         // entry: hidden for unrelated queries, shown for its own
         // keywords instead of always sitting above the results.
         connectorsRow?.visibility = if (
-            !searching || listOf(
-                "কানেক্টর", "connector", "github", "gmail", "drive",
-            ).any { it.contains(query) || query.contains(it) }
+            !searching || keywordMatches(
+                listOf("কানেক্টর", "connector", "github", "gmail", "drive"),
+            )
         ) {
             VISIBLE
         } else {
@@ -777,7 +826,11 @@ class SideMenuView(
                 trailing = if (spaces.isEmpty()) {
                     null
                 } else {
-                    bnNumber(spaces.size) + "টি"
+                    // While searching show the visible count.
+                    bnNumber(
+                        if (query.isEmpty()) spaces.size
+                        else visibleSpaces.size,
+                    ) + "টি"
                 },
             ),
             sectionParams(topDp = 8),
@@ -791,7 +844,7 @@ class SideMenuView(
                 sectionParams(topDp = 2),
             )
         }
-        for (space in visibleSpaces) {
+        for (space in visibleSpaces.take(MAX_SPACE_ROWS)) {
             val chatCount = sessions.count { it.projectId == space.id }
             val subtitle = when {
                 space.description.isNotBlank() -> space.description
@@ -811,11 +864,9 @@ class SideMenuView(
                 // ("সব চ্যাট"); the only way back used to be the small
                 // trailing label in the chats header.
                 if (space.id == selectedSpaceId) {
-                    spaceStore.selectSpace(null)
-                    renderSections()
+                    selectSpaceCached(null)
                 } else {
-                    spaceStore.selectSpace(space.id)
-                    renderSections()
+                    selectSpaceCached(space.id)
                     callbacks.onOpenSpace?.invoke(space)
                 }
             }
@@ -824,6 +875,15 @@ class SideMenuView(
                 true
             }
             scrollContent.addView(row, rowParams())
+        }
+        if (visibleSpaces.size > MAX_SPACE_ROWS) {
+            scrollContent.addView(
+                hintLabel(
+                    "আরো " + bnNumber(visibleSpaces.size - MAX_SPACE_ROWS) +
+                        "টি স্পেস আছে — খুঁজে বের করুন।",
+                ),
+                sectionParams(topDp = 2),
+            )
         }
         if (query.isEmpty()) {
             scrollContent.addView(
@@ -846,8 +906,7 @@ class SideMenuView(
 
     private fun renderChannels() {
         if (query.isNotEmpty() &&
-            listOf("whatsapp", "চ্যানেল", "হোয়াটসঅ্যাপ")
-                .none { it.contains(query) || query.contains(it) }
+            !keywordMatches(listOf("whatsapp", "চ্যানেল", "হোয়াটসঅ্যাপ"))
         ) {
             return
         }
@@ -913,10 +972,7 @@ class SideMenuView(
                 onTrailingClick = if (selectedSpace == null) {
                     null
                 } else {
-                    {
-                        spaceStore.selectSpace(null)
-                        renderSections()
-                    }
+                    { selectSpaceCached(null) }
                 },
             ),
             sectionParams(topDp = 16),
@@ -942,7 +998,7 @@ class SideMenuView(
         val currentId = currentSessionIdOverride
             ?: runCatching { currentSessionIdProvider?.invoke() }.getOrNull()
             ?: runCatching { Prefs.get(context).activeSessionId }.getOrNull()
-        for (session in visibleSessions) {
+        for (session in visibleSessions.take(chatRowLimit)) {
             val isCurrent = session.id == currentId
             val subtitle = when {
                 session.isRunning -> "● কাজ চলছে…"
@@ -978,6 +1034,25 @@ class SideMenuView(
                 }
             }
             scrollContent.addView(row, rowParams())
+        }
+        if (visibleSessions.size > chatRowLimit) {
+            val remaining = visibleSessions.size - chatRowLimit
+            scrollContent.addView(
+                actionRow(
+                    glyph = "…",
+                    glyphBackground = rounded(COLOR_SURFACE_CONTAINER, 10),
+                    glyphColor = COLOR_PRIMARY,
+                    title = "আরো দেখুন",
+                    subtitle = "আরো " + bnNumber(remaining) + "টি চ্যাট আছে",
+                    trailing = null,
+                    selected = false,
+                    titleColor = COLOR_PRIMARY,
+                ) {
+                    chatRowLimit += MAX_CHAT_ROWS
+                    renderSections()
+                },
+                rowParams(),
+            )
         }
         if (query.isEmpty()) {
             scrollContent.addView(
@@ -1030,7 +1105,7 @@ class SideMenuView(
             .setTitle("WhatsApp চ্যানেল")
             .setMessage(message)
             .setPositiveButton("ঠিক আছে", null)
-            .show()
+            .safeShow()
     }
 
     private fun showSpaceOptions(space: SideMenuSpace) {
@@ -1040,15 +1115,14 @@ class SideMenuView(
             .setItems(options) { _, which ->
                 when (which) {
                     0 -> {
-                        spaceStore.selectSpace(space.id)
-                        renderSections()
+                        selectSpaceCached(space.id)
                         callbacks.onOpenSpace?.invoke(space)
                     }
                     1 -> showSpaceDialog(existing = space)
                     2 -> confirmDeleteSpace(space)
                 }
             }
-            .show()
+            .safeShow()
     }
 
     private fun confirmDeleteSpace(space: SideMenuSpace) {
@@ -1068,7 +1142,7 @@ class SideMenuView(
                     toast("স্পেস মোছা যায়নি।")
                 }
             }
-            .show()
+            .safeShow()
     }
 
     private fun confirmDeleteChat(session: Session) {
@@ -1088,7 +1162,7 @@ class SideMenuView(
                     toast("চ্যাট মোছা যায়নি।")
                 }
             }
-            .show()
+            .safeShow()
     }
 
     /** Create (existing == null) or rename a space, Bengali dialog. */
@@ -1098,6 +1172,9 @@ class SideMenuView(
             setPaddingRelative(dp(20), dp(8), dp(20), dp(4))
         }
         val nameInput = EditText(context).apply {
+            filters = arrayOf(
+                InputFilter.LengthFilter(SpaceStore.MAX_NAME_CHARS),
+            )
             hint = "স্পেসের নাম (যেমন: আমার দোকান)"
             setText(existing?.name.orEmpty())
             setSelection(text.length)
@@ -1106,6 +1183,9 @@ class SideMenuView(
                 InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
         }
         val descriptionInput = EditText(context).apply {
+            filters = arrayOf(
+                InputFilter.LengthFilter(SpaceStore.MAX_DESCRIPTION_CHARS),
+            )
             hint = "ছোট বিবরণ (ঐচ্ছিক)"
             setText(existing?.description.orEmpty())
             setSingleLine(true)
@@ -1194,8 +1274,35 @@ class SideMenuView(
                     }
                 }
         }
-        dialog.show()
+        if (canShowDialog()) {
+            try {
+                dialog.show()
+            } catch (_: android.view.WindowManager.BadTokenException) {
+                // Finishing under us.
+            }
+        }
     }
+
+    private fun canShowDialog(): Boolean {
+        val activity = context as? Activity ?: return true
+        return !activity.isFinishing && !activity.isDestroyed
+    }
+
+    private fun AlertDialog.Builder.safeShow() {
+        if (!canShowDialog()) return
+        try {
+            show()
+        } catch (_: android.view.WindowManager.BadTokenException) {
+            // Finishing under us.
+        }
+    }
+
+    /** Prefix keyword match, min 2 chars: "g"/"ক" must not always
+     *  surface Connectors/WhatsApp. */
+    private fun keywordMatches(keywords: List<String>): Boolean =
+        query.length >= 2 && keywords.any {
+            it.startsWith(query) || query.startsWith(it)
+        }
 
     // ------------------------------------------------------------ builders
 
@@ -1384,14 +1491,8 @@ class SideMenuView(
 
     // ------------------------------------------------------------ helpers
 
-    private fun spaceInitial(name: String): String {
-        val trimmed = name.trim()
-        if (trimmed.isEmpty()) return "স্পে"
-        // First grapheme-ish unit: first code point, so a Bengali
-        // conjunct is not split mid-character more than necessary.
-        val end = trimmed.offsetByCodePoints(0, 1)
-        return trimmed.substring(0, end).uppercase(Locale.ROOT)
-    }
+    private fun spaceInitial(name: String): String =
+        if (name.isBlank()) "স্পে" else AvatarStore.initialFor(name)
 
     private fun spaceColor(spaceId: String): Int {
         val palette = intArrayOf(
@@ -1407,19 +1508,19 @@ class SideMenuView(
 
     private fun relativeTime(epochMs: Long): String {
         if (epochMs <= 0L) return ""
-        val diffMs = System.currentTimeMillis() - epochMs
-        return when {
-            diffMs < 60_000L -> "এখনই"
-            diffMs < 3_600_000L ->
-                bnNumber((diffMs / 60_000L).toInt()) + " মি. আগে"
-            diffMs < 86_400_000L ->
-                bnNumber((diffMs / 3_600_000L).toInt()) + " ঘ. আগে"
-            diffMs < 172_800_000L -> "গতকাল"
-            diffMs < 604_800_000L ->
-                bnNumber((diffMs / 86_400_000L).toInt()) + " দিন আগে"
-            else -> SimpleDateFormat("d/M/yy", Locale("bn", "BD"))
-                .format(Date(epochMs))
+        val now = System.currentTimeMillis()
+        // Calendar-day logic + Bengali date shared with WorkingPanel:
+        // 24-48h ago is not always "গতকাল", future reads "এখনই".
+        return if (now - epochMs < 60_000L) {
+            "এখনই"
+        } else {
+            WorkingPanelData.relativeBn(epochMs, now)
         }
+    }
+
+    private companion object {
+        const val MAX_CHAT_ROWS = 100
+        const val MAX_SPACE_ROWS = 100
     }
 
     private fun bnNumber(value: Int): String {

@@ -8,7 +8,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.IOException
-import java.security.KeyStore
 
 /**
  * S10 — Encrypted connector token storage.
@@ -34,6 +33,8 @@ data class ConnectorStatus(
     val expiresAtEpochMs: Long = 0L,
     /** A refresh token is stored (never its value): expiry is recoverable. */
     val hasRefreshToken: Boolean = false,
+    /** Scopes the provider actually granted (pass-2 M2); empty = unknown. */
+    val grantedScopes: List<String> = emptyList(),
 ) {
     val expired: Boolean
         get() = connected && expiresAtEpochMs in 1 until System.currentTimeMillis()
@@ -42,13 +43,17 @@ data class ConnectorStatus(
     val expiredButRefreshable: Boolean get() = expired && hasRefreshToken
 }
 
-/** Pending OAuth handshake. [redirectUri] pins the exact value sent to the
- *  provider, so the code exchange repeats it byte-for-byte even if the
- *  configured client id changes while the browser is open. */
+/**
+ * Pending OAuth handshake. [redirectUri] and [clientId] pin the exact
+ * values sent to the provider, so the code exchange repeats them
+ * byte-for-byte even if the configured client id changes while the
+ * browser is open (pass-2 M3).
+ */
 data class OAuthHandshake(
     val state: String,
     val codeVerifier: String,
     val redirectUri: String?,
+    val clientId: String? = null,
 )
 
 class ConnectorStore(context: Context) {
@@ -83,6 +88,7 @@ class ConnectorStore(context: Context) {
         verified: Boolean = false,
         expiresAtEpochMs: Long = 0L,
         refreshToken: String? = null,
+        grantedScopes: List<String> = emptyList(),
     ) {
         require(token.isNotBlank()) { "Token must not be blank" }
         val editor = prefs.edit()
@@ -91,6 +97,7 @@ class ConnectorStore(context: Context) {
             .putLong(key(connectorId, SUFFIX_CONNECTED_AT), System.currentTimeMillis())
             .putBoolean(key(connectorId, SUFFIX_VERIFIED), verified)
             .putLong(key(connectorId, SUFFIX_EXPIRES_AT), expiresAtEpochMs)
+            .putString(key(connectorId, SUFFIX_GRANTED_SCOPES), grantedScopes.joinToString(" "))
             .apply {
                 if (!refreshToken.isNullOrBlank()) {
                     putString(key(connectorId, SUFFIX_REFRESH), refreshToken)
@@ -99,10 +106,7 @@ class ConnectorStore(context: Context) {
                 }
                 // A saved credential supersedes any pending OAuth handshake;
                 // a stale verifier must not let a later redirect overwrite it.
-                remove(key(connectorId, SUFFIX_OAUTH_STATE))
-                remove(key(connectorId, SUFFIX_OAUTH_VERIFIER))
-                remove(key(connectorId, SUFFIX_OAUTH_AT))
-                remove(key(connectorId, SUFFIX_OAUTH_REDIRECT))
+                for (suffix in OAUTH_SUFFIXES) remove(key(connectorId, suffix))
             }
         // commit(), not apply(): the process may be killed right after an
         // OAuth redirect returns, and an async write could lose the token.
@@ -110,16 +114,21 @@ class ConnectorStore(context: Context) {
         refresh()
     }
 
-    /** Mark an already-saved token verified (e.g. after a successful call). */
-    fun markVerified(connectorId: String, accountLabel: String? = null) {
-        if (tokenFor(connectorId) == null) return
-        prefs.edit()
+    /**
+     * Mark an already-saved token verified (e.g. after a successful call).
+     * Returns false when there is nothing to mark or the write failed —
+     * the caller must not claim verification it could not persist (L4).
+     */
+    fun markVerified(connectorId: String, accountLabel: String? = null): Boolean {
+        if (tokenFor(connectorId) == null) return false
+        val editor = prefs.edit()
             .putBoolean(key(connectorId, SUFFIX_VERIFIED), true)
-            .apply {
-                if (accountLabel != null) putString(key(connectorId, SUFFIX_LABEL), accountLabel)
-            }
-            .apply()
-        refresh()
+        if (accountLabel != null) {
+            editor.putString(key(connectorId, SUFFIX_LABEL), accountLabel)
+        }
+        val ok = editor.commit()
+        if (ok) refresh()
+        return ok
     }
 
     /**
@@ -131,13 +140,15 @@ class ConnectorStore(context: Context) {
      * fatal here — the first refresh would destroy the credential that
      * made it possible). This keeps the stored refresh token, account
      * label, verified flag and connected-at unless the provider rotated
-     * the refresh token ([rotatedRefreshToken] non-blank).
+     * the refresh token ([rotatedRefreshToken] non-blank). A successful
+     * refresh is itself proof the grant works, so verified is set.
      */
     fun updateOAuthAccessToken(
         connectorId: String,
         accessToken: String,
         expiresAtEpochMs: Long,
         rotatedRefreshToken: String? = null,
+        grantedScopes: List<String>? = null,
     ) {
         require(accessToken.isNotBlank()) { "Access token must not be blank" }
         check(tokenFor(connectorId) != null || refreshTokenFor(connectorId) != null) {
@@ -150,18 +161,30 @@ class ConnectorStore(context: Context) {
         if (!rotatedRefreshToken.isNullOrBlank()) {
             editor.putString(key(connectorId, SUFFIX_REFRESH), rotatedRefreshToken)
         }
+        if (!grantedScopes.isNullOrEmpty()) {
+            editor.putString(
+                key(connectorId, SUFFIX_GRANTED_SCOPES),
+                grantedScopes.joinToString(" "),
+            )
+        }
         check(editor.commit()) { "Could not save refreshed token to encrypted storage" }
         refresh()
     }
 
-    /** Disconnect: erase token, refresh token and all metadata. */
-    fun disconnect(connectorId: String) {
+    /**
+     * Disconnect: erase token, refresh token and all metadata.
+     * Returns the commit result so the UI never toasts success for an
+     * erase that never hit disk (pass-2 L4). Provider-side revocation
+     * is the caller's job BEFORE this (see GoogleOAuth.revoke).
+     */
+    fun disconnect(connectorId: String): Boolean {
         // commit(): a disconnect must not be undone by process death
         // before an async apply() flush reaches disk.
-        prefs.edit().apply {
-            for (suffix in ALL_SUFFIXES) remove(key(connectorId, suffix))
-        }.commit()
+        val editor = prefs.edit()
+        for (suffix in ALL_SUFFIXES) editor.remove(key(connectorId, suffix))
+        val ok = editor.commit()
         refresh()
+        return ok
     }
 
     /**
@@ -178,43 +201,50 @@ class ConnectorStore(context: Context) {
     // --- Transient OAuth handshake state (state nonce + PKCE verifier) ---
     // Stored encrypted alongside tokens; cleared as soon as it is consumed.
 
+    /**
+     * Persist the pending handshake. Returns the commit result: if it
+     * did not hit disk, launching the browser would strand the sign-in,
+     * so the caller must refuse to launch (pass-2 L4).
+     */
     fun saveOAuthHandshake(
         connectorId: String,
         state: String,
         codeVerifier: String,
         redirectUri: String? = null,
-    ) {
+        clientId: String? = null,
+    ): Boolean {
         // commit(): the user now leaves for the browser and Android may kill
         // this process; the verifier must already be on disk when the
         // redirect comes back, or the sign-in can never complete.
-        prefs.edit()
+        val editor = prefs.edit()
             .putString(key(connectorId, SUFFIX_OAUTH_STATE), state)
             .putString(key(connectorId, SUFFIX_OAUTH_VERIFIER), codeVerifier)
             .putLong(key(connectorId, SUFFIX_OAUTH_AT), System.currentTimeMillis())
-            .apply {
-                if (redirectUri.isNullOrBlank()) {
-                    remove(key(connectorId, SUFFIX_OAUTH_REDIRECT))
-                } else {
-                    putString(key(connectorId, SUFFIX_OAUTH_REDIRECT), redirectUri)
-                }
-            }
-            .commit()
+        if (redirectUri.isNullOrBlank()) {
+            editor.remove(key(connectorId, SUFFIX_OAUTH_REDIRECT))
+        } else {
+            editor.putString(key(connectorId, SUFFIX_OAUTH_REDIRECT), redirectUri)
+        }
+        if (clientId.isNullOrBlank()) {
+            editor.remove(key(connectorId, SUFFIX_OAUTH_CLIENT_ID))
+        } else {
+            editor.putString(key(connectorId, SUFFIX_OAUTH_CLIENT_ID), clientId)
+        }
+        return editor.commit()
     }
 
-    /** Returns the pending handshake and clears it, or null if none pending. */
-    fun consumeOAuthHandshake(connectorId: String): OAuthHandshake? {
+    /**
+     * The pending handshake WITHOUT consuming it, or null when none is
+     * pending/fresh. The callback peeks first and only consumes after
+     * the state matches, so a bogus redirect fired by another app
+     * cannot kill a legitimate in-progress sign-in (pass-2 L1).
+     */
+    fun peekOAuthHandshake(connectorId: String): OAuthHandshake? {
         val state = prefs.getString(key(connectorId, SUFFIX_OAUTH_STATE), null)
         val verifier = prefs.getString(key(connectorId, SUFFIX_OAUTH_VERIFIER), null)
         val redirectUri = prefs.getString(key(connectorId, SUFFIX_OAUTH_REDIRECT), null)
+        val clientId = prefs.getString(key(connectorId, SUFFIX_OAUTH_CLIENT_ID), null)
         val startedAt = prefs.getLong(key(connectorId, SUFFIX_OAUTH_AT), 0L)
-        // Single-use: clear (durably) whatever the outcome, so a captured
-        // redirect can never be replayed after a crash or a failed check.
-        prefs.edit()
-            .remove(key(connectorId, SUFFIX_OAUTH_STATE))
-            .remove(key(connectorId, SUFFIX_OAUTH_VERIFIER))
-            .remove(key(connectorId, SUFFIX_OAUTH_AT))
-            .remove(key(connectorId, SUFFIX_OAUTH_REDIRECT))
-            .commit()
         // An abandoned handshake must not stay valid forever: without an
         // expiry, anyone who later obtains a code for this client could
         // inject it with the still-pending state (account-linking CSRF).
@@ -223,8 +253,28 @@ class ConnectorStore(context: Context) {
         return if (!fresh || state.isNullOrBlank() || verifier.isNullOrBlank()) {
             null
         } else {
-            OAuthHandshake(state, verifier, redirectUri?.takeIf { it.isNotBlank() })
+            OAuthHandshake(
+                state = state,
+                codeVerifier = verifier,
+                redirectUri = redirectUri?.takeIf { it.isNotBlank() },
+                clientId = clientId?.takeIf { it.isNotBlank() },
+            )
         }
+    }
+
+    /**
+     * Returns the pending handshake and clears it, or null if none
+     * pending. If the clear cannot be persisted, returns null rather
+     * than handing out a replayable verifier.
+     */
+    fun consumeOAuthHandshake(connectorId: String): OAuthHandshake? {
+        val handshake = peekOAuthHandshake(connectorId)
+        // Single-use: clear (durably) whatever the outcome, so a captured
+        // redirect can never be replayed after a crash or a failed check.
+        val editor = prefs.edit()
+        for (suffix in OAUTH_SUFFIXES) editor.remove(key(connectorId, suffix))
+        if (!editor.commit()) return null
+        return handshake
     }
 
     private fun refresh() {
@@ -239,6 +289,12 @@ class ConnectorStore(context: Context) {
                 expiresAtEpochMs = if (connected) prefs.getLong(key(def.id, SUFFIX_EXPIRES_AT), 0L) else 0L,
                 hasRefreshToken = connected &&
                     prefs.getString(key(def.id, SUFFIX_REFRESH), null)?.isNotBlank() == true,
+                grantedScopes = if (connected) {
+                    prefs.getString(key(def.id, SUFFIX_GRANTED_SCOPES), null)
+                        ?.split(' ')?.filter { it.isNotBlank() } ?: emptyList()
+                } else {
+                    emptyList()
+                },
             )
         }
     }
@@ -259,40 +315,70 @@ class ConnectorStore(context: Context) {
         private const val SUFFIX_CONNECTED_AT = "connected_at"
         private const val SUFFIX_VERIFIED = "verified"
         private const val SUFFIX_EXPIRES_AT = "expires_at"
+        private const val SUFFIX_GRANTED_SCOPES = "granted_scopes"
         private const val SUFFIX_OAUTH_STATE = "oauth_state"
         private const val SUFFIX_OAUTH_VERIFIER = "oauth_verifier"
         private const val SUFFIX_OAUTH_AT = "oauth_started_at"
         private const val SUFFIX_OAUTH_REDIRECT = "oauth_redirect_uri"
+        private const val SUFFIX_OAUTH_CLIENT_ID = "oauth_client_id"
+        private val OAUTH_SUFFIXES = listOf(
+            SUFFIX_OAUTH_STATE, SUFFIX_OAUTH_VERIFIER, SUFFIX_OAUTH_AT,
+            SUFFIX_OAUTH_REDIRECT, SUFFIX_OAUTH_CLIENT_ID,
+        )
         private val ALL_SUFFIXES = listOf(
             SUFFIX_TOKEN, SUFFIX_REFRESH, SUFFIX_LABEL, SUFFIX_CONNECTED_AT,
-            SUFFIX_VERIFIED, SUFFIX_EXPIRES_AT, SUFFIX_OAUTH_STATE, SUFFIX_OAUTH_VERIFIER,
-            SUFFIX_OAUTH_AT, SUFFIX_OAUTH_REDIRECT,
-        )
+            SUFFIX_VERIFIED, SUFFIX_EXPIRES_AT, SUFFIX_GRANTED_SCOPES,
+        ) + OAUTH_SUFFIXES
 
-        private fun openEncryptedPrefs(context: Context): SharedPreferences =
+        @Volatile
+        private var wipeNoticePending = false
+
+        /**
+         * True once after a corrupted-keyset wipe destroyed stored
+         * tokens, so the UI can explain why everything disconnected
+         * instead of silently showing it (pass-2 M6). Consuming clears it.
+         */
+        fun consumeWipeNotice(): Boolean {
+            val pending = wipeNoticePending
+            wipeNoticePending = false
+            return pending
+        }
+
+        private fun openEncryptedPrefs(context: Context): SharedPreferences {
             try {
-                createEncryptedPrefs(context)
+                return createEncryptedPrefs(context)
             } catch (e: Exception) {
-                // A corrupted keyset / invalidated master key (known
-                // EncryptedSharedPreferences failure after keystore changes)
-                // would otherwise crash every launch forever, because the
-                // store is opened eagerly in init. Fail closed instead:
-                // wipe only the unreadable encrypted file,
-                // then retry ONCE. Tokens are lost and the user reconnects;
-                // there is still no plaintext fallback. If the retry also
-                // fails, that exception propagates loudly.
-                if (e is IOException || e is java.security.GeneralSecurityException) {
-                    // Delete ONLY this store's file. Never delete the
-                    // shared master-key alias: keys/pool/pairing/push
-                    // stores share it and would be orphaned permanently.
-                    runCatching { context.deleteSharedPreferences(PREFS_NAME) }
-                    createEncryptedPrefs(context)
-                } else {
+                if (e !is IOException && e !is java.security.GeneralSecurityException) {
                     throw e
                 }
+                // A transient Keystore failure must not destroy every
+                // credential (pass-2 M6): retry once WITHOUT deleting.
+                try {
+                    return createEncryptedPrefs(context)
+                } catch (retryFailure: Exception) {
+                    if (retryFailure !is IOException &&
+                        retryFailure !is java.security.GeneralSecurityException
+                    ) {
+                        throw retryFailure
+                    }
+                }
+                // Still unreadable: corrupted keyset / invalidated master
+                // key (known EncryptedSharedPreferences failure after
+                // keystore changes) would otherwise crash every launch
+                // forever, because the store is opened eagerly in init.
+                // Fail closed: wipe only the unreadable encrypted file,
+                // then retry ONCE. Tokens are lost and the user
+                // reconnects; there is still no plaintext fallback. If
+                // this retry also fails, that exception propagates loudly.
+                // Delete ONLY this store's file. Never delete the shared
+                // master-key alias: keys/pool/pairing/push stores share
+                // it and would be orphaned permanently.
+                runCatching { context.deleteSharedPreferences(PREFS_NAME) }
+                val prefs = createEncryptedPrefs(context)
+                wipeNoticePending = true
+                return prefs
             }
-
-        private const val MASTER_KEY_ALIAS = "_androidx_security_master_key_"
+        }
 
         private fun createEncryptedPrefs(context: Context): SharedPreferences {
             val masterKey = MasterKey.Builder(context)
@@ -312,31 +398,78 @@ class ConnectorStore(context: Context) {
 /**
  * Non-secret connector configuration (OAuth client ids) in plain preferences.
  * A client id is not a secret; a client secret must never be stored or shipped.
+ *
+ * Gmail/Calendar/Drive share ONE Google client id (pass-2 H2): the
+ * manifest can only declare one redirect scheme, so three separately
+ * pasted ids could never all work. Legacy per-connector Google keys are
+ * read as a fallback once and cleared on the next save.
  */
 class ConnectorConfig(context: Context) {
 
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun clientId(connectorId: String): String? =
-        prefs.getString("client_id.$connectorId", null)?.trim()?.takeIf { it.isNotEmpty() }
-
-    fun setClientId(connectorId: String, clientId: String?) {
-        prefs.edit().apply {
-            if (clientId.isNullOrBlank()) remove("client_id.$connectorId")
-            else putString("client_id.$connectorId", clientId.trim())
-        }.apply()
+    fun clientId(connectorId: String): String? {
+        val def = Connectors.byId(connectorId)
+        val raw = if (def?.isGoogle == true) {
+            prefs.getString(KEY_GOOGLE_CLIENT_ID, null)
+                ?: ConnectorDef.GOOGLE_IDS.firstNotNullOfOrNull { legacyId ->
+                    prefs.getString("client_id.$legacyId", null)
+                }
+        } else {
+            prefs.getString("client_id.$connectorId", null)
+        }
+        // Normalise on read too, so a value stored before normalisation
+        // existed is still sent in canonical form (pass-2 L3).
+        return if (def != null) {
+            normalizeClientId(def, raw)
+        } else {
+            raw?.trim()?.takeIf { it.isNotEmpty() }
+        }
     }
 
     /**
-     * Honest "config needed" check: an OAuth connector with no client id
-     * configured cannot start a sign-in yet. PAT connectors never need app
-     * config — only the user's own token.
+     * Store (or clear, when blank) a client id. Callers must validate
+     * with [clientIdValidationErrorBn] first. Returns the commit result.
+     */
+    fun setClientId(connectorId: String, clientId: String?): Boolean {
+        val def = Connectors.byId(connectorId)
+        val normalized = if (def != null) {
+            normalizeClientId(def, clientId)
+        } else {
+            clientId?.trim()?.takeIf { it.isNotEmpty() }
+        }
+        val editor = prefs.edit()
+        if (def?.isGoogle == true) {
+            if (normalized == null) {
+                editor.remove(KEY_GOOGLE_CLIENT_ID)
+            } else {
+                editor.putString(KEY_GOOGLE_CLIENT_ID, normalized)
+            }
+            // One shared id: legacy per-connector keys must not shadow it.
+            for (legacyId in ConnectorDef.GOOGLE_IDS) {
+                editor.remove("client_id.$legacyId")
+            }
+        } else if (normalized == null) {
+            editor.remove("client_id.$connectorId")
+        } else {
+            editor.putString("client_id.$connectorId", normalized)
+        }
+        // commit(), not apply(): the value must survive process death
+        // before the browser round-trip (pass-2 M5/L4).
+        return editor.commit()
+    }
+
+    /**
+     * Honest "config needed" check: an available OAuth connector with no
+     * client id configured cannot start a sign-in yet. PAT/share and
+     * unavailable connectors never need app config.
      */
     fun needsConfig(def: ConnectorDef): Boolean =
-        def.isOAuth && clientId(def.id) == null
+        def.available && def.isOAuth && clientId(def.id) == null
 
     companion object {
         private const val PREFS_NAME = "connector_config"
+        private const val KEY_GOOGLE_CLIENT_ID = "client_id.google_shared"
     }
 }

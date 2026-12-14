@@ -38,6 +38,12 @@ data class ProviderConfig(
     /** Lower = tried earlier within its tier (site lane priorities, R8 §4). */
     val priority: Int = 100,
     val notes: String = "",
+    /** Per-provider streaming read-idle timeout override, seconds (M4). */
+    val readTimeoutSec: Int? = null,
+    /** Keyless pacing: minimum ms between sends on this lane (M12). */
+    val minIntervalMs: Long = 0L,
+    /** Keyless pacing: max concurrent sends on this lane (M12). */
+    val maxConcurrent: Int = 2,
 ) {
     val chatUrl: String get() = baseUrl.trimEnd('/') + chatPath
     val modelsUrl: String get() = baseUrl.trimEnd('/') + "/models"
@@ -118,6 +124,8 @@ object Providers {
         supportsTools = false, // tools weak/unproven
         supportsStreamUsage = false,
         maxTokensCap = 1500,
+        minIntervalMs = 45_000L, // 1 req/45s/IP: pace, don't stampede
+        maxConcurrent = 1,
         priority = 80,
         notes = "1 req/45s/IP, 100 replies/day/IP.",
     )
@@ -132,6 +140,8 @@ object Providers {
         supportsStreamUsage = false,
         maxTokensCap = 1024,
         discoveryRequired = true,
+        readTimeoutSec = 240, // queue latency seconds-minutes (M4)
+        maxConcurrent = 1,
         priority = 90,
         notes = "Anonymous = lowest kudos priority; queue latency seconds–minutes.",
     )
@@ -226,4 +236,27 @@ object Providers {
     /** OpenRouter free check: `:free` suffix or the free auto-router. */
     fun isFreeOpenRouterModel(model: String): Boolean =
         model == "openrouter/free" || model.endsWith(":free")
+
+    /**
+     * Free-only gate for an explicit model pick (M8): the curated
+     * chains are free by construction, but a caller-supplied model id
+     * must not smuggle a paid model onto a free-only provider.
+     * Blank (discovery) models pass; the resolved id is re-checked by
+     * the Router before sending.
+     */
+    fun isFreeModel(providerId: String, model: String): Boolean {
+        if (model.isBlank()) return true
+        val m = model.lowercase()
+        return when (providerId) {
+            OPENROUTER.id, KILO.id ->
+                isFreeOpenRouterModel(m) || m == "kilo-auto/free"
+            GEMINI.id -> PAID_GEMINI_MARKERS.none { m.contains(it) }
+            else -> true // groq free tier + keyless lanes: no paid ids
+        }
+    }
+
+    private val PAID_GEMINI_MARKERS = listOf(
+        "-pro", "argon", "neon", "carbon", "nano-banana", "imagen",
+        "veo", "lyria", "deep-research",
+    )
 }

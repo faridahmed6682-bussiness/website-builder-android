@@ -90,8 +90,8 @@ object TeamUi {
             it.status == SliceStatus.RUNNING || it.status == SliceStatus.MERGING ||
                 it.status == SliceStatus.QUEUED
         }
-        val base = "$done/${states.size} অংশ শেষ"
-        return if (active) "⚡ $base — সাব-এজেন্ট চলছে…" else base
+        val base = done.toString() + "/" + states.size + " অংশ শেষ"
+        return if (active) "⚡ " + base + " — সাব-এজেন্ট চলছে…" else base
     }
 
     internal fun dp(context: Context, value: Int): Int =

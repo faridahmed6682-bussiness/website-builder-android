@@ -37,8 +37,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import org.json.JSONArray
-import org.json.JSONObject
 
 /**
  * Application entry point. Creates the notification channels used by the
@@ -96,22 +94,34 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
-        Notifications.ensureChannels(this)
-        wireBridges()
-        registerWiringReceiver()
-        registerResumeIntentHandler()
-        surfaceInterruptedCheckpoint()
+        // Every step is guarded: a corrupt prefs/checkpoint value must
+        // never crash Application.onCreate into a launch crash loop.
+        runCatching { Notifications.ensureChannels(this) }
+        runCatching { wireBridges() }
+        runCatching { registerWiringReceiver() }
+        runCatching { registerResumeIntentHandler() }
+        runCatching { surfaceInterruptedCheckpoint() }
         // Per-chat restore, once per process before any turn can start:
         // stale `running` checkpoints/activity land as interrupted and
         // stale Session.isRunning resets. Small local files only.
         runCatching { workspaceStore.restoreOnLaunch(sessionStore) }
         // Cloud restore for an already-signed-in user (new device /
         // reinstall); signed-out this returns Unavailable at once.
-        // A fresh sign-in later still needs a restoreAll() call from
-        // the sign-in path (MainActivity/auth) — markDirty after turns
-        // covers pushes either way.
+        restoreCloudChats()
+    }
+
+    /**
+     * Pulls this account's cloud chats into the local store, then
+     * nudges the drawer. Called at process start and — via the
+     * companion — from MainActivity's sign-in success path, so a fresh
+     * sign-in (or sign-out -> different account) shows cloud chats
+     * without waiting for a process restart. Safe signed-out: the
+     * sync layer returns Unavailable immediately.
+     */
+    fun restoreCloudChats() {
         CoroutineScope(Dispatchers.IO).launch {
             runCatching { chatSync.restoreAll() }
+            broadcastSessionsChanged()
         }
     }
 
@@ -223,8 +233,8 @@ class App : Application() {
 
     /** Resume taps already handled this process, by job id. */
     private val handledResumeJobs = ConcurrentHashMap.newKeySet<String>()
-    /** FGS-refused resume attempts per job (created/started/resumed). */
-    private val resumeAttempts = ConcurrentHashMap<String, Int>()
+    /** FGS-refused resume attempts per job, with the tap's start time. */
+    private val resumeAttempts = ConcurrentHashMap<String, Pair<Int, Long>>()
 
     /**
      * Handle the resume notification's `bg_resume_job` extra. MainActivity
@@ -238,11 +248,11 @@ class App : Application() {
     private fun registerResumeIntentHandler() {
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityCreated(activity: Activity, state: Bundle?) =
-                handleResumeIntent(activity)
+                runCatching { handleResumeIntent(activity) }.getOrDefault(Unit)
             override fun onActivityStarted(activity: Activity) =
-                handleResumeIntent(activity)
+                runCatching { handleResumeIntent(activity) }.getOrDefault(Unit)
             override fun onActivityResumed(activity: Activity) =
-                handleResumeIntent(activity)
+                runCatching { handleResumeIntent(activity) }.getOrDefault(Unit)
             override fun onActivityPaused(activity: Activity) = Unit
             override fun onActivityStopped(activity: Activity) = Unit
             override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
@@ -259,8 +269,13 @@ class App : Application() {
         // set stops created+started+resumed triple-firing meanwhile.
         val checkpoint = AgentCheckpoint.load(this) ?: return
         // Waiting on an answer is not resumable work; the chat (already
-        // selected via bg_chat_id) is where the user replies.
-        if (checkpoint.state == AgentCheckpoint.STATE_NEEDS_INPUT) return
+        // selected via bg_chat_id) is where the user replies. Consume
+        // the flag so every later resume does not re-check (and a later
+        // state change cannot trigger a surprise resume).
+        if (checkpoint.state == AgentCheckpoint.STATE_NEEDS_INPUT) {
+            intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
+            return
+        }
         val jobId = intent.getStringExtra(Notifications.EXTRA_JOB_ID)
             ?.takeIf { it.isNotBlank() } ?: checkpoint.jobId
         if (jobId != checkpoint.jobId) return // stale prompt for an old job
@@ -305,7 +320,17 @@ class App : Application() {
             // the failure once created+started+resumed have all refused,
             // instead of erroring and then succeeding a beat later.
             handledResumeJobs.remove(jobId)
-            val attempts = resumeAttempts.merge(jobId, 1, Int::plus) ?: 1
+            // Attempts count per tap, not per process: a stale counter
+            // from an earlier tap (only 2 callbacks fired) must not
+            // prime the next tap to give up early.
+            val now = System.currentTimeMillis()
+            val previous = resumeAttempts[jobId]
+            val attempts = if (previous == null || now - previous.second > 10_000L) {
+                1
+            } else {
+                previous.first + 1
+            }
+            resumeAttempts[jobId] = attempts to now
             if (attempts >= 3) {
                 resumeAttempts.remove(jobId)
                 intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
@@ -352,7 +377,7 @@ class App : Application() {
         // persisted text+mode (PendingTurnStore, written at send time)
         // is what makes resume-after-death actually resume.
         val pending = sessionId?.let { id ->
-            pendingTurns.remove(id)
+            pendingTurns.poll(id)
                 ?: PendingTurnStore.load(this, id)?.let { PendingTurn(it.text, it.mode) }
         }
         if (sessionId == null || pending == null) {
@@ -367,6 +392,9 @@ class App : Application() {
         }
 
         val mode = agentModeOf(pending.mode)
+        // Keep the live-call mode in step with the typed mode even if
+        // the mode buttons have not written it yet.
+        runCatching { Prefs.get(this).agentMode = mode }
         progress(job.label)
         val result = try {
             newEngine(sessionId, mode).runTurn(
@@ -492,6 +520,9 @@ class App : Application() {
                 userText = spoken,
                 history = sessionStore.messages(sessionId).takeLast(40),
                 mode = mode,
+                // Same honest capability notes as a typed turn (image
+                // mode must say so on voice turns too).
+                systemPrompt = systemPromptFor(mode),
                 persist = true,
             ),
         ) { event ->
@@ -530,29 +561,35 @@ class App : Application() {
         sessionId: String,
         mode: AgentMode,
         spoken: Boolean = false,
-    ): AgentEngine = Wiring.engine(
-        context = this,
-        router = router,
-        sessions = sessionStore,
-        sessionId = sessionId,
-        config = AgentEngineConfig(
-            taskClass = when {
-                spoken -> TaskClass.CHAT
-                mode == AgentMode.CODER -> TaskClass.CODING
-                mode == AgentMode.SEARCH -> TaskClass.CHEAP
-                else -> TaskClass.CHAT
-            },
-            preferFree = Prefs.get(this).freeLanesEnabled,
-            // Free lanes only when the toggle is on, or when no usable
-            // own key exists (keyless visitor / all keys dead/parked);
-            // toggle off + usable own keys = own keys only. "custom"
-            // keys have no Router provider, so they do not count.
-            allowKeyless = Prefs.get(this).freeLanesEnabled ||
-                com.farid.websitebuilder.keys.KeyProvider.entries.none {
-                    it.id != "custom" && keyPool.hasUsable(it)
+    ): AgentEngine {
+        val freeLanes = freeLanePolicy(
+            toggleOn = Prefs.get(this).freeLanesEnabled,
+            hasUsableOwnKey = hasUsableOwnKey(),
+        )
+        return Wiring.engine(
+            context = this,
+            router = router,
+            sessions = sessionStore,
+            sessionId = sessionId,
+            config = AgentEngineConfig(
+                taskClass = when {
+                    spoken -> TaskClass.CHAT
+                    mode == AgentMode.CODER -> TaskClass.CODING
+                    mode == AgentMode.SEARCH -> TaskClass.CHEAP
+                    else -> TaskClass.CHAT
                 },
-        ),
-    )
+                preferFree = freeLanes.preferFree,
+                allowKeyless = freeLanes.allowKeyless,
+            ),
+            workspaceStore = workspaceStore,
+        )
+    }
+
+    /** "custom" keys have no Router provider, so they do not count. */
+    private fun hasUsableOwnKey(): Boolean =
+        com.farid.websitebuilder.keys.KeyProvider.entries.any {
+            it.id != "custom" && keyPool.hasUsable(it)
+        }
 
     private fun agentModeOf(mode: String): AgentMode = when (mode) {
         MainActivity.MODE_GENERAL -> AgentMode.GENERAL
@@ -562,12 +599,15 @@ class App : Application() {
     }
 
     /** Honest capability notes for modes with no on-device backend yet. */
-    private fun systemPromptFor(mode: String): String? = when (mode) {
-        MainActivity.MODE_IMAGE -> AgentEngine.DEFAULT_SYSTEM_PROMPT +
+    private fun systemPromptFor(mode: String): String? =
+        systemPromptFor(agentModeOf(mode))
+
+    private fun systemPromptFor(mode: AgentMode): String? = when (mode) {
+        AgentMode.IMAGE -> AgentEngine.DEFAULT_SYSTEM_PROMPT +
             "\n\nImage generation is not available in this app yet. Say so " +
             "honestly in the user's language; offer a detailed image " +
             "prompt or description instead. Never claim an image was made."
-        MainActivity.MODE_SEARCH -> AgentEngine.DEFAULT_SYSTEM_PROMPT +
+        AgentMode.SEARCH -> AgentEngine.DEFAULT_SYSTEM_PROMPT +
             "\n\nSearch mode: use web_search/web_fetch when they work; if " +
             "they report unavailable, say so honestly and do not invent " +
             "results or sources."
@@ -576,6 +616,14 @@ class App : Application() {
 
     // ------------------------------------------------------------- broadcasts
 
+    /**
+     * Broadcasts are nudges, not data channels: Binder transactions cap
+     * around 1 MB shared process-wide, and an over-cap extra throws
+     * TransactionTooLargeException after the turn already persisted.
+     * Text is capped generously (the full reply is in SessionStore),
+     * options/sessions are bounded, and every send is guarded so a
+     * failed nudge can never fail the turn.
+     */
     private fun broadcastAgentEvent(
         sessionId: String,
         type: String,
@@ -586,72 +634,87 @@ class App : Application() {
         options: List<String> = emptyList(),
         trainsOnPrompts: Boolean = false,
     ) {
-        sendBroadcast(
-            Intent(MainActivity.ACTION_AGENT_EVENT)
-                .setPackage(packageName)
-                .putExtra(MainActivity.EXTRA_SESSION_ID, sessionId)
-                .putExtra(MainActivity.EXTRA_TYPE, type)
-                .apply {
-                    text?.let { putExtra(MainActivity.EXTRA_TEXT, it) }
-                    title?.let { putExtra(MainActivity.EXTRA_TITLE, it) }
-                    status?.let { putExtra(MainActivity.EXTRA_STATUS, it) }
-                    stepId?.let { putExtra(MainActivity.EXTRA_STEP_ID, it) }
-                    if (options.isNotEmpty()) {
-                        putExtra(
-                            MainActivity.EXTRA_OPTIONS,
-                            options.toTypedArray(),
-                        )
-                    }
-                    if (trainsOnPrompts) {
-                        putExtra(MainActivity.EXTRA_TRAINS_ON_PROMPTS, true)
-                    }
-                },
-        )
+        runCatching {
+            sendBroadcast(
+                Intent(MainActivity.ACTION_AGENT_EVENT)
+                    .setPackage(packageName)
+                    .putExtra(MainActivity.EXTRA_SESSION_ID, sessionId)
+                    .putExtra(MainActivity.EXTRA_TYPE, type)
+                    .apply {
+                        text?.let {
+                            putExtra(MainActivity.EXTRA_TEXT, capBroadcastText(it))
+                        }
+                        title?.let {
+                            putExtra(MainActivity.EXTRA_TITLE, it.take(500))
+                        }
+                        status?.let { putExtra(MainActivity.EXTRA_STATUS, it) }
+                        stepId?.let { putExtra(MainActivity.EXTRA_STEP_ID, it) }
+                        if (options.isNotEmpty()) {
+                            putExtra(
+                                MainActivity.EXTRA_OPTIONS,
+                                options.take(8)
+                                    .map { it.take(500) }
+                                    .toTypedArray(),
+                            )
+                        }
+                        if (trainsOnPrompts) {
+                            putExtra(MainActivity.EXTRA_TRAINS_ON_PROMPTS, true)
+                        }
+                    },
+            )
+        }
     }
 
     private fun broadcastCallState(state: String? = null, transcript: String? = null) {
-        sendBroadcast(
-            Intent(MainActivity.ACTION_CALL_STATE)
-                .setPackage(packageName)
-                .apply {
-                    state?.let { putExtra(MainActivity.EXTRA_STATE, it) }
-                    transcript?.let { putExtra(MainActivity.EXTRA_TRANSCRIPT, it) }
-                },
-        )
+        runCatching {
+            sendBroadcast(
+                Intent(MainActivity.ACTION_CALL_STATE)
+                    .setPackage(packageName)
+                    .apply {
+                        state?.let { putExtra(MainActivity.EXTRA_STATE, it) }
+                        transcript?.let {
+                            putExtra(
+                                MainActivity.EXTRA_TRANSCRIPT,
+                                capBroadcastText(it),
+                            )
+                        }
+                    },
+            )
+        }
     }
 
     private fun broadcastSessionsChanged() {
-        val array = JSONArray()
-        sessionStore.listSessions().forEach { session ->
-            array.put(
-                JSONObject()
-                    .put("id", session.id)
-                    .put("title", session.title)
-                    .put("updated_at", session.updatedAtMs),
+        runCatching {
+            // Core Json, not org.json (untestable stubs on the JVM
+            // classpath); capped so a long session list cannot blow
+            // the Binder limit.
+            val sessions = sessionStore.listSessions().take(200).map { session ->
+                mapOf(
+                    "id" to session.id,
+                    "title" to session.title.take(200),
+                    "updated_at" to session.updatedAtMs,
+                )
+            }
+            sendBroadcast(
+                Intent(MainActivity.ACTION_SESSIONS_CHANGED)
+                    .setPackage(packageName)
+                    .putExtra(
+                        MainActivity.EXTRA_SESSIONS_JSON,
+                        Json.stringify(sessions),
+                    ),
             )
         }
-        sendBroadcast(
-            Intent(MainActivity.ACTION_SESSIONS_CHANGED)
-                .setPackage(packageName)
-                .putExtra(MainActivity.EXTRA_SESSIONS_JSON, array.toString()),
-        )
     }
 
     private fun broadcastPreviewRefresh() {
-        sendBroadcast(
-            Intent(MainActivity.ACTION_PREVIEW_REFRESH).setPackage(packageName),
-        )
+        runCatching {
+            sendBroadcast(
+                Intent(MainActivity.ACTION_PREVIEW_REFRESH).setPackage(packageName),
+            )
+        }
     }
 
-    private data class PendingTurn(val text: String, val mode: String)
-
     companion object {
-        /** Channel ids live in bg/Notifications (single creator); these
-         *  aliases keep existing references working. */
-        const val CHANNEL_AGENT_WORK = Notifications.CHANNEL_AGENT_WORK
-        const val CHANNEL_AGENT_DONE = Notifications.CHANNEL_AGENT_DONE
-        const val CHANNEL_LIVE_CALL = Notifications.CHANNEL_LIVE_CALL
-
         private const val DEFAULT_CALL_SESSION_ID = "live-call"
 
         @Volatile
@@ -665,7 +728,15 @@ class App : Application() {
         @Volatile
         var activeCallSessionId: String? = null
 
-        private val pendingTurns = ConcurrentHashMap<String, PendingTurn>()
+        private val pendingTurns = PendingTurnQueue()
+
+        /**
+         * Sign-in success path (MainActivity) calls this so cloud
+         * chats restore immediately, not only at process start.
+         */
+        fun restoreCloudChats() {
+            if (::instance.isInitialized) instance.restoreCloudChats()
+        }
 
         /**
          * Hand the typed message to the bridge synchronously, before the
@@ -675,9 +746,10 @@ class App : Application() {
          */
         fun stashPendingTurn(sessionId: String, text: String, mode: String) {
             if (sessionId.isBlank() || text.isBlank()) return
-            // A new message answers any pending ask_question.
-            Wiring.clearPendingQuestion(sessionId)
-            pendingTurns[sessionId] = PendingTurn(text, mode)
+            // Queued per session: a rapid second send no longer
+            // overwrites the first turn's text (the first job used to
+            // run the second message, then the second job failed).
+            pendingTurns.enqueue(sessionId, PendingTurn(text, mode))
             // Persist text+mode synchronously: if the process dies before
             // or during the turn, resume-after-death re-runs this exact
             // turn instead of failing with "বার্তাটি পাওয়া যায়নি".
@@ -685,3 +757,68 @@ class App : Application() {
         }
     }
 }
+
+/** A typed message waiting for its AgentWorkService job to consume it. */
+internal data class PendingTurn(val text: String, val mode: String)
+
+/**
+ * FIFO pending turns per session. Two sends in one session before the
+ * first runner consumes now run in order with their own texts, instead
+ * of the second overwriting the first. Consecutive duplicates are
+ * dropped: MainActivity stashes synchronously AND broadcasts the same
+ * payload, and that pair is one send, not two. (The persisted
+ * PendingTurnStore still holds one slot per session — process death
+ * between two rapid sends keeps only the newest; that store lives in
+ * bg/ and needs its own queue to close fully.)
+ */
+internal class PendingTurnQueue {
+    private val queues = ConcurrentHashMap<String, ArrayDeque<PendingTurn>>()
+
+    fun enqueue(sessionId: String, turn: PendingTurn) {
+        val fresh = ArrayDeque<PendingTurn>()
+        val queue = queues.putIfAbsent(sessionId, fresh) ?: fresh
+        synchronized(queue) {
+            if (queue.lastOrNull() != turn) queue.addLast(turn)
+        }
+    }
+
+    fun poll(sessionId: String): PendingTurn? {
+        val queue = queues[sessionId] ?: return null
+        synchronized(queue) {
+            val turn = queue.removeFirstOrNull()
+            if (queue.isEmpty()) queues.remove(sessionId, queue)
+            return turn
+        }
+    }
+
+    fun size(sessionId: String): Int {
+        val queue = queues[sessionId] ?: return 0
+        return synchronized(queue) { queue.size }
+    }
+}
+
+/** Free-lane routing decision for one engine construction. */
+internal data class FreeLanePolicy(val preferFree: Boolean, val allowKeyless: Boolean)
+
+/**
+ * Free lanes run when the user turned them on, or when no usable own
+ * key exists (keyless visitor / all keys dead or parked). Toggle off +
+ * usable own keys = own keys only, and free lanes are not preferred.
+ */
+internal fun freeLanePolicy(toggleOn: Boolean, hasUsableOwnKey: Boolean): FreeLanePolicy =
+    FreeLanePolicy(
+        preferFree = toggleOn,
+        allowKeyless = toggleOn || !hasUsableOwnKey,
+    )
+
+/**
+ * Caps broadcast text well under the ~1 MB Binder limit (parcelled
+ * UTF-16, so 100k chars is ~200 KB). The full text stays in
+ * SessionStore; only the nudge is trimmed, with a visible note.
+ */
+internal fun capBroadcastText(text: String, maxChars: Int = 100_000): String =
+    if (text.length <= maxChars) {
+        text
+    } else {
+        text.take(maxChars) + "\n\n[পুরো উত্তর চ্যাটে সংরক্ষিত আছে]"
+    }

@@ -9,6 +9,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.webkit.MimeTypeMap
 import android.webkit.WebView
 import android.widget.Button
 import android.widget.EditText
@@ -54,6 +55,7 @@ class BrowserFragment : Fragment() {
     private var takeoverNote: TextView? = null
     private var progressBar: ProgressBar? = null
     private var vault: CookieVault? = null
+    private var rootLayout: LinearLayout? = null
     private var uid: String = "local"
     private var activeDialog: AlertDialog? = null
     private var pendingFilePick: ((Array<Uri>?) -> Unit)? = null
@@ -65,13 +67,20 @@ class BrowserFragment : Fragment() {
             pending?.invoke(uris.takeIf { it.isNotEmpty() }?.toTypedArray())
         }
 
+    private val singleFilePickerLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            val pending = pendingFilePick
+            pendingFilePick = null
+            pending?.invoke(uri?.let { arrayOf(it) })
+        }
+
     private val importCookiesLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri == null || view == null) return@registerForActivityResult
             val currentVault = vault ?: return@registerForActivityResult
             val resolver = requireContext().contentResolver
             viewLifecycleOwner.lifecycleScope.launch {
-                val result = withContext(Dispatchers.IO) {
+                val textResult = withContext(Dispatchers.IO) {
                     runCatching {
                         // Stream with a hard cap; never load an unbounded file.
                         val bytes = resolver.openInputStream(uri)?.use { input ->
@@ -89,15 +98,57 @@ class BrowserFragment : Fragment() {
                             }
                             out.toByteArray()
                         } ?: error("Could not open the file.")
-                        currentVault.importCookiesTxt(String(bytes, Charsets.UTF_8))
+                        String(bytes, Charsets.UTF_8)
                     }
+                }
+                val text = textResult.getOrElse { e ->
+                    toast("Cookie import failed: ${e.message ?: "unknown error"}")
+                    return@launch
+                }
+                // Preview first: importing replaces existing sessions for
+                // the same domain/path/name, so the user approves the
+                // domains and overwrites before anything changes.
+                val preview = withContext(Dispatchers.IO) {
+                    runCatching { currentVault.previewImportCookiesTxt(text) }
+                }.getOrElse { e ->
+                    toast("Cookie import failed: ${e.message ?: "unknown error"}")
+                    return@launch
+                }
+                if (preview.imported == 0) {
+                    toast("No usable cookies found in that file.")
+                    return@launch
+                }
+                val domainNote = cappedDomainList(preview.domains)
+                val overwriteNote = if (preview.overwriteCount > 0) {
+                    " It will replace ${preview.overwriteCount} existing " +
+                        "saved sign-in(s) for: ${cappedDomainList(preview.overwriteDomains)}."
+                } else {
+                    ""
+                }
+                val approved = showConfirmDialog(
+                    title = "Import cookies?",
+                    message = "Import ${preview.imported} cookie(s) for: $domainNote." +
+                        overwriteNote +
+                        " Only import a cookies file you exported yourself — " +
+                        "someone else's file can sign you in as them.",
+                    confirmLabel = "Import",
+                )
+                if (!approved) {
+                    toast("Cookie import cancelled.")
+                    return@launch
+                }
+                val result = withContext(Dispatchers.IO) {
+                    runCatching { currentVault.importCookiesTxt(text) }
                 }
                 result.onSuccess { imported ->
                     // Counts + domains only; cookie values are never shown.
                     toast(
                         "Imported ${imported.imported} cookies" +
-                            if (imported.domains.isEmpty()) "."
-                            else " for: ${imported.domains.joinToString(", ")}"
+                            if (imported.domains.isEmpty()) {
+                                "."
+                            } else {
+                                " for: ${cappedDomainList(imported.domains)}"
+                            }
                     )
                     controller?.reloadUser()
                 }.onFailure { e ->
@@ -105,6 +156,53 @@ class BrowserFragment : Fragment() {
                 }
             }
         }
+
+    private fun cappedDomainList(domains: List<String>): String {
+        val shown = domains.take(5).joinToString(", ")
+        val extra = domains.size - 5
+        return if (extra > 0) "$shown and $extra more" else shown
+    }
+
+    /**
+     * Sign the WebView out of everything (runtime jar + persistent
+     * storage) without touching the saved vault. The host activity must
+     * call this on app sign-out / account switch, before creating a
+     * fragment for another uid; [CookieVault.restore] also clears the
+     * jar before injecting, as a second line of defence.
+     */
+    fun clearRuntimeSession(onDone: (() -> Unit)? = null) {
+        // WebView storage clearing must run on the main thread.
+        controller?.let { ctrl -> ctrl.webView.post { ctrl.clearBrowsingData() } }
+        val currentVault = vault
+        if (currentVault == null) {
+            onDone?.invoke()
+            return
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { currentVault.clearRuntimeJarBlocking() }
+            withContext(Dispatchers.Main) { onDone?.invoke() }
+        }
+    }
+
+    /**
+     * Delete saved sign-ins entirely: vault file, Keystore key, runtime
+     * jar, and persistent WebView storage.
+     */
+    fun clearSavedSignIns(onDone: (() -> Unit)? = null) {
+        controller?.let { ctrl -> ctrl.webView.post { ctrl.clearBrowsingData() } }
+        val currentVault = vault
+        if (currentVault == null) {
+            onDone?.invoke()
+            return
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { currentVault.clear() }
+            withContext(Dispatchers.Main) {
+                toast("Saved sign-ins cleared.")
+                onDone?.invoke()
+            }
+        }
+    }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -117,6 +215,7 @@ class BrowserFragment : Fragment() {
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
+            rootLayout = this
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -144,10 +243,12 @@ class BrowserFragment : Fragment() {
             setOnClickListener { controller?.reloadUser() }
         }
         addressBar = EditText(context).apply {
-            hint = "Address or search"
+            hint = "Address or search (DuckDuckGo)"
             isSingleLine = true
             imeOptions = EditorInfo.IME_ACTION_GO
-            inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI or
+                android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_GO) {
                     goToAddress()
@@ -198,10 +299,8 @@ class BrowserFragment : Fragment() {
         }
         val cookiesButton = Button(context).apply {
             text = "Cookies"
-            contentDescription = "Import cookies.txt"
-            setOnClickListener {
-                importCookiesLauncher.launch(arrayOf("text/plain", "*/*"))
-            }
+            contentDescription = "Saved sign-ins: import cookies.txt or clear them"
+            setOnClickListener { showCookiesMenu() }
         }
         takeoverRow.addView(
             takeoverNote,
@@ -251,7 +350,20 @@ class BrowserFragment : Fragment() {
         ctrl.onWebViewReplaced = { _, newView ->
             // Render process died and the controller swapped the view in
             // its parent slot; keep our ref (and harvest/destroy) honest.
+            // If the crashed view had no parent, attach the fresh one so
+            // the tab is not left blank while the agent drives a
+            // detached view.
             webView = newView
+            if (newView.parent == null) {
+                rootLayout?.addView(
+                    newView,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        0,
+                        1f,
+                    ),
+                )
+            }
             refreshNavButtons()
         }
         // Persist takeover so a process death / tab recreation cannot
@@ -275,13 +387,47 @@ class BrowserFragment : Fragment() {
         // Restore saved sign-ins into the runtime jar before the first page.
         val startUrl = arguments?.getString(ARG_START_URL)
         viewLifecycleOwner.lifecycleScope.launch {
-            withContext(Dispatchers.IO) { runCatching { vault?.restore() } }
+            val restored = withContext(Dispatchers.IO) {
+                runCatching { vault?.restore() }.getOrNull()
+            }
+            if (restored == -1) {
+                toast(
+                    "Saved sign-ins could not be restored safely; " +
+                        "you may need to sign in again."
+                )
+            }
             if (startUrl != null) {
                 ctrl.navigateUser(startUrl)
             }
         }
 
         return root
+    }
+
+    private fun showCookiesMenu() {
+        val activity = activity ?: return
+        if (!isAdded || activity.isFinishing || activity.isDestroyed) return
+        AlertDialog.Builder(activity)
+            .setTitle("Saved sign-ins")
+            .setItems(
+                arrayOf("Import cookies.txt", "Clear saved sign-ins"),
+            ) { _, which ->
+                when (which) {
+                    0 -> importCookiesLauncher.launch(arrayOf("text/plain", "*/*"))
+                    1 -> viewLifecycleOwner.lifecycleScope.launch {
+                        val approved = showConfirmDialog(
+                            title = "Clear saved sign-ins?",
+                            message = "This deletes every saved cookie and signs " +
+                                "the browser out of all sites. You will need to " +
+                                "sign in again (or re-import cookies.txt).",
+                            confirmLabel = "Clear",
+                        )
+                        if (approved) clearSavedSignIns()
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun goToAddress() {
@@ -370,17 +516,36 @@ class BrowserFragment : Fragment() {
         if (!isAdded || activity.isFinishing || activity.isDestroyed) {
             return@withContext BrowserController.JsDialogResult(confirmed = false)
         }
-        val host = request.url?.let { runCatching { Uri.parse(it).host }.getOrNull() }
+        // Full origin in the title: the user must see which site is
+        // asking, especially for prompt() where the typed value goes
+        // straight to the page.
+        val origin = request.url?.let {
+            runCatching {
+                val uri = Uri.parse(it)
+                val scheme = uri.scheme?.lowercase()
+                val host = uri.host
+                if (scheme != null && host != null) "$scheme://$host" else null
+            }.getOrNull()
+        }
         val title = when (request.kind) {
-            BrowserController.JsDialogKind.ALERT -> host ?: "Page message"
-            BrowserController.JsDialogKind.CONFIRM -> host ?: "Page asks"
-            BrowserController.JsDialogKind.PROMPT -> host ?: "Page asks for input"
+            BrowserController.JsDialogKind.ALERT -> origin ?: "Page message"
+            BrowserController.JsDialogKind.CONFIRM -> origin ?: "Page asks"
+            BrowserController.JsDialogKind.PROMPT -> origin ?: "Page asks for input"
             BrowserController.JsDialogKind.BEFORE_UNLOAD -> "Leave this page?"
+        }
+        val body = buildString {
+            append(request.message.ifBlank { "(no message)" })
+            if (request.kind == BrowserController.JsDialogKind.PROMPT) {
+                append(
+                    "\n\nWhat you type here goes to ${origin ?: "this site"}. " +
+                        "Never enter a password, OTP or card number here."
+                )
+            }
         }
         suspendCancellableCoroutine { cont ->
             val builder = AlertDialog.Builder(activity)
                 .setTitle(title)
-                .setMessage(request.message.ifBlank { "(no message)" })
+                .setMessage(body)
             var input: EditText? = null
             if (request.kind == BrowserController.JsDialogKind.PROMPT) {
                 input = EditText(activity).apply {
@@ -442,11 +607,20 @@ class BrowserFragment : Fragment() {
         request: BrowserController.FileChooserRequest,
     ): Array<Uri>? = withContext(Dispatchers.Main) {
         if (!isAdded) return@withContext null
-        // Sanitise accept types to plain MIME patterns; extensions and
-        // junk fall back to */* rather than crashing the picker intent.
+        // Sanitise accept types to plain MIME patterns. Extension types
+        // (.pdf) map to their MIME type instead of widening to */*;
+        // junk is dropped, and only an empty result falls back to */*.
         val mimeTypes = request.acceptTypes
             .map { it.trim().lowercase() }
-            .filter { Regex("^[a-z0-9.+-]+/[a-z0-9.+-]+$").matches(it) }
+            .mapNotNull { type ->
+                when {
+                    Regex("^[a-z0-9.+-]+/[a-z0-9.+-]+$").matches(type) -> type
+                    type.startsWith(".") && type.length > 1 ->
+                        MimeTypeMap.getSingleton()
+                            .getMimeTypeFromExtension(type.substring(1))
+                    else -> null
+                }
+            }
             .distinct()
             .ifEmpty { listOf("*/*") }
             .toTypedArray()
@@ -460,7 +634,15 @@ class BrowserFragment : Fragment() {
             cont.invokeOnCancellation {
                 if (pendingFilePick === mine) pendingFilePick = null
             }
-            runCatching { filePickerLauncher.launch(mimeTypes) }.onFailure {
+            runCatching {
+                // Honour allowMultiple: single-document picker when the
+                // page asked for one file.
+                if (request.allowMultiple) {
+                    filePickerLauncher.launch(mimeTypes)
+                } else {
+                    singleFilePickerLauncher.launch(mimeTypes)
+                }
+            }.onFailure {
                 if (pendingFilePick === mine) pendingFilePick = null
                 if (cont.isActive) cont.resume(null)
             }
@@ -473,14 +655,28 @@ class BrowserFragment : Fragment() {
     }
 
     /** Keep sign-ins done directly in the WebView across restarts. */
-    private fun harvestCurrentPage(url: String?) {
+    private fun harvestCurrentPage(url: String?, clearJarAfter: Boolean = false) {
         val currentVault = vault ?: return
-        if (url.isNullOrBlank() || url == "about:blank") return
+        if (url.isNullOrBlank() || url == "about:blank") {
+            if (clearJarAfter) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    runCatching { currentVault.clearRuntimeJarBlocking() }
+                }
+            }
+            return
+        }
         // Fragment scope, not viewLifecycleOwner: onDestroyView calls this,
         // and the view scope is cancelled immediately after, which would
         // kill the IO harvest before it writes the vault.
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching { currentVault.harvest(listOf(url)) }
+            // On view destroy the live jar must not outlive this account's
+            // tab: harvest into the vault, then clear the jar so the next
+            // account (or a preview) cannot use these session cookies.
+            // Restore re-injects from the vault on the next tab creation.
+            if (clearJarAfter) {
+                runCatching { currentVault.clearRuntimeJarBlocking() }
+            }
         }
     }
 
@@ -511,7 +707,7 @@ class BrowserFragment : Fragment() {
         activeDialog = null
         pendingFilePick?.invoke(null)
         pendingFilePick = null
-        harvestCurrentPage(controller?.currentUrl)
+        harvestCurrentPage(controller?.currentUrl, clearJarAfter = true)
         // The agent must not keep driving a destroyed WebView through the
         // registry after this view is gone (identity-checked in Wiring,
         // so a newer tab's controller is never unregistered by mistake).
@@ -522,6 +718,7 @@ class BrowserFragment : Fragment() {
         controller?.destroy()
         controller = null
         webView = null
+        rootLayout = null
         addressBar = null
         backButton = null
         forwardButton = null

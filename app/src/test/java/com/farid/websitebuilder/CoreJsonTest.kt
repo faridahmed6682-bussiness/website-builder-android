@@ -121,8 +121,12 @@ class CoreJsonTest {
         assertEquals(1000L, JsonValue.Num("1e3").longValue)
         assertEquals(3L, JsonValue.Num("3.9").longValue)
         assertEquals(-3, JsonValue.Num("-3.9").intValue)
-        assertEquals(0.0, JsonValue.Num("not-a-number").doubleValue, 0.0)
-        assertEquals(0L, JsonValue.Num("").longValue)
+        // Invalid raw is rejected at construction (injection footgun).
+        assertThrowsIllegalArgument { JsonValue.Num("not-a-number") }
+        assertThrowsIllegalArgument { JsonValue.Num("") }
+        assertThrowsIllegalArgument { JsonValue.Num("1,\"x\":2") }
+        assertThrowsIllegalArgument { JsonValue.Num("01") }
+        assertThrowsIllegalArgument { JsonValue.Num("1.") }
         assertEquals(Long.MAX_VALUE, JsonValue.Num("9223372036854775807").longValue)
     }
 
@@ -151,8 +155,11 @@ class CoreJsonTest {
 
     @Test
     fun parseLoneHighSurrogateDoesNotSwallowNextEscape() {
+        // Lone surrogate becomes U+FFFD (UTF-8-safe); the next escape
+        // is still parsed as itself, not swallowed.
         val parsed = Json.parse("\"\\uD83D\\u0041\"").asString()
-        assertEquals("\uD83DA", parsed)
+        assertEquals("\uFFFDA", parsed)
+        assertEquals("\uFFFD", Json.parse("\"\\uDE00\"").asString())
     }
 
     @Test
@@ -373,10 +380,13 @@ class CoreJsonTest {
         )
         val expected = """{"name":"shop","count":3,"tags":["a","b"],"nested":{"ok":true},"nothing":null}"""
         assertEquals(expected, Json.stringify(value))
-        // NOTE: JsonValue.toString() is only honoured by Null — the data-class
-        // subclasses (Obj/Arr/Str/Num/Bool) generate their own toString(),
-        // which shadows the sealed parent's JSON version. Use Json.stringify.
+        // Every subclass overrides toString() with the JSON form.
         assertEquals("null", JsonValue.Null.toString())
+        assertEquals(expected, value.toString())
+        assertEquals("[1,2]", Json.arr(1, 2).toString())
+        assertEquals("\"x\"", JsonValue.Str("x").toString())
+        assertEquals("42", JsonValue.Num("42").toString())
+        assertEquals("true", JsonValue.Bool(true).toString())
     }
 
     @Test
@@ -508,7 +518,7 @@ class CoreJsonTest {
             ),
             ConnectorStatus.entries.map { it.name },
         )
-        assertEquals(11, AgentEvent.Type.entries.size)
+        assertEquals(10, AgentEvent.Type.entries.size)
         assertEquals(AgentEvent.Type.UNKNOWN, AgentEvent.Type.valueOf("UNKNOWN"))
     }
 
@@ -645,6 +655,121 @@ class CoreJsonTest {
         assertFalse(state.copy(status = ConnectorStatus.NEEDS_CREDENTIALS).isConnected)
         assertFalse(state.copy(status = ConnectorStatus.ERROR).isConnected)
         assertFalse(state.copy(status = ConnectorStatus.DISABLED).isConnected)
+    }
+
+    private fun assertThrowsIllegalArgument(block: () -> Unit) {
+        try {
+            block()
+            fail("expected IllegalArgumentException")
+        } catch (expected: IllegalArgumentException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun integerAccessorsSaturateInsteadOfWrapping() {
+        assertEquals(Int.MAX_VALUE, Json.parse("3000000000").asInt())
+        assertEquals(Int.MIN_VALUE, Json.parse("-3000000000").asInt())
+        assertEquals(Long.MAX_VALUE, JsonValue.Num("1e30").longValue)
+        assertEquals(Long.MIN_VALUE, JsonValue.Num("-1e30").longValue)
+        assertEquals(
+            Long.MAX_VALUE,
+            Json.parse("99999999999999999999").asLong(),
+        )
+        assertEquals(Int.MAX_VALUE, mapOf("n" to 3.0e9).int("n"))
+        assertEquals(Long.MAX_VALUE, mapOf("n" to 1.0e30).long("n"))
+    }
+
+    @Test
+    fun hugeExponentIsLosslessInTreeAndNullInPlain() {
+        val parsed = Json.parse("1e999")
+        assertEquals("1e999", Json.stringify(parsed))
+        assertTrue((parsed as JsonValue.Num).doubleValue.isInfinite())
+        assertNull(parsed.toPlain())
+        assertEquals("null", Json.stringify(parsed.toPlain()))
+    }
+
+    @Test
+    fun cyclicAndDeepPlainValuesThrowInsteadOfOverflowing() {
+        val cyclic = HashMap<String, Any?>()
+        cyclic["self"] = cyclic
+        assertThrowsIllegalArgument { Json.stringify(cyclic) }
+        assertThrowsIllegalArgument { Json.fromPlain(cyclic) }
+        var deep: Any = 1
+        repeat(300) { deep = listOf(deep) }
+        assertThrowsIllegalArgument { Json.stringify(deep) }
+        assertThrowsIllegalArgument { Json.fromPlain(deep) }
+        // A shared (non-cyclic) sublist is fine.
+        val shared = listOf(1, 2)
+        assertEquals("[[1,2],[1,2]]", Json.stringify(listOf(shared, shared)))
+    }
+
+    @Test
+    fun bomIsStrippedAndOversizeParseOrNullIsRefused() {
+        assertEquals(
+            JsonValue.Num("1"),
+            Json.parse("\uFEFF{\"a\":1}")["a"],
+        )
+        assertNull(Json.parseOrNull("1".repeat(4 * 1024 * 1024 + 1)))
+        // Valid JSON null vs malformed: tree form distinguishes them.
+        assertSame(JsonValue.Null, Json.parseOrNull("null"))
+        assertNull(Json.parseOrNull("{bad"))
+    }
+
+    @Test
+    fun depthBoundary() {
+        val atCap = "[".repeat(256) + "1" + "]".repeat(256)
+        // Parser cap is depth > 256; 256 opens stay within it.
+        assertTrue(Json.parseOrNull(atCap) is JsonValue.Arr)
+        val overCap = "[".repeat(300) + "1" + "]".repeat(300)
+        assertNull(Json.parseOrNull(overCap))
+    }
+
+    @Test
+    fun primitiveArraysAndNullKeys() {
+        assertEquals("[1,2]", Json.stringify(intArrayOf(1, 2)))
+        assertEquals("[1,2]", Json.stringify(byteArrayOf(1, 2)))
+        assertEquals("[true,false]", Json.stringify(booleanArrayOf(true, false)))
+        assertEquals("[1.5]", Json.stringify(doubleArrayOf(1.5)))
+        assertEquals("[1,2]", Json.stringify(Json.fromPlain(longArrayOf(1, 2))))
+        assertThrowsIllegalArgument {
+            Json.stringify(mapOf<String?, Int>(null to 1))
+        }
+        assertThrowsIllegalArgument {
+            Json.fromPlain(mapOf<String?, Int>(null to 1))
+        }
+    }
+
+    @Test
+    fun loneSurrogatesAndLineSeparatorsEscapeSafely() {
+        assertEquals("\"\uFFFD\"", Json.stringify("\uD83D"))
+        assertEquals("\"\uFFFD\"", Json.stringify("\uDE00"))
+        // A valid pair passes through untouched.
+        assertEquals("\"\uD83D\uDE00\"", Json.stringify("\uD83D\uDE00"))
+        assertEquals("\"\\u2028\"", Json.stringify("\u2028"))
+        assertEquals("\"\\u2029\"", Json.stringify("\u2029"))
+    }
+
+    @Test
+    fun modelInvariantsAreClampedOnRead() {
+        assertEquals(0L, Attachment(id = "a", sizeBytes = -5L).sizeBytesClamped)
+        assertEquals(
+            100,
+            AgentEvent(AgentEvent.Type.STATUS, progressPercent = 250)
+                .progressPercentClamped,
+        )
+        assertEquals(
+            -1,
+            AgentEvent(AgentEvent.Type.STATUS, progressPercent = -9)
+                .progressPercentClamped,
+        )
+        assertFalse(
+            ConnectorState(
+                id = "x", name = "X",
+                status = ConnectorStatus.DISABLED, enabled = true,
+            ).isEnabled,
+        )
+        assertEquals(0, Session(id = "s", messageCount = -3).messageCountClamped)
     }
 
     @Test

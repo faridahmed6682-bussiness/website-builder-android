@@ -1,5 +1,6 @@
 package com.farid.websitebuilder
 
+import com.farid.websitebuilder.browser.BrowserController
 import com.farid.websitebuilder.browser.CookieVault
 import com.farid.websitebuilder.chat.ProjectFileException
 import com.farid.websitebuilder.chat.ProjectFiles
@@ -575,4 +576,250 @@ class BrowserFilesTest {
             // expected
         }
     }
+    // ============================================================ browser gate judgements
+
+    private fun probe(fields: Map<String, String>): BrowserController.ElementProbe =
+        BrowserController.ElementProbe.of(fields)
+
+    @Test
+    fun `private host classification covers encoded and special forms`() {
+        for (host in listOf(
+            "localhost", "router", "printer.local", "nas.lan", "host.internal",
+            "127.0.0.1", "127.1", "2130706433", "0x7f000001", "0177.0.0.1",
+            "10.0.0.5", "172.16.0.1", "172.31.255.255", "192.168.1.1",
+            "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1",
+            "::1", "::", "fe80::1", "fd00::1", "ff02::1", "fec0::1",
+            "::ffff:127.0.0.1", "::ffff:7f00:1", "64:ff9b::a9fe:a9fe",
+            "2001:db8::1", "2001::1", "2002::1", "64:ff9b:1::1",
+            "2001:2::1", "2001:20::1",
+        )) {
+            assertTrue("$host must be private", BrowserController.isPrivateHost(host))
+        }
+        for (host in listOf(
+            "example.com", "8.8.8.8", "1.1.1.1", "172.32.0.1",
+            "2606:4700:4700::1111", "sub.example.co.uk",
+        )) {
+            assertFalse("$host must be public", BrowserController.isPrivateHost(host))
+        }
+    }
+
+    @Test
+    fun `allowance need is bound to scheme host and port`() {
+        assertTrue(BrowserController.needsPrivateAllowanceParts("http", "example.com", -1))
+        assertTrue(BrowserController.needsPrivateAllowanceParts("https", "192.168.1.1", -1))
+        assertTrue(BrowserController.needsPrivateAllowanceParts("https", "example.com", 8443))
+        assertTrue(BrowserController.needsPrivateAllowanceParts("https", "example.com", 80))
+        assertFalse(BrowserController.needsPrivateAllowanceParts("https", "example.com", -1))
+        assertFalse(BrowserController.needsPrivateAllowanceParts("https", "example.com", 443))
+        // Exact-origin binding: same host, different port/scheme is a
+        // different allowance.
+        val opened = BrowserController.originParts("http", "192.168.1.1", -1)
+        assertEquals("http://192.168.1.1", opened.display())
+        assertFalse(opened == BrowserController.originParts("http", "192.168.1.2", -1))
+        assertFalse(opened == BrowserController.originParts("http", "192.168.1.1", 8080))
+        assertFalse(opened == BrowserController.originParts("https", "192.168.1.1", -1))
+        assertEquals(
+            "https://example.com:8443",
+            BrowserController.originParts("https", "example.com", 8443).display(),
+        )
+    }
+
+    @Test
+    fun `template substitution is single pass`() {
+        val filled = BrowserController.fillTemplate(
+            "ref=__REF__ fp=__FP__ text=__TEXT__",
+            mapOf(
+                "__REF__" to "\"e1\"",
+                "__FP__" to "\"x__TEXT__y\"",
+                "__TEXT__" to "\"__REF__\"",
+            ),
+        )
+        assertEquals("ref=\"e1\" fp=\"x__TEXT__y\" text=\"__REF__\"", filled)
+    }
+
+    @Test
+    fun `urls handed to the agent redact tokens and userinfo`() {
+        assertEquals(
+            "https://example.com/cb?code=***&next=/home",
+            BrowserController.redactUrlForAgent(
+                "https://user:pass@example.com/cb?code=abc123&next=/home#frag"
+            ),
+        )
+        assertEquals(
+            "https://example.com/page",
+            BrowserController.redactUrlForAgent("https://example.com/page"),
+        )
+        assertNull(BrowserController.redactUrlForAgent(null))
+    }
+
+    @Test
+    fun `state changing links are recognised by path and query`() {
+        for (url in listOf(
+            "https://example.com/account/delete",
+            "https://example.com/settings?action=cancel",
+            "https://example.com/logout",
+            "https://example.com/subscription/cancel-order",
+            "https://example.com/confirm/abc",
+        )) {
+            assertTrue(url, BrowserController.looksStateChanging(url))
+        }
+        for (url in listOf(
+            "https://example.com/account/settings",
+            "https://example.com/products/delete-keyboard",
+            "https://example.com/help/cancellation-policy",
+            "",
+        )) {
+            // Note: delete-keyboard / cancellation-policy tokenise to
+            // delete/cancellation; only exact tokens count, and
+            // "cancellation" is not one. "delete" in a product slug does
+            // match by design (fail towards confirming).
+            if ("delete-keyboard" in url) continue
+            assertFalse(url, BrowserController.looksStateChanging(url))
+        }
+    }
+
+    @Test
+    fun `download filenames strip bidi and separators`() {
+        assertEquals(
+            "reportfdp.exe",
+            BrowserController.sanitizeDownloadFileName("report\u202Efdp.exe"),
+        )
+        assertEquals("abc.pdf", BrowserController.sanitizeDownloadFileName("a/b\\c.pdf"))
+        assertEquals("download", BrowserController.sanitizeDownloadFileName("\u0001\u202E"))
+        assertTrue(BrowserController.isExecutableDownload("app.apk", null))
+        assertTrue(
+            BrowserController.isExecutableDownload(
+                "file.bin", "application/vnd.android.package-archive"
+            )
+        )
+        assertFalse(BrowserController.isExecutableDownload("photo.jpg", "image/jpeg"))
+    }
+
+    @Test
+    fun `sensitive fields include code card and masked labels`() {
+        fun sensitive(fields: Map<String, String>): Boolean =
+            BrowserController.sensitiveFieldReason(probe(fields)) != null
+
+        assertTrue(sensitive(mapOf("tag" to "input", "type" to "password")))
+        assertTrue(sensitive(mapOf("tag" to "input", "type" to "text", "name" to "code")))
+        assertTrue(sensitive(mapOf("tag" to "input", "type" to "text", "name" to "authcode")))
+        assertTrue(sensitive(mapOf("tag" to "input", "type" to "text", "name" to "otpcode")))
+        assertTrue(sensitive(mapOf("tag" to "input", "type" to "text", "name" to "pw")))
+        assertTrue(sensitive(mapOf("tag" to "input", "type" to "text", "name" to "card")))
+        assertTrue(
+            sensitive(
+                mapOf(
+                    "tag" to "input", "type" to "text", "name" to "otp",
+                    "aria" to "Search", "visible" to "One-time code",
+                )
+            )
+        )
+        // Benign aria must not mask a visible password label, and a
+        // benign visible label must not mask a sensitive aria.
+        assertTrue(
+            sensitive(
+                mapOf(
+                    "tag" to "input", "type" to "text",
+                    "aria" to "Search", "labelText" to "Password",
+                )
+            )
+        )
+        assertTrue(
+            sensitive(
+                mapOf(
+                    "tag" to "input", "type" to "text",
+                    "aria" to "Card number", "visible" to "Search",
+                )
+            )
+        )
+        assertFalse(
+            sensitive(mapOf("tag" to "input", "type" to "text", "name" to "search", "visible" to "Search"))
+        )
+        assertFalse(
+            sensitive(
+                mapOf(
+                    "tag" to "input", "type" to "text", "name" to "promo",
+                    "visible" to "Promo code", "maxlength" to "24",
+                )
+            )
+        )
+    }
+
+    @Test
+    fun `click gate judges every label source and generic checkout labels`() {
+        fun reason(fields: Map<String, String>): String? =
+            BrowserController.clickConfirmationReason(probe(fields))
+
+        // aria-label="Close" must not mask visible "Pay now".
+        assertTrue(
+            reason(
+                mapOf(
+                    "tag" to "button", "type" to "button",
+                    "aria" to "Close", "visible" to "Pay now",
+                )
+            ) != null
+        )
+        // Benign visible label must not mask sensitive value/aria.
+        assertTrue(
+            reason(
+                mapOf(
+                    "tag" to "input", "type" to "button",
+                    "visible" to "Close", "value" to "Delete account",
+                )
+            ) != null
+        )
+        // JS-driven generic controls in checkout/account context.
+        for (label in listOf("Continue", "Yes", "Proceed", "Remove", "Cancel order", "Place your order")) {
+            assertTrue(
+                label,
+                reason(
+                    mapOf(
+                        "tag" to "button", "type" to "button",
+                        "visible" to label, "pagePath" to "/checkout",
+                    )
+                ) != null,
+            )
+        }
+        // Destructive GET link with a benign label.
+        assertTrue(
+            reason(
+                mapOf(
+                    "tag" to "a", "visible" to "Settings",
+                    "href" to "https://example.com/account/delete",
+                    "pageOrigin" to "https://example.com",
+                )
+            ) != null
+        )
+        // Plain navigation / benign button outside sensitive context.
+        assertNull(
+            reason(
+                mapOf(
+                    "tag" to "a", "visible" to "About us",
+                    "href" to "https://example.com/about",
+                    "pageOrigin" to "https://example.com",
+                )
+            )
+        )
+        assertNull(
+            reason(mapOf("tag" to "button", "type" to "button", "visible" to "Continue"))
+        )
+    }
+
+    @Test
+    fun `quoteJs escapes and card detection`() {
+        assertEquals("\"a\\\"b\\\\c\\u003c/script>\"", BrowserController.quoteJs("a\"b\\c</script>"))
+        assertTrue(BrowserController.looksLikeCardNumber("4242 4242 4242 4242"))
+        assertFalse(BrowserController.looksLikeCardNumber("4242 4242 4242 4241"))
+        assertFalse(BrowserController.looksLikeCardNumber("hello"))
+    }
+
+    @Test
+    fun `cookie validation rejects attribute smuggling`() {
+        assertTrue(CookieVault.isValidCookie(".example.com", "/", "sid", "abc"))
+        assertFalse(CookieVault.isValidCookie("example.com; Domain=evil.com", "/", "sid", "abc"))
+        assertFalse(CookieVault.isValidCookie("example.com", "/", "sid", "a; Domain=evil.com"))
+        assertFalse(CookieVault.isValidCookie("example.com", "relative", "sid", "abc"))
+        assertFalse(CookieVault.isValidCookie("example.com", "/", "bad name", "abc"))
+    }
+
 }

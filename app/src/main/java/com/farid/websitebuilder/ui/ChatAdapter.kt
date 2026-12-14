@@ -1,6 +1,7 @@
 package com.farid.websitebuilder.ui
 
 import android.graphics.drawable.GradientDrawable
+import android.os.Looper
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
@@ -9,6 +10,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.RecyclerView
 import com.farid.websitebuilder.R
 import java.text.SimpleDateFormat
@@ -53,21 +55,67 @@ class ChatAdapter(
 
     private val items = mutableListOf<ChatItem>()
 
+    /** Rounded backgrounds cached per (colour, radius): binds must not
+     *  allocate a fresh drawable for every bubble/chip/button. The
+     *  adapter dies with the activity, so a theme recreate rebuilds it. */
+    private val drawableCache = mutableMapOf<Pair<Int, Float>, GradientDrawable>()
+
     val isEmpty: Boolean get() = items.isEmpty()
 
+    init {
+        setHasStableIds(true)
+    }
+
+    override fun getItemId(position: Int): Long =
+        items[position].id.hashCode().toLong()
+
+    private fun assertMainThread() {
+        check(Looper.myLooper() == Looper.getMainLooper()) {
+            "ChatAdapter must only be mutated on the main thread"
+        }
+    }
+
     fun submit(newItems: List<ChatItem>) {
+        assertMainThread()
+        val old = items.toList()
+        val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+            override fun getOldListSize(): Int = old.size
+            override fun getNewListSize(): Int = newItems.size
+            override fun areItemsTheSame(oldPos: Int, newPos: Int): Boolean =
+                old[oldPos].id == newItems[newPos].id &&
+                    (old[oldPos] is ChatItem.Message) ==
+                    (newItems[newPos] is ChatItem.Message)
+            override fun areContentsTheSame(oldPos: Int, newPos: Int): Boolean =
+                old[oldPos] == newItems[newPos]
+        })
         items.clear()
         items.addAll(newItems)
-        notifyDataSetChanged()
+        diff.dispatchUpdatesTo(this)
     }
 
     fun add(item: ChatItem) {
+        assertMainThread()
+        // A new message can retire the previous message's option
+        // buttons (only the latest question stays tappable).
+        val previousLast = items.lastIndex
         items.add(item)
         notifyItemInserted(items.lastIndex)
+        if (previousLast >= 0) notifyItemChanged(previousLast)
     }
+
+    /** Rebind visible rows (e.g. rotation changed the bubble width). */
+    fun refreshWidths() {
+        assertMainThread()
+        if (items.isNotEmpty()) notifyItemRangeChanged(0, items.size)
+    }
+
+    /** Tool steps currently shown, so a same-chat reload keeps them. */
+    fun toolSteps(): List<ChatItem.ToolStep> =
+        items.filterIsInstance<ChatItem.ToolStep>()
 
     /** একই id-র টুল ধাপ থাকলে সেটি আপডেট করে, না থাকলে নতুন যোগ করে। */
     fun upsertToolStep(step: ChatItem.ToolStep) {
+        assertMainThread()
         // Only a ToolStep may be replaced: replacing a Message would
         // change the view type under a recycled MessageHolder (cast crash).
         val index = items.indexOfFirst { it is ChatItem.ToolStep && it.id == step.id }
@@ -138,7 +186,7 @@ class ChatAdapter(
                 tvTrainLabel.background =
                     rounded(ctx, R.color.primary_container, radiusDp = 8f)
             }
-            tvTime.text = TIME_FORMAT.format(Date(item.timestampMs))
+            tvTime.text = timeFormat().format(Date(item.timestampMs))
 
             val bubbleColor = when (item.role) {
                 ChatItem.Role.USER -> R.color.bubble_user
@@ -161,11 +209,18 @@ class ChatAdapter(
                 optionsContainer.visibility = View.GONE
             } else {
                 optionsContainer.visibility = View.VISIBLE
+                // Only the latest message's question is still open.
+                // Older option buttons render disabled: tapping one
+                // weeks later must not fire it as a fresh turn.
+                val isLatest = bindingAdapterPosition == items.lastIndex &&
+                    item.role == ChatItem.Role.ASSISTANT
                 for (option in item.options) {
                     val button = Button(ctx).apply {
                         text = option
                         textSize = 13f
                         isAllCaps = false
+                        isEnabled = isLatest
+                        alpha = if (isLatest) 1f else 0.45f
                         minHeight = dp(ctx, 48)
                         maxWidth = (ctx.resources.displayMetrics.widthPixels * 0.78f).toInt()
                         setTextColor(ContextCompat.getColor(ctx, R.color.on_primary_container))
@@ -174,7 +229,7 @@ class ChatAdapter(
                             LinearLayout.LayoutParams.MATCH_PARENT,
                             LinearLayout.LayoutParams.WRAP_CONTENT,
                         ).apply { topMargin = dp(ctx, 6) }
-                        setOnClickListener { onOption(option) }
+                        if (isLatest) setOnClickListener { onOption(option) }
                     }
                     optionsContainer.addView(button)
                 }
@@ -210,16 +265,30 @@ class ChatAdapter(
     private fun dp(ctx: android.content.Context, value: Int): Int =
         (value * ctx.resources.displayMetrics.density).toInt()
 
-    private fun rounded(ctx: android.content.Context, colorRes: Int, radiusDp: Float): GradientDrawable =
-        GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = radiusDp * ctx.resources.displayMetrics.density
-            setColor(ContextCompat.getColor(ctx, colorRes))
+    private fun rounded(ctx: android.content.Context, colorRes: Int, radiusDp: Float): GradientDrawable {
+        // Cache the prototype; each view still gets its own drawable
+        // instance (a shared instance's bounds are mutated per view).
+        val prototype = drawableCache.getOrPut(colorRes to radiusDp) {
+            GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = radiusDp * ctx.resources.displayMetrics.density
+                setColor(ContextCompat.getColor(ctx, colorRes))
+            }
         }
+        return (prototype.constantState?.newDrawable()?.mutate()
+            as? GradientDrawable) ?: prototype
+    }
 
     private companion object {
         const val VIEW_MESSAGE = 1
         const val VIEW_TOOL_STEP = 2
-        val TIME_FORMAT = SimpleDateFormat("HH:mm", Locale.US)
+
+        // SimpleDateFormat is not thread-safe; never share one instance.
+        private val TIME_FORMAT = ThreadLocal.withInitial {
+            SimpleDateFormat("HH:mm", Locale.US)
+        }
+
+        fun timeFormat(): SimpleDateFormat = TIME_FORMAT.get()
+            ?: SimpleDateFormat("HH:mm", Locale.US)
     }
 }

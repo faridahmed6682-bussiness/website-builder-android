@@ -65,8 +65,9 @@ import kotlinx.coroutines.withContext
  * the local file + mime needed to build the image part.
  *
  * Guards: at most [MAX_ATTACHMENTS] files, [MAX_FILE_BYTES] each,
- * [MAX_TOTAL_BYTES] in total; secret files (.env, keys, credentials…)
- * and executables are refused outright — an attachment must never become
+ * [MAX_TOTAL_BYTES] in total; known secret-file names (.env, keys,
+ * credentials, service accounts…) and known executable/script types
+ * are refused — an attachment must never become
  * a way to smuggle a key into the project folder or the prompt.
  *
  * Construct in `onCreate` (before STARTED) so the activity-result
@@ -128,6 +129,9 @@ class AttachmentPicker(
         // a recreated activity must not be wiped under its own chip.
         activity.lifecycleScope.launch(Dispatchers.IO) {
             val dir = pendingDir()
+            // 1h, not 24h: repeated process kills otherwise pile up
+            // 20MB per dead session. A live recreated activity's fresh
+            // pick is minutes old at most, so 1h cannot wipe it.
             val cutoff = System.currentTimeMillis() - STALE_PENDING_MS
             dir.listFiles()?.forEach { file ->
                 if (file.lastModified() < cutoff) runCatching { file.delete() }
@@ -148,9 +152,11 @@ class AttachmentPicker(
             return
         }
         if (buckets.peek(chatId).size >= MAX_ATTACHMENTS) {
-            onToast("একবারে সর্বোচ্চ ${MAX_ATTACHMENTS}টি ফাইল যোগ করা যায়।")
+            onToast("একবারে সর্বোচ্চ " + WorkingPanelData.bnNumber(MAX_ATTACHMENTS) +
+                "টি ফাইল যোগ করা যায়।")
             return
         }
+        if (activity.isFinishing || activity.isDestroyed) return
         AlertDialog.Builder(activity)
             .setTitle("কী যোগ করবেন?")
             .setItems(arrayOf("🖼  ছবি যোগ করুন", "📄  ফাইল যোগ করুন")) { _, which ->
@@ -165,6 +171,8 @@ class AttachmentPicker(
                         fileLauncher.launch(arrayOf("*/*"))
                     }
                 } catch (_: ActivityNotFoundException) {
+                    onToast("এই ফোনে ফাইল বাছাইয়ের অ্যাপ পাওয়া যায়নি।")
+                } catch (_: IllegalStateException) {
                     onToast("এই ফোনে ফাইল বাছাইয়ের অ্যাপ পাওয়া যায়নি।")
                 }
             }
@@ -204,7 +212,7 @@ class AttachmentPicker(
         val inFlight = if (preparingChatId == chatId) preparingItems else emptyList()
         buckets.discard(chatId)
             .filter { it !in inFlight }
-            .forEach { runCatching { it.file.delete() } }
+            .forEach { safeDeletePending(it.file) }
         if (buckets.currentChatId == chatId) renderChips()
     }
 
@@ -225,12 +233,28 @@ class AttachmentPicker(
             if (bucket.size >= MAX_ATTACHMENTS) break
             if (bucket.any { it.attachment.id == attachment.id }) continue
             val file = File(attachment.uri)
-            if (!file.isFile) continue
+            // Re-validate like a fresh pick: a persisted/future caller
+            // must not smuggle a secret name, an oversize file, or a
+            // path outside our pending/project-attachments dirs (chip
+            // remove deletes this file).
+            if (!file.isFile || !isOwnedAttachmentPath(file)) continue
+            if (isBlockedName(attachment.name) ||
+                isBlockedName(file.name)
+            ) {
+                continue
+            }
+            val size = file.length()
+            if (size <= 0L || size > MAX_FILE_BYTES) continue
+            if (bucket.sumOf { it.attachment.sizeBytes } + size >
+                MAX_TOTAL_BYTES
+            ) {
+                continue
+            }
             val isImage = attachment.mimeType.startsWith("image/") ||
                 attachment.name.substringAfterLast('.', "").lowercase() in IMAGE_EXTENSIONS
             bucket.add(
                 Pending(
-                    attachment = attachment,
+                    attachment = attachment.copy(sizeBytes = size),
                     file = file,
                     isImage = isImage,
                     thumbnail = null,
@@ -280,15 +304,17 @@ class AttachmentPicker(
     ) {
         val chatId = buckets.currentChatId
         val snapshot = buckets.peek(chatId).toList()
-        if (snapshot.isEmpty()) {
-            onReady("", "", emptyList())
-            return
-        }
+        // Importing/preparing check FIRST: an empty bucket with a
+        // first file still importing must not send without it.
         if (preparingChatId != null || chatId in importingChatIds) {
             // Also covers send tapped while a pick is still importing:
             // sending only the older chips would silently leave the
             // new file behind for a turn the user did not plan.
             onError("একটু অপেক্ষা করুন — ফাইল তৈরি হচ্ছে।")
+            return
+        }
+        if (snapshot.isEmpty()) {
+            onReady("", "", emptyList())
             return
         }
         if (projectRoot == null) {
@@ -375,8 +401,10 @@ class AttachmentPicker(
                     if (item == null) {
                         skipped++
                         if (firstError == null) {
-                            firstError = "একবারে সর্বোচ্চ ${MAX_ATTACHMENTS}টি ফাইল, " +
-                                "মোট ${formatSize(MAX_TOTAL_BYTES)} পর্যন্ত যোগ করা যায়।"
+                            firstError = "একবারে সর্বোচ্চ " +
+                                WorkingPanelData.bnNumber(MAX_ATTACHMENTS) +
+                                "টি ফাইল, মোট " + formatSize(MAX_TOTAL_BYTES) +
+                                " পর্যন্ত যোগ করা যায়।"
                         }
                     } else if (chatId in discardedChatIds) {
                         // Chat deleted mid-import: no bucket to land in.
@@ -399,7 +427,8 @@ class AttachmentPicker(
             if (skipped > 0 && firstError != null) {
                 onToast(
                     if (skipped == 1) firstError!!
-                    else "$firstError (${skipped}টি ফাইল বাদ গেছে)"
+                    else firstError + " (" +
+                        WorkingPanelData.bnNumber(skipped) + "টি ফাইল বাদ গেছে)"
                 )
             }
         }
@@ -524,7 +553,7 @@ class AttachmentPicker(
         val written = mutableListOf<File>()
         try {
             for (item in items) {
-                val unique = item.attachment.id.take(8) + "-" + item.attachment.name
+                val unique = item.attachment.id + "-" + item.attachment.name
                 val dest = File(dir, unique).canonicalFile
                 // The name is already sanitised to one segment; these
                 // are the belt-and-braces checks that it stays inside
@@ -546,13 +575,22 @@ class AttachmentPicker(
                     // already IS the project copy. Copying it onto
                     // itself would truncate it to zero.
                 } else {
+                    // Temp file + verify + rename: never truncate a
+                    // pre-existing file at dest, and a mid-copy failure
+                    // leaves only the tracked temp (rolled back below).
+                    val temp = File.createTempFile(".att-", ".part", dir)
+                    written.add(temp)
                     item.file.inputStream().use { input ->
-                        dest.outputStream().use { output -> input.copyTo(output) }
+                        temp.outputStream().use { output -> input.copyTo(output) }
                     }
-                    written.add(dest)
-                    if (dest.length() != item.attachment.sizeBytes) {
+                    if (temp.length() != item.attachment.sizeBytes) {
                         throw IOException("attachment copy truncated")
                     }
+                    if (!temp.renameTo(dest)) {
+                        throw IOException("attachment copy rename failed")
+                    }
+                    written.remove(temp)
+                    written.add(dest)
                 }
                 stored.add(
                     Triple(
@@ -687,30 +725,67 @@ class AttachmentPicker(
                     return@setOnClickListener
                 }
                 buckets.removeFrom(buckets.currentChatId, listOf(item))
-                runCatching { item.file.delete() }
+                safeDeletePending(item.file)
                 renderChips()
             }
         })
         return chip
     }
 
-    /** Small sampled decode for the chip; null for undecodable images. */
+    /**
+     * Small sampled decode for the chip; null for undecodable images.
+     * Samples on the LONGEST edge and caps total pixels: a 100000x191
+     * panorama PNG (under the byte cap) must not decode ~76MB just
+     * because its short edge is already small.
+     */
     private fun decodeThumbnail(file: File): android.graphics.Bitmap? {
         return runCatching {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(file.absolutePath, bounds)
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-            var sample = 1
-            while (bounds.outWidth / (sample * 2) >= THUMB_PX &&
-                bounds.outHeight / (sample * 2) >= THUMB_PX
+            if (bounds.outWidth.toLong() * bounds.outHeight.toLong() >
+                MAX_THUMB_PIXELS
             ) {
-                sample *= 2
+                return null
             }
-            BitmapFactory.decodeFile(
+            var sample = 1
+            val longest = maxOf(bounds.outWidth, bounds.outHeight)
+            while (longest / (sample * 2) >= THUMB_PX) sample *= 2
+            val decoded = BitmapFactory.decodeFile(
                 file.absolutePath,
                 BitmapFactory.Options().apply { inSampleSize = sample },
-            )
+            ) ?: return null
+            // Downscale to <=192px longest edge before retaining per chip.
+            val decodedLongest = maxOf(decoded.width, decoded.height)
+            if (decodedLongest <= THUMB_MAX_PX) {
+                decoded
+            } else {
+                val scale = THUMB_MAX_PX.toFloat() / decodedLongest.toFloat()
+                val scaled = android.graphics.Bitmap.createScaledBitmap(
+                    decoded,
+                    (decoded.width * scale).toInt().coerceAtLeast(1),
+                    (decoded.height * scale).toInt().coerceAtLeast(1),
+                    true,
+                )
+                if (scaled !== decoded) decoded.recycle()
+                scaled
+            }
         }.getOrNull()
+    }
+
+    /** True only for our pending cache or a project attachments/ dir. */
+    private fun isOwnedAttachmentPath(file: File): Boolean = runCatching {
+        val canonical = file.canonicalFile
+        val pending = pendingDir().canonicalFile
+        if (canonical.parentFile == pending) return@runCatching true
+        val parent = canonical.parentFile
+        parent?.name == "attachments" &&
+            canonical.path.contains(File.separator + "projects" + File.separator)
+    }.getOrDefault(false)
+
+    /** Delete only paths we own; anything else is left untouched. */
+    private fun safeDeletePending(file: File) {
+        if (isOwnedAttachmentPath(file)) runCatching { file.delete() }
     }
 
     private fun dp(value: Int): Int =
@@ -722,8 +797,10 @@ class AttachmentPicker(
         const val MAX_ATTACHMENTS = 6
         const val MAX_FILE_BYTES = 10L * 1024 * 1024
         const val MAX_TOTAL_BYTES = 20L * 1024 * 1024
-        private const val STALE_PENDING_MS = 24L * 60 * 60 * 1000
+        private const val STALE_PENDING_MS = 60L * 60 * 1000
         private const val THUMB_PX = 96
+        private const val THUMB_MAX_PX = 192
+        private const val MAX_THUMB_PIXELS = 50_000_000L
 
         private val IMAGE_EXTENSIONS = setOf(
             "jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "bmp", "svg",
@@ -740,12 +817,16 @@ class AttachmentPicker(
         private val BLOCKED_EXTENSIONS = setOf(
             "env", "key", "pem", "p12", "pfx", "keystore", "jks", "ppk",
             "kdbx", "apk", "aab", "exe", "dll", "so", "dex", "msi", "dmg",
+            "ovpn", "sh", "bash", "bat", "cmd", "ps1", "jar", "com", "scr",
+            "vbs", "wasm",
         )
 
         private val BLOCKED_BASENAMES = setOf(
             "credentials", ".credentials", ".netrc", ".npmrc", ".pypirc",
             ".git-credentials", ".dockercfg", "auth.json",
             "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+            ".envrc", "envrc", "google-services.json", "wallet.dat",
+            ".aws", "service-account.json",
         )
 
         /**
@@ -762,9 +843,9 @@ class AttachmentPicker(
             val ext = name.substringAfterLast('.', "")
             val stem = name.removeSuffix(".$ext")
             return if (ext.isEmpty() || ext.length > 10) {
-                name.take(80)
+                truncateGraphemes(name, 80)
             } else {
-                stem.take(79 - ext.length) + "." + ext
+                truncateGraphemes(stem, 79 - ext.length) + "." + ext
             }
         }
 
@@ -778,8 +859,19 @@ class AttachmentPicker(
             val stem = lower.substringBeforeLast('.', lower)
             // "env" / "env.local": a sanitised ".env" / ".env.local".
             if (lower == "env" || stem == "env" || stem.startsWith("env.")) return true
-            if (stem == "credentials" || stem == "secrets" ||
-                stem.startsWith("credentials.") || stem.startsWith("secrets.")
+            if (lower == ".envrc" || lower == "envrc") return true
+            if (lower == "google-services.json" || lower == "wallet.dat") {
+                return true
+            }
+            // service-account*.json / my-credentials.txt / id_rsa.txt:
+            // the stem carries the secret marker whatever the extension.
+            if (stem.contains("service-account") ||
+                stem.contains("service_account") ||
+                stem == "credentials" || stem.endsWith("-credentials") ||
+                stem.endsWith("_credentials") ||
+                stem.startsWith("credentials.") || stem.startsWith("secrets.") ||
+                stem == "secrets" ||
+                stem in setOf("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")
             ) {
                 return true
             }
@@ -787,13 +879,44 @@ class AttachmentPicker(
             return ext in BLOCKED_EXTENSIONS
         }
 
-        internal fun formatSize(bytes: Long): String = when {
-            bytes < 1024 -> "$bytes B"
-            bytes < 1024 * 1024 -> "${bytes / 1024} KB"
-            else -> String.format(
-                java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0),
-            )
+        /** Truncate without splitting a surrogate pair or a Bengali
+         *  combining/virama/ZWJ cluster at the cut. */
+        internal fun truncateGraphemes(text: String, maxChars: Int): String {
+            if (text.length <= maxChars) return text
+            var cut = maxChars.coerceAtLeast(0)
+            if (cut > 0 && Character.isHighSurrogate(text[cut - 1])) cut--
+            // Back off while the next char belongs to the last cluster
+            // (combining mark / ZWJ) or the last char joins forward
+            // (virama U+09CD / ZWJ), so no dangling half-letter remains.
+            while (cut > 0) {
+                val lastCp = text.codePointBefore(cut)
+                val nextCp = if (cut < text.length) text.codePointAt(cut) else -1
+                val nextType = if (nextCp >= 0) Character.getType(nextCp) else -1
+                val nextIsMark = nextType == Character.NON_SPACING_MARK.toInt() ||
+                    nextType == Character.COMBINING_SPACING_MARK.toInt() ||
+                    nextType == Character.ENCLOSING_MARK.toInt()
+                if (nextIsMark || nextCp == 0x200D ||
+                    lastCp == 0x09CD || lastCp == 0x200D
+                ) {
+                    cut -= Character.charCount(lastCp)
+                } else {
+                    break
+                }
+            }
+            return text.substring(0, cut)
         }
+
+        internal fun formatSize(bytes: Long): String =
+            WorkingPanelData.bnDigits(
+                when {
+                    bytes < 1024 -> "$bytes B"
+                    bytes < 1024 * 1024 -> "${bytes / 1024} KB"
+                    else -> String.format(
+                        java.util.Locale.US, "%.1f MB",
+                        bytes / (1024.0 * 1024.0),
+                    )
+                },
+            )
 
         private fun mimeForExtension(ext: String): String = when (ext) {
             "jpg", "jpeg" -> "image/jpeg"

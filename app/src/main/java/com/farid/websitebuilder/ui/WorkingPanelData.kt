@@ -70,11 +70,17 @@ object WorkingPanelData {
         timeZone: TimeZone = TimeZone.getDefault(),
     ): WorkingDayGroup {
         // Undated rows are live steps happening right now.
-        val ts = timestampMs ?: return WorkingDayGroup.TODAY
+        // Future timestamps (clock skew) clamp to now: today, never earlier.
+        val ts = (timestampMs ?: return WorkingDayGroup.TODAY).coerceAtMost(nowMs)
         val startToday = startOfDayMs(nowMs, timeZone)
+        // Calendar arithmetic, not -86_400_000: DST days are 23/25h long.
+        val cal = Calendar.getInstance(timeZone)
+        cal.timeInMillis = startToday
+        cal.add(Calendar.DAY_OF_YEAR, -1)
+        val startYesterday = cal.timeInMillis
         return when {
             ts >= startToday -> WorkingDayGroup.TODAY
-            ts >= startToday - DAY_MS -> WorkingDayGroup.YESTERDAY
+            ts >= startYesterday -> WorkingDayGroup.YESTERDAY
             else -> WorkingDayGroup.EARLIER
         }
     }
@@ -121,7 +127,7 @@ object WorkingPanelData {
 
     /** True when anything is running/queued or the agent job is live. */
     fun isWorking(tasks: List<WorkingTask>, agentRunning: Boolean): Boolean =
-        agentRunning || tasks.any { it.status == WorkingTaskStatus.RUNNING }
+        agentRunning || tasks.any { it.isActive }
 
     /** Tasks that belong to today (for the header count + share text). */
     fun todayTasks(
@@ -203,7 +209,7 @@ object WorkingPanelData {
         nowMs: Long,
         timeZone: TimeZone = TimeZone.getDefault(),
     ): String {
-        val diffMs = nowMs - timestampMs
+        val diffMs = (nowMs - timestampMs).coerceAtLeast(0L)
         return when {
             diffMs < 60_000L -> "এইমাত্র"
             diffMs < 3_600_000L -> "${bnNumber(diffMs / 60_000L)} মিনিট আগে"
@@ -319,7 +325,7 @@ object WorkingPanelData {
         val running = today.count { it.status == WorkingTaskStatus.RUNNING }
         val failed = today.count { it.status == WorkingTaskStatus.FAILED }
         val builder = StringBuilder()
-        builder.append(assistantName).append(" — আজকের কাজ\n")
+        builder.append(sanitizeShareText(assistantName)).append(" — আজকের কাজ\n")
         if (today.isEmpty()) {
             builder.append("আজ এখনো কোনো কাজ হয়নি।")
             return builder.toString()
@@ -338,7 +344,8 @@ object WorkingPanelData {
                 WorkingTaskStatus.QUEUED -> "○"
                 WorkingTaskStatus.INFO -> "•"
             }
-            builder.append(mark).append(' ').append(task.title).append('\n')
+            builder.append(mark).append(' ')
+                .append(sanitizeShareText(task.title)).append('\n')
         }
         if (today.size > MAX_SHARE_TASKS) {
             builder.append("…আরো ")
@@ -347,6 +354,16 @@ object WorkingPanelData {
         }
         return builder.toString().trimEnd()
     }
+
+    /** One line, no control chars, no path-like tokens (share privacy). */
+    internal fun sanitizeShareText(text: String): String =
+        text.replace(Regex("[\\p{Cc}\\p{Cf}]+"), " ")
+            .split(Regex("\\s+"))
+            .filter { it.isNotBlank() }
+            .joinToString(" ") { token ->
+                if (token.contains('/') || token.contains('\\')) "…" else token
+            }
+            .ifBlank { "কাজ" }
 
     private const val DAY_MS = 86_400_000L
     private const val MAX_SHARE_TASKS = 12

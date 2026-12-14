@@ -291,3 +291,46 @@ class SseReadEventsTest {
         assertEquals(emptyList<SseEvent>(), seen)
     }
 }
+
+class SsePass2Test {
+
+    @Test
+    fun `bom prefixed stream keeps its first chunk`() {
+        val events = parseSse("\uFEFFdata: first\n\ndata: [DONE]\n\n")
+        assertEquals(
+            listOf(SseEvent("first"), SseEvent("[DONE]")),
+            events,
+        )
+        val seen = mutableListOf<SseEvent>()
+        readSseEvents(Buffer().writeUtf8("\uFEFFdata: first\n\ndata: [DONE]\n\n")) {
+            seen.add(it); true
+        }
+        assertEquals(listOf(SseEvent("first")), seen)
+    }
+
+    @Test
+    fun `cr-only line endings parse`() {
+        assertEquals(
+            listOf(SseEvent("a"), SseEvent("b")),
+            parseSse("data: a\r\rdata: b\r\r"),
+        )
+        val seen = mutableListOf<SseEvent>()
+        val sawDone = readSseEvents(
+            Buffer().writeUtf8("data: a\r\rdata: [DONE]\r\r"),
+        ) { seen.add(it); true }
+        assertTrue(sawDone)
+        assertEquals(listOf(SseEvent("a")), seen)
+    }
+
+    @Test
+    fun `overlong line fails instead of buffering forever`() {
+        val parser = SseParser()
+        var threw = false
+        try {
+            parser.feed("data: " + "x".repeat(1_100_000))
+        } catch (e: java.io.IOException) {
+            threw = true
+        }
+        assertTrue(threw)
+    }
+}

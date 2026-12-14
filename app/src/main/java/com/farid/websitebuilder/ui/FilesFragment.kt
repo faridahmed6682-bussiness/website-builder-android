@@ -42,7 +42,18 @@ import java.nio.charset.CodingErrorAction
  */
 class FilesFragment : Fragment() {
 
-    private data class Row(val file: File, val depth: Int, val expanded: Boolean)
+    /** Precomputed on IO so row binding does zero filesystem work. */
+    private data class Row(
+        val file: File,
+        val depth: Int,
+        val expanded: Boolean,
+        val name: String = file.name,
+        val isDirectory: Boolean = false,
+        val sizeBytes: Long = 0L,
+        val isProtected: Boolean = false,
+        val canonicalPath: String = "",
+        val isTruncationNote: Boolean = false,
+    )
 
     private var listView: ListView? = null
     private var emptyView: TextView? = null
@@ -73,7 +84,11 @@ class FilesFragment : Fragment() {
     private var loadGeneration = 0
     // Unsaved drafts stashed on chat switch, by canonical file path:
     // path -> (content on disk when stashed, draft text).
-    private val draftStash = mutableMapOf<String, Pair<String, String>>()
+    // LRU (access-ordered), capped in trimDraftStash: unbounded stash
+    // retained tens of MB across chats on a 4GB phone.
+    private val draftStash =
+        LinkedHashMap<String, Pair<String, String>>(16, 0.75f, true)
+    private var treeGeneration = 0
     // True when editingFile came from savedInstanceState (process
     // death): originalContent is unknown and must be re-read.
     private var restoredEditorPending = false
@@ -244,29 +259,70 @@ class FilesFragment : Fragment() {
 
     private fun rebuildRows() {
         val root = rootDir
-        rows = if (root != null && root.isDirectory) {
-            val out = mutableListOf<Row>()
-            appendChildren(root, depth = 0, out, ancestors = emptySet())
-            out
-        } else {
-            emptyList()
-        }
-        adapter.notifyDataSetChanged()
-        val showEmpty = rows.isEmpty() && editingFile == null
-        emptyView?.visibility = if (showEmpty) View.VISIBLE else View.GONE
+        val generation = ++treeGeneration
+        val expandedSnapshot = expandedDirs.toSet()
+        // Visibility now; rows arrive from IO (tree walk off main).
         listView?.visibility = if (editingFile != null) View.GONE else View.VISIBLE
+        if (editingFile == null) emptyView?.visibility = View.GONE
+        Thread {
+            val built = if (root != null && root.isDirectory) {
+                val out = mutableListOf<Row>()
+                val truncated = booleanArrayOf(false)
+                appendChildren(
+                    root, root, depth = 0, out,
+                    ancestors = emptySet(),
+                    expandedSnapshot = expandedSnapshot,
+                    truncated = truncated,
+                )
+                if (truncated[0]) {
+                    out.add(
+                        Row(
+                            file = root,
+                            depth = 0,
+                            expanded = false,
+                            name = "আরো ফাইল আছে — তালিকা ছোট করে " +
+                                "দেখানো হচ্ছে",
+                            isTruncationNote = true,
+                        ),
+                    )
+                }
+                out
+            } else {
+                emptyList()
+            }
+            listView?.post {
+                if (generation != treeGeneration) return@post
+                rows = built
+                adapter.notifyDataSetChanged()
+                val showEmpty = rows.isEmpty() && editingFile == null
+                emptyView?.visibility =
+                    if (showEmpty) View.VISIBLE else View.GONE
+                listView?.visibility =
+                    if (editingFile != null) View.GONE else View.VISIBLE
+            }
+        }.start()
     }
 
     private fun appendChildren(
+        root: File,
         dir: File,
         depth: Int,
         out: MutableList<Row>,
-        ancestors: Set<String>
+        ancestors: Set<String>,
+        expandedSnapshot: Set<String>,
+        truncated: BooleanArray,
     ) {
         // Depth cap + ancestor set: a symlinked dir pointing at an
         // ancestor (still inside the root) would otherwise recurse
         // exponentially until MAX_ROWS.
-        if (out.size >= MAX_ROWS || depth > MAX_DEPTH) return
+        if (depth > MAX_DEPTH) {
+            truncated[0] = true
+            return
+        }
+        if (out.size >= MAX_ROWS) {
+            truncated[0] = true
+            return
+        }
         val dirPath = dir.canonicalPath
         if (dirPath in ancestors) return
         val children = dir.listFiles()
@@ -277,7 +333,7 @@ class FilesFragment : Fragment() {
                 // site can be inspected. Atomic-write temp files are
                 // not project files.
                 !(it.isDirectory && it.name in SKIPPED_UI_DIRS) &&
-                    !isTempFile(it.name) && isInsideRoot(it)
+                    !isTempFile(it.name) && isInside(root, it)
             }
             ?.sortedWith(
                 compareByDescending<File> { it.isDirectory }
@@ -285,23 +341,43 @@ class FilesFragment : Fragment() {
             )
             ?: return
         for (child in children) {
-            if (out.size >= MAX_ROWS) return
-            val expanded = child.isDirectory && child.canonicalPath in expandedDirs
-            out.add(Row(child, depth, expanded))
+            if (out.size >= MAX_ROWS) {
+                truncated[0] = true
+                return
+            }
+            val childPath = child.canonicalPath
+            val isDir = child.isDirectory
+            val expanded = isDir && childPath in expandedSnapshot
+            out.add(
+                Row(
+                    file = child,
+                    depth = depth,
+                    expanded = expanded,
+                    name = child.name,
+                    isDirectory = isDir,
+                    sizeBytes = if (isDir) 0L else child.length(),
+                    isProtected = !isDir && isProtectedEnvFile(child),
+                    canonicalPath = childPath,
+                ),
+            )
             if (expanded) {
-                appendChildren(child, depth + 1, out, ancestors + dirPath)
+                appendChildren(
+                    root, child, depth + 1, out, ancestors + dirPath,
+                    expandedSnapshot, truncated,
+                )
             }
         }
     }
 
     private fun onRowClicked(row: Row) {
+        if (row.isTruncationNote) return
         val file = row.file
         if (!isInsideRoot(file)) {
             toast("প্রজেক্টের বাইরের ফাইল খোলা যাবে না।")
             return
         }
-        if (file.isDirectory) {
-            val path = file.canonicalPath
+        if (row.isDirectory) {
+            val path = row.canonicalPath.ifBlank { file.canonicalPath }
             if (!expandedDirs.remove(path)) expandedDirs.add(path)
             rebuildRows()
         } else if (isProtectedEnvFile(file)) {
@@ -315,7 +391,7 @@ class FilesFragment : Fragment() {
         override fun getCount(): Int = rows.size
         override fun getItem(position: Int): Row = rows[position]
         override fun getItemId(position: Int): Long =
-            rows[position].file.canonicalPath.hashCode().toLong()
+            rows[position].canonicalPath.hashCode().toLong()
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
             val row = rows[position]
@@ -342,25 +418,33 @@ class FilesFragment : Fragment() {
                 basePad + (indentDepth * 24 * density).toInt(),
                 basePad, basePad, basePad
             )
-            textView.text = if (row.file.isDirectory) {
-                (if (row.expanded) "▾ " else "▸ ") + row.file.name + "/"
-            } else if (isProtectedEnvFile(row.file)) {
-                // Shown so the user knows it exists, marked protected:
-                // tapping it explains instead of opening the editor.
-                "• " + row.file.name + "  (" + formatSize(row.file.length()) +
-                    ") — সুরক্ষিত"
-            } else {
-                "• " + row.file.name + "  (" + formatSize(row.file.length()) + ")"
+            textView.text = when {
+                row.isTruncationNote -> "… " + row.name
+                row.isDirectory ->
+                    (if (row.expanded) "▾ " else "▸ ") + row.name + "/"
+                row.isProtected ->
+                    // Shown so the user knows it exists, marked
+                    // protected: tapping explains, never opens.
+                    "• " + row.name + "  (" + formatSize(row.sizeBytes) +
+                        ") — সুরক্ষিত"
+                else ->
+                    "• " + row.name + "  (" + formatSize(row.sizeBytes) + ")"
             }
             return textView
         }
     }
 
-    private fun formatSize(bytes: Long): String = when {
-        bytes < 1024 -> "$bytes B"
-        bytes < 1024 * 1024 -> "${bytes / 1024} KB"
-        else -> String.format("%.1f MB", bytes / (1024.0 * 1024.0))
-    }
+    private fun formatSize(bytes: Long): String =
+        WorkingPanelData.bnDigits(
+            when {
+                bytes < 1024 -> "$bytes B"
+                bytes < 1024 * 1024 -> "${bytes / 1024} KB"
+                else -> String.format(
+                    java.util.Locale.US, "%.1f MB",
+                    bytes / (1024.0 * 1024.0),
+                )
+            },
+        )
 
     // ---- Editor -------------------------------------------------------------
 
@@ -522,8 +606,27 @@ class FilesFragment : Fragment() {
         val draft = editor?.text?.toString() ?: editorDraft
         if (file != null && draft != null && draft != originalContent) {
             draftStash[file.canonicalPath] = originalContent to draft
+            trimDraftStash()
         }
         closeEditor(removeStash = false)
+    }
+
+    /** Cap stash at 5 entries / ~1M chars total, evicting oldest. */
+    private fun trimDraftStash() {
+        fun totalChars(): Int =
+            draftStash.values.sumOf { it.first.length + it.second.length }
+        while (draftStash.size > MAX_STASH_ENTRIES ||
+            (draftStash.size > 1 && totalChars() > MAX_STASH_CHARS)
+        ) {
+            val eldest = draftStash.keys.firstOrNull() ?: break
+            draftStash.remove(eldest)
+        }
+        if (draftStash.size == 1 && totalChars() > MAX_STASH_CHARS) {
+            // One huge draft: keep the draft, drop the re-readable
+            // original copy to halve retention.
+            val key = draftStash.keys.first()
+            draftStash[key] = "" to draftStash.getValue(key).second
+        }
     }
 
     private fun closeEditor(removeStash: Boolean = true) {
@@ -546,6 +649,15 @@ class FilesFragment : Fragment() {
 
     private fun updateSaveEnabled() {
         btnSave?.isEnabled = isDirty()
+        val file = editingFile ?: return
+        val draftLength = editor?.text?.length ?: 0
+        editorTitle?.text = relativePath(file) + if (
+            isDirty() && draftLength > MAX_SAVED_DRAFT_CHARS
+        ) {
+            "  •  বড় খসড়া — অ্যাপ বন্ধ হলে থাকবে না, সেভ করুন"
+        } else {
+            ""
+        }
     }
 
     private fun confirmDiscardIfDirty(action: () -> Unit) {
@@ -554,6 +666,12 @@ class FilesFragment : Fragment() {
             return
         }
         val ctx = context ?: return
+        val activity = ctx as? android.app.Activity
+        if (activity != null &&
+            (activity.isFinishing || activity.isDestroyed)
+        ) {
+            return
+        }
         AlertDialog.Builder(ctx)
             .setTitle("অসংরক্ষিত পরিবর্তন")
             .setMessage("পরিবর্তনগুলো সংরক্ষণ করা হয়নি। ফেলে দিয়ে এগিয়ে যাবেন?")
@@ -667,7 +785,9 @@ class FilesFragment : Fragment() {
         // Matches ProjectFiles.MAX_WRITE_BYTES so the editor cannot
         // save a file the agent's own tools would refuse to write.
         private const val MAX_SAVE_BYTES = 2 * 1024 * 1024
-        private const val MAX_SAVED_DRAFT_CHARS = 100_000
+        private const val MAX_SAVED_DRAFT_CHARS = 30_000
+        private const val MAX_STASH_ENTRIES = 5
+        private const val MAX_STASH_CHARS = 1_000_000
         private val SKIPPED_UI_DIRS = setOf(".git", "node_modules", ".gradle")
 
         // NOTE: no "env" extension / ".env" filename here on purpose —

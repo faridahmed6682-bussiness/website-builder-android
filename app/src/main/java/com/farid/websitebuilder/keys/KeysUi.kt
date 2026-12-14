@@ -1,6 +1,8 @@
 package com.farid.websitebuilder.keys
 
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.os.Bundle
 import android.text.InputType
@@ -8,6 +10,7 @@ import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
@@ -57,6 +60,17 @@ class KeysFragment : Fragment() {
         container: ViewGroup?,
         savedInstanceState: Bundle?,
     ): View = KeysPanel(requireContext(), lifecycleScope).root
+
+    override fun onResume() {
+        super.onResume()
+        // Keys on screen: no screenshots / screen recording (M6).
+        activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
+
+    override fun onPause() {
+        activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        super.onPause()
+    }
 }
 
 class KeysDialogFragment : DialogFragment() {
@@ -68,6 +82,7 @@ class KeysDialogFragment : DialogFragment() {
 
     override fun onStart() {
         super.onStart()
+        dialog?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         dialog?.window?.setLayout(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -85,7 +100,12 @@ class KeysDialogFragment : DialogFragment() {
  * Custom keys have no known endpoint, so they cannot be tested here.
  * The key value is used only as a header and is never logged.
  */
-internal data class KeyTestResult(val code: Int, val retryAfterSec: Long? = null)
+internal data class KeyTestResult(
+    val code: Int,
+    val retryAfterSec: Long? = null,
+    /** Scrubbed body snippet for 403/429 classification; never shown. */
+    val errorText: String? = null,
+)
 internal object KeyTester {
     // Shared guarded client: no cleartext, no HTTPS->HTTP downgrade,
     // credential headers stripped on cross-host redirects (audit A5).
@@ -124,6 +144,20 @@ internal object KeyTester {
                         // classification) instead of a blind 65 s.
                         retryAfterSec = response.header("Retry-After")
                             ?.trim()?.toLongOrNull(),
+                        // Classification only (leaked-403 / daily-429):
+                        // scrubbed of the key value, capped, never
+                        // displayed or logged.
+                        errorText = if (response.code == 403 ||
+                            response.code == 429
+                        ) {
+                            runCatching {
+                                response.peekBody(4096).string()
+                            }.getOrNull()
+                                ?.replace(value, "***")
+                                ?.take(512)
+                        } else {
+                            null
+                        },
                     )
                 }
             } catch (e: IOException) {
@@ -145,6 +179,11 @@ private class KeysPanel(
     private val bulkInput: EditText
     private val groupInput: EditText
     private val providerSpinner: Spinner
+    private lateinit var addButton: Button
+
+    /** Key ids with a test in flight (audit L9: no double probes). */
+    private val testingIds = mutableSetOf<String>()
+    private var refreshGeneration = 0
 
     val root: View
 
@@ -169,7 +208,10 @@ private class KeysPanel(
             hint = "কী পেস্ট করুন — এক লাইনে একটা করে\n" +
                 "Gemini (AIza… / AQ.…), Groq (gsk_…), OpenRouter (sk-or-…) " +
                 "নিজে নিজে চেনা হবে"
+            // Masked while pasting (M6): full keys must not sit in
+            // plaintext for shoulder-surfing / accessibility readers.
             inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_VARIATION_PASSWORD or
                 InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                 InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             minLines = 3
@@ -201,7 +243,7 @@ private class KeysPanel(
         }
         column.addView(providerSpinner, matchWrap(topMargin = dp(8)))
 
-        val addButton = Button(context).apply {
+        addButton = Button(context).apply {
             text = "কী যোগ করুন"
             setOnClickListener { onAddClicked() }
         }
@@ -231,6 +273,12 @@ private class KeysPanel(
         column.addView(listContainer, matchWrap())
 
         root = ScrollView(context).apply { addView(column) }
+        if (store.storageWasReset) {
+            showStatus(
+                "সংরক্ষিত কী পড়া যায়নি বলে নতুন করে শুরু করা হয়েছে — " +
+                    "কীগুলো আবার যোগ করুন।",
+            )
+        }
         refresh()
     }
 
@@ -247,43 +295,92 @@ private class KeysPanel(
             4 -> KeyProvider.CUSTOM
             else -> null
         }
-        val result = store.addBulk(
-            text = pasted,
-            defaultProvider = defaultProvider,
-            group = groupInput.text.toString(),
-        )
+        val group = groupInput.text.toString()
         // Clear the paste box immediately: full keys should not stay
-        // on screen after adding.
+        // on screen while the add runs.
         bulkInput.text.clear()
-
-        val parts = mutableListOf<String>()
-        if (result.added > 0) parts += "যোগ হয়েছে ${result.added}টি"
-        if (result.exists > 0) parts += "আগে থেকেই ছিল ${result.exists}টি"
-        if (result.unrecognized > 0) {
-            parts += "চেনা যায়নি ${result.unrecognized}টি " +
-                "(provider বেছে দিয়ে আবার চেষ্টা করুন)"
+        addButton.isEnabled = false
+        scope.launch {
+            // Decrypt + commit off the main thread (audit M5).
+            val result = withContext(Dispatchers.IO) {
+                store.addBulk(
+                    text = pasted,
+                    defaultProvider = defaultProvider,
+                    group = group,
+                )
+            }
+            clearClipboardIfHolds(pasted)
+            addButton.isEnabled = true
+            val parts = mutableListOf<String>()
+            if (result.added > 0) parts += "যোগ হয়েছে ${result.added}টি"
+            if (result.exists > 0) parts += "আগে থেকেই ছিল ${result.exists}টি"
+            if (result.unrecognized > 0) {
+                parts += "চেনা যায়নি ${result.unrecognized}টি " +
+                    "(provider বেছে দিয়ে আবার চেষ্টা করুন)"
+            }
+            if (result.invalid > 0) parts += "ভুল/অসম্পূর্ণ ${result.invalid}টি"
+            if (result.truncated > 0) {
+                parts += "একবারে সর্বোচ্চ ${KeyCodec.MAX_BULK_TOKENS}টি — " +
+                    "${result.truncated}টি নেওয়া হয়নি, আবার পেস্ট করুন"
+            }
+            if (result.prefixOverrides > 0 && defaultProvider != null) {
+                parts += "${result.prefixOverrides}টি কী prefix দেখে " +
+                    "${defaultProvider.displayName} নয়, নিজের provider-এ রাখা হয়েছে"
+            }
+            showStatus(
+                if (parts.isEmpty()) "কিছু যোগ হয়নি।" else parts.joinToString(" • ")
+            )
+            refresh()
         }
-        if (result.invalid > 0) parts += "ভুল/অসম্পূর্ণ ${result.invalid}টি"
-        showStatus(
-            if (parts.isEmpty()) "কিছু যোগ হয়নি।" else parts.joinToString(" • ")
-        )
-        refresh()
+    }
+
+    /** Remove the pasted keys from the clipboard after adding (M6). */
+    private fun clearClipboardIfHolds(pasted: String) {
+        runCatching {
+            val clipboard = appContext.getSystemService(
+                Context.CLIPBOARD_SERVICE,
+            ) as? ClipboardManager ?: return
+            val clipText = clipboard.primaryClip
+                ?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)
+                ?.coerceToText(appContext)
+                ?.toString()
+            if (!clipText.isNullOrEmpty() &&
+                (clipText == pasted || clipText.trim() == pasted.trim())
+            ) {
+                clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
+            }
+        }
     }
 
     private fun refresh() {
-        val context = listContainer.context
-        listContainer.removeAllViews()
-        val statuses = pool.statuses()
-        if (statuses.isEmpty()) {
-            listContainer.addView(
-                text(context, "এখনো কোনো কী রাখা হয়নি। উপরে পেস্ট করে যোগ করুন।", 14f),
-                matchWrap(topMargin = dp(8)),
-            )
-            return
-        }
-        val now = System.currentTimeMillis()
-        for (status in statuses) {
-            listContainer.addView(keyRow(context, status, now), matchWrap(topMargin = dp(12)))
+        // statuses() decrypts every key: off the main thread (M5).
+        // Generation guard: a stale refresh must not overwrite a
+        // newer one.
+        val generation = ++refreshGeneration
+        scope.launch {
+            val statuses = withContext(Dispatchers.IO) { pool.statuses() }
+            if (generation != refreshGeneration) return@launch
+            val context = listContainer.context
+            listContainer.removeAllViews()
+            if (statuses.isEmpty()) {
+                listContainer.addView(
+                    text(
+                        context,
+                        "এখনো কোনো কী রাখা হয়নি। উপরে পেস্ট করে যোগ করুন।",
+                        14f,
+                    ),
+                    matchWrap(topMargin = dp(8)),
+                )
+                return@launch
+            }
+            val now = System.currentTimeMillis()
+            for (status in statuses) {
+                listContainer.addView(
+                    keyRow(context, status, now),
+                    matchWrap(topMargin = dp(12)),
+                )
+            }
         }
     }
 
@@ -304,24 +401,33 @@ private class KeysPanel(
         val buttons = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
         }
+        val testing = key.id in testingIds
         val testButton = Button(context).apply {
-            text = "টেস্ট করুন"
+            text = if (testing) "টেস্ট হচ্ছে…" else "টেস্ট করুন"
+            isEnabled = !testing
             setOnClickListener { onTestClicked(status, this) }
         }
         buttons.addView(testButton, wrapWrap())
         if (key.disabled) {
             val enableButton = Button(context).apply {
                 text = "চালু করুন"
+                isEnabled = !testing
                 setOnClickListener {
-                    pool.reEnable(key.id)
-                    showStatus("${key.provider.displayName} ${key.masked} আবার চালু করা হলো।")
-                    refresh()
+                    scope.launch {
+                        withContext(Dispatchers.IO) { pool.reEnable(key.id) }
+                        showStatus(
+                            "${key.provider.displayName} ${key.masked} " +
+                                "আবার চালু করা হলো।",
+                        )
+                        refresh()
+                    }
                 }
             }
             buttons.addView(enableButton, wrapWrap())
         }
         val deleteButton = Button(context).apply {
             text = "মুছুন"
+            isEnabled = !testing
             setOnClickListener { onDeleteClicked(status) }
         }
         buttons.addView(deleteButton, wrapWrap())
@@ -353,59 +459,112 @@ private class KeysPanel(
             showStatus("Custom কী-র টেস্টের ঠিকানা জানা নেই, তাই টেস্ট করা যাবে না।")
             return
         }
-        val value = store.keyValue(key.id)
-        if (value == null) {
-            showStatus("কীটি পাওয়া যাচ্ছে না। তালিকা আবার খুলুন।")
-            refresh()
-            return
-        }
+        if (!testingIds.add(key.id)) return // already testing (L9)
         button.isEnabled = false
         button.text = "টেস্ট হচ্ছে…"
         scope.launch {
-            val result = KeyTester.test(key.provider, value)
-            val code = result.code
-            when {
-                code in 200..299 -> {
-                    pool.recordTestSuccess(key.id)
-                    showStatus("✅ ${key.provider.displayName} ${key.masked} — কী ঠিক আছে।")
+            try {
+                val value = withContext(Dispatchers.IO) { store.keyValue(key.id) }
+                if (value == null) {
+                    showStatus("কীটি পাওয়া যাচ্ছে না। তালিকা আবার খুলুন।")
+                    return@launch
                 }
-                // Gemini reports a bad key as 400 API_KEY_INVALID, not
-                // 401 (the request shape here is fixed and valid, so a
-                // Gemini 400 from this test is the key). Same mapping
-                // the call path applies in core/Wiring.
-                code == 401 || (key.provider == KeyProvider.GEMINI && code == 400) -> {
-                    pool.recordFailure(key.id, 401)
-                    showStatus(
-                        "❌ ${key.provider.displayName} ${key.masked} — " +
-                            "কীটি গ্রহণ করা হয়নি (HTTP $code), বন্ধ করে দেওয়া হলো।"
-                    )
+                val result = KeyTester.test(key.provider, value)
+                val code = result.code
+                // Deleted while testing: record no verdict (L9).
+                val stillExists = withContext(Dispatchers.IO) {
+                    store.keyValue(key.id) != null
                 }
-                code == 403 -> {
-                    pool.recordFailure(key.id, code)
-                    showStatus(
-                        "❌ ${key.provider.displayName} ${key.masked} — " +
-                            "অনুমতি মেলেনি (HTTP 403), কিছুক্ষণ অপেক্ষায় রাখা হলো।"
-                    )
+                if (!stillExists) {
+                    showStatus("কীটি মুছে ফেলা হয়েছে, টেস্টের ফল রাখা হয়নি।")
+                    return@launch
                 }
-                code == 429 -> {
-                    pool.recordFailure(key.id, code, retryAfterSec = result.retryAfterSec)
-                    showStatus(
-                        "⚠️ ${key.provider.displayName} ${key.masked} — " +
-                            "কী ঠিক থাকতে পারে, কিন্তু এখন লিমিটে আটকে আছে (HTTP 429)।"
-                    )
+                if (code != 0) {
+                    // The probe reached the provider and burned quota.
+                    withContext(Dispatchers.IO) { pool.recordProbe(key.id) }
                 }
-                code == 0 -> {
-                    showStatus("ইন্টারনেটে পৌঁছানো যাচ্ছে না। সংযোগ দেখে আবার টেস্ট করুন।")
+                when {
+                    code in 200..299 -> {
+                        withContext(Dispatchers.IO) {
+                            pool.recordTestSuccess(key.id)
+                        }
+                        showStatus(
+                            "✅ ${key.provider.displayName} ${key.masked} — কী ঠিক আছে।",
+                        )
+                    }
+                    // Gemini reports a bad key as 400 API_KEY_INVALID,
+                    // not 401 (the request shape here is fixed and
+                    // valid, so a Gemini 400 from this test is the
+                    // key). Same mapping the call path applies in
+                    // core/Wiring.
+                    code == 401 ||
+                        (key.provider == KeyProvider.GEMINI && code == 400) -> {
+                        withContext(Dispatchers.IO) {
+                            pool.recordFailure(key.id, 401)
+                        }
+                        showStatus(
+                            "❌ ${key.provider.displayName} ${key.masked} — " +
+                                "কীটি গ্রহণ করা হয়নি (HTTP $code), " +
+                                "বন্ধ করে দেওয়া হলো।",
+                        )
+                    }
+                    code == 403 -> {
+                        val leaked = KeyPoolRules.isLeakedOrBlockedKey(
+                            result.errorText,
+                        )
+                        withContext(Dispatchers.IO) {
+                            pool.recordFailure(
+                                key.id,
+                                code,
+                                errorText = result.errorText,
+                            )
+                        }
+                        showStatus(
+                            if (leaked) {
+                                "❌ ${key.provider.displayName} ${key.masked} — " +
+                                    "কীটি ফাঁস/ব্লক হয়েছে বলে বন্ধ করে দেওয়া হলো।"
+                            } else {
+                                "❌ ${key.provider.displayName} ${key.masked} — " +
+                                    "অনুমতি মেলেনি (HTTP 403), " +
+                                    "কিছুক্ষণ অপেক্ষায় রাখা হলো।"
+                            },
+                        )
+                    }
+                    code == 429 -> {
+                        withContext(Dispatchers.IO) {
+                            pool.recordFailure(
+                                key.id,
+                                code,
+                                retryAfterSec = result.retryAfterSec,
+                                errorText = result.errorText,
+                            )
+                        }
+                        showStatus(
+                            "⚠️ ${key.provider.displayName} ${key.masked} — " +
+                                "কী ঠিক থাকতে পারে, কিন্তু এখন লিমিটে " +
+                                "আটকে আছে (HTTP 429)।",
+                        )
+                    }
+                    code == 0 -> {
+                        showStatus(
+                            "ইন্টারনেটে পৌঁছানো যাচ্ছে না। " +
+                                "সংযোগ দেখে আবার টেস্ট করুন।",
+                        )
+                    }
+                    else -> {
+                        // 400/404/5xx from the tester endpoint are not
+                        // proof the key is bad: do not park it (L2).
+                        showStatus(
+                            "⚠️ ${key.provider.displayName} ${key.masked} — " +
+                                "টেস্টে সমস্যা হয়েছে (HTTP $code)। " +
+                                "কী বন্ধ করা হয়নি।",
+                        )
+                    }
                 }
-                else -> {
-                    pool.recordFailure(key.id, code)
-                    showStatus(
-                        "⚠️ ${key.provider.displayName} ${key.masked} — " +
-                            "টেস্টে সমস্যা হয়েছে (HTTP $code)।"
-                    )
-                }
+            } finally {
+                testingIds.remove(key.id)
+                refresh()
             }
-            refresh()
         }
     }
 
@@ -418,10 +577,16 @@ private class KeysPanel(
                     "এটা ফেরত আনা যাবে না।"
             )
             .setPositiveButton("মুছুন") { _, _ ->
-                store.delete(key.id)
-                pool.forget(key.id)
-                showStatus("${key.provider.displayName} ${key.masked} মুছে ফেলা হলো।")
-                refresh()
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        store.delete(key.id)
+                        pool.forget(key.id)
+                    }
+                    showStatus(
+                        "${key.provider.displayName} ${key.masked} মুছে ফেলা হলো।",
+                    )
+                    refresh()
+                }
             }
             .setNegativeButton("না", null)
             .show()

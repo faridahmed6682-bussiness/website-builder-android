@@ -6,6 +6,7 @@ import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.TimeUnit
 import okhttp3.Call
+import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -48,7 +49,8 @@ object Http {
     val streaming: OkHttpClient by lazy {
         baseBuilder()
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS) // idle gap, not total stream time
+            .readTimeout(150, TimeUnit.SECONDS) // idle gap, not total stream time;
+            // first byte on queued free lanes (AI Horde) can take minutes (M4)
             .writeTimeout(30, TimeUnit.SECONDS)
             .callTimeout(0, TimeUnit.SECONDS) // unbounded; caller cancels
             .pingInterval(30, TimeUnit.SECONDS)
@@ -75,6 +77,15 @@ object Http {
             .build()
     }
 
+    private val sharedDispatcher = Dispatcher().apply {
+        // Parallel coders are the design point (up to 4); keep
+        // headroom but do not stampede a 4 GB phone's sockets.
+        maxRequests = 16
+        maxRequestsPerHost = 8
+    }
+
+    private val sharedConnectionPool = ConnectionPool()
+
     /** First origin (scheme://host:port) seen per call, to spot redirect hops. */
     private val firstOriginByCall: MutableMap<Call, String> =
         Collections.synchronizedMap(WeakHashMap())
@@ -84,7 +95,9 @@ object Http {
     )
 
     fun isLoopbackHost(host: String): Boolean {
-        var h = host.trim().lowercase()
+        // One trailing dot is the DNS root label: "localhost." is the
+        // same host as "localhost" (L11). Strip exactly one.
+        var h = host.trim().lowercase().removeSuffix(".")
         // Strip one matching pair of brackets around an IPv6 literal
         // only; a bracketed IPv4/name is not a valid host and must
         // fail closed.
@@ -126,6 +139,8 @@ object Http {
     fun isAllowedUrl(url: String): Boolean {
         val parsed = url.toHttpUrlOrNull()
             ?: return false
+        // Embedded credentials persist in prefs/logs and leak (L11).
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return false
         return parsed.isHttps || isLoopbackHost(parsed.host)
     }
 
@@ -139,10 +154,16 @@ object Http {
                         "Refusing cleartext http request to ${request.url.host}; https is required.",
                     )
                 }
+                // Only fill in our UA when the caller set none (L9):
+                // some callers must present their own.
                 chain.proceed(
-                    request.newBuilder()
-                        .header("User-Agent", USER_AGENT)
-                        .build(),
+                    if (request.header("User-Agent") == null) {
+                        request.newBuilder()
+                            .header("User-Agent", USER_AGENT)
+                            .build()
+                    } else {
+                        request
+                    },
                 )
             }
             .addNetworkInterceptor { chain ->
@@ -186,13 +207,14 @@ object Http {
                 }
                 chain.proceed(guarded)
             }
-            .dispatcher(
-                Dispatcher().apply {
-                    // Parallel coders are the design point (up to 4); keep
-                    // headroom but do not stampede a 4 GB phone's sockets.
-                    maxRequests = 16
-                    maxRequestsPerHost = 8
-                },
-            )
-            .retryOnConnectionFailure(true)
+            // One dispatcher + connection pool shared by all three
+            // clients (L9): per-host limits and TLS reuse compose, and
+            // a small phone does not carry three thread pools.
+            .dispatcher(sharedDispatcher)
+            .connectionPool(sharedConnectionPool)
+            // No silent resend (M5): chat/GitHub POST bodies here are
+            // repeatable, so OkHttp's connection-failure retry could
+            // submit the same non-idempotent request twice. Router
+            // fallback handles transient failures at a higher level.
+            .retryOnConnectionFailure(false)
 }

@@ -18,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 
@@ -31,23 +32,40 @@ import okhttp3.Request
  *    before keyless lanes whose per-IP budgets are shared);
  *  - `Http.discovery` bounds each probe to ~8 s (via
  *    [OpenAiCompatClient.listModels]);
- *  - at most [maxKeysPerRun] keys per run, oldest-checked first, so a
- *    200-key pool rotates through periodic runs instead of stampeding
- *    providers (each key is a separate project/account, so one models
- *    call per key is well inside per-key limits; the cap is about total
- *    run time and politeness, and the UI reports how many were deferred).
+ *  - keyless lanes are probed FIRST (their verdicts feed auto-skip, so
+ *    a slow key sweep must never starve them), then at most
+ *    [maxKeysPerRun] keys, oldest-checked first, so a 200-key pool
+ *    rotates through periodic runs instead of stampeding providers;
+ *  - a hard run deadline ([runBudgetMs]) stops starting new probes, so
+ *    a run always finishes well inside WorkManager's ~10 min limit
+ *    (worst case at defaults: 4 lanes + 40 keys, ~6.2 min);
+ *  - one run at a time process-wide: an overlapping call (worker +
+ *    manual UI check) returns the stored snapshot immediately with
+ *    `alreadyRunning` instead of double-probing every key/lane;
+ *  - known-dead disabled keys are re-probed at most daily, keys inside
+ *    a quota/forbidden park window are not re-probed until it lapses,
+ *    and manually disabled keys sort behind enabled ones (a manual
+ *    `force` check overrides all three).
  *
  * Side effects on the key pool are deliberately narrow — only definitive
  * signals are fed back, mirroring the Keys screen's manual test:
  *  - DEAD_401 → `KeyPool.recordFailure(401)` (disables the key);
  *  - QUOTA_429 → `KeyPool.recordFailure(429, retryAfter, snippet)` (parks
- *    per-minute or to Pacific midnight, exactly like a real call);
+ *    per-minute or to Pacific midnight, exactly like a real call). The
+ *    snippet is forwarded only when this slice's stricter classifier
+ *    already judged the 429 daily, so the pool's weaker daily markers
+ *    cannot park a per-minute 429 to midnight on an incidental word;
+ *  - FORBIDDEN_403 → `KeyPool.recordFailure(403)` (15 min pool park,
+ *    same as a real call; previously the verdict was recorded but the
+ *    Router kept selecting the key);
+ *  - OK with OpenRouter `limit_remaining <= 0` → treated as QUOTA_429
+ *    (parked 1 h): the key answers but cannot spend;
  *  - OK on a key this system previously found DEAD → revived via
  *    `recordTestSuccess`. A key the user disabled manually (never found
  *    dead here) is reported but NOT revived, and an OK probe never
  *    clears a quota park (models list ≠ generation quota; see
  *    [HealthStatus] docs).
- * Transient verdicts (5xx/timeout/network/403) never park a key — real
+ * Transient verdicts (5xx/timeout/network) never park a key — real
  * calls through the Router remain the authority there. Lanes have no
  * pool; their verdicts feed [HealthGate] auto-skip instead.
  *
@@ -188,9 +206,13 @@ data class HealthRunResult(
     val snapshot: HealthSnapshot,
     /** Probes actually sent this run. */
     val probed: Int,
-    /** Own keys deferred to a later run by the per-run cap. */
+    /** Eligible own keys deferred by the per-run cap / deadline. */
     val deferredKeys: Int,
     val cancelled: Boolean = false,
+    /** Run stopped early (deadline): snapshot keeps its old freshness. */
+    val partial: Boolean = false,
+    /** Another run was already in flight; nothing was probed. */
+    val alreadyRunning: Boolean = false,
 )
 
 class ApiHealthChecker(
@@ -203,68 +225,169 @@ class ApiHealthChecker(
     private val staggerMs: Long = DEFAULT_STAGGER_MS,
     private val laneStaggerMs: Long = DEFAULT_LANE_STAGGER_MS,
     private val maxKeysPerRun: Int = DEFAULT_MAX_KEYS_PER_RUN,
+    private val runBudgetMs: Long = DEFAULT_RUN_BUDGET_MS,
 ) {
 
     /**
-     * Check own keys (oldest-checked first, capped) then all keyless
-     * lanes, merge into the stored snapshot and persist it — including
-     * partial progress if cancelled, since every entry carries its own
-     * timestamp. [onProgress] fires on the caller's dispatcher after
-     * each probe with (done, totalPlanned, entry).
+     * Check keyless lanes first, then own keys (oldest-checked first,
+     * capped), merge into the stored snapshot and persist it — including
+     * partial progress if cancelled or the run deadline hits, since
+     * every entry carries its own timestamp. A partial/cancelled run
+     * does NOT refresh the snapshot's `checkedAtMs`, so staleness logic
+     * still triggers a sooner recheck instead of treating one probe as
+     * a fresh full sweep. [force] is the manual-check override: dead,
+     * parked and disabled keys are probed too and the per-run cap is
+     * lifted (the deadline still applies). [onProgress] fires on the
+     * caller's dispatcher after each probe with (done, totalPlanned,
+     * entry). Overlapping calls never double-probe: the second returns
+     * at once with `alreadyRunning = true`.
      */
     suspend fun checkAll(
         includeKeys: Boolean = true,
         includeLanes: Boolean = true,
+        force: Boolean = false,
         onProgress: (done: Int, total: Int, entry: HealthEntry) -> Unit = { _, _, _ -> },
     ): HealthRunResult {
+        if (!runMutex.tryLock()) {
+            return HealthRunResult(
+                snapshot = healthStore.load(),
+                probed = 0,
+                deferredKeys = 0,
+                alreadyRunning = true,
+            )
+        }
+        try {
+            return checkAllLocked(includeKeys, includeLanes, force, onProgress)
+        } finally {
+            runMutex.unlock()
+        }
+    }
+
+    private suspend fun checkAllLocked(
+        includeKeys: Boolean,
+        includeLanes: Boolean,
+        force: Boolean,
+        onProgress: (done: Int, total: Int, entry: HealthEntry) -> Unit,
+    ): HealthRunResult {
         val runStartedMs = clock()
+        val deadlineMs = if (runBudgetMs > 0L) {
+            runStartedMs + runBudgetMs
+        } else {
+            Long.MAX_VALUE
+        }
         val previous = healthStore.load()
         val merged = previous.entries.associateBy { it.id }.toMutableMap()
 
         val keys = if (includeKeys) keyStore.listMasked() else emptyList()
-        val orderedKeys = keys.sortedWith(
+        // Custom keys have no probe endpoint: record them without
+        // spending a probe slot, cap count or deadline budget.
+        val (customKeys, probeableKeys) = keys.partition {
+            it.provider == KeyProvider.CUSTOM
+        }
+        for (key in customKeys) {
+            merged[key.id] = HealthEntry(
+                id = key.id,
+                kind = HealthKind.KEY,
+                providerId = key.provider.id,
+                providerName = key.provider.displayName,
+                maskedLabel = key.masked,
+                group = key.group,
+                status = HealthStatus.UNCHECKABLE,
+                disabled = key.disabled,
+                checkedAtMs = clock(),
+            )
+        }
+        val eligibleKeys = probeableKeys.filter { key ->
+            if (force) {
+                true
+            } else {
+                val prev = previous.entry(key.id)
+                val deadFresh = key.disabled &&
+                    prev?.status == HealthStatus.DEAD_401 &&
+                    runStartedMs - prev.checkedAtMs < DEAD_RECHECK_MS
+                val parked = prev != null && prev.isSkipped(runStartedMs) &&
+                    (prev.status == HealthStatus.QUOTA_429 ||
+                        prev.status == HealthStatus.FORBIDDEN_403)
+                !deadFresh && !parked
+            }
+        }
+        val orderedKeys = eligibleKeys.sortedWith(
             compareBy(
+                { key: MaskedKey ->
+                    // Enabled first, manually disabled next, dead-due last.
+                    when {
+                        !key.disabled -> 0
+                        previous.entry(key.id)?.status ==
+                            HealthStatus.DEAD_401 -> 2
+                        else -> 1
+                    }
+                },
                 { merged[it.id]?.checkedAtMs ?: 0L }, // never/oldest first
                 { it.provider.id },
                 { it.addedAtMs },
             ),
         )
-        val keysToProbe = orderedKeys.take(maxKeysPerRun)
-        val deferred = orderedKeys.size - keysToProbe.size
+        val keysToProbe = if (force) {
+            orderedKeys
+        } else {
+            orderedKeys.take(maxKeysPerRun.coerceAtLeast(0))
+        }
         val lanes = if (includeLanes) Providers.keylessLanes else emptyList()
-        val total = keysToProbe.size + lanes.size
+        val total = lanes.size + keysToProbe.size
 
         var done = 0
-        var cancelled = false
+        var probedKeys = 0
+        var partial = false
         try {
-            for (key in keysToProbe) {
-                currentCoroutineContext().ensureActive()
-                if (done > 0) delay(staggerMs)
-                val entry = checkKey(key, previous.entry(key.id))
-                merged[entry.id] = entry
-                done++
-                onProgress(done, total, entry)
-            }
+            // Lanes first: their verdicts feed auto-skip and must never
+            // be starved by a slow key sweep.
             for (lane in lanes) {
                 currentCoroutineContext().ensureActive()
+                if (clock() >= deadlineMs) {
+                    partial = true
+                    break
+                }
                 if (done > 0) delay(laneStaggerMs)
                 val entry = checkLane(lane)
                 merged[entry.id] = entry
                 done++
                 onProgress(done, total, entry)
             }
+            if (!partial) {
+                for (key in keysToProbe) {
+                    currentCoroutineContext().ensureActive()
+                    if (clock() >= deadlineMs) {
+                        partial = true
+                        break
+                    }
+                    if (done > 0) delay(staggerMs)
+                    val entry = checkKey(key, previous.entry(key.id))
+                    merged[entry.id] = entry
+                    done++
+                    probedKeys++
+                    onProgress(done, total, entry)
+                }
+            }
         } catch (e: CancellationException) {
-            cancelled = true
-            // Persist partial progress, then honour the cancellation.
-            saveMerged(merged, runStartedMs, keys, includeKeys)
+            // Persist partial progress at the OLD freshness, then honour
+            // the cancellation.
+            saveMerged(merged, previous.checkedAtMs, keys, includeKeys)
             throw e
         }
-        val snapshot = saveMerged(merged, runStartedMs, keys, includeKeys)
+        val completed = !partial && done == total
+        // Only a completed full sweep earns fresh checkedAtMs; a
+        // lanes-only or partial run must not mask stale key verdicts.
+        val checkedAtMs = if (completed && includeKeys && includeLanes) {
+            runStartedMs
+        } else {
+            previous.checkedAtMs
+        }
+        val snapshot = saveMerged(merged, checkedAtMs, keys, includeKeys)
         return HealthRunResult(
             snapshot = snapshot,
             probed = done,
-            deferredKeys = deferred,
-            cancelled = cancelled,
+            deferredKeys = (eligibleKeys.size - probedKeys).coerceAtLeast(0),
+            partial = !completed,
         )
     }
 
@@ -275,7 +398,7 @@ class ApiHealthChecker(
      */
     private fun saveMerged(
         merged: Map<String, HealthEntry>,
-        runStartedMs: Long,
+        checkedAtMs: Long,
         currentKeys: List<MaskedKey>,
         keysIncluded: Boolean,
     ): HealthSnapshot {
@@ -297,7 +420,7 @@ class ApiHealthChecker(
                 { it.maskedLabel },
             ),
         )
-        val snapshot = HealthSnapshot(entries = ordered, checkedAtMs = runStartedMs)
+        val snapshot = HealthSnapshot(entries = ordered, checkedAtMs = checkedAtMs)
         healthStore.save(snapshot)
         return snapshot
     }
@@ -327,16 +450,24 @@ class ApiHealthChecker(
         val startedMs = clock()
         val result = withContext(Dispatchers.IO) { probe.probe(provider, value) }
         val now = clock()
-        val status = HealthClassifier.classify(
+        val probedStatus = HealthClassifier.classify(
             httpStatus = result.httpStatus,
             errorSnippet = result.errorSnippet,
             timedOut = result.timedOut,
             modelCount = result.modelCount,
         )
-        val daily = HealthClassifier.isDailyQuota(
+        // OpenRouter key that answers but cannot spend: quota, not OK.
+        val limitExhausted = probedStatus == HealthStatus.OK &&
+            (result.limitRemainingUsd?.let { it <= 0.0 } == true)
+        val status = if (limitExhausted) {
+            HealthStatus.QUOTA_429
+        } else {
+            probedStatus
+        }
+        val daily = !limitExhausted && HealthClassifier.isDailyQuota(
             result.httpStatus, result.retryAfterSec, result.errorSnippet,
         )
-        applyKeyVerdict(key, previous, status, result)
+        applyKeyVerdict(key, previous, status, result, limitExhausted)
         return base.copy(
             status = status,
             httpStatus = result.httpStatus,
@@ -353,7 +484,12 @@ class ApiHealthChecker(
             },
             checkedAtMs = now,
             skipUntilMs = HealthClassifier.skipUntilMs(
-                status, HealthKind.KEY, now, result.retryAfterSec, daily,
+                status,
+                HealthKind.KEY,
+                now,
+                if (limitExhausted) LIMIT_EXHAUSTED_PARK_SEC
+                else result.retryAfterSec,
+                daily,
             ),
         )
     }
@@ -364,17 +500,46 @@ class ApiHealthChecker(
         previous: HealthEntry?,
         status: HealthStatus,
         result: ProbeResult,
+        limitExhausted: Boolean = false,
     ) {
         when (status) {
             HealthStatus.DEAD_401 ->
                 keyPool.recordFailure(key.id, httpCode = 401)
 
-            HealthStatus.QUOTA_429 -> keyPool.recordFailure(
-                key.id,
-                httpCode = 429,
-                retryAfterSec = result.retryAfterSec,
-                errorText = result.errorSnippet,
-            )
+            HealthStatus.QUOTA_429 -> if (limitExhausted) {
+                keyPool.recordFailure(
+                    key.id,
+                    httpCode = 429,
+                    retryAfterSec = LIMIT_EXHAUSTED_PARK_SEC,
+                )
+            } else {
+                val daily = HealthClassifier.isDailyQuota(
+                    result.httpStatus, result.retryAfterSec, result.errorSnippet,
+                )
+                keyPool.recordFailure(
+                    key.id,
+                    httpCode = 429,
+                    retryAfterSec = result.retryAfterSec,
+                    // Forward the snippet ONLY when the stricter health
+                    // classifier already judged this daily. The pool
+                    // re-derives daily-ness with weaker markers (bare
+                    // "daily"/"rpd"); forwarding a per-minute body let
+                    // an incidental word park the key to midnight. The
+                    // tag guarantees the pool reaches the same daily
+                    // verdict the health classifier reached. (Keys slice:
+                    // give recordFailure an explicit daily flag and drop
+                    // the tag.)
+                    errorText = if (daily) {
+                        (result.errorSnippet.orEmpty() +
+                            " daily quota exceeded").trim()
+                    } else {
+                        null
+                    },
+                )
+            }
+
+            HealthStatus.FORBIDDEN_403 ->
+                keyPool.recordFailure(key.id, httpCode = 403)
 
             HealthStatus.OK -> {
                 // Revive only a key this system itself found dead; a
@@ -423,7 +588,23 @@ class ApiHealthChecker(
     companion object {
         const val DEFAULT_STAGGER_MS = 350L
         const val DEFAULT_LANE_STAGGER_MS = 1_000L
-        const val DEFAULT_MAX_KEYS_PER_RUN = 100
+
+        // 40 keys x (8 s probe + 0.35 s stagger) + 4 lanes x 9 s
+        // is ~6.2 min worst case, inside WorkManager's ~10 min limit.
+        const val DEFAULT_MAX_KEYS_PER_RUN = 40
+
+        /** Stop starting new probes after this long, whatever the cap. */
+        const val DEFAULT_RUN_BUDGET_MS = 8 * 60_000L
+
+        /** Known-dead disabled keys are re-probed at most this often. */
+        const val DEAD_RECHECK_MS = 24 * 60 * 60_000L
+
+        /** Park for an OpenRouter key with no spend left. */
+        const val LIMIT_EXHAUSTED_PARK_SEC = 3_600L
+
+        // Process-wide: worker, manual UI check and runNow each build
+        // their own checker instance.
+        private val runMutex = Mutex()
 
         /** A snapshot older than this is stale (matches the 6 h worker). */
         const val STALE_AFTER_MS = 6 * 60 * 60_000L

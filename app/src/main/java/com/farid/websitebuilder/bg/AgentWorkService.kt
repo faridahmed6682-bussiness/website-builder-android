@@ -24,6 +24,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** One agent turn handed to [AgentWorkService]. IDs only — never payloads. */
@@ -69,9 +73,19 @@ data class AgentWorkUiState(
  */
 object AgentCheckpoint {
     private const val PREFS = "agent_work_checkpoint"
+    private const val KEY_QUEUE = "queue_json"
     const val STATE_RUNNING = "running"
     const val STATE_NEEDS_INPUT = "needs_input"
     const val STATE_INTERRUPTED = "interrupted"
+    const val STATE_QUEUED = "queued"
+
+    /**
+     * BG-08: checkpoints older than this are stale — the turn text /
+     * context no longer matches what the user is doing. [load] and
+     * [loadQueue] clear and hide them instead of re-prompting on
+     * every boot/update forever.
+     */
+    const val EXPIRY_MS = 48L * 60 * 60 * 1000
 
     data class Checkpoint(
         val jobId: String,
@@ -94,17 +108,106 @@ object AgentCheckpoint {
     fun load(context: Context): Checkpoint? {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val jobId = prefs.getString("jobId", null) ?: return null
-        return Checkpoint(
+        val checkpoint = Checkpoint(
             jobId = jobId,
             chatId = prefs.getString("chatId", null),
             label = prefs.getString("label", "কাজ চলছে…") ?: "কাজ চলছে…",
             state = prefs.getString("state", STATE_INTERRUPTED) ?: STATE_INTERRUPTED,
             updatedAtMs = prefs.getLong("updatedAtMs", 0L)
         )
+        // BG-08 expiry, enforced here so every reader (boot receiver,
+        // resume worker, App.surfaceInterruptedCheckpoint) agrees.
+        if (System.currentTimeMillis() - checkpoint.updatedAtMs > EXPIRY_MS) {
+            clear(context)
+            return null
+        }
+        return checkpoint
     }
 
+    /** Clears only the single checkpoint slot, never the persisted queue. */
     fun clear(context: Context) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .remove("jobId")
+            .remove("chatId")
+            .remove("label")
+            .remove("state")
+            .remove("updatedAtMs")
+            .apply()
+    }
+
+    /**
+     * BG-05: one persisted queued/deferred job. [state] is
+     * [STATE_QUEUED] for a job waiting behind the running turn, or
+     * [STATE_NEEDS_INPUT] / [STATE_INTERRUPTED] for a finished job
+     * whose checkpoint the next queued job would otherwise overwrite.
+     */
+    data class QueuedJob(
+        val job: AgentJob,
+        val state: String,
+        val updatedAtMs: Long
+    )
+
+    @Synchronized
+    fun saveQueue(context: Context, entries: List<QueuedJob>) {
+        val array = JSONArray()
+        for (entry in entries) {
+            array.put(
+                JSONObject()
+                    .put("jobId", entry.job.jobId)
+                    .put("chatId", entry.job.chatId ?: JSONObject.NULL)
+                    .put("label", entry.job.label)
+                    .put("state", entry.state)
+                    .put("updatedAtMs", entry.updatedAtMs)
+            )
+        }
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_QUEUE, array.toString())
+            .apply()
+    }
+
+    @Synchronized
+    fun loadQueue(context: Context): List<QueuedJob> {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_QUEUE, null) ?: return emptyList()
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val now = System.currentTimeMillis()
+        val entries = mutableListOf<QueuedJob>()
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            val jobId = obj.optString("jobId").takeIf { it.isNotBlank() } ?: continue
+            val updatedAtMs = obj.optLong("updatedAtMs", 0L)
+            if (now - updatedAtMs > EXPIRY_MS) continue // BG-08
+            entries.add(
+                QueuedJob(
+                    job = AgentJob(
+                        jobId = jobId,
+                        chatId = obj.optString("chatId").takeIf {
+                            it.isNotBlank() && it != "null"
+                        },
+                        label = obj.optString("label", "কাজ চলছে…")
+                            .takeIf { it.isNotBlank() } ?: "কাজ চলছে…"
+                    ),
+                    state = obj.optString("state", STATE_QUEUED)
+                        .takeIf { it.isNotBlank() } ?: STATE_QUEUED,
+                    updatedAtMs = updatedAtMs
+                )
+            )
+        }
+        if (entries.size != array.length()) saveQueue(context, entries)
+        return entries
+    }
+
+    @Synchronized
+    fun removeQueued(context: Context, jobId: String) {
+        val remaining = loadQueue(context).filter { it.job.jobId != jobId }
+        saveQueue(context, remaining)
+    }
+
+    @Synchronized
+    fun clearQueue(context: Context) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .remove(KEY_QUEUE)
+            .apply()
     }
 }
 
@@ -126,6 +229,17 @@ object PendingTurnStore {
     private const val PREFS = "pending_turns"
     private const val KEY_MAP = "turns_json"
     private const val MAX_TEXT_CHARS = 100_000
+    // BG-17: the map must not grow unbounded (one entry per chat,
+    // kept after failure). Oldest entries are evicted past these caps.
+    private const val MAX_ENTRIES = 24
+    private const val MAX_TOTAL_CHARS = 400_000
+
+    private val saveExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "pending-turn-store").apply { isDaemon = true }
+    }
+
+    @Volatile
+    private var pendingSave: Future<*>? = null
 
     data class StoredTurn(val text: String, val mode: String)
 
@@ -135,34 +249,92 @@ object PendingTurnStore {
         val map = loadMap(context)
         map.put(
             sessionId,
-            JSONObject().put("text", text).put("mode", mode),
+            JSONObject()
+                .put("text", text)
+                .put("mode", mode)
+                .put("ts", System.currentTimeMillis()),
         )
+        evictOldest(map, keepSessionId = sessionId)
         writeMap(context, map)
     }
 
-    @Synchronized
-    fun load(context: Context, sessionId: String): StoredTurn? {
-        val entry = loadMap(context).optJSONObject(sessionId) ?: return null
-        val text = entry.optString("text")
-        if (text.isBlank()) return null
-        return StoredTurn(text, entry.optString("mode", "coder"))
+    /**
+     * BG-17: synchronous [save] does a full-map JSON rewrite +
+     * commit() — on the main thread (onStartCommand) that is jank /
+     * ANR risk as chats accumulate. [saveAsync] moves it to a
+     * dedicated executor; [load] / [clear] await the pending write
+     * first, so the runner can never read before the turn is stored.
+     * The only loss window is process death in the milliseconds
+     * before the executor runs.
+     */
+    fun saveAsync(context: Context, sessionId: String, text: String, mode: String) {
+        val appContext = context.applicationContext
+        pendingSave = runCatching {
+            saveExecutor.submit { save(appContext, sessionId, text, mode) }
+        }.getOrNull()
     }
 
-    @Synchronized
+    private fun awaitPendingSave() {
+        val future = pendingSave ?: return
+        runCatching { future.get(5, TimeUnit.SECONDS) }
+        if (pendingSave === future) pendingSave = null
+    }
+
+    fun load(context: Context, sessionId: String): StoredTurn? {
+        awaitPendingSave()
+        return synchronized(this) {
+            val entry = loadMap(context).optJSONObject(sessionId) ?: return null
+            val text = entry.optString("text")
+            if (text.isBlank()) return null
+            StoredTurn(text, entry.optString("mode", "coder"))
+        }
+    }
+
     fun clear(context: Context, sessionId: String?) {
         if (sessionId.isNullOrBlank()) return
-        val map = loadMap(context)
-        if (map.has(sessionId)) {
-            map.remove(sessionId)
-            writeMap(context, map)
+        awaitPendingSave()
+        synchronized(this) {
+            val map = loadMap(context)
+            if (map.has(sessionId)) {
+                map.remove(sessionId)
+                writeMap(context, map)
+            }
         }
     }
 
     /** Clear only if the stored text is still [text] — a newer send for the
      *  same chat (queued behind this turn) must survive this turn ending. */
-    @Synchronized
     fun clearIfMatches(context: Context, sessionId: String, text: String) {
         if (load(context, sessionId)?.text == text) clear(context, sessionId)
+    }
+
+    /** BG-17: evict oldest entries (by stored ts) past the caps. */
+    private fun evictOldest(map: JSONObject, keepSessionId: String) {
+        while (map.length() > MAX_ENTRIES || totalChars(map) > MAX_TOTAL_CHARS) {
+            var oldestKey: String? = null
+            var oldestTs = Long.MAX_VALUE
+            val keys = map.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                if (key == keepSessionId) continue
+                val ts = map.optJSONObject(key)?.optLong("ts", 0L) ?: 0L
+                if (ts < oldestTs) {
+                    oldestTs = ts
+                    oldestKey = key
+                }
+            }
+            val victim = oldestKey ?: return
+            map.remove(victim)
+        }
+    }
+
+    private fun totalChars(map: JSONObject): Int {
+        var total = 0
+        val keys = map.keys()
+        while (keys.hasNext()) {
+            total += map.optJSONObject(keys.next())?.optString("text")?.length ?: 0
+        }
+        return total
     }
 
     private fun loadMap(context: Context): JSONObject {
@@ -197,6 +369,13 @@ class AgentWorkService : Service() {
     @Volatile private var currentJob: AgentJob? = null
     /** Jobs started while a turn is already running; run in order after it. */
     private val pendingJobs = ArrayDeque<AgentJob>()
+    /**
+     * BG-05: finished jobs (needs-input / failed / promotion-refused)
+     * whose checkpoint a following queued job would overwrite. Kept
+     * here + persisted via [AgentCheckpoint.saveQueue] until the queue
+     * drains, when the first becomes the checkpoint again.
+     */
+    private val deferredJobs = ArrayDeque<AgentCheckpoint.QueuedJob>()
     /**
      * Bumped whenever the active turn is superseded (stop / timeout / next
      * job). A cancelled runner that still returns an outcome must not post
@@ -239,6 +418,84 @@ class AgentWorkService : Service() {
         wakeHandler.removeCallbacks(wakeRenewal)
     }
 
+    /**
+     * BG-10: overall turn ceiling. A hung runner (socket with no
+     * timeout) must not hold the FGS + partial WakeLock indefinitely;
+     * at the ceiling the turn is checkpointed interrupted and the
+     * resume prompt posted, exactly like an FGS timeout.
+     */
+    @Volatile private var watchdogGeneration = -1
+    private val turnWatchdog = object : Runnable {
+        override fun run() {
+            synchronized(stateLock) {
+                if (watchdogGeneration == generation && turnJob?.isActive == true) {
+                    handleTimeoutLocked()
+                }
+            }
+        }
+    }
+
+    private fun startTurnWatchdog(gen: Int) {
+        watchdogGeneration = gen
+        wakeHandler.removeCallbacks(turnWatchdog)
+        wakeHandler.postDelayed(turnWatchdog, TURN_WATCHDOG_MS)
+    }
+
+    private fun stopTurnWatchdog() {
+        wakeHandler.removeCallbacks(turnWatchdog)
+    }
+
+    /** Persist queue + deferred jobs so process death loses nothing (BG-05). */
+    private fun persistQueueLocked() {
+        val now = System.currentTimeMillis()
+        val entries = synchronized(pendingJobs) {
+            pendingJobs.map {
+                AgentCheckpoint.QueuedJob(it, AgentCheckpoint.STATE_QUEUED, now)
+            }
+        } + deferredJobs.toList()
+        AgentCheckpoint.saveQueue(this, entries)
+    }
+
+    /**
+     * Queue [job] behind the running turn (deduped, capped — BG-18).
+     * Past the cap the job is deferred as interrupted with a resume
+     * prompt instead of growing the queue without bound.
+     */
+    private fun enqueueJobLocked(job: AgentJob) {
+        if (job.jobId == currentJob?.jobId) return
+        val queued = synchronized(pendingJobs) {
+            when {
+                pendingJobs.any { it.jobId == job.jobId } -> true
+                pendingJobs.size >= MAX_PENDING_JOBS -> false
+                else -> {
+                    pendingJobs.addLast(job)
+                    true
+                }
+            }
+        }
+        if (!queued) {
+            deferredJobs.addLast(
+                AgentCheckpoint.QueuedJob(
+                    job,
+                    AgentCheckpoint.STATE_INTERRUPTED,
+                    System.currentTimeMillis()
+                )
+            )
+            Notifications.notifySafe(
+                this, Notifications.doneId(job.jobId),
+                Notifications.resumeNotification(this, job.jobId, job.chatId)
+            )
+        }
+        persistQueueLocked()
+    }
+
+    /** BG-03: a dying instance must not overwrite a successor's state. */
+    private fun resetStateIfCurrent() {
+        if (activeInstance === this) {
+            _state.value = AgentWorkUiState(running = false)
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int =
@@ -246,6 +503,7 @@ class AgentWorkService : Service() {
 
     private fun onStartCommandLocked(intent: Intent?, flags: Int, startId: Int): Int {
         latestStartId = startId
+        activeInstance = this
         when (intent?.action) {
             // STOP is only ever sent via startService / a notification
             // PendingIntent, never startForegroundService, so there is no
@@ -261,7 +519,8 @@ class AgentWorkService : Service() {
                 val payloadText = intent?.getStringExtra(EXTRA_TEXT)
                 val payloadChat = job?.chatId
                 if (!payloadText.isNullOrBlank() && !payloadChat.isNullOrBlank()) {
-                    PendingTurnStore.save(
+                    // BG-17: off the main thread; load() awaits it.
+                    PendingTurnStore.saveAsync(
                         this, payloadChat, payloadText,
                         intent.getStringExtra(EXTRA_MODE) ?: "coder",
                     )
@@ -271,22 +530,25 @@ class AgentWorkService : Service() {
                 // system kills it. While a turn runs, keep showing THAT
                 // job, not the newly queued one.
                 val shown = currentJob ?: job
-                if (!promoteToForeground(shown, shown?.label ?: getString(R.string.agent_working))) {
+                val promote = promoteToForeground(
+                    shown, shown?.label ?: getString(R.string.agent_working)
+                )
+                if (promote != PromoteResult.PRIMARY) {
                     if (turnJob?.isActive == true) {
                         // Already foreground with a running turn: a failed
-                        // notification refresh must not kill it. Queue and go.
-                        if (job != null) {
-                            synchronized(pendingJobs) {
-                                if (job.jobId != currentJob?.jobId &&
-                                    pendingJobs.none { it.jobId == job.jobId }
-                                ) pendingJobs.addLast(job)
-                            }
-                        }
+                        // notification refresh must not kill it. Queue and
+                        // go. A FALLBACK promotion still honoured this
+                        // start's FGS contract (BG-01).
+                        if (job != null) enqueueJobLocked(job)
                         return START_NOT_STICKY
                     }
-                    // Promotion refused (e.g. Android 15 dataSync budget
-                    // exhausted): checkpoint so the user gets a resume
-                    // prompt instead of a crash or a silently lost job.
+                    // BG-01: primary promotion refused (e.g. Android 15
+                    // dataSync budget exhausted). The fallback type (if
+                    // it succeeded) honoured the startForegroundService
+                    // contract — stopSelf alone never does, and the
+                    // system would kill the process with
+                    // ForegroundServiceDidNotStartInTimeException.
+                    // Checkpoint + resume prompt, then stop cleanly.
                     job?.let {
                         AgentCheckpoint.save(this, it, AgentCheckpoint.STATE_INTERRUPTED)
                         Notifications.notifySafe(
@@ -294,6 +556,7 @@ class AgentWorkService : Service() {
                             Notifications.resumeNotification(this, it.jobId, it.chatId)
                         )
                     }
+                    if (promote == PromoteResult.FALLBACK) stopForegroundCompat()
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
@@ -308,13 +571,7 @@ class AgentWorkService : Service() {
                         // overwrite currentJob and vanish — previously the
                         // first turn's stopSelf(oldStartId) then never
                         // stopped the service, leaving a stuck FGS.
-                        synchronized(pendingJobs) {
-                            if (job.jobId != currentJob?.jobId &&
-                                pendingJobs.none { it.jobId == job.jobId }
-                            ) {
-                                pendingJobs.addLast(job)
-                            }
-                        }
+                        enqueueJobLocked(job)
                     }
                     else -> runTurn(job)
                 }
@@ -332,16 +589,24 @@ class AgentWorkService : Service() {
         val gen = ++generation
         val runner = AgentEngineBridge.runner
         if (runner == null) {
-            finish(
-                job, gen,
-                AgentTurnOutcome.Failed("সহকারী এখনো তৈরি হয়নি — অ্যাপ খুলে আবার চেষ্টা করুন।")
-            )
+            // BG-18: finish() off the caller's thread — synchronously it
+            // recursed finish -> runTurn(next) -> finish once per queued
+            // job, all on the main thread with notification IPC.
+            scope.launch {
+                finish(
+                    job, gen,
+                    AgentTurnOutcome.Failed(
+                        "সহকারী এখনো তৈরি হয়নি — অ্যাপ খুলে আবার চেষ্টা করুন।"
+                    )
+                )
+            }
             return
         }
         AgentCheckpoint.save(this, job, AgentCheckpoint.STATE_RUNNING)
         _state.value = AgentWorkUiState(true, job.jobId, job.chatId, job.label)
         acquireWakeLock()
         startWakeLockRenewal()
+        startTurnWatchdog(gen)
 
         turnJob = scope.launch {
             val outcome = try {
@@ -361,7 +626,9 @@ class AgentWorkService : Service() {
     private fun onProgress(job: AgentJob, gen: Int, status: String) {
         if (gen != generation) return // superseded turn; stay silent
         _state.value = AgentWorkUiState(true, job.jobId, job.chatId, status)
-        acquireWakeLock() // renew the timed lock while chunks keep arriving
+        // BG-10: no per-callback WakeLock.acquire (a PowerManager
+        // binder call per streamed chunk) — the renewal timer already
+        // guarantees the lock never lapses mid-turn.
         val now = System.currentTimeMillis()
         if (now - lastNotifyAtMs < NOTIFY_THROTTLE_MS) return
         lastNotifyAtMs = now
@@ -372,6 +639,15 @@ class AgentWorkService : Service() {
     }
 
     private fun finish(job: AgentJob, gen: Int, outcome: AgentTurnOutcome) {
+        // BG-18: the whole finish (state write, outcome notification,
+        // tail) runs under stateLock, so a stop+start landing during
+        // the notification IPC cannot have its running=true overwritten
+        // or get a Done alert for a turn the user just stopped. The
+        // lock is re-entrant for callers already holding it.
+        synchronized(stateLock) { finishLocked(job, gen, outcome) }
+    }
+
+    private fun finishLocked(job: AgentJob, gen: Int, outcome: AgentTurnOutcome) {
         if (gen != generation) return // stopped/timed out meanwhile
         // Capture the startId this finish belongs to NOW. Reading
         // latestStartId at stop time raced a start command that landed
@@ -380,11 +656,19 @@ class AgentWorkService : Service() {
         val startIdAtFinish = latestStartId
         val generationAtFinish = gen
         stopWakeLockRenewal() // tail's runTurn(next) restarts it if queued
+        stopTurnWatchdog()
         releaseWakeLock()
         _state.value = AgentWorkUiState(running = false, jobId = job.jobId, chatId = job.chatId)
+        val hasQueued = synchronized(pendingJobs) { pendingJobs.isNotEmpty() }
         when (outcome) {
             is AgentTurnOutcome.Done -> {
-                AgentCheckpoint.clear(this)
+                // BG-05: do not clear the checkpoint until the next
+                // queued job's checkpoint is written (tail runTurn);
+                // a kill in that window would lose the queued job.
+                // The persisted queue covers it either way.
+                if (!hasQueued && deferredJobs.isEmpty()) {
+                    AgentCheckpoint.clear(this)
+                }
                 Notifications.notifySafe(
                     this, Notifications.doneId(job.jobId),
                     Notifications.agentDoneNotification(
@@ -395,6 +679,18 @@ class AgentWorkService : Service() {
             }
             is AgentTurnOutcome.NeedsInput -> {
                 AgentCheckpoint.save(this, job, AgentCheckpoint.STATE_NEEDS_INPUT)
+                // BG-05: the next queued job overwrites the single
+                // checkpoint slot; defer this outcome so it survives.
+                if (hasQueued) {
+                    deferredJobs.addLast(
+                        AgentCheckpoint.QueuedJob(
+                            job,
+                            AgentCheckpoint.STATE_NEEDS_INPUT,
+                            System.currentTimeMillis()
+                        )
+                    )
+                    persistQueueLocked()
+                }
                 Notifications.notifySafe(
                     this, Notifications.doneId(job.jobId),
                     Notifications.agentDoneNotification(
@@ -406,54 +702,75 @@ class AgentWorkService : Service() {
             }
             is AgentTurnOutcome.Failed -> {
                 AgentCheckpoint.save(this, job, AgentCheckpoint.STATE_INTERRUPTED)
+                if (hasQueued) {
+                    deferredJobs.addLast(
+                        AgentCheckpoint.QueuedJob(
+                            job,
+                            AgentCheckpoint.STATE_INTERRUPTED,
+                            System.currentTimeMillis()
+                        )
+                    )
+                    persistQueueLocked()
+                }
                 Notifications.notifySafe(
                     this, Notifications.doneId(job.jobId),
                     Notifications.agentDoneNotification(
                         this, job.jobId, job.chatId,
-                        getString(R.string.notif_agent_failed_title), outcome.message
+                        getString(R.string.notif_agent_failed_title), outcome.message,
+                        clearCheckpointOnDismiss = true
                     )
                 )
             }
         }
-        // Tail under stateLock so a start command cannot interleave
-        // between dequeuing and the stop decision (see stateLock).
-        synchronized(stateLock) {
-            // Superseded while finishing (stop / timeout / a newer turn
-            // already running): that path owns the service now — do not
-            // clear its job, dequeue its queue, or stop it.
-            if (generation != generationAtFinish) return
-            currentJob = null
-            turnJob = null
-            while (true) {
-                val next = synchronized(pendingJobs) {
-                    pendingJobs.removeFirstOrNull()
-                }
-                if (next == null) break
-                // Queued while this turn ran (possibly by a start command
-                // that landed during finish): stay foreground, run it now.
-                if (promoteToForeground(next, next.label)) {
-                    runTurn(next)
-                    return
-                }
-                AgentCheckpoint.save(this, next, AgentCheckpoint.STATE_INTERRUPTED)
-                Notifications.notifySafe(
-                    this, Notifications.doneId(next.jobId),
-                    Notifications.resumeNotification(this, next.jobId, next.chatId)
+        // Tail: a start command cannot interleave between dequeuing
+        // and the stop decision (stateLock held for all of finish).
+        if (generation != generationAtFinish) return
+        currentJob = null
+        turnJob = null
+        while (true) {
+            val next = synchronized(pendingJobs) {
+                pendingJobs.removeFirstOrNull()
+            }
+            if (next == null) break
+            persistQueueLocked()
+            // Queued while this turn ran: stay foreground, run it now.
+            if (promoteToForeground(next, next.label) == PromoteResult.PRIMARY) {
+                runTurn(next)
+                return
+            }
+            // BG-01/BG-05: promotion refused for that job — defer it
+            // as interrupted (persisted) with a resume prompt instead
+            // of overwriting the checkpoint, then try the next one.
+            deferredJobs.addLast(
+                AgentCheckpoint.QueuedJob(
+                    next,
+                    AgentCheckpoint.STATE_INTERRUPTED,
+                    System.currentTimeMillis()
                 )
-                // Promotion refused for that job; try the next queued
-                // one, else fall through to the stop decision.
-            }
-            // Stop only if nothing newer arrived while finishing. If a
-            // start command landed meanwhile (latestStartId moved) it
-            // has already queued (handled above), started a turn
-            // (generation check above), or stopped/checkpointed itself —
-            // stopping here with its startId would kill that work.
-            if (generation == generationAtFinish &&
-                latestStartId == startIdAtFinish
-            ) {
-                stopForegroundCompat()
-                stopSelf(startIdAtFinish)
-            }
+            )
+            persistQueueLocked()
+            Notifications.notifySafe(
+                this, Notifications.doneId(next.jobId),
+                Notifications.resumeNotification(this, next.jobId, next.chatId)
+            )
+        }
+        // Queue drained: the oldest deferred outcome becomes the
+        // checkpoint again; the rest stay persisted for boot prompts.
+        val deferred = deferredJobs.removeFirstOrNull()
+        if (deferred != null) {
+            AgentCheckpoint.save(this, deferred.job, deferred.state)
+            persistQueueLocked()
+        }
+        // Stop only if nothing newer arrived while finishing. If a
+        // start command landed meanwhile (latestStartId moved) it
+        // has already queued (handled above), started a turn
+        // (generation check above), or stopped/checkpointed itself —
+        // stopping here with its startId would kill that work.
+        if (generation == generationAtFinish &&
+            latestStartId == startIdAtFinish
+        ) {
+            stopForegroundCompat()
+            stopSelf(startIdAtFinish)
         }
     }
 
@@ -465,22 +782,38 @@ class AgentWorkService : Service() {
         generation++ // a late outcome from the cancelled runner is ignored
         turnJob?.cancel()
         turnJob = null
-        val queuedChats = synchronized(pendingJobs) {
-            pendingJobs.map { it.chatId }.also { pendingJobs.clear() }
+        val queuedJobs = synchronized(pendingJobs) {
+            pendingJobs.toList().also { pendingJobs.clear() }
         }
         stopWakeLockRenewal()
+        stopTurnWatchdog()
         releaseWakeLock()
         if (userStopped) {
             // User stopped it on purpose: no resume prompt afterwards, and
             // the persisted turn must not resurrect on a later resume tap.
             AgentCheckpoint.clear(this)
+            AgentCheckpoint.clearQueue(this)
+            deferredJobs.clear()
             PendingTurnStore.clear(this, currentJob?.chatId)
-            queuedChats.forEach { PendingTurnStore.clear(this, it) }
+            queuedJobs.forEach { PendingTurnStore.clear(this, it.chatId) }
+        } else {
+            // Not a user stop: queued/deferred jobs stay persisted so
+            // the boot/resume path can still offer them (BG-05).
+            val now = System.currentTimeMillis()
+            AgentCheckpoint.saveQueue(
+                this,
+                queuedJobs.map {
+                    AgentCheckpoint.QueuedJob(it, AgentCheckpoint.STATE_QUEUED, now)
+                } + deferredJobs.toList()
+            )
+            deferredJobs.clear()
         }
         currentJob = null
-        _state.value = AgentWorkUiState(running = false)
+        resetStateIfCurrent()
         stopForegroundCompat()
-        stopSelf()
+        // BG-03: stopSelf(latestStartId), never bare stopSelf() — a
+        // START delivered after this stop must survive the destroy.
+        stopSelf(latestStartId)
     }
 
     /**
@@ -490,7 +823,7 @@ class AgentWorkService : Service() {
      * NOTE: compileSdk is 34, where Service.onTimeout(Int, Int) does not exist
      * yet, so this cannot carry `override`. The runtime (API 35+) dispatches
      * virtually by name+descriptor, and @Keep stops R8 renaming it. When
-     * compileSdk moves to 35, add `override` here.
+     * compileSdk moves to 35, add `override` here (BG-20).
      */
     @Keep
     fun onTimeout(startId: Int, @Suppress("UNUSED_PARAMETER") fgsType: Int) {
@@ -511,20 +844,33 @@ class AgentWorkService : Service() {
         generation++
         turnJob?.cancel()
         turnJob = null
-        synchronized(pendingJobs) { pendingJobs.clear() }
+        // BG-05: queued jobs are not dropped — they stay persisted
+        // and get their own resume prompts below / at boot.
+        val queuedJobs = synchronized(pendingJobs) {
+            pendingJobs.toList().also { pendingJobs.clear() }
+        }
         stopWakeLockRenewal()
+        stopTurnWatchdog()
         releaseWakeLock()
         if (job != null) {
             AgentCheckpoint.save(this, job, AgentCheckpoint.STATE_INTERRUPTED)
-            Notifications.notifySafe(
-                this, Notifications.doneId(job.jobId),
-                Notifications.resumeNotification(this, job.jobId, job.chatId)
-            )
+        }
+        val now = System.currentTimeMillis()
+        AgentCheckpoint.saveQueue(
+            this,
+            queuedJobs.map {
+                AgentCheckpoint.QueuedJob(it, AgentCheckpoint.STATE_QUEUED, now)
+            } + deferredJobs.toList()
+        )
+        deferredJobs.clear()
+        if (job != null || queuedJobs.isNotEmpty()) {
+            runCatching { ResumeCheckWorker.postResumePrompts(this) }
         }
         currentJob = null
-        _state.value = AgentWorkUiState(running = false)
+        resetStateIfCurrent()
         stopForegroundCompat()
-        stopSelf()
+        // BG-03: see stopTurnLocked.
+        stopSelf(latestStartId)
     }
 
     override fun onDestroy() {
@@ -532,31 +878,66 @@ class AgentWorkService : Service() {
             generation++ // a finish() tail still in flight must not stop/restart anything
             turnJob?.cancel()
             stopWakeLockRenewal()
+            stopTurnWatchdog()
             releaseWakeLock()
             scope.cancel()
-            _state.value = AgentWorkUiState(running = false)
+            // BG-03: only reset shared state if this instance is
+            // still the current one.
+            resetStateIfCurrent()
+            if (activeInstance === this) activeInstance = null
         }
         super.onDestroy()
     }
 
-    /** False when Android refuses promotion; caller must stop, not crash. */
-    private fun promoteToForeground(job: AgentJob?, status: String): Boolean {
-        Notifications.ensureChannels(this)
+    /** BG-01 promotion outcome; see [promoteToForeground]. */
+    private enum class PromoteResult { PRIMARY, FALLBACK, FAILED }
+
+    /**
+     * Promote to foreground. PRIMARY = dataSync (the working type).
+     * FALLBACK = specialUse, which needs no runtime prerequisite and
+     * exists only to honour the startForegroundService contract when
+     * dataSync is refused — stopSelf() does NOT cancel that debt, and
+     * an unpromoted stop crashes the process with
+     * ForegroundServiceDidNotStartInTimeException (BG-01). Callers
+     * must not run work on FALLBACK; they checkpoint, notify, and
+     * stop. FAILED = even the fallback was refused.
+     *
+     * Requires the manifest to declare
+     * foregroundServiceType="dataSync|specialUse" plus
+     * FOREGROUND_SERVICE_SPECIAL_USE and the special-use subtype
+     * property; until then the fallback attempt throws and is
+     * reported as FAILED, exactly as before this fix.
+     */
+    private fun promoteToForeground(job: AgentJob?, status: String): PromoteResult {
+        Notifications.ensureFgsChannels(this)
         val notification = Notifications.agentWorkNotification(
             this, status, job?.chatId, stopPendingIntent()
         )
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val primaryType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         } else 0
-        return try {
-            ServiceCompat.startForeground(this, Notifications.ID_AGENT_WORK, notification, type)
-            true
+        try {
+            ServiceCompat.startForeground(
+                this, Notifications.ID_AGENT_WORK, notification, primaryType
+            )
+            return PromoteResult.PRIMARY
         } catch (_: SecurityException) {
-            false
+            // Fall through to the fallback type.
         } catch (_: IllegalStateException) {
             // Includes ForegroundServiceStartNotAllowedException (API 31+),
             // e.g. the Android 15 dataSync budget is exhausted.
-            false
+        }
+        if (Build.VERSION.SDK_INT < 34) return PromoteResult.FAILED
+        return try {
+            ServiceCompat.startForeground(
+                this, Notifications.ID_AGENT_WORK, notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+            PromoteResult.FALLBACK
+        } catch (_: SecurityException) {
+            PromoteResult.FAILED
+        } catch (_: IllegalStateException) {
+            PromoteResult.FAILED
         }
     }
 
@@ -608,6 +989,14 @@ class AgentWorkService : Service() {
         private const val EXTRA_CHAT_ID = "chat_id"
         private const val EXTRA_LABEL = "label"
         private const val NOTIFY_THROTTLE_MS = 1_000L
+        /** BG-18: queue cap; excess jobs defer with a resume prompt. */
+        private const val MAX_PENDING_JOBS = 16
+        /** BG-10: generous turn ceiling (dataSync budget is 6h/24h). */
+        private const val TURN_WATCHDOG_MS = 3L * 60 * 60 * 1000
+
+        /** BG-03: instance currently owning [_state]. */
+        @Volatile
+        private var activeInstance: AgentWorkService? = null
         private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
         /** Half the timeout: renewal lands well before the lock lapses. */
         private const val WAKE_LOCK_RENEW_MS = WAKE_LOCK_TIMEOUT_MS / 2

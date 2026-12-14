@@ -5,6 +5,7 @@ import com.farid.websitebuilder.chat.ChatFileManifestEntry
 import com.farid.websitebuilder.chat.ChatMemoryNote
 import com.farid.websitebuilder.chat.ChatSnapshot
 import com.farid.websitebuilder.chat.ChatSyncCodec
+import com.farid.websitebuilder.chat.ChatSyncLocalState
 import com.farid.websitebuilder.chat.TurnCheckpoint
 import com.farid.websitebuilder.core.AgentMode
 import com.farid.websitebuilder.core.Attachment
@@ -14,10 +15,16 @@ import com.farid.websitebuilder.core.MessageRole
 import com.farid.websitebuilder.core.Session
 import com.farid.websitebuilder.core.ToolCall
 import com.farid.websitebuilder.core.ToolCallStatus
+import java.io.File
+import java.io.IOException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 /**
  * Pure-JVM tests for chat/ChatSync.kt's codec: last-write-wins,
@@ -25,6 +32,9 @@ import org.junit.Test
  * round-trip. No Android/Firebase types are touched.
  */
 class ChatSyncTest {
+
+    @get:Rule
+    val tmp = TemporaryFolder()
 
     private fun message(
         id: String,
@@ -316,5 +326,171 @@ class ChatSyncTest {
         assertEquals(listOf("write_file"), summary.topTools)
         assertEquals(300L, summary.totalToolDurationMs)
         assertEquals(listOf("coder: 1 file"), summary.lines)
+    }
+
+    // -- audit pass 2 regressions -------------------------------------------
+
+    @Test
+    fun decideTieBreaksOnContentHashAndDeleteWinsEqualStamp() {
+        // Same-ms edits, different content: deterministic winner.
+        assertEquals(
+            ChatSyncCodec.Decision.PUSH,
+            ChatSyncCodec.decide(100, null, 100, false, "bbb", "aaa"),
+        )
+        assertEquals(
+            ChatSyncCodec.Decision.PULL,
+            ChatSyncCodec.decide(100, null, 100, false, "aaa", "bbb"),
+        )
+        assertEquals(
+            ChatSyncCodec.Decision.UP_TO_DATE,
+            ChatSyncCodec.decide(100, null, 100, false, "aaa", "aaa"),
+        )
+        // Delete at the same stamp as a cloud edit: delete wins.
+        assertEquals(
+            ChatSyncCodec.Decision.PUSH_TOMBSTONE,
+            ChatSyncCodec.decide(null, 100, 100, cloudDeleted = false),
+        )
+    }
+
+    @Test
+    fun assembleChunksRejectsTornCloudCopies() {
+        val messages = listOf(message("m-1", "hello"), message("m-2", "hi"))
+        val chunked = ChatSyncCodec.chunkMessages(messages)
+        val hash = ChatSyncCodec.contentHash(chunked.chunks)
+        fun chunk(index: Int, json: String, at: Long = 500L, chat: String = "local-chat-1") =
+            ChatSyncCodec.ChunkData(index, chat, at, json)
+        val good = chunked.chunks.mapIndexed { i, json -> chunk(i, json) }
+        assertEquals(
+            chunked.chunks,
+            ChatSyncCodec.assembleChunks(
+                chunked.chunks.size, hash, "local-chat-1", 500L, good,
+            ),
+        )
+        // Missing chunk.
+        assertNull(
+            ChatSyncCodec.assembleChunks(
+                chunked.chunks.size + 1, hash, "local-chat-1", 500L, good,
+            ),
+        )
+        // Duplicate index.
+        assertNull(
+            ChatSyncCodec.assembleChunks(
+                2, hash, "local-chat-1", 500L,
+                listOf(chunk(0, chunked.chunks[0]), chunk(0, chunked.chunks[0])),
+            ),
+        )
+        // Stale generation chunk (older push).
+        assertNull(
+            ChatSyncCodec.assembleChunks(
+                chunked.chunks.size, hash, "local-chat-1", 500L,
+                good.map { it.copy(updatedAtMs = 400L) },
+            ),
+        )
+        // Another chat's chunk.
+        assertNull(
+            ChatSyncCodec.assembleChunks(
+                chunked.chunks.size, hash, "local-chat-1", 500L,
+                good.map { it.copy(chatId = "other-chat") },
+            ),
+        )
+        // Hash mismatch (mixed/tampered content).
+        assertNull(
+            ChatSyncCodec.assembleChunks(
+                chunked.chunks.size, "0".repeat(64), "local-chat-1", 500L, good,
+            ),
+        )
+        // Torn JSON parses as null, not as an empty history.
+        assertNull(ChatSyncCodec.messagesFromJsonOrNull("[{", "local-chat-1"))
+        assertNull(ChatSyncCodec.messagesFromJsonOrNull("[42]", "local-chat-1"))
+    }
+
+    @Test
+    fun mainDocClearsProjectAndPreviewWithExplicitNulls() {
+        val snapshot = ChatSnapshot(
+            session = Session(id = "local-chat-1", updatedAtMs = 20),
+            updatedAtMs = 20,
+        )
+        val fields = ChatSyncCodec.mainDocToMap(
+            uid = "uid-1", snapshot = snapshot, chunkCount = 0,
+            contentHash = "", truncatedMessageCount = 0,
+            droppedOlderMessageCount = 0,
+        )
+        assertTrue(fields.containsKey("projectId"))
+        assertNull(fields["projectId"])
+        assertTrue(fields.containsKey("previewUrl"))
+        assertNull(fields["previewUrl"])
+    }
+
+    @Test
+    fun oversizedToolJsonBecomesValidStubAndIdentityFieldsAreCapped() {
+        val huge = message("m-" + "x".repeat(5_000), "hi").copy(
+            model = "model-" + "y".repeat(5_000),
+            toolCalls = listOf(
+                ToolCall(
+                    id = "t-1",
+                    name = "write_file",
+                    argumentsJson = "{\"data\":\"" + "z".repeat(500_000) + "\"}",
+                    resultJson = "r".repeat(500_000),
+                    summary = "s".repeat(50_000),
+                    status = ToolCallStatus.SUCCEEDED,
+                ),
+            ),
+        )
+        val chunked = ChatSyncCodec.chunkMessages(listOf(huge))
+        assertEquals(1, chunked.chunks.size)
+        assertTrue(
+            chunked.chunks[0].toByteArray(Charsets.UTF_8).size <=
+                ChatSyncCodec.MAX_CHUNK_BYTES,
+        )
+        assertEquals(1, chunked.truncatedMessageCount)
+        val restored = ChatSyncCodec.messagesFromJson(chunked.chunks[0], "local-chat-1")
+        assertEquals(1, restored.size)
+        // Stub is valid JSON, not a mid-string cut.
+        assertEquals(
+            ChatSyncCodec.TRUNCATED_JSON_STUB,
+            restored[0].toolCalls[0].argumentsJson,
+        )
+        assertTrue(Json.parseOrNull(restored[0].toolCalls[0].argumentsJson) != null)
+        assertTrue(restored[0].id.length <= 500)
+        assertTrue(restored[0].model.length <= 200)
+    }
+
+    @Test
+    fun localStateTombstoneClearsContentAndIoErrorDoesNotWipe() {
+        val dir = File(tmp.root, "chat-sync")
+        val state = ChatSyncLocalState(dir)
+        state.update("chat-1") {
+            it.copy(
+                ownerUidHash = "hash-a",
+                memoryNotes = listOf(ChatMemoryNote(id = "n-1", text = "private")),
+                activityLines = listOf("did things"),
+                deletedAtMs = 0L,
+                updatedAtMs = 100L,
+            )
+        }
+        state.update("chat-2") { it.copy(ownerUidHash = "hash-a", updatedAtMs = 100L) }
+        state.recordTombstone("chat-1", deletedAtMs = 200L, ownerUidHash = "hash-a")
+        val entry = ChatSyncLocalState(dir).get("chat-1")
+        assertEquals(200L, entry.deletedAtMs)
+        assertTrue(entry.memoryNotes.isEmpty())
+        assertTrue(entry.activityLines.isEmpty())
+        assertNull(entry.checkpoint)
+        assertEquals("hash-a", entry.ownerUidHash)
+        // Unreadable state file: fail, never rewrite as one entry.
+        val file = File(dir, "state.json")
+        val saved = file.readText()
+        assertTrue(file.delete())
+        assertTrue(file.mkdir())
+        try {
+            ChatSyncLocalState(dir).update("chat-3") { it }
+            fail("unreadable sidecar must throw")
+        } catch (expected: IOException) {
+            // expected
+        }
+        assertTrue(file.delete())
+        file.writeText(saved)
+        assertEquals(200L, ChatSyncLocalState(dir).get("chat-1").deletedAtMs)
+        assertEquals("hash-a", ChatSyncLocalState(dir).get("chat-2").ownerUidHash)
+        assertFalse(ChatSyncLocalState(dir).all().containsKey("chat-3"))
     }
 }

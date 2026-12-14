@@ -33,12 +33,33 @@ sealed class JsonValue {
         override fun toString(): String = Json.stringify(this)
     }
 
-    /** [raw] is the exact source text, e.g. "1e3" or a 19-digit id. */
+    /**
+     * [raw] is the exact source text, e.g. "1e3" or a 19-digit id.
+     * Validated against the JSON number grammar at construction: an
+     * unvalidated raw was an injection footgun (Num("1,\"x\":2")
+     * stringified straight out of its value).
+     */
     data class Num(val raw: String) : JsonValue() {
+        init {
+            require(isValidJsonNumber(raw)) { "Invalid JSON number" }
+        }
+
+        /** May be infinite for huge exponents ("1e999"); see [toPlain]. */
         val doubleValue: Double get() = raw.toDoubleOrNull() ?: 0.0
+
+        /** Saturates at [Long.MIN_VALUE]/[Long.MAX_VALUE], never wraps. */
         val longValue: Long
-            get() = raw.toLongOrNull() ?: doubleValue.toLong()
-        val intValue: Int get() = longValue.toInt()
+            get() = raw.toLongOrNull()
+                ?: doubleValue.coerceIn(
+                    Long.MIN_VALUE.toDouble(), Long.MAX_VALUE.toDouble(),
+                ).toLong()
+
+        /** Saturates at [Int.MIN_VALUE]/[Int.MAX_VALUE], never wraps. */
+        val intValue: Int
+            get() = longValue.coerceIn(
+                Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong(),
+            ).toInt()
+
         override fun toString(): String = Json.stringify(this)
     }
 
@@ -85,18 +106,30 @@ sealed class JsonValue {
     fun optDouble(key: String, default: Double = 0.0): Double =
         get(key)?.asDoubleOrNull() ?: default
 
-    /** Converts to plain Kotlin values (Map/List/String/Double/Boolean/null). */
-    fun toPlain(): Any? = when (this) {
-        is Obj -> {
-            val result = LinkedHashMap<String, Any?>()
-            for ((k, v) in entries) result[k] = v.toPlain()
-            result
+    /**
+     * Converts to plain Kotlin values (Map/List/String/Double/Boolean/null).
+     * A number too large for Double ("1e999") becomes null rather than
+     * Infinity (plain values must re-stringify as valid JSON); the raw
+     * tree keeps it losslessly. Depth-capped like the parser: a cyclic
+     * tree (reachable by mutating [Obj.entries]) throws
+     * [IllegalArgumentException] instead of overflowing the stack.
+     */
+    fun toPlain(): Any? = toPlain(0)
+
+    internal fun toPlain(depth: Int): Any? {
+        require(depth <= Json.MAX_DEPTH) { "JSON nested too deeply" }
+        return when (this) {
+            is Obj -> {
+                val result = LinkedHashMap<String, Any?>()
+                for ((k, v) in entries) result[k] = v.toPlain(depth + 1)
+                result
+            }
+            is Arr -> items.map { it.toPlain(depth + 1) }
+            is Str -> value
+            is Num -> doubleValue.takeIf { it.isFinite() }
+            is Bool -> value
+            is Null -> null
         }
-        is Arr -> items.map { it.toPlain() }
-        is Str -> value
-        is Num -> doubleValue
-        is Bool -> value
-        is Null -> null
     }
 
     override fun toString(): String = Json.stringify(this)
@@ -106,16 +139,50 @@ sealed class JsonValue {
 class JsonParseException(message: String, val position: Int) :
     Exception("$message (at $position)")
 
+/** Linear scan of the JSON number grammar; no regex, any length. */
+internal fun isValidJsonNumber(raw: String): Boolean {
+    var i = 0
+    val n = raw.length
+    if (i < n && raw[i] == '-') i++
+    if (i >= n) return false
+    when {
+        raw[i] == '0' -> i++
+        raw[i] in '1'..'9' -> while (i < n && raw[i] in '0'..'9') i++
+        else -> return false
+    }
+    if (i < n && raw[i] == '.') {
+        i++
+        if (i >= n || raw[i] !in '0'..'9') return false
+        while (i < n && raw[i] in '0'..'9') i++
+    }
+    if (i < n && (raw[i] == 'e' || raw[i] == 'E')) {
+        i++
+        if (i < n && (raw[i] == '+' || raw[i] == '-')) i++
+        if (i >= n || raw[i] !in '0'..'9') return false
+        while (i < n && raw[i] in '0'..'9') i++
+    }
+    return i == n
+}
+
 object Json {
 
-    private const val MAX_DEPTH = 256
+    internal const val MAX_DEPTH = 256
+
+    /** [parseOrNull] refuses inputs longer than this (OOM guard). */
+    internal const val MAX_PARSE_CHARS = 4 * 1024 * 1024
 
     /** Parses [text] into a [JsonValue] tree. Throws [JsonParseException]. */
     fun parse(text: String): JsonValue = Parser(text).parseDocument()
 
-    /** Like [parse] but returns null instead of throwing. */
+    /**
+     * Like [parse] but returns null instead of throwing. Inputs over
+     * [MAX_PARSE_CHARS] also return null: a corrupt/huge stored file
+     * must not OOM the phone. Note the tree form distinguishes a valid
+     * JSON `null` ([JsonValue.Null]) from malformed input (null here);
+     * [parsePlain] cannot.
+     */
     fun parseOrNull(text: String?): JsonValue? {
-        if (text.isNullOrBlank()) return null
+        if (text.isNullOrBlank() || text.length > MAX_PARSE_CHARS) return null
         return try {
             parse(text)
         } catch (e: JsonParseException) {
@@ -123,7 +190,10 @@ object Json {
         }
     }
 
-    /** Parses into plain Kotlin values; null on malformed input. */
+    /**
+     * Parses into plain Kotlin values; null on malformed input AND for
+     * a valid JSON `null` — use [parseOrNull] when the two differ.
+     */
     fun parsePlain(text: String?): Any? = parseOrNull(text)?.toPlain()
 
     /** Parses a JSON object into a plain map; null if not an object / malformed. */
@@ -139,7 +209,10 @@ object Json {
      */
     fun stringify(value: Any?): String {
         val sb = StringBuilder()
-        writeValue(sb, value)
+        writeValue(
+            sb, value, 0,
+            java.util.Collections.newSetFromMap(java.util.IdentityHashMap()),
+        )
         return sb.toString()
     }
 
@@ -154,21 +227,60 @@ object Json {
     fun arr(vararg values: Any?): JsonValue.Arr =
         JsonValue.Arr(values.map { fromPlain(it) })
 
-    /** Converts plain Kotlin values into a [JsonValue] tree. */
-    fun fromPlain(value: Any?): JsonValue = when (value) {
-        null -> JsonValue.Null
-        is JsonValue -> value
-        is String -> JsonValue.Str(value)
-        is Boolean -> JsonValue.Bool(value)
-        is Number -> numberValue(value)
-        is Map<*, *> -> JsonValue.Obj(
-            LinkedHashMap<String, JsonValue>().apply {
-                for ((k, v) in value) put(k.toString(), fromPlain(v))
-            },
-        )
-        is Iterable<*> -> JsonValue.Arr(value.map { fromPlain(it) })
-        is Array<*> -> JsonValue.Arr(value.map { fromPlain(it) })
-        else -> JsonValue.Str(value.toString())
+    /**
+     * Converts plain Kotlin values into a [JsonValue] tree.
+     * Depth-capped and cycle-checked: a self-referencing map/list or
+     * nesting past [MAX_DEPTH] throws [IllegalArgumentException]
+     * instead of [StackOverflowError]. Primitive arrays convert
+     * element-wise; a null map key is rejected (it used to become the
+     * string "null").
+     */
+    fun fromPlain(value: Any?): JsonValue =
+        fromPlain(value, 0, java.util.Collections.newSetFromMap(java.util.IdentityHashMap()))
+
+    private fun fromPlain(value: Any?, depth: Int, path: MutableSet<Any>): JsonValue {
+        require(depth <= MAX_DEPTH) { "JSON nested too deeply" }
+        return when (value) {
+            null -> JsonValue.Null
+            is JsonValue -> value
+            is String -> JsonValue.Str(value)
+            is Boolean -> JsonValue.Bool(value)
+            is Number -> numberValue(value)
+            is Map<*, *> -> withPath(value, path) {
+                JsonValue.Obj(
+                    LinkedHashMap<String, JsonValue>().apply {
+                        for ((k, v) in value) {
+                            require(k != null) { "JSON object key must not be null" }
+                            put(k.toString(), fromPlain(v, depth + 1, path))
+                        }
+                    },
+                )
+            }
+            is Iterable<*> -> withPath(value, path) {
+                JsonValue.Arr(value.map { fromPlain(it, depth + 1, path) })
+            }
+            is Array<*> -> withPath(value, path) {
+                JsonValue.Arr(value.map { fromPlain(it, depth + 1, path) })
+            }
+            is IntArray -> JsonValue.Arr(value.map { JsonValue.Num(it.toString()) })
+            is LongArray -> JsonValue.Arr(value.map { JsonValue.Num(it.toString()) })
+            is DoubleArray -> JsonValue.Arr(value.map { numberValue(it) })
+            is FloatArray -> JsonValue.Arr(value.map { numberValue(it) })
+            is BooleanArray -> JsonValue.Arr(value.map { JsonValue.Bool(it) })
+            is ByteArray -> JsonValue.Arr(value.map { JsonValue.Num(it.toString()) })
+            is ShortArray -> JsonValue.Arr(value.map { JsonValue.Num(it.toString()) })
+            is CharArray -> JsonValue.Arr(value.map { JsonValue.Str(it.toString()) })
+            else -> JsonValue.Str(value.toString())
+        }
+    }
+
+    private fun <T> withPath(value: Any, path: MutableSet<Any>, block: () -> T): T {
+        require(path.add(value)) { "Cyclic value cannot be serialised as JSON" }
+        try {
+            return block()
+        } finally {
+            path.remove(value)
+        }
     }
 
     /** Escapes a string for inclusion inside JSON quotes (quotes not added). */
@@ -184,48 +296,71 @@ object Json {
         else -> JsonValue.Num(value.toString())
     }
 
-    private fun writeValue(sb: StringBuilder, value: Any?) {
+    private fun writeValue(
+        sb: StringBuilder,
+        value: Any?,
+        depth: Int,
+        path: MutableSet<Any>,
+    ) {
+        require(depth <= MAX_DEPTH) { "JSON nested too deeply" }
         when (value) {
             null -> sb.append("null")
-            is JsonValue -> writeJsonValue(sb, value)
+            is JsonValue -> writeJsonValue(sb, value, depth, path)
             is String -> {
                 sb.append('"')
                 writeEscaped(sb, value)
                 sb.append('"')
             }
             is Boolean -> sb.append(if (value) "true" else "false")
-            is Number -> writeJsonValue(sb, numberValue(value))
-            is Map<*, *> -> {
+            is Number -> writeJsonValue(sb, numberValue(value), depth, path)
+            is Map<*, *> -> withPath(value, path) {
                 sb.append('{')
                 var first = true
                 for ((k, v) in value) {
+                    require(k != null) { "JSON object key must not be null" }
                     if (!first) sb.append(',')
                     first = false
                     sb.append('"')
                     writeEscaped(sb, k.toString())
                     sb.append("\":")
-                    writeValue(sb, v)
+                    writeValue(sb, v, depth + 1, path)
                 }
                 sb.append('}')
             }
-            is Iterable<*> -> {
+            is Iterable<*> -> withPath(value, path) {
                 sb.append('[')
                 var first = true
                 for (item in value) {
                     if (!first) sb.append(',')
                     first = false
-                    writeValue(sb, item)
+                    writeValue(sb, item, depth + 1, path)
                 }
                 sb.append(']')
             }
-            is Array<*> -> writeValue(sb, value.asList())
-            else -> writeValue(sb, value.toString())
+            is Array<*> -> writeValue(sb, value.asList(), depth, path)
+            // Primitive arrays: element-wise, never the identity hash
+            // ("[I@3b9a45b3") their toString() would produce.
+            is IntArray -> writeValue(sb, value.toList(), depth, path)
+            is LongArray -> writeValue(sb, value.toList(), depth, path)
+            is DoubleArray -> writeValue(sb, value.toList(), depth, path)
+            is FloatArray -> writeValue(sb, value.toList(), depth, path)
+            is BooleanArray -> writeValue(sb, value.toList(), depth, path)
+            is ByteArray -> writeValue(sb, value.toList(), depth, path)
+            is ShortArray -> writeValue(sb, value.toList(), depth, path)
+            is CharArray -> writeValue(sb, value.map { it.toString() }, depth, path)
+            else -> writeValue(sb, value.toString(), depth, path)
         }
     }
 
-    private fun writeJsonValue(sb: StringBuilder, value: JsonValue) {
+    private fun writeJsonValue(
+        sb: StringBuilder,
+        value: JsonValue,
+        depth: Int,
+        path: MutableSet<Any>,
+    ) {
+        require(depth <= MAX_DEPTH) { "JSON nested too deeply" }
         when (value) {
-            is JsonValue.Obj -> {
+            is JsonValue.Obj -> withPath(value, path) {
                 sb.append('{')
                 var first = true
                 for ((k, v) in value.entries) {
@@ -234,17 +369,17 @@ object Json {
                     sb.append('"')
                     writeEscaped(sb, k)
                     sb.append("\":")
-                    writeJsonValue(sb, v)
+                    writeJsonValue(sb, v, depth + 1, path)
                 }
                 sb.append('}')
             }
-            is JsonValue.Arr -> {
+            is JsonValue.Arr -> withPath(value, path) {
                 sb.append('[')
                 var first = true
                 for (item in value.items) {
                     if (!first) sb.append(',')
                     first = false
-                    writeJsonValue(sb, item)
+                    writeJsonValue(sb, item, depth + 1, path)
                 }
                 sb.append(']')
             }
@@ -253,6 +388,7 @@ object Json {
                 writeEscaped(sb, value.value)
                 sb.append('"')
             }
+            // Raw is grammar-validated at Num construction.
             is JsonValue.Num -> sb.append(value.raw)
             is JsonValue.Bool -> sb.append(if (value.value) "true" else "false")
             is JsonValue.Null -> sb.append("null")
@@ -260,7 +396,9 @@ object Json {
     }
 
     private fun writeEscaped(sb: StringBuilder, text: String) {
-        for (c in text) {
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
             when (c) {
                 '"' -> sb.append("\\\"")
                 '\\' -> sb.append("\\\\")
@@ -269,15 +407,30 @@ object Json {
                 '\t' -> sb.append("\\t")
                 '\b' -> sb.append("\\b")
                 '\u000C' -> sb.append("\\f")
-                else -> {
-                    if (c < ' ') {
+                // Valid JSON raw, but breaks JS embedding if inlined.
+                '\u2028' -> sb.append("\\u2028")
+                '\u2029' -> sb.append("\\u2029")
+                else -> when {
+                    c < ' ' -> {
                         sb.append("\\u")
                         sb.append(c.code.toString(16).padStart(4, '0'))
-                    } else {
-                        sb.append(c)
                     }
+                    // Unpaired surrogates corrupt on UTF-8 encode
+                    // (silent '?' replacement); emit U+FFFD instead.
+                    c.isHighSurrogate() -> {
+                        val next = text.getOrNull(i + 1)
+                        if (next != null && next.isLowSurrogate()) {
+                            sb.append(c).append(next)
+                            i++
+                        } else {
+                            sb.append('\uFFFD')
+                        }
+                    }
+                    c.isLowSurrogate() -> sb.append('\uFFFD')
+                    else -> sb.append(c)
                 }
             }
+            i++
         }
     }
 
@@ -285,6 +438,9 @@ object Json {
         private var pos = 0
 
         fun parseDocument(): JsonValue {
+            // One leading BOM (some servers/files prepend it) is not
+            // part of the document.
+            if (pos < text.length && text[pos] == '\uFEFF') pos++
             val value = parseValue(0)
             skipWhitespace()
             if (pos != text.length) fail("Trailing content after JSON value")
@@ -423,6 +579,9 @@ object Json {
                 }
                 pos = saved
             }
+            // Lone surrogate (high without low, or a bare low): keep
+            // the string UTF-8-encodable instead of corrupting later.
+            if (first in 0xD800..0xDFFF) return "\uFFFD"
             return first.toChar().toString()
         }
 
@@ -480,10 +639,16 @@ fun Map<String, Any?>.double(key: String, default: Double = 0.0): Double =
     (this[key] as? Number)?.toDouble() ?: default
 
 fun Map<String, Any?>.long(key: String, default: Long = 0L): Long =
-    (this[key] as? Number)?.toLong() ?: default
+    (this[key] as? Number)?.let {
+        it.toDouble().coerceIn(Long.MIN_VALUE.toDouble(), Long.MAX_VALUE.toDouble())
+            .toLong()
+    } ?: default
 
 fun Map<String, Any?>.int(key: String, default: Int = 0): Int =
-    (this[key] as? Number)?.toInt() ?: default
+    (this[key] as? Number)?.let {
+        it.toDouble().coerceIn(Int.MIN_VALUE.toDouble(), Int.MAX_VALUE.toDouble())
+            .toInt()
+    } ?: default
 
 @Suppress("UNCHECKED_CAST")
 fun Map<String, Any?>.objMap(key: String): Map<String, Any?>? =

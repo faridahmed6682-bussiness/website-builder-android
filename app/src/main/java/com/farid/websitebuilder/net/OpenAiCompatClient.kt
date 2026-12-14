@@ -1,6 +1,10 @@
 package com.farid.websitebuilder.net
 
 import java.io.IOException
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import kotlin.math.ceil
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -98,6 +102,8 @@ class ApiException(
     val body: String,
     val retryAfterSeconds: Long? = null,
     cause: Throwable? = null,
+    /** Local Router deadline, not a provider fault: never park for it (M3). */
+    val isLocalDeadline: Boolean = false,
 ) : Exception(
     buildString {
         append(providerId).append('/').append(model)
@@ -112,25 +118,58 @@ class ApiException(
     val isServerError: Boolean get() = httpStatus != null && httpStatus >= 500
     val isTransport: Boolean get() = httpStatus == null
 
-    /** Daily-quota 429 (park to midnight Pacific) vs per-minute (R8 §6). */
+    /**
+     * Daily-quota 429 (park to midnight Pacific) vs per-minute (R8 §6).
+     * Gemini uses "Quota exceeded for metric: ..." for BOTH, so that
+     * phrase alone must never classify daily (H1): the quotaId retained
+     * in [body] by errorFrom ("...PerDay..." / "...PerMinute...") and
+     * explicit per-day wording decide, and any per-minute signal wins.
+     */
     val isDailyQuota: Boolean
-        get() = isRateLimited && DAILY_MARKERS.any { body.contains(it, ignoreCase = true) }
+        get() = isRateLimited &&
+            PER_MINUTE_MARKERS.none { body.contains(it, ignoreCase = true) } &&
+            DAILY_MARKERS.any { body.contains(it, ignoreCase = true) }
 
     /** 404 / model-shaped 400: this model id is dead, not the request. */
     val isModelFault: Boolean
         get() = httpStatus == 404 ||
             (httpStatus == 400 && MODEL_MARKERS.any { body.contains(it, ignoreCase = true) })
 
+    /**
+     * Tool-support-shaped 400 only (M10): a bare "tool" substring also
+     * matches context-length errors mentioning tool results, and the
+     * bare retry would silently drop tool calling for the turn.
+     */
     val mentionsTools: Boolean
-        get() = httpStatus == 400 && body.contains("tool", ignoreCase = true)
+        get() = httpStatus == 400 &&
+            TOOL_MARKERS.any { body.contains(it, ignoreCase = true) }
+
+    /** Gemini-style invalid key reported as 400, not 401 (M9). */
+    val isInvalidKey: Boolean
+        get() = httpStatus == 400 &&
+            INVALID_KEY_MARKERS.any { body.contains(it, ignoreCase = true) }
 
     private companion object {
         val DAILY_MARKERS = listOf(
-            "per_day", "per day", "daily", "requests per day", "rpd", "quota exceeded for metric",
+            "per_day", "perday", "per day", "daily", "requests per day", "rpd",
+        )
+        val PER_MINUTE_MARKERS = listOf(
+            "per_minute", "perminute", "per minute", "requests per minute", "rpm",
         )
         val MODEL_MARKERS = listOf(
             "model not found", "no such model", "unknown model", "invalid model",
-            "model_not_found", "does not exist", "not a valid model",
+            "model_not_found", "not a valid model", "model does not exist",
+            "model doesn't exist", "no endpoints found for",
+        )
+        val TOOL_MARKERS = listOf(
+            "tools are not supported", "tool_choice", "unknown field: tools",
+            "does not support tools", "tools not supported",
+            "tool calling is not supported", "function calling is not supported",
+            "unsupported parameter: tools", "tools is not supported",
+        )
+        val INVALID_KEY_MARKERS = listOf(
+            "api_key_invalid", "api key not valid", "invalid api key",
+            "incorrect api key", "invalid_api_key", "api key invalid",
         )
     }
 }
@@ -148,12 +187,12 @@ interface StreamCallback {
 }
 
 /** Handle for cancelling an in-flight stream (Stop button). */
-class CallHandle internal constructor(private val call: Call) {
+class CallHandle internal constructor(private val call: Call?) {
     private val cancelled = AtomicBoolean(false)
     val isCancelled: Boolean get() = cancelled.get()
     fun cancel() {
         cancelled.set(true)
-        call.cancel()
+        call?.cancel()
     }
     internal fun markCancelled(): Boolean = cancelled.get()
 }
@@ -162,9 +201,13 @@ class CallHandle internal constructor(private val call: Call) {
 
 class OpenAiCompatClient(
     val provider: ProviderConfig,
-    private val http: OkHttpClient = Http.streaming,
+    http: OkHttpClient = Http.streaming,
     private val discoveryHttp: OkHttpClient = Http.discovery,
 ) {
+    /** Streaming client, with the provider's read-idle override (M4). */
+    private val http: OkHttpClient = provider.readTimeoutSec?.let { sec ->
+        http.newBuilder().readTimeout(sec.toLong(), TimeUnit.SECONDS).build()
+    } ?: http
 
     /**
      * Stream one chat completion. [apiKey] is the user's own key, or null
@@ -174,9 +217,6 @@ class OpenAiCompatClient(
      */
     fun stream(request: ChatRequest, apiKey: String?, callback: StreamCallback): CallHandle {
         val model = Providers.bareModelId(provider.id, request.model)
-        val httpRequest = buildRequest(request, model, apiKey)
-        val call = http.newCall(httpRequest)
-        val handle = CallHandle(call)
         // Exactly one terminal callback, and a terminal callback that
         // itself throws must not escape onto OkHttp's dispatcher thread
         // (or, via streamSuspend, leave the continuation unresumed).
@@ -205,6 +245,25 @@ class OpenAiCompatClient(
                 // Result was delivered; do not follow it with onError.
             }
         }
+        // Request construction can throw (invalid tool schema JSON,
+        // malformed provider URL): deliver via onError, never throw
+        // synchronously out of stream() and escape Router fallback (M15).
+        val call = try {
+            http.newCall(buildRequest(request, model, apiKey))
+        } catch (e: RuntimeException) {
+            val error = ApiException(
+                provider.id, model, 400,
+                scrub("invalid request: ${e.message ?: e.javaClass.simpleName}", apiKey),
+                cause = e,
+            )
+            try {
+                http.dispatcher.executorService.execute { deliverError(error) }
+            } catch (rejected: RuntimeException) {
+                deliverError(error)
+            }
+            return CallHandle(null)
+        }
+        val handle = CallHandle(call)
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 try {
@@ -292,10 +351,29 @@ class OpenAiCompatClient(
      * Used for discovery lanes and OpenRouter/Kilo free-model refresh.
      */
     fun listModels(apiKey: String?): List<String> {
-        val builder = Request.Builder().url(provider.modelsUrl).get()
-        authHeader(apiKey)?.let { builder.header("Authorization", it) }
-        provider.extraHeaders.forEach { (k, v) -> builder.header(k, v) }
-        discoveryHttp.newCall(builder.build()).execute().use { response ->
+        // Every failure leaves as ApiException (L10): transport as
+        // httpStatus=null, a malformed provider URL as 400 — never a
+        // raw IOException/IllegalArgumentException for callers to miss.
+        val request = try {
+            val builder = Request.Builder().url(provider.modelsUrl).get()
+            authHeader(apiKey)?.let { builder.header("Authorization", it) }
+            provider.extraHeaders.forEach { (k, v) -> builder.header(k, v) }
+            builder.build()
+        } catch (e: IllegalArgumentException) {
+            throw ApiException(
+                provider.id, "", 400,
+                scrub("invalid models URL: ${e.message}", apiKey), cause = e,
+            )
+        }
+        val response = try {
+            discoveryHttp.newCall(request).execute()
+        } catch (e: IOException) {
+            throw ApiException(
+                provider.id, "", null,
+                scrub(e.message ?: "network error", apiKey), cause = e,
+            )
+        }
+        response.use { response ->
             if (!response.isSuccessful) throw errorFrom(response, "", apiKey)
             // Capped read: body.string() on a hostile/buggy lane buffers
             // without bound. peekBody reads at most cap+1 bytes, so an
@@ -342,7 +420,13 @@ class OpenAiCompatClient(
     // ------------------------------------------------------------ internals
 
     private fun authHeader(apiKey: String?): String? {
-        val key = apiKey?.takeIf { it.isNotBlank() } ?: provider.anonKey
+        // Keyless lanes never receive a caller-supplied key (L5): one
+        // future caller mistake must not send a user key to Kilo etc.
+        val key = if (provider.keyless) {
+            provider.anonKey
+        } else {
+            apiKey?.takeIf { it.isNotBlank() }
+        }
         return key?.let { "Bearer $it" }
     }
 
@@ -404,12 +488,22 @@ class OpenAiCompatClient(
             } else {
                 null
             },
-            "tool_choice" to if (sendTools) request.toolChoice else null,
-            "max_tokens" to maxTokens,
-            "temperature" to request.temperature,
-            "reasoning_effort" to request.reasoningEffort?.let {
-                if (it == "xhigh") "high" else it // compat cap is high (R8 §2)
+            "tool_choice" to if (sendTools) {
+                request.toolChoice.takeIf { it in TOOL_CHOICES } ?: "auto"
+            } else {
+                null
             },
+            "max_tokens" to maxTokens,
+            // NaN/Infinity would be written verbatim as invalid JSON
+            // (M15): drop non-finite, clamp to the sane range.
+            "temperature" to request.temperature
+                ?.takeIf { it.isFinite() }
+                ?.coerceIn(0.0, 2.0),
+            "reasoning_effort" to request.reasoningEffort
+                ?.takeIf { it in REASONING_EFFORTS }
+                ?.let {
+                    if (it == "xhigh") "high" else it // compat cap is high (R8 §2)
+                },
         )
         val builder = Request.Builder()
             .url(provider.chatUrl)
@@ -420,10 +514,146 @@ class OpenAiCompatClient(
         return builder.build()
     }
 
+    /**
+     * Tool-call argument accumulation without quadratic re-parsing
+     * (M13): JSON completeness is tracked incrementally as fragments
+     * append, and structured (object) arguments merge into a retained
+     * map that is stringified once, on demand — not per fragment.
+     */
     private class ToolAccumulator {
         var id: String = ""
         var name: String = ""
-        val arguments = StringBuilder()
+        private val arguments = StringBuilder()
+        private var structured: LinkedHashMap<String, Any?>? = null
+        private var structuredEstimate = 0
+
+        // Incremental completeness scanner state.
+        private var depth = 0
+        private var inString = false
+        private var escaped = false
+        private var topClosed = false
+        private var invalid = false
+
+        /** True once a whole top-level JSON value has closed. */
+        val isComplete: Boolean
+            get() = structured != null || (topClosed && !invalid)
+
+        val lengthEstimate: Int
+            get() = if (structured != null) structuredEstimate else arguments.length
+
+        private fun feed(text: String) {
+            for (c in text) {
+                if (invalid) return
+                if (topClosed) {
+                    if (!c.isWhitespace()) invalid = true
+                    continue
+                }
+                if (inString) {
+                    when {
+                        escaped -> escaped = false
+                        c == '\\' -> escaped = true
+                        c == '"' -> {
+                            inString = false
+                            if (depth == 0) topClosed = true
+                        }
+                    }
+                    continue
+                }
+                when (c) {
+                    '"' -> inString = true
+                    '{', '[' -> depth++
+                    '}', ']' -> {
+                        depth--
+                        if (depth < 0) invalid = true
+                        else if (depth == 0) topClosed = true
+                    }
+                }
+            }
+        }
+
+        private fun resetScanner() {
+            depth = 0
+            inString = false
+            escaped = false
+            topClosed = false
+            invalid = false
+            feed(arguments.toString())
+        }
+
+        fun appendText(text: String) {
+            materialize()
+            arguments.append(text)
+            feed(text)
+        }
+
+        fun replaceText(text: String) {
+            structured = null
+            arguments.setLength(0)
+            arguments.append(text)
+            resetScanner()
+        }
+
+        /**
+         * Merge a structured object fragment into the retained map
+         * (partial-object fragments / cumulative snapshots). Returns
+         * the new length estimate; the exact length is enforced when
+         * [materialize] runs at the end of the stream.
+         */
+        fun mergeStructured(map: Map<*, *>, approxLen: Int): Int {
+            val current = structured ?: run {
+                if (arguments.isBlank()) {
+                    LinkedHashMap()
+                } else {
+                    val existing = try {
+                        MiniJson.parse(arguments.toString()) as? Map<*, *>
+                    } catch (e: IllegalArgumentException) {
+                        null
+                    }
+                    if (existing == null) {
+                        // Existing partial string is not an object: the
+                        // structured value replaces it.
+                        replaceText(MiniJson.stringify(map, includeNulls = true))
+                        return arguments.length
+                    }
+                    LinkedHashMap<String, Any?>().apply {
+                        existing.forEach { (k, v) -> put(k.toString(), v) }
+                    }
+                }
+            }
+            map.forEach { (k, v) -> current[k.toString()] = v }
+            structured = current
+            structuredEstimate =
+                maxOf(structuredEstimate, approxLen, arguments.length)
+            return structuredEstimate
+        }
+
+        /** Final arguments JSON, stringifying retained structured args. */
+        fun materialize(): String {
+            structured?.let {
+                arguments.setLength(0)
+                arguments.append(MiniJson.stringify(it, includeNulls = true))
+                structured = null
+                resetScanner()
+            }
+            return arguments.toString()
+        }
+    }
+
+    /** Text from a string or an OpenAI content-parts array (M11). */
+    private fun textFrom(value: Any?): String? = when (value) {
+        is String -> value
+        is List<*> -> buildString {
+            for (part in value) {
+                if (part is Map<*, *>) {
+                    append(
+                        (part["text"] as? String)
+                            ?: (part["content"] as? String)
+                            ?: "",
+                    )
+                }
+            }
+        }.takeIf { it.isNotEmpty() }
+        else -> null
     }
 
     private fun readStream(
@@ -452,12 +682,12 @@ class OpenAiCompatClient(
             "provider response exceeded the $what size cap",
         )
 
-        readSseEvents(source, isCancelled = { handle.markCancelled() }) { event ->
+        fun handleChunk(data: String) {
             val chunk = try {
-                MiniJson.parse(event.data) as? Map<*, *>
+                MiniJson.parse(data) as? Map<*, *>
             } catch (e: IllegalArgumentException) {
                 null // tolerate a malformed keepalive chunk, keep streaming
-            } ?: return@readSseEvents true
+            } ?: return
 
             // Mid-stream error: HTTP 200 already sent (OpenRouter, R8 §3.1).
             chunk["error"]?.let { err ->
@@ -469,31 +699,36 @@ class OpenAiCompatClient(
                 ?.takeIf { it.length <= MAX_MODEL_ID_CHARS }
                 ?.let { responseModel = it }
             (chunk["usage"] as? Map<*, *>)?.let { u ->
+                // Clamp: huge/negative provider numbers must not wrap
+                // into token accounting (L6).
+                fun tokenCount(value: Any?): Int? =
+                    (value as? Number)?.toLong()
+                        ?.coerceIn(0L, Int.MAX_VALUE.toLong())?.toInt()
                 usage = Usage(
-                    promptTokens = (u["prompt_tokens"] as? Number)?.toInt(),
-                    completionTokens = (u["completion_tokens"] as? Number)?.toInt(),
-                    totalTokens = (u["total_tokens"] as? Number)?.toInt(),
+                    promptTokens = tokenCount(u["prompt_tokens"]),
+                    completionTokens = tokenCount(u["completion_tokens"]),
+                    totalTokens = tokenCount(u["total_tokens"]),
                 )
             }
-            val choices = chunk["choices"] as? List<*> ?: return@readSseEvents true
-            val choice = choices.firstOrNull() as? Map<*, *> ?: return@readSseEvents true
+            val choices = chunk["choices"] as? List<*> ?: return
+            val choice = choices.firstOrNull() as? Map<*, *> ?: return
             (choice["finish_reason"] as? String)
                 ?.takeIf { it.length <= MAX_FINISH_REASON_CHARS }
                 ?.let { finishReason = it }
             // Streaming delta, or a whole message on non-streaming-shaped lanes.
             val delta = (choice["delta"] as? Map<*, *>)
                 ?: (choice["message"] as? Map<*, *>)
-                ?: return@readSseEvents true
+                ?: return
 
-            (delta["content"] as? String)?.takeIf { it.isNotEmpty() }?.let {
+            textFrom(delta["content"])?.takeIf { it.isNotEmpty() }?.let {
                 if (content.length + it.length > MAX_CONTENT_CHARS) {
                     throw capExceeded("content")
                 }
                 content.append(it)
                 callback.onDelta(it)
             }
-            val reasoningText = (delta["reasoning"] as? String)
-                ?: (delta["reasoning_content"] as? String)
+            val reasoningText = textFrom(delta["reasoning"])
+                ?: textFrom(delta["reasoning_content"])
             reasoningText?.takeIf { it.isNotEmpty() }?.let {
                 if (reasoning.length + it.length > MAX_REASONING_CHARS) {
                     throw capExceeded("reasoning")
@@ -561,12 +796,12 @@ class OpenAiCompatClient(
                     // none yet, name agrees, arguments still incomplete).
                     !id.isNullOrEmpty() && lastAcc.id.isEmpty() &&
                         (name.isNullOrEmpty() || name == lastAcc.name) &&
-                        !isCompleteJson(lastAcc.arguments) -> lastToolIndex!!
+                        !lastAcc.isComplete -> lastToolIndex!!
                     !id.isNullOrEmpty() -> nextToolIndex()
                     !name.isNullOrEmpty() && positionInChunk > 0 -> nextToolIndex()
                     !name.isNullOrEmpty() && lastAcc.name.isEmpty() -> lastToolIndex!!
                     !name.isNullOrEmpty() &&
-                        (name != lastAcc.name || isCompleteJson(lastAcc.arguments)) ->
+                        (name != lastAcc.name || lastAcc.isComplete) ->
                         nextToolIndex()
                     // Argument-only (or same-name) continuation fragment.
                     else -> lastToolIndex!!
@@ -593,51 +828,51 @@ class OpenAiCompatClient(
                     acc.name = mergedName
                 }
                 if (args.isNotEmpty()) {
-                    if (!structuredArgs || acc.arguments.isEmpty()) {
-                        if (acc.arguments.length + args.length >
-                            MAX_TOOL_ARGUMENT_CHARS ||
-                            totalToolArgumentChars + args.length >
-                            MAX_TOTAL_TOOL_ARGUMENT_CHARS
-                        ) {
-                            throw capExceeded("tool-call arguments")
+                    val oldLen = acc.lengthEstimate
+                    val newLen = when {
+                        structuredArgs && rawArgs is Map<*, *> ->
+                            // Whole/partial object: merge into the
+                            // retained map, stringified once later.
+                            acc.mergeStructured(rawArgs, args.length)
+                        structuredArgs -> {
+                            acc.replaceText(args)
+                            args.length
                         }
-                        acc.arguments.append(args)
-                        totalToolArgumentChars += args.length
-                    } else {
-                        // A structured value is a whole/partial object,
-                        // not a text fragment: appending it to existing
-                        // JSON would corrupt both. Merge top-level keys
-                        // when both sides are objects (partial-object
-                        // fragments, cumulative snapshots); otherwise the
-                        // structured value replaces a partial string.
-                        val existing = try {
-                            MiniJson.parse(acc.arguments.toString())
-                        } catch (e: IllegalArgumentException) {
-                            null
+                        else -> {
+                            if (oldLen + args.length >
+                                MAX_TOOL_ARGUMENT_CHARS ||
+                                totalToolArgumentChars + args.length >
+                                MAX_TOTAL_TOOL_ARGUMENT_CHARS
+                            ) {
+                                throw capExceeded("tool-call arguments")
+                            }
+                            acc.appendText(args)
+                            oldLen + args.length
                         }
-                        val merged = if (existing is Map<*, *> && rawArgs is Map<*, *>) {
-                            val combined = LinkedHashMap<Any?, Any?>()
-                            combined.putAll(existing)
-                            combined.putAll(rawArgs)
-                            MiniJson.stringify(combined, includeNulls = true)
-                        } else {
-                            args
-                        }
-                        val newTotal = totalToolArgumentChars -
-                            acc.arguments.length + merged.length
-                        if (merged.length > MAX_TOOL_ARGUMENT_CHARS ||
-                            newTotal > MAX_TOTAL_TOOL_ARGUMENT_CHARS
-                        ) {
-                            throw capExceeded("tool-call arguments")
-                        }
-                        acc.arguments.setLength(0)
-                        acc.arguments.append(merged)
-                        totalToolArgumentChars = newTotal
                     }
+                    if (newLen > MAX_TOOL_ARGUMENT_CHARS ||
+                        totalToolArgumentChars - oldLen + newLen >
+                        MAX_TOTAL_TOOL_ARGUMENT_CHARS
+                    ) {
+                        throw capExceeded("tool-call arguments")
+                    }
+                    totalToolArgumentChars =
+                        totalToolArgumentChars - oldLen + newLen
                 }
                 callback.onToolCallDelta(index, id, name, args)
             }
-            true
+        }
+
+        if (looksLikeJsonBody(source)) {
+            // Lane ignored stream:true and returned one bare JSON
+            // completion (M11): parse it as a single chunk instead of
+            // discarding the whole reply as zero SSE events.
+            handleChunk(readCappedBody(source, capExceeded("response body")))
+        } else {
+            readSseEvents(source, isCancelled = { handle.markCancelled() }) { event ->
+                handleChunk(event.data)
+                true
+            }
         }
 
         if (handle.markCancelled()) throw IOException("cancelled")
@@ -650,7 +885,11 @@ class OpenAiCompatClient(
                     ToolCall(
                         id = acc.id.ifEmpty { "call_$i" },
                         name = acc.name,
-                        argumentsJson = acc.arguments.toString().ifBlank { "{}" },
+                        argumentsJson = acc.materialize().also {
+                            if (it.length > MAX_TOOL_ARGUMENT_CHARS) {
+                                throw capExceeded("tool-call arguments")
+                            }
+                        }.ifBlank { "{}" },
                     )
                 },
             finishReason = finishReason,
@@ -659,15 +898,37 @@ class OpenAiCompatClient(
         )
     }
 
-    /** True when [text] already parses as one complete JSON value. */
-    private fun isCompleteJson(text: CharSequence): Boolean {
-        if (text.isBlank()) return false
-        return try {
-            MiniJson.parse(text.toString())
-            true
-        } catch (e: IllegalArgumentException) {
-            false
+    /**
+     * True when the body's first non-whitespace byte is `{` — a bare
+     * JSON completion, not SSE. Peeks byte-by-byte so a slow SSE lane
+     * is never held waiting for a fixed-size buffer to fill.
+     */
+    private fun looksLikeJsonBody(source: okio.BufferedSource): Boolean {
+        val peek = source.peek()
+        var i = 0L
+        while (i < 1024L) {
+            if (!peek.request(i + 1)) return false // EOF: nothing there
+            val b = peek.buffer[i]
+            // Skip UTF-8 BOM bytes and whitespace.
+            if (b == 0xEF.toByte() || b == 0xBB.toByte() || b == 0xBF.toByte() ||
+                b == ' '.code.toByte() || b == '\t'.code.toByte() ||
+                b == '\r'.code.toByte() || b == '\n'.code.toByte()
+            ) {
+                i++
+                continue
+            }
+            return b == '{'.code.toByte()
         }
+        return false
+    }
+
+    /** Read a whole non-SSE body, capped; [tooBig] is thrown past it. */
+    private fun readCappedBody(
+        source: okio.BufferedSource,
+        tooBig: ApiException,
+    ): String {
+        if (source.request(MAX_NON_SSE_BODY_BYTES + 1L)) throw tooBig
+        return source.readUtf8(source.buffer.size)
     }
 
     /**
@@ -717,11 +978,12 @@ class OpenAiCompatClient(
             metadata?.get("retry_after_seconds"),
             metadata?.get("retry_after"),
         ).firstNotNullOfOrNull { retryAfterFrom(it) }
+            ?: retryDelaySeconds(errMap)
         return ApiException(
             providerId = provider.id,
             model = model,
             httpStatus = code ?: 502,
-            body = scrub(message, apiKey).take(500),
+            body = withQuotaMarkers(scrub(message, apiKey), errMap),
             retryAfterSeconds = retryAfter,
         )
     }
@@ -731,14 +993,12 @@ class OpenAiCompatClient(
         null -> null
         is String -> err.takeIf { it.isNotBlank() }
         is Map<*, *> -> {
+            // Message field only when one exists (M14): stringifying a
+            // nested map/list can drag upstream metadata (and echoed
+            // credentials) into the shown body.
             val nested = listOf("message", "detail", "description", "error_message")
                 .firstNotNullOfOrNull { key ->
-                    when (val value = err[key]) {
-                        is String -> value.takeIf { it.isNotBlank() }
-                        is Map<*, *>, is List<*> ->
-                            MiniJson.stringify(value, includeNulls = true)
-                        else -> null
-                    }
+                    (err[key] as? String)?.takeIf { it.isNotBlank() }
                 }
             nested ?: MiniJson.stringify(err, includeNulls = true)
                 .takeIf { it != "{}" }
@@ -757,8 +1017,10 @@ class OpenAiCompatClient(
         }
         // Prefer the provider's error message over the raw envelope
         // (error may be a bare string, not always an object).
+        var errMap: Map<*, *>? = null
         val message = try {
             val root = MiniJson.parse(raw) as? Map<*, *>
+            errMap = root?.get("error") as? Map<*, *>
             errorMessage(root?.get("error")) ?: raw
         } catch (e: IllegalArgumentException) {
             raw
@@ -767,15 +1029,91 @@ class OpenAiCompatClient(
             providerId = provider.id,
             model = model,
             httpStatus = response.code,
-            body = scrub(message, apiKey).take(500),
-            retryAfterSeconds = response.header("Retry-After")?.toLongOrNull(),
+            body = withQuotaMarkers(scrub(message, apiKey), errMap),
+            retryAfterSeconds = parseRetryAfter(
+                response.header("Retry-After"),
+                response.header("Date"),
+            ) ?: retryDelaySeconds(errMap),
         )
+    }
+
+    /**
+     * Append Gemini quota identifiers from error.details to the body
+     * (H1): the message alone ("Quota exceeded for metric: ...") does
+     * not distinguish per-minute from per-day; quotaId does. Markers
+     * are appended after truncation so they always survive.
+     */
+    private fun withQuotaMarkers(body: String, errMap: Map<*, *>?): String {
+        val quotaIds = quotaIds(errMap)
+        if (quotaIds.isEmpty()) return body.take(500)
+        val markers = " [quotaId=" + quotaIds.joinToString(",") + "]"
+        return body.take((500 - markers.length).coerceAtLeast(0)) + markers
+    }
+
+    private fun quotaIds(errMap: Map<*, *>?): List<String> {
+        val details = errMap?.get("details") as? List<*> ?: return emptyList()
+        val out = mutableListOf<String>()
+        for (detail in details) {
+            val map = detail as? Map<*, *> ?: continue
+            (map["violations"] as? List<*>)?.forEach { violation ->
+                ((violation as? Map<*, *>)?.get("quotaId") as? String)
+                    ?.takeIf { it.length <= 200 }
+                    ?.let(out::add)
+            }
+            (map["quotaId"] as? String)?.takeIf { it.length <= 200 }?.let(out::add)
+        }
+        return out.distinct().take(4)
+    }
+
+    /** Gemini details[].retryDelay ("30s", "1.5s") in whole seconds (L2). */
+    private fun retryDelaySeconds(errMap: Map<*, *>?): Long? {
+        val details = errMap?.get("details") as? List<*> ?: return null
+        for (detail in details) {
+            val raw = (detail as? Map<*, *>)?.get("retryDelay") as? String
+                ?: continue
+            val seconds = raw.trim().removeSuffix("s").toDoubleOrNull() ?: continue
+            if (seconds >= 0) return ceil(seconds).toLong()
+        }
+        return null
+    }
+
+    /**
+     * Retry-After in delta-seconds or HTTP-date form (L2), measured
+     * against the response Date header when present, else now.
+     */
+    private fun parseRetryAfter(header: String?, dateHeader: String?): Long? {
+        val value = header?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        value.toLongOrNull()?.let { return it.takeIf { seconds -> seconds >= 0 } }
+        val retryAt = try {
+            ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME)
+        } catch (e: RuntimeException) {
+            return null
+        }
+        val base = dateHeader?.let {
+            try {
+                ZonedDateTime.parse(it.trim(), DateTimeFormatter.RFC_1123_DATE_TIME)
+            } catch (e: RuntimeException) {
+                null
+            }
+        }
+        val diffMs = if (base != null) {
+            retryAt.toInstant().toEpochMilli() - base.toInstant().toEpochMilli()
+        } else {
+            retryAt.toInstant().toEpochMilli() - System.currentTimeMillis()
+        }
+        return ceil(diffMs / 1000.0).toLong().coerceAtLeast(0L)
     }
 
     private fun scrub(text: String, apiKey: String?): String {
         var out = text
         if (!apiKey.isNullOrBlank()) out = out.replace(apiKey, "***")
         out = out.replace(BEARER_REGEX, "Bearer ***")
+        // Generic credential echoes (M14): "x-api-key": "<value>",
+        // authorization=<value>, api_key: <value> in JSON/header form,
+        // whatever shape the echoed token itself has.
+        out = CREDENTIAL_ECHO_REGEX.replace(out) { match ->
+            match.groupValues[1].ifEmpty { match.groupValues[2] } + "***"
+        }
         // A provider error may echo a key without the Bearer prefix, or a
         // different key than the one sent: scrub known key shapes too.
         return out.replace(KEY_SHAPE_REGEX, "***")
@@ -803,6 +1141,7 @@ class OpenAiCompatClient(
         const val MAX_MODELS = 10_000
         const val MAX_MODELS_BODY_BYTES = 2_097_152 // 2 MiB catalog
         const val MAX_ERROR_BODY_BYTES = 65_536L // 64 KiB error peek
+        const val MAX_NON_SSE_BODY_BYTES = 4_194_304L // 4 MiB bare-JSON body
 
         /** Mid-stream error status words → HTTP status (see midStreamError). */
         val STATUS_CODE_WORDS = mapOf(
@@ -836,8 +1175,16 @@ class OpenAiCompatClient(
             "SERVER_ERROR" to 500,
             "API_ERROR" to 500,
         )
+        val TOOL_CHOICES = setOf("auto", "none", "required")
+        val REASONING_EFFORTS = setOf("minimal", "low", "medium", "high", "xhigh")
         val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
         val BEARER_REGEX = Regex("""Bearer\s+[A-Za-z0-9._\-]{8,}""")
+        val CREDENTIAL_ECHO_REGEX = Regex(
+            """(?i)("(?:x-api-key|x-goog-api-key|authorization|api_key|apikey)"\s*:\s*")""" +
+                """[^"]+""" +
+                """|((?:x-api-key|x-goog-api-key|authorization|api_key|apikey)\s*[:=]\s*)""" +
+                """[^\s"',}]+""",
+        )
         val KEY_SHAPE_REGEX = Regex(
             """(AIza[0-9A-Za-z_\-]{10,}|AQ\.[0-9A-Za-z_\-]{10,}|gsk_[0-9A-Za-z]{10,}|""" +
                 """sk-(or-v1-)?[0-9A-Za-z_\-]{10,}|gh[pousr]_[0-9A-Za-z]{10,}|""" +
@@ -887,7 +1234,17 @@ internal object MiniJson {
             null -> out.append("null")
             is Raw -> out.append(value.json)
             is String -> writeString(out, value)
-            is Boolean, is Number -> out.append(value.toString())
+            is Boolean -> out.append(value.toString())
+            is Number -> out.append(
+                // NaN/Infinity are not JSON (M15).
+                if ((value is Double && !value.isFinite()) ||
+                    (value is Float && !value.isFinite())
+                ) {
+                    "null"
+                } else {
+                    value.toString()
+                },
+            )
             is Map<*, *> -> {
                 out.append('{')
                 var first = true

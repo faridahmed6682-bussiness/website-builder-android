@@ -1,0 +1,343 @@
+package com.farid.websitebuilder
+
+import android.content.SharedPreferences
+import com.farid.websitebuilder.core.AgentMode
+import com.farid.websitebuilder.core.Json
+import com.farid.websitebuilder.core.JsonValue
+import com.farid.websitebuilder.core.PendingTurn
+import com.farid.websitebuilder.core.PendingTurnQueue
+import com.farid.websitebuilder.core.Prefs
+import com.farid.websitebuilder.core.Wiring
+import com.farid.websitebuilder.core.capBroadcastText
+import com.farid.websitebuilder.core.decodeEntities
+import com.farid.websitebuilder.core.freeLanePolicy
+import com.farid.websitebuilder.core.parseRetryAfterSec
+import com.farid.websitebuilder.core.parseSearchResults
+import com.farid.websitebuilder.core.pruneStaging
+import com.farid.websitebuilder.core.stripHtml
+import java.io.File
+import java.nio.file.Files
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+
+/**
+ * Pure-JVM tests for the core wiring helpers (stripHtml, search-result
+ * parsing, Retry-After, staging prune, delegate validation), the App
+ * pending-turn queue / free-lane policy, and Prefs over a fake
+ * SharedPreferences. None of these touch Android runtime behaviour.
+ */
+class CoreWiringTest {
+
+    // -- stripHtml (H1 ReDoS regression) ----------------------------------
+
+    @Test
+    fun stripHtmlUnclosedScriptPayloadIsLinear() {
+        // The audit payload: ~480 KB of unclosed <script> opens. The old
+        // lazy-regex version did not finish in 120 s.
+        val payload = "<script>".repeat(60_000)
+        val started = System.nanoTime()
+        val text = stripHtml(payload)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertEquals("", text)
+        assertTrue("stripHtml took ${elapsedMs}ms", elapsedMs < 1_000)
+    }
+
+    @Test
+    fun stripHtmlMixedUnclosedPayloadsAreLinear() {
+        val payload = "<style>".repeat(20_000) +
+            "<noscript>".repeat(20_000) +
+            "<!--".repeat(20_000)
+        val started = System.nanoTime()
+        stripHtml(payload)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue("stripHtml took ${elapsedMs}ms", elapsedMs < 1_000)
+    }
+
+    @Test
+    fun stripHtmlBasics() {
+        assertEquals(
+            "Hello world",
+            stripHtml("<p>Hello <b>world</b></p>"),
+        )
+        assertEquals(
+            "one\ntwo",
+            stripHtml("<div>one</div><div>two</div>"),
+        )
+        assertEquals("a\nb", stripHtml("a<br>b"))
+        assertEquals(
+            "visible",
+            stripHtml(
+                "<script>var x = 1;</script>visible" +
+                    "<style>.a{}</style><noscript>no</noscript>",
+            ),
+        )
+        assertEquals("kept", stripHtml("<!-- comment -->kept"))
+        assertEquals("a < b", stripHtml("a < b"))
+        assertEquals(
+            "quoted > inside",
+            stripHtml("<a title=\"1 > 0\">quoted &gt; inside</a>"),
+        )
+        assertEquals("", stripHtml("<script>never closed"))
+    }
+
+    @Test
+    fun stripHtmlDecodesEntities() {
+        assertEquals("fish & chips", stripHtml("fish &amp; chips"))
+        assertEquals("&lt;", stripHtml("&amp;lt;")) // no double-decode
+        assertEquals("it's", stripHtml("it&#39;s"))
+        assertEquals("it's", stripHtml("it&#x27;s"))
+        assertEquals("it's", stripHtml("it&#X27;s"))
+        assertEquals("a b", stripHtml("a&nbsp;b"))
+        assertEquals("&unknown;", decodeEntities("&unknown;"))
+        assertEquals("100 & counting", decodeEntities("100 & counting"))
+    }
+
+    // -- web_search result parsing ----------------------------------------
+
+    @Test
+    fun parseSearchResultsUnwrapsRedirectsAndSnippets() {
+        val html = """
+            <div class="result">
+              <a rel="nofollow" class="result__a"
+                 href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fpage&amp;rut=abc">
+                Example &amp; Title</a>
+              <a class="result__snippet" href="//duckduckgo.com/l/?uddg=x">
+                A snippet here.</a>
+            </div>
+            <div class="result">
+              <a class="result__a" href="https://second.example.org/">Second</a>
+            </div>
+        """.trimIndent()
+        val results = parseSearchResults(html, limit = 5)
+        assertEquals(2, results.size)
+        assertEquals("Example & Title", results[0].title)
+        assertEquals("https://example.com/page", results[0].url)
+        assertEquals("A snippet here.", results[0].snippet)
+        assertEquals("https://second.example.org/", results[1].url)
+        assertEquals(1, parseSearchResults(html, limit = 1).size)
+        assertTrue(parseSearchResults("<p>no results</p>", 5).isEmpty())
+    }
+
+    // -- Retry-After --------------------------------------------------------
+
+    @Test
+    fun parseRetryAfterDeltaAndHttpDate() {
+        assertEquals(120L, parseRetryAfterSec("120", nowMs = 0L))
+        assertEquals(0L, parseRetryAfterSec("-5", nowMs = 0L))
+        assertNull(parseRetryAfterSec(null, nowMs = 0L))
+        assertNull(parseRetryAfterSec("soon", nowMs = 0L))
+        // Wed, 21 Oct 2015 07:28:00 GMT; 60 s before it -> 60.
+        val date = "Wed, 21 Oct 2015 07:28:00 GMT"
+        val epochMs = 1_445_412_480_000L
+        assertEquals(60L, parseRetryAfterSec(date, nowMs = epochMs - 60_000L))
+        assertEquals(0L, parseRetryAfterSec(date, nowMs = epochMs + 60_000L))
+    }
+
+    // -- staging prune ------------------------------------------------------
+
+    @Test
+    fun pruneStagingRemovesOnlyOldBatches() {
+        val root = Files.createTempDirectory("staging-test").toFile()
+        try {
+            val now = System.currentTimeMillis()
+            val oldBatch = File(root, "session-a/old").apply { mkdirs() }
+            File(oldBatch, "f.txt").writeText("x")
+            oldBatch.setLastModified(now - 8L * 24 * 60 * 60 * 1000)
+            val newBatch = File(root, "session-a/new").apply { mkdirs() }
+            File(newBatch, "f.txt").writeText("x")
+            val emptySession = File(root, "session-b").apply { mkdirs() }
+
+            val removed = pruneStaging(root, nowMs = now)
+            assertEquals(1, removed)
+            assertFalse(oldBatch.exists())
+            assertTrue(newBatch.exists())
+            assertFalse(emptySession.exists())
+            assertEquals(0, pruneStaging(File(root, "missing"), nowMs = now))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    // -- delegate request validation ---------------------------------------
+
+    private fun delegateArgs(sliceCount: Int, timeoutMs: Long = 0L): JsonValue.Obj {
+        val slices = (1..sliceCount).joinToString(",") { i ->
+            """{"id":"s$i","role":"coder","title":"T$i",""" +
+                """"files":["f$i.kt"],"prompt":"do it","timeout_ms":$timeoutMs}"""
+        }
+        return Json.parse("""{"goal":"g","slices":[$slices]}""") as JsonValue.Obj
+    }
+
+    @Test
+    fun parseDelegateRequestValidatesSliceCountAndTimeout() {
+        assertEquals(2, Wiring.parseDelegateRequest(delegateArgs(2)).slices.size)
+        assertEquals(6, Wiring.parseDelegateRequest(delegateArgs(6)).slices.size)
+        for (bad in listOf(0, 1, 7)) {
+            try {
+                Wiring.parseDelegateRequest(delegateArgs(bad))
+                fail("expected rejection for $bad slices")
+            } catch (expected: IllegalArgumentException) {
+                // expected
+            }
+        }
+        val clamped = Wiring.parseDelegateRequest(
+            delegateArgs(2, timeoutMs = 999_999_999L),
+        )
+        assertEquals(180_000L, clamped.slices[0].timeoutMs)
+        val unset = Wiring.parseDelegateRequest(delegateArgs(2))
+        assertNull(unset.slices[0].timeoutMs)
+    }
+
+    // -- pending-turn queue / free-lane policy / broadcast cap -------------
+
+    @Test
+    fun pendingTurnQueueIsFifoAndDedupesStashBroadcastPair() {
+        val queue = PendingTurnQueue()
+        queue.enqueue("s1", PendingTurn("first", "coder"))
+        // Same payload again = the SEND_MESSAGE broadcast twin.
+        queue.enqueue("s1", PendingTurn("first", "coder"))
+        queue.enqueue("s1", PendingTurn("second", "general"))
+        queue.enqueue("s2", PendingTurn("other", "coder"))
+        assertEquals(2, queue.size("s1"))
+        assertEquals("first", queue.poll("s1")?.text)
+        assertEquals("second", queue.poll("s1")?.text)
+        assertNull(queue.poll("s1"))
+        assertEquals("other", queue.poll("s2")?.text)
+    }
+
+    @Test
+    fun freeLanePolicyMatrix() {
+        // Toggle on: prefer free, keyless allowed (signed-in opt-in).
+        assertEquals(true, freeLanePolicy(toggleOn = true, hasUsableOwnKey = true).preferFree)
+        assertEquals(true, freeLanePolicy(toggleOn = true, hasUsableOwnKey = true).allowKeyless)
+        // Toggle off + own keys: own keys only.
+        assertEquals(false, freeLanePolicy(toggleOn = false, hasUsableOwnKey = true).preferFree)
+        assertEquals(false, freeLanePolicy(toggleOn = false, hasUsableOwnKey = true).allowKeyless)
+        // Toggle off + no usable own key: keyless free lanes still run.
+        assertEquals(false, freeLanePolicy(toggleOn = false, hasUsableOwnKey = false).preferFree)
+        assertEquals(true, freeLanePolicy(toggleOn = false, hasUsableOwnKey = false).allowKeyless)
+    }
+
+    @Test
+    fun capBroadcastTextBoundsLongReplies() {
+        assertEquals("short", capBroadcastText("short"))
+        val capped = capBroadcastText("x".repeat(200_000))
+        assertTrue(capped.length < 101_000)
+        assertTrue(capped.startsWith("x".repeat(100_000)))
+    }
+
+    // -- Prefs over a fake SharedPreferences --------------------------------
+
+    private class FakePrefs : SharedPreferences {
+        val values = HashMap<String, Any?>()
+        var commitCount = 0
+
+        override fun getAll(): MutableMap<String, *> = HashMap(values)
+        override fun getString(key: String, defValue: String?): String? =
+            values[key] as String? ?: defValue
+        override fun getStringSet(
+            key: String,
+            defValues: MutableSet<String>?,
+        ): MutableSet<String>? = defValues
+        override fun getInt(key: String, defValue: Int): Int =
+            values[key] as Int? ?: defValue
+        override fun getLong(key: String, defValue: Long): Long =
+            values[key] as Long? ?: defValue
+        override fun getFloat(key: String, defValue: Float): Float =
+            values[key] as Float? ?: defValue
+        override fun getBoolean(key: String, defValue: Boolean): Boolean =
+            values[key] as Boolean? ?: defValue
+        override fun contains(key: String): Boolean = key in values
+        override fun edit(): SharedPreferences.Editor = FakeEditor()
+        override fun registerOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?,
+        ) = Unit
+        override fun unregisterOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?,
+        ) = Unit
+
+        private inner class FakeEditor : SharedPreferences.Editor {
+            private val pending = HashMap<String, Any?>()
+            private val removals = HashSet<String>()
+            private var clearAll = false
+
+            override fun putString(key: String, value: String?) = apply {
+                pending[key] = value
+            }
+            override fun putStringSet(key: String, values: MutableSet<String>?) =
+                apply { pending[key] = values }
+            override fun putInt(key: String, value: Int) = apply {
+                pending[key] = value
+            }
+            override fun putLong(key: String, value: Long) = apply {
+                pending[key] = value
+            }
+            override fun putFloat(key: String, value: Float) = apply {
+                pending[key] = value
+            }
+            override fun putBoolean(key: String, value: Boolean) = apply {
+                pending[key] = value
+            }
+            override fun remove(key: String) = apply { removals.add(key) }
+            override fun clear() = apply { clearAll = true }
+            override fun commit(): Boolean {
+                commitCount++
+                flush()
+                return true
+            }
+            override fun apply() = flush()
+
+            private fun flush() {
+                if (clearAll) values.clear()
+                removals.forEach { values.remove(it) }
+                values.putAll(pending)
+            }
+        }
+    }
+
+    @Test
+    fun prefsTypeMismatchReturnsDefaultsInsteadOfCrashing() {
+        val fake = FakePrefs()
+        // Wrong types stored under the real keys (old build/migration).
+        fake.values["free_lanes_enabled"] = "yes"
+        fake.values["account_email"] = 42
+        fake.values["agent_mode"] = "NOPE"
+        fake.values["unsent_draft"] = true
+        val prefs = Prefs(fake)
+        assertFalse(prefs.freeLanesEnabled)
+        assertEquals("", prefs.accountEmail)
+        assertEquals(AgentMode.CODER, prefs.agentMode)
+        assertEquals("", prefs.unsentDraft)
+        assertEquals(Prefs.TAB_CHAT, prefs.lastTab)
+    }
+
+    @Test
+    fun prefsRoundTripAndSignOutClearsResidue() {
+        val fake = FakePrefs()
+        val prefs = Prefs(fake)
+        prefs.accountEmail = "a@example.com"
+        prefs.accountDisplayName = "A"
+        prefs.activeSessionId = "chat-1"
+        prefs.unsentDraft = "half typed"
+        prefs.freeLanesEnabled = true
+        prefs.agentMode = AgentMode.SEARCH
+        assertTrue(prefs.isSignedIn)
+        assertTrue(prefs.freeLanesEnabled)
+        assertEquals(AgentMode.SEARCH, prefs.agentMode)
+        // Durable writes commit (draft/account/toggles).
+        assertTrue(fake.commitCount >= 4)
+
+        prefs.clearAccount()
+        assertFalse(prefs.isSignedIn)
+        assertEquals("", prefs.accountDisplayName)
+        assertEquals("", prefs.activeSessionId)
+        assertEquals("", prefs.unsentDraft)
+        // Device-level choices survive sign-out.
+        assertTrue(prefs.freeLanesEnabled)
+        assertEquals(AgentMode.SEARCH, prefs.agentMode)
+    }
+}

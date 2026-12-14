@@ -1,6 +1,14 @@
 package com.farid.websitebuilder
 
 import com.farid.websitebuilder.ui.AttachmentBuckets
+import com.farid.websitebuilder.ui.AttachmentPicker
+import com.farid.websitebuilder.ui.WorkingDayGroup
+import com.farid.websitebuilder.ui.WorkingPanelData
+import com.farid.websitebuilder.ui.WorkingTask
+import com.farid.websitebuilder.ui.WorkingTaskStatus
+import com.farid.websitebuilder.ui.decodeSpaces
+import java.util.Calendar
+import java.util.TimeZone
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -88,5 +96,113 @@ class AttachmentBucketsTest {
         // Still nothing pending after the lookups above.
         buckets.switchTo("chat-a")
         assertFalse(buckets.hasPending())
+    }
+}
+
+
+/** Pass-2 pure-logic tests: blocklist, sanitize, Bengali digits,
+ *  WorkingPanelData grouping/share, SideMenu space codec caps. */
+class UiRestPureLogicTest {
+
+    @Test
+    fun `secret file names are blocked`() {
+        for (name in listOf(
+            ".env", ".env.local", ".envrc", "envrc", "google-services.json",
+            "service-account.json", "my-service-account-key.json",
+            "wallet.dat", "id_rsa.txt", "my-credentials.txt",
+            "vpn.ovpn", "run.sh", "run.bat", "run.ps1", "app.jar",
+            "setup.com", "x.scr", "key.pem", "credentials",
+        )) {
+            assertTrue(name, AttachmentPicker.isBlockedName(name))
+        }
+        for (name in listOf("photo.jpg", "notes.txt", "index.html", "app.js")) {
+            assertFalse(name, AttachmentPicker.isBlockedName(name))
+        }
+    }
+
+    @Test
+    fun `sanitize truncates on grapheme boundary`() {
+        val long = "ক্ষ".repeat(60) + ".txt"
+        val safe = AttachmentPicker.sanitizeFileName(long)
+        assertTrue(safe.length <= 80)
+        assertTrue(safe.endsWith(".txt"))
+        assertFalse(safe.dropLast(4).endsWith("্"))
+    }
+
+    @Test
+    fun `formatSize uses Bengali digits`() {
+        assertEquals("৫১২ B", AttachmentPicker.formatSize(512))
+        assertTrue(AttachmentPicker.formatSize(10L * 1024 * 1024)
+            .startsWith("১০.০"))
+    }
+
+    @Test
+    fun `queued task counts as working`() {
+        val queued = WorkingTask(
+            id = "1", title = "কাজ", status = WorkingTaskStatus.QUEUED,
+        )
+        assertTrue(WorkingPanelData.isWorking(listOf(queued), false))
+    }
+
+    @Test
+    fun `share summary strips newlines and paths`() {
+        val task = WorkingTask(
+            id = "1",
+            title = "কাজ\n/home/user/secret.txt মুছুন",
+            status = WorkingTaskStatus.DONE,
+            startedAtMs = 1_000L,
+            finishedAtMs = 2_000L,
+        )
+        val text = WorkingPanelData.shareSummaryBn("সহকারী", listOf(task), 3_000L)
+        assertFalse(text.contains("/home"))
+        assertFalse(text.contains("secret"))
+        // Header + counts + one task line only.
+        assertEquals(3, text.lines().size)
+    }
+
+    @Test
+    fun `day group yesterday survives DST spring forward`() {
+        val tz = TimeZone.getTimeZone("America/New_York")
+        fun at(day: Int, hour: Int, minute: Int): Long {
+            val cal = Calendar.getInstance(tz)
+            cal.set(2026, Calendar.MARCH, day, hour, minute, 0)
+            cal.set(Calendar.MILLISECOND, 0)
+            return cal.timeInMillis
+        }
+        // 2026-03-08 is the 23-hour DST day in New York.
+        val now = at(9, 0, 30)
+        assertEquals(
+            WorkingDayGroup.YESTERDAY,
+            WorkingPanelData.dayGroupOf(at(8, 0, 30), now, tz),
+        )
+        assertEquals(
+            WorkingDayGroup.EARLIER,
+            WorkingPanelData.dayGroupOf(at(7, 23, 30), now, tz),
+        )
+        // Future timestamps clamp to today / এইমাত্র.
+        assertEquals(
+            WorkingDayGroup.TODAY,
+            WorkingPanelData.dayGroupOf(now + 86_400_000L, now, tz),
+        )
+        assertEquals(
+            "এইমাত্র",
+            WorkingPanelData.relativeBn(now + 3_600_000L, now, tz),
+        )
+    }
+
+    @Test
+    fun `decodeSpaces caps and dedupes tampered data`() {
+        val items = (1..300).joinToString(",") { i ->
+            "{\"id\":\"s$i\",\"name\":\"Space $i\"," +
+                "\"description\":\"${"x".repeat(500)}\"}"
+        }
+        val decoded = decodeSpaces("[$items]")
+        assertTrue(decoded.size <= 200)
+        assertTrue(decoded.all { it.description.length <= 140 })
+        val dupes = decodeSpaces(
+            "[{\"id\":\"a\",\"name\":\"Shop\"},{\"id\":\"b\"," +
+                "\"name\":\"shop\"}]",
+        )
+        assertEquals(1, dupes.size)
     }
 }

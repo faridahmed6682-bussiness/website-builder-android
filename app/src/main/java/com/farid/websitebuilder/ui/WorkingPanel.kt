@@ -7,16 +7,19 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.PermissionInfo
 import android.content.res.ColorStateList
+import android.graphics.Outline
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.text.InputFilter
 import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -280,8 +283,16 @@ internal class WorkingPanelView(
     var onCloseRequest: (() -> Unit)? = null
 
     private var currentTab: WorkingTab = initialTab
+    /** Full merged list (counts/share use this; rendering caps rows). */
     private var tasks: List<WorkingTask> = emptyList()
     private var persistedToolTasks: List<WorkingTask> = emptyList()
+    private var persistedSessionId: String? = null
+    private var refreshJob: Job? = null
+    private var renderJob: Job? = null
+    private var avatarLoadGeneration = 0
+    /** Running rows' subtitle views, updated in place on tick (H3). */
+    private val elapsedViews =
+        mutableListOf<Triple<TextView, WorkingTask, String>>()
     private var sessions: List<Session> = emptyList()
     private var cookieStatus: CookieVault.Status? = null
     private var dataLoaded = false
@@ -330,6 +341,13 @@ internal class WorkingPanelView(
         val avatarFrame = FrameLayout(context)
         avatarImage = ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
+            // Circular like the generated default, not square corners.
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setOval(0, 0, view.width, view.height)
+                }
+            }
+            clipToOutline = true
             contentDescription = "সহকারীর ছবি — বদলাতে ট্যাপ করুন"
             isClickable = true
             isFocusable = true
@@ -526,7 +544,11 @@ internal class WorkingPanelView(
         val sessionId = hooks.currentSessionId().ifBlank {
             Prefs.get(context).activeSessionId
         }
-        jobs += activity.lifecycleScope.launch {
+        // Cancel/replace: a slower older load must not overwrite a
+        // newer one; prune finished jobs so the list cannot grow.
+        refreshJob?.cancel()
+        jobs.removeAll { it.isCompleted }
+        val job = activity.lifecycleScope.launch {
             val loaded = withContext(Dispatchers.IO) {
                 val store = SessionStore(context)
                 val stored = runCatching { store.listSessions() }
@@ -555,11 +577,47 @@ internal class WorkingPanelView(
             if (dismissed) return@launch
             sessions = loaded.first
             persistedToolTasks = loaded.second
+            persistedSessionId = sessionId
             cookieStatus = loaded.third
             dataLoaded = true
             rebuildTasks()
             renderHeader()
             renderContent()
+        }
+        refreshJob = job
+        jobs += job
+    }
+
+    /** Debounced collector render: slice emissions can arrive per
+     *  tool step; rebuilding 80 cards each time churns the A07. */
+    private fun scheduleRender() {
+        if (dismissed) return
+        renderJob?.cancel()
+        val job = activity.lifecycleScope.launch {
+            delay(250L)
+            if (dismissed) return@launch
+            checkSessionChanged()
+            rebuildTasks()
+            renderHeader()
+            if (currentTab == WorkingTab.ACTIVITY) {
+                renderContent(keepScroll = true)
+            }
+        }
+        renderJob = job
+        jobs.removeAll { it.isCompleted }
+        jobs += job
+    }
+
+    /** Chat switched while panel open: drop stale persisted tasks. */
+    private fun checkSessionChanged() {
+        val loadedId = persistedSessionId ?: return
+        val currentId = runCatching { hooks.currentSessionId() }
+            .getOrDefault("")
+            .ifBlank { Prefs.get(context).activeSessionId }
+        if (currentId.isNotBlank() && currentId != loadedId) {
+            persistedToolTasks = emptyList()
+            persistedSessionId = null
+            refreshAll()
         }
     }
 
@@ -567,26 +625,17 @@ internal class WorkingPanelView(
     private fun observeLiveSources() {
         jobs += activity.lifecycleScope.launch {
             Wiring.sliceStates.collect {
-                if (dismissed) return@collect
-                rebuildTasks()
-                renderHeader()
-                if (currentTab == WorkingTab.ACTIVITY) renderContent()
+                if (!dismissed) scheduleRender()
             }
         }
         jobs += activity.lifecycleScope.launch {
             AgentWorkService.state.collect {
-                if (dismissed) return@collect
-                rebuildTasks()
-                renderHeader()
-                if (currentTab == WorkingTab.ACTIVITY) renderContent()
+                if (!dismissed) scheduleRender()
             }
         }
         jobs += activity.lifecycleScope.launch {
             LiveCallService.state.collect {
-                if (dismissed) return@collect
-                rebuildTasks()
-                renderHeader()
-                if (currentTab == WorkingTab.ACTIVITY) renderContent()
+                if (!dismissed) scheduleRender()
             }
         }
         // 1s ticker so running rows' elapsed time advances, and so
@@ -596,9 +645,18 @@ internal class WorkingPanelView(
         jobs += activity.lifecycleScope.launch {
             while (isActive && !dismissed) {
                 delay(1_000L)
-                if (tasks.any { it.status == WorkingTaskStatus.RUNNING }) {
-                    renderHeader()
-                    if (currentTab == WorkingTab.ACTIVITY) renderContent(keepScroll = true)
+                checkSessionChanged()
+                // Tick updates only elapsed TextViews in place — no
+                // view-tree rebuild, no scroll jump, no focus loss.
+                if (currentTab == WorkingTab.ACTIVITY &&
+                    elapsedViews.isNotEmpty()
+                ) {
+                    val now = System.currentTimeMillis()
+                    for ((view, task, base) in elapsedViews) {
+                        val started = task.startedAtMs ?: continue
+                        view.text = base +
+                            WorkingPanelData.formatElapsedBn(now - started)
+                    }
                 }
                 if (currentTab == WorkingTab.BROWSER) {
                     val snapshot = runCatching { hooks.browserState() }
@@ -617,15 +675,22 @@ internal class WorkingPanelView(
     fun refreshAvatar() {
         val name = AvatarStore.assistantDisplayName(context)
         nameView.text = name
+        val generation = ++avatarLoadGeneration
         val cached = AvatarStore.peekCachedBitmap(context)
         if (cached != null) {
             avatarImage.setImageBitmap(cached)
         } else {
             // Generated default immediately; swap in the custom photo
-            // when the async load lands (never blocks the sheet opening).
+            // when the async load lands (never blocks the sheet
+            // opening). Generation guard: a clear/replace during the
+            // load must not let the stale photo reappear.
             avatarImage.setImageBitmap(AvatarStore.defaultBitmap(dp(60), name))
             AvatarStore.loadCustomBitmapAsync(context) { bitmap ->
-                if (!dismissed && bitmap != null) avatarImage.setImageBitmap(bitmap)
+                if (!dismissed && generation == avatarLoadGeneration &&
+                    bitmap != null
+                ) {
+                    avatarImage.setImageBitmap(bitmap)
+                }
             }
         }
         if (currentTab == WorkingTab.IDENTITY) renderContent()
@@ -706,8 +771,10 @@ internal class WorkingPanelView(
      * to the default name.
      */
     private fun showRenameDialog() {
+        if (activity.isFinishing || activity.isDestroyed) return
         val prefs = Prefs.get(context)
         val input = EditText(context).apply {
+            filters = arrayOf(InputFilter.LengthFilter(MAX_NAME_CHARS))
             hint = AvatarStore.DEFAULT_NAME_BN
             setText(prefs.assistantName)
             setSelection(text.length)
@@ -822,13 +889,14 @@ internal class WorkingPanelView(
             merged.putIfAbsent(task.id, task)
         }
 
-        tasks = merged.values
-            .sortedWith(
-                compareByDescending<WorkingTask> {
-                    it.status == WorkingTaskStatus.RUNNING
-                }.thenByDescending { it.sortTimeMs ?: Long.MAX_VALUE },
-            )
-            .take(MAX_TASKS)
+        // Keep the FULL list for header/badge/share counts (M10);
+        // renderActivity caps rendered rows + shows a "+আরো" row.
+        tasks = merged.values.sortedWith(
+            compareByDescending<WorkingTask> {
+                it.status == WorkingTaskStatus.RUNNING
+            }.thenByDescending { it.sortTimeMs ?: Long.MAX_VALUE },
+        )
+        expandedIds.retainAll(tasks.map { it.id }.toSet())
     }
 
     private fun com.farid.websitebuilder.agents.SliceState.toWorkingTask(): WorkingTask {
@@ -895,6 +963,7 @@ internal class WorkingPanelView(
 
     private fun renderContent(keepScroll: Boolean = false) {
         val scrollY = if (keepScroll) scrollView.scrollY else 0
+        elapsedViews.clear()
         contentColumn.removeAllViews()
         when (currentTab) {
             WorkingTab.ACTIVITY -> renderActivity()
@@ -929,15 +998,28 @@ internal class WorkingPanelView(
             )
             return
         }
+        var budget = MAX_TASKS
         for ((group, rows) in WorkingPanelData.groupTasks(tasks, now)) {
+            if (budget <= 0) break
             contentColumn.addView(
                 sectionHeader(
-                    "${group.labelBn} • ${WorkingPanelData.bnNumber(rows.size)}টি কাজ",
+                    group.labelBn + " • " +
+                        WorkingPanelData.bnNumber(rows.size) + "টি কাজ",
                 ),
             )
-            for (task in rows) {
+            for (task in rows.take(budget)) {
                 contentColumn.addView(taskRow(task, now))
+                budget--
             }
+        }
+        if (tasks.size > MAX_TASKS) {
+            contentColumn.addView(
+                noteText(
+                    "+আরো " +
+                        WorkingPanelData.bnNumber(tasks.size - MAX_TASKS) +
+                        "টি কাজ আছে — সবচেয়ে নতুনগুলো দেখানো হচ্ছে।",
+                ),
+            )
         }
     }
 
@@ -984,16 +1066,30 @@ internal class WorkingPanelView(
             }
         }
         if (subtitle.isNotBlank()) {
-            column.addView(
-                TextView(context).apply {
-                    text = subtitle
-                    textSize = 12f
-                    setTextColor(color(R.color.text_secondary))
-                    maxLines = if (expanded) 6 else 2
-                    ellipsize = TextUtils.TruncateAt.END
-                    setPadding(0, dp(2), 0, 0)
-                },
-            )
+            val subtitleView = TextView(context).apply {
+                text = subtitle
+                textSize = 12f
+                setTextColor(color(R.color.text_secondary))
+                maxLines = if (expanded) 6 else 2
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(2), 0, 0)
+            }
+            column.addView(subtitleView)
+            // Register for in-place tick updates (no rebuild per second).
+            if (task.status == WorkingTaskStatus.RUNNING &&
+                task.startedAtMs != null
+            ) {
+                val elapsed = WorkingPanelData.formatElapsedBn(
+                    nowMs - task.startedAtMs,
+                )
+                elapsedViews.add(
+                    Triple(
+                        subtitleView,
+                        task,
+                        subtitle.removeSuffix(elapsed),
+                    ),
+                )
+            }
         }
         if (expanded && task.detail.isNotBlank()) {
             column.addView(
@@ -1272,7 +1368,22 @@ internal class WorkingPanelView(
                 ),
             )
         } else {
-            val url = state.url?.takeIf { it.isNotBlank() && it != "about:blank" }
+            val rawUrl = state.url?.takeIf { it.isNotBlank() && it != "about:blank" }
+            // Host+path only: query/fragment can carry tokens and are
+            // shoulder-surf/screenshot visible in this panel.
+            val url = rawUrl?.let { value ->
+                runCatching {
+                    val uri = Uri.parse(value)
+                    val host = uri.host
+                    if (host.isNullOrBlank()) {
+                        value.substringBefore('?').substringBefore('#')
+                    } else {
+                        host + (uri.path ?: "")
+                    }
+                }.getOrDefault(
+                    value.substringBefore('?').substringBefore('#'),
+                )
+            }
             contentColumn.addView(
                 infoCard(
                     icon = "🖥",
@@ -1301,8 +1412,12 @@ internal class WorkingPanelView(
             contentColumn.addView(
                 infoRow(
                     "ব্রাউজার অ্যাকশন",
-                    "ব্যবহৃত ${WorkingPanelData.bnNumber(state.actionsUsed)}টি, " +
-                        "বাকি ${WorkingPanelData.bnNumber(state.actionsRemaining)}টি",
+                    "ব্যবহৃত " +
+                        WorkingPanelData.bnNumber(state.actionsUsed.coerceAtLeast(0)) +
+                        "টি, বাকি " +
+                        WorkingPanelData.bnNumber(
+                            state.actionsRemaining.coerceAtLeast(0),
+                        ) + "টি",
                 ),
             )
         }
@@ -1397,17 +1512,31 @@ internal class WorkingPanelView(
         val grouped = sessions.groupBy {
             WorkingPanelData.dayGroupOf(it.updatedAtMs, now)
         }
+        var budget = MAX_HISTORY_ROWS
         for (group in WorkingDayGroup.entries) {
             val rows = grouped[group] ?: continue
-            if (rows.isEmpty()) continue
+            if (rows.isEmpty() || budget <= 0) continue
             contentColumn.addView(
                 sectionHeader(
-                    "${group.labelBn} • ${WorkingPanelData.bnNumber(rows.size)}টি চ্যাট",
+                    group.labelBn + " • " +
+                        WorkingPanelData.bnNumber(rows.size) + "টি চ্যাট",
                 ),
             )
-            for (session in rows) {
+            for (session in rows.take(budget)) {
                 contentColumn.addView(sessionRow(session, currentId, now))
+                budget--
             }
+        }
+        if (sessions.size > MAX_HISTORY_ROWS) {
+            contentColumn.addView(
+                noteText(
+                    "+আরো " +
+                        WorkingPanelData.bnNumber(
+                            sessions.size - MAX_HISTORY_ROWS,
+                        ) + "টি চ্যাট আছে — সবচেয়ে নতুনগুলো " +
+                        "দেখানো হচ্ছে।",
+                ),
+            )
         }
     }
 
@@ -1492,6 +1621,13 @@ internal class WorkingPanelView(
         return row
     }
 
+    /** a•••@example.com — full email need not sit on screen. */
+    private fun maskEmail(email: String): String {
+        val at = email.indexOf('@')
+        if (at <= 0) return email
+        return email.first() + "•••" + email.substring(at)
+    }
+
     private fun modeLabelBn(mode: AgentMode): String = when (mode) {
         AgentMode.CODER -> "ওয়েব বিল্ডার"
         AgentMode.GENERAL -> "সাধারণ সহকারী"
@@ -1549,7 +1685,7 @@ internal class WorkingPanelView(
                     ),
                 )
                 user.email?.takeIf { it.isNotBlank() }?.let { email ->
-                    contentColumn.addView(infoRow("ইমেইল", email))
+                    contentColumn.addView(infoRow("ইমেইল", maskEmail(email)))
                 }
                 hooks.onSignOutClick?.let { signOut ->
                     contentColumn.addView(
@@ -1563,7 +1699,9 @@ internal class WorkingPanelView(
                     contentColumn.addView(
                         infoRow(
                             "সেভ করা অ্যাকাউন্ট",
-                            prefs.accountDisplayName.ifBlank { prefs.accountEmail },
+                            prefs.accountDisplayName.ifBlank {
+                                maskEmail(prefs.accountEmail)
+                            },
                         ),
                     )
                 }
@@ -1833,6 +1971,7 @@ internal class WorkingPanelView(
 
     private companion object {
         const val MAX_TASKS = 80
+        const val MAX_HISTORY_ROWS = 50
         const val MAX_TOOL_TASKS = 50
         const val MAX_COOKIE_DOMAINS = 8
         const val DETAIL_MIN_CHARS = 90

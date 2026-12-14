@@ -57,16 +57,26 @@ data class LiveCallUiState(
  */
 class LiveCallService : Service() {
 
-    private var liveCall: LiveCall? = null
-    private var muted = false
-    private var startedAtWallMs = 0L
+    @Volatile private var liveCall: LiveCall? = null
+    // BG-09: touched from listener threads.
+    @Volatile private var muted = false
+    @Volatile private var startedAtWallMs = 0L
+    /** Most recent startId; stopSelf must use it (BG-03). */
+    @Volatile private var latestStartId = 0
+    /**
+     * BG-09: bumped on every start/end. Listener callbacks capture
+     * their call's generation and are ignored once it is stale, so a
+     * previous call's posted onPhase(IDLE) cannot overwrite the new
+     * call's state/notification.
+     */
+    @Volatile private var callGeneration = 0
     private var wakeLock: PowerManager.WakeLock? = null
     private var audioManager: AudioManager? = null
     private var focusRequest: AudioFocusRequest? = null
     private var previousAudioMode = AudioManager.MODE_NORMAL
     private var noisyReceiver: BroadcastReceiver? = null
     /** Latest bridge status (activity/summary) for the call notification. */
-    private var callStatusText: String? = null
+    @Volatile private var callStatusText: String? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     /**
      * Periodic wake-lock renewal: transcript/phase callbacks renew the
@@ -91,9 +101,36 @@ class LiveCallService : Service() {
         mainHandler.removeCallbacks(wakeRenewal)
     }
 
+    /**
+     * BG-10: overall call ceiling. A hung call must not hold the mic
+     * FGS + partial WakeLock indefinitely; at the ceiling the call
+     * ends with a notification instead of pinning the CPU forever.
+     */
+    @Volatile private var watchdogGeneration = -1
+    private val callWatchdog = object : Runnable {
+        override fun run() {
+            if (watchdogGeneration == callGeneration && liveCall != null) {
+                notifyCallFailed()
+                endCall()
+            }
+        }
+    }
+
+    private fun startCallWatchdog(gen: Int) {
+        watchdogGeneration = gen
+        mainHandler.removeCallbacks(callWatchdog)
+        mainHandler.postDelayed(callWatchdog, CALL_WATCHDOG_MS)
+    }
+
+    private fun stopCallWatchdog() {
+        mainHandler.removeCallbacks(callWatchdog)
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
+        activeInstance = this
         when (intent?.action) {
             // END / TOGGLE are only sent via startService or a notification
             // PendingIntent, never startForegroundService, so there is no
@@ -117,71 +154,99 @@ class LiveCallService : Service() {
 
     private fun startCall(startId: Int) {
         if (liveCall != null) {
-            promoteToForeground() // refresh notification, keep the call
+            // Refresh notification, keep the call. BG-01: check the
+            // result — this start re-armed the FGS contract, and a
+            // non-primary promotion means the mic FGS is gone.
+            if (promoteToForeground() != PromoteResult.PRIMARY) {
+                notifyCallFailed()
+                endCall()
+            }
             return
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
-            // [start] normally prevents this. Promote with no type so the
-            // FGS-start contract is honoured, tell the user, stop.
-            promoteToForeground(typeOverride = 0)
-            Notifications.notifySafe(
-                this, Notifications.doneId("live-call-permission"),
-                Notifications.agentDoneNotification(
-                    this, "live-call-permission", null,
-                    getString(R.string.call_failed),
-                    getString(R.string.mic_permission_needed)
-                )
-            )
-            stopForegroundCompat()
+            // BG-01: a typeless promote falls back to the manifest
+            // type (microphone) on API 34+ and throws for exactly the
+            // missing permission. Promote with the dataSync fallback
+            // type instead so the startForegroundService contract is
+            // honoured, tell the user, then stop. stopSelf alone
+            // would crash with ForegroundServiceDidNotStartInTime.
+            val promote = promoteToForeground()
+            notifyCallFailed()
+            if (promote != PromoteResult.FAILED) stopForegroundCompat()
             stopSelf(startId)
             return
         }
 
         startedAtWallMs = System.currentTimeMillis()
         muted = false
-        if (!promoteToForeground()) {
-            // Promotion refused (background start / mic prerequisite lost):
-            // do not run a call with no FGS — the mic would be denied once
-            // backgrounded and the process is killable mid-call.
-            Notifications.notifySafe(
-                this, Notifications.doneId("live-call-permission"),
-                Notifications.agentDoneNotification(
-                    this, "live-call-permission", null,
-                    getString(R.string.call_failed),
-                    getString(R.string.mic_permission_needed)
-                )
-            )
-            _state.value = LiveCallUiState(inCall = false)
+        val promote = promoteToForeground()
+        if (promote != PromoteResult.PRIMARY) {
+            // Promotion refused (background start / mic prerequisite
+            // lost): do not run a call with no mic FGS — the mic would
+            // be denied once backgrounded and the process is killable
+            // mid-call. A FALLBACK promotion honoured the FGS-start
+            // contract (BG-01), so stopping now is clean.
+            notifyCallFailed()
+            resetStateIfCurrent()
+            if (promote == PromoteResult.FALLBACK) stopForegroundCompat()
             stopSelf(startId)
             return
         }
-        acquireWakeLock()
-        startWakeLockRenewal()
-        requestAudioFocus()
-        registerNoisyReceiver()
+        val gen = ++callGeneration
+        try {
+            acquireWakeLock()
+            startWakeLockRenewal()
+            // BG-19: a denied focus grant (e.g. GSM call in progress)
+            // must fail honestly instead of fighting for mic/speaker.
+            if (!requestAudioFocus(gen)) {
+                notifyCallFailed()
+                endCall()
+                return
+            }
+            registerNoisyReceiver(gen)
 
-        callStatusText = null
-        val provider = LiveCallBridge.replyProvider
-        val call = LiveCall(
-            context = this,
-            replyProvider = provider ?: { _, _ ->
-                "সহকারী এখনো তৈরি হয়নি — অ্যাপ খুলে আবার চেষ্টা করুন।"
-            },
-            listener = forwardingListener
+            callStatusText = null
+            val provider = LiveCallBridge.replyProvider
+            val call = LiveCall(
+                context = this,
+                replyProvider = provider ?: { _, _ ->
+                    "সহকারী এখনো তৈরি হয়নি — অ্যাপ খুলে আবার চেষ্টা করুন।"
+                },
+                listener = makeForwardingListener(gen)
+            )
+            liveCall = call
+            _state.value = LiveCallUiState(
+                inCall = true, muted = false,
+                phase = LiveCallPhase.LISTENING, startedAtWallMs = startedAtWallMs
+            )
+            startCallWatchdog(gen)
+            // Realtime Gemini Live is a stub today; this falls back honestly
+            // to the tap-to-talk loop (see LiveCall.startWithTransport).
+            call.startWithTransport(UnavailableGeminiLiveTransport())
+        } catch (_: RuntimeException) {
+            // BG-19: setup threw after promotion — tear down fully
+            // instead of crashing with the mic FGS up or leaving a
+            // promoted zombie holding WakeLock + audio mode.
+            notifyCallFailed()
+            endCall()
+        }
+    }
+
+    private fun notifyCallFailed() {
+        Notifications.notifySafe(
+            this, Notifications.ID_LIVE_CALL_ALERT,
+            Notifications.agentDoneNotification(
+                this, "live-call-permission", null,
+                getString(R.string.call_failed),
+                getString(R.string.mic_permission_needed)
+            )
         )
-        liveCall = call
-        _state.value = LiveCallUiState(
-            inCall = true, muted = false,
-            phase = LiveCallPhase.LISTENING, startedAtWallMs = startedAtWallMs
-        )
-        // Realtime Gemini Live is a stub today; this falls back honestly
-        // to the tap-to-talk loop (see LiveCall.startWithTransport).
-        call.startWithTransport(UnavailableGeminiLiveTransport())
     }
 
     private fun setMuted(value: Boolean) {
+        if (liveCall == null) return
         muted = value
         liveCall?.setMuted(value)
         _state.value = _state.value.copy(muted = value)
@@ -191,6 +256,10 @@ class LiveCallService : Service() {
     }
 
     private fun endCall() {
+        // BG-09: invalidate the ending call's callbacks first — its
+        // posted onPhase(IDLE) must not overwrite a successor call.
+        callGeneration++
+        stopCallWatchdog()
         liveCall?.stop()
         liveCall?.release()
         liveCall = null
@@ -199,12 +268,16 @@ class LiveCallService : Service() {
         abandonAudioFocus()
         stopWakeLockRenewal()
         releaseWakeLock()
-        _state.value = LiveCallUiState(inCall = false)
+        resetStateIfCurrent()
         stopForegroundCompat()
-        stopSelf()
+        // BG-03: stopSelf(latestStartId), never bare stopSelf() — a
+        // START delivered after this end must survive the destroy.
+        stopSelf(latestStartId)
     }
 
     override fun onDestroy() {
+        callGeneration++
+        stopCallWatchdog()
         liveCall?.release()
         liveCall = null
         callStatusText = null
@@ -212,34 +285,57 @@ class LiveCallService : Service() {
         abandonAudioFocus()
         stopWakeLockRenewal()
         releaseWakeLock()
-        _state.value = LiveCallUiState(inCall = false)
+        // BG-03: only reset shared state if still the current instance.
+        resetStateIfCurrent()
+        if (activeInstance === this) activeInstance = null
         super.onDestroy()
     }
 
-    /** Transcript/phase events go to the UI listener and our own state. */
-    private val forwardingListener = object : LiveCallListener {
+    /** BG-03: a dying instance must not overwrite a successor's state. */
+    private fun resetStateIfCurrent() {
+        if (activeInstance === this) {
+            _state.value = LiveCallUiState(inCall = false)
+        }
+    }
+
+    private fun isCurrentCall(gen: Int): Boolean =
+        gen == callGeneration && liveCall != null
+
+
+    /**
+     * Transcript/phase events go to the UI listener and our own state.
+     * BG-09: created per call capturing [gen]; callbacks from a
+     * superseded call are dropped entirely.
+     * BG-10: no per-callback WakeLock.acquire — the renewal timer
+     * already guarantees the lock never lapses mid-call.
+     */
+    private fun makeForwardingListener(gen: Int) = object : LiveCallListener {
         override fun onTranscript(text: String, isFinal: Boolean) {
-            if (liveCall != null) acquireWakeLock() // renew; never after hang-up
+            if (!isCurrentCall(gen)) return
             LiveCallBridge.listener?.onTranscript(text, isFinal)
         }
 
         override fun onUserTurn(text: String) {
+            if (!isCurrentCall(gen)) return
             LiveCallBridge.listener?.onUserTurn(text)
         }
 
         override fun onReply(text: String) {
+            if (!isCurrentCall(gen)) return
             LiveCallBridge.listener?.onReply(text)
         }
 
         override fun onSpokenReply(summary: String) {
+            if (!isCurrentCall(gen)) return
             LiveCallBridge.listener?.onSpokenReply(summary)
         }
 
         override fun onCallStatus(title: String, text: String) {
+            if (!isCurrentCall(gen)) return
             // Bridge detail (working on X / spoken summary) beats the
             // generic phase label on the background call notification.
             callStatusText = text.takeIf { it.isNotBlank() }
-            if (liveCall != null && _state.value.inCall) {
+            if (_state.value.inCall) {
                 Notifications.notifyForegroundSafe(
                     this@LiveCallService, Notifications.ID_LIVE_CALL,
                     callNotification()
@@ -249,19 +345,21 @@ class LiveCallService : Service() {
         }
 
         override fun onEndCallRequested() {
+            if (!isCurrentCall(gen)) return
             // কল শেষ করো by voice. Post: this can arrive inside a
             // recognizer callback, and endCall destroys the recognizer.
-            mainHandler.post { endCall() }
+            // Re-check the generation when the post runs (BG-09).
+            mainHandler.post { if (isCurrentCall(gen)) endCall() }
             LiveCallBridge.listener?.onEndCallRequested()
         }
 
         override fun onPhase(phase: LiveCallPhase) {
-            if (liveCall != null) acquireWakeLock() // past the cap must not nap
+            if (!isCurrentCall(gen)) return
             _state.value = _state.value.copy(phase = phase)
             // Backgroundে নোটিফিকেশনই কল স্ক্রিন: পর্যায় বদলালে তার
             // লেখাও বদলাক (আগে সবসময় "শুনছি" দেখাত)। inCall গার্ড:
             // কল শেষের IDLE যেন সরানো নোটিফিকেশন ফিরিয়ে না আনে।
-            if (liveCall != null && _state.value.inCall) {
+            if (_state.value.inCall) {
                 Notifications.notifyForegroundSafe(
                     this@LiveCallService, Notifications.ID_LIVE_CALL,
                     callNotification()
@@ -271,10 +369,12 @@ class LiveCallService : Service() {
         }
 
         override fun onError(messageBn: String) {
+            if (!isCurrentCall(gen)) return
             LiveCallBridge.listener?.onError(messageBn)
         }
 
         override fun onRms(rmsDb: Float) {
+            if (!isCurrentCall(gen)) return
             LiveCallBridge.listener?.onRms(rmsDb)
         }
     }
@@ -292,41 +392,53 @@ class LiveCallService : Service() {
         statusTextOverride = callStatusText
     )
 
-    /** False when Android refuses promotion; caller must stop, not crash. */
-    private fun promoteToForeground(typeOverride: Int? = null): Boolean {
-        Notifications.ensureChannels(this)
-        val type = typeOverride ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+    /** BG-01 promotion outcome; see [promoteToForeground]. */
+    private enum class PromoteResult { PRIMARY, FALLBACK, FAILED }
+
+    /**
+     * Promote to foreground. PRIMARY = microphone (the working type).
+     * FALLBACK = dataSync, which needs no runtime prerequisite and
+     * exists only to honour the startForegroundService contract when
+     * microphone is refused — stopSelf() does NOT cancel that debt,
+     * and an unpromoted stop crashes the process with
+     * ForegroundServiceDidNotStartInTimeException (BG-01). A typeless
+     * retry is useless on API 34+: it falls back to the manifest type
+     * (microphone) and throws the same way. Callers must not run a
+     * call on FALLBACK; they notify and stop.
+     *
+     * Requires the manifest to declare
+     * foregroundServiceType="microphone|dataSync" (the
+     * FOREGROUND_SERVICE_DATA_SYNC permission is already declared);
+     * until then the fallback attempt throws and is reported as
+     * FAILED, exactly as before this fix.
+     */
+    private fun promoteToForeground(): PromoteResult {
+        Notifications.ensureFgsChannels(this)
+        val primaryType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         } else 0
-        return try {
+        try {
             ServiceCompat.startForeground(
-                this, Notifications.ID_LIVE_CALL, callNotification(), type
+                this, Notifications.ID_LIVE_CALL, callNotification(), primaryType
             )
-            true
+            return PromoteResult.PRIMARY
         } catch (_: SecurityException) {
             // Mic prerequisite lost between check and promotion (revoked).
-            // Retry typeless so we can stop cleanly instead of crashing.
-            // On API 34+ a typeless startForeground falls back to the
-            // manifest type (microphone), so the retry can throw the same
-            // SecurityException — report failure; the caller stops.
-            if (type == 0) {
-                false
-            } else {
-                try {
-                    ServiceCompat.startForeground(
-                        this, Notifications.ID_LIVE_CALL, callNotification(), 0
-                    )
-                    true
-                } catch (_: SecurityException) {
-                    false
-                } catch (_: IllegalStateException) {
-                    false
-                }
-            }
         } catch (_: IllegalStateException) {
             // ForegroundServiceStartNotAllowedException (API 31+): the app
             // was backgrounded before promotion (while-in-use rule).
-            false
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return PromoteResult.FAILED
+        return try {
+            ServiceCompat.startForeground(
+                this, Notifications.ID_LIVE_CALL, callNotification(),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+            PromoteResult.FALLBACK
+        } catch (_: SecurityException) {
+            PromoteResult.FAILED
+        } catch (_: IllegalStateException) {
+            PromoteResult.FAILED
         }
     }
 
@@ -343,8 +455,9 @@ class LiveCallService : Service() {
 
     // -- audio focus / mode / wake lock ------------------------------------
 
-    private fun requestAudioFocus() {
-        val manager = getSystemService(AudioManager::class.java) ?: return
+    /** BG-19: false when focus is denied; caller ends the call honestly. */
+    private fun requestAudioFocus(gen: Int): Boolean {
+        val manager = getSystemService(AudioManager::class.java) ?: return false
         audioManager = manager
         previousAudioMode = manager.mode
         try {
@@ -360,7 +473,7 @@ class LiveCallService : Service() {
         val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
             .setAudioAttributes(attributes)
             .setOnAudioFocusChangeListener { change ->
-                when (change) {
+                if (isCurrentCall(gen)) when (change) {
                     // Incoming GSM call etc.: stop listening AND speaking
                     // (user-mute alone lets a reply finish, which would talk
                     // over the phone call), keep the call up.
@@ -374,7 +487,8 @@ class LiveCallService : Service() {
             }
             .build()
         focusRequest = request
-        manager.requestAudioFocus(request)
+        return manager.requestAudioFocus(request) ==
+            AudioManager.AUDIOFOCUS_REQUEST_GRANTED
     }
 
     private fun abandonAudioFocus() {
@@ -412,12 +526,14 @@ class LiveCallService : Service() {
 
     // -- headset unplug -----------------------------------------------------
 
-    private fun registerNoisyReceiver() {
+    private fun registerNoisyReceiver(gen: Int) {
         if (noisyReceiver != null) return
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 // Headset pulled: mute rather than blasting the speaker.
-                if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && !muted) {
+                if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY &&
+                    !muted && isCurrentCall(gen)
+                ) {
                     setMuted(true)
                 }
             }
@@ -450,6 +566,12 @@ class LiveCallService : Service() {
         const val ACTION_TOGGLE_MUTE = "com.farid.websitebuilder.bg.CALL_TOGGLE_MUTE"
         const val ACTION_TAP_TO_TALK = "com.farid.websitebuilder.bg.CALL_TAP_TO_TALK"
         private const val WAKE_LOCK_TIMEOUT_MS = 60 * 60 * 1000L
+        /** BG-10: generous call ceiling. */
+        private const val CALL_WATCHDOG_MS = 6L * 60 * 60 * 1000
+
+        /** BG-03: instance currently owning [_state]. */
+        @Volatile
+        private var activeInstance: LiveCallService? = null
         /** Half the timeout: renewal lands well before the lock lapses. */
         private const val WAKE_LOCK_RENEW_MS = WAKE_LOCK_TIMEOUT_MS / 2
 

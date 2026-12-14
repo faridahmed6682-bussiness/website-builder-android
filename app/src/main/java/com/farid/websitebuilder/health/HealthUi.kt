@@ -115,7 +115,7 @@ private class HealthPanel(
 
         recheckButton = Button(context).apply {
             text = "আবার পরীক্ষা করুন"
-            setOnClickListener { runCheck() }
+            setOnClickListener { runCheck(manual = true) }
         }
         column.addView(recheckButton, matchWrap(topMargin = dp(8)))
 
@@ -132,11 +132,17 @@ private class HealthPanel(
         val snapshot = store.load()
         render(snapshot)
         if (ApiHealthChecker.isStale(snapshot, System.currentTimeMillis())) {
-            runCheck()
+            runCheck(manual = false)
         }
     }
 
-    private fun runCheck() {
+    /**
+     * [manual] (button) forces dead/parked/disabled keys to be probed
+     * too; the stale-on-open auto-check respects the dead-key throttle
+     * and per-run cap. Overlapping runs never double-probe — the
+     * checker returns `alreadyRunning` and we just show the snapshot.
+     */
+    private fun runCheck(manual: Boolean) {
         if (running) return
         running = true
         recheckButton.isEnabled = false
@@ -144,14 +150,21 @@ private class HealthPanel(
         progressText.text = "শুরু হচ্ছে…"
         scope.launch {
             try {
-                val result = checker.checkAll { done, total, entry ->
+                val result = checker.checkAll(force = manual) { done, total, entry ->
                     progressText.text =
                         "পরীক্ষা চলছে: $done/$total — ${entry.providerName} " +
                             entry.maskedLabel
                 }
                 render(result.snapshot)
                 progressText.text = buildString {
-                    append("পরীক্ষা শেষ: ${result.probed}টি দেখা হয়েছে।")
+                    if (result.alreadyRunning) {
+                        append("আরেকটি পরীক্ষা ইতিমধ্যে চলছে — শেষ হলে ফল এখানে দেখা যাবে।")
+                    } else {
+                        append("পরীক্ষা শেষ: " + result.probed + "টি দেখা হয়েছে।")
+                    }
+                    if (result.partial) {
+                        append(" সময়সীমার কারণে পরীক্ষা মাঝপথে থেমেছে; বাকিটা পরের পরীক্ষায় হবে।")
+                    }
                     if (result.deferredKeys > 0) {
                         append(
                             " বাকি ${result.deferredKeys}টি কী পরের পরীক্ষায় " +

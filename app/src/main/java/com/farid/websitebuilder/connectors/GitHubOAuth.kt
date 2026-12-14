@@ -8,6 +8,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -52,6 +54,13 @@ class GitHubDeviceCode internal constructor(
     /** Minimum seconds between token polls (GitHub may raise it: slow_down). */
     val intervalSec: Long,
     internal val deviceCode: String,
+    /** Client id that issued this code; polling must reuse it (M2). */
+    internal val clientId: String = "",
+    /** Scopes requested for this code, already allowlist-sanitised (L3). */
+    internal val scopes: List<String> = emptyList(),
+    /** Connect generation at issue time; a later disconnect/start
+     *  increments it and this code may no longer save a token (M2). */
+    internal val generation: Long = 0L,
 ) {
     val isExpired: Boolean get() = System.currentTimeMillis() >= expiresAtMs
 
@@ -118,6 +127,8 @@ class GitHubOAuth(
 
     /** Set/clear the OAuth client id (from a GitHub OAuth App, device flow on). */
     fun setClientId(clientId: String?) {
+        // A device code issued under the old client id must not complete.
+        bumpGeneration()
         config.setClientId(Connectors.GITHUB.id, clientId)
         if (!store.isConnected(Connectors.GITHUB.id)) {
             _state.value =
@@ -130,8 +141,14 @@ class GitHubOAuth(
 
     fun isConnected(): Boolean = store.isConnected(Connectors.GITHUB.id)
 
-    /** Erase the stored token and return to the disconnected state. */
+    /**
+     * Erase the stored token and return to the disconnected state.
+     * Authoritative (M2): bumping the generation first means an
+     * in-flight poll/PAT connect — possibly on another GitHubOAuth
+     * instance — can no longer save a token afterwards.
+     */
     fun disconnect() {
+        bumpGeneration()
         store.disconnect(Connectors.GITHUB.id)
         _state.value =
             if (clientId() == null) GitHubAuthState.NeedsClientId else GitHubAuthState.Idle
@@ -139,6 +156,7 @@ class GitHubOAuth(
 
     /** UI calls this when the user abandons a waiting dialog. */
     fun markCancelled() {
+        bumpGeneration()
         if (_state.value is GitHubAuthState.WaitingForUser) {
             _state.value = GitHubAuthState.Cancelled
         }
@@ -164,26 +182,40 @@ class GitHubOAuth(
                     "অথবা Personal Access Token দিয়ে যুক্ত হোন।",
             )
         }
+        // Starting a flow supersedes any earlier in-flight one (M2), and
+        // requested scopes are intersected with the allowlist so no
+        // caller can widen the grant (L3).
+        val generation = bumpGeneration()
+        val safeScopes = sanitizeGitHubScopes(scopes)
         val json = postForm(
             DEVICE_CODE_URL,
-            mapOf("client_id" to clientId, "scope" to scopes.joinToString(" ")),
+            mapOf("client_id" to clientId, "scope" to safeScopes.joinToString(" ")),
         )
         json.str("error")?.let { error ->
-            throw fail(error, deviceCodeErrorBn(error))
+            throw fail(error, deviceCodeErrorBn(error, json.str("error_description")))
         }
         val deviceCode = json.str("device_code")
         val userCode = json.str("user_code")
         if (deviceCode.isNullOrBlank() || userCode.isNullOrBlank()) {
             throw fail("bad_response", "GitHub থেকে কোড পাওয়া যায়নি। আবার চেষ্টা করুন।")
         }
-        val expiresInSec = json.long("expires_in") ?: DEFAULT_EXPIRES_IN_SEC
+        val expiresInSec = (json.long("expires_in") ?: DEFAULT_EXPIRES_IN_SEC)
+            .coerceIn(60L, 1_800L)
         val device = GitHubDeviceCode(
             userCode = userCode,
-            verificationUri = json.str("verification_uri") ?: DEFAULT_VERIFICATION_URI,
-            verificationUriComplete = json.str("verification_uri_complete"),
+            // Server-supplied URIs are auto-opened by the UI: only
+            // https://github.com may ever be opened (L1).
+            verificationUri = validGitHubUri(json.str("verification_uri"))
+                ?: DEFAULT_VERIFICATION_URI,
+            verificationUriComplete =
+                validGitHubUri(json.str("verification_uri_complete")),
             expiresAtMs = System.currentTimeMillis() + expiresInSec * 1_000L,
-            intervalSec = (json.long("interval") ?: DEFAULT_INTERVAL_SEC).coerceAtLeast(1L),
+            intervalSec = (json.long("interval") ?: DEFAULT_INTERVAL_SEC)
+                .coerceIn(1L, 60L),
             deviceCode = deviceCode,
+            clientId = clientId,
+            scopes = safeScopes,
+            generation = generation,
         )
         _state.value = GitHubAuthState.WaitingForUser(
             userCode = device.userCode,
@@ -200,38 +232,79 @@ class GitHubOAuth(
      * non-secret [ConnectorStatus] is returned.
      */
     suspend fun pollForToken(device: GitHubDeviceCode): ConnectorStatus {
-        val clientId = clientId()
+        // Poll with the client id that issued the code, not whatever is
+        // configured now (M2).
+        val clientId = device.clientId.ifBlank { clientId() }
             ?: throw GitHubOAuthException("no_client_id", "GitHub OAuth Client ID সেট করা নেই।")
-        var intervalSec = device.intervalSec
+        var intervalSec = device.intervalSec.coerceIn(1L, 60L)
         try {
             while (true) {
                 currentCoroutineContext().ensureActive()
-                if (device.isExpired) {
+                requireGenerationCurrent(device.generation)
+                val remainingMs = device.expiresAtMs - System.currentTimeMillis()
+                if (remainingMs <= 0) {
                     throw fail(
                         "expired_token",
                         "কোডটির মেয়াদ শেষ হয়ে গেছে। নতুন কোড নিয়ে আবার চেষ্টা করুন।",
                     )
                 }
-                delay(intervalSec * 1_000L)
-                val json = postForm(
-                    TOKEN_URL,
-                    mapOf(
-                        "client_id" to clientId,
-                        "device_code" to device.deviceCode,
-                        "grant_type" to DEVICE_GRANT_TYPE,
-                    ),
-                )
+                // Never sleep past the code's expiry (L3).
+                delay(minOf(intervalSec * 1_000L, remainingMs))
+                val json = try {
+                    postForm(
+                        TOKEN_URL,
+                        mapOf(
+                            "client_id" to clientId,
+                            "device_code" to device.deviceCode,
+                            "grant_type" to DEVICE_GRANT_TYPE,
+                        ),
+                        reportFailure = false,
+                    )
+                } catch (e: GitHubOAuthException) {
+                    // Transient network/5xx during polling must not kill
+                    // the flow: retry until the code itself expires (M8).
+                    if (e.code == "network" || e.code.startsWith("http_5")) {
+                        continue
+                    }
+                    throw e
+                }
                 val accessToken = json.str("access_token")
                 if (!accessToken.isNullOrBlank()) {
+                    val tokenType = json.str("token_type")
+                    if (!tokenType.isNullOrBlank() &&
+                        !tokenType.equals("bearer", ignoreCase = true)
+                    ) {
+                        throw fail(
+                            "bad_response",
+                            "GitHub অপ্রত্যাশিত টোকেন দিয়েছে। আবার চেষ্টা করুন।",
+                        )
+                    }
+                    // Granted scopes may be narrower than requested if
+                    // the user unchecked boxes on GitHub (M1).
+                    json.str("scope")?.takeIf { it.isNotBlank() }?.let { scope ->
+                        requireRepoWriteScope(
+                            scope.split(' ', ',').map { it.trim() }
+                                .filter { it.isNotEmpty() },
+                        )
+                    }
                     return saveAndVerify(
                         accessToken = accessToken,
                         refreshToken = json.str("refresh_token"),
                         expiresInSec = json.long("expires_in"),
+                        generation = device.generation,
                     )
                 }
                 when (val error = json.str("error")) {
                     "authorization_pending" -> Unit // keep polling
-                    "slow_down" -> intervalSec += SLOW_DOWN_EXTRA_SEC
+                    "slow_down" -> {
+                        // Adopt the server-sent interval when present (L3).
+                        val serverInterval = json.long("interval")
+                        intervalSec = if (serverInterval != null) {
+                            serverInterval.coerceIn(1L, 60L)
+                        } else {
+                            (intervalSec + SLOW_DOWN_EXTRA_SEC).coerceAtMost(60L)
+                        }
+                    }
                     "expired_token" -> throw fail(
                         error,
                         "কোডটির মেয়াদ শেষ হয়ে গেছে। নতুন কোড নিয়ে আবার চেষ্টা করুন।",
@@ -242,7 +315,8 @@ class GitHubOAuth(
                     )
                     else -> throw fail(
                         error ?: "bad_response",
-                        "GitHub যুক্ত হতে পারেনি। আবার চেষ্টা করুন।",
+                        "GitHub যুক্ত হতে পারেনি। আবার চেষ্টা করুন।" +
+                            errorDescriptionSuffix(json.str("error_description")),
                     )
                 }
             }
@@ -274,6 +348,7 @@ class GitHubOAuth(
      * The token itself is never echoed back, logged, or put in [state].
      */
     suspend fun connectWithPat(personalAccessToken: String): ConnectorStatus {
+        val generation = bumpGeneration()
         val token = personalAccessToken.trim()
         if (token.isBlank()) {
             throw fail("empty_token", "টোকেন খালি — GitHub থেকে বানানো টোকেনটি বসান।")
@@ -297,6 +372,12 @@ class GitHubOAuth(
                 "ইন্টারনেট সংযোগ পাওয়া যাচ্ছে না। সংযোগ ঠিক করে আবার চেষ্টা করুন।",
             )
         }
+        // A classic PAT without repo scope connects but every write
+        // would fail 403: refuse it up front with the reason (M1).
+        // Fine-grained PATs send no scope header (null = unknown) and
+        // are accepted; their per-repo permissions surface on first use.
+        requireRepoWriteScope(user.oauthScopes)
+        requireGenerationCurrent(generation)
         store.saveToken(
             connectorId = Connectors.GITHUB.id,
             token = token,
@@ -305,6 +386,67 @@ class GitHubOAuth(
         )
         _state.value = GitHubAuthState.Connected(user.login)
         return store.status(Connectors.GITHUB.id)
+    }
+
+    /**
+     * Mint a fresh access token from the stored refresh token (M3).
+     * Classic OAuth App tokens do not expire, so this only matters when
+     * the configured app issues expiring tokens; without it such a
+     * connection dead-ended at expiry while the UI implied it was
+     * recoverable. On `invalid_grant` the dead credential is erased and
+     * the user is told to reconnect.
+     */
+    suspend fun refreshAccessToken(): ConnectorStatus {
+        val generation = connectGeneration.get()
+        val clientId = clientId() ?: throw fail(
+            "no_client_id",
+            "GitHub OAuth Client ID সেট করা নেই। আবার যুক্ত হোন।",
+        )
+        val refreshToken = store.refreshTokenFor(Connectors.GITHUB.id)
+            ?: throw fail(
+                "no_refresh_token",
+                "GitHub সংযোগের মেয়াদ শেষ। আবার যুক্ত হোন।",
+            )
+        val json = postForm(
+            TOKEN_URL,
+            mapOf(
+                "client_id" to clientId,
+                "grant_type" to "refresh_token",
+                "refresh_token" to refreshToken,
+            ),
+        )
+        json.str("error")?.let { error ->
+            if (error == "invalid_grant") {
+                disconnect()
+                throw fail(
+                    error,
+                    "GitHub সংযোগের মেয়াদ শেষ হয়ে গেছে। আবার যুক্ত হোন।",
+                )
+            }
+            throw fail(
+                error,
+                "GitHub সংযোগ নবায়ন করা যায়নি। আবার যুক্ত হোন।" +
+                    errorDescriptionSuffix(json.str("error_description")),
+            )
+        }
+        val accessToken = json.str("access_token")?.takeIf { it.isNotBlank() }
+            ?: throw fail(
+                "bad_response",
+                "GitHub সংযোগ নবায়ন করা যায়নি। আবার যুক্ত হোন।",
+            )
+        requireGenerationCurrent(generation)
+        store.updateOAuthAccessToken(
+            connectorId = Connectors.GITHUB.id,
+            accessToken = accessToken,
+            expiresAtEpochMs = json.long("expires_in")
+                ?.takeIf { it > 0 }
+                ?.let { System.currentTimeMillis() + it * 1_000L }
+                ?: 0L,
+            rotatedRefreshToken = json.str("refresh_token"),
+        )
+        val status = store.status(Connectors.GITHUB.id)
+        _state.value = GitHubAuthState.Connected(status.accountLabel)
+        return status
     }
 
     // --- internals ----------------------------------------------------------
@@ -319,14 +461,30 @@ class GitHubOAuth(
         accessToken: String,
         refreshToken: String?,
         expiresInSec: Long?,
+        generation: Long,
     ): ConnectorStatus {
-        val login = try {
-            GitHubClient(tokenProvider = { accessToken }, http = http).me().login
+        val user = try {
+            GitHubClient(tokenProvider = { accessToken }, http = http).me()
         } catch (e: CancellationException) {
             throw e
+        } catch (e: GitHubException) {
+            // A definitive 401 means the token is dead: never store it
+            // as Connected (M1). Transient failures still save
+            // unverified, as documented above.
+            if (e.isAuthError) {
+                throw fail(
+                    "token_rejected",
+                    "GitHub টোকেনটি গ্রহণ করেনি। আবার যুক্ত হওয়ার চেষ্টা করুন।",
+                )
+            }
+            null
         } catch (e: Exception) {
             null
         }
+        if (user != null) requireRepoWriteScope(user.oauthScopes)
+        val login = user?.login
+        // Disconnect/new flow during verification wins (M2).
+        requireGenerationCurrent(generation)
         store.saveToken(
             connectorId = Connectors.GITHUB.id,
             token = accessToken,
@@ -342,54 +500,134 @@ class GitHubOAuth(
         return store.status(Connectors.GITHUB.id)
     }
 
+    private fun bumpGeneration(): Long = connectGeneration.incrementAndGet()
+
+    /**
+     * Refuse to save when a disconnect / new flow / client-id change
+     * superseded this attempt (M2). State is left untouched: whoever
+     * superseded us already set it.
+     */
+    private fun requireGenerationCurrent(generation: Long) {
+        if (connectGeneration.get() != generation) {
+            throw GitHubOAuthException(
+                "superseded",
+                "যুক্ত হওয়ার চেষ্টাটি বাতিল করা হয়েছে।",
+            )
+        }
+    }
+
+    /** Block a credential GitHub says has no repo write scope (M1). */
+    private fun requireRepoWriteScope(scopes: List<String>?) {
+        if (gitHubScopesAllowRepoWrite(scopes) == false) {
+            throw fail(
+                "insufficient_scope",
+                "এই টোকেনে রিপোজিটরিতে লেখার অনুমতি (repo scope) নেই। " +
+                    "repo অনুমতিসহ নতুন টোকেন বানিয়ে আবার চেষ্টা করুন।",
+            )
+        }
+    }
+
+    /** Only https://github.com URIs may be handed to the UI to open (L1). */
+    private fun validGitHubUri(uri: String?): String? {
+        if (uri.isNullOrBlank()) return null
+        val parsed = runCatching { java.net.URI(uri.trim()) }.getOrNull()
+            ?: return null
+        return uri.trim().takeIf {
+            parsed.scheme.equals("https", ignoreCase = true) &&
+                parsed.host.equals("github.com", ignoreCase = true) &&
+                parsed.userInfo == null
+        }
+    }
+
+    /** Redacted, capped server error_description suffix (M8). */
+    private fun errorDescriptionSuffix(description: String?): String {
+        val clean = description?.let { redactSecrets(it).trim() }
+            ?.takeIf { it.isNotBlank() } ?: return ""
+        return " (" + clean.take(200) + ")"
+    }
+
     private fun fail(code: String, messageBn: String): GitHubOAuthException {
         _state.value = GitHubAuthState.Failed(messageBn)
         return GitHubOAuthException(code, messageBn)
     }
 
-    private fun deviceCodeErrorBn(error: String): String = when (error) {
+    private fun deviceCodeErrorBn(
+        error: String,
+        description: String? = null,
+    ): String = when (error) {
         "incorrect_client_credentials", "unauthorized_client" ->
             "Client ID ঠিক নেই, অথবা OAuth App-এ Device Flow চালু করা নেই। " +
                 "GitHub OAuth App সেটিংসে “Enable Device Flow” চালু করে আবার চেষ্টা করুন।"
-        else -> "GitHub থেকে কোড পাওয়া যায়নি। আবার চেষ্টা করুন।"
+        else -> "GitHub থেকে কোড পাওয়া যায়নি। আবার চেষ্টা করুন।" +
+            errorDescriptionSuffix(description)
     }
 
-    /** Form POST to the github.com/login endpoints, JSON response. Never logs the body. */
-    private suspend fun postForm(url: String, fields: Map<String, String>): Map<String, Any?> =
-        withContext(Dispatchers.IO) {
-            val body = FormBody.Builder().apply {
-                fields.forEach { (name, value) -> add(name, value) }
-            }.build()
-            val request = Request.Builder()
-                .url(url)
-                .header("Accept", "application/json")
-                .header("User-Agent", Http.USER_AGENT)
-                .post(body)
-                .build()
-            try {
-                http.newCall(request).execute().use { response ->
-                    val text = response.body?.string().orEmpty()
-                    val json = runCatching { MiniJson.parse(text).asObjectOrNull() }.getOrNull()
-                    // GitHub reports device-flow errors as JSON (often HTTP 200
-                    // with an "error" field); hand those to the caller. Only a
-                    // non-JSON failure is a transport-level error here.
-                    json ?: throw GitHubOAuthException(
+    /**
+     * Form POST to the github.com/login endpoints, JSON response. Never
+     * logs the body. Cancellation cancels the wire call (M9); the body
+     * is size-capped (L4). [reportFailure] false lets the poll loop
+     * retry transient failures without flickering state to Failed (M8).
+     */
+    private suspend fun postForm(
+        url: String,
+        fields: Map<String, String>,
+        reportFailure: Boolean = true,
+    ): Map<String, Any?> = withContext(Dispatchers.IO) {
+        val body = FormBody.Builder().apply {
+            fields.forEach { (name, value) -> add(name, value) }
+        }.build()
+        val request = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .header("User-Agent", Http.USER_AGENT)
+            .post(body)
+            .build()
+        val call = http.newCall(request)
+        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion {
+            cause -> if (cause is CancellationException) call.cancel()
+        }
+        try {
+            call.execute().use { response ->
+                val text = readBodyCapped(response)
+                val json = runCatching {
+                    MiniJson.parse(text).asObjectOrNull()
+                }.getOrNull()
+                // GitHub reports device-flow errors as JSON (often HTTP
+                // 200 with an "error" field); hand those to the caller.
+                // A token in an error-status response is not trusted.
+                if (json != null &&
+                    (response.isSuccessful || json.str("error") != null)
+                ) {
+                    json
+                } else {
+                    throw GitHubOAuthException(
                         "http_${response.code}",
                         "GitHub-এর সঙ্গে যোগাযোগ করা যায়নি (HTTP ${response.code})। আবার চেষ্টা করুন।",
                     )
                 }
-            } catch (e: GitHubOAuthException) {
-                _state.value = GitHubAuthState.Failed(e.message ?: "GitHub যুক্ত হতে পারেনি।")
-                throw e
-            } catch (e: IOException) {
-                val wrapped = GitHubOAuthException(
-                    "network",
-                    "ইন্টারনেট সংযোগ পাওয়া যাচ্ছে না। সংযোগ ঠিক করে আবার চেষ্টা করুন।",
-                )
-                _state.value = GitHubAuthState.Failed(wrapped.message!!)
-                throw wrapped
             }
+        } catch (e: GitHubOAuthException) {
+            if (reportFailure) {
+                _state.value =
+                    GitHubAuthState.Failed(e.message ?: "GitHub যুক্ত হতে পারেনি।")
+            }
+            throw e
+        } catch (e: IOException) {
+            if (!currentCoroutineContext().job.isActive) {
+                throw CancellationException("GitHub sign-in cancelled")
+            }
+            val wrapped = GitHubOAuthException(
+                "network",
+                "ইন্টারনেট সংযোগ পাওয়া যাচ্ছে না। সংযোগ ঠিক করে আবার চেষ্টা করুন।",
+            )
+            if (reportFailure) {
+                _state.value = GitHubAuthState.Failed(wrapped.message!!)
+            }
+            throw wrapped
+        } finally {
+            cancelHandle.dispose()
         }
+    }
 
     companion object {
         const val DEVICE_CODE_URL = "https://github.com/login/device/code"
@@ -401,12 +639,23 @@ class GitHubOAuth(
         private const val SLOW_DOWN_EXTRA_SEC = 5L
 
         /**
-         * Scopes for repo work (contents, issues, PRs, Actions reads on
-         * private repos) plus the login label. Matches [Connectors.GITHUB];
-         * callers may pass a narrower/wider set (e.g. add "workflow" only
-         * if the app must push workflow files).
+         * Default scopes for repo work (contents, issues, PRs, Actions
+         * reads on private repos) plus the login label. `workflow` is
+         * deliberately NOT requested by default (H2/M1): it lets the
+         * token push CI config that runs with Actions secrets, so it is
+         * an explicit opt-in via startDeviceFlow(scopes = ... + "workflow")
+         * only when the user actually wants workflow pushes.
+         * NOTE: Connectors.GITHUB.scopes still lists workflow for the
+         * PAT help text; that file is outside this slice.
          */
-        val DEFAULT_SCOPES: List<String> = Connectors.GITHUB.scopes
+        val DEFAULT_SCOPES: List<String> = listOf("repo", "read:user")
+
+        /**
+         * Process-wide connect generation (M2). Static because the UI
+         * creates short-lived GitHubOAuth instances: a disconnect on one
+         * instance must invalidate a poll running on another.
+         */
+        private val connectGeneration = AtomicLong(0L)
 
         /** Where the user creates a PAT for the fallback path. */
         val PAT_HELP_URL: String = Connectors.GITHUB.tokenHelpUrl

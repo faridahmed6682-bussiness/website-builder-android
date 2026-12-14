@@ -2,6 +2,8 @@ package com.farid.websitebuilder.agents
 
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Deferred
@@ -10,6 +12,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -39,11 +42,18 @@ import kotlinx.coroutines.withTimeout
  *  - Coders write staging only. After each wave the engine merges finished
  *    coder slices sequentially in original slice order via [SliceMerger];
  *    merge is idempotent per delegate call (applied slice ids are ledgered).
+ *    Only a slice that ended [StopReason.COMPLETED] is DONE or merged: a
+ *    round-cap / loop / error outcome is FAILED, its partial staging is
+ *    kept for inspection, and it never counts towards `allDone`.
+ *  - One batch token budget ([DEFAULT_BATCH_TOKEN_BUDGET], in+out, retries
+ *    included) caps delegate spend; slices that would start over budget
+ *    fail without running instead of draining the key pool.
  *  - Cancelling the calling coroutine cancels every slice, including ones
  *    still queued on the semaphore. [stopSlice] cancels one slice only.
  *
  * The engine owns no LLM, key-pool or filesystem policy: the coordinator
- * injects a [SliceRunner] (one subagent loop on its own leased key) and a
+ * injects a [SliceRunner] (one subagent loop, normally on the shared
+ * Router/key pool — no exclusive per-slice key lease is guaranteed) and a
  * [SliceMerger] (staging → workspace with base-hash hold-back). Persistence
  * (Room runs/slices/events, R6 §5) observes [states] and [DelegateResult].
  */
@@ -84,7 +94,7 @@ enum class SliceStatus {
 
 enum class StopReason {
     COMPLETED, MAX_ROUNDS, LOOP_DETECTED, TIMEOUT, CANCELLED, ERROR,
-    DEPENDENCY_FAILED, MERGE_ERROR, VALIDATION_REJECTED,
+    DEPENDENCY_FAILED, MERGE_ERROR, VALIDATION_REJECTED, BUDGET_EXCEEDED,
 }
 
 /** Immutable UI/persistence snapshot of one slice; keyed by stable [id]. */
@@ -105,6 +115,8 @@ data class SliceState(
     val summary: String? = null,
     val error: String? = null,
     val stopReason: StopReason? = null,
+    /** Any call for this slice hit a trains-on-prompts lane. */
+    val trainsOnPrompts: Boolean = false,
 ) {
     fun elapsedMs(nowMs: Long): Long =
         ((finishedAtMs ?: nowMs) - (startedAtMs ?: nowMs)).coerceAtLeast(0L)
@@ -127,6 +139,8 @@ data class SliceResult(
     val tokensOut: Int = 0,
     val elapsedMs: Long = 0L,
     val attempts: Int = 1,
+    /** Any call for this slice hit a trains-on-prompts lane. */
+    val trainsOnPrompts: Boolean = false,
 )
 
 data class DelegateResult(
@@ -137,8 +151,13 @@ data class DelegateResult(
 ) {
     val rejected: Boolean get() = validationErrors.isNotEmpty()
     val allDone: Boolean
-        get() = !rejected && slices.isNotEmpty() && slices.all { it.status == SliceStatus.DONE }
+        get() = !rejected && slices.isNotEmpty() && slices.all {
+            it.status == SliceStatus.DONE && it.stopReason == StopReason.COMPLETED
+        }
     val anyDone: Boolean get() = slices.any { it.status == SliceStatus.DONE }
+
+    /** True when any slice call hit a trains-on-prompts lane: label the turn. */
+    val trainsOnPrompts: Boolean get() = slices.any { it.trainsOnPrompts }
 
     /** Compact JSON-shaped summary for the coordinator's tool result. */
     fun toCoordinatorText(): String {
@@ -146,7 +165,7 @@ data class DelegateResult(
             return "delegate_slices rejected (do the work serially or re-plan):\n" +
                 validationErrors.joinToString("\n") { "- $it" }
         }
-        return slices.joinToString("\n") { s ->
+        val body = slices.joinToString("\n") { s ->
             buildString {
                 append("[${s.id}] ${s.role.id} ${s.status.name.lowercase()}")
                 append(" (${s.stopReason.name.lowercase()})")
@@ -156,6 +175,11 @@ data class DelegateResult(
                 s.error?.let { append(" error=$it") }
                 if (s.summary.isNotBlank()) append("\n  ${s.summary.replace("\n", "\n  ")}")
             }
+        }
+        return if (trainsOnPrompts) {
+            body + "\nNote: at least one slice ran on a trains-on-prompts lane."
+        } else {
+            body
         }
     }
 }
@@ -182,12 +206,50 @@ class SliceContext internal constructor(
 
     /**
      * Write gate for coders: [path] must canonicalise inside this slice's
-     * assigned file set. Returns the canonical path, or null to refuse.
+     * assigned file set. Returns the ASSIGNED spelling (never the
+     * model-typed casing, which would stage/merge a case-variant duplicate
+     * and miss the base-hash hold-back), or null to refuse.
      */
     fun allowedWritePath(path: String): String? {
         if (!slice.role.writesAllowed) return null
         val canonical = canonicalisePath(path) ?: return null
-        return canonical.takeIf { c -> slice.files.any { it.equals(c, ignoreCase = true) } }
+        return slice.files.firstOrNull { it.equals(canonical, ignoreCase = true) }
+    }
+
+    /**
+     * Read scope, enforced by the runner's tool dispatcher for
+     * read_file / list_files / search_files:
+     *  - coder/reviewer: only their assigned [SliceSpec.files] (a reviewer
+     *    with no files assigned reads nothing; assign the files to review);
+     *  - research: any project path (wide read is explicit for this role —
+     *    it is how it investigates; the trains-on-prompts label still
+     *    applies via [SliceOutcome.trainsOnPrompts]);
+     *  - planner: nothing.
+     * List/search results must be filtered through this per entry path, so
+     * a coder never even sees sibling file names or match lines.
+     */
+    fun isPathReadable(path: String): Boolean {
+        val canonical = canonicalisePath(path) ?: return false
+        return when (slice.role) {
+            AgentRole.RESEARCH -> true
+            AgentRole.CODER, AgentRole.REVIEWER ->
+                slice.files.any { it.equals(canonical, ignoreCase = true) }
+            AgentRole.PLANNER -> false
+        }
+    }
+
+    /**
+     * Assigned-spelling read path for coder/reviewer, the canonical path
+     * for research, or null to refuse the read.
+     */
+    fun allowedReadPath(path: String): String? {
+        val canonical = canonicalisePath(path) ?: return null
+        return when (slice.role) {
+            AgentRole.RESEARCH -> canonical
+            AgentRole.CODER, AgentRole.REVIEWER ->
+                slice.files.firstOrNull { it.equals(canonical, ignoreCase = true) }
+            AgentRole.PLANNER -> null
+        }
     }
 
     /** Progress at round/tool boundaries only — never per token (R6 §2.3). */
@@ -201,17 +263,33 @@ data class SliceOutcome(
     val tokensIn: Int = 0,
     val tokensOut: Int = 0,
     val stopReason: StopReason = StopReason.COMPLETED,
+    /** Runner MUST set this when any routed call trains on prompts. */
+    val trainsOnPrompts: Boolean = false,
 )
 
-/** Throw for a retryable failure (429 / 5xx / zero output): retried once. */
-class TransientSliceException(message: String, cause: Throwable? = null) :
-    Exception(message, cause)
+/**
+ * Throw for a retryable failure (429 / 5xx / zero output): retried once,
+ * after backoff, inside the same slice timeout + batch token budget.
+ * Carry the tokens already spent so the retry is charged for them.
+ */
+class TransientSliceException(
+    message: String,
+    cause: Throwable? = null,
+    val tokensIn: Int = 0,
+    val tokensOut: Int = 0,
+    val trainsOnPrompts: Boolean = false,
+) : Exception(message, cause)
 
 /**
- * Runs one subagent to completion. Implementations lease their own API key
- * (never two concurrent slices on one key), honour coroutine cancellation by
- * cancelling the HTTP call, and throw [TransientSliceException] only for
- * failures worth one retry on a different key.
+ * Runs one subagent to completion. Implementations normally share the
+ * coordinator's Router/key pool: there is NO exclusive per-slice key
+ * lease, so two parallel slices may draw on one key and the pool's
+ * RPM/daily caps (not this engine) are the authority that keeps that
+ * safe. Honour coroutine cancellation by cancelling the HTTP call, gate
+ * every tool through [SliceContext.isToolAllowed] plus
+ * [SliceContext.allowedWritePath] / [SliceContext.isPathReadable], set
+ * [SliceOutcome.trainsOnPrompts] from the routed result, and throw
+ * [TransientSliceException] only for failures worth one retry.
  */
 fun interface SliceRunner {
     suspend fun run(context: SliceContext): SliceOutcome
@@ -241,10 +319,25 @@ const val MIN_SLICES = 2
 const val MAX_SLICES = 6
 const val MAX_ARCHITECTURE_CHARS = 2_000
 const val MAX_SLICE_PROMPT_CHARS = 4_000
+const val MAX_SLICE_TITLE_CHARS = 120
+const val MAX_ACCEPTANCE_CHARS = 1_000
+const val MAX_FILES_PER_SLICE = 20
 const val MAX_SUMMARY_CHARS = 4_000
 const val MAX_TIMEOUT_MS = 180_000L
 private val SLICE_ID = Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 const val DEFAULT_MAX_CONCURRENT = 2
+
+/**
+ * Default per-batch token budget (in+out). Six coder slices reserve
+ * 6 x 8 rounds x 8k output = 384k worst case; the budget admits one
+ * full batch of reservations, then reconciled actual input+output
+ * spend decides whether later-wave slices may still start. A retry
+ * reuses its slice's reservation instead of doubling the batch.
+ */
+const val DEFAULT_BATCH_TOKEN_BUDGET = 400_000L
+
+/** Base delay before the single transient retry (+ up to 1 s jitter). */
+const val DEFAULT_RETRY_BACKOFF_MS = 2_000L
 
 /**
  * Canonical sandbox-relative path, or null when the path is unsafe:
@@ -298,9 +391,23 @@ fun validateDelegateRequest(request: DelegateRequest): ValidationResult {
     val normalisedSlices = request.slices.map { slice ->
         val label = "slice '${slice.id.ifBlank { "?" }}'"
         if (slice.title.isBlank()) errors += "$label: title is blank"
+        if (slice.title.trim().length > MAX_SLICE_TITLE_CHARS) {
+            errors += "$label: title is ${slice.title.trim().length} chars " +
+                "(max $MAX_SLICE_TITLE_CHARS)"
+        }
         if (slice.prompt.isBlank()) errors += "$label: prompt is blank"
         if (slice.prompt.length > MAX_SLICE_PROMPT_CHARS) {
             errors += "$label: prompt is ${slice.prompt.length} chars (max $MAX_SLICE_PROMPT_CHARS)"
+        }
+        // Acceptance is interpolated into every slice system prompt.
+        val acceptanceChars = slice.acceptance?.trim()?.length ?: 0
+        if (acceptanceChars > MAX_ACCEPTANCE_CHARS) {
+            errors += "$label: acceptance is $acceptanceChars chars " +
+                "(max $MAX_ACCEPTANCE_CHARS)"
+        }
+        if (slice.files.size > MAX_FILES_PER_SLICE) {
+            errors += "$label: ${slice.files.size} files listed " +
+                "(max $MAX_FILES_PER_SLICE per slice)"
         }
         slice.timeoutMs?.let {
             if (it <= 0) errors += "$label: timeoutMs must be positive"
@@ -318,16 +425,20 @@ fun validateDelegateRequest(request: DelegateRequest): ValidationResult {
         if (slice.role == AgentRole.PLANNER && canonicalFiles.isNotEmpty()) {
             errors += "$label: planner slice takes no files"
         }
-        slice.dependsOn.forEach { dep ->
+        val trimmedDeps = slice.dependsOn.map { it.trim() }
+            .filter { it.isNotEmpty() }.distinct()
+        trimmedDeps.forEach { dep ->
             when {
-                dep == slice.id -> errors += "$label: depends on itself"
+                dep == slice.id.trim() -> errors += "$label: depends on itself"
                 dep !in knownIds -> errors += "$label: unknown dependency '$dep'"
             }
         }
         slice.copy(
             id = slice.id.trim(),
+            title = slice.title.trim(),
+            acceptance = slice.acceptance?.trim()?.takeIf { it.isNotEmpty() },
             files = canonicalFiles.distinctBy { it.lowercase() },
-            dependsOn = slice.dependsOn.distinct(),
+            dependsOn = trimmedDeps,
         )
     }
 
@@ -397,6 +508,17 @@ class SubagentEngine(
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val stagingRoot: File? = null,
     private val clock: () -> Long = System::currentTimeMillis,
+    /**
+     * Aggregate in+out token budget for ONE delegate batch, retries
+     * included. A slice reserves its worst-case output
+     * (maxRounds x maxOutputTokens) before starting and reconciles to
+     * actual spend when it settles; a slice that cannot reserve inside
+     * the budget fails without running. 0 or negative disables the cap
+     * (not recommended on free-tier keys).
+     */
+    private val batchTokenBudget: Long = DEFAULT_BATCH_TOKEN_BUDGET,
+    /** Delay before the single transient retry; jitter is added on top. */
+    private val retryBackoffMs: Long = DEFAULT_RETRY_BACKOFF_MS,
 ) {
     private val maxConcurrent = maxConcurrent.coerceIn(1, MAX_SLICES)
 
@@ -408,16 +530,27 @@ class SubagentEngine(
     private val activeJobs = ConcurrentHashMap<String, Deferred<SliceResult>>()
     private val individuallyStopped = ConcurrentHashMap.newKeySet<String>()
 
+    /** Reserved-then-reconciled token spend of the current batch. */
+    private val batchTokensUsed = AtomicLong(0L)
+
     @Volatile
     private var runJob: Job? = null
 
     val isRunning: Boolean get() = runJob?.isActive == true
 
-    /** Stop one slice; siblings and the coordinator continue (R6 §6.2). */
+    /**
+     * Stop one slice; siblings and the coordinator continue (R6 §6.2).
+     * Works for a slice queued in a later wave too: it settles CANCELLED
+     * without running when its wave arrives. Unknown or already-terminal
+     * ids return false and record nothing, so a stray stop can never
+     * poison a later slice's timeout classification.
+     */
     fun stopSlice(sliceId: String): Boolean {
-        individuallyStopped += sliceId
-        val job = activeJobs[sliceId] ?: return false
-        job.cancel()
+        val id = sliceId.trim()
+        val state = _states.value.firstOrNull { it.id == id } ?: return false
+        if (state.status.isTerminal) return false
+        individuallyStopped += id
+        activeJobs[id]?.cancel()
         return true
     }
 
@@ -442,6 +575,7 @@ class SubagentEngine(
         }
         val normalised = validation.normalised
         individuallyStopped.clear()
+        batchTokensUsed.set(0L)
         _states.value = normalised.slices.map { slice ->
             SliceState(
                 id = slice.id,
@@ -457,29 +591,36 @@ class SubagentEngine(
             for (wave in topologicalWaves(normalised.slices)) {
                 currentCoroutineContext().ensureActive()
                 val runnable = wave.filter { slice ->
-                    val failedDep = slice.dependsOn.firstOrNull { dep ->
-                        results[dep]?.status != SliceStatus.DONE
-                    }
-                    if (failedDep == null) {
-                        true
-                    } else {
-                        val result = SliceResult(
-                            id = slice.id,
-                            role = slice.role,
-                            status = SliceStatus.FAILED,
-                            stopReason = StopReason.DEPENDENCY_FAILED,
-                            error = "dependency '$failedDep' did not finish",
-                        )
-                        results[slice.id] = result
-                        updateState(slice.id) {
-                            it.copy(
-                                status = SliceStatus.FAILED,
-                                error = result.error,
-                                stopReason = result.stopReason,
-                                finishedAtMs = clock(),
-                            )
-                        }
+                    if (slice.id in individuallyStopped) {
+                        // Stopped while queued in an earlier wave: settle
+                        // CANCELLED here, never run it in full later.
+                        results[slice.id] = cancelledResult(slice)
                         false
+                    } else {
+                        val failedDep = slice.dependsOn.firstOrNull { dep ->
+                            results[dep]?.status != SliceStatus.DONE
+                        }
+                        if (failedDep == null) {
+                            true
+                        } else {
+                            val result = SliceResult(
+                                id = slice.id,
+                                role = slice.role,
+                                status = SliceStatus.FAILED,
+                                stopReason = StopReason.DEPENDENCY_FAILED,
+                                error = "dependency '$failedDep' did not finish",
+                            )
+                            results[slice.id] = result
+                            updateState(slice.id) {
+                                it.copy(
+                                    status = SliceStatus.FAILED,
+                                    error = result.error,
+                                    stopReason = result.stopReason,
+                                    finishedAtMs = clock(),
+                                )
+                            }
+                            false
+                        }
                     }
                 }
                 // allSettled wave: supervisorScope + per-slice catch below.
@@ -516,6 +657,7 @@ class SubagentEngine(
                         if (slice !in wave) continue
                         val result = results[slice.id] ?: continue
                         if (result.status != SliceStatus.DONE ||
+                            result.stopReason != StopReason.COMPLETED ||
                             !slice.role.writesAllowed ||
                             slice.id in appliedSliceIds
                         ) continue
@@ -555,7 +697,7 @@ class SubagentEngine(
                 it.copy(
                     status = SliceStatus.DONE,
                     detail = if (outcome.heldBack.isEmpty()) "শেষ" else
-                        "${outcome.heldBack.size}টি ফাইল আটকে আছে",
+                        outcome.heldBack.size.toString() + "টি ফাইল আটকে আছে",
                     filesDone = outcome.applied.size,
                 )
             }
@@ -583,130 +725,275 @@ class SubagentEngine(
 
     /**
      * One slice, with the single allowed retry (transient failure only,
-     * R6 §4). Returns a result for every outcome except whole-run
-     * cancellation, which propagates.
+     * R6 §4). The retry waits with backoff+jitter and shares the slice's
+     * one timeout budget and batch-token reservation — it never doubles
+     * either. Only [StopReason.COMPLETED] settles DONE; a round-cap or
+     * other non-completed outcome settles FAILED with its partial files
+     * reported but never merged. Returns a result for every outcome
+     * except whole-run cancellation, which propagates.
      */
     private suspend fun runSliceWithRetry(
         request: DelegateRequest,
         slice: SliceSpec,
     ): SliceResult {
         val startedAt = clock()
-        updateState(slice.id) {
-            it.copy(status = SliceStatus.RUNNING, startedAtMs = startedAt, detail = "চলছে…")
+        // Stopped while queued on the semaphore / in a later wave.
+        if (slice.id in individuallyStopped) return cancelledResult(slice)
+
+        // Batch token budget: reserve worst-case output up front so
+        // parallel slices cannot each pass a check-then-spend race, then
+        // reconcile to actual in+out spend in the finally below.
+        val reservation = if (batchTokenBudget > 0L) {
+            slice.role.maxRounds.toLong() * slice.role.maxOutputTokens.toLong()
+        } else {
+            0L
         }
-        var attempt = 0
-        while (true) {
-            attempt++
-            try {
-                val timeoutMs = (slice.timeoutMs ?: slice.role.timeoutMs)
-                    .coerceIn(1L, MAX_TIMEOUT_MS)
-                val outcome = withTimeout(timeoutMs) {
-                    runner.run(
-                        SliceContext(
-                            request = request,
-                            slice = slice,
-                            systemPrompt = systemPromptFor(
-                                role = slice.role,
-                                goal = request.goal,
-                                architecture = request.architecture,
+        if (reservation > 0L) {
+            while (true) {
+                val used = batchTokensUsed.get()
+                if (used + reservation > batchTokenBudget) {
+                    return settleFailed(
+                        slice, startedAt, attempt = 0,
+                        status = SliceStatus.FAILED,
+                        stopReason = StopReason.BUDGET_EXCEEDED,
+                        error = "batch token budget exceeded (" + used +
+                            " of " + batchTokenBudget +
+                            " tokens already reserved/spent); slice not run",
+                    )
+                }
+                if (batchTokensUsed.compareAndSet(used, used + reservation)) break
+            }
+        }
+
+        var tokensInTotal = 0
+        var tokensOutTotal = 0
+        var trainsOnPrompts = false
+        try {
+            updateState(slice.id) {
+                it.copy(status = SliceStatus.RUNNING, startedAtMs = startedAt, detail = "চলছে…")
+            }
+            val timeoutMs = (slice.timeoutMs ?: slice.role.timeoutMs)
+                .coerceIn(1L, MAX_TIMEOUT_MS)
+            // One monotonic deadline for all attempts + backoff.
+            val deadlineNanos = System.nanoTime() + timeoutMs * 1_000_000L
+            var attempt = 0
+            while (true) {
+                attempt++
+                val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0L) {
+                    return settleFailed(
+                        slice, startedAt, attempt - 1,
+                        status = if (slice.id in individuallyStopped) {
+                            SliceStatus.CANCELLED
+                        } else {
+                            SliceStatus.FAILED
+                        },
+                        stopReason = if (slice.id in individuallyStopped) {
+                            StopReason.CANCELLED
+                        } else {
+                            StopReason.TIMEOUT
+                        },
+                        error = if (slice.id in individuallyStopped) null else "timeout",
+                        tokensIn = tokensInTotal,
+                        tokensOut = tokensOutTotal,
+                        trainsOnPrompts = trainsOnPrompts,
+                    )
+                }
+                try {
+                    val outcome = withTimeout(remainingMs) {
+                        runner.run(
+                            SliceContext(
+                                request = request,
                                 slice = slice,
+                                systemPrompt = systemPromptFor(
+                                    role = slice.role,
+                                    goal = request.goal,
+                                    architecture = request.architecture,
+                                    slice = slice,
+                                ),
+                                stagingDir = stagingRoot?.let { staging ->
+                                    // Defence in depth if validation was bypassed:
+                                    // staging must stay a direct child of the root.
+                                    val rootCanonical = staging.canonicalFile
+                                    val dir = File(rootCanonical, slice.id).canonicalFile
+                                    dir.takeIf { it.parentFile == rootCanonical }
+                                },
+                                attempt = attempt,
+                                progress = { detail, tool, filesDone ->
+                                    updateState(slice.id) { state ->
+                                        state.copy(
+                                            detail = detail,
+                                            currentTool = tool ?: state.currentTool,
+                                            filesDone = filesDone ?: state.filesDone,
+                                        )
+                                    }
+                                },
                             ),
-                            stagingDir = stagingRoot?.let { staging ->
-                                // Defence in depth if validation was bypassed:
-                                // staging must stay a direct child of the root.
-                                val rootCanonical = staging.canonicalFile
-                                val dir = File(rootCanonical, slice.id).canonicalFile
-                                dir.takeIf { it.parentFile == rootCanonical }
+                        )
+                    }
+                    tokensInTotal += outcome.tokensIn.coerceAtLeast(0)
+                    tokensOutTotal += outcome.tokensOut.coerceAtLeast(0)
+                    trainsOnPrompts = trainsOnPrompts || outcome.trainsOnPrompts
+                    val written = outcome.filesWritten
+                        .mapNotNull { canonicalisePath(it) }
+                        .distinctBy { it.lowercase() }
+                    val summary = outcome.summary.take(MAX_SUMMARY_CHARS)
+                    if (outcome.stopReason != StopReason.COMPLETED) {
+                        // Round cap / loop / runner-reported error: partial
+                        // work is reported, kept in staging, never merged,
+                        // and never counted as done.
+                        return settleFailed(
+                            slice, startedAt, attempt,
+                            status = SliceStatus.FAILED,
+                            stopReason = outcome.stopReason,
+                            error = "slice did not complete (" +
+                                outcome.stopReason.name.lowercase() +
+                                "); partial files kept in staging, not merged",
+                            tokensIn = tokensInTotal,
+                            tokensOut = tokensOutTotal,
+                            trainsOnPrompts = trainsOnPrompts,
+                            summary = summary,
+                            filesWritten = written,
+                        )
+                    }
+                    updateState(slice.id) {
+                        it.copy(
+                            status = SliceStatus.DONE,
+                            detail = "শেষ",
+                            currentTool = null,
+                            filesDone = if (slice.role.writesAllowed) {
+                                written.size
+                            } else {
+                                it.filesDone
                             },
-                            attempt = attempt,
-                            progress = { detail, tool, filesDone ->
-                                updateState(slice.id) { state ->
-                                    state.copy(
-                                        detail = detail,
-                                        currentTool = tool ?: state.currentTool,
-                                        filesDone = filesDone ?: state.filesDone,
-                                    )
-                                }
-                            },
-                        ),
-                    )
-                }
-                val written = outcome.filesWritten
-                    .mapNotNull { canonicalisePath(it) }
-                    .distinctBy { it.lowercase() }
-                val summary = outcome.summary.take(MAX_SUMMARY_CHARS)
-                updateState(slice.id) {
-                    it.copy(
+                            finishedAtMs = clock(),
+                            tokensIn = tokensInTotal,
+                            tokensOut = tokensOutTotal,
+                            summary = summary,
+                            stopReason = outcome.stopReason,
+                            trainsOnPrompts = trainsOnPrompts,
+                        )
+                    }
+                    return SliceResult(
+                        id = slice.id,
+                        role = slice.role,
                         status = SliceStatus.DONE,
-                        detail = "শেষ",
-                        currentTool = null,
-                        filesDone = if (slice.role.writesAllowed) written.size else it.filesDone,
-                        finishedAtMs = clock(),
-                        tokensIn = outcome.tokensIn,
-                        tokensOut = outcome.tokensOut,
-                        summary = summary,
                         stopReason = outcome.stopReason,
+                        summary = summary,
+                        filesWritten = written,
+                        tokensIn = tokensInTotal,
+                        tokensOut = tokensOutTotal,
+                        elapsedMs = clock() - startedAt,
+                        attempts = attempt,
+                        trainsOnPrompts = trainsOnPrompts,
                     )
-                }
-                return SliceResult(
-                    id = slice.id,
-                    role = slice.role,
-                    status = SliceStatus.DONE,
-                    stopReason = outcome.stopReason,
-                    summary = summary,
-                    filesWritten = written,
-                    tokensIn = outcome.tokensIn,
-                    tokensOut = outcome.tokensOut,
-                    elapsedMs = clock() - startedAt,
-                    attempts = attempt,
-                )
-            } catch (e: TimeoutCancellationException) {
-                // withTimeout fired (whole-run cancel arrives as a plain
-                // CancellationException and propagates below; if both race,
-                // the cancelled Deferred's await() still propagates it).
-                return settleFailed(
-                    slice, startedAt, attempt,
-                    status = if (slice.id in individuallyStopped) {
-                        SliceStatus.CANCELLED
-                    } else {
-                        SliceStatus.FAILED
-                    },
-                    stopReason = if (slice.id in individuallyStopped) {
-                        StopReason.CANCELLED
-                    } else {
-                        StopReason.TIMEOUT
-                    },
-                    error = if (slice.id in individuallyStopped) null else "timeout",
-                )
-            } catch (e: CancellationException) {
-                if (slice.id in individuallyStopped) {
+                } catch (e: TimeoutCancellationException) {
+                    // withTimeout fired (whole-run cancel arrives as a plain
+                    // CancellationException and propagates below; if both race,
+                    // the cancelled Deferred's await() still propagates it).
                     return settleFailed(
                         slice, startedAt, attempt,
-                        status = SliceStatus.CANCELLED,
-                        stopReason = StopReason.CANCELLED,
-                        error = null,
+                        status = if (slice.id in individuallyStopped) {
+                            SliceStatus.CANCELLED
+                        } else {
+                            SliceStatus.FAILED
+                        },
+                        stopReason = if (slice.id in individuallyStopped) {
+                            StopReason.CANCELLED
+                        } else {
+                            StopReason.TIMEOUT
+                        },
+                        error = if (slice.id in individuallyStopped) null else "timeout",
+                        tokensIn = tokensInTotal,
+                        tokensOut = tokensOutTotal,
+                        trainsOnPrompts = trainsOnPrompts,
+                    )
+                } catch (e: CancellationException) {
+                    if (slice.id in individuallyStopped) {
+                        return settleFailed(
+                            slice, startedAt, attempt,
+                            status = SliceStatus.CANCELLED,
+                            stopReason = StopReason.CANCELLED,
+                            error = null,
+                            tokensIn = tokensInTotal,
+                            tokensOut = tokensOutTotal,
+                            trainsOnPrompts = trainsOnPrompts,
+                        )
+                    }
+                    throw e // whole-run cancel: propagate, never swallow
+                } catch (e: TransientSliceException) {
+                    tokensInTotal += e.tokensIn.coerceAtLeast(0)
+                    tokensOutTotal += e.tokensOut.coerceAtLeast(0)
+                    trainsOnPrompts = trainsOnPrompts || e.trainsOnPrompts
+                    if (attempt >= 2) {
+                        return settleFailed(
+                            slice, startedAt, attempt,
+                            status = SliceStatus.FAILED,
+                            stopReason = StopReason.ERROR,
+                            error = e.message ?: "transient failure",
+                            tokensIn = tokensInTotal,
+                            tokensOut = tokensOutTotal,
+                            trainsOnPrompts = trainsOnPrompts,
+                        )
+                    }
+                    if (batchTokenBudget > 0L &&
+                        batchTokensUsed.get() > batchTokenBudget
+                    ) {
+                        return settleFailed(
+                            slice, startedAt, attempt,
+                            status = SliceStatus.FAILED,
+                            stopReason = StopReason.BUDGET_EXCEEDED,
+                            error = "batch token budget exceeded; retry not run",
+                            tokensIn = tokensInTotal,
+                            tokensOut = tokensOutTotal,
+                            trainsOnPrompts = trainsOnPrompts,
+                        )
+                    }
+                    // Backoff + jitter, charged to the same slice deadline.
+                    val backoffMs = retryBackoffMs.coerceAtLeast(0L) +
+                        Random.nextLong(0L, 1_001L)
+                    val remainingAfterMs =
+                        (deadlineNanos - System.nanoTime()) / 1_000_000L
+                    if (remainingAfterMs <= backoffMs) {
+                        return settleFailed(
+                            slice, startedAt, attempt,
+                            status = SliceStatus.FAILED,
+                            stopReason = StopReason.TIMEOUT,
+                            error = "timeout (no time left to retry: " +
+                                (e.message ?: "transient failure") + ")",
+                            tokensIn = tokensInTotal,
+                            tokensOut = tokensOutTotal,
+                            trainsOnPrompts = trainsOnPrompts,
+                        )
+                    }
+                    updateState(slice.id) {
+                        it.copy(
+                            detail = "আবার চেষ্টা হচ্ছে… (" +
+                                (e.message ?: "transient") + ")",
+                            tokensIn = tokensInTotal,
+                            tokensOut = tokensOutTotal,
+                            trainsOnPrompts = trainsOnPrompts,
+                        )
+                    }
+                    // Cancellation here (stopSlice / whole-run) propagates;
+                    // the await side settles the individually stopped slice.
+                    delay(backoffMs)
+                } catch (e: Exception) {
+                    return settleFailed(
+                        slice, startedAt, attempt,
+                        status = SliceStatus.FAILED,
+                        stopReason = StopReason.ERROR,
+                        error = (e.message ?: e.javaClass.simpleName).take(500),
+                        tokensIn = tokensInTotal,
+                        tokensOut = tokensOutTotal,
+                        trainsOnPrompts = trainsOnPrompts,
                     )
                 }
-                throw e // whole-run cancel: propagate, never swallow
-            } catch (e: TransientSliceException) {
-                if (attempt < 2) {
-                    updateState(slice.id) {
-                        it.copy(detail = "আবার চেষ্টা হচ্ছে… (${e.message ?: "transient"})")
-                    }
-                    continue
-                }
-                return settleFailed(
-                    slice, startedAt, attempt,
-                    status = SliceStatus.FAILED,
-                    stopReason = StopReason.ERROR,
-                    error = e.message ?: "transient failure",
-                )
-            } catch (e: Exception) {
-                return settleFailed(
-                    slice, startedAt, attempt,
-                    status = SliceStatus.FAILED,
-                    stopReason = StopReason.ERROR,
-                    error = (e.message ?: e.javaClass.simpleName).take(500),
+            }
+        } finally {
+            if (reservation > 0L) {
+                batchTokensUsed.addAndGet(
+                    tokensInTotal.toLong() + tokensOutTotal.toLong() - reservation,
                 )
             }
         }
@@ -731,7 +1018,10 @@ class SubagentEngine(
             role = slice.role,
             status = SliceStatus.CANCELLED,
             stopReason = StopReason.CANCELLED,
+            tokensIn = state?.tokensIn ?: 0,
+            tokensOut = state?.tokensOut ?: 0,
             elapsedMs = state?.elapsedMs(clock()) ?: 0L,
+            trainsOnPrompts = state?.trainsOnPrompts ?: false,
         )
     }
 
@@ -742,6 +1032,11 @@ class SubagentEngine(
         status: SliceStatus,
         stopReason: StopReason,
         error: String?,
+        tokensIn: Int = 0,
+        tokensOut: Int = 0,
+        trainsOnPrompts: Boolean = false,
+        summary: String = "",
+        filesWritten: List<String> = emptyList(),
     ): SliceResult {
         updateState(slice.id) {
             it.copy(
@@ -752,8 +1047,12 @@ class SubagentEngine(
                 },
                 currentTool = null,
                 finishedAtMs = clock(),
+                tokensIn = tokensIn,
+                tokensOut = tokensOut,
+                summary = summary.takeIf { text -> text.isNotBlank() } ?: it.summary,
                 error = error,
                 stopReason = stopReason,
+                trainsOnPrompts = trainsOnPrompts,
             )
         }
         return SliceResult(
@@ -761,9 +1060,14 @@ class SubagentEngine(
             role = slice.role,
             status = status,
             stopReason = stopReason,
+            summary = summary,
+            filesWritten = filesWritten,
             error = error,
+            tokensIn = tokensIn,
+            tokensOut = tokensOut,
             elapsedMs = clock() - startedAt,
             attempts = attempt,
+            trainsOnPrompts = trainsOnPrompts,
         )
     }
 
@@ -798,12 +1102,13 @@ class SubagentEngine(
                       "type": "object",
                       "properties": {
                         "id": {"type": "string"},
-                        "role": {"type": "string", "enum": ["research", "coder", "reviewer"]},
-                        "title": {"type": "string"},
-                        "files": {"type": "array", "items": {"type": "string"}},
+                        "role": {"type": "string", "enum": ["research", "planner", "coder", "reviewer"]},
+                        "title": {"type": "string", "maxLength": 120},
+                        "files": {"type": "array", "maxItems": 20, "items": {"type": "string"}},
                         "depends_on": {"type": "array", "items": {"type": "string"}},
                         "prompt": {"type": "string", "maxLength": 4000},
-                        "acceptance": {"type": "string"}
+                        "acceptance": {"type": "string", "maxLength": 1000},
+                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 180000}
                       },
                       "required": ["id", "role", "title", "prompt"]
                     }

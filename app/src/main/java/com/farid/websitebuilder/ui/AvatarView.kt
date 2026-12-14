@@ -87,6 +87,7 @@ class AvatarView @JvmOverloads constructor(
 
     private var customBitmap: Bitmap? = null
     private var loadGeneration = 0
+    private var loadInFlight = false
 
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -127,8 +128,11 @@ class AvatarView @JvmOverloads constructor(
             invalidate()
             return
         }
+        if (loadInFlight) return // init + attach must not double-decode
+        loadInFlight = true
         val generation = ++loadGeneration
         AvatarStore.loadCustomBitmapAsync(context) { bitmap ->
+            loadInFlight = false
             // Ignore stale loads (reset / newer refresh / detached view).
             if (generation == loadGeneration && isAttachedToWindow) {
                 customBitmap = bitmap
@@ -158,6 +162,18 @@ class AvatarView @JvmOverloads constructor(
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val desired = AvatarStore.dp(context, DEFAULT_SIZE_DP)
+        val widthMode = MeasureSpec.getMode(widthMeasureSpec)
+        val heightMode = MeasureSpec.getMode(heightMeasureSpec)
+        // Respect EXACTLY specs per-axis; otherwise stay square.
+        if (widthMode == MeasureSpec.EXACTLY ||
+            heightMode == MeasureSpec.EXACTLY
+        ) {
+            setMeasuredDimension(
+                resolveSize(desired, widthMeasureSpec),
+                resolveSize(desired, heightMeasureSpec),
+            )
+            return
+        }
         val width = resolveSize(desired, widthMeasureSpec)
         val height = resolveSize(desired, heightMeasureSpec)
         val size = min(width, height)
@@ -253,6 +269,7 @@ object AvatarUi {
         onPickRequested: () -> Unit,
         onChanged: () -> Unit,
     ) {
+        if (activity.isFinishing || activity.isDestroyed) return
         val preview = AvatarView.create(activity, sizeDp = 96f)
         val container = FrameLayout(activity).apply {
             val pad = AvatarStore.dp(activity, 20f)
@@ -282,12 +299,19 @@ object AvatarUi {
             .setNegativeButton("বন্ধ করুন", null)
         if (hasCustom) {
             builder.setNeutralButton("ডিফল্ট ছবিতে ফিরুন") { _, _ ->
-                AvatarStore.clearAvatar(activity)
-                Toast.makeText(activity, "ডিফল্ট ছবি ফিরে এসেছে", Toast.LENGTH_SHORT).show()
-                onChanged()
+                AvatarStore.clearAvatarAsync(activity) {
+                    Toast.makeText(
+                        activity, "ডিফল্ট ছবি ফিরে এসেছে", Toast.LENGTH_SHORT,
+                    ).show()
+                    onChanged()
+                }
             }
         }
-        builder.show()
+        try {
+            builder.show()
+        } catch (_: android.view.WindowManager.BadTokenException) {
+            // Activity finishing under us: nothing to show.
+        }
     }
 
     /**
@@ -340,6 +364,7 @@ class AvatarPickerController(
 
     /** Open the system photo picker (no permission needed). */
     fun launchPicker() {
+        if (activity.isFinishing || activity.isDestroyed) return
         try {
             launcher.launch(AvatarStore.createPickIntent())
         } catch (_: ActivityNotFoundException) {
@@ -351,7 +376,19 @@ class AvatarPickerController(
                     "এই ফোনে ছবি বাছাইয়ের অ্যাপ পাওয়া যায়নি।",
                     Toast.LENGTH_LONG,
                 ).show()
+            } catch (_: IllegalStateException) {
+                Toast.makeText(
+                    activity,
+                    "এই ফোনে ছবি বাছাইয়ের অ্যাপ পাওয়া যায়নি।",
+                    Toast.LENGTH_LONG,
+                ).show()
             }
+        } catch (_: IllegalStateException) {
+            Toast.makeText(
+                activity,
+                "এই ফোনে ছবি বাছাইয়ের অ্যাপ পাওয়া যায়নি।",
+                Toast.LENGTH_LONG,
+            ).show()
         }
     }
 

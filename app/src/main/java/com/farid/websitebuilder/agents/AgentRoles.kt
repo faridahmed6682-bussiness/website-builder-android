@@ -13,6 +13,10 @@ package com.farid.websitebuilder.agents
  *    never see API keys/secrets, and never run a shell.
  *  - Only [AgentRole.CODER] writes, and only inside its assigned disjoint
  *    file set, into staging — never directly into the workspace.
+ *  - Read scope is per role and enforced at dispatch
+ *    ([SliceContext.isPathReadable]): coder/reviewer read only their
+ *    assigned files; research may read any project path (explicit wide
+ *    read for investigation); planner reads nothing.
  *  - Subagent output is untrusted input to the coordinator, which verifies
  *    anything that matters (file exists, build passes) before acting on it.
  */
@@ -27,9 +31,6 @@ object AgentTools {
 
     /** Writes to the slice's staging area only; the engine checks the path. */
     const val WRITE_FILE = "write_file"
-
-    /** Read-only verification (lint/typecheck/preview probe) when available. */
-    const val RUN_CHECK = "run_check"
 
     /**
      * Tools no subagent may ever receive, whatever a prompt or a web page it
@@ -126,11 +127,13 @@ enum class AgentRole(
         timeoutMs = 90_000L,
         maxOutputTokens = 8_000,
         writesAllowed = false,
+        // No run_check: no such tool is implemented/advertised by the
+        // dispatcher, so allowlisting it only promised a verification
+        // reviewers could never run. Re-add together with the tool.
         toolAllowlist = setOf(
             AgentTools.READ_FILE,
             AgentTools.LIST_FILES,
             AgentTools.GREP,
-            AgentTools.RUN_CHECK,
         ),
     ),
 
@@ -196,7 +199,8 @@ fun systemPromptFor(
         """.trimIndent()
 
         AgentRole.CODER -> """
-            You write ONLY the files listed under YOUR FILES, complete and
+            You may read ONLY the files listed under YOUR FILES; reads of
+            any other path are refused. You write ONLY those files, complete and
             runnable, matching the shared contracts in ARCHITECTURE exactly
             (export names, props, routes, file paths). Do not write, rename or
             delete any other file; if you need a change outside your set, say
@@ -206,8 +210,9 @@ fun systemPromptFor(
         """.trimIndent()
 
         AgentRole.REVIEWER -> """
-            You audit; you write NO files and fix nothing yourself.
-            Check the listed files (or the merged result) against the goal and
+            You audit; you write NO files and fix nothing yourself. You may
+            read ONLY the files listed under YOUR FILES; other paths are
+            refused. Check the listed files against the goal and
             the acceptance criteria. Report findings ordered by severity
             (critical / major / minor), each with file, line if known, what is
             wrong, and the concrete fix. If you find nothing, say what you
@@ -221,8 +226,9 @@ fun systemPromptFor(
             Never invent files the goal does not need.
         """.trimIndent()
     }
-    val acceptance = slice.acceptance?.takeIf { it.isNotBlank() }
-        ?.let { "\nACCEPTANCE: $it" } ?: ""
+    val acceptance = slice.acceptance?.trim()
+        ?.takeIf { it.isNotBlank() }
+        ?.let { "\nACCEPTANCE: " + it.take(MAX_ACCEPTANCE_CHARS) } ?: ""
     return """
         You are a background subagent (role: ${role.id}) inside a website-builder
         app. Exactly one coordinator agent talks to the user; you never do.
@@ -237,7 +243,7 @@ fun systemPromptFor(
         ARCHITECTURE (shared contracts — follow exactly):
         ${architecture.ifBlank { "(none provided)" }}
 
-        YOUR SLICE: ${slice.title}
+        YOUR SLICE: ${slice.title.take(MAX_SLICE_TITLE_CHARS)}
         ${slice.prompt}$acceptance
 
         YOUR FILES:

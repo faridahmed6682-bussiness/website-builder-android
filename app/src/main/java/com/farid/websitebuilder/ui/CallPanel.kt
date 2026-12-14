@@ -12,6 +12,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -23,9 +24,13 @@ import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.farid.websitebuilder.R
 import com.farid.websitebuilder.bg.LiveCallPhase
 import com.farid.websitebuilder.bg.LiveCallService
@@ -91,8 +96,25 @@ class CallPanel private constructor(
     private var speakerAutoForStartedAt = 0L
     /** We changed the audio route, so we restore it when the call ends. */
     private var speakerTouched = false
+    /**
+     * Route snapshot from before we first touched it (pass-2 M11):
+     * communication-device id on API 31+ (-1 = none/default), and the
+     * legacy speakerphone flag below that. Restored exactly at call end
+     * instead of clearing to earpiece/default.
+     */
+    private var routeSnapshotTaken = false
+    private var priorDeviceId = -1
+    private var priorSpeakerphoneOn = false
     private var pulseAnimator: ValueAnimator? = null
     private var pulseBucket: String? = null
+    /** Cached strip dot + control backgrounds (pass-2 L7). */
+    private var stripDot: View? = null
+    private var stripDotLookedUp = false
+    private val ovalCache = mutableMapOf<Int, GradientDrawable>()
+    /** elapsedRealtime at call start, derived once (pass-2 L7): the
+     *  timer then ignores wall-clock jumps. */
+    private var elapsedBaseStartedAt = 0L
+    private var elapsedBaseMs = 0L
 
     private val timerHandler = Handler(Looper.getMainLooper())
     private val timerTick = object : Runnable {
@@ -114,6 +136,10 @@ class CallPanel private constructor(
                 ?.takeIf { it.isNotBlank() } ?: return
             transcriptText.text = line
             transcriptText.visibility = View.VISIBLE
+            // Survive activity recreate mid-call (pass-2 M12): the
+            // broadcast alone would lose the line on rotation.
+            persistedTranscript = line
+            persistedStartedAt = lastState.startedAtWallMs
         }
     }
 
@@ -122,6 +148,7 @@ class CallPanel private constructor(
     /** কল স্ক্রিন খোলা (কল না চললেও খোলা যায় — অবস্থা সত্যিটাই বলবে)। */
     fun show() {
         minimizedForStartedAt = 0L
+        persistedMinimizedFor = 0L
         overlay.visibility = View.VISIBLE
         backCallback.isEnabled = true
         refreshAvatar()
@@ -138,7 +165,11 @@ class CallPanel private constructor(
 
     /** ছোট করা: কল চলতে থাকে, 📞 আইকন + নোটিফিকেশন থাকে। */
     fun minimize() {
-        if (lastState.inCall) minimizedForStartedAt = lastState.startedAtWallMs
+        if (lastState.inCall) {
+            minimizedForStartedAt = lastState.startedAtWallMs
+            persistedMinimizedFor = minimizedForStartedAt
+            persistedStartedAt = lastState.startedAtWallMs
+        }
         hideOverlay()
     }
 
@@ -169,18 +200,58 @@ class CallPanel private constructor(
             IntentFilter(MainActivity.ACTION_CALL_STATE),
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
+        // Restore per-call panel state across activity recreate
+        // (pass-2 M12): minimized choice, speaker auto-choice, route
+        // snapshot and transcript are keyed by the call's start time.
+        val current = LiveCallService.state.value
+        if (current.inCall && persistedStartedAt == current.startedAtWallMs) {
+            minimizedForStartedAt = persistedMinimizedFor
+            speakerAutoForStartedAt = persistedSpeakerAutoFor
+            speakerTouched = persistedSpeakerTouched
+            routeSnapshotTaken = persistedRouteSnapshotTaken
+            priorDeviceId = persistedPriorDeviceId
+            priorSpeakerphoneOn = persistedPriorSpeakerphoneOn
+            persistedTranscript?.let { line ->
+                transcriptText.text = line
+                transcriptText.visibility = View.VISIBLE
+            }
+        }
         activity.lifecycle.addObserver(object : DefaultLifecycleObserver {
+            override fun onStart(owner: LifecycleOwner) {
+                // Resume timer/pulse paused in onStop (pass-2 M13).
+                if (isShowing) render(lastState)
+            }
+
+            override fun onStop(owner: LifecycleOwner) {
+                // Backgrounded (the normal background-call case): no
+                // 500ms timer or infinite pulse burning CPU (M13).
+                timerHandler.removeCallbacks(timerTick)
+                stopPulse()
+                pulseBucket = null
+            }
+
             override fun onDestroy(owner: LifecycleOwner) {
                 timerHandler.removeCallbacks(timerTick)
                 stopPulse()
                 runCatching { activity.unregisterReceiver(transcriptReceiver) }
-                if (speakerTouched) setSpeaker(false)
+                // Only restore the route when no call is running: if the
+                // activity dies mid-call the service call continues in
+                // background and its audio must not drop to earpiece
+                // (pass-2 M12). The recreated panel restores at end.
+                if (speakerTouched && !LiveCallService.state.value.inCall) {
+                    restoreRoute()
+                    speakerTouched = false
+                }
             }
         })
         activity.lifecycleScope.launch {
-            LiveCallService.state.collect { state -> onState(state) }
+            // STARTED-only collection (pass-2 M13): a backgrounded panel
+            // does not collect/render; state replays on return.
+            activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                LiveCallService.state.collect { state -> onState(state) }
+            }
         }
-        render(LiveCallService.state.value)
+        onState(current)
     }
 
     /**
@@ -234,6 +305,17 @@ class CallPanel private constructor(
             // নিচের চ্যাটে ট্যাপ যেন না পড়ে।
             isClickable = true
             isFocusable = true
+        }
+        // IME insets (pass-2 L7): an open keyboard must not squeeze
+        // the call controls off the bottom.
+        val baseBottomPadding = dp(28)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val imeBottom = insets
+                .getInsets(WindowInsetsCompat.Type.ime()).bottom
+            view.setPadding(
+                dp(24), dp(16), dp(24), baseBottomPadding + imeBottom,
+            )
+            insets
         }
 
         // উপরের সারি: ছোট করুন | লাইভ কল | (ভারসাম্যের ফাঁকা জায়গা)
@@ -359,14 +441,20 @@ class CallPanel private constructor(
         }
         muteButton = mute.first; muteLabel = mute.second
         val speaker = controlColumn("🔊", activity.getString(R.string.call_speaker)) {
-            setSpeaker(!isSpeakerOn())
-            speakerTouched = true
+            // Only mark touched when the route really changed (M11):
+            // otherwise call-end would "restore" a route we never set.
+            if (setSpeaker(!isSpeakerOn())) {
+                speakerTouched = true
+                persistRouteState()
+            }
             render(lastState)
         }
         speakerButton = speaker.first; speakerLabel = speaker.second
         val end = controlColumn("📞", activity.getString(R.string.call_end)) {
+            // Hide on inCall=false from the service, not optimistically
+            // (pass-2 L7): if end fails, the overlay must not vanish
+            // and then reappear as if the tap was undone.
             LiveCallService.end(activity)
-            hideOverlay()
         }
         endButton = end.first
         end.first.apply {
@@ -422,20 +510,40 @@ class CallPanel private constructor(
         val wasInCall = lastState.inCall
         lastState = state
         if (state.inCall && !wasInCall) {
-            // নতুন কল: স্পিকার নিজে চালু (একবারই, তারপর ব্যবহারকারীর হাতে)
+            // নতুন কল: স্পিকার নিজে চালু (একবারই, তারপর ব্যবহারকারীর হাতে)।
+            // Headset already routing the call: leave it alone (M11).
             if (speakerAutoForStartedAt != state.startedAtWallMs) {
                 speakerAutoForStartedAt = state.startedAtWallMs
-                if (setSpeaker(true)) speakerTouched = true
+                persistedSpeakerAutoFor = speakerAutoForStartedAt
+                persistedStartedAt = state.startedAtWallMs
+                if (!isHeadsetRoute() && setSpeaker(true)) {
+                    speakerTouched = true
+                    persistRouteState()
+                }
             }
-            transcriptText.text = ""
-            transcriptText.visibility = View.GONE
+            // Clear only for a genuinely new call, not a recreated
+            // panel rejoining the same call (pass-2 M12).
+            if (persistedStartedAt != state.startedAtWallMs ||
+                persistedTranscript == null
+            ) {
+                transcriptText.text = ""
+                transcriptText.visibility = View.GONE
+                persistedTranscript = null
+                persistedStartedAt = state.startedAtWallMs
+            }
         }
         if (!state.inCall && wasInCall) {
             minimizedForStartedAt = 0L
+            persistedMinimizedFor = 0L
+            persistedTranscript = null
+            persistedStartedAt = 0L
+            persistedSpeakerAutoFor = 0L
             if (speakerTouched) {
-                setSpeaker(false)
+                restoreRoute()
                 speakerTouched = false
             }
+            routeSnapshotTaken = false
+            persistRouteState()
             hideOverlay()
         }
         if (state.inCall &&
@@ -544,7 +652,11 @@ class CallPanel private constructor(
 
     /** মিনি-বারের অবস্থা-বিন্দু পর্যায় অনুযায়ী রঙিন করা। */
     private fun tintStripDot(state: LiveCallUiState) {
-        val dot = activity.findViewById<View>(R.id.viewCallDot) ?: return
+        if (!stripDotLookedUp) {
+            stripDotLookedUp = true
+            stripDot = activity.findViewById(R.id.viewCallDot)
+        }
+        val dot = stripDot ?: return
         val tint = when {
             !state.inCall -> R.color.text_hint
             state.muted -> R.color.warning
@@ -620,23 +732,103 @@ class CallPanel private constructor(
         }
     }
 
-    /** True হলে রুট সত্যিই বদলেছে। */
-    private fun setSpeaker(on: Boolean): Boolean {
+    /** A Bluetooth/wired/USB headset is the current communication route. */
+    private fun isHeadsetRoute(): Boolean {
+        val manager = audioManager ?: return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        return when (manager.communicationDevice?.type) {
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            AudioDeviceInfo.TYPE_USB_HEADSET,
+            AudioDeviceInfo.TYPE_HEARING_AID -> true
+            else -> false
+        }
+    }
+
+    /** Snapshot the pre-call route once, before first touching it (M11). */
+    private fun snapshotRoute() {
+        if (routeSnapshotTaken) return
+        val manager = audioManager ?: return
+        routeSnapshotTaken = true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            priorDeviceId = manager.communicationDevice?.id ?: -1
+        } else {
+            @Suppress("DEPRECATION")
+            priorSpeakerphoneOn = manager.isSpeakerphoneOn
+        }
+        persistRouteState()
+    }
+
+    private fun persistRouteState() {
+        persistedSpeakerTouched = speakerTouched
+        persistedRouteSnapshotTaken = routeSnapshotTaken
+        persistedPriorDeviceId = priorDeviceId
+        persistedPriorSpeakerphoneOn = priorSpeakerphoneOn
+    }
+
+    /** Restore exactly the snapshotted route (pass-2 M11). */
+    private fun restoreRoute(): Boolean {
         val manager = audioManager ?: return false
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                if (on) {
-                    val speaker = manager.availableCommunicationDevices
-                        .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                        ?: return false
-                    manager.setCommunicationDevice(speaker)
+                val prior = manager.availableCommunicationDevices
+                    .firstOrNull { it.id == priorDeviceId }
+                if (prior != null) {
+                    manager.setCommunicationDevice(prior)
                 } else {
                     manager.clearCommunicationDevice()
                     true
                 }
             } else {
                 @Suppress("DEPRECATION")
-                manager.isSpeakerphoneOn = on
+                manager.isSpeakerphoneOn = priorSpeakerphoneOn
+                true
+            }
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    /** True হলে রুট সত্যিই বদলেছে। Off = back to the prior route. */
+    private fun setSpeaker(on: Boolean): Boolean {
+        val manager = audioManager ?: return false
+        snapshotRoute()
+        if (!on) {
+            // Prior route WAS the speaker: "off" must still turn it
+            // off (clear to default), not restore the speaker.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val prior = manager.availableCommunicationDevices
+                    .firstOrNull { it.id == priorDeviceId }
+                if (prior?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                    return try {
+                        manager.clearCommunicationDevice()
+                        true
+                    } catch (_: SecurityException) {
+                        false
+                    }
+                }
+            } else if (priorSpeakerphoneOn) {
+                return try {
+                    @Suppress("DEPRECATION")
+                    manager.isSpeakerphoneOn = false
+                    true
+                } catch (_: SecurityException) {
+                    false
+                }
+            }
+            return restoreRoute()
+        }
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val speaker = manager.availableCommunicationDevices
+                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    ?: return false
+                manager.setCommunicationDevice(speaker)
+            } else {
+                @Suppress("DEPRECATION")
+                manager.isSpeakerphoneOn = true
                 true
             }
         } catch (_: SecurityException) {
@@ -648,7 +840,16 @@ class CallPanel private constructor(
 
     private fun formatElapsed(startedAtWallMs: Long): String {
         if (startedAtWallMs <= 0L) return "00:00"
-        val sec = ((System.currentTimeMillis() - startedAtWallMs) / 1000)
+        // Derive the monotonic start once from the wall start, then
+        // tick on elapsedRealtime (pass-2 L7): wall-clock changes
+        // mid-call no longer jump the timer.
+        if (elapsedBaseStartedAt != startedAtWallMs) {
+            elapsedBaseStartedAt = startedAtWallMs
+            elapsedBaseMs = SystemClock.elapsedRealtime() -
+                (System.currentTimeMillis() - startedAtWallMs)
+                    .coerceAtLeast(0L)
+        }
+        val sec = ((SystemClock.elapsedRealtime() - elapsedBaseMs) / 1000)
             .coerceAtLeast(0L)
         return if (sec >= 3600) {
             String.format(
@@ -672,10 +873,13 @@ class CallPanel private constructor(
 
     private fun color(resId: Int): Int = ContextCompat.getColor(activity, resId)
 
+    /** Cached: render() runs per state emission (pass-2 L7). */
     private fun oval(fill: Int): GradientDrawable =
-        GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(fill)
+        ovalCache.getOrPut(fill) {
+            GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(fill)
+            }
         }
 
     private fun rounded(fill: Int, radiusDp: Int): GradientDrawable =
@@ -693,6 +897,18 @@ class CallPanel private constructor(
         }
 
     companion object {
+        // Per-call panel state that must survive activity recreate
+        // mid-call (pass-2 M12), keyed by the call's startedAtWallMs.
+        // Process-level only: a process death ends the call anyway.
+        private var persistedStartedAt = 0L
+        private var persistedMinimizedFor = 0L
+        private var persistedSpeakerAutoFor = 0L
+        private var persistedTranscript: String? = null
+        private var persistedSpeakerTouched = false
+        private var persistedRouteSnapshotTaken = false
+        private var persistedPriorDeviceId = -1
+        private var persistedPriorSpeakerphoneOn = false
+
         /**
          * হেডার কল বোতাম + কল স্ক্রিন বসানো। MainActivity.onCreate-এ
          * setupLiveCallPanel()-এর পরে একবার ডাকলেই হবে; [onStartCall]

@@ -12,7 +12,8 @@ import com.google.firebase.messaging.RemoteMessage
  *   on-device store + Firestore `users/{uid}/devices` upload when signed
  *   in). The token is never logged.
  * - [onMessageReceived]: turns a push into a local notification on the
- *   existing `agent_done` channel (see [Notifications]), with deep-link
+ *   `agent_done` channel (`agent_needs_input`, HIGH, for needs-input —
+ *   BG-07; see [Notifications]), with deep-link
  *   extras the launcher activity already understands (`bg_chat_id`,
  *   `bg_job_id`) plus every data key forwarded as a `push_<key>` extra.
  *
@@ -25,6 +26,12 @@ import com.google.firebase.messaging.RemoteMessage
  *   type                 — e.g. agent_done / agent_failed / needs_input;
  *                          needs_input raises priority
  *   needs_input          — "true" also raises priority
+ *
+ * Sender requirements (BG-14, server side): send DATA payloads (a
+ * background notification-payload push is displayed by FCM itself and
+ * its tap intent carries raw data keys, not `bg_chat_id`, so deep
+ * linking is lost), and send needs_input pushes at high FCM priority
+ * so they break Doze.
  *
  * Notification-payload messages received while the app is backgrounded are
  * displayed by the system/FCM itself (on the manifest's
@@ -70,11 +77,12 @@ class PushService : FirebaseMessagingService() {
         val idSeed = jobId ?: message.messageId ?: "$title|$body"
 
         Notifications.ensureChannels(this)
-        val notification = NotificationCompat.Builder(this, Notifications.CHANNEL_AGENT_DONE)
-            .setSmallIcon(
-                if (needsInput) android.R.drawable.ic_dialog_alert
-                else android.R.drawable.stat_sys_download_done
-            )
+        // BG-07: needs-input goes to the HIGH channel; builder priority
+        // alone is capped by channel importance on API 26+.
+        val channel = if (needsInput) Notifications.CHANNEL_AGENT_NEEDS_INPUT
+        else Notifications.CHANNEL_AGENT_DONE
+        val notification = NotificationCompat.Builder(this, channel)
+            .setSmallIcon(R.drawable.ic_stat_notification)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
@@ -84,8 +92,8 @@ class PushService : FirebaseMessagingService() {
             // Notifications.agentDoneNotification, audit A5).
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(
-                NotificationCompat.Builder(this, Notifications.CHANNEL_AGENT_DONE)
-                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                NotificationCompat.Builder(this, channel)
+                    .setSmallIcon(R.drawable.ic_stat_notification)
                     // Generic title only: the payload title may quote the
                     // user's request and must stay off the lock screen.
                     .setContentTitle(getString(R.string.notif_agent_done_title))
@@ -106,7 +114,7 @@ class PushService : FirebaseMessagingService() {
                     // ignores extras, so a fixed code would make every
                     // push open whichever chat was pushed last); distinct
                     // range from Notifications.doneId / resume codes.
-                    requestCode = 6000 + (idSeed.hashCode() and 0x3FF),
+                    requestCode = Notifications.pushRequestCode(idSeed),
                     chatId = chatId,
                     jobId = jobId,
                     extras = extras,
@@ -115,5 +123,35 @@ class PushService : FirebaseMessagingService() {
             .build()
 
         Notifications.notifySafe(this, Notifications.doneId(idSeed), notification)
+    }
+
+    /**
+     * BG-14: FCM discarded queued messages (offline too long / >100
+     * pending / TTL expiry). The lost agent_done alert cannot be
+     * recovered, so post a generic prompt and re-check the local
+     * checkpoint for anything resumable instead of staying silent.
+     */
+    override fun onDeletedMessages() {
+        super.onDeletedMessages()
+        Notifications.ensureChannels(this)
+        val notification = NotificationCompat.Builder(
+            this, Notifications.CHANNEL_AGENT_DONE
+        )
+            .setSmallIcon(R.drawable.ic_stat_notification)
+            .setContentTitle(getString(R.string.notif_agent_done_title))
+            .setContentText(getString(R.string.notif_tap_to_open))
+            .setAutoCancel(true)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setContentIntent(
+                Notifications.openAppPendingIntent(
+                    this, Notifications.pushRequestCode("push-deleted")
+                )
+            )
+            .build()
+        Notifications.notifySafe(
+            this, Notifications.doneId("push-deleted"), notification
+        )
+        BootReceiver.enqueueResumeCheck(this)
     }
 }

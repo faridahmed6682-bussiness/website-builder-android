@@ -20,13 +20,14 @@ import java.time.ZoneId
  *   not at device-local midnight). 429 per-minute/token, and unknown
  *   429 → parked `max(65s, Retry-After)`.
  * - Anything else (5xx / network / timeout) → 60s cooldown.
- * - Success clears cooldown/park, never a 401/manual disable.
+ * - Success clears RPM/ERROR parks only, never an RPD park or a
+ *   401/leaked-key disable. 400/404 never park (not the key's fault).
  * - Pre-send daily budgets (Pacific day): Gemini 500/day per
  *   group/project (unlabeled key = its own project), Groq 1000/day
  *   and OpenRouter 50/day shared across all keys of the provider —
  *   rotation does not multiply those. Custom: no assumed budget.
  *
- * State is persisted per key id (a SHA-256 fingerprint, never the key
+ * State is persisted per key id (random UUID for new keys, never the key
  * value) in its own encrypted prefs file, so a key parked until
  * midnight Pacific stays parked across process death.
  */
@@ -92,16 +93,109 @@ internal object KeyPoolRules {
 
     /**
      * Classifies a 429 as daily-quota (RPD) vs per-minute (RPM).
-     * [retryAfterSec] over an hour, or daily/quota wording in the
-     * provider's error text, counts as daily. Unknown 429 = RPM.
-     * The error text is inspected in memory only, never stored/logged.
+     * [retryAfterSec] over an hour counts as daily. Error text is
+     * matched on provider quota-metric names first
+     * (GenerateRequestsPerDay… / …PerMinute… / per_day / per_minute /
+     * free-models-per-day): a bare "quota exceeded" with no metric is
+     * UNKNOWN and parks as RPM (audit L1) — parking a per-minute key
+     * until Pacific midnight loses it for the day, while an RPM park
+     * on a daily key simply re-parks on the next 429. The error text
+     * is inspected in memory only, never stored/logged.
      */
     fun isDailyLimit(retryAfterSec: Long?, errorText: String?): Boolean {
         if (retryAfterSec != null && retryAfterSec > 3600) return true
         val text = errorText?.lowercase() ?: return false
-        return "per day" in text || "daily" in text || "rpd" in text ||
-            "quota" in text && "minute" !in text
+        val daily = "perday" in text || "per_day" in text ||
+            "per-day" in text || "per day" in text ||
+            "daily" in text || "rpd" in text
+        if (daily) return true
+        // Per-minute metric / wording, or no metric at all: RPM.
+        return false
     }
+
+    /** 403 bodies that mean the key itself is dead, not just denied. */
+    private val LEAKED_KEY_MARKERS = listOf(
+        "reported as leaked",
+        "api key was leaked",
+        "key was leaked",
+        "leaked api key",
+        "api key is blocked",
+        "api key was blocked",
+        "key has been blocked",
+        "key is disabled",
+        "key has been disabled",
+        "api key is disabled",
+    )
+
+    fun isLeakedOrBlockedKey(errorText: String?): Boolean {
+        val text = errorText?.lowercase() ?: return false
+        return LEAKED_KEY_MARKERS.any { it in text }
+    }
+
+    /** Pure failure-matrix decision (audit M8/L2/L12). */
+    data class FailureDecision(
+        /** True: disable the key permanently (401 / leaked 403). */
+        val disable: Boolean,
+        val limitKind: KeyLimitKind,
+        val cooldownUntilMs: Long,
+    )
+
+    fun failureDecision(
+        httpCode: Int,
+        retryAfterSec: Long?,
+        errorText: String?,
+        nowMs: Long,
+    ): FailureDecision = when {
+        httpCode == 401 -> FailureDecision(
+            disable = true,
+            limitKind = KeyLimitKind.DISABLED,
+            cooldownUntilMs = 0L,
+        )
+        httpCode == 403 && isLeakedOrBlockedKey(errorText) -> FailureDecision(
+            disable = true,
+            limitKind = KeyLimitKind.DISABLED,
+            cooldownUntilMs = 0L,
+        )
+        httpCode == 429 && isDailyLimit(retryAfterSec, errorText) ->
+            FailureDecision(
+                disable = false,
+                limitKind = KeyLimitKind.RPD,
+                cooldownUntilMs = nextPacificMidnightMs(nowMs),
+            )
+        httpCode == 429 -> FailureDecision(
+            disable = false,
+            limitKind = KeyLimitKind.RPM,
+            cooldownUntilMs = nowMs + maxOf(
+                RPM_PARK_MIN_MS,
+                (retryAfterSec ?: 0L) * 1000L,
+            ),
+        )
+        httpCode == 403 -> FailureDecision(
+            disable = false,
+            limitKind = KeyLimitKind.ERROR,
+            cooldownUntilMs = nowMs + FORBIDDEN_PARK_MS,
+        )
+        // 400/404 are request/model faults, not the key's (callers map
+        // Gemini API_KEY_INVALID 400 to 401 before recording): no park.
+        httpCode == 400 || httpCode == 404 -> FailureDecision(
+            disable = false,
+            limitKind = KeyLimitKind.NONE,
+            cooldownUntilMs = 0L,
+        )
+        else -> FailureDecision(
+            disable = false,
+            limitKind = KeyLimitKind.ERROR,
+            cooldownUntilMs = nowMs + ERROR_COOLDOWN_MS,
+        )
+    }
+
+    /**
+     * A success clears only RPM/ERROR parks (audit M8): never an RPD
+     * park (one in-flight call succeeding after the daily park must
+     * not revive a daily-exhausted key) and never a disable.
+     */
+    fun successClearsPark(kind: KeyLimitKind): Boolean =
+        kind == KeyLimitKind.RPM || kind == KeyLimitKind.ERROR
 
     data class Candidate(
         val id: String,
@@ -118,7 +212,9 @@ internal object KeyPoolRules {
      * Blank group = the key is its own group.
      */
     fun orderCandidates(candidates: List<Candidate>): List<String> {
-        val byGroup = candidates.groupBy { it.group.ifBlank { it.id } }
+        val byGroup = candidates.groupBy {
+            it.group.trim().lowercase().ifBlank { it.id }
+        }
             .values
             .map { group ->
                 group.sortedWith(compareBy({ it.usesToday }, { it.lastUsedAtMs }, { it.id }))
@@ -156,6 +252,13 @@ class KeyPool(
     // always pool -> store (recordFailure/reEnable call into the
     // store while holding this lock); nothing takes them in reverse.
     private val lock: Any get() = sharedLock
+
+    init {
+        // Drop state rows for deleted keys (audit L10) so a re-added
+        // key cannot resurrect an old park / usesToday. New keys get
+        // random UUID ids, so their state starts fresh regardless.
+        runCatching { prune() }
+    }
 
     /**
      * Picks the next usable key for [provider] and counts the use
@@ -233,7 +336,7 @@ class KeyPool(
             id = chosen.id,
             provider = chosen.provider,
             group = chosen.group,
-            hint = chosen.value.take(4),
+            hint = KeyCodec.hintFor(chosen.provider, chosen.value),
             value = chosen.value,
         )
     }
@@ -291,20 +394,44 @@ class KeyPool(
         }
 
     /**
-     * Records a successful call: clears any cooldown/park. Does NOT
-     * clear a 401/manual disable (that needs [reEnable] or a
-     * successful explicit key test via [recordTestSuccess]).
+     * Records a successful call: clears an RPM/ERROR park only.
+     * Never clears an RPD park or a 401/manual disable (audit M8);
+     * those need the Pacific-midnight expiry, [reEnable], or a
+     * successful explicit key test via [recordTestSuccess].
      */
     fun recordSuccess(id: String) {
         synchronized(lock) {
             val bucket = KeyPoolRules.pacificDayBucket(nowMs())
             val state = stateLocked(id, bucket)
-            if (state.cooldownUntilMs != 0L || state.limitKind != KeyLimitKind.NONE) {
+            if (KeyPoolRules.successClearsPark(state.limitKind) &&
+                state.cooldownUntilMs != 0L
+            ) {
                 saveLocked(
                     id,
                     state.copy(cooldownUntilMs = 0L, limitKind = KeyLimitKind.NONE),
                 )
             }
+        }
+    }
+
+    /**
+     * Counts a test/health probe against today's budget (audit L2):
+     * probes reach the provider and burn quota, so pre-send budgets
+     * must include them. Does not lease or park the key.
+     */
+    fun recordProbe(id: String) {
+        synchronized(lock) {
+            val now = nowMs()
+            val bucket = KeyPoolRules.pacificDayBucket(now)
+            val state = stateLocked(id, bucket)
+            saveLocked(
+                id,
+                state.copy(
+                    usesToday = state.usesToday + 1,
+                    dayBucket = bucket,
+                    lastUsedAtMs = now,
+                ),
+            )
         }
     }
 
@@ -324,57 +451,32 @@ class KeyPool(
             val now = nowMs()
             val bucket = KeyPoolRules.pacificDayBucket(now)
             val state = stateLocked(id, bucket)
-            when {
-                httpCode == 401 -> {
-                    // Invalid key: disabled permanently until re-enabled.
-                    store.setDisabled(id, true)
-                    saveLocked(
-                        id,
-                        state.copy(
-                            cooldownUntilMs = 0L,
-                            limitKind = KeyLimitKind.DISABLED,
-                        ),
-                    )
-                }
-                httpCode == 429 -> {
-                    if (KeyPoolRules.isDailyLimit(retryAfterSec, errorText)) {
-                        saveLocked(
-                            id,
-                            state.copy(
-                                cooldownUntilMs =
-                                    KeyPoolRules.nextPacificMidnightMs(now),
-                                limitKind = KeyLimitKind.RPD,
-                            ),
-                        )
-                    } else {
-                        val parkMs = maxOf(
-                            KeyPoolRules.RPM_PARK_MIN_MS,
-                            (retryAfterSec ?: 0L) * 1000L,
-                        )
-                        saveLocked(
-                            id,
-                            state.copy(
-                                cooldownUntilMs = now + parkMs,
-                                limitKind = KeyLimitKind.RPM,
-                            ),
-                        )
-                    }
-                }
-                httpCode == 403 -> saveLocked(
-                    id,
-                    state.copy(
-                        cooldownUntilMs = now + KeyPoolRules.FORBIDDEN_PARK_MS,
-                        limitKind = KeyLimitKind.ERROR,
-                    ),
-                )
-                else -> saveLocked(
-                    id,
-                    state.copy(
-                        cooldownUntilMs = now + KeyPoolRules.ERROR_COOLDOWN_MS,
-                        limitKind = KeyLimitKind.ERROR,
-                    ),
-                )
+            val decision = KeyPoolRules.failureDecision(
+                httpCode, retryAfterSec, errorText, now,
+            )
+            if (decision.limitKind == KeyLimitKind.NONE) {
+                // 400/404: not the key's fault, leave state untouched.
+                return
             }
+            // A weaker later failure must not shorten an RPD park.
+            if (state.limitKind == KeyLimitKind.RPD &&
+                state.cooldownUntilMs > now &&
+                decision.limitKind != KeyLimitKind.RPD &&
+                !decision.disable
+            ) {
+                return
+            }
+            if (decision.disable) {
+                // Invalid / leaked key: disabled until re-enabled.
+                store.setDisabled(id, true)
+            }
+            saveLocked(
+                id,
+                state.copy(
+                    cooldownUntilMs = decision.cooldownUntilMs,
+                    limitKind = decision.limitKind,
+                ),
+            )
         }
     }
 
@@ -399,7 +501,7 @@ class KeyPool(
 
     /** Drops persisted state for a key that was deleted from the store. */
     fun forget(id: String) {
-        synchronized(lock) { prefs.edit().remove(prefKey(id)).apply() }
+        synchronized(lock) { prefs.edit().remove(prefKey(id)).commit() }
     }
 
     /** Removes state rows whose key no longer exists. */

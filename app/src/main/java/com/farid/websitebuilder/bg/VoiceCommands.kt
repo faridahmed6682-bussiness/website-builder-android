@@ -1,5 +1,8 @@
 package com.farid.websitebuilder.bg
 
+import java.text.BreakIterator
+import java.util.Locale
+
 /**
  * S13 — Voice command classification + spoken-text shaping (pure Kotlin).
  *
@@ -9,10 +12,13 @@ package com.farid.websitebuilder.bg
  * recognition, TTS engine and the call notification. The bridge only ever
  * sees final transcript strings and hands back text to speak / show.
  *
- * Language rule: Bengali script (U+0980–U+09FF) anywhere meaningful in the
- * utterance means the reply is spoken in Bengali, otherwise English. Mixed
- * Bengali + English tool words ("website বানাও") therefore stay Bengali,
- * which matches how the owner actually speaks.
+ * Language rule (pass-2 H7): the language is detected from the text that
+ * will actually be SPOKEN, by letter majority — Bengali script letters vs
+ * Latin letters. A Bengali reply to a romanized-Bengali request
+ * ("website banao") is therefore spoken by the Bengali voice, and an
+ * English reply that merely mentions one Bengali word stays English.
+ * Mixed speech with a meaningful Bengali share ("website বানাও") stays
+ * Bengali, which matches how the owner actually speaks.
  */
 
 enum class VoiceLanguage { BENGALI, ENGLISH }
@@ -44,26 +50,32 @@ object VoiceCommands {
     // punctuation stripped, whitespace collapsed. Bengali variants include
     // the forms speech recognizers commonly produce (থামো/থাম/থামুন/থামাও,
     // বন্ধ করো, বাতিল, ক্যানসেল) plus romanized Bengali, because on-device
-    // recognizers sometimes return "thamo" for থামো.
+    // recognizers sometimes return "thamo" for থামো. Colloquial forms the
+    // owner actually says (বন্ধ কর, কলটা শেষ করো, আবার বল, কতদূর হলো,
+    // শুনতে পেলাম না) are included too (pass-2 M7): "বন্ধ কর" during a
+    // build must stop it, not queue a new agent turn.
     private val STOP_PHRASES = setOf(
         "থামো", "থাম", "থামুন", "থামাও", "থামো তো", "একটু থামো",
-        "বন্ধ করো", "বন্ধ করুন", "বন্ধ", "কাজ বন্ধ করো",
-        "বাতিল করো", "বাতিল করুন", "বাতিল", "ক্যানসেল", "ক্যান্সেল",
+        "থামিয়ে দাও", "কাজ থামাও", "কাজটা থামাও",
+        "বন্ধ করো", "বন্ধ করুন", "বন্ধ কর", "বন্ধ করে দাও", "বন্ধ",
+        "কাজ বন্ধ করো", "কাজ বন্ধ কর",
+        "বাতিল করো", "বাতিল করুন", "বাতিল কর", "বাতিল", "ক্যানসেল", "ক্যান্সেল",
         "চুপ করো", "চুপ", "আর বলো না", "থাক", "থাক আর লাগবে না",
         "stop", "stop it", "cancel", "cancel it", "wait", "hold on",
         "pause", "quiet", "be quiet", "enough", "thamo", "bondho koro",
-        "batil koro",
+        "bondho kor", "batil koro",
     )
 
     private val REPEAT_PHRASES = setOf(
-        "আবার বলো", "আবার বলুন", "আবার শোনাও", "কী বললে", "কি বললে",
-        "শুনতে পাইনি", "আবার", "repeat", "say it again", "say again",
-        "what did you say", "pardon",
+        "আবার বলো", "আবার বলুন", "আবার বল", "আবার শোনাও", "কী বললে", "কি বললে",
+        "শুনতে পাইনি", "শুনতে পেলাম না", "শুনতে পাই নাই", "আবার", "repeat",
+        "say it again", "say again", "what did you say", "pardon",
     )
 
     private val STATUS_PHRASES = setOf(
-        "কী হচ্ছে", "কি হচ্ছে", "কতদূর", "কাজ কতদূর", "কী করছো",
-        "কি করছো", "হয়েছে", "হয়েছে কি", "status", "what is happening",
+        "কী হচ্ছে", "কি হচ্ছে", "কতদূর", "কতদূর হলো", "কাজ কতদূর",
+        "কাজ কতদূর হলো", "কী করছো", "কি করছো", "হয়েছে", "হয়েছে কি",
+        "হয়েছে নাকি", "status", "what is happening",
         "what are you doing", "how far", "are you done", "is it done",
     )
 
@@ -73,9 +85,23 @@ object VoiceCommands {
     )
 
     private val END_CALL_PHRASES = setOf(
-        "কল শেষ করো", "কল শেষ", "কল কেটে দাও", "ফোন রাখো", "রাখছি",
+        "কল শেষ করো", "কল শেষ করুন", "কলটা শেষ করো", "কল শেষ",
+        "কল কেটে দাও", "কলটা কেটে দাও", "ফোন রাখো", "রাখছি",
         "বিদায়", "আল্লাহ হাফেজ", "end call", "hang up", "bye",
         "goodbye", "disconnect",
+    )
+
+    /**
+     * Single ambiguous words that are plausible ANSWERS to a pending
+     * agent question ("বন্ধ", "আবার", "হয়েছে", "বিদায়", "wait", "bye"…).
+     * When a question is pending these are answers, not commands
+     * (pass-2 M7); only explicit stop/end/repeat/status phrases act.
+     */
+    private val WEAK_PHRASES = setOf(
+        "বন্ধ", "থাক", "চুপ", "বাতিল", "আবার", "হয়েছে", "হয়েছে কি",
+        "হয়েছে নাকি", "কতদূর", "বিদায়", "রাখছি", "সাহায্য", "কল শেষ",
+        "wait", "enough", "pause", "quiet", "bye", "pardon", "help",
+        "status",
     )
 
     /**
@@ -90,31 +116,67 @@ object VoiceCommands {
         "okay", "hey", "now", "এখন", "তো",
     )
 
+    // Hoisted (pass-2 L5): normalize/classify run on every partial, so no
+    // Regex compilation per call.
+    private val PUNCT_REGEX =
+        Regex("[\\p{Punct}।,;:!?\"'()\\[\\]{}<>|/\\\\@#\$%^&*_+=~`]")
+    private val WHITESPACE_REGEX = Regex("\\s+")
+    private val CODE_FENCE_REGEX = Regex("```[\\s\\S]*?```")
+    private val INLINE_CODE_REGEX = Regex("`([^`]*)`")
+    private val LINK_REGEX = Regex("\\[([^\\]]*)]\\([^)]*\\)")
+    private val URL_REGEX = Regex("https?://\\S+")
+    private val HEADING_REGEX = Regex("(?m)^\\s{0,3}#{1,6}\\s*")
+    private val MARKDOWN_REGEX = Regex("[*_>#|`]")
+
     /** Lower-case, strip punctuation, collapse whitespace. Keeps Bengali. */
     fun normalize(transcript: String): String =
         transcript.lowercase()
-            .replace(Regex("[\\p{Punct}।,;:!?\"'()\\[\\]{}<>|/\\\\@#\$%^&*_+=~`]"), " ")
-            .replace(Regex("\\s+"), " ")
+            .replace(PUNCT_REGEX, " ")
+            .replace(WHITESPACE_REGEX, " ")
             .trim()
 
-    /** Bengali if any Bengali-script letter is present, else English. */
-    fun detectLanguage(transcript: String): VoiceLanguage =
-        if (transcript.any { it in '\u0980'..'\u09FF' }) VoiceLanguage.BENGALI
-        else VoiceLanguage.ENGLISH
+    /**
+     * Language of [text] itself, by letter share: Bengali when Bengali
+     * letters are at least a third of the Latin count (mixed speech),
+     * English when Latin clearly dominates. No letters at all (digits,
+     * punctuation) defaults to Bengali — the owner's language.
+     */
+    fun detectLanguage(text: String): VoiceLanguage {
+        var bengali = 0
+        var latin = 0
+        for (c in text) {
+            when {
+                c in '\u0980'..'\u09FF' -> if (c.isLetter()) bengali++
+                c in 'a'..'z' || c in 'A'..'Z' -> latin++
+            }
+        }
+        return when {
+            bengali == 0 && latin == 0 -> VoiceLanguage.BENGALI
+            bengali == 0 -> VoiceLanguage.ENGLISH
+            latin == 0 -> VoiceLanguage.BENGALI
+            bengali * 3 >= latin -> VoiceLanguage.BENGALI
+            else -> VoiceLanguage.ENGLISH
+        }
+    }
 
     /**
      * Classify a FINAL transcript. [isSpeaking]/[isRunning] do not change
      * the classification today — a stop word means stop in both cases —
-     * they are accepted so callers (and future rules, e.g. "wait" only
-     * pausing speech) do not need a signature change.
+     * they are accepted so callers do not need a signature change.
+     * [questionPending] (the agent asked something and awaits the answer)
+     * demotes ambiguous one-word phrases to answers (see [WEAK_PHRASES]).
      */
     fun classify(
         transcript: String,
         @Suppress("UNUSED_PARAMETER") isSpeaking: Boolean = false,
         @Suppress("UNUSED_PARAMETER") isRunning: Boolean = false,
+        questionPending: Boolean = false,
     ): VoiceIntent {
-        val core = stripFillers(normalize(transcript))
+        val core = collapseRepeats(stripFillers(normalize(transcript)))
         if (core.isEmpty()) return VoiceIntent.AGENT_TURN
+        if (questionPending && core in WEAK_PHRASES) {
+            return VoiceIntent.AGENT_TURN
+        }
         return when (core) {
             in STOP_PHRASES -> VoiceIntent.STOP
             in REPEAT_PHRASES -> VoiceIntent.REPEAT
@@ -133,13 +195,33 @@ object VoiceCommands {
      * kill speech on its first word unless that word is a stop word.
      */
     fun isBargeIn(partialTranscript: String): Boolean =
-        stripFillers(normalize(partialTranscript)) in STOP_PHRASES
+        collapseRepeats(stripFillers(normalize(partialTranscript))) in STOP_PHRASES
 
     private fun stripFillers(normalized: String): String {
         if (normalized.isEmpty()) return normalized
         val words = normalized.split(' ').toMutableList()
         while (words.size > 1 && words.first() in FILLERS) words.removeAt(0)
         while (words.size > 1 && words.last() in FILLERS) words.removeAt(words.lastIndex)
+        return words.joinToString(" ")
+    }
+
+    /**
+     * "থামো থামো" / "আবার বলো আবার বলো" are one command said twice
+     * (pass-2 M7): collapse consecutive duplicate words, then a whole
+     * repeated phrase, before the exact-phrase lookup.
+     */
+    private fun collapseRepeats(normalized: String): String {
+        if (normalized.isEmpty()) return normalized
+        var words = normalized.split(' ')
+            .fold(mutableListOf<String>()) { acc, word ->
+                if (acc.lastOrNull() != word) acc.add(word)
+                acc
+            }
+        while (words.size >= 2 && words.size % 2 == 0) {
+            val half = words.size / 2
+            if (words.subList(0, half) != words.subList(half, words.size)) break
+            words = words.subList(0, half).toMutableList()
+        }
         return words.joinToString(" ")
     }
 
@@ -150,39 +232,215 @@ object VoiceCommands {
     /**
      * Shorten an agent reply into something worth hearing. The full reply
      * still goes to the chat UI (the bridge mirrors it via its listener);
-     * only the spoken form is trimmed: code fences, markdown, URLs and
-     * file paths are dropped, then the first sentences up to [maxChars].
-     * If the agent already supplied a spoken summary, prefer that and pass
-     * it here only for the same cleanup.
+     * only the spoken form is trimmed: code fences and URLs are dropped,
+     * inline code and link labels keep their TEXT (pass-2 H6 — deleting
+     * "`MainActivity.kt` ঠিক করেছি" removed the subject), markdown is
+     * stripped, and a long reply is spoken as head + tail sentences with
+     * a spoken "বিস্তারিত চ্যাটে আছে" marker, so the result at the end is
+     * heard instead of only the preamble. If the agent already supplied a
+     * spoken summary, prefer that and pass it here only for the same
+     * cleanup.
      */
     fun spokenSummary(reply: String, language: VoiceLanguage, maxChars: Int = 320): String {
-        var text = reply
-            .replace(Regex("```[\\s\\S]*?```"), " ")
-            .replace(Regex("`[^`]*`"), " ")
-            .replace(Regex("https?://\\S+"), " ")
-            .replace(Regex("(?m)^\\s{0,3}#{1,6}\\s*"), "")
-            .replace(Regex("[*_>#|]"), " ")
-            .replace(Regex("\\[[^\\]]*]\\([^)]*\\)"), " ")
-            .replace(Regex("\\s+"), " ")
+        var text = reply.replace(CODE_FENCE_REGEX, " ")
+        // Unclosed fence (truncated reply): everything after it is code.
+        // Drop it unless that would leave nothing to say at all.
+        val fenceAt = text.indexOf("```")
+        if (fenceAt >= 0) {
+            val before = text.substring(0, fenceAt)
+            text = if (before.isNotBlank()) before else text.replace("```", " ")
+        }
+        text = text
+            .replace(INLINE_CODE_REGEX, "$1")
+            .replace(LINK_REGEX, "$1")
+            .replace(URL_REGEX, " ")
+            .replace(HEADING_REGEX, "")
+            .replace(MARKDOWN_REGEX, " ")
+            .replace(WHITESPACE_REGEX, " ")
             .trim()
         if (text.isEmpty()) {
             return if (language == VoiceLanguage.BENGALI) "কাজ শেষ হয়েছে।"
             else "Done."
         }
-        if (text.length > maxChars) {
-            // Cut at the last sentence end inside the budget, else last space.
-            val window = text.substring(0, maxChars)
-            val sentenceCut = maxOf(
-                window.lastIndexOf('।'), window.lastIndexOf('.'),
-                window.lastIndexOf('!'), window.lastIndexOf('?'),
-            )
-            text = if (sentenceCut >= maxChars / 3) {
-                window.substring(0, sentenceCut + 1)
-            } else {
-                window.substringBeforeLast(' ').ifEmpty { window } + "…"
+        if (text.length <= maxChars) return text
+
+        val marker =
+            if (language == VoiceLanguage.BENGALI) " বিস্তারিত চ্যাটে আছে।"
+            else " More in chat."
+        val budget = (maxChars - marker.length).coerceAtLeast(40)
+        val sentences = splitSentences(text)
+        val body = when {
+            sentences.size >= 2 -> headAndTail(sentences, budget)
+            else -> cutAtWord(text, budget) + "…"
+        }
+        return (body.trim() + marker).trim()
+    }
+
+    /**
+     * First sentence(s) (context) + last sentence(s) (the result),
+     * joined with an ellipsis, within [budget] chars. The tail gets the
+     * larger share: the end of a reply is where the outcome lives.
+     */
+    private fun headAndTail(sentences: List<String>, budget: Int): String {
+        val headBudget = budget * 2 / 5
+        val head = mutableListOf<String>()
+        var headLen = 0
+        for (sentence in sentences) {
+            val extra = sentence.length + if (head.isEmpty()) 0 else 1
+            if (head.isNotEmpty() && headLen + extra > headBudget) break
+            if (head.isEmpty() && sentence.length > budget) break
+            head.add(sentence)
+            headLen += extra
+        }
+        if (head.isEmpty()) {
+            // Even the first sentence overflows: speak its start, then
+            // the very end of the reply if any room remains.
+            val first = cutAtWord(sentences.first(), headBudget) + "…"
+            val tailRoom = budget - first.length - 3
+            if (tailRoom < 30) return cutAtWord(sentences.first(), budget) + "…"
+            return first + " " + tailCut(sentences.last(), tailRoom)
+        }
+        val tailBudget = budget - headLen - 3 // " … " joiner
+        if (tailBudget < 20 || head.size >= sentences.size) {
+            return cutAtWord(sentences.joinToString(" "), budget) + "…"
+        }
+        val tail = mutableListOf<String>()
+        var tailLen = 0
+        for (index in sentences.lastIndex downTo head.size) {
+            val sentence = sentences[index]
+            val extra = sentence.length + if (tail.isEmpty()) 0 else 1
+            if (tail.isNotEmpty() && tailLen + extra > tailBudget) break
+            if (tail.isEmpty() && sentence.length > tailBudget) {
+                tail.add(tailCut(sentence, tailBudget))
+                tailLen = tailBudget
+                break
+            }
+            tail.add(0, sentence)
+            tailLen += extra
+        }
+        if (tail.isEmpty()) return head.joinToString(" ") + "…"
+        return head.joinToString(" ") + " … " + tail.joinToString(" ")
+    }
+
+    /** Last [budget] chars of [text], cut at a word/grapheme boundary. */
+    private fun tailCut(text: String, budget: Int): String {
+        if (text.length <= budget) return text
+        val window = text.substring(text.length - budget)
+        val space = window.indexOf(' ')
+        val cut = if (space in 1 until budget / 2) {
+            window.substring(space + 1)
+        } else {
+            graphemeSafeStart(window)
+        }
+        return "…" + cut.trim()
+    }
+
+    /** First [budget] chars of [text], cut at a word/grapheme boundary. */
+    private fun cutAtWord(text: String, budget: Int): String {
+        if (text.length <= budget) return text
+        val window = text.substring(0, budget)
+        val space = window.lastIndexOf(' ')
+        return if (space >= budget / 3) {
+            window.substring(0, space).trim()
+        } else {
+            graphemeSafeEnd(window)
+        }
+    }
+
+    /** Trim a trailing partial grapheme/surrogate (pass-2 L5). */
+    private fun graphemeSafeEnd(text: String): String {
+        if (text.isEmpty()) return text
+        val iterator = BreakIterator.getCharacterInstance(Locale.ROOT)
+        iterator.setText(text)
+        var end = iterator.preceding(text.length)
+        if (end <= 0) end = text.length
+        if (end > 0 && text[end - 1].isHighSurrogate()) end--
+        return text.substring(0, end).trim()
+    }
+
+    /** Trim a leading partial grapheme/surrogate (pass-2 L5). */
+    private fun graphemeSafeStart(text: String): String {
+        if (text.isEmpty()) return text
+        var start = 0
+        if (text[0].isLowSurrogate()) start = 1
+        val iterator = BreakIterator.getCharacterInstance(Locale.ROOT)
+        iterator.setText(text)
+        val boundary = iterator.following(start)
+        if (boundary > start && boundary < text.length) start = boundary
+        return text.substring(start).trim()
+    }
+
+    /** Sentence pieces, delimiter kept. A '.' only ends a sentence when
+     *  followed by whitespace/end, so decimals like 3.5 stay intact. */
+    internal fun splitSentences(text: String): List<String> {
+        val sentences = mutableListOf<String>()
+        var start = 0
+        for (i in text.indices) {
+            val c = text[i]
+            val boundary = c == '\n' ||
+                ((c == '.' || c == '!' || c == '?' || c == '।') &&
+                    (i == text.lastIndex || text[i + 1].isWhitespace()))
+            if (boundary) {
+                text.substring(start, i + 1).trim()
+                    .takeIf { it.isNotEmpty() }?.let { sentences.add(it) }
+                start = i + 1
             }
         }
-        return text.trim()
+        if (start < text.length) {
+            text.substring(start).trim()
+                .takeIf { it.isNotEmpty() }?.let { sentences.add(it) }
+        }
+        return sentences
+    }
+
+    /**
+     * Split [text] into chunks of at most [maxChars] (under the 4000-char
+     * TTS input limit), preferring sentence boundaries. A single sentence
+     * longer than the limit is split at the last whitespace before the
+     * limit, or grapheme-safely hard-cut if there is none. Chunks are
+     * trimmed and never empty. Pure Kotlin so it is unit-testable
+     * (pass-2 L6); LiveCall delegates here.
+     */
+    fun chunkForSpeech(text: String, maxChars: Int = 3_900): List<String> {
+        val trimmed = text.trim()
+        if (trimmed.length <= maxChars) return listOf(trimmed)
+
+        val chunks = mutableListOf<String>()
+        val current = StringBuilder()
+        fun flushCurrent() {
+            if (current.isNotEmpty()) {
+                chunks.add(current.toString())
+                current.setLength(0)
+            }
+        }
+        for (sentence in splitSentences(trimmed)) {
+            if (sentence.length > maxChars) {
+                flushCurrent()
+                var rest = sentence
+                while (rest.length > maxChars) {
+                    val space = rest.lastIndexOf(' ', maxChars)
+                    val cut = when {
+                        // Word boundary, unless it would leave a tiny
+                        // piece (e.g. one short word then a huge URL).
+                        space >= maxChars / 2 -> space
+                        else -> graphemeSafeEnd(rest.substring(0, maxChars)).length
+                            .coerceAtLeast(1)
+                    }
+                    chunks.add(rest.substring(0, cut).trim())
+                    rest = rest.substring(cut).trimStart()
+                }
+                current.append(rest)
+            } else if (current.isEmpty()) {
+                current.append(sentence)
+            } else if (current.length + 1 + sentence.length <= maxChars) {
+                current.append(' ').append(sentence)
+            } else {
+                flushCurrent()
+                current.append(sentence)
+            }
+        }
+        flushCurrent()
+        return chunks.ifEmpty { listOf(graphemeSafeEnd(trimmed.take(maxChars))) }
     }
 
     /** Fixed spoken lines, in the language of the user's last utterance. */

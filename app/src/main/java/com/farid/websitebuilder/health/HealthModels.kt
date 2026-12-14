@@ -133,22 +133,23 @@ data class HealthSnapshot(
  */
 object HealthClassifier {
 
-    // Skip windows. Deliberately longer than the Router's real-call parks
-    // (30 s lane / 60 s key): a health verdict is rechecked at most every
-    // few hours, so a too-short skip would just re-hit a dead lane on the
-    // next turn; a too-long one would strand a recovered lane. A real
-    // successful call is unaffected — the gate only filters candidates.
+    // Skip windows. A models-endpoint verdict does not prove the chat
+    // endpoint is dead, so no lane window may strand a lane for long:
+    // the Router must also fail open when every candidate is skipped
+    // (net slice), and these windows are the second line of defence.
+    // Lane DEAD is capped at 1 h (rechecks run every 6 h and a real-call
+    // 401 parks 15 min in Router; the old 24 h window could strand a
+    // lane whose models path merely started auth-gating).
     const val LANE_AUTH_SKIP_MS = 15 * 60_000L // mirrors Router KEYLESS_AUTH_PARK
+    const val LANE_DEAD_SKIP_MS = 60 * 60_000L
     const val LANE_ERROR_SKIP_MS = 10 * 60_000L // 5xx / timeout / network
-    const val KEY_ERROR_SKIP_MS = 5 * 60_000L // informational; pool parks keys
     const val QUOTA_MIN_SKIP_MS = 5 * 60_000L
     const val QUOTA_MAX_SKIP_MS = 60 * 60_000L
-    const val DEAD_SKIP_MS = 24 * 60 * 60_000L // until a recheck revives it
-
-    private val DAILY_MARKERS = listOf(
-        "per_day", "per day", "daily", "requests per day", "rpd",
-        "quota exceeded for metric",
-    )
+    // Key windows mirror the KeyPool park that applyKeyVerdict actually
+    // sets (403 parks 15 min there). Key verdicts with no pool feedback
+    // (transient 5xx/timeout/network, DEAD = disabled in the store)
+    // persist NO skip window: an unconsulted window is misleading state.
+    const val KEY_FORBIDDEN_SKIP_MS = 15 * 60_000L
 
     // Gemini reports a bad key as 400 API_KEY_INVALID (see Wiring's
     // recording interceptor, which applies the same rule to real calls).
@@ -157,9 +158,20 @@ object HealthClassifier {
         "incorrect api key", "invalid_api_key",
     )
 
+    // Strong daily markers only. Bare "daily"/"rpd" substrings matched
+    // incidental mentions (docs URLs, "daily limit is X; retry in 60s")
+    // and parked keys to Pacific midnight on a per-minute 429.
+    private val DAILY_MARKERS = listOf(
+        "per_day", "per day", "requests per day",
+        "quota exceeded for metric", "generaterequestsperday",
+        "daily quota exceeded", "daily limit exceeded",
+    )
+
     fun isDailyQuota(httpStatus: Int?, retryAfterSec: Long?, errorSnippet: String?): Boolean {
         if (httpStatus != 429) return false
-        if (retryAfterSec != null && retryAfterSec > 3600) return true
+        // A concrete Retry-After decides alone: small means per-minute
+        // whatever the body mentions; over an hour means daily-scale.
+        if (retryAfterSec != null) return retryAfterSec > 3600
         val text = errorSnippet ?: return false
         return DAILY_MARKERS.any { text.contains(it, ignoreCase = true) }
     }
@@ -212,7 +224,13 @@ object HealthClassifier {
         HealthStatus.UNCHECKABLE,
         HealthStatus.NOT_CHECKED -> 0L
 
-        HealthStatus.DEAD_401 -> nowMs + DEAD_SKIP_MS
+        // Lane: capped at 1 h (see constants). Key: the store disables
+        // it, which is the real mechanism — no window to persist.
+        HealthStatus.DEAD_401 -> if (kind == HealthKind.LANE) {
+            nowMs + LANE_DEAD_SKIP_MS
+        } else {
+            0L
+        }
 
         HealthStatus.QUOTA_429 -> if (dailyQuota) {
             nextPacificMidnightMs(nowMs)
@@ -221,14 +239,19 @@ object HealthClassifier {
                 .coerceIn(QUOTA_MIN_SKIP_MS, QUOTA_MAX_SKIP_MS)
         }
 
-        HealthStatus.FORBIDDEN_403 -> nowMs + LANE_AUTH_SKIP_MS
+        HealthStatus.FORBIDDEN_403 -> nowMs + if (kind == HealthKind.LANE) {
+            LANE_AUTH_SKIP_MS
+        } else {
+            KEY_FORBIDDEN_SKIP_MS
+        }
 
+        // Transient key verdicts get no pool park, so no window either.
         HealthStatus.SERVER_5XX,
         HealthStatus.TIMEOUT,
-        HealthStatus.NETWORK -> nowMs + if (kind == HealthKind.LANE) {
-            LANE_ERROR_SKIP_MS
+        HealthStatus.NETWORK -> if (kind == HealthKind.LANE) {
+            nowMs + LANE_ERROR_SKIP_MS
         } else {
-            KEY_ERROR_SKIP_MS
+            0L
         }
     }
 

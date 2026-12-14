@@ -2,8 +2,7 @@ package com.farid.websitebuilder.auth
 
 import android.content.Context
 import android.content.SharedPreferences
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKey
+import com.farid.websitebuilder.keys.encryptedPrefs
 import com.farid.websitebuilder.net.Http
 import com.farid.websitebuilder.net.readSseEvents
 import java.io.IOException
@@ -27,7 +26,11 @@ data class SiteIdentity(
     val email: String?,
     val name: String?,
     val picture: String?,
-    /** "admin" or "user", decided server-side from the verified token. */
+    /**
+     * "admin" or "user", decided server-side from the verified token.
+     * Display only: NEVER gate a feature on this client-held value —
+     * the server decides on every call (audit L11).
+     */
     val role: String?,
     /** True when this device now holds a stored pairing id. */
     val pairingStored: Boolean,
@@ -36,6 +39,7 @@ data class SiteIdentity(
 /** Answer of `GET /api/auth/me`: this device's own pairing + owner state. */
 data class SiteMe(
     val pairingId: String?,
+    /** Display only; never gate features on it client-side (L11). */
     val isOwner: Boolean,
 )
 
@@ -168,67 +172,153 @@ class SiteClient(
     private val pairingPrefs: SharedPreferences
         get() = pairingPrefs(appContext)
 
-    @Volatile
-    private var activeCall: Call? = null
+    /** One in-flight chat stream (audit M7: single-flight). */
+    private class ActiveChat(
+        val call: Call,
+        @Volatile var sessionId: String?,
+        @Volatile var turnId: String? = null,
+    )
 
     @Volatile
-    private var activeSessionId: String? = null
-
-    @Volatile
-    private var activeTurnId: String? = null
+    private var activeChat: ActiveChat? = null
+    private val activeChatLock = Any()
 
     /** True when a pairing id from a previous sign-in is stored. */
     val hasPairing: Boolean get() = pairingId() != null
 
+    /** True when a pairing bound to [uid] (or legacy unbound) exists. */
+    fun hasPairingFor(uid: String): Boolean = pairingIdFor(uid) != null
+
     /**
      * Stored pairing id, or null. For header presentation and auth/me
-     * comparison only — never log or display it.
+     * comparison only — never log or display it. Prefer
+     * [pairingIdFor] when the signed-in uid is known.
      */
     fun pairingId(): String? =
         runCatching { pairingPrefs.getString(KEY_PAIRING_ID, null) }
             .getOrNull()
             ?.takeIf { PAIRING_ID_RE.matches(it) }
 
-    /** Forget the pairing (sign-out). The site keeps its own records. */
-    fun clearPairing() {
-        runCatching { pairingPrefs.edit().remove(KEY_PAIRING_ID).apply() }
+    /** Account uid the stored pairing is bound to, or null (legacy). */
+    fun pairingOwnerUid(): String? =
+        runCatching { pairingPrefs.getString(KEY_PAIRING_OWNER, null) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+
+    /**
+     * Pairing id only if it belongs to [uid]. A legacy pairing with
+     * no recorded owner is treated as belonging to the first account
+     * that claims it (it was minted on this device before scoping).
+     */
+    fun pairingIdFor(uid: String): String? {
+        val owner = pairingOwnerUid()
+        return if (owner == null || owner == uid) pairingId() else null
     }
 
-    private fun storePairingId(id: String) {
+    /**
+     * If the stored pairing belongs to a different account than
+     * [uid], forget it (committed) and return true. A legacy unbound
+     * pairing is claimed by [uid]. Call on every sign-in / app start
+     * with a persisted session (audit M2).
+     */
+    fun clearPairingIfOwnerMismatch(uid: String): Boolean {
+        val owner = pairingOwnerUid()
+        return when {
+            owner == null -> {
+                if (pairingId() != null) {
+                    runCatching {
+                        pairingPrefs.edit()
+                            .putString(KEY_PAIRING_OWNER, uid)
+                            .commit()
+                    }
+                }
+                false
+            }
+            owner != uid -> {
+                clearPairing()
+                true
+            }
+            else -> false
+        }
+    }
+
+    /**
+     * Forget the pairing (sign-out). Committed synchronously (audit
+     * M4): process death right after sign-out must not resurrect it.
+     * The site keeps its own records.
+     */
+    fun clearPairing() {
+        runCatching {
+            pairingPrefs.edit()
+                .remove(KEY_PAIRING_ID)
+                .remove(KEY_PAIRING_OWNER)
+                .commit()
+        }
+    }
+
+    private fun storePairingId(id: String, ownerUid: String?) {
         if (!PAIRING_ID_RE.matches(id)) return
-        runCatching { pairingPrefs.edit().putString(KEY_PAIRING_ID, id).apply() }
+        runCatching {
+            val editor = pairingPrefs.edit().putString(KEY_PAIRING_ID, id)
+            if (!ownerUid.isNullOrBlank()) {
+                editor.putString(KEY_PAIRING_OWNER, ownerUid)
+            }
+            editor.commit()
+        }
     }
 
     /**
      * Hand the Firebase ID token to the site: `POST /api/google/signin`
-     * with `Authorization: Bearer <idToken>` and the token also in the
-     * JSON body (`idToken`), which is what the server verifies with the
-     * Admin SDK. Any stored pairing is presented so an existing pairing
-     * (and its owner state / slots) is kept; the response `Set-Cookie`
-     * pairing id is captured and stored encrypted either way.
+     * with the token in the JSON body (`idToken`) ONLY — sending it
+     * also as an Authorization header doubled the server-log surface
+     * (audit L5); the body is what the server verifies. A stored
+     * pairing is presented so an existing pairing (and its owner
+     * state / slots) is kept, but only when it belongs to
+     * [expectedUid]: a previous account's pairing is cleared first
+     * and never presented (audit M2). The response `Set-Cookie`
+     * pairing id is captured, stored encrypted, and bound to the
+     * identity uid the server verified.
      */
-    suspend fun signIn(idToken: String): SiteIdentity = withContext(Dispatchers.IO) {
-        val body = SiteJson.stringify(mapOf("idToken" to idToken))
-        val request = requestBuilder("/api/google/signin")
-            .header("Authorization", "Bearer $idToken")
-            .post(body.toRequestBody(JSON_MEDIA_TYPE))
-            .build()
-        executeJson(request) { response, json ->
-            // The pairing id arrives as a cookie, not in the JSON body.
-            val fromCookie = response.headers("Set-Cookie")
-                .firstNotNullOfOrNull { header -> parsePairingCookie(header) }
-            val fromBody = (json["pairingId"] as? String)?.takeIf { PAIRING_ID_RE.matches(it) }
-            (fromCookie ?: fromBody)?.let { storePairingId(it) }
-            SiteIdentity(
-                uid = json["uid"] as? String,
-                email = json["email"] as? String,
-                name = json["name"] as? String,
-                picture = json["picture"] as? String,
-                role = json["role"] as? String,
-                pairingStored = hasPairing,
-            )
+    suspend fun signIn(idToken: String, expectedUid: String? = null): SiteIdentity =
+        withContext(Dispatchers.IO) {
+            if (expectedUid != null) clearPairingIfOwnerMismatch(expectedUid)
+            val body = SiteJson.stringify(mapOf("idToken" to idToken))
+            val request = requestBuilder("/api/google/signin")
+                .post(body.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            executeJson(request) { response, json ->
+                val uid = json["uid"] as? String
+                if (expectedUid != null && uid != null && uid != expectedUid) {
+                    // Server verified a different account than the one
+                    // signed in locally: keep no pairing from it.
+                    clearPairing()
+                    return@executeJson SiteIdentity(
+                        uid = uid,
+                        email = json["email"] as? String,
+                        name = json["name"] as? String,
+                        picture = json["picture"] as? String,
+                        role = json["role"] as? String,
+                        pairingStored = false,
+                    )
+                }
+                // The pairing id arrives as a cookie, not in the body.
+                val fromCookie = response.headers("Set-Cookie")
+                    .firstNotNullOfOrNull { header -> parsePairingCookie(header) }
+                val fromBody = (json["pairingId"] as? String)
+                    ?.takeIf { PAIRING_ID_RE.matches(it) }
+                (fromCookie ?: fromBody)?.let {
+                    storePairingId(it, uid ?: expectedUid)
+                }
+                SiteIdentity(
+                    uid = uid,
+                    email = json["email"] as? String,
+                    name = json["name"] as? String,
+                    picture = json["picture"] as? String,
+                    role = json["role"] as? String,
+                    pairingStored = hasPairing,
+                )
+            }
         }
-    }
 
     /** `GET /api/auth/me` — this device's pairing id and owner state. */
     suspend fun authMe(): SiteMe = withContext(Dispatchers.IO) {
@@ -260,9 +350,26 @@ class SiteClient(
             .post(chatRequestBody(request).toRequestBody(JSON_MEDIA_TYPE))
             .build()
         val call = Http.streaming.newCall(httpRequest)
-        activeCall = call
-        activeSessionId = request.sessionId
-        activeTurnId = null
+        val mine = ActiveChat(call, request.sessionId)
+        val claimed = synchronized(activeChatLock) {
+            if (activeChat == null) {
+                activeChat = mine
+                true
+            } else {
+                false
+            }
+        }
+        if (!claimed) {
+            // Single-flight: a second stream must not overwrite the
+            // first stream's cancel target (audit M7).
+            trySendBlocking(
+                SiteChatEvent.Error(
+                    "আগের উত্তর এখনো চলছে — শেষ হলে আবার পাঠান।",
+                ),
+            )
+            close()
+            return@callbackFlow
+        }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 if (call.isCanceled()) {
@@ -292,10 +399,12 @@ class SiteClient(
                         readSseEvents(source, isCancelled = { call.isCanceled() }) { event ->
                             if (event.isDone) return@readSseEvents false
                             val parsed = parseChatEvent(event.data)
-                            if (parsed is SiteChatEvent.TurnStarted) {
-                                activeTurnId = parsed.turnId
+                            if (parsed is SiteChatEvent.TurnStarted &&
+                                activeChat === mine
+                            ) {
+                                mine.turnId = parsed.turnId
                                 if (parsed.sessionId != null) {
-                                    activeSessionId = parsed.sessionId
+                                    mine.sessionId = parsed.sessionId
                                 }
                             }
                             trySendBlocking(parsed)
@@ -319,8 +428,11 @@ class SiteClient(
             }
         })
         awaitClose {
-            if (activeCall === call) {
-                activeCall = null
+            // Clear ALL active state, only if it is still this
+            // stream's — a stale session/turn id must never let a
+            // later Stop cancel an unrelated turn (audit M7).
+            synchronized(activeChatLock) {
+                if (activeChat === mine) activeChat = null
             }
             call.cancel()
         }
@@ -353,12 +465,11 @@ class SiteClient(
      * leave it running in the background by design).
      */
     suspend fun cancelActiveChat() {
-        val sessionId = activeSessionId
-        val turnId = activeTurnId
-        activeCall?.cancel()
-        if (sessionId != null) {
-            cancelTurn(sessionId, turnId)
-        }
+        val active = synchronized(activeChatLock) {
+            activeChat.also { activeChat = null }
+        } ?: return
+        active.call.cancel()
+        active.sessionId?.let { cancelTurn(it, active.turnId) }
     }
 
     // -- internals ---------------------------------------------------------
@@ -385,15 +496,20 @@ class SiteClient(
         } catch (e: IOException) {
             throw SiteException(null, "Could not reach the server: ${e.message}", e)
         }
-        response.use {
-            val text = runCatching { it.body?.string() }.getOrNull().orEmpty()
-            val json = SiteJson.parseObject(text)
-            if (!it.isSuccessful || json["success"] == false) {
-                val message = (json["error"] as? String)?.takeIf { msg -> msg.isNotBlank() }
-                    ?: "Server error (${it.code})."
-                throw SiteException(it.code, message)
+        response.use { resp ->
+            val text = runCatching { resp.body?.string() }.getOrNull().orEmpty()
+            // Deep/malformed server JSON must surface as SiteException,
+            // never a raw parser exception (audit L5).
+            val json = runCatching { SiteJson.parseObject(text) }
+                .getOrElse {
+                    throw SiteException(resp.code, "Server sent an unreadable reply.")
+                }
+            if (!resp.isSuccessful || json["success"] == false) {
+                val message = sanitizeServerError(json["error"] as? String)
+                    ?: "Server error (${resp.code})."
+                throw SiteException(resp.code, message)
             }
-            return map(it, json)
+            return map(resp, json)
         }
     }
 
@@ -469,7 +585,7 @@ class SiteClient(
             "usage", "usage_summary" -> SiteChatEvent.Usage(rawJson = data)
             "done" -> SiteChatEvent.Done(fullText = str("fullText"), rawJson = data)
             "error" -> SiteChatEvent.Error(
-                message = str("error") ?: "The turn failed.",
+                message = sanitizeServerError(str("error")) ?: "The turn failed.",
                 isAuthError = json["isAuthError"] as? Boolean ?: false,
                 isExhausted = json["isExhausted"] as? Boolean ?: false,
             )
@@ -478,7 +594,10 @@ class SiteClient(
     }
 
     private fun errorMessageOf(body: String): String? =
-        (SiteJson.parseObject(body)["error"] as? String)?.takeIf { it.isNotBlank() }
+        sanitizeServerError(
+            runCatching { SiteJson.parseObject(body)["error"] as? String }
+                .getOrNull(),
+        )
 
     companion object {
         /** The owner's deployed site (same default as core Prefs). */
@@ -489,34 +608,32 @@ class SiteClient(
 
         private const val PAIRING_PREFS_FILE = "site_pairing_store"
 
-        @Volatile
-        private var cachedPairingPrefs: SharedPreferences? = null
-
-        private fun pairingPrefs(context: Context): SharedPreferences {
-            cachedPairingPrefs?.let { return it }
-            return synchronized(this) {
-                cachedPairingPrefs ?: run {
-                    val masterKey = MasterKey.Builder(context)
-                        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                        .build()
-                    EncryptedSharedPreferences.create(
-                        context,
-                        PAIRING_PREFS_FILE,
-                        masterKey,
-                        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-                    )
-                }.also { cachedPairingPrefs = it }
-            }
-        }
+        // Shared ESP factory with corrupt-file recovery (audit M3);
+        // it caches per file for the process.
+        private fun pairingPrefs(context: Context): SharedPreferences =
+            encryptedPrefs(context, PAIRING_PREFS_FILE)
 
         private const val KEY_PAIRING_ID = "pairing_id"
+        private const val KEY_PAIRING_OWNER = "pairing_owner_uid"
         private const val PAIRING_COOKIE = "nexus_pair_id"
 
         /** Server-side shape: 128-bit random hex (server/auth.ts). */
         private val PAIRING_ID_RE = Regex("^[0-9a-f]{32}$")
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        /**
+         * Server error text is untrusted: strip control characters
+         * and cap length before it reaches a toast (audit L5).
+         */
+        internal fun sanitizeServerError(raw: String?): String? {
+            val cleaned = raw
+                ?.filter { it >= ' ' || it == '\n' }
+                ?.trim()
+                ?.take(200)
+                ?.trim()
+            return cleaned?.takeIf { it.isNotBlank() }
+        }
 
         /** Extract `nexus_pair_id=<32hex>` from one Set-Cookie header. */
         internal fun parsePairingCookie(header: String): String? {
@@ -548,11 +665,15 @@ internal object SiteJson {
         return parse(text) as? Map<String, Any?> ?: emptyMap()
     }
 
-    fun parse(text: String): Any? {
+    fun parse(text: String): Any? = try {
         val parser = Parser(text)
         val value = parser.readValue()
         parser.skipWhitespace()
-        return if (parser.atEnd()) value else null
+        if (parser.atEnd()) value else null
+    } catch (e: IllegalArgumentException) {
+        // Nesting deeper than MAX_DEPTH: malformed for our purposes,
+        // degrade to null instead of throwing (audit L5).
+        null
     }
 
     fun stringify(value: Any?): String {

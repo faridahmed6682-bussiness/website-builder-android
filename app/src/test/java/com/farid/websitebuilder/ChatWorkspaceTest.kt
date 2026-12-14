@@ -280,4 +280,97 @@ class ChatWorkspaceTest {
         assertNull(store.activeSessionId())
         assertTrue(b.files.exists("index.html"))
     }
+
+    @Test
+    fun `deleted workspace stays deleted against late writes`() {
+        val store = store()
+        val ws = store.ensureWorkspace("chat-gone")
+        ws.files.write("index.html", "A")
+        ws.patchUiState(draft = "draft")
+        assertTrue(store.deleteWorkspace("chat-gone"))
+        assertTrue(store.isDeleted("chat-gone"))
+        // Late async writes drop instead of recreating folders.
+        store.patchUiState("chat-gone", draft = "late draft")
+        store.saveActivity(
+            "chat-gone",
+            listOf(
+                WorkspaceActivityEntry(
+                    id = "s1", sessionId = "chat-gone", title = "late",
+                ),
+            ),
+        )
+        store.saveCheckpoint(
+            TurnCheckpoint("chat-gone", "t", 1, "running", 10L, "late"),
+        )
+        store.addMemoryNote("chat-gone", "late note")
+        assertFalse(ws.metaDir.exists())
+        assertFalse(ws.projectDir.exists())
+        // Explicit access refuses; the held handle cannot recreate.
+        try {
+            store.ensureWorkspace("chat-gone")
+            fail("deleted workspace must not be recreated")
+        } catch (expected: IllegalStateException) {
+            // expected
+        }
+        try {
+            ws.files
+            fail("deleted workspace files must refuse")
+        } catch (expected: IllegalStateException) {
+            // expected
+        }
+        assertFalse(ws.projectDir.exists())
+        // Explicit revive (newer cloud copy) brings it back empty.
+        val revived = store.ensureWorkspace("chat-gone", reviveDeleted = true)
+        assertTrue(revived.metaDir.exists())
+        assertEquals("", store.uiState("chat-gone").draft)
+    }
+
+    @Test
+    fun `stale snapshot does not overwrite newer local state`() {
+        val store = store()
+        val ws = store.ensureWorkspace("chat-fresh")
+        ws.patchUiState(draft = "newer local draft")
+        val stale = ws.snapshot(includeFileManifest = false).copy(
+            updatedAtMs = 1L,
+            ui = ChatUiState(draft = "old cloud draft", updatedAtMs = 1L),
+        )
+        store.applySnapshot(stale)
+        assertEquals("newer local draft", store.uiState("chat-fresh").draft)
+    }
+
+    @Test
+    fun `blank marker is claimed and draft truncation is flagged`() {
+        val store = store()
+        val ws = store.ensureWorkspace("chat-marker")
+        File(ws.metaDir, "workspace.json").writeText(
+            "{\"sessionId\":\"\",\"createdAtMs\":123}",
+        )
+        store.ensureWorkspace("chat-marker")
+        assertEquals(
+            listOf("chat-marker"),
+            store.knownSessionIds().filter { it == "chat-marker" },
+        )
+        val ui = store.patchUiState(
+            "chat-marker",
+            draft = "x".repeat(ChatWorkspaceStore.MAX_DRAFT_CHARS + 10),
+        )
+        assertTrue(ui.draftTruncated)
+        assertEquals(ChatWorkspaceStore.MAX_DRAFT_CHARS, ui.draft.length)
+        assertTrue(store().uiState("chat-marker").draftTruncated)
+        val cleared = store.patchUiState("chat-marker", draft = "short")
+        assertFalse(cleared.draftTruncated)
+    }
+
+    @Test
+    fun `pinned notes survive eviction`() {
+        val store = store()
+        store.ensureWorkspace("chat-notes")
+        store.addMemoryNote("chat-notes", "pinned keeper", pinned = true)
+        repeat(ChatWorkspaceStore.MAX_MEMORY_NOTES + 20) { i ->
+            store.addMemoryNote("chat-notes", "note $i")
+        }
+        val notes = store.memoryNotes("chat-notes")
+        assertTrue(notes.size <= ChatWorkspaceStore.MAX_MEMORY_NOTES)
+        assertTrue(notes.any { it.text == "pinned keeper" && it.pinned })
+    }
 }

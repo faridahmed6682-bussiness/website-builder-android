@@ -35,6 +35,32 @@ class AvatarStoreTest {
     }
 
     @Test
+    fun `bengali conjunct initial is not split`() {
+        // ক্ষ = ক + virama + ষ must stay whole, not a dangling ক্.
+        assertEquals("ক্ষ", AvatarStore.initialFor("ক্ষমা"))
+        assertEquals("স্ত্রী", AvatarStore.initialFor("স্ত্রী"))
+    }
+
+    @Test
+    fun `flag and skin tone initials stay whole`() {
+        assertEquals("🇧🇩", AvatarStore.initialFor("🇧🇩 Bangladesh"))
+        assertEquals("👍🏽", AvatarStore.initialFor("👍🏽ok"))
+    }
+
+    @Test
+    fun `leading combining mark does not yield invisible initial`() {
+        assertEquals("মি", AvatarStore.initialFor("িমিলি"))
+    }
+
+    @Test
+    fun `gradient array is a copy`() {
+        val first = AvatarStore.gradientColorsFor("মিলি")
+        val original = first[0]
+        first[0] = 0
+        assertEquals(original, AvatarStore.gradientColorsFor("মিলি")[0])
+    }
+
+    @Test
     fun `gradient is deterministic per name`() {
         val first = AvatarStore.gradientColorsFor("মিলি")
         val second = AvatarStore.gradientColorsFor("মিলি")

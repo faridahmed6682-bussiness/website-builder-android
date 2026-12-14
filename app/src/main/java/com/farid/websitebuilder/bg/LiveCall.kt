@@ -5,21 +5,21 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
-import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import kotlin.coroutines.resume
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 
 enum class LiveCallPhase { IDLE, LISTENING, THINKING, SPEAKING, ERROR }
@@ -66,9 +66,9 @@ class UnavailableGeminiLiveTransport : GeminiLiveTransport {
     override val isAvailable: Boolean = false
 
     override suspend fun start(listener: LiveCallListener) {
-        listener.onError(
-            "Gemini Live এখনো চালু হয়নি — ট্যাপ করে বলুন মোডে কথা চলবে।"
-        )
+        // Deliberately silent (pass-2 M1): unavailability is the normal
+        // state today and tap-to-talk takes over — reporting it via
+        // onError put a fake error line on every working call.
     }
 
     override suspend fun sendAudio(pcm16: ByteArray) = Unit
@@ -107,11 +107,20 @@ class LiveCall(
     private var recognizerActive = false
     private var tts: TextToSpeech? = null
     private var ttsReady = false
-    private var ttsErrorReported = false
-    /** Speech held until TTS init / audio focus returns, with its waiter. */
-    private var pendingSpeech: Pair<String, VoiceLanguage>? = null
-    private var speechContinuation: CancellableContinuation<Unit>? = null
+    /** Languages whose missing voice was already reported (once each). */
+    private val ttsErrorReported = mutableSetOf<VoiceLanguage>()
+    private var ttsInitSeq = 0
+    /**
+     * The one in-flight/held utterance and its bridge waiter. The bridge
+     * serializes speech, and focus loss does NOT complete the waiter
+     * (pass-2 H4), so a held reply can never be overwritten by the next
+     * one — the next summary simply queues behind it in the bridge.
+     */
+    private var currentSpeech: Pair<String, VoiceLanguage>? = null
+    private var speechWaiter: CompletableDeferred<Unit>? = null
     private var bridge: VoiceToolBridge? = null
+    /** Realtime transport when one is actually running (pass-2 M2). */
+    private var transport: GeminiLiveTransport? = null
 
     @Volatile var phase: LiveCallPhase = LiveCallPhase.IDLE
         private set
@@ -122,8 +131,20 @@ class LiveCall(
     private var released = false
     /** Audio focus lost (GSM call): mic + TTS held until focus returns. */
     private var focusSuspended = false
+    private var focusSuspendedSinceMs = 0L
+    private var ducked = false
     private var utteranceSeq = 0
     private var currentUtteranceId: String? = null
+    /** All utterance ids of the current speech, for chunk-failure
+     *  accounting (pass-2 L2); only the last one ends the speech. */
+    private val activeUtteranceIds = mutableSetOf<String>()
+    private var failedChunks = 0
+    /** Invalidates pending delayed recognizer restarts (pass-2 M10). */
+    private var restartSeq = 0
+    /** Last user/turn activity, for the idle-call timeout (pass-2 H1). */
+    private var lastActivityMs = 0L
+    private var fatalReported = false
+    private var lastSpokenText: String? = null
 
     private val bengali: Locale = Locale.forLanguageTag("bn-BD")
 
@@ -137,12 +158,20 @@ class LiveCall(
                 phase != LiveCallPhase.ERROR
             ) return@post
             callActive = true
+            // Fresh per-call state (pass-2 L3): reuse after a muted /
+            // errored call must not start silent or instantly erroring.
+            muted = false
             consecutiveErrors = 0
+            fatalReported = false
+            ttsErrorReported.clear()
+            touchActivity()
             ensureBridge()
             ensureTts()
+            startIdleWatchdog()
             if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
-                setPhase(LiveCallPhase.ERROR)
-                listener.onError(
+                // Fatal, not a zombie ERROR call holding the mic FGS
+                // forever (pass-2 H2): tell the user and hang up.
+                failFatally(
                     "এই ফোনে ভয়েস চেনার সার্ভিস পাওয়া যাচ্ছে না — লিখে কথা বলুন।"
                 )
                 return@post
@@ -151,61 +180,160 @@ class LiveCall(
         }
     }
 
+    private fun touchActivity() {
+        lastActivityMs = SystemClock.elapsedRealtime()
+    }
+
+    /**
+     * Idle/focus watchdog (pass-2 H1/H5): a silent call must not restart
+     * the recognizer, hold the mic FGS and wake lock forever, and a call
+     * suspended by permanent audio-focus loss (no GAIN ever comes) must
+     * not zombie either. Ends the call honestly after the timeouts;
+     * a running turn / speaking summary counts as activity.
+     */
+    private val idleWatchdog = object : Runnable {
+        override fun run() {
+            if (!callActive || released) return
+            val now = SystemClock.elapsedRealtime()
+            val bridgeBusy = bridge?.let {
+                it.isRunningTurn || it.isSpeaking
+            } == true
+            // A running turn is activity: the idle clock restarts when
+            // it finishes, not from before the build started.
+            if (bridgeBusy && !focusSuspended) touchActivity()
+            when {
+                focusSuspended &&
+                    now - focusSuspendedSinceMs > FOCUS_LOSS_TIMEOUT_MS ->
+                    failFatally(
+                        "অন্য কলের জন্য অনেকক্ষণ থেমে ছিল — লাইভ কল শেষ করা হলো।"
+                    )
+                !bridgeBusy && !focusSuspended &&
+                    now - lastActivityMs > IDLE_CALL_TIMEOUT_MS ->
+                    failFatally(
+                        "অনেকক্ষণ কোনো কথা শোনা যায়নি — লাইভ কল শেষ করা হলো।"
+                    )
+                else -> mainHandler.postDelayed(this, IDLE_CHECK_MS)
+            }
+        }
+    }
+
+    private fun startIdleWatchdog() {
+        mainHandler.removeCallbacks(idleWatchdog)
+        mainHandler.postDelayed(idleWatchdog, IDLE_CHECK_MS)
+    }
+
+    /**
+     * Unrecoverable voice failure: report once and ask the service to
+     * hang up instead of idling in ERROR with a dead mic (pass-2 H2).
+     */
+    private fun failFatally(messageBn: String) {
+        if (fatalReported) return
+        fatalReported = true
+        restartSeq++
+        recognizer?.cancel()
+        recognizerActive = false
+        setPhase(LiveCallPhase.ERROR)
+        listener.onError(messageBn)
+        listener.onEndCallRequested()
+    }
+
     /**
      * Try the realtime transport first; honest fallback to tap-to-talk when
      * it is unavailable (the current stub always is).
      */
     fun startWithTransport(transport: GeminiLiveTransport) {
         if (!transport.isAvailable) {
-            scope.launch { transport.start(listener) } // posts the honest notice
+            // Silent fallback (pass-2 M1): no fake error on every call.
             start()
             return
         }
+        // Keep the reference and mark active BEFORE start (pass-2 M2),
+        // so stop()/release() can always stop a streaming transport.
+        this.transport = transport
+        callActive = true
+        touchActivity()
+        startIdleWatchdog()
+        setPhase(LiveCallPhase.LISTENING)
         scope.launch {
             try {
                 transport.start(listener)
-                callActive = true
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
+                this@LiveCall.transport = null
                 listener.onError("লাইভ সংযোগ হয়নি — ট্যাপ করে বলুন মোডে কথা চলবে।")
+                callActive = false
                 start()
             }
         }
     }
 
-    /** Tap-to-talk toggle: listening -> stop & send; speaking -> cut speech. */
-    fun tapToTalk() {
+    /**
+     * Tap-to-talk toggle: listening -> stop & send; speaking -> cut
+     * speech. Returns false when the tap cannot act (muted / thinking /
+     * focus-suspended) so the caller can unmute or explain instead of
+     * the tap silently doing nothing (pass-2 M10). Note the service
+     * owns the muted state shown in UI/notification, so unmuting is
+     * deliberately NOT done here behind its back.
+     */
+    fun tapToTalk(): Boolean {
+        if (released) return false
+        var acted = true
         post {
-            if (released) return@post
+            touchActivity()
+            if (muted) {
+                listener.onError("মিউট আছে — আগে আনমিউট করুন।")
+                acted = false
+                return@post
+            }
+            if (focusSuspended) {
+                acted = false
+                return@post
+            }
             callActive = true
             ensureBridge()
             when (phase) {
-                LiveCallPhase.LISTENING -> recognizer?.stopListening()
+                LiveCallPhase.LISTENING -> {
+                    if (recognizerActive) {
+                        recognizer?.stopListening()
+                    } else {
+                        // Restart gap: cancel the pending restart and
+                        // finalize to IDLE instead of losing the tap
+                        // while listening silently resumes (M10).
+                        restartSeq++
+                        setPhase(LiveCallPhase.IDLE)
+                    }
+                }
                 LiveCallPhase.SPEAKING -> {
                     bridge?.interruptSpeaking()
                     startListening()
                 }
                 // Mic is already open during THINKING so থামো/status/end
                 // can be spoken; a tap has nothing to add.
-                LiveCallPhase.THINKING -> Unit
+                LiveCallPhase.THINKING -> acted = false
                 else -> {
+                    // Fresh retry budget after an ERROR/IDLE verdict.
+                    consecutiveErrors = 0
                     ensureTts()
                     startListening()
                 }
             }
         }
+        return acted
     }
 
     fun setMuted(value: Boolean) {
         post {
             muted = value
+            touchActivity()
             if (value) {
                 // Mute = mic off (voice commands too). Speech finishes.
+                restartSeq++ // no delayed restart may reopen a muted mic
                 recognizer?.cancel()
                 recognizerActive = false
                 if (phase == LiveCallPhase.LISTENING) setPhase(LiveCallPhase.IDLE)
             } else if (callActive) {
+                consecutiveErrors = 0
                 // Reopen the command channel even mid-think/mid-speech.
                 startListening()
             }
@@ -214,33 +342,54 @@ class LiveCall(
 
     /**
      * Audio focus lost (incoming GSM call): stop mic AND speech. Unlike
-     * user mute, a reply must not finish talking over the phone call; a
-     * reply that arrives while suspended is held for [resumeAfterAudioFocus].
-     * Speech already playing is cut (its bridge waiter completes, so the
-     * queue is not stuck behind a summary nobody heard).
+     * user mute, a reply must not finish talking over the phone call.
+     * The bridge waiter is deliberately NOT completed (pass-2 H4):
+     * completing it let the next summary overwrite the held reply in a
+     * single slot, silently losing it. The held/current speech stays in
+     * [currentSpeech], the bridge queues behind it, and
+     * [resumeAfterAudioFocus] re-speaks it from the start. The speech
+     * watchdog and focus-loss timeout bound the wait.
      */
     fun suspendForAudioFocus() {
         post {
             if (released) return@post
+            if (!focusSuspended) {
+                focusSuspendedSinceMs = SystemClock.elapsedRealtime()
+            }
             focusSuspended = true
+            restartSeq++
             recognizer?.cancel()
             recognizerActive = false
             tts?.stop()
-            completeSpeech()
+            currentUtteranceId = null
+            activeUtteranceIds.clear()
             if (phase == LiveCallPhase.LISTENING || phase == LiveCallPhase.SPEAKING) {
                 setPhase(LiveCallPhase.IDLE)
             }
         }
     }
 
+    /**
+     * Duckable focus loss (nav prompt etc., pass-2 H5): keep the mic
+     * open and lower TTS volume for subsequent utterances instead of
+     * suspending the whole call. The service should route
+     * AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK here and GAIN to unduck.
+     */
+    fun setDucked(ducked: Boolean) {
+        post { this.ducked = ducked }
+    }
+
     fun resumeAfterAudioFocus(resumeListening: Boolean) {
         post {
             if (released) return@post
             focusSuspended = false
-            val held = pendingSpeech
-            pendingSpeech = null
+            touchActivity()
+            val held = currentSpeech
             when {
-                held != null -> speakHeld(held.first, held.second)
+                // A reply was held or cut mid-speech: speak it (again)
+                // now; its waiter is still the bridge's current speech.
+                held != null && speechWaiter != null ->
+                    speakHeld(held.first, held.second)
                 resumeListening && callActive && !muted -> startListening()
             }
         }
@@ -261,14 +410,22 @@ class LiveCall(
         post {
             callActive = false
             focusSuspended = false
+            mainHandler.removeCallbacks(idleWatchdog)
+            restartSeq++
+            stopTransport()
             bridge?.close()
             bridge = null
             recognizer?.cancel()
             recognizerActive = false
             tts?.stop()
-            pendingSpeech = null
-            speechContinuation = null
-            currentUtteranceId = null
+            // Explicitly release the waiter (pass-2 L3) instead of
+            // relying on bridge cancellation to unblock it.
+            completeSpeech(dropHeld = true)
+            // Reset per-call state for the documented reuse path (L3).
+            muted = false
+            consecutiveErrors = 0
+            fatalReported = false
+            ttsErrorReported.clear()
             setPhase(LiveCallPhase.IDLE)
         }
     }
@@ -279,6 +436,9 @@ class LiveCall(
             released = true
             callActive = false
             focusSuspended = false
+            mainHandler.removeCallbacks(idleWatchdog)
+            restartSeq++
+            stopTransport()
             bridge?.close()
             bridge = null
             recognizer?.destroy()
@@ -288,10 +448,18 @@ class LiveCall(
             tts?.shutdown()
             tts = null
             ttsReady = false
-            pendingSpeech = null
-            speechContinuation = null
+            completeSpeech(dropHeld = true)
             scope.cancel()
             setPhase(LiveCallPhase.IDLE)
+        }
+    }
+
+    private fun stopTransport() {
+        val active = transport ?: return
+        transport = null
+        // Fresh scope: release() cancels [scope] right after this.
+        CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).launch {
+            runCatching { active.stop() }
         }
     }
 
@@ -348,7 +516,14 @@ class LiveCall(
                             VoiceBridgeState.SPEAKING ->
                                 setPhase(LiveCallPhase.SPEAKING)
                             VoiceBridgeState.LISTENING ->
-                                if (phase != LiveCallPhase.SPEAKING) {
+                                // SPEAKING is owned by the speaker while
+                                // speech really is playing; if the bridge
+                                // says LISTENING and nothing is speaking,
+                                // phase must not sit at SPEAKING/IDLE
+                                // forever (pass-2 L4).
+                                if (phase != LiveCallPhase.SPEAKING ||
+                                    bridge?.isSpeaking != true
+                                ) {
                                     setPhase(
                                         if (muted || focusSuspended) {
                                             LiveCallPhase.IDLE
@@ -434,81 +609,155 @@ class LiveCall(
     }
 
     private fun ensureListeningDelayed(delayMs: Long = RESTART_DELAY_MS) {
-        mainHandler.postDelayed({ startListening() }, delayMs)
+        // Token-guarded (pass-2 M10): mute/stop/focus-loss/an ERROR or
+        // IDLE verdict bumps restartSeq, so a stale delayed restart can
+        // never flip the phase back to LISTENING over that verdict.
+        val seq = restartSeq
+        mainHandler.postDelayed(
+            { if (seq == restartSeq) startListening() },
+            delayMs,
+        )
+    }
+
+    /** Bounded exponential backoff for recognizer retries (pass-2 H2). */
+    private fun errorBackoffMs(): Long {
+        val shift = (consecutiveErrors - 1).coerceIn(0, 4)
+        return (BUSY_RETRY_DELAY_MS shl shift).coerceAtMost(MAX_RETRY_DELAY_MS)
     }
 
     private fun ensureTts() {
         if (tts != null) return
-        tts = TextToSpeech(appContext) { status ->
+        val seq = ++ttsInitSeq
+        val engine = TextToSpeech(appContext) { status ->
             post {
+                if (seq != ttsInitSeq) return@post // superseded engine
                 if (status != TextToSpeech.SUCCESS) {
-                    listener.onError("ভয়েসে উত্তর বলা যাচ্ছে না — উত্তর লেখা আকারে দেখুন।")
-                    // Do not stick in SPEAKING with a queued reply that can
-                    // never play, and drop the dead engine so the next
-                    // ensureTts() retries instead of reusing it forever.
-                    // Completing the waiter unblocks the bridge queue.
-                    pendingSpeech = null
-                    tts?.shutdown()
-                    tts = null
-                    ttsReady = false
-                    completeSpeech()
+                    onTtsInitFailed()
                     return@post
                 }
-                val engine = tts ?: return@post
-                engine.setSpeechRate(0.95f)
-                engine.setOnUtteranceProgressListener(utteranceListener)
+                val ready = tts ?: return@post
+                ready.setSpeechRate(0.95f)
+                ready.setOnUtteranceProgressListener(utteranceListener)
                 ttsReady = true
                 // If focus was lost during init, keep the reply held for
                 // resumeAfterAudioFocus instead of speaking over the call.
                 if (!focusSuspended) {
-                    pendingSpeech?.let { held ->
-                        pendingSpeech = null
-                        speakHeld(held.first, held.second)
+                    currentSpeech?.let { held ->
+                        if (speechWaiter != null) speakHeld(held.first, held.second)
                     }
                 }
             }
         }
+        tts = engine
+        // Init watchdog (pass-2 H3): some OEM engines never call back,
+        // which used to hang held speech (and the whole bridge queue)
+        // forever. Treat silence as init failure and retry next time.
+        mainHandler.postDelayed(
+            {
+                if (seq == ttsInitSeq && tts === engine && !ttsReady) {
+                    onTtsInitFailed()
+                }
+            },
+            TTS_INIT_TIMEOUT_MS,
+        )
+    }
+
+    private fun onTtsInitFailed() {
+        listener.onError("ভয়েসে উত্তর বলা যাচ্ছে না — উত্তর লেখা আকারে দেখুন।")
+        // Do not stick in SPEAKING with a queued reply that can never
+        // play, and drop the dead engine so the next ensureTts()
+        // retries instead of reusing it forever. Completing the waiter
+        // unblocks the bridge queue.
+        ttsInitSeq++
+        tts?.shutdown()
+        tts = null
+        ttsReady = false
+        completeSpeech(dropHeld = true)
     }
 
     /**
      * Bridge speaker: suspend until the utterance finishes or is cut
-     * (barge-in / stop / focus loss all complete the waiter promptly).
-     * The bridge serializes calls, so one waiter slot is enough.
+     * (barge-in / stop complete the waiter promptly; focus loss holds
+     * it, see [suspendForAudioFocus]). The bridge serializes calls, so
+     * one waiter slot is enough.
+     *
+     * Watchdog (pass-2 H3): if the engine never calls back, the waiter
+     * used to hang forever, deadlocking every later summary/status
+     * behind the bridge speech mutex. Active speaking time (not held /
+     * initializing time) is bounded by a generous per-char estimate; on
+     * timeout the engine is stopped, dropped as suspect, and recreated
+     * on the next [ensureTts]. A total cap bounds even held speech.
      */
     private suspend fun speakAndWait(text: String, language: VoiceLanguage) {
         if (text.isBlank()) return
-        suspendCancellableCoroutine { cont ->
-            cont.invokeOnCancellation {
-                post {
-                    if (speechContinuation === cont) {
-                        speechContinuation = null
-                        pendingSpeech = null
-                        currentUtteranceId = null
-                        tts?.stop()
-                    }
+        val waiter = CompletableDeferred<Unit>()
+        post {
+            if (released || !callActive) {
+                waiter.complete(Unit)
+                return@post
+            }
+            speechWaiter = waiter
+            currentSpeech = text to language
+            lastSpokenText = text
+            speakHeld(text, language)
+        }
+        val estimateMs = SPEECH_TIMEOUT_BASE_MS +
+            text.length * SPEECH_TIMEOUT_PER_CHAR_MS
+        var activeMs = 0L
+        var totalMs = 0L
+        try {
+            while (!waiter.isCompleted) {
+                val done = withTimeoutOrNull(SPEECH_WATCHDOG_TICK_MS) {
+                    waiter.await()
+                }
+                if (done != null) break
+                totalMs += SPEECH_WATCHDOG_TICK_MS
+                // Held (focus) / initializing time is not the engine
+                // failing to finish an utterance; don't count it.
+                if (!focusSuspended && ttsReady) {
+                    activeMs += SPEECH_WATCHDOG_TICK_MS
+                }
+                if (activeMs > estimateMs || totalMs > SPEECH_TOTAL_CAP_MS) {
+                    onSpeechTimeout()
+                    break
                 }
             }
+        } catch (e: CancellationException) {
             post {
-                if (released || !callActive) {
-                    if (cont.isActive) cont.resume(Unit)
-                    return@post
+                if (speechWaiter === waiter) {
+                    speechWaiter = null
+                    currentSpeech = null
+                    currentUtteranceId = null
+                    activeUtteranceIds.clear()
+                    tts?.stop()
                 }
-                speechContinuation = cont
-                speakHeld(text, language)
             }
+            throw e
+        }
+    }
+
+    private fun onSpeechTimeout() {
+        post {
+            // Engine suspect: stop it, drop it, recreate on next use.
+            ttsInitSeq++
+            tts?.stop()
+            tts?.shutdown()
+            tts = null
+            ttsReady = false
+            listener.onError("ভয়েসে উত্তর বলা যাচ্ছে না — উত্তর লেখা আকারে দেখুন।")
+            completeSpeech(dropHeld = true)
         }
     }
 
     /** Main thread: speak now, or hold until TTS ready / focus returns. */
     private fun speakHeld(text: String, language: VoiceLanguage) {
+        currentSpeech = text to language
         if (focusSuspended) {
-            pendingSpeech = text to language
             if (phase == LiveCallPhase.SPEAKING) setPhase(LiveCallPhase.IDLE)
             return
         }
         ensureTts()
         if (!ttsReady) {
-            pendingSpeech = text to language
             setPhase(LiveCallPhase.SPEAKING)
             return
         }
@@ -522,8 +771,10 @@ class LiveCall(
         // Summaries are short, but chunk anyway under the engine's input
         // limit: first chunk QUEUE_FLUSH, the rest QUEUE_ADD in order. A
         // single over-limit speak() is refused/truncated by TTS engines.
-        val chunks = chunkForSpeech(text)
+        val chunks = VoiceCommands.chunkForSpeech(text, MAX_TTS_CHUNK_CHARS)
         var lastQueuedId: String? = null
+        activeUtteranceIds.clear()
+        failedChunks = 0
         chunks.forEachIndexed { index, chunk ->
             // Unique id per utterance: QUEUE_FLUSH interrupts the previous
             // utterance, whose late onError must not be mistaken for this
@@ -534,18 +785,29 @@ class LiveCall(
             } else {
                 TextToSpeech.QUEUE_ADD
             }
-            if (engine.speak(chunk, mode, Bundle(), utteranceId) ==
+            val params = Bundle().apply {
+                putFloat(
+                    TextToSpeech.Engine.KEY_PARAM_VOLUME,
+                    if (ducked) 0.3f else 1.0f,
+                )
+            }
+            if (engine.speak(chunk, mode, params, utteranceId) ==
                 TextToSpeech.SUCCESS
             ) {
                 lastQueuedId = utteranceId
+                activeUtteranceIds.add(utteranceId)
+            } else {
+                // Counted and reported at completion (pass-2 L2): a
+                // refused chunk must not silently eat a sentence.
+                failedChunks++
             }
         }
-        // Only the last successfully queued chunk ends the speech:
-        // intermediate onDone/onError ids never match currentUtteranceId.
+        // Only the last successfully queued chunk ends the speech;
+        // intermediate chunk errors are counted via activeUtteranceIds.
         currentUtteranceId = lastQueuedId
         if (lastQueuedId == null) {
             listener.onError("ভয়েসে উত্তর বলা যাচ্ছে না — উত্তর লেখা আকারে দেখুন।")
-            completeSpeech()
+            completeSpeech(dropHeld = true)
         }
         // Keep the command channel open while speaking (থামো barges in);
         // agent-turn finals heard now are dropped as echo in
@@ -554,24 +816,34 @@ class LiveCall(
     }
 
     private fun applyTtsLanguage(engine: TextToSpeech, language: VoiceLanguage) {
+        // Fallback chain (pass-2 H7): wanted locale -> generic same
+        // language -> device default, with the honest missing-voice
+        // error for EITHER language (wanting English used to fall back
+        // to generic Bengali and report nothing).
         val wanted = if (language == VoiceLanguage.BENGALI) bengali else Locale.US
-        val result = engine.setLanguage(wanted)
-        if (result != TextToSpeech.LANG_MISSING_DATA &&
-            result != TextToSpeech.LANG_NOT_SUPPORTED
-        ) return
-        // Honest fallback: generic Bengali, else device default voice.
-        val generic = engine.setLanguage(Locale.forLanguageTag("bn"))
-        if ((generic == TextToSpeech.LANG_MISSING_DATA ||
-                generic == TextToSpeech.LANG_NOT_SUPPORTED) &&
-            language == VoiceLanguage.BENGALI && !ttsErrorReported
-        ) {
-            ttsErrorReported = true
+        if (engine.setLanguage(wanted).isLanguageOk()) return
+        val generic = if (language == VoiceLanguage.BENGALI) {
+            Locale.forLanguageTag("bn")
+        } else {
+            Locale.ENGLISH
+        }
+        if (engine.setLanguage(generic).isLanguageOk()) return
+        engine.setLanguage(Locale.getDefault())
+        if (ttsErrorReported.add(language)) {
             listener.onError(
-                "বাংলা ভয়েস এই ফোনে নেই — উত্তর লেখা আকারে দেখুন, " +
-                    "অথবা সেটিংস থেকে বাংলা TTS ডাউনলোড করুন।"
+                if (language == VoiceLanguage.BENGALI) {
+                    "বাংলা ভয়েস এই ফোনে নেই — উত্তর লেখা আকারে দেখুন, " +
+                        "অথবা সেটিংস থেকে বাংলা TTS ডাউনলোড করুন।"
+                } else {
+                    "ইংরেজি ভয়েস এই ফোনে নেই — উত্তর লেখা আকারে দেখুন।"
+                }
             )
         }
     }
+
+    private fun Int.isLanguageOk(): Boolean =
+        this != TextToSpeech.LANG_MISSING_DATA &&
+            this != TextToSpeech.LANG_NOT_SUPPORTED
 
     /**
      * Speech finished or was cut: release the bridge waiter and restore
@@ -579,10 +851,23 @@ class LiveCall(
      * callbacks and stopSpeaking races land here more than once.
      */
     private fun completeSpeech(dropHeld: Boolean = false) {
-        if (dropHeld) pendingSpeech = null
+        // Report partial chunk loss once (pass-2 L2), unless the speech
+        // was deliberately dropped (stop/barge-in/timeout already told).
+        if (!dropHeld && failedChunks > 0 && callActive && !released) {
+            listener.onError(
+                "উত্তরের একটা অংশ বলা যায়নি — পুরোটা চ্যাটে আছে।"
+            )
+        }
+        failedChunks = 0
+        activeUtteranceIds.clear()
         currentUtteranceId = null
-        val cont = speechContinuation
-        speechContinuation = null
+        currentSpeech = null
+        val waiter = speechWaiter
+        speechWaiter = null
+        touchActivity()
+        // Speech finishing is progress: fresh recognizer error budget
+        // for the command channel that reopens now.
+        consecutiveErrors = 0
         if (phase == LiveCallPhase.SPEAKING) {
             setPhase(
                 when {
@@ -593,99 +878,37 @@ class LiveCall(
                 }
             )
         }
-        if (cont?.isActive == true) cont.resume(Unit)
-        // Command channel: make sure the mic is (back) open.
-        if (callActive && !released) ensureListeningDelayed()
-    }
-
-    /**
-     * Split [text] into chunks of at most [MAX_TTS_CHUNK_CHARS] (under the
-     * 4000-char TTS input limit), preferring sentence boundaries
-     * (. ! ? । and newlines). A single sentence longer than the limit is
-     * split at the last whitespace before the limit, or hard-cut if there
-     * is none. Chunks are trimmed and never empty.
-     */
-    private fun chunkForSpeech(text: String): List<String> {
-        val trimmed = text.trim()
-        if (trimmed.length <= MAX_TTS_CHUNK_CHARS) return listOf(trimmed)
-
-        // Sentence pieces, delimiter kept with its sentence. A '.' only
-        // ends a sentence when followed by whitespace/end, so decimals
-        // like 3.5 stay intact.
-        val sentences = mutableListOf<String>()
-        var start = 0
-        for (i in trimmed.indices) {
-            val c = trimmed[i]
-            val boundary = c == '\n' ||
-                ((c == '.' || c == '!' || c == '?' || c == '।') &&
-                    (i == trimmed.lastIndex || trimmed[i + 1].isWhitespace()))
-            if (boundary) {
-                trimmed.substring(start, i + 1).trim()
-                    .takeIf { it.isNotEmpty() }?.let { sentences.add(it) }
-                start = i + 1
-            }
+        waiter?.complete(Unit)
+        // Command channel: make sure the mic is (back) open — but not
+        // into mute/focus-suspension churn (pass-2 L4).
+        if (callActive && !released && !muted && !focusSuspended) {
+            ensureListeningDelayed()
         }
-        if (start < trimmed.length) {
-            trimmed.substring(start).trim()
-                .takeIf { it.isNotEmpty() }?.let { sentences.add(it) }
-        }
-
-        val chunks = mutableListOf<String>()
-        val current = StringBuilder()
-        fun flushCurrent() {
-            if (current.isNotEmpty()) {
-                chunks.add(current.toString())
-                current.setLength(0)
-            }
-        }
-        for (sentence in sentences) {
-            if (sentence.length > MAX_TTS_CHUNK_CHARS) {
-                flushCurrent()
-                // Over-long sentence: emit limit-sized pieces; keep the
-                // final piece in `current` so following sentences can
-                // still pack onto it.
-                var rest = sentence
-                while (rest.length > MAX_TTS_CHUNK_CHARS) {
-                    val space = rest.lastIndexOf(' ', MAX_TTS_CHUNK_CHARS)
-                    val cut = when {
-                        // Word boundary, unless it would leave a tiny
-                        // piece (e.g. one short word then a huge URL).
-                        space >= MAX_TTS_CHUNK_CHARS / 2 -> space
-                        // Never split a surrogate pair across chunks.
-                        rest[MAX_TTS_CHUNK_CHARS - 1].isHighSurrogate() ->
-                            MAX_TTS_CHUNK_CHARS - 1
-                        else -> MAX_TTS_CHUNK_CHARS
-                    }
-                    chunks.add(rest.substring(0, cut).trim())
-                    rest = rest.substring(cut).trimStart()
-                }
-                current.append(rest)
-            } else if (current.isEmpty()) {
-                current.append(sentence)
-            } else if (current.length + 1 + sentence.length <= MAX_TTS_CHUNK_CHARS) {
-                current.append(' ').append(sentence)
-            } else {
-                flushCurrent()
-                current.append(sentence)
-            }
-        }
-        flushCurrent()
-        return chunks.ifEmpty { listOf(trimmed.take(MAX_TTS_CHUNK_CHARS)) }
     }
 
     private fun handleFinalTranscript(text: String) {
         // A result racing stop()/mute must not fire a turn after hang-up.
         if (!callActive || released || muted || focusSuspended) return
         consecutiveErrors = 0
+        touchActivity()
         val activeBridge = ensureBridge()
         val intent = VoiceCommands.classify(
             text, activeBridge.isSpeaking, activeBridge.isRunningTurn,
+            questionPending = activeBridge.questionPending,
         )
         if (activeBridge.isSpeaking && intent == VoiceIntent.AGENT_TURN) {
             // Mic is open during speech for commands; an ordinary sentence
             // heard then is almost always TTS echo of the summary, and
             // queueing it would loop the agent on its own words. Commands
-            // (stop/status/repeat/help/end) still go through.
+            // (stop/status/repeat/help/end) still go through. A sentence
+            // that is NOT recognizably the echo is surfaced in the panel
+            // as heard-but-not-run instead of vanishing (pass-2 M3).
+            if (!isLikelyEcho(text)) {
+                listener.onTranscript(
+                    "শোনা গেছে, কিন্তু বলার মাঝে বলে চালু হয়নি: $text",
+                    isFinal = true,
+                )
+            }
             ensureListeningDelayed()
             return
         }
@@ -693,10 +916,32 @@ class LiveCall(
         // Bridge classifies commands locally (stop cancels the turn,
         // status/repeat/help speak, end hangs up) and queues the rest as
         // agent turns. Phase follows via its notification updates.
-        activeBridge.onFinalTranscript(text)
+        when (activeBridge.onFinalTranscript(text)) {
+            VoiceSubmitResult.QUEUE_FULL -> listener.onTranscript(
+                "কাজের সারি ভরা — এটি চালু হয়নি, আবার বলুন।",
+                isFinal = true,
+            )
+            VoiceSubmitResult.IGNORED_DUPLICATE -> listener.onTranscript(
+                "একই কথা দুবার শোনা গেছে — একবারই চালু হয়েছে।",
+                isFinal = true,
+            )
+            else -> Unit
+        }
         // Reopen the mic at once: থামো/status/end must be hearable while
         // the agent thinks, not only after it finishes speaking.
         ensureListeningDelayed()
+    }
+
+    /** True when [text] mostly overlaps the summary being spoken. */
+    private fun isLikelyEcho(text: String): Boolean {
+        val spoken = lastSpokenText ?: return false
+        val heardWords = VoiceCommands.normalize(text)
+            .split(' ').filter { it.length > 1 }.toSet()
+        if (heardWords.isEmpty()) return true
+        val spokenWords = VoiceCommands.normalize(spoken)
+            .split(' ').filter { it.length > 1 }.toSet()
+        val overlap = heardWords.count { it in spokenWords }
+        return overlap * 5 >= heardWords.size * 3 // >= 60% shared words
     }
 
     private fun onRecognitionError(error: Int) {
@@ -704,75 +949,95 @@ class LiveCall(
         // While a turn runs or TTS speaks, recognizer silence/busy is the
         // normal state of the command channel, not a call failure: reopen
         // it quietly and never overwrite THINKING/SPEAKING with ERROR.
+        // Every path is bounded (pass-2 H1/H2): the counter is reset
+        // only by a real final transcript or finished speech, never by
+        // onReadyForSpeech, and unrecoverable errors end the call via
+        // failFatally instead of leaving a zombie ERROR call holding
+        // the mic FGS + wake lock with a dead mic.
         val bridgeBusy = bridge?.let { it.isRunningTurn || it.isSpeaking } == true
         when (error) {
             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                // Fatal: no retry fixes a missing permission. While busy
+                // the turn/summary finishes first; completeSpeech then
+                // reopens the mic and this fires again, not busy.
                 if (!bridgeBusy) {
-                    setPhase(LiveCallPhase.ERROR)
-                    listener.onError("কথা বলতে মাইক্রোফোনের অনুমতি লাগবে।")
+                    failFatally("কথা বলতে মাইক্রোফোনের অনুমতি লাগবে।")
+                }
+            }
+            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
+                if (!bridgeBusy) {
+                    failFatally(
+                        "এই ফোনে বাংলা ভয়েস চেনা যাচ্ছে না — লিখে কথা বলুন।"
+                    )
+                } else {
+                    ensureListeningDelayed(errorBackoffMs())
                 }
             }
             SpeechRecognizer.ERROR_NO_MATCH,
             SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                if (bridgeBusy) {
-                    ensureListeningDelayed()
-                } else {
-                    // Silence / unintelligible: keep the call alive, bounded.
-                    consecutiveErrors++
-                    if (consecutiveErrors > MAX_CONSECUTIVE_ERRORS) {
+                consecutiveErrors++
+                when {
+                    bridgeBusy ->
+                        // Command channel during a turn: keep reopening
+                        // (থামো must stay hearable) but with growing
+                        // delay instead of a tight restart loop.
+                        ensureListeningDelayed(errorBackoffMs())
+                    consecutiveErrors > MAX_CONSECUTIVE_ERRORS -> {
+                        // Silence: stop restarting, say so, wait for a
+                        // tap; the idle watchdog ends a forgotten call.
+                        restartSeq++
                         setPhase(LiveCallPhase.IDLE)
                         listener.onError("শুনতে পাচ্ছি না — ট্যাপ করে আবার বলুন।")
-                    } else {
-                        ensureListeningDelayed()
                     }
-                }
-            }
-            SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
-            SpeechRecognizer.ERROR_CLIENT -> {
-                if (bridgeBusy) {
-                    ensureListeningDelayed(BUSY_RETRY_DELAY_MS)
-                } else {
-                    // Bounded: a permanently busy/dead recognizer (another
-                    // app holding the mic) must not retry forever.
-                    consecutiveErrors++
-                    if (consecutiveErrors > MAX_CONSECUTIVE_ERRORS) {
-                        setPhase(LiveCallPhase.ERROR)
-                        listener.onError("ভয়েসে সমস্যা হচ্ছে — ট্যাপ করে আবার চেষ্টা করুন।")
-                    } else {
-                        ensureListeningDelayed(BUSY_RETRY_DELAY_MS)
-                    }
+                    else -> ensureListeningDelayed()
                 }
             }
             SpeechRecognizer.ERROR_NETWORK,
             SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
             SpeechRecognizer.ERROR_SERVER -> {
-                if (bridgeBusy) {
-                    // Turn continues; command channel retries boundedly and
-                    // completeSpeech reopens it after the summary.
-                    consecutiveErrors++
-                    if (consecutiveErrors <= MAX_CONSECUTIVE_ERRORS) {
-                        ensureListeningDelayed(BUSY_RETRY_DELAY_MS)
+                // One transient blip must not kill voice input for the
+                // whole call (H2): bounded exponential-backoff retry,
+                // then an honest end instead of a zombie.
+                consecutiveErrors++
+                if (consecutiveErrors > MAX_NETWORK_ERRORS) {
+                    if (!bridgeBusy) {
+                        failFatally(
+                            "ইন্টারনেট সংযোগে সমস্যা — ভয়েস চেনা যাচ্ছে না, কল শেষ করা হলো।"
+                        )
                     }
+                    // Busy: completeSpeech resets the budget and reopens.
                 } else {
-                    setPhase(LiveCallPhase.ERROR)
-                    listener.onError("ইন্টারনেট সংযোগে সমস্যা — ভয়েস চেনা যাচ্ছে না।")
+                    ensureListeningDelayed(errorBackoffMs())
                 }
             }
             else -> {
-                if (!bridgeBusy) {
-                    setPhase(LiveCallPhase.ERROR)
-                    listener.onError("ভয়েসে সমস্যা হয়েছে — ট্যাপ করে আবার চেষ্টা করুন।")
+                // ERROR_RECOGNIZER_BUSY / ERROR_CLIENT / ERROR_AUDIO / …
+                consecutiveErrors++
+                if (consecutiveErrors > MAX_CONSECUTIVE_ERRORS) {
+                    if (!bridgeBusy) {
+                        failFatally(
+                            "ভয়েসে সমস্যা হচ্ছে — কল শেষ করা হলো, আবার চেষ্টা করুন।"
+                        )
+                    }
+                } else {
+                    ensureListeningDelayed(errorBackoffMs())
                 }
             }
         }
     }
 
     private val recognitionListener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) {
-            consecutiveErrors = 0 // recognizer healthy again
-        }
+        // NOTE: no consecutiveErrors reset here (pass-2 H1) — this fires
+        // on every restart, which made the error bound unreachable and
+        // looped a silent background call forever. Only a real final
+        // transcript / finished speech resets the counter.
+        override fun onReadyForSpeech(params: Bundle?) = Unit
         override fun onBeginningOfSpeech() = Unit
-        override fun onRmsChanged(rmsdB: Float) = listener.onRms(rmsdB)
+        override fun onRmsChanged(rmsdB: Float) {
+            if (!callActive || released || muted || focusSuspended) return
+            listener.onRms(rmsdB)
+        }
         override fun onBufferReceived(buffer: ByteArray?) = Unit
         override fun onEndOfSpeech() = Unit
 
@@ -794,6 +1059,10 @@ class LiveCall(
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
+            // Same guard as finals (pass-2 M9): a racing partial after
+            // mute/hang-up/focus-loss must not barge in or resurrect a
+            // transcript line.
+            if (!callActive || released || muted || focusSuspended) return
             val text = partialResults
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.firstOrNull()?.trim().orEmpty()
@@ -817,20 +1086,39 @@ class LiveCall(
         override fun onStart(utteranceId: String?) = Unit
 
         override fun onDone(utteranceId: String?) {
-            post { if (utteranceId == currentUtteranceId) completeSpeech() }
+            post {
+                activeUtteranceIds.remove(utteranceId)
+                if (utteranceId == currentUtteranceId) completeSpeech()
+            }
         }
 
         @Deprecated("Deprecated in API 21; kept for older TTS engines")
-        override fun onError(utteranceId: String?) {
-            post { if (utteranceId == currentUtteranceId) completeSpeech() }
-        }
+        override fun onError(utteranceId: String?) = onUtteranceError(utteranceId)
 
-        override fun onError(utteranceId: String?, errorCode: Int) {
-            post { if (utteranceId == currentUtteranceId) completeSpeech() }
+        override fun onError(utteranceId: String?, errorCode: Int) =
+            onUtteranceError(utteranceId)
+
+        private fun onUtteranceError(utteranceId: String?) {
+            post {
+                // Intermediate chunk failure: count it, keep speaking
+                // the rest, report at completion (pass-2 L2).
+                if (activeUtteranceIds.remove(utteranceId) &&
+                    utteranceId != currentUtteranceId
+                ) {
+                    failedChunks++
+                }
+                if (utteranceId == currentUtteranceId) {
+                    failedChunks++
+                    completeSpeech()
+                }
+            }
         }
 
         override fun onStop(utteranceId: String?, interrupted: Boolean) {
-            post { if (utteranceId == currentUtteranceId) completeSpeech() }
+            post {
+                activeUtteranceIds.remove(utteranceId)
+                if (utteranceId == currentUtteranceId) completeSpeech()
+            }
         }
     }
 
@@ -840,6 +1128,19 @@ class LiveCall(
         const val MAX_TTS_CHUNK_CHARS = 3_900
         const val RESTART_DELAY_MS = 350L
         const val BUSY_RETRY_DELAY_MS = 800L
+        const val MAX_RETRY_DELAY_MS = 4_000L
         const val MAX_CONSECUTIVE_ERRORS = 5
+        const val MAX_NETWORK_ERRORS = 8
+        /** Silent call with no turn/speech ends itself (pass-2 H1). */
+        const val IDLE_CALL_TIMEOUT_MS = 5 * 60_000L
+        /** Permanent focus loss never sends GAIN (pass-2 H5 backstop). */
+        const val FOCUS_LOSS_TIMEOUT_MS = 5 * 60_000L
+        const val IDLE_CHECK_MS = 30_000L
+        const val TTS_INIT_TIMEOUT_MS = 10_000L
+        const val SPEECH_WATCHDOG_TICK_MS = 500L
+        const val SPEECH_TIMEOUT_BASE_MS = 3_000L
+        /** ~5.5 chars/sec floor: far slower than real TTS at 0.95 rate. */
+        const val SPEECH_TIMEOUT_PER_CHAR_MS = 180L
+        const val SPEECH_TOTAL_CAP_MS = 10 * 60_000L
     }
 }

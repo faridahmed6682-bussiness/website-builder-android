@@ -1,5 +1,8 @@
 package com.farid.websitebuilder
 
+import com.farid.websitebuilder.auth.FirestoreSyncRules
+import com.farid.websitebuilder.auth.SiteClient
+import com.farid.websitebuilder.auth.SiteJson
 import com.farid.websitebuilder.keys.AddKeyResult
 import com.farid.websitebuilder.keys.BulkAddResult
 import com.farid.websitebuilder.keys.KeyCodec
@@ -120,6 +123,16 @@ class KeysPrefixDetectionTest {
         }
         // Dot, underscore and dash are allowed inside the value.
         assertTrue(KeyCodec.looksWellFormed(KeyProvider.CUSTOM, "sk-abc_def.ghi-jkl_mno.pqr"))
+        // Custom providers may issue base64-ish keys with + / = (L7).
+        assertTrue(
+            KeyCodec.looksWellFormed(
+                KeyProvider.CUSTOM,
+                "AbC+dEf/GhI+jKl/MnO+pQr=",
+            ),
+        )
+        assertFalse(
+            KeyCodec.looksWellFormed(KeyProvider.GEMINI, "AIza" + "A".repeat(28) + "+="),
+        )
     }
 
     @Test
@@ -263,9 +276,14 @@ class KeyPoolFailureClassificationTest {
         assertTrue(KeyPoolRules.isDailyLimit(null, "Quota exceeded for requests per day"))
         assertTrue(KeyPoolRules.isDailyLimit(null, "Daily limit reached"))
         assertTrue(KeyPoolRules.isDailyLimit(null, "RPD limit exceeded"))
-        assertTrue(KeyPoolRules.isDailyLimit(null, "RESOURCE_EXHAUSTED: quota exceeded"))
         // Matching is case-insensitive.
-        assertTrue(KeyPoolRules.isDailyLimit(null, "QUOTA EXCEEDED"))
+        assertTrue(KeyPoolRules.isDailyLimit(null, "DAILY LIMIT"))
+        assertTrue(
+            KeyPoolRules.isDailyLimit(
+                null,
+                "Rate limit exceeded: free-models-per-day",
+            ),
+        )
     }
 
     @Test
@@ -273,6 +291,30 @@ class KeyPoolFailureClassificationTest {
         assertFalse(KeyPoolRules.isDailyLimit(null, "quota exceeded per minute"))
         assertFalse(KeyPoolRules.isDailyLimit(null, "requests per minute limit"))
         assertFalse(KeyPoolRules.isDailyLimit(null, "tokens per minute exceeded"))
+        // Real Gemini metric names (L1/L12).
+        assertFalse(
+            KeyPoolRules.isDailyLimit(
+                null,
+                "Quota exceeded for quota metric " +
+                    "'generativelanguage.googleapis.com/" +
+                    "generate_content_free_tier_requests' and limit " +
+                    "'GenerateRequestsPerMinutePerProjectPerModel-FreeTier'",
+            ),
+        )
+        assertTrue(
+            KeyPoolRules.isDailyLimit(
+                null,
+                "Quota exceeded for quota metric " +
+                    "'generativelanguage.googleapis.com/" +
+                    "generate_content_free_tier_requests' and limit " +
+                    "'GenerateRequestsPerDayPerProjectPerModel-FreeTier'",
+            ),
+        )
+        // Bare quota with no metric is unknown: RPM, not a day park.
+        assertFalse(
+            KeyPoolRules.isDailyLimit(null, "RESOURCE_EXHAUSTED: quota exceeded"),
+        )
+        assertFalse(KeyPoolRules.isDailyLimit(null, "QUOTA EXCEEDED"))
     }
 
     @Test
@@ -501,5 +543,212 @@ class KeysCodecTest {
         assertEquals(1, result.exists)
         assertEquals(1, result.unrecognized)
         assertEquals(1, result.invalid)
+    }
+}
+
+class KeyPoolFailureDecisionTest {
+
+    private val now = Instant.parse("2026-12-14T20:00:00Z").toEpochMilli()
+
+    @Test
+    fun `401 disables permanently`() {
+        val d = KeyPoolRules.failureDecision(401, null, null, now)
+        assertTrue(d.disable)
+        assertEquals(KeyLimitKind.DISABLED, d.limitKind)
+        assertEquals(0L, d.cooldownUntilMs)
+    }
+
+    @Test
+    fun `leaked key 403 disables like 401, plain 403 parks 15 minutes`() {
+        val leaked = KeyPoolRules.failureDecision(
+            403,
+            null,
+            "PERMISSION_DENIED: API key was reported as leaked. " +
+                "Please use another API key.",
+            now,
+        )
+        assertTrue(leaked.disable)
+        assertEquals(KeyLimitKind.DISABLED, leaked.limitKind)
+
+        val plain = KeyPoolRules.failureDecision(
+            403, null, "PERMISSION_DENIED: model not available", now,
+        )
+        assertFalse(plain.disable)
+        assertEquals(KeyLimitKind.ERROR, plain.limitKind)
+        assertEquals(now + KeyPoolRules.FORBIDDEN_PARK_MS, plain.cooldownUntilMs)
+    }
+
+    @Test
+    fun `429 rpm parks max of 65s and retry-after, rpd parks to pacific midnight`() {
+        val rpm = KeyPoolRules.failureDecision(429, null, "per minute", now)
+        assertEquals(KeyLimitKind.RPM, rpm.limitKind)
+        assertEquals(now + 65_000L, rpm.cooldownUntilMs)
+
+        val rpmRetry = KeyPoolRules.failureDecision(429, 120, "per minute", now)
+        assertEquals(now + 120_000L, rpmRetry.cooldownUntilMs)
+
+        val rpd = KeyPoolRules.failureDecision(429, null, "per day", now)
+        assertEquals(KeyLimitKind.RPD, rpd.limitKind)
+        assertEquals(KeyPoolRules.nextPacificMidnightMs(now), rpd.cooldownUntilMs)
+    }
+
+    @Test
+    fun `400 and 404 never park, other errors park 60s`() {
+        for (code in listOf(400, 404)) {
+            val d = KeyPoolRules.failureDecision(code, null, "bad request", now)
+            assertFalse(d.disable)
+            assertEquals(KeyLimitKind.NONE, d.limitKind)
+            assertEquals(0L, d.cooldownUntilMs)
+        }
+        for (code in listOf(0, 500, 503)) {
+            val d = KeyPoolRules.failureDecision(code, null, null, now)
+            assertEquals(KeyLimitKind.ERROR, d.limitKind)
+            assertEquals(now + KeyPoolRules.ERROR_COOLDOWN_MS, d.cooldownUntilMs)
+        }
+    }
+
+    @Test
+    fun `success clears only rpm and error parks never rpd`() {
+        assertTrue(KeyPoolRules.successClearsPark(KeyLimitKind.RPM))
+        assertTrue(KeyPoolRules.successClearsPark(KeyLimitKind.ERROR))
+        assertFalse(KeyPoolRules.successClearsPark(KeyLimitKind.RPD))
+        assertFalse(KeyPoolRules.successClearsPark(KeyLimitKind.DISABLED))
+        assertFalse(KeyPoolRules.successClearsPark(KeyLimitKind.NONE))
+    }
+}
+
+class KeysCodecHardeningTest {
+
+    @Test
+    fun `hint is provider prefix only, no secret characters`() {
+        assertEquals("AIza", KeyCodec.hintFor(KeyProvider.GEMINI, GEMINI_1))
+        assertEquals("AQ.", KeyCodec.hintFor(KeyProvider.GEMINI, GEMINI_AQ))
+        assertEquals("gsk_", KeyCodec.hintFor(KeyProvider.GROQ, GROQ_1))
+        assertEquals(
+            "sk-or-",
+            KeyCodec.hintFor(KeyProvider.OPENROUTER, OPENROUTER_1),
+        )
+        assertEquals("sk-", KeyCodec.hintFor(KeyProvider.CUSTOM, CUSTOM_1))
+        // Unknown custom value reveals nothing of the value itself.
+        assertEquals(
+            "custom",
+            KeyCodec.hintFor(KeyProvider.CUSTOM, "z".repeat(24)),
+        )
+    }
+
+    @Test
+    fun `new ids are random uuids, not value fingerprints`() {
+        val a = KeyCodec.newId()
+        val b = KeyCodec.newId()
+        assertTrue(a.startsWith("key-"))
+        assertTrue(a != b)
+        assertTrue(a != KeyCodec.idFor(GEMINI_1))
+    }
+
+    @Test
+    fun `group labels normalise case and whitespace`() {
+        assertEquals("gmail1", KeyCodec.normalizeGroup("  Gmail1 "))
+        assertEquals("gmail1", KeyCodec.normalizeGroup("GMAIL1"))
+        assertEquals("", KeyCodec.normalizeGroup("   "))
+    }
+
+    @Test
+    fun `bulk cap keeps first tokens and counts dropped`() {
+        val many = (1..250).map { "token-$it" }
+        val (kept, dropped) = KeyCodec.capBulk(many)
+        assertEquals(KeyCodec.MAX_BULK_TOKENS, kept.size)
+        assertEquals(50, dropped)
+        val (keptSmall, droppedSmall) = KeyCodec.capBulk(listOf(GEMINI_1))
+        assertEquals(listOf(GEMINI_1), keptSmall)
+        assertEquals(0, droppedSmall)
+    }
+
+    @Test
+    fun `env parsing does not eat base64 custom keys`() {
+        val custom = "AbCdEfGhIjKlMnOpQrStUvWx=="
+        assertEquals(custom, KeyCodec.cleanToken(custom))
+        assertEquals(GEMINI_1, KeyCodec.cleanToken("GEMINI_API_KEY=$GEMINI_1"))
+    }
+}
+
+class AuthSliceRulesTest {
+
+    @Test
+    fun `firestore uid validation rejects path escapes`() {
+        assertTrue(FirestoreSyncRules.isValidUid("abcXYZ_123-xyz"))
+        assertFalse(FirestoreSyncRules.isValidUid("a/b/c"))
+        assertFalse(FirestoreSyncRules.isValidUid("../other"))
+        assertFalse(FirestoreSyncRules.isValidUid(""))
+        assertFalse(FirestoreSyncRules.isValidUid(null))
+        assertFalse(FirestoreSyncRules.isValidUid("a".repeat(129)))
+        assertFalse(FirestoreSyncRules.isValidUid("uid with spaces"))
+    }
+
+    @Test
+    fun `future stamps clamp to now plus small skew`() {
+        val now = 1_000_000L
+        assertEquals(now, FirestoreSyncRules.clampStamp(now, now))
+        assertEquals(
+            now + FirestoreSyncRules.MAX_SKEW_MS,
+            FirestoreSyncRules.clampStamp(now + 86_400_000L, now),
+        )
+        assertEquals(0L, FirestoreSyncRules.clampStamp(-5L, now))
+    }
+
+    @Test
+    fun `extras and chain overrides are capped and sanitised`() {
+        val extras = FirestoreSyncRules.sanitizeExtras(
+            mapOf(
+                "ok_field" to "v",
+                "__reserved__" to "x",
+                "bad-key" to "x",
+                "nested" to mapOf("a" to 1),
+            ),
+        )
+        assertEquals(setOf("ok_field"), extras.keys)
+        val chain = FirestoreSyncRules.sanitizeChainOverrides(
+            mapOf("a" to "b", "__x__" to "y", "" to "z"),
+        )
+        assertEquals(mapOf("a" to "b"), chain)
+    }
+
+    @Test
+    fun `pairing cookie parsing is strict`() {
+        val id = "0123456789abcdef0123456789abcdef"
+        assertEquals(
+            id,
+            SiteClient.parsePairingCookie(
+                "nexus_pair_id=$id; Path=/; HttpOnly",
+            ),
+        )
+        assertNull(SiteClient.parsePairingCookie("other=$id; Path=/"))
+        assertNull(SiteClient.parsePairingCookie("nexus_pair_id=short; Path=/"))
+        assertNull(
+            SiteClient.parsePairingCookie(
+                "nexus_pair_id=${id.uppercase()}; Path=/",
+            ),
+        )
+        assertNull(SiteClient.parsePairingCookie("nexus_pair_id="))
+    }
+
+    @Test
+    fun `site json depth cap degrades to empty instead of throwing`() {
+        val deep = "[".repeat(200) + "]".repeat(200)
+        assertEquals(emptyMap<String, Any?>(), SiteJson.parseObject(deep))
+        assertEquals(
+            mapOf("a" to 1.0),
+            SiteJson.parseObject("{\"a\":1}"),
+        )
+    }
+
+    @Test
+    fun `server error text is capped and control-stripped`() {
+        assertNull(SiteClient.sanitizeServerError(null))
+        assertNull(SiteClient.sanitizeServerError("   "))
+        val cleaned = SiteClient.sanitizeServerError(
+            "bad\u0007error " + "x".repeat(500),
+        )
+        assertTrue(cleaned != null && cleaned.length <= 200)
+        assertFalse(cleaned!!.contains('\u0007'))
     }
 }

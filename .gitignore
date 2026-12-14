@@ -16,3 +16,7 @@ cookies.txt
 *.key
 *.p12
 keystore.properties
+# CI release artefacts / local APK copies
+dist/
+*.apk
+*.aab

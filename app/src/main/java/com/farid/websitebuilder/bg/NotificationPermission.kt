@@ -135,6 +135,26 @@ object NotificationPermission {
         )
     }
 
+    /**
+     * BG-04 settings-row entry point: one tap does the right thing —
+     * system settings once permanently denied (the prompt would never
+     * show again), otherwise the in-context request. Wire a settings
+     * row to this; the automatic ask stays [maybeRequestOnce] at the
+     * first background job / live call, never cold on first launch.
+     * Returns true when a dialog, prompt, or settings page was shown.
+     */
+    fun requestForSettings(
+        activity: Activity,
+        launcher: ActivityResultLauncher<String>,
+    ): Boolean {
+        if (!needsPermission(activity)) return false
+        if (isPermanentlyDenied(activity)) {
+            openNotificationSettings(activity)
+            return true
+        }
+        return requestInContext(activity, launcher)
+    }
+
     /** Open this app's system notification-settings page. */
     fun openNotificationSettings(context: Context) {
         val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

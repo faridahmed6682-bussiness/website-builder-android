@@ -1,0 +1,131 @@
+package com.farid.websitebuilder
+
+import com.farid.websitebuilder.chat.ProjectFileException
+import com.farid.websitebuilder.chat.ProjectFiles
+import java.io.File
+import java.nio.file.Files
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+/**
+ * ProjectFiles traversal/secret/symlink regressions (audit pass 2
+ * H8/M8/M9): symlink cycles must terminate, secret existence must
+ * not leak, and edits must never mangle non-UTF-8 files.
+ */
+class ProjectFilesTest {
+
+    @get:Rule
+    val tmp = TemporaryFolder()
+
+    private fun project(): ProjectFiles = ProjectFiles(File(tmp.root, "project"))
+
+    private fun symlink(link: File, target: File) {
+        Files.createSymbolicLink(link.toPath(), target.toPath())
+    }
+
+    @Test
+    fun `symlink cycle does not hang list or search`() {
+        val files = project()
+        files.write("a/index.html", "<h1>needle</h1>")
+        files.write("top.txt", "needle here")
+        // a/link -> project root: a cycle if descended into.
+        symlink(File(files.root, "a/link"), files.root)
+        val listed = files.list()
+        assertEquals(
+            listed.map { it.path }.distinct().size,
+            listed.size,
+        )
+        val matches = files.search("needle")
+        assertEquals(2, matches.size)
+    }
+
+    @Test
+    fun `secret existence and info do not leak`() {
+        val files = project()
+        File(files.root, ".env").writeText("KEY=secret")
+        File(files.root, "google-services.json").writeText("{}")
+        File(files.root, "wp-config.php").writeText("<?php")
+        File(files.root, "auth.p8").writeText("key")
+        File(files.root, "app.credentials").writeText("x")
+        File(files.root, "index.html").writeText("<h1>ok</h1>")
+        for (secret in listOf(
+            ".env", "google-services.json", "wp-config.php",
+            "auth.p8", "app.credentials", ".pgpass", "access_key.json",
+        )) {
+            assertFalse(secret, files.exists(secret))
+            assertNull(secret, files.info(secret))
+            assertTrue(secret, ProjectFiles.isSecretPath(secret))
+        }
+        assertTrue(files.exists("index.html"))
+        assertEquals("index.html", files.info("index.html")?.path)
+        val listed = files.list().map { it.path }
+        assertFalse(".env" in listed)
+        assertFalse("google-services.json" in listed)
+    }
+
+    @Test
+    fun `traversal and secret reads are refused`() {
+        val files = project()
+        files.write("index.html", "ok")
+        for (bad in listOf("../outside.txt", "/etc/passwd", "a/../../x")) {
+            try {
+                files.read(bad)
+                fail("must refuse $bad")
+            } catch (expected: ProjectFileException) {
+                // expected
+            }
+        }
+        File(files.root, ".env").writeText("KEY=secret")
+        symlink(File(files.root, "innocent.txt"), File(files.root, ".env"))
+        try {
+            files.read("innocent.txt")
+            fail("symlink to secret must be refused")
+        } catch (expected: ProjectFileException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun `edit refuses non-utf8 instead of mangling it`() {
+        val files = project()
+        val file = File(files.root, "latin.txt")
+        // 0xE9 alone is invalid UTF-8, and there is no NUL byte.
+        file.writeBytes(byteArrayOf(0x63, 0x61, 0x66, 0xE9.toByte()))
+        try {
+            files.edit("latin.txt", "caf", "tea")
+            fail("non-UTF-8 edit must be refused")
+        } catch (expected: ProjectFileException) {
+            // expected
+        }
+        assertEquals(4, file.readBytes().size)
+    }
+
+    @Test
+    fun `write through dangling symlink to secret is refused`() {
+        val files = project()
+        symlink(File(files.root, "innocent.txt"), File(files.root, ".env"))
+        try {
+            files.write("innocent.txt", "KEY=planted")
+            fail("dangling symlink to .env must be refused")
+        } catch (expected: ProjectFileException) {
+            // expected
+        }
+        assertFalse(File(files.root, ".env").exists())
+        // Creating a brand-new .env at its own literal path stays allowed.
+        files.write(".env", "KEY=mine")
+        assertTrue(File(files.root, ".env").isFile)
+        // But overwriting it afterwards is refused.
+        try {
+            files.write(".env", "KEY=other")
+            fail("overwriting a secret must be refused")
+        } catch (expected: ProjectFileException) {
+            // expected
+        }
+    }
+}

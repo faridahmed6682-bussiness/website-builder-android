@@ -9,17 +9,29 @@ package com.farid.websitebuilder.connectors
  * read from preferences (see [ConnectorConfig]). OAuth client *secrets* are
  * never used on-device — the OAuth flow is authorization-code + PKCE, which
  * is the correct public-client flow for a mobile app.
+ *
+ * Honesty rules (pass-2 audit H1/H3): a connector is only presented as
+ * connectable when a real consumer exists for its token. Google
+ * Gmail/Calendar/Drive have read-only consumers + agent tools
+ * (GoogleOAuth.kt) and request only the read scopes those consumers use.
+ * Facebook (token exchange needs a client secret, which must never ship
+ * in the APK) and the PAT services with no consumer yet are marked
+ * [ConnectorDef.available] = false with a Bengali reason instead of
+ * launching a flow that can never succeed or storing a dead token.
+ * WhatsApp is a share-intent stopgap only ([ConnectorAuthType.SHARE]):
+ * outbound hand-off to the WhatsApp app, no receiving, no agent channel.
  */
 
-enum class ConnectorAuthType { OAUTH, PAT }
+enum class ConnectorAuthType { OAUTH, PAT, SHARE }
 
 /**
  * @property id stable machine id, used as the storage key. Never rename.
  * @property name display name.
  * @property descriptionBn one-line Bengali description for the list UI.
  * @property authType how the user connects.
- * @property scopes OAuth scopes requested, or — for PAT connectors — the
- *   token scopes/permissions the user should grant when creating the token.
+ * @property scopes OAuth scopes requested, or — for PAT connectors —
+ *   guidance on the token to create (not necessarily real provider
+ *   scope names; the dialog labels them as guidance).
  * @property configNeededByDefault true when the connector cannot work until
  *   extra configuration exists (for OAuth: a client id in preferences).
  *   PAT connectors need no app-side config, only the user's own token.
@@ -27,6 +39,9 @@ enum class ConnectorAuthType { OAUTH, PAT }
  * @property tokenEndpoint OAuth token URL (null for PAT).
  * @property tokenHelpUrl where the user creates a PAT / OAuth app.
  * @property tokenHelpBn short Bengali hint shown in the connect dialog.
+ * @property available false when no working consumer/exchange exists yet;
+ *   the card shows [unavailableReasonBn] and never starts a doomed flow.
+ * @property unavailableReasonBn Bengali explanation shown when unavailable.
  */
 data class ConnectorDef(
     val id: String,
@@ -39,8 +54,13 @@ data class ConnectorDef(
     val tokenEndpoint: String? = null,
     val tokenHelpUrl: String? = null,
     val tokenHelpBn: String = "",
+    val available: Boolean = true,
+    val unavailableReasonBn: String = "",
 ) {
     val isOAuth: Boolean get() = authType == ConnectorAuthType.OAUTH
+
+    /** WhatsApp stopgap: share intent only, never a stored credential. */
+    val isShareOnly: Boolean get() = authType == ConnectorAuthType.SHARE
 
     /** Gmail / Calendar / Drive: Google installed-app OAuth rules apply. */
     val isGoogle: Boolean get() = id in GOOGLE_IDS
@@ -53,7 +73,8 @@ data class ConnectorDef(
      * accepts the reversed client ID as the scheme (see [redirectUriFor]).
      * `websitebuilder://oauth/<id>` therefore always failed at Google with
      * `redirect_uri_mismatch`. Kept for providers that accept any scheme
-     * the app registers in the manifest (e.g. Facebook).
+     * the app registers in the manifest (e.g. Facebook, once its
+     * server-side exchange exists).
      */
     val redirectUri: String get() = "websitebuilder://oauth/$id"
 
@@ -68,9 +89,11 @@ data class ConnectorDef(
      * `com.googleusercontent.apps.<client-id-prefix>:/oauth2redirect/<id>`
      * — the reversed client ID as scheme, single slash, connector id as
      * the last path segment so the callback knows which connector
-     * finished. NOTE: Android can only deliver this redirect if the
-     * manifest declares an intent-filter for that exact scheme, which is
-     * only known once a client id exists — see GoogleOAuth doc.
+     * finished. Android can only deliver this redirect if the manifest
+     * declares an intent-filter for that exact scheme, which is baked in
+     * at build time from GOOGLE_OAUTH_CLIENT_ID; the launch path checks
+     * that the runtime client id resolves to this app before opening the
+     * browser (see ConnectorOAuth.launch).
      */
     fun redirectUriFor(clientId: String?): String? =
         if (isGoogle) googleRedirectUri(clientId, id) else redirectUri
@@ -88,6 +111,13 @@ data class ConnectorDef(
  * the browser, far from the actual mistake (a wrong/pasted-truncated id).
  */
 internal fun googleRedirectUri(clientId: String?, connectorId: String): String? {
+    val scheme = googleRedirectScheme(clientId) ?: return null
+    if (connectorId.isBlank() || !connectorId.all { it in 'a'..'z' || it == '_' }) return null
+    return "$scheme:/oauth2redirect/$connectorId"
+}
+
+/** The manifest intent-filter scheme for a Google client id, or null. Pure. */
+internal fun googleRedirectScheme(clientId: String?): String? {
     val id = clientId?.trim()?.lowercase() ?: return null
     val suffix = ".apps.googleusercontent.com"
     if (!id.endsWith(suffix)) return null
@@ -98,9 +128,120 @@ internal fun googleRedirectUri(clientId: String?, connectorId: String): String? 
     if (prefix.isEmpty() || !prefix.all { it in 'a'..'z' || it in '0'..'9' || it == '-' }) {
         return null
     }
-    if (connectorId.isBlank() || !connectorId.all { it in 'a'..'z' || it == '_' }) return null
-    return "com.googleusercontent.apps.$prefix:/oauth2redirect/$connectorId"
+    return "com.googleusercontent.apps.$prefix"
 }
+
+/**
+ * Canonical form of a client id as stored/sent. Google ids are
+ * case-insensitive in the redirect scheme but were previously sent
+ * verbatim, so an upper-case paste produced a lowercase scheme with an
+ * upper-case client_id (pass-2 L3). Normalise once, here. Pure.
+ */
+internal fun normalizeClientId(def: ConnectorDef, raw: String?): String? {
+    val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return if (def.isGoogle) trimmed.lowercase() else trimmed
+}
+
+/**
+ * Validate a client id BEFORE it is stored (pass-2 M5): a pasted client
+ * *secret* must never land in plaintext prefs or a browser URL. Returns
+ * a Bengali error, or null when acceptable. Blank means "clear it" and
+ * is allowed. Pure; unit-tested.
+ */
+internal fun clientIdValidationErrorBn(def: ConnectorDef, raw: String?): String? {
+    val value = raw?.trim().orEmpty()
+    if (value.isEmpty()) return null
+    // Google client secrets start with GOCSPX-; no client id of any
+    // provider here contains whitespace.
+    if (value.startsWith("GOCSPX-", ignoreCase = true) || value.any { it.isWhitespace() }) {
+        return "এটা Client Secret মনে হচ্ছে — Secret এখানে দেবেন না, শুধু Client ID দিন।"
+    }
+    return when {
+        def.isGoogle ->
+            if (googleRedirectUri(value, def.id) == null) {
+                "Client ID ঠিক ফরম্যাটে নেই — Android client ID " +
+                    "(.apps.googleusercontent.com দিয়ে শেষ) বসান।"
+            } else {
+                null
+            }
+        def.id == Connectors.FACEBOOK_PAGE.id ->
+            if (!value.all { it in '0'..'9' }) {
+                "Facebook App ID শুধু সংখ্যা হয় — App Secret দেবেন না।"
+            } else {
+                null
+            }
+        else ->
+            if (value.length < 8 || !value.all {
+                    it.isLetterOrDigit() || it == '.' || it == '_' || it == '-'
+                }
+            ) {
+                "Client ID ঠিক ফরম্যাটে নেই — আবার দেখে বসান, Secret দেবেন না।"
+            } else {
+                null
+            }
+    }
+}
+
+/**
+ * Requested scopes missing from the provider's granted-scope string
+ * (pass-2 M2: Google granular consent lets the user uncheck scopes).
+ * An absent/blank granted string returns empty — some providers omit
+ * the field, and the verify call then decides. Pure; unit-tested.
+ */
+internal fun missingGrantedScopes(requested: List<String>, granted: String?): List<String> {
+    if (granted.isNullOrBlank()) return emptyList()
+    val grantedSet = granted.split(' ', ',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+    return requested.filter { scope ->
+        scope !in grantedSet &&
+            // Google sometimes echoes the short form of its own scopes.
+            scope.removePrefix("https://www.googleapis.com/auth/") !in grantedSet
+    }
+}
+
+/**
+ * wa.me share URL for the WhatsApp stopgap, or null for an unusable
+ * number. [phone] may be blank (WhatsApp then asks whom to send to);
+ * otherwise digits only after stripping +, spaces and dashes, 7–15
+ * digits (ITU E.164 bounds). Message is percent-encoded. Pure.
+ */
+internal fun whatsAppShareUrl(phone: String?, message: String): String? {
+    val digits = phone.orEmpty().filter { it in '0'..'9' }
+    if (digits.isNotEmpty() && digits.length !in 7..15) return null
+    val base = if (digits.isEmpty()) "https://wa.me/" else "https://wa.me/$digits"
+    val text = message.trim()
+    return if (text.isEmpty()) base else base + "?text=" + percentEncode(text)
+}
+
+private fun percentEncode(value: String): String {
+    val out = StringBuilder()
+    for (byte in value.toByteArray(Charsets.UTF_8)) {
+        val c = byte.toInt().toChar()
+        if (c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' ||
+            c == '-' || c == '_' || c == '.' || c == '~'
+        ) {
+            out.append(c)
+        } else {
+            out.append('%')
+            out.append("%02X".format(byte.toInt() and 0xFF))
+        }
+    }
+    return out.toString()
+}
+
+/** Numbered Google setup checklist (pass-2 M4), shared by the three cards. */
+private fun googleHelpBn(apiName: String): String =
+    "ধাপে ধাপে করুন:\n" +
+        "১) Google Cloud Console-এ একটি প্রজেক্ট বেছে নিন/বানান, তারপর " + apiName +
+        " চালু (Enable) করুন — API চালু না থাকলে সংযোগ হলেও কাজ করবে না।\n" +
+        "২) OAuth consent screen সেট করুন (External)। Testing অবস্থায় থাকলে নিজের " +
+        "Gmail-কে Test user হিসেবে যোগ করুন; মনে রাখবেন Testing-এ refresh token " +
+        "৭ দিনে মেয়াদ শেষ হয়, তখন আবার যুক্ত করতে হবে।\n" +
+        "৩) Android ধরনের OAuth client বানান (package: com.farid.websitebuilder, " +
+        "অ্যাপের pinned release SHA-1 fingerprint দিয়ে — CI রানের summary-তে পাবেন)।\n" +
+        "৪) সেই Client ID এখানে বসান। একই Client ID Gmail/Calendar/Drive তিনটিতেই " +
+        "চলবে, আর তা অ্যাপ বানানোর সময় দেওয়া GOOGLE_OAUTH_CLIENT_ID-এর সঙ্গে " +
+        "হুবহু মিলতে হবে — না মিললে সাইন-ইন শেষে অ্যাপে ফিরতে পারবে না।\n" +
+        "Redirect URI আলাদা করে বসাতে হয় না — তা Client ID থেকেই তৈরি হয়।"
 
 object Connectors {
 
@@ -125,59 +266,53 @@ object Connectors {
     val GMAIL = ConnectorDef(
         id = "gmail",
         name = "Gmail",
-        descriptionBn = "ইমেইল পড়া ও পাঠানো",
+        // Read-only consumer + tools exist (GoogleOAuth.kt); no send
+        // scope is requested until a send feature actually ships.
+        descriptionBn = "ইমেইল পড়া (শুধু পড়া — পাঠানো যাবে না)",
         authType = ConnectorAuthType.OAUTH,
         scopes = listOf(
             "https://www.googleapis.com/auth/gmail.readonly",
-            "https://www.googleapis.com/auth/gmail.send",
         ),
         configNeededByDefault = true,
         authorizationEndpoint = "https://accounts.google.com/o/oauth2/v2/auth",
         tokenEndpoint = "https://oauth2.googleapis.com/token",
         tokenHelpUrl = "https://console.cloud.google.com/apis/credentials",
-        tokenHelpBn = "Google Cloud Console-এ Android ধরনের OAuth client বানান " +
-            "(package: com.farid.websitebuilder, অ্যাপের SHA-1 fingerprint দিয়ে), তার Client ID এখানে বসান। " +
-            "একই Client ID Gmail/Calendar/Drive তিনটিতেই চলবে। Redirect URI আলাদা করে বসাতে হয় না — " +
-            "তা Client ID থেকেই তৈরি হয়।",
+        tokenHelpBn = googleHelpBn("Gmail API"),
     )
 
     val GOOGLE_CALENDAR = ConnectorDef(
         id = "google_calendar",
         name = "Google Calendar",
-        descriptionBn = "ক্যালেন্ডারের ইভেন্ট দেখা ও তৈরি করা",
+        descriptionBn = "ক্যালেন্ডারের ইভেন্ট দেখা (শুধু পড়া)",
         authType = ConnectorAuthType.OAUTH,
         scopes = listOf(
+            // Read-only consumer only; calendar.events (write) is not
+            // requested until event creation ships.
             "https://www.googleapis.com/auth/calendar.readonly",
-            "https://www.googleapis.com/auth/calendar.events",
         ),
         configNeededByDefault = true,
         authorizationEndpoint = "https://accounts.google.com/o/oauth2/v2/auth",
         tokenEndpoint = "https://oauth2.googleapis.com/token",
         tokenHelpUrl = "https://console.cloud.google.com/apis/credentials",
-        tokenHelpBn = "Google Cloud Console-এ Android ধরনের OAuth client বানান " +
-            "(package: com.farid.websitebuilder, অ্যাপের SHA-1 fingerprint দিয়ে), তার Client ID এখানে বসান। " +
-            "একই Client ID Gmail/Calendar/Drive তিনটিতেই চলবে। Redirect URI আলাদা করে বসাতে হয় না — " +
-            "তা Client ID থেকেই তৈরি হয়।",
+        tokenHelpBn = googleHelpBn("Google Calendar API"),
     )
 
     val GOOGLE_DRIVE = ConnectorDef(
         id = "google_drive",
         name = "Google Drive",
-        descriptionBn = "Drive-এর ফাইল দেখা ও আপলোড করা",
+        descriptionBn = "এই অ্যাপের তৈরি/খোলা Drive ফাইল দেখা (শুধু পড়া)",
         authType = ConnectorAuthType.OAUTH,
         scopes = listOf(
-            // drive.file = only files this app creates/opens (least privilege).
+            // drive.file only: files this app creates/opens. The old
+            // drive.readonly grant read over ALL Drive files and
+            // defeated the least-privilege intent (pass-2 M1).
             "https://www.googleapis.com/auth/drive.file",
-            "https://www.googleapis.com/auth/drive.readonly",
         ),
         configNeededByDefault = true,
         authorizationEndpoint = "https://accounts.google.com/o/oauth2/v2/auth",
         tokenEndpoint = "https://oauth2.googleapis.com/token",
         tokenHelpUrl = "https://console.cloud.google.com/apis/credentials",
-        tokenHelpBn = "Google Cloud Console-এ Android ধরনের OAuth client বানান " +
-            "(package: com.farid.websitebuilder, অ্যাপের SHA-1 fingerprint দিয়ে), তার Client ID এখানে বসান। " +
-            "একই Client ID Gmail/Calendar/Drive তিনটিতেই চলবে। Redirect URI আলাদা করে বসাতে হয় না — " +
-            "তা Client ID থেকেই তৈরি হয়।",
+        tokenHelpBn = googleHelpBn("Google Drive API"),
     )
 
     val FACEBOOK_PAGE = ConnectorDef(
@@ -196,7 +331,28 @@ object Connectors {
         tokenEndpoint = "https://graph.facebook.com/v21.0/oauth/access_token",
         tokenHelpUrl = "https://developers.facebook.com/apps/",
         tokenHelpBn = "Meta for Developers-এ অ্যাপ বানিয়ে তার App ID (Client ID) এখানে বসান। " +
-            "Page অনুমতিগুলোর জন্য Meta App Review লাগতে পারে।",
+            "Page অনুমতিগুলোর জন্য Meta App Review ও business verification লাগবে।",
+        // Meta's code exchange requires the app secret; a secret must
+        // never ship in the APK, so this needs the official SDK or a
+        // server-side exchange. Until then: honestly unavailable
+        // instead of a flow that always fails (pass-2 H3).
+        available = false,
+        unavailableReasonBn = "এখনো আসছে — Facebook সংযোগে সার্ভার-পক্ষের নিরাপদ " +
+            "ব্যবস্থা ও Meta App Review লাগবে, তাই এখন যুক্ত করা যাবে না।",
+    )
+
+    val WHATSAPP = ConnectorDef(
+        id = "whatsapp",
+        name = "WhatsApp",
+        // Stopgap only: hand a message to the WhatsApp app via wa.me.
+        // No receiving, no agent channel, no credential is stored.
+        descriptionBn = "WhatsApp-এ বার্তা পাঠানোর শর্টকাট (শুধু পাঠানো — বার্তা আসবে না, এজেন্ট চ্যানেল নয়)",
+        authType = ConnectorAuthType.SHARE,
+        scopes = emptyList(),
+        configNeededByDefault = false,
+        tokenHelpBn = "নম্বর ও বার্তা লিখলে WhatsApp খুলবে, সেখান থেকে নিজে পাঠাতে হবে। " +
+            "WhatsApp থেকে বার্তা গ্রহণ বা এজেন্টের উত্তর দেওয়ার ব্যবস্থা এখনো নেই — " +
+            "তার জন্য সার্ভারে WhatsApp Business (Cloud API) বসাতে হবে।",
     )
 
     val SUPABASE = ConnectorDef(
@@ -204,11 +360,13 @@ object Connectors {
         name = "Supabase",
         descriptionBn = "Supabase প্রজেক্ট ও ডেটাবেস পরিচালনা",
         authType = ConnectorAuthType.PAT,
-        // Management API personal access token; no OAuth scopes.
-        scopes = listOf("management-api"),
+        // Guidance, not a provider scope name.
+        scopes = listOf("Management API personal access token (আলাদা scope নেই)"),
         configNeededByDefault = false,
         tokenHelpUrl = "https://supabase.com/dashboard/account/tokens",
         tokenHelpBn = "Supabase Dashboard → Account → Access Tokens থেকে টোকেন বানান।",
+        available = false,
+        unavailableReasonBn = "এখনো আসছে — এজেন্টের Supabase টুল তৈরি হলে যুক্ত করা যাবে।",
     )
 
     val RAILWAY = ConnectorDef(
@@ -216,10 +374,12 @@ object Connectors {
         name = "Railway",
         descriptionBn = "Railway প্রজেক্ট ও ডিপ্লয়মেন্ট দেখা",
         authType = ConnectorAuthType.PAT,
-        scopes = listOf("account-token"),
+        scopes = listOf("Account token (আলাদা scope নেই)"),
         configNeededByDefault = false,
         tokenHelpUrl = "https://railway.app/account/tokens",
         tokenHelpBn = "Railway → Account Settings → Tokens থেকে টোকেন বানান।",
+        available = false,
+        unavailableReasonBn = "এখনো আসছে — এজেন্টের Railway টুল তৈরি হলে যুক্ত করা যাবে।",
     )
 
     val STRIPE = ConnectorDef(
@@ -227,12 +387,14 @@ object Connectors {
         name = "Stripe",
         descriptionBn = "Stripe পেমেন্ট, কাস্টমার ও অর্ডার দেখা",
         authType = ConnectorAuthType.PAT,
-        // Restricted key recommended over a full secret key.
-        scopes = listOf("restricted-key:read", "restricted-key:write"),
+        // Guidance: restricted key, never the full secret key.
+        scopes = listOf("Restricted key (শুধু দরকারি read অনুমতি দিন)"),
         configNeededByDefault = false,
         tokenHelpUrl = "https://dashboard.stripe.com/apikeys",
         tokenHelpBn = "Stripe Dashboard → Developers → API keys থেকে Restricted key বানানোই নিরাপদ; " +
             "পুরো Secret key দেবেন না।",
+        available = false,
+        unavailableReasonBn = "এখনো আসছে — এজেন্টের Stripe টুল তৈরি হলে যুক্ত করা যাবে।",
     )
 
     val SENTRY = ConnectorDef(
@@ -244,6 +406,8 @@ object Connectors {
         configNeededByDefault = false,
         tokenHelpUrl = "https://sentry.io/settings/account/api/auth-tokens/",
         tokenHelpBn = "Sentry → Settings → Auth Tokens থেকে org:read, project:read, event:read সহ টোকেন বানান।",
+        available = false,
+        unavailableReasonBn = "এখনো আসছে — এজেন্টের Sentry টুল তৈরি হলে যুক্ত করা যাবে।",
     )
 
     val FIGMA = ConnectorDef(
@@ -255,6 +419,8 @@ object Connectors {
         configNeededByDefault = false,
         tokenHelpUrl = "https://www.figma.com/settings",
         tokenHelpBn = "Figma → Settings → Security → Personal access tokens থেকে টোকেন বানান।",
+        available = false,
+        unavailableReasonBn = "এখনো আসছে — এজেন্টের Figma টুল তৈরি হলে যুক্ত করা যাবে।",
     )
 
     /** All connectors, in display order. */
@@ -264,6 +430,7 @@ object Connectors {
         GOOGLE_CALENDAR,
         GOOGLE_DRIVE,
         FACEBOOK_PAGE,
+        WHATSAPP,
         SUPABASE,
         RAILWAY,
         STRIPE,

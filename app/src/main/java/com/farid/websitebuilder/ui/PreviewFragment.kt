@@ -8,6 +8,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -15,12 +16,16 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import com.farid.websitebuilder.R
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileInputStream
+import java.security.MessageDigest
 
 /**
  * ওয়েবসাইট প্রিভিউ: স্যান্ডবক্সের প্রজেক্ট ফোল্ডার থেকে index.html WebView-তে লোড করে।
@@ -61,6 +66,11 @@ class PreviewFragment : Fragment() {
     private var hasProjectDirOverride = false
     private var previewVisible = true
     private var switchGeneration = 0
+    // Generated pages may load https CDN assets; the user can turn
+    // that egress off from the label under the toolbar (M8).
+    @Volatile
+    private var internetAllowed = true
+    private var internetLabel: TextView? = null
 
     private fun effectiveProjectArg(): String? =
         if (hasProjectDirOverride) projectDirOverride
@@ -86,6 +96,8 @@ class PreviewFragment : Fragment() {
                 hasProjectDirOverride = true
                 projectDirOverride = savedInstanceState.getString(STATE_PROJECT_DIR)
             }
+            internetAllowed = savedInstanceState
+                .getBoolean(STATE_INTERNET, internetAllowed)
         }
         projectDir = resolveProjectDir(effectiveProjectArg())
         indexFile = projectDir?.let { findIndex(it) }
@@ -93,6 +105,7 @@ class PreviewFragment : Fragment() {
         configureWebView(web)
         defaultUserAgent = web.settings.userAgentString
 
+        addInternetLabel(view)
         btnPhone?.setOnClickListener { setDesktopMode(false) }
         btnDesktop?.setOnClickListener { setDesktopMode(true) }
         view.findViewById<Button>(R.id.btnReload).setOnClickListener { loadPreview() }
@@ -114,6 +127,7 @@ class PreviewFragment : Fragment() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(STATE_DESKTOP, desktopMode)
+        outState.putBoolean(STATE_INTERNET, internetAllowed)
         if (hasProjectDirOverride) {
             outState.putString(STATE_PROJECT_DIR, projectDirOverride)
         }
@@ -131,6 +145,7 @@ class PreviewFragment : Fragment() {
             web.destroy()
         }
         webView = null
+        internetLabel = null
         emptyView = null
         btnPhone = null
         btnDesktop = null
@@ -247,7 +262,11 @@ class PreviewFragment : Fragment() {
                             target.isDirectory -> {
                                 val index = findIndex(target.canonicalFile)
                                 if (index != null && isInside(root, index)) {
-                                    view?.loadUrl(Uri.fromFile(index).toString())
+                                    val rel = index.canonicalPath
+                                        .removePrefix(root.canonicalPath + "/")
+                                    view?.loadUrl(
+                                        "https://" + previewHost() + "/" + rel,
+                                    )
                                 } else {
                                     toast("এই ফোল্ডারে index.html নেই।")
                                 }
@@ -257,12 +276,15 @@ class PreviewFragment : Fragment() {
                         }
                     }
                     "https" -> {
-                        // Embedded https iframes (maps/video) stay in the
-                        // preview; only a user-tapped main-frame link
-                        // opens the system browser. A script-driven
-                        // redirect (no gesture) must not hijack the user
-                        // out of the app.
-                        if (!mainFrame) {
+                        if (url.host == previewHost()) {
+                            // Navigation inside this project's own
+                            // virtual origin (served from disk below).
+                            false
+                        } else if (url.host?.endsWith(".preview.local") == true) {
+                            true // another project's origin: never
+                        } else if (!internetAllowed) {
+                            true
+                        } else if (!mainFrame) {
                             false
                         } else if (!request.hasGesture()) {
                             true
@@ -313,7 +335,14 @@ class PreviewFragment : Fragment() {
             ): WebResourceResponse? {
                 val url = request?.url ?: return blockedResponse()
                 return when (url.scheme?.lowercase()) {
-                    "https", "data", "blob", "about" -> null
+                    "https" -> when {
+                        url.host == previewHost() -> serveProjectFile(url)
+                        url.host?.endsWith(".preview.local") == true ->
+                            blockedResponse()
+                        internetAllowed -> null
+                        else -> blockedResponse()
+                    }
+                    "data", "blob", "about" -> null
                     "file" -> {
                         val target = fileUrlTarget(url)
                         val root = projectDir
@@ -340,6 +369,17 @@ class PreviewFragment : Fragment() {
                 ) {
                     showEmpty(true)
                 }
+            }
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?,
+            ): Boolean {
+                // Renderer OOM/crash on a heavy generated site must not
+                // kill the whole app: recreate the WebView and reload.
+                val old = view ?: webView
+                if (old != null) recreateWebView(old)
+                toast("প্রিভিউ আবার লোড করা হচ্ছে…")
+                return true
             }
             // onReceivedSslError deliberately not overridden: the
             // default cancels the load.
@@ -393,7 +433,141 @@ class PreviewFragment : Fragment() {
             web.setInitialScale(0)
         }
         web.clearCache(true)
-        web.loadUrl(Uri.fromFile(index).toString())
+        // Per-project virtual https origin: each chat's localStorage /
+        // cookies are isolated (shared file:// origin bled across
+        // chats). Files are served from disk in shouldInterceptRequest.
+        web.loadUrl("https://" + previewHost() + "/" + index.name)
+    }
+
+    /** Stable per-project host; hash of the canonical project path. */
+    private fun previewHost(): String? {
+        val root = projectDir ?: return null
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(root.canonicalPath.toByteArray(Charsets.UTF_8))
+        val hex = digest.take(8).joinToString("") { "%02x".format(it) }
+        return "p$hex.preview.local"
+    }
+
+    /** Serve one project file for the virtual origin; traversal-proof. */
+    private fun serveProjectFile(url: Uri): WebResourceResponse {
+        val root = projectDir ?: return blockedResponse()
+        val rawPath = url.path?.removePrefix("/").orEmpty()
+        val decoded = runCatching { Uri.decode(rawPath) }.getOrDefault(rawPath)
+        var target = File(root, decoded.ifBlank { "index.html" })
+        if (target.isDirectory) {
+            target = findIndex(target.canonicalFile) ?: return blockedResponse()
+        }
+        if (!target.isFile || !isInside(root, target)) return blockedResponse()
+        val mime = when (target.extension.lowercase()) {
+            "html", "htm" -> "text/html"
+            "css" -> "text/css"
+            "js", "mjs" -> "text/javascript"
+            "json" -> "application/json"
+            "svg" -> "image/svg+xml"
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "ico" -> "image/x-icon"
+            "woff2" -> "font/woff2"
+            "woff" -> "font/woff"
+            "ttf" -> "font/ttf"
+            "mp4" -> "video/mp4"
+            "webm" -> "video/webm"
+            "mp3" -> "audio/mpeg"
+            "txt", "md" -> "text/plain"
+            "xml" -> "application/xml"
+            "wasm" -> "application/wasm"
+            "pdf" -> "application/pdf"
+            else -> "application/octet-stream"
+        }
+        return try {
+            WebResourceResponse(
+                mime,
+                "utf-8",
+                200,
+                "OK",
+                mapOf("Cache-Control" to "no-store"),
+                FileInputStream(target),
+            )
+        } catch (_: Exception) {
+            blockedResponse()
+        }
+    }
+
+    private fun recreateWebView(old: WebView) {
+        val parent = old.parent as? ViewGroup
+        val index = parent?.indexOfChild(old) ?: -1
+        val params = old.layoutParams
+        parent?.removeView(old)
+        runCatching { old.destroy() }
+        val ctx = context ?: run {
+            webView = null
+            return
+        }
+        val fresh = WebView(ctx).apply {
+            id = R.id.webPreview
+            layoutParams = params
+        }
+        webView = fresh
+        configureWebView(fresh)
+        if (defaultUserAgent == null) {
+            defaultUserAgent = fresh.settings.userAgentString
+        }
+        if (parent != null && index >= 0) {
+            parent.addView(fresh, index)
+        }
+        if (previewVisible) fresh.onResume()
+        loadPreview()
+    }
+
+    /** Honest internet-egress label + tap toggle under the toolbar. */
+    private fun addInternetLabel(rootView: View) {
+        val container = rootView as? LinearLayout ?: return
+        val density = resources.displayMetrics.density
+        val label = TextView(requireContext()).apply {
+            textSize = 11f
+            setTextColor(
+                ContextCompat.getColor(requireContext(), R.color.text_secondary),
+            )
+            setBackgroundColor(
+                ContextCompat.getColor(
+                    requireContext(), R.color.surface_container,
+                ),
+            )
+            setPadding(
+                (12 * density).toInt(), (4 * density).toInt(),
+                (12 * density).toInt(), (4 * density).toInt(),
+            )
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                internetAllowed = !internetAllowed
+                updateInternetLabel()
+                loadPreview()
+            }
+        }
+        internetLabel = label
+        updateInternetLabel()
+        container.addView(
+            label,
+            1.coerceAtMost(container.childCount),
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+    }
+
+    private fun updateInternetLabel() {
+        internetLabel?.text = if (internetAllowed) {
+            "🌐 প্রিভিউতে ইন্টারনেট চালু আছে — সাইটটি অনলাইন থেকে " +
+                "ছবি/স্ক্রিপ্ট আনতে পারে। বন্ধ করতে ট্যাপ করুন।"
+        } else {
+            "🚫 প্রিভিউতে ইন্টারনেট বন্ধ — শুধু প্রজেক্টের ফাইল চলবে। " +
+                "চালু করতে ট্যাপ করুন।"
+        }
+        internetLabel?.contentDescription = internetLabel?.text
     }
 
     private fun showEmpty(show: Boolean) {
@@ -475,6 +649,7 @@ class PreviewFragment : Fragment() {
         const val ARG_PROJECT_DIR = "arg_project_dir"
         private const val STATE_DESKTOP = "state_desktop"
         private const val STATE_PROJECT_DIR = "state_project_dir"
+        private const val STATE_INTERNET = "state_internet"
         private const val DESKTOP_WIDTH_CSS_PX = 1280f
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +

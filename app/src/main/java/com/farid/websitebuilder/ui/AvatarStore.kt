@@ -124,6 +124,11 @@ object AvatarStore {
     private const val TMP_NAME = "agent_avatar.jpg.tmp"
     private const val JPEG_QUALITY = 88
     private const val MIN_SIDE_PX = 48
+    // Indic virama/halant code points that join the next consonant.
+    private val VIRAMAS = setOf(
+        0x094D, 0x09CD, 0x0A4D, 0x0ACD, 0x0B4D, 0x0BCD, 0x0C4D, 0x0CCD,
+        0x0D4D,
+    )
 
     /** Import failure with a Bengali, user-showable message. */
     class AvatarImportException(messageBn: String) : Exception(messageBn)
@@ -243,14 +248,22 @@ object AvatarStore {
         val upright = applyOrientation(decoded, orientation)
         val square = try {
             centreCropSquare(upright)
-        } finally {
-            if (upright !== decoded) decoded.recycle()
+        } catch (e: Exception) {
+            // Recycle every intermediate on failure (was leaking upright).
+            if (upright !== decoded) upright.recycle()
+            decoded.recycle()
+            throw e
         }
         val flattened = try {
             flatten(appContext, square)
-        } finally {
-            if (square !== upright) upright.recycle()
+        } catch (e: Exception) {
+            listOf(square, upright, decoded).distinct().forEach { it.recycle() }
+            throw e
         }
+        // Intermediates that are not the kept bitmap are done now.
+        listOf(square, upright, decoded).distinct()
+            .filter { it !== flattened }
+            .forEach { it.recycle() }
 
         val dir = avatarDir(appContext)
         if (!dir.exists() && !dir.mkdirs()) {
@@ -316,6 +329,17 @@ object AvatarStore {
      * persisted path. Cheap (one small file), safe to call on the main thread.
      * Returns true when a custom avatar existed.
      */
+    /** [clearAvatar] on the IO thread; [onDone] runs on the main thread. */
+    fun clearAvatarAsync(context: Context, onDone: (Boolean) -> Unit) {
+        val appContext = context.applicationContext
+        ioExecutor.execute {
+            val existed = runCatching { clearAvatar(appContext) }
+                .getOrDefault(false)
+            mainHandler.post { onDone(existed) }
+        }
+    }
+
+    /** Blocking (disk + prefs commit): prefer [clearAvatarAsync] on UI. */
     fun clearAvatar(context: Context): Boolean {
         val appContext = context.applicationContext
         synchronized(lock) {
@@ -399,23 +423,61 @@ object AvatarStore {
     fun initialFor(name: String?): String {
         val trimmed = name?.trim().orEmpty()
         if (trimmed.isEmpty()) return initialFor(DEFAULT_NAME_BN)
-        // Manual grapheme: base code point + combining marks / ZWJ chain.
+        // Manual grapheme: base + combining marks, virama/ZWJ conjunct
+        // chains (ক্ষ = ক + ্ + ষ), flag pairs, skin-tone modifiers.
         // BreakIterator splits Bengali vowel signs on some JDKs (CI).
-        var end = Character.charCount(trimmed.codePointAt(0))
-        while (end < trimmed.length) {
-            val cp = trimmed.codePointAt(end)
+        var start = 0
+        // A leading combining mark has no base: skip to the first base
+        // so the initial is never invisible.
+        while (start < trimmed.length) {
+            val cp = trimmed.codePointAt(start)
             val type = Character.getType(cp)
             if (type == Character.NON_SPACING_MARK.toInt() ||
                 type == Character.COMBINING_SPACING_MARK.toInt() ||
-                type == Character.ENCLOSING_MARK.toInt() || cp == 0x200D
+                type == Character.ENCLOSING_MARK.toInt()
             ) {
+                start += Character.charCount(cp)
+            } else {
+                break
+            }
+        }
+        if (start >= trimmed.length) return initialFor(DEFAULT_NAME_BN)
+        var end = start + Character.charCount(trimmed.codePointAt(start))
+        // Regional-indicator flag: keep the pair together.
+        val firstCp = trimmed.codePointAt(start)
+        if (firstCp in 0x1F1E6..0x1F1FF && end < trimmed.length &&
+            trimmed.codePointAt(end) in 0x1F1E6..0x1F1FF
+        ) {
+            end += Character.charCount(trimmed.codePointAt(end))
+        }
+        while (end < trimmed.length) {
+            val cp = trimmed.codePointAt(end)
+            val type = Character.getType(cp)
+            val isMark = type == Character.NON_SPACING_MARK.toInt() ||
+                type == Character.COMBINING_SPACING_MARK.toInt() ||
+                type == Character.ENCLOSING_MARK.toInt() ||
+                cp in 0x1F3FB..0x1F3FF || // skin-tone modifier
+                cp == 0xFE0E || cp == 0xFE0F // variation selectors
+            if (isMark) {
                 end += Character.charCount(cp)
-                if (cp == 0x200D && end < trimmed.length) {
+                // Virama (U+09CD and Indic range) / ZWJ join the NEXT
+                // consonant into this cluster: consume it too, then
+                // keep consuming its marks (loop continues).
+                if (cp in VIRAMAS &&
+                    end < trimmed.length
+                ) {
                     end += Character.charCount(trimmed.codePointAt(end))
                 }
-            } else break
+            } else if (cp == 0x200D) {
+                end += Character.charCount(cp)
+                if (end < trimmed.length) {
+                    end += Character.charCount(trimmed.codePointAt(end))
+                }
+            } else {
+                break
+            }
         }
-        val cluster = trimmed.substring(0, end)
+        val cluster = trimmed.substring(start, end)
         return cluster.uppercase(Locale.ROOT)
     }
 
@@ -436,7 +498,7 @@ object AvatarStore {
     /** Deterministic gradient for [name] (same name → same colours). */
     fun gradientColorsFor(name: String?): IntArray {
         val key = name?.trim().orEmpty().ifBlank { DEFAULT_NAME_BN }
-        return GRADIENTS[Math.floorMod(key.hashCode(), GRADIENTS.size)]
+        return GRADIENTS[Math.floorMod(key.hashCode(), GRADIENTS.size)].copyOf()
     }
 
     /**
@@ -471,7 +533,7 @@ object AvatarStore {
 
     /** Generated default avatar as a circular bitmap (transparent corners). */
     fun defaultBitmap(sizePx: Int, name: String?): Bitmap {
-        val size = sizePx.coerceAtLeast(1)
+        val size = sizePx.coerceIn(1, 1024)
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         drawDefaultAvatar(
             Canvas(bitmap),
@@ -483,11 +545,24 @@ object AvatarStore {
 
     /** Circular-cropped copy of [source] at [sizePx] (source is not recycled). */
     fun circularBitmap(source: Bitmap, sizePx: Int): Bitmap {
-        val size = sizePx.coerceAtLeast(1)
-        val scaled = if (source.width == size && source.height == size) {
+        val size = sizePx.coerceIn(1, 1024)
+        // Centre-crop square first: never stretch a non-square source.
+        val side = min(source.width, source.height)
+        val cropped = if (source.width == source.height) {
             source
         } else {
-            Bitmap.createScaledBitmap(source, size, size, true)
+            Bitmap.createBitmap(
+                source,
+                (source.width - side) / 2,
+                (source.height - side) / 2,
+                side,
+                side,
+            )
+        }
+        val scaled = if (cropped.width == size && cropped.height == size) {
+            cropped
+        } else {
+            Bitmap.createScaledBitmap(cropped, size, size, true)
         }
         val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
@@ -497,7 +572,8 @@ object AvatarStore {
             )
         }
         canvas.drawCircle(size / 2f, size / 2f, size / 2f, paint)
-        if (scaled !== source) scaled.recycle()
+        if (scaled !== source && scaled !== cropped) scaled.recycle()
+        if (cropped !== source && cropped !== scaled) cropped.recycle()
         return out
     }
 

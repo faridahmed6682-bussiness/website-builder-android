@@ -19,22 +19,37 @@ import com.farid.websitebuilder.R
  * Notification channels + builders for background work (R5 §7).
  *
  * Channels: agent_work (LOW, ongoing progress), agent_done (DEFAULT,
- * done / failed / needs-input / resume), live_call (HIGH, CallStyle ongoing).
- * Importance is user-controlled after first creation, so these are set once
- * here and never re-created with different values.
+ * done / failed / resume), agent_needs_input (HIGH — BG-07: on API 26+
+ * channel importance caps builder priority, so a needs-input alert on
+ * the DEFAULT channel could never heads-up), live_call (HIGH, CallStyle
+ * ongoing). Importance is user-controlled after first creation, so these
+ * are set once here and never re-created with different values.
+ *
+ * BG-12: channels are created once per process ([ensureChannels]); a
+ * channel the user deleted in system settings stays deleted for the
+ * rest of the process instead of being resurrected by the next builder
+ * call. Only the two FGS channels are re-ensured at promotion time
+ * ([ensureFgsChannels]) — an FGS notification on a deleted channel
+ * would be invisible while work runs.
  *
  * Every PendingIntent is explicit + FLAG_IMMUTABLE; content intents go
- * straight to the launcher activity (no trampoline receiver/service, which
- * Android 12+ blocks).
+ * straight to the launcher activity (no trampoline receiver/service,
+ * which Android 12+ blocks). Small icons use the dedicated white-alpha
+ * stat icon (BG-13), never stock android.R.drawable glyphs.
  */
 object Notifications {
 
     const val CHANNEL_AGENT_WORK = "agent_work"
     const val CHANNEL_AGENT_DONE = "agent_done"
+    const val CHANNEL_AGENT_NEEDS_INPUT = "agent_needs_input"
     const val CHANNEL_LIVE_CALL = "live_call"
 
     const val ID_AGENT_WORK = 1001
     const val ID_LIVE_CALL = 1002
+    /** Live-call failure alerts; own id, outside the doneId space (BG-11). */
+    const val ID_LIVE_CALL_ALERT = 1003
+    /** ResumeCheckWorker FGS notification; must not collide with ID_AGENT_WORK (BG-16). */
+    const val ID_RESUME_CHECK = 1004
 
     // Extras the UI can read from the launch intent to deep-link.
     const val EXTRA_CHAT_ID = "bg_chat_id"
@@ -42,10 +57,44 @@ object Notifications {
     const val EXTRA_OPEN_LIVE_CALL = "bg_open_live_call"
     const val EXTRA_RESUME_JOB = "bg_resume_job"
 
-    /** Done-alert ids are derived from the job so updates replace, not stack. */
-    fun doneId(jobId: String): Int = 2000 + (jobId.hashCode() and 0x3FF)
+    /**
+     * Done-alert ids are derived from the job so updates replace, not
+     * stack. BG-11: widened from a 1024-bucket space (done, push and
+     * live-call alerts collided and replaced each other) to ~1M buckets.
+     */
+    fun doneId(jobId: String): Int = 2000 + (jobId.hashCode() and 0xFFFFF)
+
+    /** Resume-prompt PendingIntent request code; range distinct from doneId. */
+    fun resumeRequestCode(jobId: String?): Int =
+        2_000_000 + ((jobId?.hashCode() ?: 0) and 0xFFFFF)
+
+    /** Push PendingIntent request code; range distinct from done/resume. */
+    fun pushRequestCode(seed: String): Int =
+        3_000_000 + (seed.hashCode() and 0xFFFFF)
+
+    @Volatile
+    private var channelsEnsured = false
 
     fun ensureChannels(context: Context) {
+        if (channelsEnsured) return
+        synchronized(this) {
+            if (channelsEnsured) return
+            createChannels(context, includeAlertChannels = true)
+            channelsEnsured = true
+        }
+    }
+
+    /**
+     * Re-ensure only the FGS channels (agent_work / live_call) at
+     * promotion time (BG-12). Alert channels are deliberately not
+     * resurrected here: if the user deleted agent_done to silence
+     * alerts, that choice stands until the next process start.
+     */
+    fun ensureFgsChannels(context: Context) {
+        createChannels(context, includeAlertChannels = false)
+    }
+
+    private fun createChannels(context: Context, includeAlertChannels: Boolean) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.createNotificationChannel(
@@ -60,15 +109,6 @@ object Notifications {
         )
         manager.createNotificationChannel(
             NotificationChannel(
-                CHANNEL_AGENT_DONE,
-                context.getString(R.string.channel_agent_done_name),
-                NotificationManager.IMPORTANCE_DEFAULT
-            ).apply {
-                description = context.getString(R.string.channel_agent_done_desc)
-            }
-        )
-        manager.createNotificationChannel(
-            NotificationChannel(
                 CHANNEL_LIVE_CALL,
                 context.getString(R.string.channel_live_call_name),
                 NotificationManager.IMPORTANCE_HIGH
@@ -77,6 +117,30 @@ object Notifications {
                 setSound(null, null)
                 enableVibration(false)
                 setShowBadge(false)
+            }
+        )
+        if (!includeAlertChannels) return
+        manager.createNotificationChannel(
+            NotificationChannel(
+                CHANNEL_AGENT_DONE,
+                context.getString(R.string.channel_agent_done_name),
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = context.getString(R.string.channel_agent_done_desc)
+            }
+        )
+        // BG-07: dedicated HIGH channel so a question the agent is
+        // blocked on can actually heads-up. New channel id (importance
+        // of an existing channel is locked after first creation).
+        // Literal Bengali name/desc: no string resource exists for this
+        // channel yet (same pattern as resumeNotification literals).
+        manager.createNotificationChannel(
+            NotificationChannel(
+                CHANNEL_AGENT_NEEDS_INPUT,
+                "জরুরি প্রশ্ন",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "সহকারী আপনার উত্তরের জন্য অপেক্ষা করলে জানানো হয়"
             }
         )
     }
@@ -151,6 +215,24 @@ object Notifications {
         )
     }
 
+    /**
+     * BG-08: swipe-dismissing a resume / needs-input / failed prompt
+     * clears that job's checkpoint (via [CheckpointDismissReceiver],
+     * declared exported=false in the manifest), so boot/update does
+     * not re-post it forever. Until the manifest entry lands the
+     * broadcast simply has no receiver and dismiss stays visual-only.
+     */
+    fun checkpointDismissPendingIntent(context: Context, jobId: String?): PendingIntent {
+        val intent = Intent(context, CheckpointDismissReceiver::class.java).apply {
+            action = CheckpointDismissReceiver.ACTION_DISMISS_CHECKPOINT
+            jobId?.let { putExtra(EXTRA_JOB_ID, it) }
+        }
+        return PendingIntent.getBroadcast(
+            context, 4_000_000 + ((jobId?.hashCode() ?: 0) and 0xFFFFF), intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
     /** Ongoing progress notification for [AgentWorkService] (R5 §4). */
     fun agentWorkNotification(
         context: Context,
@@ -160,7 +242,7 @@ object Notifications {
     ): Notification {
         ensureChannels(context)
         return NotificationCompat.Builder(context, CHANNEL_AGENT_WORK)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setSmallIcon(R.drawable.ic_stat_notification)
             .setContentTitle(context.getString(R.string.notif_agent_working_title))
             .setContentText(statusText)
             .setOngoing(true)
@@ -173,7 +255,7 @@ object Notifications {
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(
                 NotificationCompat.Builder(context, CHANNEL_AGENT_WORK)
-                    .setSmallIcon(android.R.drawable.stat_sys_download)
+                    .setSmallIcon(R.drawable.ic_stat_notification)
                     .setContentTitle(context.getString(R.string.notif_agent_working_title))
                     .build()
             )
@@ -183,7 +265,7 @@ object Notifications {
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openAppPendingIntent(context, 1101, chatId = chatId))
             .addAction(
-                android.R.drawable.ic_menu_close_clear_cancel,
+                R.drawable.ic_stat_notification,
                 context.getString(R.string.stop),
                 stopPendingIntent
             )
@@ -192,7 +274,10 @@ object Notifications {
 
     /**
      * Terminal alert for an agent job: done, failed, or waiting on the user.
-     * [needsInput] raises priority — the job cannot continue without a tap.
+     * [needsInput] routes to the HIGH-importance needs-input channel
+     * (BG-07) — the job cannot continue without a tap.
+     * [clearCheckpointOnDismiss] is for failed / needs-input alerts whose
+     * checkpoint would otherwise re-prompt on every boot (BG-08).
      */
     fun agentDoneNotification(
         context: Context,
@@ -200,14 +285,13 @@ object Notifications {
         chatId: String?,
         title: String,
         body: String,
-        needsInput: Boolean = false
+        needsInput: Boolean = false,
+        clearCheckpointOnDismiss: Boolean = false
     ): Notification {
         ensureChannels(context)
-        return NotificationCompat.Builder(context, CHANNEL_AGENT_DONE)
-            .setSmallIcon(
-                if (needsInput) android.R.drawable.ic_dialog_alert
-                else android.R.drawable.stat_sys_download_done
-            )
+        val channel = if (needsInput) CHANNEL_AGENT_NEEDS_INPUT else CHANNEL_AGENT_DONE
+        val builder = NotificationCompat.Builder(context, channel)
+            .setSmallIcon(R.drawable.ic_stat_notification)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
@@ -216,8 +300,8 @@ object Notifications {
             // generic version only (audit A5).
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(
-                NotificationCompat.Builder(context, CHANNEL_AGENT_DONE)
-                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                NotificationCompat.Builder(context, channel)
+                    .setSmallIcon(R.drawable.ic_stat_notification)
                     .setContentTitle(title)
                     .build()
             )
@@ -235,18 +319,22 @@ object Notifications {
             .setContentIntent(
                 openAppPendingIntent(context, doneId(jobId), chatId = chatId, jobId = jobId)
             )
-            .build()
+        if (clearCheckpointOnDismiss || needsInput) {
+            builder.setDeleteIntent(checkpointDismissPendingIntent(context, jobId))
+        }
+        return builder.build()
     }
 
     /**
      * "Tap to resume" prompt after an FGS timeout / reboot (R5 §4, §6).
      * Tapping foregrounds the app, which is what legally lets the UI restart
      * the dataSync service — the receiver/worker never starts it directly.
+     * Swipe-dismiss clears the checkpoint (BG-08 delete intent).
      */
     fun resumeNotification(context: Context, jobId: String?, chatId: String?): Notification {
         ensureChannels(context)
         return NotificationCompat.Builder(context, CHANNEL_AGENT_DONE)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(R.drawable.ic_stat_notification)
             .setContentTitle("কাজ থামানো হয়েছে")
             .setContentText("চালিয়ে যেতে ট্যাপ করুন")
             .setAutoCancel(true)
@@ -254,12 +342,11 @@ object Notifications {
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setContentIntent(
                 openAppPendingIntent(
-                    // Distinct range from doneId() so a resume prompt and a
-                    // done alert for the same job never share a PendingIntent.
-                    context, 5000 + ((jobId?.hashCode() ?: 0) and 0x3FF),
+                    context, resumeRequestCode(jobId),
                     chatId = chatId, jobId = jobId, resumeJob = true
                 )
             )
+            .setDeleteIntent(checkpointDismissPendingIntent(context, jobId))
             .build()
     }
 
@@ -297,7 +384,7 @@ object Notifications {
             }
         )
         return NotificationCompat.Builder(context, CHANNEL_LIVE_CALL)
-            .setSmallIcon(android.R.drawable.sym_call_outgoing)
+            .setSmallIcon(R.drawable.ic_stat_notification)
             .setContentTitle(context.getString(R.string.notif_live_call_title))
             .setContentText(statusText)
             .setOngoing(true)
@@ -311,8 +398,7 @@ object Notifications {
             .setContentIntent(openAppPendingIntent(context, 1104, openLiveCall = true))
             .setStyle(NotificationCompat.CallStyle.forOngoingCall(person, endPendingIntent))
             .addAction(
-                if (muted) android.R.drawable.stat_notify_call_mute
-                else android.R.drawable.ic_btn_speak_now,
+                R.drawable.ic_stat_notification,
                 context.getString(if (muted) R.string.call_unmute else R.string.call_mute),
                 mutePendingIntent
             )

@@ -19,7 +19,6 @@ import androidx.recyclerview.widget.RecyclerView
 import com.farid.websitebuilder.R
 import com.farid.websitebuilder.agents.SliceState
 import com.farid.websitebuilder.agents.SliceStatus
-import com.farid.websitebuilder.agents.TeamUi
 
 /**
  * S14 — Activity feed: per-subagent checklist, Claude-Code style.
@@ -82,12 +81,17 @@ data class ActivityStep(
                 state.currentTool?.takeIf { it.isNotBlank() }?.let { "টুল: $it" },
                 state.detail.takeIf { it.isNotBlank() },
                 if (state.filesTotal > 0) {
-                    "ফাইল: ${state.filesDone}/${state.filesTotal}"
+                    "ফাইল: " + WorkingPanelData.bnNumber(state.filesDone) + "/" +
+                        WorkingPanelData.bnNumber(state.filesTotal)
                 } else {
                     null
                 },
-            ).joinToString("\n"),
-            error = state.error?.takeIf { it.isNotBlank() },
+            ).joinToString("\n").let {
+                if (it.length > 2_000) it.take(2_000) + "…" else it
+            },
+            error = state.error?.takeIf { it.isNotBlank() }?.let {
+                if (it.length > 2_000) it.take(2_000) + "…" else it
+            },
             startedAtMs = state.startedAtMs,
             finishedAtMs = state.finishedAtMs,
         )
@@ -165,10 +169,20 @@ class ActivityFeedView @JvmOverloads constructor(
         }
         addView(emptyView)
 
-        listView = RecyclerView(context).apply {
+        // Cap height + own scrolling: WRAP_CONTENT inside the chat
+        // ScrollView bound every row (50-agent mode = 50 holders).
+        listView = object : RecyclerView(context) {
+            override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+                super.onMeasure(widthSpec, heightSpec)
+                val cap = this@ActivityFeedView.dp(360)
+                if (measuredHeight > cap) {
+                    setMeasuredDimension(measuredWidth, cap)
+                }
+            }
+        }.apply {
             layoutManager = LinearLayoutManager(context)
             adapter = this@ActivityFeedView.adapter
-            isNestedScrollingEnabled = false
+            isNestedScrollingEnabled = true
             itemAnimator = null // rows update in place; no flicker on tick
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         }
@@ -192,14 +206,23 @@ class ActivityFeedView @JvmOverloads constructor(
         val done = steps.count { it.status == ActivityStepStatus.DONE }
         val running = steps.any { it.status == ActivityStepStatus.RUNNING }
         val failed = steps.count { it.status == ActivityStepStatus.FAILED }
+        val cancelled = steps.count { it.status == ActivityStepStatus.CANCELLED }
+        val doneBn = WorkingPanelData.bnNumber(done)
+        val sizeBn = WorkingPanelData.bnNumber(steps.size)
         progressLabel.text = when {
             steps.isEmpty() -> ""
-            running -> "$done/${steps.size} শেষ — চলছে…"
-            failed > 0 -> "$done/${steps.size} শেষ, ${failed}টি ব্যর্থ"
-            else -> "$done/${steps.size} শেষ"
+            running -> "$doneBn/$sizeBn শেষ — চলছে…"
+            failed > 0 -> "$doneBn/$sizeBn শেষ, " +
+                WorkingPanelData.bnNumber(failed) + "টি ব্যর্থ"
+            cancelled > 0 && done == 0 -> "$doneBn/$sizeBn শেষ, " +
+                WorkingPanelData.bnNumber(cancelled) + "টি বন্ধ"
+            else -> "$doneBn/$sizeBn শেষ"
         }
+        // Terminal rows (done+failed+cancelled) drive the bar so a
+        // finished batch with failures still reaches 100%.
+        val terminal = done + failed + cancelled
         progressBar.progress =
-            if (steps.isEmpty()) 0 else (done * 100 / steps.size)
+            if (steps.isEmpty()) 0 else (terminal * 100 / steps.size)
         progressBar.visibility = if (steps.isEmpty()) GONE else VISIBLE
         emptyView.visibility = if (steps.isEmpty()) VISIBLE else GONE
         listView.visibility = if (steps.isEmpty()) GONE else VISIBLE
@@ -224,6 +247,7 @@ class ActivityFeedAdapter :
 
     fun submit(newSteps: List<ActivityStep>) {
         nowMs = System.currentTimeMillis()
+        expandedIds.retainAll(newSteps.map { it.id }.toSet())
         val old = steps
         // Failed rows open themselves so the error is never hidden —
         // only on the transition, else a user-collapsed failed row
@@ -366,7 +390,7 @@ class ActivityFeedAdapter :
                 step.agentLabel?.let { append(it).append(": ") }
                 append(step.title).append(", ").append(step.status.labelBn)
                 step.elapsedMs(nowMs)?.let {
-                    append(", ").append(TeamUi.formatElapsed(it))
+                    append(", ").append(WorkingPanelData.formatElapsedBn(it))
                 }
                 if (step.hasExpandable) {
                     append(if (expanded) ", বিস্তারিত খোলা" else ", বিস্তারিত দেখতে ট্যাপ করুন")
@@ -378,7 +402,7 @@ class ActivityFeedAdapter :
         fun bindMeta(step: ActivityStep) {
             val elapsed = step.elapsedMs(nowMs)
             metaView.text = if (elapsed != null && step.status != ActivityStepStatus.QUEUED) {
-                "${step.status.labelBn} • ${TeamUi.formatElapsed(elapsed)}"
+                step.status.labelBn + " • " + WorkingPanelData.formatElapsedBn(elapsed)
             } else {
                 step.status.labelBn
             }

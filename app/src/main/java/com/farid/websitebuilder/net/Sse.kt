@@ -49,13 +49,22 @@ internal const val MAX_SSE_TOTAL_DATA_CHARS = 16_777_216 // 16 MiChars per strea
  * carry no payload and must not kill an otherwise healthy stream.
  */
 class SseParser {
+    private var firstLine = true
     private val dataLines = mutableListOf<String>()
     private var dataChars = 0
     private var event: String? = null
     private var id: String? = null
 
     /** Feed one line (without its terminator). Returns an event on dispatch. */
-    fun feed(line: String): SseEvent? {
+    fun feed(rawLine: String): SseEvent? {
+        // A UTF-8 BOM would make the first field "\uFEFFdata" and
+        // silently drop the first chunk (L4).
+        val line = if (firstLine) {
+            firstLine = false
+            rawLine.removePrefix("\uFEFF")
+        } else {
+            rawLine
+        }
         if (line.length > MAX_SSE_LINE_BYTES) {
             throw IOException(
                 "SSE line exceeds $MAX_SSE_LINE_BYTES chars; refusing stream.",
@@ -119,7 +128,10 @@ class SseParser {
 fun parseSse(text: String): List<SseEvent> {
     val parser = SseParser()
     val out = mutableListOf<SseEvent>()
-    text.lineSequence().forEach { line -> parser.feed(line.trimEnd('\r'))?.let(out::add) }
+    // Split on LF, CRLF and CR-only endings alike (L4).
+    text.split(Regex("\r\n|\r|\n")).forEach { line ->
+        parser.feed(line)?.let(out::add)
+    }
     parser.finish()?.let(out::add)
     return out
 }
@@ -135,11 +147,20 @@ private fun readCappedLine(source: BufferedSource): String? {
     // Search only the first cap+1 bytes for the newline: finding it at
     // index <= cap means the line fits; not finding it means either a
     // short unterminated tail at EOF or an overlong line.
-    val newlineAt = source.indexOf('\n'.code.toByte(), 0, MAX_SSE_LINE_BYTES + 1L)
-    if (newlineAt >= 0) {
-        val line = source.readUtf8(newlineAt)
-        source.skip(1) // the '\n' itself
-        return line.removeSuffix("\r")
+    // CR-only endings are legal SSE (L4): split on the earliest of
+    // LF / CR, consuming CRLF as one terminator.
+    val lfAt = source.indexOf('\n'.code.toByte(), 0, MAX_SSE_LINE_BYTES + 1L)
+    val crAt = source.indexOf('\r'.code.toByte(), 0, MAX_SSE_LINE_BYTES + 1L)
+    val termAt = listOf(lfAt, crAt).filter { it >= 0 }.minOrNull()
+    if (termAt != null) {
+        val line = source.readUtf8(termAt)
+        // Buffer now starts at the terminator. Consume it, plus the LF
+        // of a CRLF pair (request() first: the LF may not have arrived
+        // in the same network chunk as the CR).
+        val isCrLf = crAt == termAt && source.request(2) &&
+            source.buffer[1] == '\n'.code.toByte()
+        source.skip(if (isCrLf) 2 else 1)
+        return line
     }
     if (!source.request(MAX_SSE_LINE_BYTES + 1L)) {
         // EOF before cap+1 bytes: everything left is the final line.
@@ -147,7 +168,7 @@ private fun readCappedLine(source: BufferedSource): String? {
         if (remaining == 0L) return null
         // remaining <= cap here (request() just proved fewer than
         // cap+1 bytes exist), so this read is bounded.
-        return source.readUtf8(remaining).removeSuffix("\r")
+        return source.readUtf8(remaining).removeSuffix("\r") // trailing CR at EOF
     }
     throw IOException(
         "SSE line exceeds $MAX_SSE_LINE_BYTES bytes; refusing stream.",

@@ -20,6 +20,9 @@ import kotlinx.coroutines.CancellationException
  * Silent by design: results land in [HealthStore]/[HealthGate] and the
  * status screen; no notification is posted for dead keys/lanes (the
  * Router simply skips them, and the Keys screen shows disabled keys).
+ * The checker self-limits (lanes first, 40 keys, 8-minute deadline) to
+ * finish well inside WorkManager's execution limit, and an overlapping
+ * manual check makes this run a no-op success instead of a double probe.
  * The worker itself never starts a foreground service and needs no
  * manifest entry — WorkManager's own components come from the library.
  *

@@ -6,7 +6,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -162,6 +164,10 @@ class RenderWakePinger(
     private var job: Job? = null
     private var lastFinishedAtMs: Long = 0L
 
+    // Generation guard (L8): stop()+start() must not let the old
+    // loop's final state write land on top of the new loop's chip.
+    private var generation: Long = 0L
+
     /**
      * Start waking (no-op if already waking, freshly ready, or in the
      * post-failure cooldown). [force] bypasses the freshness/cooldown
@@ -180,13 +186,15 @@ class RenderWakePinger(
                     else -> Unit
                 }
             }
-            job = scope.launch { runLoop() }
+            val gen = ++generation
+            job = scope.launch { runLoop(gen) }
         }
     }
 
     /** Cancel the loop (in-flight pings are cancelled too) and hide the chip. */
     fun stop() {
         synchronized(lock) {
+            generation++ // invalidate the old loop's pending writes
             job?.cancel()
             job = null
             if (_state.value is RenderWakeState.Waking) {
@@ -195,22 +203,42 @@ class RenderWakePinger(
         }
     }
 
-    private suspend fun runLoop() {
+    private fun publish(gen: Long, next: RenderWakeState) {
+        synchronized(lock) {
+            if (gen == generation) _state.value = next
+        }
+    }
+
+    private suspend fun runLoop(gen: Long) {
         val startedAtMs = nowMs()
         var apiCode: Int? = null
         var workerCode: Int? = null
         var apiReady = false
         var workerReady = false
         var attempt = 0
+        // Tick the chip's elapsed seconds while a round/backoff waits
+        // (L8): without this the counter jumps once per round.
+        val ticker = CoroutineScope(currentCoroutineContext()).launch {
+            while (isActive) {
+                delay(1_000L)
+                val current = _state.value
+                if (current is RenderWakeState.Waking) {
+                    publish(
+                        gen,
+                        current.copy(elapsedMs = nowMs() - startedAtMs),
+                    )
+                }
+            }
+        }
         try {
             while (true) {
                 attempt++
-                _state.value = RenderWakeState.Waking(
+                publish(gen, RenderWakeState.Waking(
                     attempt = attempt,
                     elapsedMs = nowMs() - startedAtMs,
                     apiReady = apiReady,
                     workerReady = workerReady,
-                )
+                ))
                 // Both sides in parallel; a side that already answered
                 // is not pinged again. The round is capped at the time
                 // left in the budget so we never run past ~timeoutMs.
@@ -228,10 +256,13 @@ class RenderWakePinger(
                 if (!apiReady) apiReady = isAwake(apiCode)
                 if (!workerReady) workerReady = isAwake(workerCode)
                 if (apiReady && workerReady) {
-                    _state.value = RenderWakeState.Ready(
-                        elapsedMs = nowMs() - startedAtMs,
-                        apiCode = apiCode,
-                        workerCode = workerCode,
+                    publish(
+                        gen,
+                        RenderWakeState.Ready(
+                            elapsedMs = nowMs() - startedAtMs,
+                            apiCode = apiCode,
+                            workerCode = workerCode,
+                        ),
                     )
                     return
                 }
@@ -239,15 +270,21 @@ class RenderWakePinger(
                 if (leftMs <= 0) break
                 delay(minOf(backoffMs(attempt), leftMs))
             }
-            _state.value = RenderWakeState.Failed(
-                elapsedMs = nowMs() - startedAtMs,
-                apiReady = apiReady,
-                workerReady = workerReady,
-                lastApiCode = apiCode,
-                lastWorkerCode = workerCode,
+            publish(
+                gen,
+                RenderWakeState.Failed(
+                    elapsedMs = nowMs() - startedAtMs,
+                    apiReady = apiReady,
+                    workerReady = workerReady,
+                    lastApiCode = apiCode,
+                    lastWorkerCode = workerCode,
+                ),
             )
         } finally {
-            synchronized(lock) { lastFinishedAtMs = nowMs() }
+            ticker.cancel()
+            synchronized(lock) {
+                if (gen == generation) lastFinishedAtMs = nowMs()
+            }
         }
     }
 

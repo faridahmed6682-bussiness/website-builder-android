@@ -52,7 +52,14 @@ data class Attachment(
     val mimeType: String = "",
     val uri: String = "",
     val sizeBytes: Long = 0L,
-)
+) {
+    /**
+     * [sizeBytes] clamped at 0. The raw field stays unvalidated so a
+     * corrupt stored record cannot crash a whole index read; display
+     * and accounting code should use this.
+     */
+    val sizeBytesClamped: Long get() = sizeBytes.coerceAtLeast(0L)
+}
 
 /**
  * One tool invocation made by the agent during a turn.
@@ -123,7 +130,10 @@ data class Session(
     val isRunning: Boolean = false,
     /** Last message preview for the session list. */
     val lastMessagePreview: String = "",
-)
+) {
+    /** [messageCount] clamped at 0 (see Attachment.sizeBytesClamped). */
+    val messageCountClamped: Int get() = messageCount.coerceAtLeast(0)
+}
 
 /**
  * One event from the streaming agent-turn channel (SSE).
@@ -141,12 +151,20 @@ data class AgentEvent(
     val text: String = "",
     val message: ChatMessage? = null,
     val toolCall: ToolCall? = null,
-    /** 0..100 when the server reports progress, otherwise -1. */
+    /** Raw progress as reported; read [progressPercentClamped]. */
     val progressPercent: Int = -1,
     /** Raw JSON payload exactly as received, for forward compatibility. */
     val rawJson: String = "",
     val timestampMs: Long = System.currentTimeMillis(),
 ) {
+    /** 0..100 when the server reports progress, otherwise -1. */
+    val progressPercentClamped: Int
+        get() = if (progressPercent < 0) {
+            -1
+        } else {
+            progressPercent.coerceAtMost(100)
+        }
+
     enum class Type {
         TURN_STARTED,
         TEXT_DELTA,
@@ -154,7 +172,6 @@ data class AgentEvent(
         TOOL_STARTED,
         TOOL_FINISHED,
         QUESTION,
-        CHECKPOINT,
         PREVIEW_READY,
         TURN_DONE,
         ERROR,
@@ -196,5 +213,8 @@ data class ConnectorState(
     val message: String = "",
     val lastCheckedAtMs: Long = 0L,
 ) {
+    /** A DISABLED connector is never enabled, whatever was stored. */
+    val isEnabled: Boolean get() = enabled && status != ConnectorStatus.DISABLED
+
     val isConnected: Boolean get() = status == ConnectorStatus.CONNECTED
 }

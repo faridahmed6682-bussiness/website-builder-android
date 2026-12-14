@@ -2,6 +2,7 @@ package com.farid.websitebuilder.bg
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
@@ -73,6 +74,13 @@ data class VoiceTurnResult(
     val spokenSummary: String? = null,
     val toolsUsed: List<String> = emptyList(),
     val success: Boolean = true,
+    /**
+     * True when the reply ends in a question the user's next utterance
+     * ANSWERS. While set, ambiguous one-word phrases ("বন্ধ", "আবার",
+     * "bye"…) are answers, not commands (pass-2 M7). The adapter sets
+     * this from the engine's pending-question state.
+     */
+    val questionPending: Boolean = false,
 )
 
 sealed interface VoiceAgentEvent {
@@ -162,14 +170,28 @@ class VoiceToolBridge(
 
     private var workerJob: Job? = null
     private var currentSpeechJob: Job? = null
+    /** The one not-yet-speaking announcement job, if any (pass-2 M5):
+     *  a newer announcement replaces it instead of queueing behind it. */
+    private var pendingAnnouncementJob: Job? = null
     private var generation = 0L
+    /** Bumped by every interrupt/stop/close (pass-2 M4): speech that was
+     *  queued before the bump must not start after it. */
+    private var speechEpoch = 0L
     private var closed = false
+    private var lastQueueFullAtMs = 0L
 
     @Volatile private var speaking = false
     @Volatile private var runningTurn = false
     @Volatile private var currentActivity: String? = null
     @Volatile private var lastLanguage = VoiceLanguage.BENGALI
     @Volatile private var lastSummary: String? = null
+    /**
+     * The agent's last reply asked a question; the next utterance is its
+     * answer, so weak one-word phrases are not commands (pass-2 M7).
+     * Set from [VoiceTurnResult.questionPending]; the service/adapter may
+     * also set it directly when it knows a question is outstanding.
+     */
+    @Volatile var questionPending: Boolean = false
     private var lastFinalNormalized: String? = null
     private var lastFinalAtMs = 0L
 
@@ -193,38 +215,73 @@ class VoiceToolBridge(
 
         val language = VoiceCommands.detectLanguage(text)
         lastLanguage = language
-        when (VoiceCommands.classify(text, speaking, runningTurn)) {
+
+        // Duplicate window FIRST, commands included (pass-2 M6): a
+        // recognizer double-final "থামো" must not stop twice (the second
+        // run talked over the user), nor repeat/end the call twice.
+        val normalized = VoiceCommands.normalize(text)
+        val now = clockMs()
+        synchronized(lock) {
+            if (normalized == lastFinalNormalized &&
+                now - lastFinalAtMs < config.duplicateWindowMs
+            ) {
+                return VoiceSubmitResult.IGNORED_DUPLICATE
+            }
+            lastFinalNormalized = normalized
+            lastFinalAtMs = now
+        }
+
+        when (
+            VoiceCommands.classify(
+                text, speaking, runningTurn, questionPending = questionPending,
+            )
+        ) {
             VoiceIntent.STOP -> { stopAll(language); return VoiceSubmitResult.COMMAND_HANDLED }
             VoiceIntent.END_CALL -> { endCall(); return VoiceSubmitResult.COMMAND_HANDLED }
             VoiceIntent.REPEAT -> {
-                val summary = lastSummary
-                speakNow(
-                    summary ?: VoiceCommands.line(VoiceLine.NOTHING_TO_REPEAT, language),
-                    language,
-                )
+                // Preempt current speech (pass-2 M3): "আবার বলো" during
+                // the summary restarts it, it does not queue behind it.
+                // Language from the summary text itself (pass-2 H7).
+                speakNow(preempt = true) {
+                    val summary = lastSummary
+                    if (summary != null) {
+                        summary to VoiceCommands.detectLanguage(summary)
+                    } else {
+                        VoiceCommands.line(VoiceLine.NOTHING_TO_REPEAT, language) to language
+                    }
+                }
                 return VoiceSubmitResult.COMMAND_HANDLED
             }
-            VoiceIntent.STATUS -> { speakNow(statusLine(language), language); return VoiceSubmitResult.COMMAND_HANDLED }
+            VoiceIntent.STATUS -> {
+                // Preempt, and compute the line when it actually speaks
+                // so it is never stale (pass-2 M3/M5).
+                speakNow(preempt = true) { statusLine(language) to language }
+                return VoiceSubmitResult.COMMAND_HANDLED
+            }
             VoiceIntent.HELP -> {
-                speakNow(VoiceCommands.line(VoiceLine.HELP, language), language)
+                speakNow(preempt = true) {
+                    VoiceCommands.line(VoiceLine.HELP, language) to language
+                }
                 return VoiceSubmitResult.COMMAND_HANDLED
             }
             VoiceIntent.AGENT_TURN -> Unit // fall through to queueing
         }
 
-        val normalized = VoiceCommands.normalize(text)
-        val now = clockMs()
+        var queueFull = false
+        var queueFullAnnounce = false
         synchronized(lock) {
-            if (normalized == lastFinalNormalized && now - lastFinalAtMs < config.duplicateWindowMs) {
-                return VoiceSubmitResult.IGNORED_DUPLICATE
-            }
             if (queue.count { it is QueuedItem.Turn } >= config.maxQueuedTurns) {
-                return VoiceSubmitResult.QUEUE_FULL.also {
-                    speakNow(VoiceCommands.line(VoiceLine.QUEUE_FULL, language), language)
+                queueFull = true
+                // Dedupe the spoken line (pass-2 M5): retrying into a
+                // full queue must not re-announce every time.
+                if (now - lastQueueFullAtMs >= QUEUE_FULL_DEDUPE_MS) {
+                    lastQueueFullAtMs = now
+                    queueFullAnnounce = true
                 }
+                return@synchronized Unit
             }
-            lastFinalNormalized = normalized
-            lastFinalAtMs = now
+            // A queued turn consumes any pending question: it is the answer.
+            questionPending = false
             val busy = runningTurn || speaking || queue.isNotEmpty()
             if (busy && config.speakQueuedAck) {
                 queue.addLast(
@@ -233,6 +290,17 @@ class VoiceToolBridge(
             }
             queue.addLast(QueuedItem.Turn(text, language))
             ensureWorkerLocked()
+        }
+        if (queueFull) {
+            // Mirror to chat so the spoken request is not lost
+            // (pass-2 M6); LiveCall marks it not-run in the panel.
+            listener.onUserTranscript(text, language)
+            if (queueFullAnnounce) {
+                speakNow {
+                    VoiceCommands.line(VoiceLine.QUEUE_FULL, language) to language
+                }
+            }
+            return VoiceSubmitResult.QUEUE_FULL
         }
         listener.onUserTranscript(text, language)
         notifyUpdate()
@@ -252,10 +320,25 @@ class VoiceToolBridge(
         return true
     }
 
-    /** Cut current speech only; queued/running work continues. */
+    /**
+     * Cut current speech AND any queued announcement (pass-2 M4): a
+     * barge-in must not be followed by a stale status/repeat line
+     * talking over the user's next request. Queued/running turns
+     * continue; only speech is cut. The epoch bump also stops speech
+     * that is still waiting for the speech mutex from starting.
+     */
     fun interruptSpeaking() {
+        val jobs: List<Job>
+        synchronized(lock) {
+            speechEpoch++
+            jobs = listOfNotNull(currentSpeechJob, pendingAnnouncementJob) +
+                speechJobs
+            currentSpeechJob = null
+            pendingAnnouncementJob = null
+            speechJobs.clear()
+        }
         speaker.stopSpeaking()
-        synchronized(lock) { currentSpeechJob }?.cancel()
+        jobs.forEach { it.cancel() }
     }
 
     /** Notification "থামো" action / programmatic stop: same as saying stop. */
@@ -269,7 +352,9 @@ class VoiceToolBridge(
     fun speakAnnouncement(text: String, language: VoiceLanguage = lastLanguage) {
         val summary = VoiceCommands.spokenSummary(text, language, config.summaryMaxChars)
         lastSummary = summary
-        speakNow(summary, language)
+        // Voice follows the summary text, not the caller's guess (H7).
+        val spokenLanguage = VoiceCommands.detectLanguage(summary)
+        speakNow { summary to spokenLanguage }
     }
 
     /** Service is ending the call: cancel everything, speak nothing more. */
@@ -279,9 +364,11 @@ class VoiceToolBridge(
             if (closed) return
             closed = true
             generation++
+            speechEpoch++
             queue.clear()
             jobs = listOfNotNull(workerJob, currentSpeechJob) + speechJobs
             currentSpeechJob = null
+            pendingAnnouncementJob = null
             speechJobs.clear()
         }
         speaker.stopSpeaking()
@@ -298,11 +385,14 @@ class VoiceToolBridge(
         val jobs: List<Job>
         synchronized(lock) {
             generation++ // any late engine result is now stale: never spoken
+            speechEpoch++
+            questionPending = false
             queue.clear()
             // Keep workerJob: the next worker joins it, so a request made
             // immediately after stop never overlaps the cancelled turn.
             jobs = listOfNotNull(workerJob, currentSpeechJob) + speechJobs
             currentSpeechJob = null
+            pendingAnnouncementJob = null
             speechJobs.clear()
         }
         speaker.stopSpeaking()
@@ -313,7 +403,9 @@ class VoiceToolBridge(
         notifyUpdate(stoppedText(language))
         // Confirm aloud only when we were not just cut off mid-speech:
         // after a barge-in the user is about to speak, don't talk over them.
-        if (!wasSpeaking) speakNow(VoiceCommands.line(VoiceLine.STOPPED, language), language)
+        if (!wasSpeaking) {
+            speakNow { VoiceCommands.line(VoiceLine.STOPPED, language) to language }
+        }
     }
 
     private fun endCall() {
@@ -352,23 +444,41 @@ class VoiceToolBridge(
 
     private suspend fun drainQueue() {
         val self = currentCoroutineContext()[Job]
-        while (true) {
-            val item = synchronized(lock) {
-                if (closed || queue.isEmpty()) {
-                    if (workerJob === self) workerJob = null
-                    null
-                } else queue.removeFirst()
-            } ?: break
-            val gen = synchronized(lock) { generation }
-            when (item) {
-                is QueuedItem.SpeakOnly -> speak(item.text, item.language)
-                is QueuedItem.Turn -> runTurn(item, gen)
+        try {
+            while (true) {
+                val item = synchronized(lock) {
+                    if (closed || queue.isEmpty()) {
+                        if (workerJob === self) workerJob = null
+                        null
+                    } else queue.removeFirst()
+                } ?: break
+                val gen = synchronized(lock) { generation }
+                when (item) {
+                    is QueuedItem.SpeakOnly -> speak(item.text, item.language)
+                    is QueuedItem.Turn -> runTurn(item, gen)
+                }
             }
-        }
-        // Only announce idle if no successor worker has already taken over.
-        if (!closed && synchronized(lock) { workerJob == null }) {
-            setState(VoiceBridgeState.LISTENING)
-            notifyUpdate()
+        } finally {
+            // Whatever killed the worker — engine cancellation, stop,
+            // close — never strand the queue behind a dead workerJob or
+            // leave the state stuck at WORKING (pass-2 M8).
+            val orphaned = synchronized(lock) {
+                if (workerJob === self) {
+                    workerJob = null
+                    !closed && queue.isNotEmpty()
+                } else {
+                    false
+                }
+            }
+            if (orphaned) {
+                // Turns queued behind the dead worker still run.
+                synchronized(lock) { ensureWorkerLocked() }
+            } else if (!closed && synchronized(lock) { workerJob == null }) {
+                // Only announce idle if no successor has taken over.
+                runningTurn = false
+                setState(VoiceBridgeState.LISTENING)
+                notifyUpdate()
+            }
         }
     }
 
@@ -382,6 +492,7 @@ class VoiceToolBridge(
                 VoiceTurnInput(item.text, item.language, config.conversationId),
             ) { event -> onEngineEvent(event, gen) }
             if (synchronized(lock) { gen != generation || closed }) return // stopped meanwhile
+            questionPending = result.questionPending
             val summary = VoiceCommands.spokenSummary(
                 result.spokenSummary?.takeIf { it.isNotBlank() } ?: result.replyText,
                 item.language,
@@ -391,25 +502,38 @@ class VoiceToolBridge(
             listener.onAgentReply(result, summary)
             setState(VoiceBridgeState.SPEAKING)
             notifyUpdate(summary)
-            speak(summary, item.language)
+            // Voice follows the summary text itself (pass-2 H7): a
+            // romanized-Bengali request with a Bengali reply must not be
+            // read by the English voice, nor vice versa.
+            speak(summary, VoiceCommands.detectLanguage(summary))
         } catch (e: CancellationException) {
-            throw e
+            // Our own job cancelled (stop/close): propagate. A
+            // CancellationException the ENGINE threw while our job is
+            // still active (e.g. an unconverted timeout) is an engine
+            // failure, not a stop — rethrowing it killed the worker and
+            // stranded the queue in WORKING (pass-2 M8).
+            if (!currentCoroutineContext().isActive) throw e
+            speakEngineError(item, gen)
         } catch (e: Exception) {
-            if (synchronized(lock) { gen == generation && !closed }) {
-                val line = VoiceCommands.line(VoiceLine.ERROR, item.language)
-                lastSummary = line
-                // Mirror the failure to chat too: a spoken-only error
-                // leaves the transcript showing a request with no reply.
-                listener.onAgentReply(
-                    VoiceTurnResult(replyText = line, success = false), line,
-                )
-                notifyUpdate(line)
-                speak(line, item.language)
-            }
+            speakEngineError(item, gen)
         } finally {
             runningTurn = false
             currentActivity = null
         }
+    }
+
+    private suspend fun speakEngineError(item: QueuedItem.Turn, gen: Long) {
+        if (synchronized(lock) { gen != generation || closed }) return
+        questionPending = false
+        val line = VoiceCommands.line(VoiceLine.ERROR, item.language)
+        lastSummary = line
+        // Mirror the failure to chat too: a spoken-only error
+        // leaves the transcript showing a request with no reply.
+        listener.onAgentReply(
+            VoiceTurnResult(replyText = line, success = false), line,
+        )
+        notifyUpdate(line)
+        speak(line, item.language)
     }
 
     private fun onEngineEvent(event: VoiceAgentEvent, gen: Long) {
@@ -424,24 +548,72 @@ class VoiceToolBridge(
 
     // -- Speech --------------------------------------------------------------
 
-    /** Speak outside the turn queue (repeat/status/help). Serialized with
-     *  turn summaries by [speechMutex], so it never talks over them, but
-     *  it does not wait behind a running build. */
-    private fun speakNow(text: String, language: VoiceLanguage) {
+    /**
+     * Speak outside the turn queue (repeat/status/help/queue-full).
+     * [line] is evaluated when the speech actually starts, so status is
+     * never stale. At most ONE announcement waits (pass-2 M5): a newer
+     * one replaces the pending one instead of queueing five stale lines
+     * ahead of the next summary. With [preempt] (status/repeat/help,
+     * pass-2 M3) current speech is cut first instead of the answer
+     * waiting behind a long summary.
+     */
+    private fun speakNow(
+        preempt: Boolean = false,
+        line: () -> Pair<String, VoiceLanguage>,
+    ) {
         if (synchronized(lock) { closed }) return
-        val job = scope.launch { speak(text, language) }
-        synchronized(lock) { speechJobs.add(job) }
-        job.invokeOnCompletion { synchronized(lock) { speechJobs.remove(job) } }
+        if (preempt) interruptSpeaking()
+        val epoch = synchronized(lock) { speechEpoch }
+        // Lazy start: register as the pending announcement BEFORE the
+        // job can run, so a replacing announcement can always find it.
+        lateinit var job: Job
+        job = scope.launch(start = CoroutineStart.LAZY) {
+            synchronized(lock) {
+                if (pendingAnnouncementJob === job) pendingAnnouncementJob = null
+            }
+            val (text, language) = line()
+            speak(text, language, epoch)
+        }
+        val replaced: Job?
+        synchronized(lock) {
+            if (closed) {
+                replaced = job
+            } else {
+                replaced = pendingAnnouncementJob
+                pendingAnnouncementJob = job
+                speechJobs.add(job)
+            }
+        }
+        replaced?.cancel()
+        job.invokeOnCompletion {
+            synchronized(lock) {
+                speechJobs.remove(job)
+                if (pendingAnnouncementJob === job) pendingAnnouncementJob = null
+            }
+        }
+        if (synchronized(lock) { !closed }) job.start()
     }
 
-    private suspend fun speak(text: String, language: VoiceLanguage) {
+    private suspend fun speak(
+        text: String,
+        language: VoiceLanguage,
+        epoch: Long = synchronized(lock) { speechEpoch },
+    ) {
         speechMutex.withLock {
-            if (synchronized(lock) { closed }) return
-            speaking = true
-            // Detached so barge-in can cancel speech without cancelling
-            // the worker turn that is awaiting it.
-            val job = scope.async { speaker.speak(text, language) }
+            // Interrupted/stopped while waiting for the mutex: this
+            // speech belongs to before the interrupt, do not start it
+            // over the user (pass-2 M4).
+            if (synchronized(lock) { closed || epoch != speechEpoch }) return
+            // Detached + lazy so barge-in can cancel speech without
+            // cancelling the worker turn awaiting it, and so the job is
+            // registered under [lock] BEFORE it can start speaking —
+            // no window where an interrupt misses it (pass-2 M4).
+            val job = scope.async(start = CoroutineStart.LAZY) {
+                speaker.speak(text, language)
+            }
             synchronized(lock) { currentSpeechJob = job }
+            speaking = true
+            job.start()
             try {
                 job.await()
             } catch (e: CancellationException) {
@@ -502,5 +674,10 @@ class VoiceToolBridge(
         listener.onNotificationUpdate(
             VoiceNotification(_state.value, title, body + suffix, queued),
         )
+    }
+
+    private companion object {
+        /** Queue-full line is spoken at most once per this window (M5). */
+        const val QUEUE_FULL_DEDUPE_MS = 10_000L
     }
 }

@@ -3,6 +3,9 @@ package com.farid.websitebuilder.core
 import android.content.Context
 import com.farid.websitebuilder.agents.AgentRole
 import com.farid.websitebuilder.agents.DelegateRequest
+import com.farid.websitebuilder.agents.MAX_SLICES
+import com.farid.websitebuilder.agents.MAX_TIMEOUT_MS
+import com.farid.websitebuilder.agents.MIN_SLICES
 import com.farid.websitebuilder.agents.MergeOutcome
 import com.farid.websitebuilder.agents.SliceContext
 import com.farid.websitebuilder.agents.SliceMerger
@@ -10,6 +13,7 @@ import com.farid.websitebuilder.agents.SliceOutcome
 import com.farid.websitebuilder.agents.SliceRunner
 import com.farid.websitebuilder.agents.SliceSpec
 import com.farid.websitebuilder.agents.SliceState
+import com.farid.websitebuilder.agents.StagingCleanup
 import com.farid.websitebuilder.agents.StopReason
 import com.farid.websitebuilder.agents.SubagentEngine
 import com.farid.websitebuilder.agents.TransientSliceException
@@ -20,12 +24,18 @@ import com.farid.websitebuilder.chat.AgentEngineConfig
 import com.farid.websitebuilder.chat.BrowserToolHandler
 import com.farid.websitebuilder.chat.ChatWorkspaceStore
 import com.farid.websitebuilder.chat.DelegateToolHandler
+import com.farid.websitebuilder.chat.GoogleToolHandler
 import com.farid.websitebuilder.chat.ProjectFiles
+import com.farid.websitebuilder.chat.SearchMatch
 import com.farid.websitebuilder.chat.QuestionHandler
 import com.farid.websitebuilder.chat.SessionStore
+import com.farid.websitebuilder.chat.ToolConfirmationHandler
 import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.chat.WebSearchHandler
 import com.farid.websitebuilder.connectors.GitHubToolExecutor
+import com.farid.websitebuilder.connectors.GoogleToolExecutor
+import com.farid.websitebuilder.connectors.GoogleTools
+import com.farid.websitebuilder.keys.KeyCodec
 import com.farid.websitebuilder.keys.KeyPool
 import com.farid.websitebuilder.keys.KeyPoolRules
 import com.farid.websitebuilder.keys.KeyProvider
@@ -40,13 +50,19 @@ import com.farid.websitebuilder.net.TaskClass
 import java.io.File
 import java.io.IOException
 import java.net.URI
+import java.net.URLEncoder
+import java.nio.charset.Charset
 import java.security.MessageDigest
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -73,8 +89,9 @@ import com.farid.websitebuilder.net.ToolCall as WireToolCall
  *    per-role slice runner (staging writes for coders, base-hash
  *    hold-back merge) and live [sliceStates] for the ActivityFeed;
  *  - web: `web_fetch` is real (https, private hosts refused, HTML
- *    stripped); `web_search` has no on-device backend and says so
- *    honestly instead of inventing results;
+ *    stripped); `web_search` queries DuckDuckGo's no-key HTML endpoint
+ *    through the same guarded fetch path and returns parsed results
+ *    (labelled, never invented);
  *  - github: `github_*` tools -> connectors/GitHubToolExecutor over the
  *    encrypted connector token (one-click device flow or PAT); offered
  *    only while connected, never to subagent slices;
@@ -98,31 +115,59 @@ object Wiring {
         if (browserController === controller) browserController = null
     }
 
+    // --------------------------------------------------------- confirmation
+
+    /**
+     * UI confirmer for destructive/external tools (audit C1),
+     * registered by MainActivity while it exists. Read at engine
+     * creation (one engine per turn); the handler itself must deny
+     * when the activity is not resumed, so a background-service
+     * turn can never pop a dialog or silently proceed. Null (no
+     * activity ever created / already destroyed) = engine denies
+     * confirmation-required tools with an honest tool result.
+     */
+    @Volatile
+    var confirmationHandler: ToolConfirmationHandler? = null
+
     // ------------------------------------------------------------- slices
 
     private val _sliceStates = MutableStateFlow<List<SliceState>>(emptyList())
 
-    /** Live delegate slice snapshots for ui/ActivityFeed in the chat tab. */
+    /**
+     * Live delegate slice snapshots for ui/ActivityFeed in the chat tab.
+     * Keyed by session internally: two concurrent delegates (two chats,
+     * or chat + live call) merge into the published list instead of
+     * overwriting each other's feed. A finished batch lingers briefly
+     * for the UI, then clears itself here rather than staying "current"
+     * forever.
+     */
     val sliceStates: StateFlow<List<SliceState>> = _sliceStates.asStateFlow()
+
+    private val sliceStatesBySession =
+        ConcurrentHashMap<String, List<SliceState>>()
+
+    private fun publishSliceStates(sessionId: String, states: List<SliceState>) {
+        sliceStatesBySession[sessionId] = states
+        _sliceStates.value = sliceStatesBySession.values.flatten()
+    }
+
+    private fun clearSliceStatesLater(sessionId: String, batch: List<SliceState>) {
+        CoroutineScope(Dispatchers.Default).launch {
+            delay(SLICE_STATE_LINGER_MS)
+            // Only clear if no newer batch for this session replaced it.
+            if (sliceStatesBySession[sessionId] === batch) {
+                sliceStatesBySession.remove(sessionId)
+                _sliceStates.value = sliceStatesBySession.values.flatten()
+            }
+        }
+    }
 
     // ----------------------------------------------------------- question
 
-    data class PendingQuestion(
-        val sessionId: String,
-        val question: String,
-        val options: List<String>,
-        val askedAtMs: Long,
-    )
-
-    private val pendingQuestions = ConcurrentHashMap<String, PendingQuestion>()
-
-    fun pendingQuestion(sessionId: String): PendingQuestion? =
-        pendingQuestions[sessionId]
-
-    /** The user's next message in that session is the answer. */
-    fun clearPendingQuestion(sessionId: String) {
-        pendingQuestions.remove(sessionId)
-    }
+    // ask_question needs no registry here: the handler records nothing
+    // and returns null, the engine ends the turn question_pending, and
+    // the question + options travel in TurnResult to App's broadcast.
+    // (A pending-question map used to sit here with zero readers.)
 
     // --------------------------------------------------------------- keys
 
@@ -140,6 +185,20 @@ object Wiring {
         private val store: KeyStore,
         private val pool: KeyPool,
     ) : KeySource {
+        /**
+         * Existence check without decrypting key values into
+         * [KeyEntry]s: masked rows only. Slightly over-approximate
+         * (a parked/over-budget key still counts); [keysFor]
+         * re-checks usability before anything is sent, so this
+         * only affects candidate filtering, never a real call.
+         */
+        override fun hasKeys(providerId: String): Boolean {
+            val provider = KeyProvider.fromId(providerId) ?: return false
+            return runCatching {
+                store.listMasked(provider).any { !it.disabled }
+            }.getOrDefault(false)
+        }
+
         override fun keysFor(providerId: String): List<KeyEntry> {
             val provider = KeyProvider.fromId(providerId) ?: return emptyList()
             val now = System.currentTimeMillis()
@@ -179,9 +238,14 @@ object Wiring {
                 },
             )
             val byId = usable.associateBy { it.key.id }
+            // One decrypt pass for the values, not keyValue() per key
+            // (each of those re-decrypts its entry; statuses() already
+            // paid one provider pass for the state rows).
+            val valuesById = store.allStored(provider)
+                .associate { it.id to it.value }
             return orderedIds.mapNotNull { id ->
                 val status = byId[id] ?: return@mapNotNull null
-                val secret = store.keyValue(id) ?: return@mapNotNull null
+                val secret = valuesById[id] ?: return@mapNotNull null
                 KeyEntry(
                     providerId = providerId,
                     secret = secret,
@@ -206,6 +270,15 @@ object Wiring {
      * key matches the Authorization header) pass through untouched, as
      * do user-cancelled calls. Nothing here logs; the secret is only
      * compared in memory and scrubbed out of the error text.
+     *
+     * The sent key is found by id, not by scanning values: KeyStore ids
+     * are a deterministic hash of the value (KeyCodec.idFor), so one
+     * entry is decrypted instead of every stored key on every call,
+     * and the same value can never be attributed to the wrong provider.
+     * If the pool refuses the lease (parked/over-budget between
+     * selection and send) the call is refused with an IOException so
+     * the Router re-picks another key/lane — it never proceeds
+     * uncounted, which is how parallel slices overshot daily budgets.
      */
     fun recordingInterceptor(store: KeyStore, pool: KeyPool): Interceptor =
         Interceptor { chain ->
@@ -213,16 +286,23 @@ object Wiring {
             val secret = request.header("Authorization")
                 ?.removePrefix("Bearer ")?.takeIf { it.isNotBlank() }
             val stored = secret?.let { value ->
-                store.allStored().firstOrNull { it.value == value }
+                store.stored(KeyCodec.idFor(value))
+                    ?.takeIf { it.value == value }
             } ?: return@Interceptor chain.proceed(request)
 
-            // Count the use now (acquire semantics). Null = the key was
-            // parked/over-budget between selection and send; the call
-            // still proceeds (Router already decided) but is not counted
-            // as a fresh lease.
-            val siblings = store.allStored(stored.provider)
+            // Count the use now (acquire semantics, every sibling
+            // excluded so exactly the sent key is leased). Refusal =
+            // parked/over-budget since selection: fail the call so the
+            // Router re-picks, instead of sending uncounted.
+            val siblings = store.listMasked(stored.provider)
                 .map { it.id }.filter { it != stored.id }.toSet()
-            pool.acquire(stored.provider, excludeIds = siblings)
+            val lease = pool.acquire(stored.provider, excludeIds = siblings)
+            if (lease == null || lease.id != stored.id) {
+                throw IOException(
+                    "API key is parked or over its daily budget; " +
+                        "retrying with another key or lane.",
+                )
+            }
 
             val response = try {
                 chain.proceed(request)
@@ -235,8 +315,10 @@ object Wiring {
             if (response.isSuccessful) {
                 pool.recordSuccess(stored.id)
             } else {
-                val retryAfterSec = response.header("Retry-After")
-                    ?.trim()?.toLongOrNull()
+                val retryAfterSec = parseRetryAfterSec(
+                    response.header("Retry-After"),
+                    System.currentTimeMillis(),
+                )
                 val errorText = runCatching {
                     response.peekBody(PEEK_BYTES).string()
                 }.getOrNull()
@@ -294,6 +376,7 @@ object Wiring {
         sessions: SessionStore,
         sessionId: String,
         config: AgentEngineConfig,
+        workspaceStore: ChatWorkspaceStore? = null,
     ): AgentEngine = AgentEngine(
         router = router,
         files = ProjectFiles.forProject(context, sessionId),
@@ -301,32 +384,56 @@ object Wiring {
         checkpointPrefs = context.getSharedPreferences(
             AgentEngine.CHECKPOINT_PREFS, Context.MODE_PRIVATE,
         ),
-        browser = browserHandler(),
+        // Per-turn snapshot: no registered controller (browser tab
+        // destroyed under a background turn, recreate window) means
+        // browse_* is not advertised at all, instead of burning a
+        // round on a guaranteed "open the Browser tab" error.
+        browser = if (browserController != null) browserHandler() else null,
         delegate = delegateHandler(context, router, sessionId, config.preferFree, config.allowKeyless),
-        questions = questionHandler(sessionId),
+        questions = questionHandler(),
         webSearch = webSearchHandler(),
         config = config,
-        // Per-chat checkpoint mirror (chat/ChatWorkspace.kt).
-        workspaceStore = ChatWorkspaceStore(context),
+        // Per-chat checkpoint mirror (chat/ChatWorkspace.kt). App
+        // passes its shared instance so engine writes and App reads
+        // share one store/lock instead of two over the same files.
+        workspaceStore = workspaceStore ?: ChatWorkspaceStore(context),
         // GitHub connector tools: advertised only while connected
         // (engine checks isAvailable per turn; executor re-checks and
         // fences secret files/material at call time).
         github = GitHubToolExecutor(context),
+        // Destructive/external tools need the user's explicit OK
+        // in the app; null here denies them (fail closed).
+        confirmation = confirmationHandler,
+        // Google read tools, advertised only for connected
+        // connectors (engine reads toolDefs() per turn).
+        google = googleHandler(context),
     )
 
-    fun questionHandler(sessionId: String): QuestionHandler =
-        QuestionHandler { question, options ->
-            // Record + return null: the engine ends the turn as
-            // question_pending, App broadcasts the question bubble with
-            // options, and AgentWorkService posts the needs-input
-            // notification. Blocking here would pin the foreground
-            // service (and its wake lock) until the user answers.
-            pendingQuestions[sessionId] = PendingQuestion(
-                sessionId = sessionId,
-                question = question,
-                options = options,
-                askedAtMs = System.currentTimeMillis(),
-            )
+    /** Adapt connectors/GoogleToolExecutor to the chat port. */
+    fun googleHandler(context: Context): GoogleToolHandler {
+        val executor = GoogleToolExecutor(context)
+        return object : GoogleToolHandler {
+            override val connectedConnectorIds: Set<String>
+                get() = executor.connectedConnectorIds
+
+            override fun toolDefs() =
+                GoogleTools.toolDefs(executor.connectedConnectorIds)
+
+            override suspend fun execute(
+                toolName: String,
+                args: JsonValue.Obj,
+            ): String = executor.execute(toolName, args)
+        }
+    }
+
+    fun questionHandler(): QuestionHandler =
+        QuestionHandler { _, _ ->
+            // Return null: the engine ends the turn as
+            // question_pending (question + options ride in
+            // TurnResult), App broadcasts the question bubble, and
+            // AgentWorkService posts the needs-input notification.
+            // Blocking here would pin the foreground service (and its
+            // wake lock) until the user answers.
             null
         }
 
@@ -388,12 +495,9 @@ object Wiring {
     fun webSearchHandler(): WebSearchHandler =
         WebSearchHandler { toolName, args ->
             when (toolName) {
-                ToolDefs.WEB_SEARCH -> throw IllegalStateException(
-                    "Web search is not available on this device (no search " +
-                        "backend is configured). Do not invent results or " +
-                        "sources. Alternatives: browse_navigate to a search " +
-                        "engine and read the results page, or web_fetch a " +
-                        "known URL. Say plainly if you cannot verify a fact.",
+                ToolDefs.WEB_SEARCH -> webSearch(
+                    query = args.requireString("query"),
+                    maxResults = args.optInt("max_results", 5),
                 )
                 ToolDefs.WEB_FETCH -> webFetch(args.requireString("url"))
                 else -> throw IllegalArgumentException("Unknown web tool: $toolName")
@@ -401,47 +505,114 @@ object Wiring {
         }
 
     /**
-     * Real fetch: https only, private/loopback hosts refused (the model
-     * must not reach the LAN through the phone), body capped, HTML
-     * stripped to readable text. Host checks reuse
-     * [BrowserController.isPrivateHost] — the one hardened gate (encoded
-     * IPv4 forms like 127.1 / 0x7f000001, CGNAT, .internal/.lan,
-     * single-label names, IPv4-mapped IPv6) — instead of a second,
-     * weaker copy here. Embedded credentials (userinfo) are refused:
-     * they would leak into errors/logs and can disguise the real host.
-     * DNS rebinding to a private address is not detected here.
-     * Error messages never echo the raw URL, which may carry a password.
+     * Real search, no key needed: DuckDuckGo's HTML endpoint (the same
+     * engine the browser tab falls back to) fetched through the guarded
+     * [fetchRaw] path, results parsed out of the markup. Failure is an
+     * honest error, never invented results. The query leaves the phone
+     * to DuckDuckGo, like any search box.
      */
+    private suspend fun webSearch(query: String, maxResults: Int): String {
+        val limit = maxResults.coerceIn(1, 10)
+        val url = "https://html.duckduckgo.com/html/?q=" +
+            URLEncoder.encode(query.trim(), "UTF-8")
+        val page = fetchRaw(url, tool = "web_search")
+        val results = parseSearchResults(page.body, limit)
+        if (results.isEmpty()) {
+            throw IOException(
+                "web_search found no readable results (the search " +
+                    "endpoint may be blocking this device). Do not invent " +
+                    "results or sources; try web_fetch on a known URL or " +
+                    "say plainly that you cannot verify the fact.",
+            )
+        }
+        return buildString {
+            append("Search results (DuckDuckGo) for: ").append(query.trim())
+            append("\nVerify important facts by fetching the page.\n")
+            results.forEachIndexed { index, result ->
+                append('\n').append(index + 1).append(". ").append(result.title)
+                append("\n   ").append(result.url)
+                if (result.snippet.isNotBlank()) {
+                    append("\n   ").append(result.snippet)
+                }
+            }
+        }
+    }
+
+    /** One fetched page: decoded body plus where it finally came from. */
+    private data class FetchedPage(
+        val body: String,
+        val contentType: String,
+        val finalUrl: String,
+        val host: String,
+        val truncated: Boolean,
+    )
+
+    // One redirect-off client for all fetches (dispatcher/pool reuse);
+    // redirects are followed manually in fetchRaw so every hop is
+    // re-checked against the https/private-host rules.
+    private val fetchClient by lazy {
+        Http.standard.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
+
     private suspend fun webFetch(rawUrl: String): String {
-        val url = rawUrl.trim()
+        val page = fetchRaw(rawUrl.trim(), tool = "web_fetch")
+        val text = if (page.contentType.contains("html")) {
+            stripHtml(page.body)
+        } else {
+            page.body
+        }
+        val uri = runCatching { URI(page.finalUrl) }.getOrNull()
+        return buildString {
+            append("Source: https://").append(page.host)
+                .append(uri?.path?.takeIf { it.isNotEmpty() } ?: "/")
+            // Query included: citations must identify the exact page.
+            // (The model supplied this URL; errors never echo it.)
+            uri?.rawQuery?.let { append('?').append(it.take(500)) }
+            append("\n\n")
+            append(text.trim().take(FETCH_TEXT_CHARS))
+            if (page.truncated || text.length > FETCH_TEXT_CHARS) {
+                append("\n\n[truncated]")
+            }
+        }
+    }
+
+    /**
+     * Guarded fetch shared by web_fetch/web_search: https only,
+     * private/loopback hosts refused (the model must not reach the LAN
+     * through the phone), body capped, charset honoured. Host checks
+     * reuse [BrowserController.isPrivateHost] — the one hardened gate
+     * (encoded IPv4 forms like 127.1 / 0x7f000001, CGNAT,
+     * .internal/.lan, single-label names, IPv4-mapped IPv6) — instead
+     * of a second, weaker copy here. Embedded credentials (userinfo)
+     * are refused: they would leak into errors/logs and can disguise
+     * the real host. DNS rebinding to a private address is not
+     * detected here. Error messages never echo the raw URL, which may
+     * carry a password.
+     */
+    private suspend fun fetchRaw(url: String, tool: String): FetchedPage {
         val uri = runCatching { URI(url) }.getOrNull()
-            ?: throw IllegalArgumentException("web_fetch needs a valid URL.")
+            ?: throw IllegalArgumentException("$tool needs a valid URL.")
         if (!uri.scheme.equals("https", ignoreCase = true)) {
             throw IllegalArgumentException(
-                "web_fetch only fetches https URLs (got ${uri.scheme ?: "no scheme"}).",
+                "$tool only fetches https URLs (got ${uri.scheme ?: "no scheme"}).",
             )
         }
         if (uri.rawUserInfo != null) {
             throw IllegalArgumentException(
-                "web_fetch refuses URLs with embedded credentials.",
+                "$tool refuses URLs with embedded credentials.",
             )
         }
         val host = uri.host?.lowercase()
-            ?: throw IllegalArgumentException("web_fetch URL has no host.")
+            ?: throw IllegalArgumentException("$tool URL has no host.")
         if (BrowserController.isPrivateHost(host)) {
             throw IllegalArgumentException(
-                "web_fetch refuses private/local addresses: $host",
+                "$tool refuses private/local addresses: $host",
             )
         }
         return withContext(Dispatchers.IO) {
-            // Redirects are followed manually (max 3) so every hop is
-            // re-checked against the https/private-host rules above; an
-            // automatic redirect could otherwise bounce the fetch onto
-            // a LAN address the first check never saw.
-            val client = Http.standard.newBuilder()
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .build()
             var currentUrl = url
             var currentHost = host
             var redirects = 0
@@ -452,13 +623,13 @@ object Wiring {
                         "text/html, text/plain, application/json;q=0.9",
                     )
                     .build()
-                val response = client.newCall(request).execute()
+                val response = fetchClient.newCall(request).execute()
                 if (response.code in 300..399) {
                     val location = response.header("Location")
                     response.close()
                     if (location.isNullOrBlank() || redirects >= 3) {
                         throw IOException(
-                            "web_fetch $currentHost redirected too many times.",
+                            "$tool $currentHost redirected too many times.",
                         )
                     }
                     val next = runCatching {
@@ -473,7 +644,7 @@ object Wiring {
                         // Host only, never the Location value itself:
                         // it may embed credentials.
                         throw IOException(
-                            "web_fetch refuses redirect" +
+                            "$tool refuses redirect" +
                                 (next?.host?.let { " to $it" } ?: "") + ".",
                         )
                     }
@@ -485,18 +656,19 @@ object Wiring {
                 return@withContext response.use { response ->
                     if (!response.isSuccessful) {
                         throw IOException(
-                            "web_fetch $currentHost failed: HTTP ${response.code}",
+                            "$tool $currentHost failed: HTTP ${response.code}",
                         )
                     }
-                    val contentType = response.header("Content-Type")
-                        ?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+                    val rawContentType = response.header("Content-Type").orEmpty()
+                    val contentType = rawContentType
+                        .substringBefore(';').trim().lowercase()
                     if (contentType.isNotEmpty() &&
                         !contentType.startsWith("text/") &&
                         contentType != "application/json" &&
                         contentType != "application/xhtml+xml"
                     ) {
                         throw IOException(
-                            "web_fetch $currentHost returned $contentType, " +
+                            "$tool $currentHost returned $contentType, " +
                                 "not readable text.",
                         )
                     }
@@ -510,29 +682,51 @@ object Wiring {
                         }
                         buffer.copyOf(total)
                     } ?: ByteArray(0)
-                    val truncated = bytes.size > FETCH_MAX_BYTES
-                    val raw = String(
-                        bytes.copyOf(minOf(bytes.size, FETCH_MAX_BYTES)),
-                        Charsets.UTF_8,
+                    // Honour the declared charset (ISO-8859-1 pages
+                    // mojibake as UTF-8); unknown names fall back.
+                    val charset = rawContentType.split(';')
+                        .map { it.trim() }
+                        .firstOrNull { it.startsWith("charset=", ignoreCase = true) }
+                        ?.substringAfter('=')?.trim()?.trim('"')
+                        ?.let { name ->
+                            runCatching { Charset.forName(name) }.getOrNull()
+                        } ?: Charsets.UTF_8
+                    FetchedPage(
+                        body = String(
+                            bytes.copyOf(minOf(bytes.size, FETCH_MAX_BYTES)),
+                            charset,
+                        ),
+                        contentType = contentType,
+                        finalUrl = currentUrl,
+                        host = currentHost,
+                        truncated = bytes.size > FETCH_MAX_BYTES,
                     )
-                    val text = if (contentType.contains("html")) stripHtml(raw) else raw
-                    buildString {
-                        append("Source: https://").append(currentHost)
-                            .append(URI(currentUrl).path ?: "/")
-                        append("\n\n")
-                        append(text.trim().take(FETCH_TEXT_CHARS))
-                        if (truncated || text.length > FETCH_TEXT_CHARS) {
-                            append("\n\n[truncated]")
-                        }
-                    }
                 }
             }
             @Suppress("UNREACHABLE_CODE")
-            throw IOException("web_fetch $host failed.")
+            throw IOException("$tool $host failed.")
         }
     }
 
     // ----------------------------------------------------------- delegate
+
+    /**
+     * Live delegate batches, so the UI (working panel / activity
+     * feed) can stop one slice or a whole batch without owning
+     * the engine instance. Registered for the duration of each
+     * delegateHandler call only.
+     */
+    private val activeEngines: MutableSet<SubagentEngine> =
+        ConcurrentHashMap.newKeySet()
+
+    /** Stop one running/queued slice by id; false if none matches. */
+    fun stopSlice(sliceId: String): Boolean =
+        activeEngines.any { it.stopSlice(sliceId) }
+
+    /** Stop every live delegate batch (coordinators see cancellation). */
+    fun stopAll() {
+        activeEngines.forEach { it.stopAll() }
+    }
 
     fun delegateHandler(
         context: Context,
@@ -558,6 +752,13 @@ object Wiring {
                 }
             }
         }
+        // Failed delegates keep staging for inspection; without a TTL
+        // those full file copies accumulate forever. Prune old batches
+        // (any session) before starting a new one.
+        withContext(Dispatchers.IO) {
+            // Age + per-session run cap, symlink-safe (agents slice).
+            StagingCleanup.prune(File(context.filesDir, "staging"))
+        }
         // Collision-free stem (a/b vs a_b must not share staging).
         val safeSession =
             ChatWorkspaceStore.stemFor(sessionId.ifBlank { "default" })
@@ -572,16 +773,25 @@ object Wiring {
             merger = sliceMerger(project, stagingRoot, baseHashes),
             stagingRoot = stagingRoot,
         )
-        val result = coroutineScope {
-            val collectJob = launch {
-                engine.states.collect { _sliceStates.value = it }
+        activeEngines.add(engine)
+        val result = try {
+            coroutineScope {
+                val collectJob = launch {
+                    engine.states.collect {
+                        publishSliceStates(sessionId, it)
+                    }
+                }
+                try {
+                    engine.delegate(request)
+                } finally {
+                    collectJob.cancel()
+                    val terminal = engine.states.value
+                    publishSliceStates(sessionId, terminal)
+                    clearSliceStatesLater(sessionId, terminal)
+                }
             }
-            try {
-                engine.delegate(request)
-            } finally {
-                collectJob.cancel()
-                _sliceStates.value = engine.states.value
-            }
+        } finally {
+            activeEngines.remove(engine)
         }
         val heldBack = result.slices.flatMap { it.filesHeldBack }
         if (result.allDone && heldBack.isEmpty()) {
@@ -594,12 +804,18 @@ object Wiring {
         }
     }
 
-    private fun parseDelegateRequest(args: JsonValue.Obj): DelegateRequest {
+    internal fun parseDelegateRequest(args: JsonValue.Obj): DelegateRequest {
         val goal = args.requireString("goal")
         val sliceItems = args["slices"]?.asArray()?.items
             ?: throw IllegalArgumentException(
                 "delegate_slices needs a slices array (2-6 slices).",
             )
+        // Enforce the advertised bounds here, before any staging or
+        // engine work (SubagentEngine re-validates as a backstop).
+        require(sliceItems.size in MIN_SLICES..MAX_SLICES) {
+            "delegate_slices needs $MIN_SLICES-$MAX_SLICES slices, " +
+                "got ${sliceItems.size}."
+        }
         val slices = sliceItems.map { item ->
             val obj = item.asObject()
                 ?: throw IllegalArgumentException("Each slice must be an object.")
@@ -617,7 +833,9 @@ object Wiring {
                 dependsOn = obj.stringList("depends_on"),
                 prompt = obj.requireString("prompt"),
                 acceptance = obj.optString("acceptance").takeIf { it.isNotBlank() },
-                timeoutMs = obj.optLong("timeout_ms", 0L).takeIf { it > 0 },
+                timeoutMs = obj.optLong("timeout_ms", 0L)
+                    .takeIf { it > 0 }
+                    ?.coerceAtMost(MAX_TIMEOUT_MS),
             )
         }
         return DelegateRequest(
@@ -654,10 +872,10 @@ object Wiring {
                             context.isToolAllowed("grep"))
                 },
             )
-            // web_search is not advertised to slices: it has no
-            // backend and would only burn a round on the honest
-            // error. web_fetch (real) is the research path; a model
-            // that calls web_search anyway still gets that error.
+            // web_search is not advertised to slices: web_fetch is
+            // the research path and slice rounds are precious. A model
+            // that calls web_search anyway still gets real results
+            // via executeSliceTool.
             if (context.isToolAllowed(ToolDefs.WEB_FETCH)) {
                 add(ToolDefs.webFetch())
             }
@@ -674,13 +892,18 @@ object Wiring {
             AgentRole.CODER, AgentRole.REVIEWER -> TaskClass.CODING
             AgentRole.RESEARCH, AgentRole.PLANNER -> TaskClass.CHEAP
         }
-        repeat(context.role.maxRounds) {
+        for (round in 0 until context.role.maxRounds) {
             currentCoroutineContext().ensureActive()
+            // The last round offers no tools, so it always produces a
+            // summary instead of tool calls whose results would never
+            // be sent back.
+            val lastRound = round == context.role.maxRounds - 1
+            compactWire(wire)
             val routed = try {
                 router.chat(
                     task = task,
                     messages = wire.toList(),
-                    tools = tools,
+                    tools = if (lastRound) emptyList() else tools,
                     maxTokens = context.role.maxOutputTokens,
                     preferFree = preferFree,
                     allowKeyless = allowKeyless,
@@ -703,6 +926,21 @@ object Wiring {
                     filesWritten = written.toList(),
                     tokensIn = tokensIn,
                     tokensOut = tokensOut,
+                )
+            }
+            if (lastRound) {
+                // Tools were not offered on the last round, so any
+                // tool calls here can never run: that is a round-cap
+                // stop, not a completion, even with summary text.
+                return SliceOutcome(
+                    summary = lastText.ifBlank {
+                        "(slice hit its ${context.role.maxRounds}-round " +
+                            "cap without a summary)"
+                    },
+                    filesWritten = written.toList(),
+                    tokensIn = tokensIn,
+                    tokensOut = tokensOut,
+                    stopReason = StopReason.MAX_ROUNDS,
                 )
             }
             // Normalize tool-call ids BEFORE echoing: some lanes send
@@ -797,8 +1035,17 @@ object Wiring {
                         ),
                     )
                 } else {
+                    // Read scope (agents SliceContext): coder/reviewer
+                    // only their assigned files, planner nothing,
+                    // research any project path.
+                    val readable = context.allowedReadPath(path)
+                        ?: throw IllegalArgumentException(
+                            "read_file path \"$path\" is outside this " +
+                                "slice's read scope " +
+                                "(${context.slice.files}).",
+                        )
                     project.read(
-                        path,
+                        readable,
                         offset = args.optInt("offset", 1),
                         limit = args.optInt(
                             "limit", ProjectFiles.DEFAULT_READ_LINES,
@@ -807,31 +1054,108 @@ object Wiring {
                 }
             }
             ToolDefs.LIST_FILES -> {
-                val entries = project.list(
-                    path = args.optString("path", ".").ifBlank { "." },
-                    recursive = args.optBoolean("recursive", true),
-                )
-                if (entries.isEmpty()) {
-                    "(empty project)"
+                val listPath = args.optString("path", ".").ifBlank { "." }
+                if (context.role == AgentRole.RESEARCH) {
+                    val entries = project.list(
+                        path = listPath,
+                        recursive = args.optBoolean("recursive", true),
+                    )
+                    if (entries.isEmpty()) {
+                        "(empty project)"
+                    } else {
+                        entries.joinToString("\n") { entry ->
+                            if (entry.isDirectory) {
+                                entry.path + "/"
+                            } else {
+                                "${entry.path} (${entry.sizeBytes} B)"
+                            }
+                        }
+                    }
                 } else {
-                    entries.joinToString("\n") { entry ->
-                        if (entry.isDirectory) {
-                            entry.path + "/"
-                        } else {
-                            "${entry.path} (${entry.sizeBytes} B)"
+                    // Scoped roles never see sibling names: list only
+                    // assigned files under the requested prefix, with
+                    // sizes when they exist yet.
+                    val prefix = canonicalisePath(listPath)
+                    val visible = context.slice.files.filter { file ->
+                        prefix == null ||
+                            file.equals(prefix, ignoreCase = true) ||
+                            file.startsWith("$prefix/", ignoreCase = true)
+                    }
+                    if (visible.isEmpty()) {
+                        "(no assigned files under $listPath)"
+                    } else {
+                        visible.joinToString("\n") { file ->
+                            val info = runCatching {
+                                if (
+                                    staging != null &&
+                                    canonicalisePath(file) in written
+                                ) {
+                                    staging.list(file).firstOrNull()
+                                } else {
+                                    project.list(file).firstOrNull()
+                                }
+                            }.getOrNull()
+                            if (info == null) {
+                                "$file (not created yet)"
+                            } else {
+                                "$file (${info.sizeBytes} B)"
+                            }
                         }
                     }
                 }
             }
             ToolDefs.SEARCH_FILES, "grep" -> {
-                val matches = project.search(
-                    query = args.requireString("query"),
-                    path = args.optString("path", ".").ifBlank { "." },
-                    isRegex = args.optBoolean("is_regex", false),
-                    maxResults = args.optInt(
-                        "max_results", ProjectFiles.DEFAULT_SEARCH_RESULTS,
-                    ),
-                )
+                val query = args.requireString("query")
+                val searchPath =
+                    args.optString("path", ".").ifBlank { "." }
+                val isRegex = args.optBoolean("is_regex", false)
+                val maxResults = args.optInt(
+                    "max_results", ProjectFiles.DEFAULT_SEARCH_RESULTS,
+                ).coerceAtLeast(1)
+                val matches = if (context.role == AgentRole.RESEARCH) {
+                    project.search(
+                        query = query,
+                        path = searchPath,
+                        isRegex = isRegex,
+                        maxResults = maxResults,
+                    )
+                } else {
+                    // Search assigned files only, one by one, so the
+                    // result cap can never fill with sibling matches
+                    // and no sibling line ever leaks. A requested
+                    // path narrows further; it never widens scope.
+                    val prefix = canonicalisePath(searchPath)
+                    val targets = context.slice.files.filter { file ->
+                        context.isPathReadable(file) &&
+                            (prefix == null ||
+                                file.equals(prefix, ignoreCase = true) ||
+                                file.startsWith(
+                                    "$prefix/", ignoreCase = true,
+                                ))
+                    }
+                    val found = mutableListOf<SearchMatch>()
+                    for (target in targets) {
+                        if (found.size >= maxResults) break
+                        // Own staged writes are searchable too.
+                        val source = if (
+                            staging != null &&
+                            canonicalisePath(target) in written
+                        ) {
+                            staging
+                        } else {
+                            project
+                        }
+                        found += runCatching {
+                            source.search(
+                                query = query,
+                                path = target,
+                                isRegex = isRegex,
+                                maxResults = maxResults - found.size,
+                            )
+                        }.getOrDefault(emptyList())
+                    }
+                    found
+                }
                 if (matches.isEmpty()) {
                     "No matches."
                 } else {
@@ -929,6 +1253,25 @@ object Wiring {
         MergeOutcome(applied = applied, heldBack = heldBack)
     }
 
+    /**
+     * Bounds slice wire growth: oldest tool results are stubbed once
+     * the transcript passes the cap (system/user/assistant text and
+     * the newest results stay intact).
+     */
+    private fun compactWire(wire: MutableList<WireMessage>) {
+        var total = wire.sumOf { it.content?.length ?: 0 }
+        if (total <= SLICE_WIRE_MAX_CHARS) return
+        for (i in wire.indices) {
+            if (total <= SLICE_WIRE_MAX_CHARS) break
+            val message = wire[i]
+            val content = message.content ?: continue
+            if (message.role != "tool" || content.length <= 200) continue
+            val stub = content.take(200) + "\n[older tool result trimmed]"
+            total -= content.length - stub.length
+            wire[i] = message.copy(content = stub)
+        }
+    }
+
     // -------------------------------------------------------------- helpers
 
     private fun JsonValue.Obj.requireString(key: String): String =
@@ -964,34 +1307,327 @@ object Wiring {
     private const val FETCH_MAX_BYTES = 512 * 1024
     private const val FETCH_TEXT_CHARS = 12_000
     private const val SLICE_TOOL_RESULT_CHARS = 16_000
+    private const val SLICE_STATE_LINGER_MS = 60_000L
+    private const val SLICE_WIRE_MAX_CHARS = 160_000
 }
 
-/** HTML -> readable text: drop script/style, tags to space, decode entities. */
+/**
+ * HTML -> readable text: drop script/style/noscript/comments, tags to
+ * space (block tags to newline), decode entities.
+ *
+ * Single-pass scanner, deliberately regex-free: the previous lazy-regex
+ * version backtracked quadratically on pages with many unclosed
+ * `<script>` tags — `"<script>".repeat(60000)` (inside the fetch cap)
+ * did not finish in 120 s. This version is linear: each close-tag
+ * search starts where the last one ended, and an unclosed
+ * script/style/noscript drops the rest of the document (it is code,
+ * not visible text) instead of rescanning.
+ */
 internal fun stripHtml(html: String): String {
-    var text = html
-        .replace(Regex("(?is)<script\\b[^>]*>.*?</script>"), " ")
-        .replace(Regex("(?is)<style\\b[^>]*>.*?</style>"), " ")
-        .replace(Regex("(?is)<noscript\\b[^>]*>.*?</noscript>"), " ")
-        .replace(Regex("(?is)<!--.*?-->"), " ")
-        .replace(Regex("(?i)<br\\s*/?>"), "\n")
-        .replace(Regex("(?i)</(p|div|li|tr|h[1-6]|section|article)>"), "\n")
-        .replace(Regex("<[^>]+>"), " ")
-    text = text
-        .replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace(Regex("&#(\\d+);")) { match ->
-            match.groupValues[1].toIntOrNull()
-                ?.takeIf { it in 32..0x10FFFF }
-                ?.let { String(Character.toChars(it)) } ?: " "
+    val out = StringBuilder(html.length)
+    var i = 0
+    val n = html.length
+    while (i < n) {
+        val lt = html.indexOf('<', i)
+        if (lt < 0) {
+            out.append(decodeEntities(html.substring(i)))
+            break
         }
-        .replace("&amp;", "&") // last, so &amp;lt; stays literal
-    return text
-        .lines()
-        .map { it.replace(Regex("[ \\t\\u00A0]+"), " ").trim() }
-        .filter { it.isNotEmpty() }
-        .joinToString("\n")
+        if (lt > i) out.append(decodeEntities(html.substring(i, lt)))
+        // Comment: <!-- ... -->
+        if (html.startsWith("<!--", lt)) {
+            val end = html.indexOf("-->", lt + 4)
+            out.append(' ')
+            i = if (end < 0) n else end + 3
+            continue
+        }
+        // Tag name: optional '/', then a letter.
+        var j = lt + 1
+        val closing = j < n && html[j] == '/'
+        if (closing) j++
+        if (j >= n || !html[j].isLetter()) {
+            // Not a tag ("a < b", "<3"): literal text.
+            out.append('<')
+            i = lt + 1
+            continue
+        }
+        val nameStart = j
+        while (j < n && (html[j].isLetterOrDigit() || html[j] == '-')) j++
+        val name = html.substring(nameStart, j).lowercase()
+        // End of the tag, honouring quoted attribute values.
+        var k = j
+        var quote: Char? = null
+        while (k < n) {
+            val c = html[k]
+            if (quote != null) {
+                if (c == quote) quote = null
+            } else if (c == '"' || c == '\'') {
+                quote = c
+            } else if (c == '>') {
+                break
+            }
+            k++
+        }
+        if (k >= n) {
+            // Unterminated tag at EOF: drop the rest.
+            break
+        }
+        val afterTag = k + 1
+        when {
+            !closing && (name == "script" || name == "style" || name == "noscript") -> {
+                val closeAt = indexOfIgnoreCase(html, "</$name", afterTag)
+                out.append(' ')
+                i = if (closeAt < 0) {
+                    n // unclosed: the rest is code, not visible text
+                } else {
+                    val closeEnd = html.indexOf('>', closeAt)
+                    if (closeEnd < 0) n else closeEnd + 1
+                }
+            }
+            name == "br" -> {
+                out.append('\n')
+                i = afterTag
+            }
+            closing && name in BLOCK_TAGS -> {
+                out.append('\n')
+                i = afterTag
+            }
+            else -> {
+                out.append(' ')
+                i = afterTag
+            }
+        }
+    }
+    // Collapse horizontal whitespace per line, drop empty lines.
+    val lines = ArrayList<String>()
+    for (line in out.toString().split('\n')) {
+        val cleaned = StringBuilder(line.length)
+        var lastWasSpace = true // also trims the left edge
+        for (c in line) {
+            if (c == ' ' || c == '\t' || c == '\u00A0' || c == '\r') {
+                if (!lastWasSpace) cleaned.append(' ')
+                lastWasSpace = true
+            } else {
+                cleaned.append(c)
+                lastWasSpace = false
+            }
+        }
+        val trimmed = cleaned.toString().trimEnd()
+        if (trimmed.isNotEmpty()) lines.add(trimmed)
+    }
+    return lines.joinToString("\n")
+}
+
+private val BLOCK_TAGS = setOf(
+    "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
+    "section", "article",
+)
+
+/** Case-insensitive [String.indexOf]; ASCII needle, linear scan. */
+internal fun indexOfIgnoreCase(text: String, needle: String, from: Int): Int {
+    val last = text.length - needle.length
+    var i = maxOf(from, 0)
+    while (i <= last) {
+        var matched = true
+        for (offset in needle.indices) {
+            if (!text[i + offset].equals(needle[offset], ignoreCase = true)) {
+                matched = false
+                break
+            }
+        }
+        if (matched) return i
+        i++
+    }
+    return -1
+}
+
+private val NAMED_ENTITIES = mapOf(
+    "nbsp" to " ",
+    "lt" to "<",
+    "gt" to ">",
+    "quot" to "\"",
+    "apos" to "'",
+    "amp" to "&",
+)
+
+/**
+ * Decodes HTML entities in one pass: the named set above plus decimal
+ * (&#39;) and hex (&#x27;) numeric forms. Unknown/invalid entities
+ * stay literal. Single pass means `&amp;lt;` decodes to `&lt;`, never
+ * double-decodes to `<`.
+ */
+internal fun decodeEntities(text: String): String {
+    if ('&' !in text) return text
+    val out = StringBuilder(text.length)
+    var i = 0
+    val n = text.length
+    while (i < n) {
+        val amp = text.indexOf('&', i)
+        if (amp < 0) {
+            out.append(text, i, n)
+            break
+        }
+        out.append(text, i, amp)
+        // Entities are short; only look a little way for the ';'.
+        val semi = text.indexOf(';', amp + 1)
+        if (semi < 0 || semi - amp > 12) {
+            out.append('&')
+            i = amp + 1
+            continue
+        }
+        val body = text.substring(amp + 1, semi)
+        val decoded: String? = when {
+            body.startsWith("#x") || body.startsWith("#X") ->
+                body.substring(2).toIntOrNull(16)?.let(::codePointToString)
+            body.startsWith("#") ->
+                body.substring(1).toIntOrNull()?.let(::codePointToString)
+            else -> NAMED_ENTITIES[body.lowercase()]
+        }
+        if (decoded == null) {
+            out.append('&')
+            i = amp + 1
+        } else {
+            out.append(decoded)
+            i = semi + 1
+        }
+    }
+    return out.toString()
+}
+
+private fun codePointToString(code: Int): String? =
+    if (code in 32..0x10FFFF && code !in 0xD800..0xDFFF) {
+        String(Character.toChars(code))
+    } else {
+        " "
+    }
+
+/** One parsed web_search result. */
+internal data class SearchResult(
+    val title: String,
+    val url: String,
+    val snippet: String = "",
+)
+
+/**
+ * Parses DuckDuckGo HTML-endpoint results (`result__a` title links,
+ * `result__snippet` snippets; redirect hrefs unwrapped from the
+ * `uddg` parameter). Linear anchor scan, no regex over the page.
+ */
+internal fun parseSearchResults(html: String, limit: Int): List<SearchResult> {
+    val results = ArrayList<SearchResult>()
+    var i = 0
+    val n = html.length
+    while (i < n && (results.size < limit ||
+            results.lastOrNull()?.snippet?.isEmpty() == true)) {
+        val anchorAt = indexOfIgnoreCase(html, "<a", i)
+        if (anchorAt < 0) break
+        val tagEnd = html.indexOf('>', anchorAt)
+        if (tagEnd < 0) break
+        val tag = html.substring(anchorAt, tagEnd)
+        val closeAt = indexOfIgnoreCase(html, "</a>", tagEnd)
+        if (closeAt < 0) break
+        val inner = stripHtml(html.substring(tagEnd + 1, closeAt))
+        i = closeAt + 4
+        val cssClass = htmlAttribute(tag, "class").orEmpty()
+        when {
+            "result__a" in cssClass || "result-link" in cssClass -> {
+                val href = htmlAttribute(tag, "href")?.let(::decodeEntities)
+                val url = href?.let(::unwrapSearchRedirect)
+                if (!url.isNullOrBlank() && inner.isNotBlank() &&
+                    "duckduckgo.com/y.js" !in url
+                ) {
+                    results.add(SearchResult(title = inner, url = url))
+                }
+            }
+            "result__snippet" in cssClass -> {
+                val last = results.lastOrNull()
+                if (last != null && last.snippet.isEmpty() && inner.isNotBlank()) {
+                    results[results.lastIndex] = last.copy(snippet = inner)
+                }
+            }
+        }
+    }
+    return results
+}
+
+/** Reads one attribute value from a tag's text; null when absent. */
+private fun htmlAttribute(tag: String, name: String): String? {
+    var i = indexOfIgnoreCase(tag, name, 0)
+    while (i >= 0) {
+        var j = i + name.length
+        while (j < tag.length && tag[j].isWhitespace()) j++
+        if (j < tag.length && tag[j] == '=') {
+            j++
+            while (j < tag.length && tag[j].isWhitespace()) j++
+            if (j >= tag.length) return null
+            val quote = tag[j]
+            return if (quote == '"' || quote == '\'') {
+                val end = tag.indexOf(quote, j + 1)
+                if (end < 0) null else tag.substring(j + 1, end)
+            } else {
+                var end = j
+                while (end < tag.length && !tag[end].isWhitespace()) end++
+                tag.substring(j, end)
+            }
+        }
+        i = indexOfIgnoreCase(tag, name, i + name.length)
+    }
+    return null
+}
+
+/** DDG hrefs wrap the target: //duckduckgo.com/l/?uddg=<encoded>&... */
+private fun unwrapSearchRedirect(href: String): String {
+    val trimmed = href.trim()
+    val uddgAt = trimmed.indexOf("uddg=")
+    if (uddgAt >= 0) {
+        val encoded = trimmed.substring(uddgAt + 5).substringBefore('&')
+        val decoded = runCatching {
+            java.net.URLDecoder.decode(encoded, "UTF-8")
+        }.getOrNull()
+        if (!decoded.isNullOrBlank()) return decoded
+    }
+    return when {
+        trimmed.startsWith("//") -> "https:$trimmed"
+        else -> trimmed
+    }
+}
+
+/**
+ * Retry-After in seconds: delta-seconds form, or the HTTP-date form
+ * (RFC 1123) measured from [nowMs]. Null when unparseable/absent.
+ */
+internal fun parseRetryAfterSec(value: String?, nowMs: Long): Long? {
+    val trimmed = value?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    trimmed.toLongOrNull()?.let { return it.coerceAtLeast(0L) }
+    val dateMs = runCatching {
+        ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME)
+            .toInstant().toEpochMilli()
+    }.getOrNull() ?: return null
+    return ((dateMs - nowMs) / 1000L).coerceAtLeast(0L)
+}
+
+/**
+ * Deletes delegate staging batches (`<root>/<session>/<batch>`) older
+ * than [maxAgeMs], plus session dirs left empty. Returns how many
+ * batches were removed. Missing root is a no-op.
+ */
+internal fun pruneStaging(
+    root: File,
+    nowMs: Long = System.currentTimeMillis(),
+    maxAgeMs: Long = 7L * 24 * 60 * 60 * 1000,
+): Int {
+    val sessions = root.listFiles()?.filter { it.isDirectory } ?: return 0
+    var removed = 0
+    for (session in sessions) {
+        val batches = session.listFiles()?.filter { it.isDirectory }.orEmpty()
+        for (batch in batches) {
+            if (nowMs - batch.lastModified() > maxAgeMs &&
+                batch.deleteRecursively()
+            ) {
+                removed++
+            }
+        }
+        if (session.listFiles().isNullOrEmpty()) session.delete()
+    }
+    return removed
 }

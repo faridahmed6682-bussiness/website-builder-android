@@ -1,6 +1,8 @@
 package com.farid.websitebuilder.chat
 
+import com.farid.websitebuilder.core.AgentMode
 import com.farid.websitebuilder.core.Json
+import com.farid.websitebuilder.core.JsonValue
 import com.farid.websitebuilder.net.ToolDef
 
 /**
@@ -48,6 +50,16 @@ object ToolDefs {
     const val GITHUB_ACTIONS_RUNS = "github_actions_runs"
     const val GITHUB_LIST_RELEASES = "github_list_releases"
 
+    // Google connector read tools (connectors/GoogleOAuth.kt
+    // GoogleTools owns the schemas; names duplicated here so chat/
+    // never imports connectors/). Advertised only for connectors
+    // that are actually connected, never to subagents.
+    const val GMAIL_LIST_RECENT = "gmail_list_recent"
+    const val GMAIL_READ_MESSAGE = "gmail_read_message"
+    const val GOOGLE_CALENDAR_LIST_UPCOMING =
+        "google_calendar_list_upcoming"
+    const val GOOGLE_DRIVE_LIST_FILES = "google_drive_list_files"
+
     const val DELEGATE_SLICES = "delegate_slices"
     const val ASK_QUESTION = "ask_question"
     const val WEB_SEARCH = "web_search"
@@ -72,31 +84,192 @@ object ToolDefs {
         GITHUB_ACTIONS_RUNS, GITHUB_LIST_RELEASES,
     )
 
+    /** Google connector read tools; all read-only, no confirmation. */
+    val GOOGLE_TOOLS: Set<String> = setOf(
+        GMAIL_LIST_RECENT, GMAIL_READ_MESSAGE,
+        GOOGLE_CALENDAR_LIST_UPCOMING, GOOGLE_DRIVE_LIST_FILES,
+    )
+
     val BROWSER_TOOLS: Set<String> = setOf(
         BROWSE_NAVIGATE, BROWSE_SNAPSHOT, BROWSE_READ_TEXT,
         BROWSE_CLICK, BROWSE_TYPE, BROWSE_BACK, BROWSE_RELOAD,
     )
 
+    /** Synthetic name echoed for blank/unknown/unadvertised calls. */
+    const val UNKNOWN_TOOL = "unknown_tool"
+
+    /** Every real tool name (never includes the "grep" alias). */
+    val ALL_TOOL_NAMES: Set<String> = setOf(
+        READ_FILE, WRITE_FILE, EDIT_FILE, LIST_FILES, SEARCH_FILES, DELETE_FILE,
+        BROWSE_NAVIGATE, BROWSE_SNAPSHOT, BROWSE_READ_TEXT, BROWSE_CLICK,
+        BROWSE_TYPE, BROWSE_BACK, BROWSE_RELOAD,
+        DELEGATE_SLICES, ASK_QUESTION, WEB_SEARCH, WEB_FETCH,
+    ) + GITHUB_TOOLS + GOOGLE_TOOLS
+
+    val READ_ONLY_FILE_TOOLS: Set<String> = setOf(READ_FILE, LIST_FILES, SEARCH_FILES)
+
+    val GITHUB_READ_TOOLS: Set<String> = setOf(
+        GITHUB_LIST_REPOS, GITHUB_READ_FILE, GITHUB_LIST_ISSUES,
+        GITHUB_LIST_PULL_REQUESTS, GITHUB_ACTIONS_RUNS, GITHUB_LIST_RELEASES,
+    )
+
+    /** GitHub tools that change remote state; all need confirmation. */
+    val GITHUB_WRITE_TOOLS: Set<String> = GITHUB_TOOLS - GITHUB_READ_TOOLS
+
+    /** Browser tools that only look; click/type act on the live page. */
+    val BROWSER_READ_TOOLS: Set<String> = setOf(
+        BROWSE_NAVIGATE, BROWSE_SNAPSHOT, BROWSE_READ_TEXT,
+        BROWSE_BACK, BROWSE_RELOAD,
+    )
+
+    /**
+     * Tools whose repeat has a side effect (loop detection stops the
+     * second identical call instead of letting it run twice).
+     */
+    val SIDE_EFFECTING_TOOLS: Set<String> = setOf(
+        WRITE_FILE, EDIT_FILE, DELETE_FILE, DELEGATE_SLICES, ASK_QUESTION,
+        BROWSE_CLICK, BROWSE_TYPE,
+    ) + GITHUB_WRITE_TOOLS
+
+    /**
+     * The advertised/dispatchable tool names for one turn: mode gates
+     * the set (audit C2), handler availability gates the groups.
+     * CODER gets everything wired; GENERAL/IMAGE are read-only (no
+     * file/GitHub writes, no delegate, no browser actuation); SEARCH
+     * is web + browser-read only. [AgentEngine] enforces this same
+     * set at dispatch, so advertised == dispatchable.
+     * [googleToolNames] is the connected subset of [GOOGLE_TOOLS]
+     * (read-only, so CODER and GENERAL/IMAGE; never SEARCH, whose
+     * contract is web search only, and never subagents).
+     */
+    fun allowedNames(
+        mode: AgentMode,
+        includeBrowser: Boolean,
+        includeDelegate: Boolean,
+        includeWebSearch: Boolean,
+        includeGitHub: Boolean,
+        includeAskQuestion: Boolean,
+        googleToolNames: Set<String> = emptySet(),
+    ): Set<String> {
+        val googleNames = googleToolNames intersect GOOGLE_TOOLS
+        val names = LinkedHashSet<String>()
+        when (mode) {
+            AgentMode.CODER -> {
+                names.addAll(READ_ONLY_FILE_TOOLS)
+                names.addAll(setOf(WRITE_FILE, EDIT_FILE, DELETE_FILE))
+                if (includeBrowser) names.addAll(BROWSER_TOOLS)
+                if (includeGitHub) names.addAll(GITHUB_TOOLS)
+                names.addAll(googleNames)
+                if (includeDelegate) names.add(DELEGATE_SLICES)
+            }
+            AgentMode.GENERAL, AgentMode.IMAGE -> {
+                names.addAll(READ_ONLY_FILE_TOOLS)
+                if (includeBrowser) names.addAll(BROWSER_READ_TOOLS)
+                if (includeGitHub) names.addAll(GITHUB_READ_TOOLS)
+                names.addAll(googleNames)
+            }
+            AgentMode.SEARCH -> {
+                if (includeBrowser) names.addAll(BROWSER_READ_TOOLS)
+            }
+        }
+        if (includeAskQuestion) names.add(ASK_QUESTION)
+        if (includeWebSearch) {
+            names.add(WEB_SEARCH)
+            names.add(WEB_FETCH)
+        }
+        return names
+    }
+
+    /**
+     * Whether one call needs explicit user confirmation before it
+     * runs (audit C1). [writeTargetExists] is only consulted for
+     * write_file (creating a new file is normal coder flow;
+     * overwriting an existing one is destructive). Read tools never
+     * need confirmation, so an unwired confirmer cannot break them.
+     */
+    fun requiresConfirmation(
+        name: String,
+        args: JsonValue.Obj,
+        writeTargetExists: Boolean = false,
+    ): Boolean = when (name) {
+        DELETE_FILE -> true
+        WRITE_FILE -> writeTargetExists
+        EDIT_FILE -> args["replace_all"]?.asBooleanOrNull() == true
+        BROWSE_CLICK -> true
+        BROWSE_TYPE -> args["submit"]?.asBooleanOrNull() == true
+        in GITHUB_WRITE_TOOLS -> true
+        DELEGATE_SLICES -> (args["slices"]?.asArray()?.items ?: emptyList())
+            .any { it.asObject()?.optString("role") == "coder" }
+        else -> false
+    }
+
+    /** Top-level argument keys each tool accepts (schemas say so too). */
+    val ARG_KEYS: Map<String, Set<String>> = mapOf(
+        READ_FILE to setOf("path", "offset", "limit"),
+        WRITE_FILE to setOf("path", "content"),
+        EDIT_FILE to setOf("path", "old_text", "new_text", "replace_all"),
+        LIST_FILES to setOf("path", "recursive"),
+        SEARCH_FILES to setOf("query", "path", "is_regex", "max_results"),
+        DELETE_FILE to setOf("path", "recursive"),
+        BROWSE_NAVIGATE to setOf("url"),
+        BROWSE_SNAPSHOT to emptySet(),
+        BROWSE_READ_TEXT to emptySet(),
+        BROWSE_CLICK to setOf("ref"),
+        BROWSE_TYPE to setOf("ref", "text", "submit"),
+        BROWSE_BACK to emptySet(),
+        BROWSE_RELOAD to emptySet(),
+        GITHUB_LIST_REPOS to setOf("page", "per_page"),
+        GITHUB_CREATE_REPO to setOf("name", "description"),
+        GITHUB_READ_FILE to setOf("owner", "repo", "path", "ref"),
+        GITHUB_WRITE_FILE to setOf(
+            "owner", "repo", "path", "content", "message", "branch",
+        ),
+        GITHUB_CREATE_BRANCH to setOf("owner", "repo", "new_branch", "from_branch"),
+        GITHUB_PUSH_FILES to setOf("owner", "repo", "branch", "message", "files"),
+        GITHUB_LIST_ISSUES to setOf("owner", "repo", "state", "per_page"),
+        GITHUB_CREATE_ISSUE to setOf("owner", "repo", "title", "body", "labels"),
+        GITHUB_COMMENT_ISSUE to setOf("owner", "repo", "issue_number", "body"),
+        GITHUB_LIST_PULL_REQUESTS to setOf("owner", "repo", "state", "per_page"),
+        GITHUB_CREATE_DRAFT_PR to setOf("owner", "repo", "title", "head", "base", "body"),
+        GITHUB_ACTIONS_RUNS to setOf("owner", "repo", "branch", "status", "per_page"),
+        GITHUB_LIST_RELEASES to setOf("owner", "repo", "per_page"),
+        GMAIL_LIST_RECENT to setOf("max_results", "query"),
+        GMAIL_READ_MESSAGE to setOf("message_id"),
+        GOOGLE_CALENDAR_LIST_UPCOMING to setOf("max_results"),
+        GOOGLE_DRIVE_LIST_FILES to setOf("max_results", "name_query"),
+        DELEGATE_SLICES to setOf("goal", "architecture", "slices"),
+        ASK_QUESTION to setOf("question", "options"),
+        WEB_SEARCH to setOf("query", "max_results"),
+        WEB_FETCH to setOf("url"),
+    )
+
     /**
      * The full advertised set. Turn off groups whose handler is not wired
      * (e.g. no browser tab yet) so the model never calls a dead tool.
+     * [googleTools] carries the connected Google read-tool schemas
+     * (connectors/GoogleTools.toolDefs, supplied by the wiring layer
+     * so chat/ stays connector-free); only [GOOGLE_TOOLS] names pass.
      */
     fun all(
         includeBrowser: Boolean = true,
         includeDelegate: Boolean = true,
         includeWebSearch: Boolean = true,
         includeGitHub: Boolean = false,
+        includeAskQuestion: Boolean = true,
+        allowedNames: Set<String>? = null,
+        googleTools: List<ToolDef> = emptyList(),
     ): List<ToolDef> = buildList {
         addAll(fileTools())
         if (includeBrowser) addAll(browserTools())
         if (includeGitHub) addAll(githubTools())
+        addAll(googleTools.filter { it.name in GOOGLE_TOOLS })
         if (includeDelegate) add(delegateSlices())
-        add(askQuestion())
+        if (includeAskQuestion) add(askQuestion())
         if (includeWebSearch) {
             add(webSearch())
             add(webFetch())
         }
-    }
+    }.filter { allowedNames == null || it.name in allowedNames }
 
     fun fileTools(): List<ToolDef> = listOf(
         tool(
@@ -106,8 +279,8 @@ object ToolDefs {
                 "offset/limit (1-based lines) to page through them.",
             props(
                 "path" to str("Project-relative file path."),
-                "offset" to int("First line to return, 1-based. Default 1."),
-                "limit" to int("Maximum lines to return. Default 400."),
+                "offset" to int("First line to return, 1-based. Default 1.", 1, 1_000_000),
+                "limit" to int("Maximum lines to return. Default 400.", 1, 2_000),
             ),
             required = listOf("path"),
         ),
@@ -149,17 +322,18 @@ object ToolDefs {
             "Search project file contents for a text or regex pattern. " +
                 "Returns matching lines as path:line: text.",
             props(
-                "query" to str("Text or regular expression to search for."),
+                "query" to str("Text or regular expression to search for.", 500),
                 "path" to str("Folder to search under. Default: project root."),
                 "is_regex" to bool("Treat query as a regex. Default false."),
-                "max_results" to int("Maximum matches to return. Default 50."),
+                "max_results" to int("Maximum matches to return. Default 50.", 1, 200),
             ),
             required = listOf("query"),
         ),
         tool(
             DELETE_FILE,
             "Delete a file from the project. Deleting a folder requires " +
-                "recursive=true and is refused for the project root.",
+                "recursive=true and is refused for the project root. " +
+                "The user is asked to confirm before anything is deleted.",
             props(
                 "path" to str("Project-relative path to delete."),
                 "recursive" to bool("Delete a folder and its contents. Default false."),
@@ -173,7 +347,7 @@ object ToolDefs {
             BROWSE_NAVIGATE,
             "Open a URL in the in-app browser tab. http/https only. " +
                 "Returns the final URL and page title.",
-            props("url" to str("Absolute http(s) URL to open.")),
+            props("url" to str("Absolute http(s) URL to open.", 2_048)),
             required = listOf("url"),
         ),
         tool(
@@ -192,7 +366,7 @@ object ToolDefs {
             BROWSE_CLICK,
             "Click the element with the given ref from the latest " +
                 "browse_snapshot (e.g. \"e12\").",
-            props("ref" to str("Element ref from browse_snapshot.")),
+            props("ref" to str("Element ref from browse_snapshot.", 64)),
             required = listOf("ref"),
         ),
         tool(
@@ -202,7 +376,7 @@ object ToolDefs {
                 "Enter / submit the form afterwards.",
             props(
                 "ref" to str("Element ref from browse_snapshot; optional."),
-                "text" to str("Text to type."),
+                "text" to str("Text to type.", 10_000),
                 "submit" to bool("Submit after typing. Default false."),
             ),
             required = listOf("text"),
@@ -225,8 +399,8 @@ object ToolDefs {
                 "newest activity first. Use this to find owner/repo names " +
                 "before other github_* calls.",
             props(
-                "page" to int("Page number, 1-based. Default 1."),
-                "per_page" to int("Repos per page, max 100. Default 50."),
+                "page" to int("Page number, 1-based. Default 1.", 1, 1_000),
+                "per_page" to int("Repos per page, max 100. Default 50.", 1, 100),
             ),
         ),
         tool(
@@ -235,8 +409,8 @@ object ToolDefs {
                 "Always created PRIVATE with an initial commit; making it " +
                 "public is the user's own action on GitHub.",
             props(
-                "name" to str("Repo name: letters, digits, '.', '-' and '_' only."),
-                "description" to str("Optional one-line description."),
+                "name" to str("Repo name: letters, digits, '.', '-' and '_' only.", 100),
+                "description" to str("Optional one-line description.", 350),
             ),
             required = listOf("name"),
         ),
@@ -297,6 +471,8 @@ object ToolDefs {
                 "files" to mapOf(
                     "type" to "array",
                     "description" to "1-50 files to write in this commit.",
+                    "minItems" to 1,
+                    "maxItems" to 50,
                     "items" to mapOf(
                         "type" to "object",
                         "properties" to mapOf(
@@ -318,7 +494,7 @@ object ToolDefs {
                 "owner" to str("Repo owner login."),
                 "repo" to str("Repo name."),
                 "state" to str("open (default), closed or all."),
-                "per_page" to int("Issues per page, max 100. Default 30."),
+                "per_page" to int("Issues per page, max 100. Default 30.", 1, 100),
             ),
             required = listOf("owner", "repo"),
         ),
@@ -328,12 +504,13 @@ object ToolDefs {
             props(
                 "owner" to str("Repo owner login."),
                 "repo" to str("Repo name."),
-                "title" to str("Issue title."),
+                "title" to str("Issue title.", 256),
                 "body" to str("Issue body (Markdown)."),
                 "labels" to mapOf(
                     "type" to "array",
                     "description" to "Existing label names to apply.",
-                    "items" to mapOf("type" to "string"),
+                    "maxItems" to 10,
+                    "items" to mapOf("type" to "string", "maxLength" to 50),
                 ),
             ),
             required = listOf("owner", "repo", "title"),
@@ -344,7 +521,7 @@ object ToolDefs {
             props(
                 "owner" to str("Repo owner login."),
                 "repo" to str("Repo name."),
-                "issue_number" to int("Issue or PR number."),
+                "issue_number" to int("Issue or PR number.", 1, 10_000_000),
                 "body" to str("Comment body (Markdown)."),
             ),
             required = listOf("owner", "repo", "issue_number", "body"),
@@ -356,7 +533,7 @@ object ToolDefs {
                 "owner" to str("Repo owner login."),
                 "repo" to str("Repo name."),
                 "state" to str("open (default), closed or all."),
-                "per_page" to int("PRs per page, max 100. Default 30."),
+                "per_page" to int("PRs per page, max 100. Default 30.", 1, 100),
             ),
             required = listOf("owner", "repo"),
         ),
@@ -367,7 +544,7 @@ object ToolDefs {
             props(
                 "owner" to str("Repo owner login."),
                 "repo" to str("Repo name."),
-                "title" to str("PR title."),
+                "title" to str("PR title.", 256),
                 "head" to str("Branch with the changes."),
                 "base" to str("Branch to merge into. Default: default branch."),
                 "body" to str("PR body (Markdown)."),
@@ -384,7 +561,7 @@ object ToolDefs {
                 "repo" to str("Repo name."),
                 "branch" to str("Only runs on this branch."),
                 "status" to str("Only runs with this status, e.g. completed, in_progress, failure."),
-                "per_page" to int("Runs per page, max 100. Default 20."),
+                "per_page" to int("Runs per page, max 100. Default 20.", 1, 100),
             ),
             required = listOf("owner", "repo"),
         ),
@@ -395,7 +572,7 @@ object ToolDefs {
             props(
                 "owner" to str("Repo owner login."),
                 "repo" to str("Repo name."),
-                "per_page" to int("Releases per page, max 100. Default 10."),
+                "per_page" to int("Releases per page, max 100. Default 10.", 1, 100),
             ),
             required = listOf("owner", "repo"),
         ),
@@ -417,6 +594,8 @@ object ToolDefs {
             "slices" to mapOf(
                 "type" to "array",
                 "description" to "1-8 independent slices.",
+                "minItems" to 1,
+                "maxItems" to 8,
                 "items" to mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -430,12 +609,14 @@ object ToolDefs {
                         "files" to mapOf(
                             "type" to "array",
                             "items" to mapOf("type" to "string"),
+                            "maxItems" to 50,
                             "description" to "Coder: disjoint files it may write. " +
                                 "Research/reviewer: files it may read.",
                         ),
                         "depends_on" to mapOf(
                             "type" to "array",
                             "items" to mapOf("type" to "string"),
+                            "maxItems" to 8,
                             "description" to "Slice ids that must finish first.",
                         ),
                         "prompt" to str("Complete, self-contained slice instructions."),
@@ -455,11 +636,12 @@ object ToolDefs {
             "a real decision is needed and guessing would waste work; " +
             "offer concrete options when you can.",
         props(
-            "question" to str("The question, in the user's language."),
+            "question" to str("The question, in the user's language.", 1_000),
             "options" to mapOf(
                 "type" to "array",
-                "items" to mapOf("type" to "string"),
+                "items" to mapOf("type" to "string", "maxLength" to 80),
                 "description" to "2-4 short answer options, if applicable.",
+                "maxItems" to 4,
             ),
         ),
         required = listOf("question"),
@@ -475,8 +657,8 @@ object ToolDefs {
         "Search the web for current information. Results are labelled " +
             "with their source; verify important facts by fetching the page.",
         props(
-            "query" to str("Search query."),
-            "max_results" to int("Maximum results. Default 5."),
+            "query" to str("Search query.", 500),
+            "max_results" to int("Maximum results. Default 5.", 1, 20),
         ),
         required = listOf("query"),
     )
@@ -484,7 +666,7 @@ object ToolDefs {
     fun webFetch(): ToolDef = tool(
         WEB_FETCH,
         "Fetch one web page and return its readable text.",
-        props("url" to str("Absolute http(s) URL to fetch.")),
+        props("url" to str("Absolute http(s) URL to fetch.", 2_048)),
         required = listOf("url"),
     )
 
@@ -511,11 +693,25 @@ object ToolDefs {
     private fun props(vararg pairs: Pair<String, Any?>): Map<String, Any?> =
         linkedMapOf(*pairs)
 
-    private fun str(description: String): Map<String, Any?> =
-        mapOf("type" to "string", "description" to description)
+    private fun str(
+        description: String,
+        maxLength: Int? = null,
+    ): Map<String, Any?> = buildMap {
+        put("type", "string")
+        put("description", description)
+        if (maxLength != null) put("maxLength", maxLength)
+    }
 
-    private fun int(description: String): Map<String, Any?> =
-        mapOf("type" to "integer", "description" to description)
+    private fun int(
+        description: String,
+        minimum: Int? = null,
+        maximum: Int? = null,
+    ): Map<String, Any?> = buildMap {
+        put("type", "integer")
+        put("description", description)
+        if (minimum != null) put("minimum", minimum)
+        if (maximum != null) put("maximum", maximum)
+    }
 
     private fun bool(description: String): Map<String, Any?> =
         mapOf("type" to "boolean", "description" to description)
