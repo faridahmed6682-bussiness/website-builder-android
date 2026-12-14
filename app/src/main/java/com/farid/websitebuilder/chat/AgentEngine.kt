@@ -1366,7 +1366,13 @@ class AgentEngine(
             // of rewriting forever.
             var failingVerifyRounds = 0
             // Whole-round retries spent this turn (stream-end /
-            // all-candidates recovery below).
+            // all-candidates recovery below). At most ONE fresh
+            // walk per failed round — parks from the failed walk
+            // are recorded by then, so a second immediate re-walk
+            // only re-hits the same doomed candidates and burns
+            // quota/deadline — and at most
+            // MAX_ROUND_RETRIES_PER_TURN across the whole turn,
+            // so later rounds still get their own recovery.
             var roundRetriesUsed = 0
 
             // Surface the browser tab BEFORE the first model
@@ -1597,6 +1603,11 @@ class AgentEngine(
                 // re-hits the same doomed set.
                 val routed = run {
                     var recovered: RoutedResult? = null
+                    // One recovery walk for THIS round (see
+                    // roundRetriesUsed): without this per-round
+                    // bound the per-turn cap let one dead round
+                    // re-walk every candidate 3 extra times.
+                    var roundRetriesThisRound = 0
                     while (recovered == null) {
                         try {
                             recovered = chatOnce()
@@ -1610,6 +1621,7 @@ class AgentEngine(
                             val recoverable = apiError != null &&
                                 isRoundRetryable(apiError)
                             if (!recoverable ||
+                                roundRetriesThisRound >= 1 ||
                                 roundRetriesUsed >=
                                 MAX_ROUND_RETRIES_PER_TURN ||
                                 deadlineExceeded() ||
@@ -1623,6 +1635,7 @@ class AgentEngine(
                             ) {
                                 throw e
                             }
+                            roundRetriesThisRound++
                             roundRetriesUsed++
                             // Roll this round's partial text back:
                             // the retry's deltas must not append
