@@ -288,12 +288,12 @@ class PromptParityTest {
         val confirmations = AtomicInteger(0)
         val dir = Files.createTempDirectory("parity-i-plan").toFile()
         try {
-            // Pre-existing target: the write is an overwrite, so it
-            // needs confirmation — a blocked write must not spend
-            // a card, the allowed one prompts exactly once.
+            // Pre-existing target: the write is an overwrite, but
+            // website-build writes never card — neither the
+            // blocked write nor the allowed one prompts.
             File(dir, "index.html").writeText("<h1>Old</h1>")
             runScripted(script, bodies, dir, confirmations)
-            assertEquals(1, confirmations.get())
+            assertEquals(0, confirmations.get())
             assertTrue(File(dir, "index.html").readText().contains("Shop"))
             // System prompt carried persona/custom/memory/plan-first.
             val first = bodies.first()
@@ -320,12 +320,12 @@ class PromptParityTest {
         val confirmations = AtomicInteger(0)
         val dir = Files.createTempDirectory("parity-i-failsafe").toFile()
         try {
-            // Pre-existing target: the write is an overwrite, so it
-            // needs confirmation — a blocked write must not spend
-            // a card, the allowed one prompts exactly once.
+            // Pre-existing target: the write is an overwrite, but
+            // website-build writes never card — neither the
+            // blocked write nor the allowed one prompts.
             File(dir, "index.html").writeText("<h1>Old</h1>")
             runScripted(script, bodies, dir, confirmations)
-            assertEquals(1, confirmations.get())
+            assertEquals(0, confirmations.get())
             assertTrue(File(dir, "index.html").readText().contains("Shop"))
         } finally {
             dir.deleteRecursively()

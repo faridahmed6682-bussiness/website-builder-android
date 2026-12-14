@@ -19,6 +19,248 @@ import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.UUID
 
+/** Build lifecycle phase persisted in a [BuildCheckpoint]. */
+enum class BuildPhase(val wire: String) {
+    PLANNING("planning"),
+    SKILL_LOADING("skill_loading"),
+    BUILDING("building"),
+    OMO("omo"),
+    VERIFYING("verifying"),
+    PREVIEW("preview"),
+    QUESTION_PENDING("question_pending"),
+    RESUMING("resuming"),
+    INTERRUPTED("interrupted"),
+    STREAM_EOF("stream_eof"),
+    FAILED("failed"),
+    DONE("done"),
+    ;
+
+    /** A later launch / resume tap may continue from this phase. */
+    val isResumable: Boolean
+        get() = this == INTERRUPTED || this == STREAM_EOF ||
+            this == FAILED || this == RESUMING
+
+    companion object {
+        fun fromWire(wire: String?): BuildPhase =
+            entries.firstOrNull { it.wire == wire } ?: INTERRUPTED
+    }
+}
+
+/** One tool call as recorded in a [BuildCheckpoint] (no arguments). */
+data class CheckpointToolCall(
+    val id: String = "",
+    val name: String,
+    val status: String = ToolCallStatus.SUCCEEDED.name,
+    val summary: String = "",
+)
+
+/**
+ * Durable per-chat build checkpoint: everything a resumed turn needs
+ * to continue instead of starting over (or repeating its truncated
+ * plan as a fresh Error) after the app is killed or the provider
+ * stream ends early (EOF). Persisted by [SessionStore] in
+ * `build-<sessionId>.json`, captured automatically from every
+ * persisted assistant turn and refined live by the background
+ * service's progress callbacks. Holds no secrets and no tool
+ * arguments (write_file bodies / typed text never land here) — only
+ * the plan text, written file paths, tool names/statuses/summaries,
+ * loaded skills and the phase.
+ */
+data class BuildCheckpoint(
+    val sessionId: String,
+    val turnId: String = "",
+    val phase: BuildPhase = BuildPhase.PLANNING,
+    /** Latest plan / partial visible text for the build. */
+    val plan: String = "",
+    val filesWritten: List<String> = emptyList(),
+    val toolCalls: List<CheckpointToolCall> = emptyList(),
+    val skillsLoaded: List<String> = emptyList(),
+    /** Project-relative preview entry, once one exists. */
+    val previewFile: String? = null,
+    val partialTextTail: String = "",
+    val errorMessage: String? = null,
+    val resumeCount: Int = 0,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val updatedAtMs: Long = createdAtMs,
+) {
+    val isResumable: Boolean get() = phase.isResumable
+
+    /** Capped, deduped copy safe to persist / sync. */
+    fun normalized(nowMs: Long = System.currentTimeMillis()): BuildCheckpoint =
+        copy(
+            sessionId = sessionId.take(MAX_ID_CHARS),
+            turnId = turnId.take(MAX_ID_CHARS),
+            plan = plan.take(MAX_PLAN_CHARS),
+            filesWritten = filesWritten.map { it.trim().take(MAX_PATH_CHARS) }
+                .filter { it.isNotBlank() }.distinct()
+                .takeLast(MAX_FILES_WRITTEN),
+            toolCalls = toolCalls.takeLast(MAX_CHECKPOINT_TOOL_CALLS).map {
+                it.copy(
+                    id = it.id.take(MAX_ID_CHARS),
+                    name = it.name.take(MAX_TOOL_NAME_CHARS),
+                    status = it.status.take(32),
+                    summary = it.summary.take(MAX_SUMMARY_CHARS),
+                )
+            },
+            skillsLoaded = skillsLoaded.map { it.trim().take(MAX_TOOL_NAME_CHARS) }
+                .filter { it.isNotBlank() }.distinct()
+                .takeLast(MAX_SKILLS_LOADED),
+            previewFile = previewFile?.trim()?.take(MAX_PATH_CHARS)
+                ?.takeIf { it.isNotBlank() },
+            partialTextTail = partialTextTail.takeLast(MAX_PARTIAL_TAIL_CHARS),
+            errorMessage = errorMessage?.take(MAX_ERROR_CHARS)
+                ?.takeIf { it.isNotBlank() },
+            resumeCount = resumeCount.coerceIn(0, MAX_RESUME_COUNT),
+            createdAtMs = createdAtMs.coerceIn(0L, nowMs),
+            updatedAtMs = updatedAtMs.coerceIn(0L, nowMs),
+        )
+
+    /**
+     * Continuation instruction for a resumed turn: what was planned,
+     * what already exists on disk, and what already ran — so the
+     * model continues the build instead of redoing finished work.
+     */
+    fun resumePrompt(): String = buildString {
+        append("[Build checkpoint — resume, do not restart]\n")
+        append("Phase when interrupted: ").append(phase.wire).append('\n')
+        if (plan.isNotBlank()) {
+            append("Plan so far:\n").append(plan.take(MAX_PLAN_CHARS)).append('\n')
+        }
+        if (skillsLoaded.isNotEmpty()) {
+            append("Skills already loaded: ")
+                .append(skillsLoaded.joinToString(", ")).append('\n')
+        }
+        if (filesWritten.isNotEmpty()) {
+            append("Files already written (verify, do not rewrite blindly): ")
+                .append(filesWritten.joinToString(", ")).append('\n')
+        }
+        if (toolCalls.isNotEmpty()) {
+            append("Tool calls already run: ")
+                .append(
+                    toolCalls.takeLast(40).joinToString(", ") {
+                        "${it.name}(${it.status.lowercase()})"
+                    },
+                ).append('\n')
+        }
+        previewFile?.let { append("Preview entry: ").append(it).append('\n') }
+        errorMessage?.let { append("Interruption: ").append(it).append('\n') }
+        append(
+            "Continue from this checkpoint. Re-check the current " +
+                "files first, then finish the remaining work.",
+        )
+    }
+
+    companion object {
+        const val MAX_PLAN_CHARS = 8_000
+        const val MAX_PARTIAL_TAIL_CHARS = 2_000
+        const val MAX_ERROR_CHARS = 500
+        const val MAX_PATH_CHARS = 500
+        const val MAX_TOOL_NAME_CHARS = 128
+        const val MAX_SUMMARY_CHARS = 200
+        const val MAX_FILES_WRITTEN = 500
+        const val MAX_CHECKPOINT_TOOL_CALLS = 500
+        const val MAX_SKILLS_LOADED = 100
+        const val MAX_RESUME_COUNT = 1_000
+        private const val MAX_ID_CHARS = 500
+    }
+}
+
+/** Event kinds recorded in the per-chat build event log. */
+object BuildEventType {
+    const val SKILL_LOAD = "skill_load"
+    const val OMO = "omo"
+    const val PREVIEW = "preview"
+    const val CHECKPOINT_SAVED = "checkpoint_saved"
+    const val CHECKPOINT_RESUME = "checkpoint_resume"
+    const val STREAM_EOF = "stream_eof"
+    const val ERROR = "error"
+    const val ERROR_DUPLICATE_SUPPRESSED = "error_duplicate_suppressed"
+    const val FILE_WRITTEN = "file_written"
+    const val VERIFYING = "verifying"
+    const val TURN_DONE = "turn_done"
+}
+
+/** One persisted build event (skill load / omo / preview / checkpoint…). */
+data class BuildEvent(
+    val sessionId: String,
+    val turnId: String = "",
+    val type: String,
+    val detail: String = "",
+    val atMs: Long = System.currentTimeMillis(),
+)
+
+/** Plain-map form of a [BuildCheckpoint] (local file + ChatSync). */
+internal fun buildCheckpointToMap(c: BuildCheckpoint): Map<String, Any?> {
+    val n = c.normalized()
+    return linkedMapOf(
+        "sessionId" to n.sessionId,
+        "turnId" to n.turnId,
+        "phase" to n.phase.wire,
+        "plan" to n.plan,
+        "filesWritten" to n.filesWritten,
+        "toolCalls" to n.toolCalls.map {
+            linkedMapOf<String, Any?>(
+                "id" to it.id, "name" to it.name,
+                "status" to it.status, "summary" to it.summary,
+            )
+        },
+        "skillsLoaded" to n.skillsLoaded,
+        "previewFile" to n.previewFile,
+        "partialTextTail" to n.partialTextTail,
+        "errorMessage" to n.errorMessage,
+        "resumeCount" to n.resumeCount,
+        "createdAtMs" to n.createdAtMs,
+        "updatedAtMs" to n.updatedAtMs,
+    )
+}
+
+/**
+ * Parse a [BuildCheckpoint] map; null when it names another chat.
+ * Every field is capped (see [BuildCheckpoint.normalized]) so a
+ * malformed local/cloud copy cannot write unbounded state.
+ */
+internal fun buildCheckpointFromMap(
+    m: Map<String, Any?>,
+    expectedSessionId: String,
+    nowMs: Long = System.currentTimeMillis(),
+): BuildCheckpoint? {
+    val sessionId = (m["sessionId"] as? String)?.take(500)
+        ?.takeIf { it.isNotBlank() } ?: expectedSessionId
+    if (sessionId != expectedSessionId) return null
+    fun str(key: String): String = m[key] as? String ?: ""
+    fun long(key: String): Long = (m[key] as? Number)?.toLong() ?: 0L
+    fun strList(key: String): List<String> =
+        (m[key] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+    return BuildCheckpoint(
+        sessionId = sessionId,
+        turnId = str("turnId"),
+        phase = BuildPhase.fromWire(str("phase")),
+        plan = str("plan"),
+        filesWritten = strList("filesWritten"),
+        toolCalls = (m["toolCalls"] as? List<*>)
+            ?.mapNotNull { item ->
+                val map = item as? Map<*, *> ?: return@mapNotNull null
+                @Suppress("UNCHECKED_CAST")
+                val tc = map as Map<String, Any?>
+                val name = tc["name"] as? String ?: return@mapNotNull null
+                CheckpointToolCall(
+                    id = tc["id"] as? String ?: "",
+                    name = name,
+                    status = tc["status"] as? String
+                        ?: ToolCallStatus.SUCCEEDED.name,
+                    summary = tc["summary"] as? String ?: "",
+                )
+            } ?: emptyList(),
+        skillsLoaded = strList("skillsLoaded"),
+        previewFile = m["previewFile"] as? String,
+        partialTextTail = str("partialTextTail"),
+        errorMessage = m["errorMessage"] as? String,
+        resumeCount = long("resumeCount").toInt(),
+        createdAtMs = long("createdAtMs"),
+        updatedAtMs = long("updatedAtMs"),
+    ).normalized(nowMs)
+}
+
 /**
  * Sessions + messages persistence (S5): plain JSON files in the app
  * sandbox, no Room dependency.
@@ -27,7 +269,8 @@ import java.util.UUID
  *  - `sessions.json` — index array, newest first;
  *  - `messages-<sessionId>.json` — one array per session, oldest first;
  *  - `deleted.json` — deletion tombstones (session id -> deleted-at ms);
- *  - `owners.json` — owning account uid hash per session id.
+ *  - `owners.json` — owning account uid hash per session id;
+ *  - `build-<sessionId>.json` — per-chat [BuildCheckpoint] + event log.
  *
  * Writes are atomic (temp file + fsync + rename + directory fsync)
  * and every public call is synchronised on ONE process-wide lock, so
@@ -463,6 +706,35 @@ class SessionStore(private val dir: File) {
         ) {
             return duplicate
         }
+        // Duplicate Error suppression (stream-EOF recovery): a
+        // resume / retry that re-persists the SAME failed turn under
+        // a new message id must not stack a second identical Error
+        // bubble (the truncated plan repeated as Error). Only when
+        // the stored tail is that same error — a user message in
+        // between makes a repeated error a new, legitimate one.
+        if (duplicate == null && stored.isError &&
+            stored.role == MessageRole.ASSISTANT
+        ) {
+            val tail = existingMessages.lastOrNull()
+            if (tail != null && tail.isError &&
+                tail.role == MessageRole.ASSISTANT &&
+                normalizeErrorText(tail.content) ==
+                normalizeErrorText(stored.content) &&
+                toolCallSignature(tail) == toolCallSignature(stored)
+            ) {
+                runCatching {
+                    recordBuildEventLocked(
+                        BuildEvent(
+                            sessionId = sessionId,
+                            turnId = turnIdOf(stored),
+                            type = BuildEventType.ERROR_DUPLICATE_SUPPRESSED,
+                            detail = stored.id,
+                        ),
+                    )
+                }
+                return tail
+            }
+        }
         // Same id, fuller content (streaming finalise / tool result
         // landing, pass 4 M8): replace in place and bump the row
         // stamp instead of silently discarding the update.
@@ -496,6 +768,11 @@ class SessionStore(private val dir: File) {
                     .replace(Regex("\\s+"), " ").take(MAX_PREVIEW_CHARS),
             ),
         )
+        // Build checkpoint capture: every persisted assistant turn
+        // that ran tools (or failed) refreshes this chat's resume
+        // point. Fail-soft — a checkpoint write must never fail the
+        // message append that carries the actual history.
+        runCatching { captureBuildCheckpointLocked(normalisedStored) }
         normalisedStored
     }
 
@@ -548,9 +825,582 @@ class SessionStore(private val dir: File) {
     }
 
     /** Drop a session's messages but keep the row; stamps as an edit. */
-    fun clearMessages(sessionId: String) = replaceMessages(
-        sessionId, emptyList(), updatedAtMs = System.currentTimeMillis(),
+    fun clearMessages(sessionId: String) {
+        replaceMessages(
+            sessionId, emptyList(), updatedAtMs = System.currentTimeMillis(),
+        )
+        // History gone = nothing to resume; the event log stays.
+        runCatching { clearBuildCheckpoint(sessionId) }
+    }
+
+    // ------------------------------------------------- build checkpoint
+
+    /** This chat's persisted build checkpoint, or null. */
+    fun buildCheckpoint(sessionId: String): BuildCheckpoint? =
+        synchronized(LOCK) {
+            if (sessionId.isBlank() ||
+                readTombstones().containsKey(sessionId)
+            ) {
+                null
+            } else {
+                readBuildStateLocked(sessionId).checkpoint
+            }
+        }
+
+    /** Persist [checkpoint] for its chat (tombstoned chats refuse). */
+    fun saveBuildCheckpoint(checkpoint: BuildCheckpoint): BuildCheckpoint? =
+        synchronized(LOCK) {
+            if (checkpoint.sessionId.isBlank() ||
+                readTombstones().containsKey(checkpoint.sessionId)
+            ) {
+                return null
+            }
+            val state = readBuildStateLocked(checkpoint.sessionId)
+            val saved = checkpoint.copy(
+                updatedAtMs = System.currentTimeMillis(),
+            ).normalized()
+            writeBuildStateLocked(
+                checkpoint.sessionId,
+                state.copy(
+                    checkpoint = saved,
+                    events = appendBuildEvent(
+                        state.events,
+                        BuildEvent(
+                            sessionId = saved.sessionId,
+                            turnId = saved.turnId,
+                            type = BuildEventType.CHECKPOINT_SAVED,
+                            detail = saved.phase.wire,
+                        ),
+                    ),
+                ),
+            )
+            saved
+        }
+
+    /**
+     * Clear the checkpoint (clean finish). The event log is kept.
+     * With [turnId] set, only that turn's checkpoint clears — a
+     * stale finish must not erase a newer turn's resume point.
+     */
+    fun clearBuildCheckpoint(sessionId: String, turnId: String? = null) {
+        synchronized(LOCK) {
+            if (sessionId.isBlank()) return
+            val state = readBuildStateLocked(sessionId)
+            val current = state.checkpoint ?: return
+            if (!turnId.isNullOrBlank() && current.turnId.isNotBlank() &&
+                current.turnId != turnId
+            ) {
+                return
+            }
+            writeBuildStateLocked(sessionId, state.copy(checkpoint = null))
+        }
+    }
+
+    /** This chat's build event log, oldest first, newest [limit] kept. */
+    fun buildEvents(sessionId: String, limit: Int = 0): List<BuildEvent> =
+        synchronized(LOCK) {
+            if (sessionId.isBlank()) return emptyList()
+            val events = readBuildStateLocked(sessionId).events
+            if (limit in 1 until events.size) events.takeLast(limit) else events
+        }
+
+    /** Append one event to this chat's build log (deduped, capped). */
+    fun recordBuildEvent(event: BuildEvent) {
+        synchronized(LOCK) { recordBuildEventLocked(event) }
+    }
+
+    private fun recordBuildEventLocked(event: BuildEvent) {
+        if (event.sessionId.isBlank() ||
+            readTombstones().containsKey(event.sessionId)
+        ) {
+            return
+        }
+        val state = readBuildStateLocked(event.sessionId)
+        val events = appendBuildEvent(state.events, event)
+        if (events != state.events) {
+            writeBuildStateLocked(event.sessionId, state.copy(events = events))
+        }
+    }
+
+    /**
+     * Live progress note from the background service (skill load /
+     * omo / preview / file written): creates or refines the
+     * checkpoint mid-turn, so an app kill after this point resumes
+     * with the phase, files and skills known so far — not just the
+     * last finished turn. [detail] is a skill name, file path or
+     * preview entry depending on [type].
+     */
+    fun noteBuildProgress(
+        sessionId: String,
+        turnId: String,
+        type: String,
+        detail: String = "",
+    ): BuildCheckpoint? = synchronized(LOCK) {
+        if (sessionId.isBlank() ||
+            readTombstones().containsKey(sessionId)
+        ) {
+            return null
+        }
+        val state = readBuildStateLocked(sessionId)
+        val now = System.currentTimeMillis()
+        val base = state.checkpoint?.takeIf {
+            it.turnId.isBlank() || turnId.isBlank() || it.turnId == turnId
+        } ?: BuildCheckpoint(
+            sessionId = sessionId, turnId = turnId,
+            createdAtMs = now, updatedAtMs = now,
+        )
+        val phase = when (type) {
+            BuildEventType.SKILL_LOAD -> BuildPhase.SKILL_LOADING
+            BuildEventType.OMO -> BuildPhase.OMO
+            BuildEventType.PREVIEW -> BuildPhase.PREVIEW
+            BuildEventType.VERIFYING -> BuildPhase.VERIFYING
+            BuildEventType.FILE_WRITTEN -> BuildPhase.BUILDING
+            else -> base.phase
+        }
+        val updated = base.copy(
+            turnId = turnId.ifBlank { base.turnId },
+            phase = phase,
+            filesWritten = if (type == BuildEventType.FILE_WRITTEN &&
+                detail.isNotBlank()
+            ) {
+                base.filesWritten + detail
+            } else {
+                base.filesWritten
+            },
+            skillsLoaded = if (type == BuildEventType.SKILL_LOAD &&
+                detail.isNotBlank()
+            ) {
+                base.skillsLoaded + detail
+            } else {
+                base.skillsLoaded
+            },
+            previewFile = if (type == BuildEventType.PREVIEW &&
+                detail.isNotBlank()
+            ) {
+                detail
+            } else {
+                base.previewFile
+            },
+            updatedAtMs = now,
+        ).normalized(now)
+        writeBuildStateLocked(
+            sessionId,
+            state.copy(
+                checkpoint = updated,
+                events = appendBuildEvent(
+                    state.events,
+                    BuildEvent(sessionId, updated.turnId, type, detail, now),
+                ),
+            ),
+        )
+        updated
+    }
+
+    /**
+     * Mark the build interrupted (app kill surfacing / stream EOF /
+     * failure): the checkpoint stays resumable and the event log
+     * records why. Creates a checkpoint when none exists yet, so
+     * even a stream that died before its first tool call resumes.
+     */
+    fun markBuildInterrupted(
+        sessionId: String,
+        turnId: String = "",
+        streamEof: Boolean = false,
+        errorMessage: String? = null,
+    ): BuildCheckpoint? = synchronized(LOCK) {
+        if (sessionId.isBlank() ||
+            readTombstones().containsKey(sessionId)
+        ) {
+            return null
+        }
+        val state = readBuildStateLocked(sessionId)
+        val now = System.currentTimeMillis()
+        val base = state.checkpoint ?: BuildCheckpoint(
+            sessionId = sessionId, turnId = turnId,
+            createdAtMs = now, updatedAtMs = now,
+        )
+        // A clean DONE checkpoint is not resurrected as interrupted
+        // by a late failure note for an older turn.
+        if (base.phase == BuildPhase.DONE && turnId.isNotBlank() &&
+            base.turnId.isNotBlank() && base.turnId != turnId
+        ) {
+            return base
+        }
+        val updated = base.copy(
+            turnId = turnId.ifBlank { base.turnId },
+            phase = if (streamEof) {
+                BuildPhase.STREAM_EOF
+            } else {
+                BuildPhase.INTERRUPTED
+            },
+            errorMessage = errorMessage ?: base.errorMessage,
+            updatedAtMs = now,
+        ).normalized(now)
+        var events = appendBuildEvent(
+            state.events,
+            BuildEvent(
+                sessionId, updated.turnId,
+                if (streamEof) {
+                    BuildEventType.STREAM_EOF
+                } else {
+                    BuildEventType.ERROR
+                },
+                errorMessage?.take(BuildCheckpoint.MAX_ERROR_CHARS) ?: "",
+                now,
+            ),
+        )
+        events = appendBuildEvent(
+            events,
+            BuildEvent(
+                sessionId, updated.turnId,
+                BuildEventType.CHECKPOINT_SAVED, updated.phase.wire, now,
+            ),
+        )
+        writeBuildStateLocked(
+            sessionId, state.copy(checkpoint = updated, events = events),
+        )
+        updated
+    }
+
+    /**
+     * Begin resuming this chat's checkpoint: counts the resume,
+     * moves the phase to RESUMING (still resumable if killed again)
+     * and logs it. Null when there is nothing resumable, or when
+     * [turnId] names a different turn than the checkpoint's.
+     */
+    fun beginBuildResume(
+        sessionId: String,
+        turnId: String? = null,
+    ): BuildCheckpoint? = synchronized(LOCK) {
+        if (sessionId.isBlank() ||
+            readTombstones().containsKey(sessionId)
+        ) {
+            return null
+        }
+        val state = readBuildStateLocked(sessionId)
+        val current = state.checkpoint ?: return null
+        // Mid-build phases count too: a hard kill (no onDestroy /
+        // boot surfacing) leaves phase=building, and this same job
+        // re-running IS the resume. DONE / QUESTION_PENDING never.
+        if (!current.isResumable &&
+            current.phase !in ACTIVE_BUILD_PHASES
+        ) {
+            return null
+        }
+        if (!turnId.isNullOrBlank() && current.turnId.isNotBlank() &&
+            current.turnId != turnId
+        ) {
+            return null
+        }
+        val now = System.currentTimeMillis()
+        val updated = current.copy(
+            phase = BuildPhase.RESUMING,
+            resumeCount = current.resumeCount + 1,
+            updatedAtMs = now,
+        ).normalized(now)
+        writeBuildStateLocked(
+            sessionId,
+            state.copy(
+                checkpoint = updated,
+                events = appendBuildEvent(
+                    state.events,
+                    BuildEvent(
+                        sessionId, updated.turnId,
+                        BuildEventType.CHECKPOINT_RESUME,
+                        "resume #${updated.resumeCount}", now,
+                    ),
+                ),
+            ),
+        )
+        updated
+    }
+
+    /** Clean finish: phase DONE (+ preview event when one exists). */
+    fun completeBuild(sessionId: String, turnId: String = "") {
+        synchronized(LOCK) {
+            if (sessionId.isBlank() ||
+                readTombstones().containsKey(sessionId)
+            ) {
+                return
+            }
+            val state = readBuildStateLocked(sessionId)
+            val current = state.checkpoint ?: return
+            if (turnId.isNotBlank() && current.turnId.isNotBlank() &&
+                current.turnId != turnId
+            ) {
+                return
+            }
+            val now = System.currentTimeMillis()
+            val preview = current.previewFile
+                ?: current.filesWritten.lastOrNull {
+                    it.substringAfterLast('/') == "index.html"
+                }
+            var events = state.events
+            if (preview != null) {
+                events = appendBuildEvent(
+                    events,
+                    BuildEvent(
+                        sessionId, current.turnId,
+                        BuildEventType.PREVIEW, preview, now,
+                    ),
+                )
+            }
+            events = appendBuildEvent(
+                events,
+                BuildEvent(
+                    sessionId, current.turnId,
+                    BuildEventType.TURN_DONE, "", now,
+                ),
+            )
+            writeBuildStateLocked(
+                sessionId,
+                state.copy(
+                    checkpoint = current.copy(
+                        phase = BuildPhase.DONE,
+                        previewFile = preview,
+                        errorMessage = null,
+                        updatedAtMs = now,
+                    ).normalized(now),
+                    events = events,
+                ),
+            )
+        }
+    }
+
+    // ------------------------------------------- build checkpoint internals
+
+    private data class BuildState(
+        val checkpoint: BuildCheckpoint? = null,
+        val events: List<BuildEvent> = emptyList(),
     )
+
+    private fun buildFile(sessionId: String): File =
+        File(dir, "build-${fileStem(sessionId)}.json")
+
+    /**
+     * Capture/refresh the checkpoint from a persisted assistant
+     * turn. Casual chat (no tools, no error, no existing
+     * checkpoint) is not checkpointed. Files/skills accumulate
+     * across turns of the same chat build; tool calls and plan are
+     * the latest turn's. Events are derived for skill loads, omo
+     * (delegate_slices), preview entry writes and the save itself.
+     */
+    private fun captureBuildCheckpointLocked(message: ChatMessage) {
+        if (message.role != MessageRole.ASSISTANT) return
+        val sessionId = message.sessionId
+        val state = readBuildStateLocked(sessionId)
+        val existing = state.checkpoint
+        if (message.toolCalls.isEmpty() && !message.isError &&
+            existing == null
+        ) {
+            return
+        }
+        val now = System.currentTimeMillis()
+        val turnId = turnIdOf(message)
+        val sameTurn = existing != null &&
+            (existing.turnId.isBlank() || existing.turnId == turnId)
+        val files = ArrayList(existing?.filesWritten ?: emptyList())
+        val skills = ArrayList(existing?.skillsLoaded ?: emptyList())
+        var events = state.events
+        fun log(type: String, detail: String) {
+            events = appendBuildEvent(
+                events, BuildEvent(sessionId, turnId, type, detail, now),
+            )
+        }
+        for (call in message.toolCalls) {
+            val args = Json.parseOrNull(call.argumentsJson)?.asObject()
+            when (call.name) {
+                "read_skill", "list_skills" -> {
+                    val skill = args?.optString("name", "")?.trim()
+                        .orEmpty().ifBlank { call.name }
+                    if (call.status == ToolCallStatus.SUCCEEDED) {
+                        skills.add(skill)
+                    }
+                    log(BuildEventType.SKILL_LOAD, skill)
+                }
+                "delegate_slices" -> log(BuildEventType.OMO, call.summary)
+                "write_file", "edit_file" -> {
+                    val path = args?.optString("path", "")?.trim().orEmpty()
+                    if (path.isNotBlank() &&
+                        call.status == ToolCallStatus.SUCCEEDED
+                    ) {
+                        files.add(path)
+                        log(BuildEventType.FILE_WRITTEN, path)
+                        if (path.substringAfterLast('/') == "index.html") {
+                            log(BuildEventType.PREVIEW, path)
+                        }
+                    }
+                }
+            }
+        }
+        val questionPending = message.toolCalls.any { call ->
+            call.resultJson?.contains("QUESTION_PENDING") == true
+        }
+        val preview = files.lastOrNull {
+            it.substringAfterLast('/') == "index.html"
+        } ?: existing?.previewFile
+        val phase = when {
+            message.isError ->
+                if (sameTurn && existing?.phase == BuildPhase.STREAM_EOF) {
+                    BuildPhase.STREAM_EOF
+                } else {
+                    BuildPhase.INTERRUPTED
+                }
+            questionPending -> BuildPhase.QUESTION_PENDING
+            preview != null && files.isNotEmpty() -> BuildPhase.DONE
+            files.isNotEmpty() -> BuildPhase.DONE
+            message.toolCalls.isNotEmpty() -> BuildPhase.PLANNING
+            else -> BuildPhase.DONE
+        }
+        if (message.isError) {
+            log(
+                if (phase == BuildPhase.STREAM_EOF) {
+                    BuildEventType.STREAM_EOF
+                } else {
+                    BuildEventType.ERROR
+                },
+                message.content.take(BuildCheckpoint.MAX_ERROR_CHARS),
+            )
+        }
+        log(BuildEventType.CHECKPOINT_SAVED, phase.wire)
+        val checkpoint = BuildCheckpoint(
+            sessionId = sessionId,
+            turnId = turnId,
+            phase = phase,
+            plan = message.content.trim()
+                .take(BuildCheckpoint.MAX_PLAN_CHARS)
+                .ifBlank { existing?.plan ?: "" },
+            filesWritten = files,
+            toolCalls = message.toolCalls.map { call ->
+                CheckpointToolCall(
+                    id = call.id, name = call.name,
+                    status = call.status.name, summary = call.summary,
+                )
+            },
+            skillsLoaded = skills,
+            previewFile = preview,
+            partialTextTail = message.content
+                .takeLast(BuildCheckpoint.MAX_PARTIAL_TAIL_CHARS),
+            errorMessage = if (message.isError) {
+                existing?.errorMessage
+                    ?: message.content.take(BuildCheckpoint.MAX_ERROR_CHARS)
+            } else {
+                null
+            },
+            resumeCount = if (sameTurn) existing?.resumeCount ?: 0 else 0,
+            createdAtMs = if (sameTurn) {
+                existing?.createdAtMs ?: now
+            } else {
+                now
+            },
+            updatedAtMs = now,
+        ).normalized(now)
+        writeBuildStateLocked(
+            sessionId, BuildState(checkpoint, events),
+        )
+    }
+
+    private fun turnIdOf(message: ChatMessage): String =
+        message.id.removePrefix("assistant-")
+
+    private fun normalizeErrorText(text: String): String =
+        text.trim().removePrefix("Error:").removePrefix("error:")
+            .trim().replace(Regex("\\s+"), " ")
+
+    private fun toolCallSignature(message: ChatMessage): String =
+        message.toolCalls.joinToString("|") {
+            "${it.id}:${it.name}:${it.status.name}"
+        }
+
+    /** Deduped (same turn+type+detail) capped event append. */
+    private fun appendBuildEvent(
+        events: List<BuildEvent>,
+        event: BuildEvent,
+    ): List<BuildEvent> {
+        val clean = event.copy(
+            type = event.type.take(64),
+            detail = event.detail.take(500),
+            turnId = event.turnId.take(500),
+        )
+        val duplicate = events.any {
+            it.turnId == clean.turnId && it.type == clean.type &&
+                it.detail == clean.detail
+        }
+        if (duplicate) return events
+        return (events + clean).takeLast(MAX_BUILD_EVENTS)
+    }
+
+    /**
+     * Build state is derivative (history + files are the truth), so
+     * a corrupt build file fails SOFT: restore the committed .bak
+     * when possible, else quarantine a copy and read empty — it
+     * must never block opening the chat like a corrupt history does.
+     */
+    private fun readBuildStateLocked(sessionId: String): BuildState {
+        val file = buildFile(sessionId)
+        val parse: (String) -> BuildState? = { text ->
+            Json.parseObjectOrNull(text)?.let { root ->
+                buildStateFromMap(root, sessionId)
+            }
+        }
+        val text = runCatching { readFileTextOrNull(file) }.getOrNull()
+        if (text != null && text.isNotBlank()) {
+            parse(text)?.let { return it }
+        }
+        runCatching { restoreFromBackup(file, parse) }.getOrNull()
+            ?.let { return it }
+        if (file.isFile) quarantineCopy(file)
+        return BuildState()
+    }
+
+    private fun writeBuildStateLocked(sessionId: String, state: BuildState) {
+        writeJsonAtomic(
+            buildFile(sessionId),
+            linkedMapOf<String, Any?>(
+                "schemaVersion" to 1,
+                "sessionId" to sessionId,
+                "checkpoint" to state.checkpoint?.let {
+                    buildCheckpointToMap(it)
+                },
+                "events" to state.events.takeLast(MAX_BUILD_EVENTS).map {
+                    linkedMapOf<String, Any?>(
+                        "turnId" to it.turnId,
+                        "type" to it.type,
+                        "detail" to it.detail,
+                        "atMs" to it.atMs,
+                    )
+                },
+            ),
+        )
+    }
+
+    private fun buildStateFromMap(
+        root: Map<String, Any?>,
+        sessionId: String,
+    ): BuildState {
+        val now = System.currentTimeMillis()
+        val checkpoint = (root["checkpoint"] as? Map<*, *>)?.let { raw ->
+            @Suppress("UNCHECKED_CAST")
+            buildCheckpointFromMap(raw as Map<String, Any?>, sessionId, now)
+        }
+        val events = (root["events"] as? List<*>)
+            ?.takeLast(MAX_BUILD_EVENTS)
+            ?.mapNotNull { item ->
+                val map = item as? Map<*, *> ?: return@mapNotNull null
+                @Suppress("UNCHECKED_CAST")
+                val m = map as Map<String, Any?>
+                val type = m.str("type").take(64)
+                if (type.isBlank()) return@mapNotNull null
+                BuildEvent(
+                    sessionId = sessionId,
+                    turnId = m.str("turnId").take(500),
+                    type = type,
+                    detail = m.str("detail").take(500),
+                    atMs = m.long("atMs").coerceIn(0L, now),
+                )
+            } ?: emptyList()
+        return BuildState(checkpoint, events)
+    }
 
     // ----------------------------------------------------------------- IO
 
@@ -677,6 +1527,11 @@ class SessionStore(private val dir: File) {
             runCatching { file.delete() }
             deleteQuarantineOf(file.name)
         }
+        // The build checkpoint + event log die with the chat too
+        // (plan text must not outlive the delete).
+        val build = buildFile(sessionId)
+        runCatching { build.delete() }
+        deleteQuarantineOf(build.name)
     }
 
     private fun readMessages(sessionId: String): List<ChatMessage> {
@@ -1223,6 +2078,15 @@ class SessionStore(private val dir: File) {
         private const val MAX_TOOL_CALLS_PER_MESSAGE = 5_000
         private const val MAX_MESSAGES_PER_CHAT = 1_000_000
         private const val STALE_TMP_MS = 60L * 60L * 1000L
+        /** Per-chat build event log cap (newest kept). */
+        private const val MAX_BUILD_EVENTS = 300
+
+        /** Phases a hard-killed turn can be found in at resume. */
+        private val ACTIVE_BUILD_PHASES = setOf(
+            BuildPhase.PLANNING, BuildPhase.SKILL_LOADING,
+            BuildPhase.BUILDING, BuildPhase.OMO,
+            BuildPhase.VERIFYING, BuildPhase.PREVIEW,
+        )
         const val MAX_TITLE_CHARS = 80
         const val MAX_PREVIEW_CHARS = 120
 

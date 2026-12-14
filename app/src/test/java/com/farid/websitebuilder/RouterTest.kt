@@ -1185,7 +1185,11 @@ class RouterFallbackTest {
     }
 
     @Test
-    fun `mid-stream failure after visible content does not restart elsewhere`() {
+    fun `mid-stream failure after visible content recovers on next candidate`() {
+        // Stream-end recovery: a 500 after plan text used to kill
+        // the build turn (PartialStreamException) even with more
+        // keys/models left. The engine rolls the partial round
+        // text back on onAttempt, so fallback is safe.
         val first = geminiKey(1)
         val harness = Harness(
             mapOf(Providers.GEMINI.id to listOf(first, geminiKey(2))),
@@ -1196,21 +1200,109 @@ class RouterFallbackTest {
                 """data: {"error":{"code":500,"message":"boom mid-stream"}}""" +
                 "\n\ndata: [DONE]\n\n",
         )
+        harness.transport.enqueue(200, sseReply("recovered"))
         val deltas = mutableListOf<String>()
 
-        val e = assertThrows(PartialStreamException::class.java) {
-            harness.chat(onDelta = { deltas.add(it) })
-        }
-        assertEquals(listOf("Hel"), deltas)
-        assertEquals(500, e.causeError.httpStatus)
-        // No silent second attempt that would duplicate the visible text.
-        assertEquals(1, harness.transport.requests.size)
+        val result = harness.chat(onDelta = { deltas.add(it) })
+        assertEquals("recovered", result.result.content)
+        assertEquals(listOf("Hel", "recovered"), deltas)
+        assertEquals(2, harness.transport.requests.size)
         assertFalse(harness.cooldowns.isParked(first.id, NOW))
         assertEquals(
             NOW + 30_000L,
             harness.cooldowns
                 .entry("model:gemini:gemini-3.5-flash-lite").cooldownUntilMs,
         )
+    }
+
+    @Test
+    fun `429 after visible content rotates to next gmail key same model`() {
+        val harness = Harness(
+            mapOf(
+                Providers.GEMINI.id to listOf(
+                    geminiKey(1, group = "gmail-1"),
+                    geminiKey(2, group = "gmail-2"),
+                ),
+            ),
+        )
+        harness.transport.enqueue(
+            200,
+            """data: {"choices":[{"delta":{"content":"Plan"}}]}""" + "\n\n" +
+                """data: {"error":{"code":429,"message":"quota"}}""" +
+                "\n\ndata: [DONE]\n\n",
+        )
+        harness.transport.enqueue(200, sseReply("continued"))
+        val result = harness.chat()
+        assertEquals("continued", result.result.content)
+        assertEquals(2, harness.transport.requests.size)
+        // Same model, next Gmail's key.
+        assertTrue(
+            harness.transport.requests.all {
+                it.body.contains("gemini-3.5-flash-lite")
+            },
+        )
+        assertTrue(
+            harness.transport.requests[1].authorization
+                ?.contains("fake-gemini-key-2") == true,
+        )
+    }
+
+    @Test
+    fun `truncated stream without done or finish falls back`() {
+        val harness = Harness(
+            mapOf(Providers.GEMINI.id to listOf(geminiKey(1))),
+        )
+        // EOF mid-plan: no [DONE], no finish_reason.
+        harness.transport.enqueue(
+            200,
+            """data: {"choices":[{"delta":{"content":"Plan: bui"}}]}""" +
+                "\n\n",
+        )
+        harness.transport.enqueue(200, sseReply("whole reply"))
+        val result = harness.chat()
+        assertEquals("whole reply", result.result.content)
+        assertEquals(2, harness.transport.requests.size)
+    }
+
+    @Test
+    fun `incomplete tool arguments fall back instead of executing`() {
+        val harness = Harness(
+            mapOf(Providers.GEMINI.id to listOf(geminiKey(1))),
+        )
+        harness.transport.enqueue(
+            200,
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":0,""" +
+                """"id":"c1","function":{"name":"write_file",""" +
+                """"arguments":"{\"path\":"}}]},"finish_reason":"tool_calls"}]}""" +
+                "\n\ndata: [DONE]\n\n",
+        )
+        harness.transport.enqueue(200, sseReply("recovered"))
+        val result = harness.chat(
+            tools = listOf(ToolDef("write_file", "write")),
+        )
+        assertEquals("recovered", result.result.content)
+        assertEquals(2, harness.transport.requests.size)
+    }
+
+    @Test
+    fun `default attempt budget walks past 24 gmail keys on 429`() {
+        // Owner pool: 20-30 Gmails. The old 24 cap died inside
+        // the first candidate's key walk.
+        val keys = (1..30).map { geminiKey(it, group = "gmail-$it") }
+        val harness = Harness(mapOf(Providers.GEMINI.id to keys))
+        repeat(29) {
+            harness.transport.enqueue(429, errorJson("quota"))
+        }
+        harness.transport.enqueue(200, sseReply("thirtieth gmail"))
+        val result = runBlocking {
+            harness.router.chat(
+                task = TaskClass.CHEAP,
+                messages = listOf(ChatMessage.user("hi")),
+                allowKeyless = false,
+            )
+        }
+        assertEquals("thirtieth gmail", result.result.content)
+        assertEquals(30, harness.transport.requests.size)
     }
 
     @Test
@@ -1921,7 +2013,7 @@ class RouterPass2Test {
     }
 
     @Test
-    fun `reasoning emitted then failure is a partial stream`() {
+    fun `reasoning emitted then failure recovers on next candidate`() {
         val harness = Harness(
             mapOf(Providers.GEMINI.id to listOf(geminiKey(1), geminiKey(2))),
         )
@@ -1932,12 +2024,14 @@ class RouterPass2Test {
                 """data: {"error":{"code":500,"message":"boom"}}""" +
                 "\n\ndata: [DONE]\n\n",
         )
+        harness.transport.enqueue(200, sseReply("recovered"))
         val reasoning = mutableListOf<String>()
-        assertThrows(PartialStreamException::class.java) {
-            harness.chat(onReasoningDelta = { reasoning.add(it) })
-        }
+        val result = harness.chat(
+            onReasoningDelta = { reasoning.add(it) },
+        )
+        assertEquals("recovered", result.result.content)
         assertEquals(listOf("thinking..."), reasoning)
-        assertEquals(1, harness.transport.requests.size)
+        assertEquals(2, harness.transport.requests.size)
     }
 
     @Test
@@ -3331,4 +3425,110 @@ class RouterPass5Test {
             })
             .build()
     }.build()
+}
+
+/** Audit B4/B5: retry budgets hard-bounded; shared cooldown store. */
+class RouterAuditB45Test {
+
+    @Test
+    fun `attempt count is capped whatever the caller asks`() {
+        val keys = (1..200).map { geminiKey(it) }
+        val harness = Harness(mapOf(Providers.GEMINI.id to keys))
+        repeat(200) {
+            harness.transport.enqueue(401, errorJson("bad key"))
+        }
+        val e = assertThrows(NoProviderAvailableException::class.java) {
+            harness.chat(maxAttempts = 10_000)
+        }
+        assertEquals(120, e.attempts)
+        assertEquals(120, harness.transport.requests.size)
+    }
+
+    @Test
+    fun `huge total deadline is capped not overflowed`() {
+        val harness = Harness(
+            mapOf(Providers.GEMINI.id to listOf(geminiKey(1))),
+        )
+        harness.transport.enqueue(200, sseReply("ok"))
+        val result = harness.chat(
+            deadlineMs = null,
+            totalDeadlineMs = Long.MAX_VALUE,
+            idleDeadlineMs = Long.MAX_VALUE,
+        )
+        assertEquals("ok", result.result.content)
+        assertEquals(1, harness.transport.requests.size)
+    }
+
+    @Test
+    fun `no retry starts inside the last second of budget`() {
+        lateinit var harness: Harness
+        harness = Harness(
+            mapOf(Providers.GEMINI.id to listOf(geminiKey(1))),
+        )
+        harness.transport.enqueue(500, errorJson("boom")) {
+            harness.now = NOW + 59_500L
+        }
+        harness.transport.enqueue(200, sseReply("too late"))
+        val e = assertThrows(NoProviderAvailableException::class.java) {
+            harness.chat(deadlineMs = 60_000L)
+        }
+        assertEquals(1, e.attempts)
+        assertEquals(1, harness.transport.requests.size)
+    }
+
+    @Test
+    fun `routers sharing one cooldown store honour each others parks`() {
+        // Audit B5: the per-coder shape — two Routers, one
+        // CooldownStore, one persist hook. A 401 disable earned
+        // through router A must skip the key in router B, and
+        // the hook must fire for B's outcomes too.
+        val shared = CooldownStore()
+        val hookSnapshots = CopyOnWriteArrayList<Map<String, Map<String, Any>>>()
+        val dead = geminiKey(1)
+        val alive = geminiKey(2)
+        fun routerWith(
+            transport: FakeTransport,
+            keys: List<KeyEntry>,
+        ) = Router(
+            keySource = KeySource { providerId ->
+                if (providerId == Providers.GEMINI.id) keys
+                else emptyList()
+            },
+            cooldowns = shared,
+            clientFor = { provider ->
+                OpenAiCompatClient(
+                    provider, transport.client, transport.client,
+                )
+            },
+            clock = { NOW },
+            onCooldownsChanged = { hookSnapshots.add(it) },
+        )
+        val transportA = FakeTransport()
+        transportA.enqueue(401, errorJson("bad key"))
+        transportA.enqueue(200, sseReply("from alive"))
+        val resultA = runBlocking {
+            routerWith(transportA, listOf(dead, alive)).chat(
+                task = TaskClass.CHEAP,
+                messages = listOf(ChatMessage.user("hi")),
+                allowKeyless = false,
+            )
+        }
+        assertEquals(alive.id, resultA.keyId)
+        assertTrue(shared.isParked(dead.id, NOW))
+
+        // Router B offers ONLY the dead key: no request is made.
+        val transportB = FakeTransport()
+        val e = assertThrows(NoProviderAvailableException::class.java) {
+            runBlocking {
+                routerWith(transportB, listOf(dead)).chat(
+                    task = TaskClass.CHEAP,
+                    messages = listOf(ChatMessage.user("hi")),
+                    allowKeyless = false,
+                )
+            }
+        }
+        assertEquals(0, e.attempts)
+        assertTrue(transportB.requests.isEmpty())
+        assertTrue(hookSnapshots.isNotEmpty())
+    }
 }

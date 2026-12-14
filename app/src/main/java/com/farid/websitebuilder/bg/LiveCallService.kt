@@ -55,7 +55,16 @@ data class LiveCallUiState(
     val phase: LiveCallPhase = LiveCallPhase.IDLE,
     val startedAtWallMs: Long = 0L,
     /** Pass-5 M2: audio-focus suspension visible to the panel. */
-    val focusSuspended: Boolean = false
+    val focusSuspended: Boolean = false,
+    /**
+     * Wall time the last call ended / failed to start. Distinct on
+     * every terminal transition so collectors ALWAYS observe it:
+     * resetting to a bare LiveCallUiState() equalled the pre-call
+     * state, StateFlow conflated it, and MainActivity's optimistic
+     * callActive latch never cleared after a refused start — every
+     * later phone tap only reopened the panel.
+     */
+    val lastEndedAtWallMs: Long = 0L
 )
 
 /**
@@ -252,8 +261,10 @@ class LiveCallService : Service() {
             // type instead so the startForegroundService contract is
             // honoured, tell the user, then stop. stopSelf alone
             // would crash with ForegroundServiceDidNotStartInTime.
+            startedAtWallMs = System.currentTimeMillis()
             val promote = promoteToForeground()
-            notifyCallFailed()
+            notifyCallFailed(micPermissionMissing = true)
+            resetStateIfCurrent()
             if (promote != PromoteResult.FAILED) stopForegroundCompat()
             stopSelf(startId)
             return
@@ -394,13 +405,22 @@ class LiveCallService : Service() {
         }
     }
 
-    private fun notifyCallFailed() {
+    private fun notifyCallFailed(micPermissionMissing: Boolean = false) {
         Notifications.notifySafe(
             this, Notifications.ID_LIVE_CALL_ALERT,
             Notifications.agentDoneNotification(
                 this, "live-call-permission", null,
                 getString(R.string.call_failed),
-                getString(R.string.mic_permission_needed)
+                // Honest cause: promotion/focus refusals are not a
+                // missing mic permission, and saying so sent the user
+                // to Settings for a permission already granted.
+                getString(
+                    if (micPermissionMissing) {
+                        R.string.mic_permission_needed
+                    } else {
+                        R.string.call_error_status
+                    }
+                )
             )
         )
     }
@@ -454,7 +474,16 @@ class LiveCallService : Service() {
     /** BG-03: a dying instance must not overwrite a successor's state. */
     private fun resetStateIfCurrent() {
         if (activeInstance === this) {
-            _state.value = LiveCallUiState(inCall = false)
+            // Always a distinct terminal value (see lastEndedAtWallMs):
+            // an equal-to-before reset is conflated by StateFlow and
+            // the UI's optimistic callActive latch never clears.
+            val endedAt = maxOf(
+                System.currentTimeMillis(),
+                _state.value.lastEndedAtWallMs + 1L,
+            )
+            _state.value = LiveCallUiState(
+                inCall = false, lastEndedAtWallMs = endedAt,
+            )
         }
     }
 

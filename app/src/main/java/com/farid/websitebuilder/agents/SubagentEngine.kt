@@ -56,12 +56,21 @@ import kotlinx.coroutines.withTimeout
  *    instead of draining the key pool.
  *  - Cancelling the calling coroutine cancels every slice, including ones
  *    still queued on the semaphore. [stopSlice] cancels one slice only.
+ *  - A slice receives its settled dependencies' results (summary +
+ *    merged/held-back files, capped) in its prompt, so the default
+ *    build batch planner -> parallel coders -> tester hands work over
+ *    instead of each wave starting blind.
+ *  - Every batch/slice/merge transition is a [DelegateEvent]: collected
+ *    on [DelegateResult.events], streamed to the optional `onEvent`
+ *    callback (the wiring layer logs them), and summarised in
+ *    [DelegateResult.toCoordinatorText].
  *
  * The engine owns no LLM, key-pool or filesystem policy: the coordinator
- * injects a [SliceRunner] (one subagent loop, normally on the shared
- * Router/key pool — no exclusive per-slice key lease is guaranteed) and a
- * [SliceMerger] (staging → workspace with base-hash hold-back). Persistence
- * (Room runs/slices/events, R6 §5) observes [states] and [DelegateResult].
+ * injects a [SliceRunner] (one subagent loop; the wiring layer pins
+ * each parallel coder to a distinct Gmail key group when the pool has
+ * one — see Wiring's delegate handler) and a [SliceMerger] (staging →
+ * workspace with base-hash hold-back). Persistence (Room
+ * runs/slices/events, R6 §5) observes [states] and [DelegateResult].
  */
 
 // ---------------------------------------------------------------------------
@@ -73,7 +82,7 @@ data class SliceSpec(
     val role: AgentRole,
     val title: String,
     /**
-     * Coder: its disjoint write set. Research/reviewer: files it may read.
+     * Coder: its disjoint write set. Research/reviewer/tester: files it may read.
      * Planner: empty. Paths are sandbox-relative, `/`-separated.
      */
     val files: List<String> = emptyList(),
@@ -190,11 +199,40 @@ data class SliceResult(
             filesHeldBack.isEmpty()
 }
 
+/** One batch/slice/merge transition, for the activity log. */
+enum class DelegateEventKind {
+    BATCH_STARTED, BATCH_REJECTED, BATCH_DONE,
+    SLICE_STARTED, SLICE_DONE, SLICE_FAILED, SLICE_CANCELLED,
+    MERGE_STARTED, MERGE_APPLIED, MERGE_HELD_BACK, MERGE_FAILED,
+}
+
+/**
+ * Structured delegate log event. [detail] carries slice ids, roles and
+ * file paths only — never prompts, summaries or key material — so the
+ * wiring layer can log it verbatim.
+ */
+data class DelegateEvent(
+    val kind: DelegateEventKind,
+    val sliceId: String? = null,
+    val role: AgentRole? = null,
+    val detail: String = "",
+    val atMs: Long = 0L,
+) {
+    fun toLogLine(): String = buildString {
+        append("delegate ").append(kind.name.lowercase())
+        sliceId?.let { append(" slice=").append(it) }
+        role?.let { append(" role=").append(it.id) }
+        if (detail.isNotBlank()) append(" ").append(detail)
+    }
+}
+
 data class DelegateResult(
     /** One entry per requested slice, in request order. Empty when rejected. */
     val slices: List<SliceResult>,
     /** Non-empty ⇒ nothing spawned; coordinator falls back to serial work. */
     val validationErrors: List<String> = emptyList(),
+    /** Batch/slice/merge log events in emission order. */
+    val events: List<DelegateEvent> = emptyList(),
 ) {
     val rejected: Boolean get() = validationErrors.isNotEmpty()
     val allDone: Boolean
@@ -221,10 +259,24 @@ data class DelegateResult(
                 if (s.summary.isNotBlank()) append("\n  ${s.summary.replace("\n", "\n  ")}")
             }
         }
+        // Merge ledger first-class in the tool result: the
+        // coordinator must verify exactly the merged set and finish
+        // held-back files itself, never assume the whole batch landed.
+        val merged = slices.flatMap { it.filesMerged }.distinct()
+        val heldBack = slices.flatMap { it.filesHeldBack }.distinct()
+        val mergeLine = when {
+            merged.isEmpty() && heldBack.isEmpty() -> ""
+            heldBack.isEmpty() -> "\nMerged into workspace: $merged"
+            else -> "\nMerged into workspace: $merged" +
+                "\nHeld back (workspace changed underneath; finish " +
+                "these yourself): $heldBack"
+        }
+        val withMerge = body + mergeLine
         return if (trainsOnPrompts) {
-            body + "\nNote: at least one slice ran on a trains-on-prompts lane."
+            withMerge +
+                "\nNote: at least one slice ran on a trains-on-prompts lane."
         } else {
-            body
+            withMerge
         }
     }
 }
@@ -242,6 +294,12 @@ class SliceContext internal constructor(
     /** `filesDir/staging/<runId>/<sliceId>` when the caller provides one. */
     val stagingDir: File?,
     val attempt: Int,
+    /**
+     * Settled `depends_on` results (planner plan / coder merge
+     * outcome), already folded into [systemPrompt] by the engine;
+     * exposed for runners/tests that want it separately.
+     */
+    val dependencyContext: String = "",
     private val progress: (
         detail: String, currentTool: String?, filesDone: Int?,
         trainsOnPrompts: Boolean,
@@ -269,8 +327,9 @@ class SliceContext internal constructor(
     /**
      * Read scope, enforced by the runner's tool dispatcher for
      * read_file / list_files / search_files:
-     *  - coder/reviewer: only their assigned [SliceSpec.files] (a reviewer
-     *    with no files assigned reads nothing; assign the files to review);
+     *  - coder/reviewer/tester: only their assigned [SliceSpec.files] (a
+     *    reviewer with no files assigned reads nothing; assign the files
+     *    to review/test);
      *  - research: any project path (wide read is explicit for this role —
      *    it is how it investigates; the trains-on-prompts label still
      *    applies via [SliceOutcome.trainsOnPrompts]);
@@ -282,21 +341,21 @@ class SliceContext internal constructor(
         val canonical = canonicalisePath(path) ?: return false
         return when (slice.role) {
             AgentRole.RESEARCH -> true
-            AgentRole.CODER, AgentRole.REVIEWER ->
+            AgentRole.CODER, AgentRole.REVIEWER, AgentRole.TESTER ->
                 slice.files.any { it.equals(canonical, ignoreCase = true) }
             AgentRole.PLANNER -> false
         }
     }
 
     /**
-     * Assigned-spelling read path for coder/reviewer, the canonical path
+     * Assigned-spelling read path for coder/reviewer/tester, the canonical path
      * for research, or null to refuse the read.
      */
     fun allowedReadPath(path: String): String? {
         val canonical = canonicalisePath(path) ?: return null
         return when (slice.role) {
             AgentRole.RESEARCH -> canonical
-            AgentRole.CODER, AgentRole.REVIEWER ->
+            AgentRole.CODER, AgentRole.REVIEWER, AgentRole.TESTER ->
                 slice.files.firstOrNull { it.equals(canonical, ignoreCase = true) }
             AgentRole.PLANNER -> null
         }
@@ -388,10 +447,11 @@ class SliceFailureException(
 
 /**
  * Runs one subagent to completion. Implementations normally share the
- * coordinator's Router/key pool: there is NO exclusive per-slice key
- * lease, so two parallel slices may draw on one key and the pool's
- * RPM/daily caps (not this engine) are the authority that keeps that
- * safe. Honour coroutine cancellation by cancelling the HTTP call, gate
+ * coordinator's Router/key pool; the wiring layer additionally pins
+ * each parallel coder to a distinct Gmail key group (first key tried,
+ * failover still rotates) when the pool has enough groups. The pool's
+ * RPM/daily caps at send time remain the authority that keeps any
+ * sharing safe. Honour coroutine cancellation by cancelling the HTTP call, gate
  * every tool through [SliceContext.isToolAllowed] plus
  * [SliceContext.allowedWritePath] / [SliceContext.isPathReadable], set
  * [SliceOutcome.trainsOnPrompts] from the routed result, and throw
@@ -492,14 +552,25 @@ internal fun trainsOnPromptsFromThrowable(error: Throwable?): Boolean {
 // Validation (deterministic, cheap, before anything spawns — R6 §2.2)
 // ---------------------------------------------------------------------------
 
+/**
+ * Delegate caps — the single source of truth. The advertised
+ * `delegate_slices` schema (chat/ToolDefs) and the wiring parser read
+ * these same constants, so schema, parser and engine validation can
+ * never drift apart again (the tester-role / 1-8-slices mismatch).
+ */
 const val MIN_SLICES = 2
 const val MAX_SLICES = 6
+const val MAX_GOAL_CHARS = 4_000
 const val MAX_ARCHITECTURE_CHARS = 2_000
 const val MAX_SLICE_PROMPT_CHARS = 4_000
 const val MAX_SLICE_TITLE_CHARS = 120
+const val MAX_SLICE_ID_CHARS = 64
 const val MAX_ACCEPTANCE_CHARS = 1_000
 const val MAX_FILES_PER_SLICE = 20
+const val MAX_FILE_PATH_CHARS = 512
+const val MAX_DEPENDS_ON = MAX_SLICES - 1
 const val MAX_SUMMARY_CHARS = 4_000
+const val MAX_DEPENDENCY_CONTEXT_CHARS = 6_000
 const val MAX_TIMEOUT_MS = 180_000L
 private val SLICE_ID = Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 const val DEFAULT_MAX_CONCURRENT = 2
@@ -507,12 +578,16 @@ const val DEFAULT_MAX_CONCURRENT = 2
 /**
  * Default per-batch token budget (in+out). A coder slice reserves
  * 8 rounds x (8k output + [ESTIMATED_INPUT_TOKENS_PER_ROUND] input)
- * = 160k, so the budget admits two full coder reservations in
- * parallel; reconciled actual input+output spend then decides
- * whether later-wave slices may still start. A retry must fit a
+ * = 160k, so the budget admits the site's parallel-coder shape
+ * (planner + up to 4 coders + tester, reservations reconciled to
+ * actual spend as slices settle) instead of budget-failing the
+ * third/fourth coder of a default build batch. A retry must fit a
  * full fresh reservation on top of the first attempt's actuals.
+ * Wave width stays [DEFAULT_MAX_CONCURRENT] (phone + provider lane
+ * caps); the budget is per batch, not a per-turn spend guard — the
+ * coordinator could always call delegate again.
  */
-const val DEFAULT_BATCH_TOKEN_BUDGET = 400_000L
+const val DEFAULT_BATCH_TOKEN_BUDGET = 640_000L
 
 /**
  * Estimated input tokens charged per round in a slice's reservation.
@@ -612,6 +687,9 @@ data class ValidationResult(
 fun validateDelegateRequest(request: DelegateRequest): ValidationResult {
     val errors = mutableListOf<String>()
     if (request.goal.isBlank()) errors += "goal is blank"
+    if (request.goal.length > MAX_GOAL_CHARS) {
+        errors += "goal is ${request.goal.length} chars (max $MAX_GOAL_CHARS)"
+    }
     if (request.architecture.length > MAX_ARCHITECTURE_CHARS) {
         errors += "architecture is ${request.architecture.length} chars (max $MAX_ARCHITECTURE_CHARS)"
     }
@@ -652,6 +730,14 @@ fun validateDelegateRequest(request: DelegateRequest): ValidationResult {
             errors += "$label: ${slice.files.size} files listed " +
                 "(max $MAX_FILES_PER_SLICE per slice)"
         }
+        slice.files.filter { it.length > MAX_FILE_PATH_CHARS }.forEach {
+            errors += "$label: file path is ${it.length} chars " +
+                "(max $MAX_FILE_PATH_CHARS)"
+        }
+        if (slice.dependsOn.size > MAX_DEPENDS_ON) {
+            errors += "$label: ${slice.dependsOn.size} dependencies " +
+                "(max $MAX_DEPENDS_ON)"
+        }
         slice.timeoutMs?.let {
             if (it <= 0) errors += "$label: timeoutMs must be positive"
         }
@@ -664,6 +750,10 @@ fun validateDelegateRequest(request: DelegateRequest): ValidationResult {
             .forEach { errors += "$label: file '$it' listed more than once" }
         if (slice.role.writesAllowed && canonicalFiles.isEmpty()) {
             errors += "$label: coder slice needs a non-empty file set"
+        }
+        if (slice.role == AgentRole.TESTER && canonicalFiles.isEmpty()) {
+            errors += "$label: tester slice needs the files to verify " +
+                "(assign the merged coder files, depends_on the coders)"
         }
         if (slice.role == AgentRole.PLANNER && canonicalFiles.isNotEmpty()) {
             errors += "$label: planner slice takes no files"
@@ -770,6 +860,11 @@ class SubagentEngine(
     val batchId: String = UUID.randomUUID().toString(),
     /** Chat (session) owning this batch; stamped on every state. */
     val sessionId: String = "",
+    /**
+     * Live delegate log sink (batch/slice/merge events). The wiring
+     * layer logs each event; a throwing sink never breaks the batch.
+     */
+    private val onEvent: (DelegateEvent) -> Unit = {},
 ) {
     private val maxConcurrent = maxConcurrent.coerceIn(1, MAX_SLICES)
 
@@ -788,6 +883,63 @@ class SubagentEngine(
 
     private val activeJobs = ConcurrentHashMap<String, Deferred<SliceResult>>()
     private val individuallyStopped = ConcurrentHashMap.newKeySet<String>()
+
+    /** Collected [DelegateEvent]s for [DelegateResult.events]. */
+    private val events: MutableList<DelegateEvent> =
+        java.util.Collections.synchronizedList(mutableListOf())
+
+    private fun emit(
+        kind: DelegateEventKind,
+        slice: SliceSpec? = null,
+        detail: String = "",
+    ) {
+        val event = DelegateEvent(
+            kind = kind,
+            sliceId = slice?.id,
+            role = slice?.role,
+            detail = detail.take(500),
+            atMs = clock(),
+        )
+        events += event
+        runCatching { onEvent(event) }
+    }
+
+    private fun eventsSnapshot(): List<DelegateEvent> =
+        synchronized(events) { events.toList() }
+
+    /**
+     * Settled dependency results for [slice]'s prompt: planner plan
+     * for coders, coder merge outcome for tester/reviewer. Summaries
+     * are capped per dependency and in total; merged/held-back file
+     * lists are exact (the tester must know what actually landed).
+     */
+    private fun dependencyContextFor(
+        slice: SliceSpec,
+        results: Map<String, SliceResult>,
+    ): String {
+        if (slice.dependsOn.isEmpty()) return ""
+        val perDep = (MAX_DEPENDENCY_CONTEXT_CHARS /
+            slice.dependsOn.size).coerceAtLeast(500)
+        return slice.dependsOn.mapNotNull { depId ->
+            val dep = results[depId] ?: return@mapNotNull null
+            buildString {
+                append("[${dep.id}] ${dep.role.id} ")
+                append(dep.status.name.lowercase())
+                if (dep.filesMerged.isNotEmpty()) {
+                    append(" merged=").append(dep.filesMerged)
+                } else if (dep.filesWritten.isNotEmpty()) {
+                    append(" wrote=").append(dep.filesWritten)
+                }
+                if (dep.filesHeldBack.isNotEmpty()) {
+                    append(" held_back=").append(dep.filesHeldBack)
+                }
+                dep.error?.let { append(" error=").append(it) }
+                if (dep.summary.isNotBlank()) {
+                    append("\n").append(dep.summary.take(perDep))
+                }
+            }
+        }.joinToString("\n\n").take(MAX_DEPENDENCY_CONTEXT_CHARS)
+    }
 
     /** Reserved-then-reconciled token spend of the current batch. */
     private val batchTokensUsed = AtomicLong(0L)
@@ -906,7 +1058,15 @@ class SubagentEngine(
     suspend fun delegate(request: DelegateRequest): DelegateResult {
         val validation = validateDelegateRequest(request)
         if (validation.errors.isNotEmpty()) {
-            return DelegateResult(slices = emptyList(), validationErrors = validation.errors)
+            emit(
+                DelegateEventKind.BATCH_REJECTED,
+                detail = "errors=" + validation.errors.size,
+            )
+            return DelegateResult(
+                slices = emptyList(),
+                validationErrors = validation.errors,
+                events = eventsSnapshot(),
+            )
         }
         val normalised = validation.normalised
         delegateSettled = false
@@ -919,6 +1079,12 @@ class SubagentEngine(
         }
         attemptLedgers.clear()
         batchTokensUsed.set(0L)
+        emit(
+            DelegateEventKind.BATCH_STARTED,
+            detail = "slices=" + normalised.slices.joinToString(",") {
+                it.id + ":" + it.role.id
+            },
+        )
         _states.value = normalised.slices.map { slice ->
             SliceState(
                 id = slice.id,
@@ -965,6 +1131,10 @@ class SubagentEngine(
                                 },
                             )
                             results[slice.id] = result
+                            emit(
+                                DelegateEventKind.SLICE_FAILED, slice,
+                                "dependency_failed dep=" + failedDep,
+                            )
                             updateState(slice.id) {
                                 it.copy(
                                     status = SliceStatus.FAILED,
@@ -982,7 +1152,12 @@ class SubagentEngine(
                     val gate = Semaphore(permits = maxConcurrent)
                     val deferreds = runnable.map { slice ->
                         async(dispatcher) {
-                            gate.withPermit { runSliceWithRetry(normalised, slice) }
+                            gate.withPermit {
+                                runSliceWithRetry(
+                                    normalised, slice,
+                                    dependencyContextFor(slice, results),
+                                )
+                            }
                         }.also { activeJobs[slice.id] = it }
                     }
                     // runSliceWithRetry returns a result for every outcome
@@ -1063,8 +1238,18 @@ class SubagentEngine(
                     }
                 }
             }
+            val settled = normalised.slices.map { results.getValue(it.id) }
+            emit(
+                DelegateEventKind.BATCH_DONE,
+                detail = "done=" + settled.count { it.isComplete } +
+                    "/" + settled.size +
+                    " merged=" + settled.sumOf { it.filesMerged.size } +
+                    " held_back=" +
+                    settled.sumOf { it.filesHeldBack.size },
+            )
             return DelegateResult(
-                slices = normalised.slices.map { results.getValue(it.id) },
+                slices = settled,
+                events = eventsSnapshot(),
             )
         } catch (e: CancellationException) {
             // Whole-run cancel: mark everything unsettled, then propagate —
@@ -1112,6 +1297,10 @@ class SubagentEngine(
         val heldBack = result.filesWritten.filter { written ->
             applied.none { it.equals(written, ignoreCase = true) }
         }
+        emit(
+            DelegateEventKind.SLICE_CANCELLED, slice,
+            "merge_stopped merged=" + applied + " held_back=" + heldBack,
+        )
         updateState(slice.id) {
             it.copy(
                 status = SliceStatus.CANCELLED,
@@ -1138,6 +1327,10 @@ class SubagentEngine(
         result: SliceResult,
         appliedLedger: MutableList<String>,
     ): SliceResult {
+        emit(
+            DelegateEventKind.MERGE_STARTED, slice,
+            "files=" + result.filesWritten,
+        )
         updateState(slice.id) {
             it.copy(
                 status = SliceStatus.MERGING,
@@ -1148,6 +1341,16 @@ class SubagentEngine(
         return try {
             val outcome = merger!!.merge(slice, result) { path ->
                 appliedLedger += path
+                emit(
+                    DelegateEventKind.MERGE_APPLIED, slice,
+                    "file=" + path,
+                )
+            }
+            outcome.heldBack.forEach { path ->
+                emit(
+                    DelegateEventKind.MERGE_HELD_BACK, slice,
+                    "file=" + path,
+                )
             }
             if (slice.id in individuallyStopped) {
                 // Stop landed during the last file's blocking write,
@@ -1198,6 +1401,10 @@ class SubagentEngine(
         } catch (e: Exception) {
             // Partial apply before the failure is real (M-2): report
             // it merged, only the remainder held back.
+            emit(
+                DelegateEventKind.MERGE_FAILED, slice,
+                "error=" + (e.message ?: e.javaClass.simpleName),
+            )
             val applied = appliedSoFar(appliedLedger, result)
             val message = "merge failed: ${e.message ?: e.javaClass.simpleName}"
             updateState(slice.id) {
@@ -1234,6 +1441,7 @@ class SubagentEngine(
     private suspend fun runSliceWithRetry(
         request: DelegateRequest,
         slice: SliceSpec,
+        dependencyContext: String = "",
     ): SliceResult {
         val startedAt = clock()
         // Stopped while queued on the semaphore / in a later wave.
@@ -1286,6 +1494,7 @@ class SubagentEngine(
             tokensOutTotal = maxOf(tokensOutTotal, ledger.totalOut)
         }
         try {
+            emit(DelegateEventKind.SLICE_STARTED, slice)
             updateState(slice.id) {
                 it.copy(status = SliceStatus.RUNNING, startedAtMs = startedAt, detail = "Running…")
             }
@@ -1330,6 +1539,7 @@ class SubagentEngine(
                                     goal = request.goal,
                                     architecture = request.architecture,
                                     slice = slice,
+                                    dependencyContext = dependencyContext,
                                 ),
                                 stagingDir = stagingRoot?.let { staging ->
                                     // Defence in depth if validation was bypassed:
@@ -1339,6 +1549,7 @@ class SubagentEngine(
                                     dir.takeIf { it.parentFile == rootCanonical }
                                 },
                                 attempt = attempt,
+                                dependencyContext = dependencyContext,
                                 progress = { detail, tool, filesDone, trains,
                                     progIn, progOut, progRounds,
                                     progRoundsUsage ->
@@ -1509,6 +1720,11 @@ class SubagentEngine(
                             mergePending = awaitingMerge,
                         )
                     }
+                    emit(
+                        DelegateEventKind.SLICE_DONE, slice,
+                        "files_written=" + written.size +
+                            " tokens=" + (tokensInTotal + tokensOutTotal),
+                    )
                     return SliceResult(
                         id = slice.id,
                         role = slice.role,
@@ -1706,6 +1922,7 @@ class SubagentEngine(
 
     /** Settles a slice whose Deferred was cancelled by [stopSlice]. */
     private fun cancelledResult(slice: SliceSpec): SliceResult {
+        emit(DelegateEventKind.SLICE_CANCELLED, slice)
         val state = _states.value.firstOrNull { it.id == slice.id }
         // Progress ledger (M-1): state tokens carry reported spend;
         // add the per-round floor for usage-less rounds run.
@@ -1765,6 +1982,16 @@ class SubagentEngine(
         summary: String = "",
         filesWritten: List<String> = emptyList(),
     ): SliceResult {
+        emit(
+            if (status == SliceStatus.CANCELLED) {
+                DelegateEventKind.SLICE_CANCELLED
+            } else {
+                DelegateEventKind.SLICE_FAILED
+            },
+            slice,
+            "reason=" + stopReason.name.lowercase() +
+                (error?.let { " error=" + it } ?: ""),
+        )
         updateState(slice.id) {
             it.copy(
                 status = status,

@@ -41,9 +41,10 @@ import java.util.concurrent.Executors
  *    (Pacific-day counters, health probes included — the same
  *    counters rotation enforces). Remaining requests are computed
  *    with the exact daily budgets [KeyPool] enforces pre-send:
- *    Gemini 500/day per Gmail/project group (an unlabelled key is
- *    its own group), Groq 1,000/day and OpenRouter 50/day shared
- *    across all keys of the provider. Custom/Jina keys have no
+ *    Gemini 500/day per key/project, so a Gmail group of N project
+ *    keys has N×500/day (shown per Gmail under each provider),
+ *    Groq 1,000/day and OpenRouter 50/day shared across all keys
+ *    of the provider. Custom/Jina keys have no
  *    assumed budget, so their remaining count is unknown.
  *  - Token usage is NOT recorded per key anywhere in the app
  *    (chat/subagent token counts are per-turn, in memory only),
@@ -97,6 +98,8 @@ internal data class UsageKeyRow(
 internal data class UsageProviderTotal(
     val provider: KeyProvider,
     val rows: List<UsageKeyRow>,
+    /** Per-Gmail/group totals for this provider. */
+    val groups: List<KeyPoolRules.GroupUsage>,
     val usesToday: Int,
     /** Budget left provider-wide; null when no budget is assumed. */
     val remainingRequests: Int?,
@@ -128,9 +131,11 @@ internal data class UsageReport(
  * Pure aggregation over the existing stores' snapshots, mirroring
  * [KeyPool.acquire]/[KeyPool.hasUsable] budget semantics exactly so
  * the dashboard can never promise requests rotation would refuse:
- * Gemini budget is per group, Groq/OpenRouter budgets are shared
- * provider-wide (per-key remaining repeats the shared figure and
- * is labelled as shared — provider totals count it once).
+ * Gemini budget is 500/day per key/project (a Gmail group's
+ * remaining is the sum of its keys' remainders), Groq/OpenRouter
+ * budgets are shared provider-wide (per-key remaining repeats the
+ * shared figure and is labelled as shared — provider totals count
+ * it once).
  */
 internal fun buildUsageReport(
     statuses: List<KeyStatus>,
@@ -147,30 +152,35 @@ internal fun buildUsageReport(
         val totalUses = keys.sumOf { it.usesToday.coerceAtLeast(0) }
 
         // Budget scope per key + provider-wide remaining.
-        val (remainingByKeyId, providerRemaining, scopeLabel) = when (provider) {
+        val groups = KeyPoolRules.groupUsage(keys, nowMs)
+        val (remainingByKeyId, providerRemaining, scopeByKeyId) =
+            when (provider) {
             KeyProvider.GEMINI -> {
-                val groupUses = keys.groupBy {
-                    it.key.group.trim().lowercase(Locale.ROOT)
-                        .ifBlank { it.key.id }
-                }.mapValues { (_, group) ->
-                    group.sumOf { it.usesToday.coerceAtLeast(0) }
+                // Per-key/project remainder; the scope label also
+                // carries the whole Gmail group's remainder.
+                val groupRemaining = groups.associate {
+                    it.group.trim().lowercase(Locale.ROOT) to
+                        (it.remainingToday ?: 0)
                 }
                 val byKey = keys.associate { status ->
-                    val groupKey = status.key.group.trim()
-                        .lowercase(Locale.ROOT).ifBlank { status.key.id }
                     status.key.id to (
-                        KeyPoolRules.GEMINI_DAILY_BUDGET_PER_GROUP -
-                            (groupUses[groupKey] ?: 0)
+                        KeyPoolRules.GEMINI_DAILY_BUDGET_PER_KEY -
+                            status.usesToday.coerceAtLeast(0)
                         ).coerceAtLeast(0)
                 }
-                Triple(
-                    byKey,
-                    groupUses.values.sumOf { uses ->
-                        (KeyPoolRules.GEMINI_DAILY_BUDGET_PER_GROUP - uses)
-                            .coerceAtLeast(0)
-                    },
-                    "in this key's Gmail/project group today",
-                )
+                val scopes = keys.associate { status ->
+                    val label = status.key.group.trim()
+                    status.key.id to if (label.isBlank()) {
+                        "for this key today"
+                    } else {
+                        val left = groupRemaining[
+                            label.lowercase(Locale.ROOT)
+                        ] ?: 0
+                        "for this key today; $label group has " +
+                            "$left left today"
+                    }
+                }
+                Triple(byKey, byKey.values.sum(), scopes)
             }
             KeyProvider.GROQ, KeyProvider.OPENROUTER -> {
                 val budget = if (provider == KeyProvider.GROQ) {
@@ -182,12 +192,20 @@ internal fun buildUsageReport(
                 Triple(
                     keys.associate { it.key.id to remaining },
                     remaining,
-                    "shared by all ${provider.displayName} keys today",
+                    keys.associate {
+                        it.key.id to
+                            "shared by all ${provider.displayName} " +
+                            "keys today"
+                    },
                 )
             }
             // No assumed budget: remaining is unknown, not zero.
             KeyProvider.CUSTOM, KeyProvider.JINA ->
-                Triple(emptyMap<String, Int>(), null, null)
+                Triple(
+                    emptyMap<String, Int>(),
+                    null,
+                    emptyMap<String, String>(),
+                )
         }
 
         val rows = keys
@@ -202,7 +220,7 @@ internal fun buildUsageReport(
                 UsageKeyRow(
                     status = status,
                     remainingRequests = remaining,
-                    remainingScope = scopeLabel,
+                    remainingScope = scopeByKeyId[status.key.id],
                     limitRemainingUsd =
                         healthById[status.key.id]?.limitRemainingUsd,
                     health = healthById[status.key.id],
@@ -213,6 +231,7 @@ internal fun buildUsageReport(
         UsageProviderTotal(
             provider = provider,
             rows = rows,
+            groups = groups,
             usesToday = totalUses,
             remainingRequests = providerRemaining,
             usableNow = rows.count { it.usableNow },
@@ -406,6 +425,37 @@ private class UsageDialog(private val context: Context) {
                 ),
                 matchWrap(topDp = 18),
             )
+            // Per-Gmail totals: the at-a-glance view of a 300+-key
+            // pool (which Gmail is spent, which still has quota).
+            val labelledGroups = providerTotal.groups.filter {
+                it.group.isNotBlank()
+            }
+            if (labelledGroups.isNotEmpty()) {
+                val lines = providerTotal.groups.joinToString("\n") { g ->
+                    val name = g.group.ifBlank { "No Gmail/group" }
+                    val left = g.remainingToday?.let {
+                        ", ${fmt(it)} left today"
+                    } ?: ""
+                    val parked = if (g.parkedCount > 0) {
+                        ", ${g.parkedCount} waiting"
+                    } else {
+                        ""
+                    }
+                    val disabled = if (g.disabledCount > 0) {
+                        ", ${g.disabledCount} disabled"
+                    } else {
+                        ""
+                    }
+                    "$name — ${g.keyCount} key(s), " +
+                        "${g.usableCount} usable, " +
+                        "${fmt(g.usesToday)} used today$left" +
+                        "$parked$disabled"
+                }
+                content.addView(
+                    label(lines, 13f, textSecondary),
+                    matchWrap(topDp = 4),
+                )
+            }
             for (row in providerTotal.rows) {
                 content.addView(keyCard(row, now), matchWrap(topDp = 8))
             }

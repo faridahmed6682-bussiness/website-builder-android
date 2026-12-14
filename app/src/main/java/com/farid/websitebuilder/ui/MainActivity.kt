@@ -49,6 +49,7 @@ import com.farid.websitebuilder.bg.LiveCallService
 import com.farid.websitebuilder.bg.NotificationPermission
 import com.farid.websitebuilder.bg.Notifications
 import com.farid.websitebuilder.bg.PushTokenRegistrar
+import com.farid.websitebuilder.bg.VoiceCommands
 import com.farid.websitebuilder.health.ApiHealthChecker
 import com.farid.websitebuilder.health.HealthScheduler
 import com.farid.websitebuilder.health.HealthUi
@@ -438,6 +439,45 @@ class MainActivity : AppCompatActivity() {
     private var callActive = false
     private var callMuted = false
     private var callStartedAtMs = 0L
+    /** POST_NOTIFICATIONS ask deferred until the service confirms
+     *  inCall (see startCall): asking in the same breath as
+     *  startForegroundService backgrounds this activity before the
+     *  async promotion runs, and the while-in-use mic FGS is refused. */
+    private var pendingCallNotificationAsk = false
+    /** Session the unconfirmed-start watchdog below is guarding. */
+    private var callStartWatchdogSessionId: String? = null
+    /**
+     * Unconfirmed-start watchdog: callActive is painted optimistically
+     * when the FGS start is fired. If promotion is refused the service
+     * never enters inCall; without this (and the service's terminal
+     * state emission) the latch stayed true forever and every later
+     * phone-icon tap only reopened the panel instead of retrying.
+     */
+    private val callStartWatchdog = object : Runnable {
+        override fun run() {
+            if (!VoiceCommands.shouldClearUnconfirmedCall(
+                    optimisticActive = callActive,
+                    serviceInCall = LiveCallService.state.value.inCall,
+                    startedAtMs = callStartedAtMs,
+                    nowMs = System.currentTimeMillis(),
+                )
+            ) return
+            callActive = false
+            pendingCallNotificationAsk = false
+            val sessionId = callStartWatchdogSessionId
+            callStartWatchdogSessionId = null
+            if (sessionId != null && App.activeCallSessionId == sessionId) {
+                App.activeCallSessionId = null
+            }
+            timerHandler.removeCallbacks(timerTick)
+            paintCallPanel()
+            setCallStatus(getString(R.string.call_failed))
+            toast(
+                getString(R.string.call_failed) +
+                    " — tap the phone icon to try again."
+            )
+        }
+    }
     private val timerHandler = Handler(Looper.getMainLooper())
     private var tvCallTimer: TextView? = null
     private val timerTick = object : Runnable {
@@ -1283,6 +1323,7 @@ class MainActivity : AppCompatActivity() {
             Wiring.browserSurfaceHandler = null
         }
         timerHandler.removeCallbacks(timerTick)
+        timerHandler.removeCallbacks(callStartWatchdog)
         try {
             unregisterReceiver(eventReceiver)
         } catch (_: IllegalArgumentException) {
@@ -2269,6 +2310,12 @@ class MainActivity : AppCompatActivity() {
                     drawer.closeDrawer(Gravity.START)
                     showSettingsDialog()
                 },
+                // Project → export ZIP / version snapshots /
+                // deploy for the open chat (ProjectExportUi).
+                onOpenProject = {
+                    drawer.closeDrawer(Gravity.START)
+                    showProjectExport()
+                },
                 onDeleteChat = { session, onOutcome ->
                     deleteSession(session.id, onOutcome)
                 },
@@ -2364,6 +2411,47 @@ class MainActivity : AppCompatActivity() {
             )
             saveSessions()
         }
+    }
+
+    /**
+     * Side-menu Project row: share/save ZIP, version snapshots
+     * (save/restore/delete) and deploy for the open chat's
+     * project (ui/ProjectExport.kt). Restore/delete confirm
+     * inside those dialogs; a restore refreshes preview + files.
+     */
+    private fun showProjectExport() {
+        val sessionId = currentSessionId
+        if (sessionId.isBlank()) {
+            toast("Open a chat first.")
+            return
+        }
+        val title = sessions.firstOrNull { it.id == sessionId }
+            ?.title?.takeIf { it.isNotBlank() } ?: "Project"
+        ProjectExportUi.show(
+            activity = this,
+            sessionId = sessionId,
+            projectName = title,
+            onProjectRestored = {
+                previewFragment?.refresh()
+                filesFragment()?.refresh()
+            },
+        )
+    }
+
+    @Deprecated("ProjectExportUi Save-ZIP picker result")
+    override fun onActivityResult(
+        requestCode: Int,
+        resultCode: Int,
+        data: android.content.Intent?,
+    ) {
+        if (ProjectExportUi.handleActivityResult(
+                this, requestCode, resultCode, data,
+            )
+        ) {
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     /**
@@ -4971,19 +5059,30 @@ class MainActivity : AppCompatActivity() {
         callStartedAtMs = System.currentTimeMillis()
         paintCallPanel()
         setCallStatus(getString(R.string.call_connecting))
-        // In-context notification ask at first live call — AFTER the
-        // mic FGS start, never before: launching the permission prompt
-        // first backgrounds this activity, and a microphone FGS
-        // promoted while backgrounded is refused (while-in-use rule),
-        // so the first-ever call died before it started.
-        NotificationPermission.maybeRequestOnce(
-            this, notificationPermissionLauncher,
+        // In-context notification ask at first live call — deferred
+        // until the service CONFIRMS inCall (collector in
+        // observeServiceStates), not merely fired after
+        // startForegroundService: that call is async, so launching the
+        // permission prompt in the same breath backgrounds this
+        // activity before promotion runs and the while-in-use mic FGS
+        // is refused — the first-ever call died before it started,
+        // and the optimistic callActive latch then blocked every
+        // retry. Once promoted, the prompt backgrounding the activity
+        // is harmless: the call continues in the FGS.
+        pendingCallNotificationAsk = true
+        callStartWatchdogSessionId = sessionId
+        timerHandler.removeCallbacks(callStartWatchdog)
+        timerHandler.postDelayed(
+            callStartWatchdog,
+            VoiceCommands.CALL_START_CONFIRM_TIMEOUT_MS,
         )
         timerHandler.removeCallbacks(timerTick)
         timerHandler.post(timerTick)
     }
 
     private fun stopCall() {
+        timerHandler.removeCallbacks(callStartWatchdog)
+        pendingCallNotificationAsk = false
         val boundSessionId = App.activeCallSessionId
             ?: tombstonedCallSessionId
             ?: currentSessionId
@@ -5210,6 +5309,20 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 LiveCallService.state.collect { state ->
+                    if (state.inCall) {
+                        // Start confirmed: disarm the watchdog and run
+                        // the deferred notification ask (safe now that
+                        // the mic FGS is promoted).
+                        timerHandler.removeCallbacks(callStartWatchdog)
+                        callStartWatchdogSessionId = null
+                        if (pendingCallNotificationAsk) {
+                            pendingCallNotificationAsk = false
+                            NotificationPermission.maybeRequestOnce(
+                                this@MainActivity,
+                                notificationPermissionLauncher,
+                            )
+                        }
+                    }
                     if (state.inCall && !callActive) {
                         callActive = true
                         callStartedAtMs = state.startedAtWallMs
@@ -5219,7 +5332,15 @@ class MainActivity : AppCompatActivity() {
                         timerHandler.removeCallbacks(timerTick)
                         timerHandler.post(timerTick)
                     } else if (!state.inCall && callActive) {
+                        // Includes a refused start: the service now
+                        // emits a distinct terminal state, so this
+                        // clears the optimistic latch and the next
+                        // phone tap retries instead of only reopening
+                        // the panel.
                         callActive = false
+                        pendingCallNotificationAsk = false
+                        timerHandler.removeCallbacks(callStartWatchdog)
+                        callStartWatchdogSessionId = null
                         clearTombstonedCallBinding()
                         timerHandler.removeCallbacks(timerTick)
                         paintCallPanel()

@@ -109,6 +109,8 @@ data class BulkAddResult(
     val prefixOverrides: Int = 0,
     /** Paste exceeded the input-char cap and was cut before parsing. */
     val inputTruncated: Boolean = false,
+    /** Distinct Gmail/group labels among added/already-saved keys. */
+    val groupCount: Int = 0,
 ) {
     val added: Int get() = results.count { it is AddKeyResult.Added }
     val exists: Int get() = results.count { it is AddKeyResult.Exists }
@@ -495,29 +497,49 @@ internal class MemoryPrefs : SharedPreferences {
  * Pure parsing / codec helpers (no Android types) so they stay unit
  * testable on the JVM. No org.json anywhere in this slice.
  */
+/** One bulk-paste token plus its per-line Gmail/group label ("" = none). */
+internal data class BulkKeyEntry(val token: String, val group: String = "")
+
 internal object KeyCodec {
-    const val MAX_KEYS_PER_PROVIDER = 50
+    /**
+     * Per-provider pool cap. Sized for Gmail-wise pools: 20–30
+     * Gmails × ~10 project keys each is 200–300+ Gemini keys, so the
+     * old cap of 50 silently refused most of a real pool. 1,000 per
+     * provider leaves headroom while still bounding storage; every
+     * scan over the pool is a linear pass over at most this many
+     * rows per provider, done off the main thread.
+     */
+    const val MAX_KEYS_PER_PROVIDER = 1000
 
     /**
      * Total quarantined rows kept across all accounts (audit M9):
      * oldest evicted first, with a notice, so a shared phone cannot
-     * accumulate undeletable keys forever.
+     * accumulate undeletable keys forever. Must exceed a full
+     * 300+-key pool or an account switch would evict (delete) the
+     * previous account's quarantined keys instead of keeping them.
      */
-    const val MAX_QUARANTINED_TOTAL = 400
+    const val MAX_QUARANTINED_TOTAL = 5000
 
     /** Deleted-key tombstones kept (audit L4). */
-    const val MAX_TOMBSTONES = 200
-    const val MAX_LABEL_CHARS = 40
+    const val MAX_TOMBSTONES = 1000
 
-    /** Per-paste token cap (audit M5): one paste cannot ANR the app. */
-    const val MAX_BULK_TOKENS = 200
+    /** 80 so a full Gmail address fits as a group label untruncated. */
+    const val MAX_LABEL_CHARS = 80
+
+    /**
+     * Per-paste token cap (audit M5): one paste cannot ANR the app,
+     * but a whole 300+-key Gmail-wise pool must fit in ONE paste.
+     * Parsing/add run off the main thread (KeysUi IO dispatcher).
+     */
+    const val MAX_BULK_TOKENS = 1000
 
     /**
      * Per-paste input cap in chars, applied BEFORE splitting (audit
-     * L6): 200 tokens × 512-char max key + labels/newlines headroom.
-     * A multi-MB paste must not be fully parsed to keep 200 tokens.
+     * L6): 1,000 tokens × 512-char max key + Gmail labels/newlines
+     * headroom. A multi-MB paste must not be fully parsed to keep
+     * 1,000 tokens.
      */
-    const val MAX_BULK_CHARS = 160_000
+    const val MAX_BULK_CHARS = 640_000
 
     /**
      * Legacy fingerprint id (website shape). Kept only so tests /
@@ -596,16 +618,19 @@ internal object KeyCodec {
      * aligns with the capped token list from [parseBulk].
      */
     fun bulkRemainder(pasted: String, results: List<AddKeyResult>): List<String> {
-        val tokens = parseBulk(pasted)
+        // Grouped entries, re-emitted WITH their Gmail label, so a
+        // retry of the remainder keeps the per-Gmail grouping the
+        // first paste carried instead of flattening it away.
+        val entries = parseBulkGrouped(pasted)
         val remainder = mutableListOf<String>()
-        tokens.forEachIndexed { index, token ->
+        entries.forEachIndexed { index, entry ->
             if (index >= MAX_BULK_TOKENS) {
-                remainder += token
+                remainder += formatBulkEntry(entry)
             } else {
                 when (results.getOrNull(index)) {
                     is AddKeyResult.Invalid,
                     is AddKeyResult.Unrecognized,
-                    -> remainder += token
+                    -> remainder += formatBulkEntry(entry)
                     else -> Unit
                 }
             }
@@ -615,25 +640,40 @@ internal object KeyCodec {
             // in NEITHER parseBulk (cut at the head's last
             // separator) nor a tail that drops its first fragment —
             // it was lost while the clipboard was cleared over it.
-            // Reconstruct it whole: head fragment after the last
-            // separator + tail fragment before the first separator.
+            // Reconstruct the straddling segment whole (head
+            // fragment after the last separator + the tail from the
+            // cap on) and parse it grouped, seeded with the last
+            // Gmail header seen in the head so tail keys keep
+            // their group.
             val head = pasted.take(MAX_BULK_CHARS)
             val tail = pasted.substring(MAX_BULK_CHARS)
             val headFragment = head.substring(
                 head.lastIndexOfAny(charArrayOf('\n', ',', ';')) + 1,
             )
-            val tailSep = tail.indexOfAny(charArrayOf('\n', ',', ';'))
-            val tailFragment = if (tailSep >= 0) tail.take(tailSep) else tail
-            val straddling = cleanToken(headFragment + tailFragment)
-            if (straddling.isNotEmpty()) remainder += straddling
-            if (tailSep >= 0) {
-                remainder += tail.substring(tailSep + 1)
-                    .split('\n', ',', ';')
-                    .map { cleanToken(it) }
-                    .filter { it.isNotEmpty() }
-            }
+            val tailText = headFragment + tail
+            remainder += parseBulkGrouped(
+                tailText,
+                initialGroup = lastHeaderGroup(head),
+            ).map { formatBulkEntry(it) }
         }
         return remainder
+    }
+
+    /** Remainder line that re-parses to the same token + group. */
+    private fun formatBulkEntry(entry: BulkKeyEntry): String = when {
+        entry.group.isBlank() -> entry.token
+        entry.group.none { it.isWhitespace() } ->
+            "${entry.group} ${entry.token}"
+        else -> "[${entry.group}]\n${entry.token}"
+    }
+
+    /** Last Gmail/group header in [text], or "" when there is none. */
+    private fun lastHeaderGroup(text: String): String {
+        var group = ""
+        for (line in text.split('\n')) {
+            headerGroup(line)?.let { group = it }
+        }
+        return group
     }
 
     /** Display hint: provider prefix only, never secret characters. */
@@ -666,6 +706,17 @@ internal object KeyCodec {
             tokens to 0
         } else {
             tokens.take(MAX_BULK_TOKENS) to (tokens.size - MAX_BULK_TOKENS)
+        }
+
+    /** Caps grouped bulk entries; returns (kept, droppedCount). */
+    fun capBulkEntries(
+        entries: List<BulkKeyEntry>,
+    ): Pair<List<BulkKeyEntry>, Int> =
+        if (entries.size <= MAX_BULK_TOKENS) {
+            entries to 0
+        } else {
+            entries.take(MAX_BULK_TOKENS) to
+                (entries.size - MAX_BULK_TOKENS)
         }
 
     /**
@@ -706,9 +757,122 @@ internal object KeyCodec {
     /**
      * Splits a bulk paste into candidate key tokens: one per line, also
      * comma/semicolon separated; tolerates `NAME=value` env lines,
-     * bullets, numbering and surrounding quotes/backticks.
+     * bullets, numbering and surrounding quotes/backticks. Gmail
+     * group labels (see [parseBulkGrouped]) are stripped here; use
+     * the grouped form whenever the labels matter.
      */
-    fun parseBulk(text: String): List<String> {
+    fun parseBulk(text: String): List<String> =
+        parseBulkGrouped(text).map { it.token }
+
+    private val LABEL_CHARS = Regex("[A-Za-z0-9._@+\\-]+")
+    private val EMAIL_CHARS =
+        Regex("[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}")
+
+    /** A word that can be a Gmail/group label, never a key itself. */
+    private fun isLabelWord(word: String): Boolean =
+        word.length in 1..MAX_LABEL_CHARS &&
+            LABEL_CHARS.matches(word) &&
+            word.any { it.isLetter() } &&
+            detectProvider(word) == null
+
+    private fun isEmailWord(word: String): Boolean =
+        EMAIL_CHARS.matches(word)
+
+    /** Word with wrapping quotes/brackets/parens removed. */
+    private fun cleanWord(word: String): String =
+        word.trim().trim('"', '\'', '`', '(', ')', '[', ']', '<', '>')
+            .trimEnd(':', ',')
+
+    /**
+     * Gmail/group header line, or null when [line] is not one:
+     * `[gmail1@gmail.com]`, `# gmail1`, `Gmail: gmail1@gmail.com`,
+     * `group=gmail1`, `gmail1@gmail.com:` and a bare email / `gmailN`
+     * line. A header carries no key; it labels every following key
+     * until the next header. Plain words are NOT headers (an
+     * unrecognized token must survive parsing to be reported).
+     */
+    private fun headerGroup(line: String): String? {
+        val s = line.trim()
+            .replace(Regex("^[-*•]\\s+"), "")
+            .trim()
+        if (s.isEmpty()) return null
+        // A line holding a key is never a header.
+        if (s.split(Regex("[\\s,;]+")).any {
+                detectProvider(cleanWord(it)) != null
+            }
+        ) {
+            return null
+        }
+        Regex("^\\[([^\\]]+)]\\s*:?$").matchEntire(s)?.let {
+            return displayGroup(it.groupValues[1]).ifBlank { null }
+        }
+        // "# gmail2" is the label itself; "# Gmail: gmail2@x" and
+        // "# group gmail2" strip the prefix word. The prefix only
+        // counts when a separator/space follows it, so "gmail2"
+        // is never eaten down to "2". A prose comment ("# keys
+        // for later") is NOT a header: multi-word rests count
+        // only with an explicit prefix or an email/gmailN first
+        // word; the caller skips other #-lines as comments.
+        Regex(
+            "^#{1,6}\\s*(?:((?:group|gmail|label)\\s*[:=]\\s*|" +
+                "(?:group|gmail|label)\\s+))?(.+)$",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(s)?.let { match ->
+            val hasPrefix = match.groupValues[1].isNotEmpty()
+            val rest = match.groupValues[2].trim().trimEnd(':')
+            val first = cleanWord(rest.split(Regex("\\s+")).first())
+            return when {
+                !rest.contains(Regex("\\s")) && isLabelWord(first) ->
+                    displayGroup(first)
+                hasPrefix && isLabelWord(first) -> displayGroup(first)
+                isEmailWord(first) ||
+                    first.matches(Regex("(?i)gmail\\d+")) ->
+                    displayGroup(first)
+                else -> null
+            }
+        }
+        Regex("^(?:group|gmail|label)\\s*[:=]\\s*(.+)$",
+            RegexOption.IGNORE_CASE).matchEntire(s)?.let {
+            return displayGroup(it.groupValues[1].trim().trimEnd(':'))
+                .ifBlank { null }
+        }
+        Regex("^([A-Za-z0-9._@+\\-]+)\\s*:$").matchEntire(s)?.let {
+            val label = it.groupValues[1]
+            return if (isLabelWord(label)) displayGroup(label) else null
+        }
+        val word = cleanWord(s)
+        if (!s.contains(Regex("\\s")) &&
+            (isEmailWord(word) ||
+                word.matches(Regex("(?i)gmail\\d+")))
+        ) {
+            return displayGroup(word)
+        }
+        return null
+    }
+
+    /**
+     * Bulk paste with PER-GMAIL grouping. On top of [parseBulk]'s
+     * shapes, each key can carry its Gmail/group label:
+     *
+     * - Header sections: `[gmail1@gmail.com]` / `# gmail1` /
+     *   `Gmail: gmail1@gmail.com` / `group=gmail1` / a bare email
+     *   line labels every key below it until the next header — the
+     *   natural shape for "10 project keys per Gmail" pastes.
+     * - Per line: `gmail1@gmail.com AIza…`, `gmail1: AIza…`,
+     *   `gmail1=AIza…`, `AIza… gmail1@gmail.com`, `AIza… (gmail1)`,
+     *   `group=gmail1 AIza…`, and comma form `gmail1@gmail.com,AIza…`.
+     * - Unlabelled keys get [initialGroup] ("" normally; the Keys
+     *   screen's group box is applied by the caller as fallback).
+     *
+     * Env lines (`GEMINI_API_KEY=…`) stay ungrouped, and prose
+     * around a key ("my groq key is gsk_… ok") is not mistaken for
+     * a label: a bare label word counts only beside exactly one
+     * key, while an email or `group=` label counts anywhere.
+     */
+    fun parseBulkGrouped(
+        text: String,
+        initialGroup: String = "",
+    ): List<BulkKeyEntry> {
         val capped = if (text.length <= MAX_BULK_CHARS) {
             text
         } else {
@@ -720,10 +884,196 @@ internal object KeyCodec {
             val cut = head.lastIndexOfAny(charArrayOf('\n', ',', ';'))
             if (cut > 0) head.take(cut) else ""
         }
-        return capped
-            .split('\n', ',', ';')
-            .map { cleanToken(it) }
+        val entries = mutableListOf<BulkKeyEntry>()
+        var currentGroup = displayGroup(initialGroup)
+        for (line in capped.split('\n')) {
+            headerGroup(line)?.let { header ->
+                currentGroup = header
+                continue
+            }
+            // Comment lines carry no key and no label.
+            val trimmed = line.trim()
+            if (trimmed.startsWith("#") || trimmed.startsWith("//")) {
+                continue
+            }
+            val segments = line.split(',', ';')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            var pendingGroup: String? = null
+            // A label stated once on a line ("gmail1: key1, key2"
+            // or "group=gmail1, key1, key2") covers the line's
+            // remaining comma-separated keys too.
+            var lineGroup: String? = null
+            val lineStart = entries.size
+            segments.forEachIndexed { index, segment ->
+                // "gmail1@gmail.com,AIza…" / "group=gmail1,AIza…":
+                // a label-only segment labels the NEXT segment when
+                // that segment actually holds a key.
+                val labelOnly = labelOnlySegment(segment)
+                val nextHasKey = segments.getOrNull(index + 1)
+                    ?.let { segmentHasKey(it) } == true
+                if (labelOnly != null && nextHasKey) {
+                    pendingGroup = labelOnly
+                    return@forEachIndexed
+                }
+                // Trailing label: "AIza…,gmail1@gmail.com" labels
+                // the key before it on the same line.
+                if (labelOnly != null && entries.size > lineStart) {
+                    entries[entries.lastIndex] =
+                        entries.last().copy(group = labelOnly)
+                    return@forEachIndexed
+                }
+                val parsed = parseSegment(
+                    segment,
+                    pendingGroup ?: lineGroup ?: currentGroup,
+                )
+                entries += parsed
+                if (pendingGroup != null) {
+                    lineGroup = pendingGroup
+                } else if (lineGroup == null) {
+                    parsed.firstOrNull { it.group != currentGroup }
+                        ?.let { lineGroup = it.group }
+                }
+                pendingGroup = null
+            }
+        }
+        return entries
+    }
+
+    /** Label when [segment] is only a Gmail/group label, else null. */
+    private fun labelOnlySegment(segment: String): String? {
+        val s = segment.trim()
+            .replace(Regex("^[-*•]\\s+"), "")
+            .trim()
+        Regex("^(?:group|gmail|label)\\s*=\\s*(\\S+)$",
+            RegexOption.IGNORE_CASE).matchEntire(s)?.let {
+            val label = cleanWord(it.groupValues[1])
+            return if (isLabelWord(label)) displayGroup(label) else null
+        }
+        val word = cleanWord(s)
+        // Any single label word: the caller only treats it as a
+        // label beside a key segment, otherwise it stays a token
+        // to be reported unrecognized.
+        if (!s.contains(Regex("\\s")) && isLabelWord(word)) {
+            return displayGroup(word)
+        }
+        return null
+    }
+
+    private fun segmentHasKey(segment: String): Boolean =
+        segment.split(Regex("\\s+")).any { word ->
+            val cleaned = cleanWord(word)
+            detectProvider(cleaned) != null ||
+                // label=key / label:key forms.
+                cleaned.substringAfterLast('=').let {
+                    it != cleaned && detectProvider(it) != null
+                } ||
+                cleaned.substringAfterLast(':').let {
+                    it != cleaned && detectProvider(it) != null
+                }
+        }
+
+    /** Entries from one comma/semicolon segment of a paste line. */
+    private fun parseSegment(
+        segment: String,
+        currentGroup: String,
+    ): List<BulkKeyEntry> {
+        var s = segment.trim()
+            .replace(Regex("^[-*•]\\s+"), "")
+            .replace(Regex("^\\d+[.)]\\s+"), "")
+            .trim()
+        if (s.isEmpty()) return emptyList()
+        // Env line: NAME=value (name has '_'), optionally exported.
+        // Never a Gmail label, even beside a header group.
+        val envName = s.removePrefix("export ").trim()
+            .substringBefore('=', "").trim()
+        if ('=' in s && envName.contains('_') &&
+            envName.matches(Regex("[A-Za-z_][A-Za-z0-9_]*"))
+        ) {
+            val token = cleanToken(s)
+            return if (token.isEmpty()) {
+                emptyList()
+            } else {
+                listOf(BulkKeyEntry(token, currentGroup))
+            }
+        }
+        // Single-token label=key / label:key (no spaces).
+        if (!s.contains(Regex("\\s"))) {
+            for (sep in charArrayOf('=', ':')) {
+                val at = s.indexOf(sep)
+                if (at <= 0) continue
+                val label = cleanWord(s.substring(0, at))
+                val value = cleanWord(s.substring(at + 1))
+                if (isLabelWord(label) &&
+                    (detectProvider(value) != null || value.length >= 20)
+                ) {
+                    return listOf(
+                        BulkKeyEntry(value, displayGroup(label)),
+                    )
+                }
+            }
+            val token = cleanToken(s)
+            return if (token.isEmpty()) {
+                emptyList()
+            } else {
+                listOf(BulkKeyEntry(token, currentGroup))
+            }
+        }
+        // Multi-word segment: "label: key", "group=x key",
+        // "gmail@x key", "key (label)", prose around a key, or
+        // several space-separated keys.
+        s = s.replace(Regex("^([A-Za-z0-9._@+\\-]+)\\s*:\\s+"), "$1 ")
+        val words = s.split(Regex("\\s+"))
+            .map { cleanWord(it) }
             .filter { it.isNotEmpty() }
+        var explicitGroup: String? = null
+        val keyWords = mutableListOf<String>()
+        val otherWords = mutableListOf<String>()
+        for (word in words) {
+            val groupEq = Regex(
+                "^(?:group|gmail|label)=(.+)$",
+                RegexOption.IGNORE_CASE,
+            ).matchEntire(word)
+            when {
+                groupEq != null -> {
+                    val label = cleanWord(groupEq.groupValues[1])
+                    if (isLabelWord(label)) explicitGroup = label
+                }
+                detectProvider(word) != null -> keyWords += word
+                else -> otherWords += word
+            }
+        }
+        if (keyWords.isEmpty()) {
+            // No recognised prefix: a long token beside one short
+            // label is a custom key with its Gmail label; anything
+            // else keeps the old longest-word token, ungrouped by
+            // prose, so unrecognized lines are still reported.
+            val long = words.filter { it.length >= 20 }
+            val labels = otherWords.filter { isLabelWord(it) }
+            if (long.size == 1 && words.size == 2 && labels.size == 1) {
+                return listOf(
+                    BulkKeyEntry(
+                        cleanToken(long.single()),
+                        displayGroup(labels.single()),
+                    ),
+                )
+            }
+            val token = cleanToken(segment)
+            return if (token.isEmpty()) {
+                emptyList()
+            } else {
+                listOf(BulkKeyEntry(token, explicitGroup ?: currentGroup))
+            }
+        }
+        val emailLabel = otherWords.firstOrNull { isEmailWord(it) }
+        val bareLabel = if (words.size == 2) {
+            otherWords.singleOrNull()?.takeIf { isLabelWord(it) }
+        } else {
+            null
+        }
+        val group = explicitGroup ?: emailLabel ?: bareLabel
+            ?: currentGroup
+        return keyWords.map { BulkKeyEntry(cleanToken(it), displayGroup(group)) }
     }
 
     fun cleanToken(raw: String): String {
@@ -1128,12 +1478,17 @@ class KeyStore internal constructor(
 
     /**
      * Bulk paste: one key per line (comma/semicolon also split),
-     * provider auto-detected per key. [defaultProvider] is used only
-     * for lines whose prefix is unrecognized. Capped at
-     * [KeyCodec.MAX_BULK_TOKENS] tokens and done in ONE scan + ONE
-     * commit (audit M5) instead of decrypt-all per key. Callers must
-     * run this off the main thread. Per-line results carry hints
-     * only, never values.
+     * provider auto-detected per key, Gmail/group label taken per
+     * line/section from the paste itself (see
+     * [KeyCodec.parseBulkGrouped]); [group] is only the fallback
+     * for unlabelled keys. [defaultProvider] is used only for lines
+     * whose prefix is unrecognized. Capped at
+     * [KeyCodec.MAX_BULK_TOKENS] tokens (a whole 300+-key pool fits
+     * in one paste) and done in ONE scan + ONE commit (audit M5)
+     * instead of decrypt-all per key. Re-pasting an already-saved
+     * key with a Gmail label (re)groups it. Callers must run this
+     * off the main thread. Per-line results carry hints only, never
+     * values.
      */
     fun addBulk(
         text: String,
@@ -1142,14 +1497,16 @@ class KeyStore internal constructor(
         nowMs: Long = System.currentTimeMillis(),
     ): BulkAddResult = synchronized(lock) {
         val inputTruncated = text.length > KeyCodec.MAX_BULK_CHARS
-        val (tokens, truncated) = KeyCodec.capBulk(KeyCodec.parseBulk(text))
+        val (entries, truncated) =
+            KeyCodec.capBulkEntries(KeyCodec.parseBulkGrouped(text))
         if (storageIsMemoryOnly || isScopeBlocked()) {
             return BulkAddResult(
-                results = tokens.map { token ->
+                results = entries.map { entry ->
                     AddKeyResult.Invalid(
                         KeyCodec.hintFor(
-                            KeyCodec.detectProvider(token) ?: defaultProvider,
-                            token,
+                            KeyCodec.detectProvider(entry.token)
+                                ?: defaultProvider,
+                            entry.token,
                         ),
                         "storage",
                     )
@@ -1160,11 +1517,12 @@ class KeyStore internal constructor(
         }
         val existing = allLockedOrNull()?.toMutableList()
             ?: return BulkAddResult(
-                results = tokens.map { token ->
+                results = entries.map { entry ->
                     AddKeyResult.Invalid(
                         KeyCodec.hintFor(
-                            KeyCodec.detectProvider(token) ?: defaultProvider,
-                            token,
+                            KeyCodec.detectProvider(entry.token)
+                                ?: defaultProvider,
+                            entry.token,
                         ),
                         "storage",
                     )
@@ -1175,7 +1533,8 @@ class KeyStore internal constructor(
         val counts = existing.groupingBy { it.provider }.eachCount().toMutableMap()
         val editor = prefs.edit()
         var overrides = 0
-        val results = tokens.map { token ->
+        val results = entries.map { entry ->
+            val token = entry.token
             // A recognised prefix always wins; the default provider is
             // only a fallback for unrecognized lines.
             val detected = KeyCodec.detectProvider(token)
@@ -1185,7 +1544,8 @@ class KeyStore internal constructor(
                 overrides++
             }
             addLocked(
-                token, detected ?: defaultProvider, group, "", nowMs,
+                token, detected ?: defaultProvider,
+                entry.group.ifBlank { group }, "", nowMs,
                 existing, counts, editor,
             )
         }
@@ -1210,6 +1570,19 @@ class KeyStore internal constructor(
             truncated = truncated,
             prefixOverrides = overrides,
             inputTruncated = inputTruncated,
+            groupCount = if (committed) {
+                results.mapNotNull { result ->
+                    when (result) {
+                        is AddKeyResult.Added -> result.key.group
+                        is AddKeyResult.Exists -> result.key.group
+                        else -> null
+                    }
+                }.map { KeyCodec.normalizeGroup(it) }
+                    .filter { it.isNotEmpty() }
+                    .distinct().size
+            } else {
+                0
+            },
         )
     }
 
@@ -1234,20 +1607,37 @@ class KeyStore internal constructor(
         val duplicateIndex = existing.indexOfFirst { it.value == value }
         if (duplicateIndex >= 0) {
             val duplicate = existing[duplicateIndex]
+            var updated = duplicate
             if (duplicate.provider != resolved &&
                 (counts[resolved] ?: 0) < KeyCodec.MAX_KEYS_PER_PROVIDER
             ) {
                 // Correction must not push the target provider past
-                // its cap (audit L6); at cap the row stays as-is.
-                val corrected = duplicate.copy(provider = resolved)
-                existing[duplicateIndex] = corrected
+                // its cap (audit L6); at cap the provider stays.
+                updated = updated.copy(provider = resolved)
                 counts[duplicate.provider] =
                     (counts[duplicate.provider] ?: 1) - 1
                 counts[resolved] = (counts[resolved] ?: 0) + 1
-                editor.putString(prefKey(corrected.id), KeyCodec.encode(corrected))
-                return AddKeyResult.Exists(corrected.masked())
             }
-            return AddKeyResult.Exists(duplicate.masked())
+            // Re-pasting a saved key WITH a Gmail label (re)groups
+            // it: pools added before per-Gmail labels existed, or
+            // under one blanket group, are organised by re-pasting
+            // the labelled list — no delete/re-add needed. A blank
+            // label never erases an existing group.
+            val newGroup = KeyCodec.displayGroup(group)
+            if (newGroup.isNotBlank() &&
+                KeyCodec.normalizeGroup(newGroup) !=
+                KeyCodec.normalizeGroup(duplicate.group)
+            ) {
+                updated = updated.copy(group = newGroup)
+            }
+            if (updated != duplicate) {
+                existing[duplicateIndex] = updated
+                editor.putString(
+                    prefKey(updated.id),
+                    KeyCodec.encode(updated),
+                )
+            }
+            return AddKeyResult.Exists(updated.masked())
         }
         if ((counts[resolved] ?: 0) >= KeyCodec.MAX_KEYS_PER_PROVIDER) {
             return AddKeyResult.Invalid(hint, "pool-full")

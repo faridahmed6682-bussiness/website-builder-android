@@ -127,19 +127,56 @@ sealed class ChatItem {
 }
 
 /**
+ * Which chat items render in the transcript. Tool steps and
+ * thinking rows are work activity: hidden from chat by default
+ * and visible only in the working panel (assistant avatar /
+ * header tap). Messages — user, assistant, system, error —
+ * always render. Pure, so the policy is unit-testable without
+ * Android views.
+ */
+object ChatActivityVisibility {
+    /** Default: no tool/thinking rows in the chat transcript. */
+    const val SHOW_TOOL_ACTIVITY_IN_CHAT_DEFAULT: Boolean = false
+
+    fun isVisibleInChat(
+        item: ChatItem,
+        showToolActivityInChat: Boolean =
+            SHOW_TOOL_ACTIVITY_IN_CHAT_DEFAULT,
+    ): Boolean = when (item) {
+        is ChatItem.Message -> true
+        is ChatItem.ToolStep, is ChatItem.Thinking ->
+            showToolActivityInChat
+    }
+
+    fun visibleItems(
+        items: List<ChatItem>,
+        showToolActivityInChat: Boolean =
+            SHOW_TOOL_ACTIVITY_IN_CHAT_DEFAULT,
+    ): List<ChatItem> = items.filter {
+        isVisibleInChat(it, showToolActivityInChat)
+    }
+}
+
+/**
  * চ্যাট তালিকার অ্যাডাপ্টার: বার্তার বাবল (ব্যবহারকারী ডানে, সহকারী বামে),
- * টুল ধাপের কার্ড, আর প্রশ্নের অপশন বোতাম।
+ * আর প্রশ্নের অপশন বোতাম।
  * অপশনে ট্যাপ করলে [onOption] দিয়ে সেই লেখাটাই উত্তর হিসেবে যায়।
  *
- * Unified is-working presence in chat: assistant bubbles carry the
- * avatar (+ a working chip on the live bubble), [ChatItem.Thinking]
- * rows show avatar + spinner + phase + elapsed + provider thinking
- * summary, and tool cards expand into Arguments / Result / Error
- * sections. Host wiring: [setAssistantState] on working changes,
+ * Tool activity is NOT part of the transcript by default
+ * ([ChatActivityVisibility]): [ChatItem.ToolStep] /
+ * [ChatItem.Thinking] rows are kept in the adapter's full store
+ * (so [toolSteps] / [thinkingSteps] / [snapshot] still feed the
+ * working panel and the pinned-feed snapshot) but never render
+ * in chat unless the host explicitly sets
+ * [showToolActivityInChat]. The only in-chat work presence is
+ * the assistant avatar + working chip on the live bubble;
+ * tapping the avatar/header ([onAvatarClick]) opens the full
+ * is-working panel, which is where the work is visible.
+ * Host wiring: [setAssistantState] on working changes,
  * [showWorking]/[updateWorking]/[hideWorking] (or [upsertThinking]
  * with explicit ids) on turn events, [onAvatarClick] to open the
- * full is-working panel. All new APIs are additive; existing
- * submit/add/upsertToolStep callers keep working unchanged.
+ * panel. Existing submit/add/upsertToolStep callers keep working
+ * unchanged — their activity rows simply stop rendering here.
  */
 class ChatAdapter(
     /** Option text + the session the adapter was bound to when the
@@ -179,8 +216,50 @@ class ChatAdapter(
     var workingLabel: String = ""
         private set
 
-    /** Avatar tap in chat (host opens the is-working panel). */
+    /** Avatar/header tap in chat (host opens the is-working panel). */
     var onAvatarClick: (() -> Unit)? = null
+
+    /**
+     * Render tool/thinking rows in the transcript. Default false:
+     * work activity lives only in the working panel. Setting it
+     * re-renders the whole visible projection.
+     */
+    var showToolActivityInChat: Boolean =
+        ChatActivityVisibility.SHOW_TOOL_ACTIVITY_IN_CHAT_DEFAULT
+        set(value) {
+            if (field == value) return
+            field = value
+            assertMainThread()
+            recomputeLastMessageIndex()
+            notifyDataSetChanged()
+        }
+
+    /** True when [item] renders in chat under the current policy. */
+    private fun isVisibleInChat(item: ChatItem): Boolean =
+        ChatActivityVisibility.isVisibleInChat(
+            item, showToolActivityInChat,
+        )
+
+    /** The rendered projection of the full store, in order. */
+    private fun visibleItemsLocked(): List<ChatItem> =
+        items.filter { isVisibleInChat(it) }
+
+    /** Visible index of the store row at [storeIndex], or -1. */
+    private fun visibleIndexOfStore(storeIndex: Int): Int {
+        if (storeIndex < 0) return -1
+        var visible = -1
+        for (index in 0..storeIndex) {
+            val item = items.getOrNull(index) ?: return -1
+            if (isVisibleInChat(item)) visible++
+        }
+        return if (items.getOrNull(storeIndex)
+                ?.let { isVisibleInChat(it) } == true
+        ) {
+            visible
+        } else {
+            -1
+        }
+    }
 
     /** Bumped by [refreshAvatars] so holders reload the photo. */
     private var avatarGeneration: Int = 0
@@ -206,8 +285,10 @@ class ChatAdapter(
         assistantName = name
         isWorking = working
         workingLabel = label
+        // Visible indices only: hidden activity rows have no
+        // holder to rebind (the working chip lives on bubbles).
         val changed = synchronized(items) {
-            items.mapIndexedNotNull { index, item ->
+            visibleItemsLocked().mapIndexedNotNull { index, item ->
                 index.takeIf {
                     item !is ChatItem.Message ||
                         item.role == ChatItem.Role.ASSISTANT ||
@@ -236,7 +317,7 @@ class ChatAdapter(
     fun refreshAvatars() {
         assertMainThread()
         avatarGeneration++
-        val count = synchronized(items) { items.size }
+        val count = synchronized(items) { visibleItemsLocked().size }
         if (count > 0) notifyItemRangeChanged(0, count)
     }
 
@@ -246,9 +327,20 @@ class ChatAdapter(
         is ChatItem.Thinking -> "k:" + item.id
     }
 
+    /** Session of the VISIBLE row at [position] (adapter index). */
     fun sessionIdAt(position: Int): String =
         synchronized(items) {
-            itemSessionIds.getOrElse(position) { boundSessionId }
+            var visible = -1
+            var found: String? = null
+            for (index in items.indices) {
+                if (!isVisibleInChat(items[index])) continue
+                visible++
+                if (visible == position) {
+                    found = itemSessionIds.getOrNull(index)
+                    break
+                }
+            }
+            found ?: boundSessionId
         }
 
     /** Sequential stable ids: String.hashCode() is 32-bit and collides
@@ -256,14 +348,16 @@ class ChatAdapter(
     private val stableIds = mutableMapOf<String, Long>()
     private var nextStableId = 1L
 
-    /** Index of the newest Message (tool steps after it do not close
-     *  its option question), or -1. Maintained on every mutation so
-     *  bind never reads bindingAdapterPosition (NO_POSITION in
-     *  pre-layout binds briefly disabled the live question). */
+    /** VISIBLE index of the newest Message (hidden tool steps
+     *  after it do not close its option question), or -1.
+     *  Maintained on every mutation so bind never reads
+     *  bindingAdapterPosition (NO_POSITION in pre-layout binds
+     *  briefly disabled the live question). */
     private var lastMessageIndex = -1
 
     private fun recomputeLastMessageIndex() {
-        lastMessageIndex = items.indexOfLast { it is ChatItem.Message }
+        lastMessageIndex = visibleItemsLocked()
+            .indexOfLast { it is ChatItem.Message }
     }
 
     private fun stableIdFor(item: ChatItem): Long =
@@ -274,7 +368,9 @@ class ChatAdapter(
      *  adapter dies with the activity, so a theme recreate rebuilds it. */
     private val drawableCache = mutableMapOf<Pair<Int, Float>, GradientDrawable>()
 
-    val isEmpty: Boolean get() = synchronized(items) { items.isEmpty() }
+    /** True when nothing renders in chat (activity-only = empty). */
+    val isEmpty: Boolean
+        get() = synchronized(items) { visibleItemsLocked().isEmpty() }
 
     init {
         setHasStableIds(true)
@@ -282,11 +378,12 @@ class ChatAdapter(
 
     override fun getItemId(position: Int): Long =
         synchronized(items) {
-            // During submit dispatch, removed positions are old-list
-            // indices: resolve those against the old list when the
-            // new list cannot answer for that position (L4).
+            // During submit dispatch, removed positions are old
+            // VISIBLE-list indices: resolve those against the old
+            // visible list when the new one cannot answer for
+            // that position (L4).
             val old = dispatchOldItems
-            val current = items.getOrNull(position)
+            val current = visibleItemsLocked().getOrNull(position)
             when {
                 current != null &&
                     (old == null || old.getOrNull(position) == current ||
@@ -335,22 +432,28 @@ class ChatAdapter(
 
     fun submit(rawItems: List<ChatItem>, sessionId: String = boundSessionId) {
         assertMainThread()
+        // Full store keeps activity rows for the working panel;
+        // DiffUtil only ever sees the visible projection, so a
+        // submit full of tool steps renders as messages only.
         val newItems = normalizeIds(rawItems)
         val old = synchronized(items) { items.toList() }
-        val oldLastMessage = old.indexOfLast { it is ChatItem.Message }
+        val oldVisible = old.filter { isVisibleInChat(it) }
+        val newVisible = newItems.filter { isVisibleInChat(it) }
+        val oldLastMessage =
+            oldVisible.indexOfLast { it is ChatItem.Message }
         val newLastMessage =
-            newItems.indexOfLast { it is ChatItem.Message }
+            newVisible.indexOfLast { it is ChatItem.Message }
         val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
-            override fun getOldListSize(): Int = old.size
-            override fun getNewListSize(): Int = newItems.size
+            override fun getOldListSize(): Int = oldVisible.size
+            override fun getNewListSize(): Int = newVisible.size
             override fun areItemsTheSame(oldPos: Int, newPos: Int): Boolean =
-                keyOf(old[oldPos]) == keyOf(newItems[newPos])
+                keyOf(oldVisible[oldPos]) == keyOf(newVisible[newPos])
             // "Latest question" is part of the rendered content: a
             // message whose option buttons must retire (or revive)
             // counts as changed, so DiffUtil rebinds it. Without
             // this, submit() left the previous question tappable.
             override fun areContentsTheSame(oldPos: Int, newPos: Int): Boolean =
-                old[oldPos] == newItems[newPos] &&
+                oldVisible[oldPos] == newVisible[newPos] &&
                     (oldPos == oldLastMessage) ==
                     (newPos == newLastMessage)
         }, false)
@@ -359,7 +462,7 @@ class ChatAdapter(
         old.forEach { stableIdFor(it) }
         newItems.forEach { stableIdFor(it) }
         synchronized(items) {
-            dispatchOldItems = old
+            dispatchOldItems = oldVisible
             items.clear()
             items.addAll(newItems)
             itemSessionIds.clear()
@@ -426,7 +529,10 @@ class ChatAdapter(
             itemKeys.add(keyOf(item))
             recomputeLastMessageIndex()
         }
-        notifyItemInserted(items.lastIndex)
+        // Hidden activity rows insert into the store only; the
+        // transcript (and its scroll position) does not move.
+        val visibleIndex = visibleIndexOfStore(items.lastIndex)
+        if (visibleIndex >= 0) notifyItemInserted(visibleIndex)
         if (item is ChatItem.Message && previousLastMessage >= 0) {
             notifyItemChanged(previousLastMessage)
         }
@@ -436,15 +542,15 @@ class ChatAdapter(
     /** Rebind visible rows (e.g. rotation changed the bubble width). */
     fun refreshWidths() {
         assertMainThread()
-        val count = synchronized(items) { items.size }
+        val count = synchronized(items) { visibleItemsLocked().size }
         if (count > 0) notifyItemRangeChanged(0, count)
     }
 
-    /** Tool steps currently shown, so a same-chat reload keeps them. */
+    /** Tool steps in the store (panel/feed), shown or not. */
     fun toolSteps(): List<ChatItem.ToolStep> =
         synchronized(items) { items.filterIsInstance<ChatItem.ToolStep>() }
 
-    /** Thinking rows currently shown (working panel / feed input). */
+    /** Thinking rows in the store (working panel input). */
     fun thinkingSteps(): List<ChatItem.Thinking> =
         synchronized(items) { items.filterIsInstance<ChatItem.Thinking>() }
 
@@ -484,7 +590,8 @@ class ChatAdapter(
                 expandedIds.add("t:" + merged.id)
             }
             synchronized(items) { items[index] = merged }
-            notifyItemChanged(index)
+            visibleIndexOfStore(index).takeIf { it >= 0 }
+                ?.let { notifyItemChanged(it) }
         } else {
             if (step.status == ChatItem.ToolStatus.FAILED &&
                 step.hasExpandable
@@ -558,7 +665,8 @@ class ChatAdapter(
                 expandedIds.add("k:" + merged.id)
             }
             synchronized(items) { items[index] = merged }
-            notifyItemChanged(index)
+            visibleIndexOfStore(index).takeIf { it >= 0 }
+                ?.let { notifyItemChanged(it) }
         } else {
             add(thinking, sessionId)
         }
@@ -640,6 +748,7 @@ class ChatAdapter(
             val found = items.indexOfFirst {
                 it is ChatItem.Thinking && it.id == id
             }
+            val visible = visibleIndexOfStore(found)
             if (found >= 0) {
                 items.removeAt(found)
                 itemSessionIds.removeAt(found)
@@ -647,7 +756,7 @@ class ChatAdapter(
                 expandedIds.remove("k:$id")
                 recomputeLastMessageIndex()
             }
-            found
+            visible
         }
         if (index >= 0) notifyItemRemoved(index)
     }
@@ -706,8 +815,10 @@ class ChatAdapter(
 
     /**
      * End the working row. [keepRow] leaves a finished
-     * "Thought for …" row (with summary) in the transcript;
-     * otherwise the row is removed as the answer bubble lands.
+     * "Thought for …" row (with summary) in the store for the
+     * working panel (it still does not render in chat by
+     * default); otherwise the row is removed as the answer
+     * bubble lands.
      */
     fun hideWorking(
         sessionId: String = boundSessionId,
@@ -732,12 +843,20 @@ class ChatAdapter(
     private fun workingRowId(sessionId: String): String =
         WORKING_ROW_PREFIX + sessionId.ifBlank { "current" }
 
-    /** Copy safe to take off the main thread (working panel). */
+    /**
+     * Full store copy, activity rows included, safe to take off
+     * the main thread. This is the working panel's source
+     * (liveToolSteps) — hidden from chat does not mean gone.
+     */
     fun snapshot(): List<ChatItem> = synchronized(items) { items.toList() }
+
+    /** Only what renders in chat right now (messages by default). */
+    fun visibleSnapshot(): List<ChatItem> =
+        synchronized(items) { visibleItemsLocked() }
 
     override fun getItemViewType(position: Int): Int =
         synchronized(items) {
-            when (items.getOrNull(position)) {
+            when (visibleItemsLocked().getOrNull(position)) {
                 is ChatItem.ToolStep -> VIEW_TOOL_STEP
                 is ChatItem.Thinking -> VIEW_THINKING
                 else -> VIEW_MESSAGE
@@ -772,7 +891,8 @@ class ChatAdapter(
 
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
         val (item, isLatest) = synchronized(items) {
-            items.getOrNull(position) to (position == lastMessageIndex)
+            visibleItemsLocked().getOrNull(position) to
+                (position == lastMessageIndex)
         }
         val itemSession = sessionIdAt(position)
         when (item) {
@@ -784,7 +904,8 @@ class ChatAdapter(
         }
     }
 
-    override fun getItemCount(): Int = synchronized(items) { items.size }
+    override fun getItemCount(): Int =
+        synchronized(items) { visibleItemsLocked().size }
 
     private inner class MessageHolder(view: View) : RecyclerView.ViewHolder(view) {
         private val root = view as LinearLayout
@@ -862,6 +983,25 @@ class ChatAdapter(
             val showAvatar = item.role == ChatItem.Role.ASSISTANT ||
                 item.role == ChatItem.Role.ERROR
             avatarView.visibility = if (showAvatar) View.VISIBLE else View.GONE
+            // Whole assistant header (avatar + name + working
+            // chip) is the tap target that opens the working
+            // panel — the only place tool activity is visible.
+            // Cleared on user/system rows so a recycled holder
+            // never opens the panel from the wrong bubble.
+            headerRow.isClickable = showAvatar
+            headerRow.isFocusable = showAvatar
+            headerRow.contentDescription = if (showAvatar) {
+                "Assistant — tap to see what it is doing"
+            } else {
+                null
+            }
+            headerRow.setOnClickListener(
+                if (showAvatar) {
+                    View.OnClickListener { onAvatarClick?.invoke() }
+                } else {
+                    null
+                },
+            )
             val effectiveName = assistantName.ifBlank {
                 AvatarStore.assistantDisplayName(ctx)
             }

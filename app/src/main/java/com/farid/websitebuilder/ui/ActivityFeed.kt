@@ -45,6 +45,15 @@ import com.farid.websitebuilder.agents.SliceStatus
  * The view ticks its own elapsed labels while attached and anything is
  * running, so a host that forgets [ActivityFeedView.tick] still shows
  * advancing times.
+ *
+ * Hidden from chat by default: [ActivityFeedView.showInlineActivity]
+ * defaults to false, so the pinned feed above the transcript takes
+ * no space and shows nothing — work activity is visible only in
+ * the working panel (assistant avatar / header tap). Steps are
+ * still stored on submit, so flipping the flag on renders the
+ * current checklist immediately. Hosts should simply stop
+ * pinning this view over the chat; the default exists so an
+ * un-updated host cannot leak activity into the transcript.
  */
 
 enum class ActivityStepStatus(val labelBn: String) {
@@ -294,9 +303,10 @@ internal fun activitySectionsText(
 
 /**
  * Header ("Work progress" + "x/y done" + progress bar) over the checklist.
- * Safe to embed inside a scrolling chat column: the inner list is
- * capped at 360dp and scrolls on its own past that (nested
- * scrolling), so a 50-agent feed never binds every row at once.
+ * Inner list is capped at 360dp and scrolls on its own past that
+ * (nested scrolling), so a 50-agent feed never binds every row at
+ * once. GONE (with its ScrollView wrapper) unless
+ * [showInlineActivity] is turned on.
  */
 class ActivityFeedView @JvmOverloads constructor(
     context: Context,
@@ -331,6 +341,38 @@ class ActivityFeedView @JvmOverloads constructor(
 
     /** Avatar tap (host opens the full is-working panel). */
     var onAvatarClick: (() -> Unit)? = null
+
+    /**
+     * Show the checklist inline (pinned over the chat). Default
+     * false: tool/subagent activity is working-panel-only, seen
+     * by tapping the assistant avatar/header. While false the
+     * view and a direct ScrollView parent (the chat pin wrapper)
+     * are GONE, so the transcript keeps the full height even if
+     * the host still flips the wrapper VISIBLE on every render.
+     */
+    var showInlineActivity: Boolean = false
+        set(value) {
+            field = value
+            applyInlineVisibility()
+            if (value) {
+                renderTabs()
+                adapter.submit(visibleSteps())
+                renderHeader(allSteps)
+                renderWorkingLine()
+                scheduleSelfTick()
+            }
+        }
+
+    /** Steps currently stored, inline-visible or not (panel/tests). */
+    fun storedSteps(): List<ActivityStep> = allSteps
+
+    private fun applyInlineVisibility() {
+        visibility = if (showInlineActivity) VISIBLE else GONE
+        // Collapse the pin wrapper too: a fixed-height ScrollView
+        // parent would otherwise leave a blank band over the chat.
+        (parent as? android.widget.ScrollView)?.visibility =
+            if (showInlineActivity) VISIBLE else GONE
+    }
 
     init {
         orientation = VERTICAL
@@ -458,6 +500,7 @@ class ActivityFeedView @JvmOverloads constructor(
         avatarView.avatarName = assistantName
         renderHeader(emptyList())
         renderWorkingLine()
+        applyInlineVisibility()
     }
 
     /**
@@ -510,6 +553,13 @@ class ActivityFeedView @JvmOverloads constructor(
 
     fun submitSteps(steps: List<ActivityStep>) {
         allSteps = steps
+        if (!showInlineActivity) {
+            // Store only. Post the collapse: hosts flip the pin
+            // wrapper VISIBLE synchronously around this call, so
+            // applying now would be overwritten in the same frame.
+            post { applyInlineVisibility() }
+            return
+        }
         // A tab whose lane vanished falls back to All instead of
         // showing an empty list under a stale selection.
         if (selectedKind != null && steps.none { it.kind == selectedKind }) {
@@ -631,6 +681,7 @@ class ActivityFeedView @JvmOverloads constructor(
     }
 
     private fun scheduleSelfTick() {
+        if (!showInlineActivity) return
         if (selfTickPosted || !isAttachedToWindow) return
         if (allSteps.none { it.status == ActivityStepStatus.RUNNING }) return
         selfTickPosted = true
@@ -639,6 +690,7 @@ class ActivityFeedView @JvmOverloads constructor(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        applyInlineVisibility()
         scheduleSelfTick()
     }
 

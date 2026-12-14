@@ -16,6 +16,9 @@ import androidx.annotation.Keep
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.farid.websitebuilder.R
+import com.farid.websitebuilder.chat.BuildEventType
+import com.farid.websitebuilder.chat.BuildPhase
+import com.farid.websitebuilder.chat.SessionStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -33,7 +36,13 @@ import java.util.concurrent.TimeUnit
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** One agent turn handed to [AgentWorkService]. IDs only — never payloads. */
+/**
+ * One agent turn handed to [AgentWorkService]. IDs only in every
+ * persisted form (checkpoint/queue/intent) — [resumePrompt] is
+ * the one in-memory exception: set by the service at run time
+ * from the build checkpoint, handed to the runner, and never
+ * written to the checkpoint, queue or an intent.
+ */
 data class AgentJob(
     val jobId: String,
     val chatId: String? = null,
@@ -44,7 +53,14 @@ data class AgentJob(
      * entry. Carried in the checkpoint/queue so a resume can verify it
      * is loading THIS job's text, not a newer same-chat send's.
      */
-    val sendId: String? = null
+    val sendId: String? = null,
+    /**
+     * BuildCheckpoint.resumePrompt() for a resumed job (audit
+     * B2), computed by [AgentWorkService] when the job starts
+     * and passed through to the turn's system prompt. Null on a
+     * fresh job. In-memory only — see class doc.
+     */
+    val resumePrompt: String? = null
 )
 
 sealed interface AgentTurnOutcome {
@@ -1100,6 +1116,81 @@ object PendingTurnStore {
  * stream cannot resume itself — [AgentCheckpoint] + the resume notification
  * (see BootReceiver) is the recovery path. Idle = stopped.
  */
+/**
+ * Classifies the runner's progress strings (tool summaries like
+ * `write_file index.html`, `read_skill`, `delegate_slices`, plus
+ * free-text status lines) into build-checkpoint notes: skill load,
+ * omo (delegate_slices coordination), preview, file written,
+ * verifying. Pure string logic — unit-testable without Android.
+ */
+object BuildProgressClassifier {
+
+    data class Note(val type: String, val detail: String = "")
+
+    fun classify(status: String): List<Note> {
+        val text = status.trim().replace(Regex("\\s+"), " ")
+        if (text.isEmpty()) return emptyList()
+        val tool = text.substringBefore(' ')
+        val rest = text.removePrefix(tool).trim()
+        return when (tool) {
+            "read_skill", "list_skills" -> listOf(
+                Note(
+                    BuildEventType.SKILL_LOAD,
+                    rest.ifBlank { tool },
+                ),
+            )
+            "delegate_slices" -> listOf(
+                Note(BuildEventType.OMO, rest),
+            )
+            "write_file", "edit_file" -> {
+                val path = rest.substringBefore(' ')
+                if (path.isBlank()) {
+                    emptyList()
+                } else if (path.substringAfterLast('/') == "index.html") {
+                    listOf(
+                        Note(BuildEventType.FILE_WRITTEN, path),
+                        Note(BuildEventType.PREVIEW, path),
+                    )
+                } else {
+                    listOf(Note(BuildEventType.FILE_WRITTEN, path))
+                }
+            }
+            else -> {
+                val lower = text.lowercase()
+                when {
+                    "preview" in lower -> listOf(
+                        Note(
+                            BuildEventType.PREVIEW,
+                            if ("index.html" in lower) "index.html" else "",
+                        ),
+                    )
+                    "verif" in lower || "build check" in lower -> listOf(
+                        Note(BuildEventType.VERIFYING, text.take(200)),
+                    )
+                    else -> emptyList()
+                }
+            }
+        }
+    }
+
+    /**
+     * True when a failure message reads as the provider stream
+     * ending early (EOF / dropped connection mid-stream) rather
+     * than a model/tool error — those turns resume from the build
+     * checkpoint instead of surfacing as a fresh duplicate Error.
+     */
+    fun isStreamEndFailure(message: String): Boolean {
+        val lower = message.lowercase()
+        return listOf(
+            "eof", "stream ended", "stream closed", "end of stream",
+            "unexpected end", "connection closed", "connection reset",
+            "broken pipe", "socket closed", "stream interrupted",
+            "incomplete stream", "incomplete response",
+            "stream timeout", "read timed out",
+        ).any { it in lower }
+    }
+}
+
 class AgentWorkService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -1148,6 +1239,31 @@ class AgentWorkService : Service() {
      */
     private val stateLock = Any()
     private var lastNotifyAtMs = 0L
+
+    /**
+     * Per-chat build checkpoint store (plan/files/tools/phase +
+     * event log). SessionStore depends only on core models, so bg
+     * can own this directly; the turn itself still runs through
+     * the [AgentEngineBridge] port.
+     */
+    private val buildStore: SessionStore by lazy { SessionStore(this) }
+
+    /** Last progress note recorded, so started+finished repeats skip IO. */
+    @Volatile private var lastBuildNoteKey: String = ""
+
+    /** Log one build event (Logcat + the persisted per-chat log). */
+    private fun logBuildEvent(
+        chatId: String?,
+        jobId: String,
+        type: String,
+        detail: String = "",
+    ) {
+        val safeDetail = detail.replace(Regex("\\s+"), " ").take(200)
+        Log.i(
+            TAG_BUILD,
+            "$type chat=${chatId ?: "-"} turn=$jobId $safeDetail".trim(),
+        )
+    }
     private val wakeHandler = Handler(Looper.getMainLooper())
     /**
      * Periodic wake-lock renewal. Progress callbacks renew the timed lock,
@@ -1773,6 +1889,34 @@ class AgentWorkService : Service() {
         if (!checkpointSaved) {
             AgentCheckpoint.save(this, job, AgentCheckpoint.STATE_RUNNING)
         }
+        // Build-checkpoint resume: this job re-running after an app
+        // kill / stream EOF finds its per-chat checkpoint (plan,
+        // files written, tool calls, phase), logs the resume, and
+        // — audit B2 — hands resumePrompt() to the runner so it
+        // reaches the resumed turn's system prompt. Logging alone
+        // left the model restarting blind from history.
+        lastBuildNoteKey = ""
+        var resumePrompt: String? = null
+        job.chatId?.takeIf { it.isNotBlank() }?.let { chatId ->
+            runCatching {
+                buildStore.beginBuildResume(chatId, job.jobId)?.let { cp ->
+                    resumePrompt = cp.resumePrompt()
+                    logBuildEvent(
+                        chatId, job.jobId,
+                        BuildEventType.CHECKPOINT_RESUME,
+                        "phase=${cp.phase.wire} files=${cp.filesWritten.size} " +
+                            "tools=${cp.toolCalls.size} " +
+                            "skills=${cp.skillsLoaded.size} " +
+                            "resume=#${cp.resumeCount}",
+                    )
+                }
+            }
+        }
+        val runJob = if (resumePrompt.isNullOrBlank()) {
+            job
+        } else {
+            job.copy(resumePrompt = resumePrompt)
+        }
         publishStateLocked(true, job.jobId, job.chatId, job.label)
         acquireWakeLock()
         startWakeLockRenewal()
@@ -1790,7 +1934,7 @@ class AgentWorkService : Service() {
                 )
             } else {
                 try {
-                    runner.runTurn(job) { status -> onProgress(job, gen, status) }
+                    runner.runTurn(runJob) { status -> onProgress(job, gen, status) }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -1829,14 +1973,35 @@ class AgentWorkService : Service() {
             // binder call per streamed chunk) — the renewal timer
             // already guarantees the lock never lapses mid-turn.
             val now = System.currentTimeMillis()
-            if (now - lastNotifyAtMs < NOTIFY_THROTTLE_MS) return
-            lastNotifyAtMs = now
-            Notifications.notifyForegroundSafe(
-                this, Notifications.ID_AGENT_WORK,
-                Notifications.agentWorkNotification(
-                    this, status, job.chatId, stopPendingIntent()
+            if (now - lastNotifyAtMs >= NOTIFY_THROTTLE_MS) {
+                lastNotifyAtMs = now
+                Notifications.notifyForegroundSafe(
+                    this, Notifications.ID_AGENT_WORK,
+                    Notifications.agentWorkNotification(
+                        this, status, job.chatId, stopPendingIntent()
+                    )
                 )
-            )
+            }
+        }
+        // Build-checkpoint progress (outside stateLock: file IO).
+        // Skill load / omo / preview / file-written notes persist
+        // mid-turn, so an app kill from here resumes with the
+        // phase, files and skills known so far. Started+finished
+        // repeats of one summary record once.
+        if (gen != generation) return
+        val chatId = job.chatId?.takeIf { it.isNotBlank() } ?: return
+        val notes = BuildProgressClassifier.classify(status)
+        if (notes.isEmpty()) return
+        val key = job.jobId + "|" + status.trim()
+        if (key == lastBuildNoteKey) return
+        lastBuildNoteKey = key
+        for (note in notes) {
+            runCatching {
+                buildStore.noteBuildProgress(
+                    chatId, job.jobId, note.type, note.detail,
+                )
+            }
+            logBuildEvent(chatId, job.jobId, note.type, note.detail)
         }
     }
 
@@ -1865,6 +2030,77 @@ class AgentWorkService : Service() {
         stopTurnWatchdog()
         releaseWakeLock()
         publishStateLocked(false, job.jobId, job.chatId, "")
+        // Build checkpoint outcome, persisted before the outcome
+        // alert (same kill-window rule as P5-BG-12): Done closes
+        // the phase (+ preview event), NeedsInput parks it, Failed
+        // leaves it resumable — stream-EOF failures explicitly so,
+        // instead of a fresh duplicate Error on resume.
+        job.chatId?.takeIf { it.isNotBlank() }?.let { chatId ->
+            runCatching {
+                when (outcome) {
+                    is AgentTurnOutcome.Done -> {
+                        buildStore.completeBuild(chatId, job.jobId)
+                        buildStore.buildCheckpoint(chatId)
+                            ?.previewFile?.let { preview ->
+                                logBuildEvent(
+                                    chatId, job.jobId,
+                                    BuildEventType.PREVIEW, preview,
+                                )
+                            }
+                        logBuildEvent(
+                            chatId, job.jobId, BuildEventType.TURN_DONE,
+                        )
+                    }
+                    is AgentTurnOutcome.NeedsInput -> {
+                        buildStore.buildCheckpoint(chatId)?.let { cp ->
+                            if (cp.turnId.isBlank() ||
+                                cp.turnId == job.jobId
+                            ) {
+                                buildStore.saveBuildCheckpoint(
+                                    cp.copy(
+                                        phase = BuildPhase.QUESTION_PENDING,
+                                    ),
+                                )
+                            }
+                        }
+                        logBuildEvent(
+                            chatId, job.jobId,
+                            BuildEventType.CHECKPOINT_SAVED,
+                            BuildPhase.QUESTION_PENDING.wire,
+                        )
+                    }
+                    is AgentTurnOutcome.Failed -> {
+                        val streamEof =
+                            BuildProgressClassifier.isStreamEndFailure(
+                                outcome.message,
+                            )
+                        buildStore.markBuildInterrupted(
+                            chatId, job.jobId,
+                            streamEof = streamEof,
+                            errorMessage = outcome.message,
+                        )
+                        logBuildEvent(
+                            chatId, job.jobId,
+                            if (streamEof) {
+                                BuildEventType.STREAM_EOF
+                            } else {
+                                BuildEventType.ERROR
+                            },
+                            outcome.message,
+                        )
+                        logBuildEvent(
+                            chatId, job.jobId,
+                            BuildEventType.CHECKPOINT_SAVED,
+                            if (streamEof) {
+                                BuildPhase.STREAM_EOF.wire
+                            } else {
+                                BuildPhase.INTERRUPTED.wire
+                            },
+                        )
+                    }
+                }
+            }
+        }
         val hasQueued = synchronized(pendingJobs) { pendingJobs.isNotEmpty() }
         // P5-BG-12: persist the outcome + tail checkpoint state BEFORE
         // posting the outcome notification. Posting first left a kill
@@ -2092,6 +2328,8 @@ class AgentWorkService : Service() {
             }
             stoppedJobs.mapNotNull { it.chatId }.distinct().forEach {
                 PendingTurnStore.clearAsync(this, it)
+                // User stopped on purpose: no build resume either.
+                runCatching { buildStore.clearBuildCheckpoint(it) }
             }
             currentJob = null
             resetStateIfCurrent(emptyList(), emptyList())
@@ -2204,6 +2442,8 @@ class AgentWorkService : Service() {
         cancelPrompt(stoppedJob?.jobId)
         removed.forEach { cancelPrompt(it.job.jobId) }
         PendingTurnStore.clearAsync(this, chatId)
+        // User stopped this chat on purpose: no build resume.
+        runCatching { buildStore.clearBuildCheckpoint(chatId) }
         stopWakeLockRenewal()
         stopTurnWatchdog()
         releaseWakeLock()
@@ -2258,6 +2498,19 @@ class AgentWorkService : Service() {
         // queue in one commit when there is a current job.
         val entries = queuedJobs + deferredJobs.toList()
         if (job != null) {
+            // Build checkpoint: timed-out build stays resumable.
+            job.chatId?.takeIf { it.isNotBlank() }?.let { chatId ->
+                runCatching {
+                    buildStore.markBuildInterrupted(
+                        chatId, job.jobId,
+                        errorMessage = "Turn timed out; resume to continue.",
+                    )
+                }
+                logBuildEvent(
+                    chatId, job.jobId, BuildEventType.CHECKPOINT_SAVED,
+                    BuildPhase.INTERRUPTED.wire,
+                )
+            }
             AgentCheckpoint.saveWithQueue(
                 this, job, AgentCheckpoint.STATE_INTERRUPTED, entries
             )
@@ -2291,6 +2544,24 @@ class AgentWorkService : Service() {
     override fun onDestroy() {
         synchronized(stateLock) {
             generation++ // a finish() tail still in flight must not stop/restart anything
+            // Destroyed mid-turn (app kill path): leave the build
+            // checkpoint interrupted/resumable, not mid-phase.
+            val dyingJob = currentJob
+            if (dyingJob != null && turnJob?.isActive == true) {
+                dyingJob.chatId?.takeIf { it.isNotBlank() }?.let { chatId ->
+                    runCatching {
+                        buildStore.markBuildInterrupted(
+                            chatId, dyingJob.jobId,
+                            errorMessage = "App stopped during the build.",
+                        )
+                    }
+                    logBuildEvent(
+                        chatId, dyingJob.jobId,
+                        BuildEventType.CHECKPOINT_SAVED,
+                        BuildPhase.INTERRUPTED.wire,
+                    )
+                }
+            }
             turnJob?.cancel()
             stopWakeLockRenewal()
             stopTurnWatchdog()
@@ -2494,6 +2765,7 @@ class AgentWorkService : Service() {
             "com.farid.websitebuilder.bg.CHECKPOINT_DISMISSED"
         const val EXTRA_JOB_ID = "job_id"
         const val EXTRA_CHAT_ID = "chat_id"
+        private const val TAG_BUILD = "BuildCheckpoint"
         private const val EXTRA_LABEL = "label"
         private const val NOTIFY_THROTTLE_MS = 1_000L
         /** BG-18: queue cap; excess jobs defer with a resume prompt. */

@@ -1,0 +1,231 @@
+package com.farid.websitebuilder.ui
+
+/**
+ * Bounded in-memory log of preview console/error lines, captured
+ * from the WebView (WebChromeClient.onConsoleMessage) plus the
+ * loader's structured __WB_PREVIEW__ reports. This is the agent-
+ * readable record of what the previewed site actually did —
+ * console output, runtime errors, unsupported imports — instead
+ * of a silent blank page. Pure Kotlin (JVM-testable); the fragment
+ * also mirrors each line to android.util.Log.
+ *
+ * Page-reported lines are untrusted text: they are truncated and
+ * only ever displayed/logged, never executed or treated as
+ * instructions.
+ */
+internal object PreviewConsoleLog {
+
+    const val MAX_ENTRIES = 200
+    const val MAX_MESSAGE_CHARS = 2_000
+    const val STRUCTURED_PREFIX = "__WB_PREVIEW__ "
+
+    data class Entry(
+        val level: String,
+        val message: String,
+        val source: String?,
+        val line: Int,
+        val atMs: Long,
+        /** Canonical project root this line belongs to, if known. */
+        val projectKey: String? = null,
+    ) {
+        fun format(): String {
+            val where = if (source.isNullOrBlank()) {
+                ""
+            } else {
+                " ($source${if (line > 0) ":$line" else ""})"
+            }
+            return "[preview:$level] $message$where"
+        }
+    }
+
+    private val entries = ArrayDeque<Entry>()
+
+    /**
+     * Record one console line. Structured loader reports
+     * (`__WB_PREVIEW__ {"level":...,"message":...}`) are unwrapped
+     * so the log shows the real level/message; anything else is
+     * kept verbatim under its console [level].
+     */
+    @Synchronized
+    fun add(
+        level: String,
+        message: String?,
+        source: String? = null,
+        line: Int = 0,
+        atMs: Long = System.currentTimeMillis(),
+        projectKey: String? = null,
+    ): Entry {
+        val raw = message.orEmpty()
+        val structured = parseStructured(raw)
+        val entry = Entry(
+            level = normalizeLevel(structured?.first ?: level),
+            message = (structured?.second ?: raw)
+                .take(MAX_MESSAGE_CHARS),
+            source = source?.take(300),
+            line = line,
+            atMs = atMs,
+            projectKey = projectKey,
+        )
+        entries.addLast(entry)
+        while (entries.size > MAX_ENTRIES) entries.removeFirst()
+        return entry
+    }
+
+    @Synchronized
+    fun recent(limit: Int = MAX_ENTRIES): List<Entry> =
+        entries.takeLast(limit.coerceIn(0, MAX_ENTRIES))
+
+    /** Formatted recent lines, oldest first — for agent context. */
+    @Synchronized
+    fun recentText(limit: Int = 50): String =
+        recent(limit).joinToString("\n") { it.format() }
+
+    @Synchronized
+    fun clear() = entries.clear()
+
+    /**
+     * A fresh preview load for [projectKey]: drop that project's
+     * earlier lines so verify_build only sees errors from the
+     * current build of the site, never a fixed bug from before
+     * the reload (or another chat's page).
+     */
+    @Synchronized
+    fun beginLoad(projectKey: String?) {
+        if (projectKey == null) return
+        entries.removeAll { it.projectKey == projectKey }
+    }
+
+    /**
+     * Error/warn lines for one project in BuildVerify's
+     * `"error: ..."` / `"warn: ..."` shape, de-duplicated (the
+     * in-page hook and onConsoleMessage can both report one
+     * console.error). Info/log/debug never fail a build check.
+     */
+    @Synchronized
+    fun verifyEntries(projectKey: String?, limit: Int = 50): List<String> =
+        entries.asSequence()
+            .filter { it.projectKey == projectKey }
+            .filter { it.level == "error" || it.level == "warn" }
+            .map { entry ->
+                val where = if (entry.source.isNullOrBlank()) {
+                    ""
+                } else {
+                    " (${entry.source}" +
+                        (if (entry.line > 0) ":${entry.line}" else "") +
+                        ")"
+                }
+                "${entry.level}: ${entry.message}$where"
+            }
+            .distinct()
+            .take(limit.coerceIn(0, MAX_ENTRIES))
+            .toList()
+
+    /**
+     * Merge lines read back from the in-page capture hook
+     * (`window.__wbConsole`, `"error: msg"` shape). Lines the
+     * WebView already delivered via onConsoleMessage are not
+     * duplicated; window errors / unhandled rejections that
+     * fired before the page-finished hook existed are new.
+     * Returns how many were added.
+     */
+    @Synchronized
+    fun addHookEntries(
+        hookEntries: List<String>,
+        projectKey: String?,
+    ): Int {
+        var added = 0
+        for (raw in hookEntries.take(50)) {
+            val text = raw.trim()
+            val level = when {
+                text.startsWith("error:", ignoreCase = true) -> "error"
+                text.startsWith("warn:", ignoreCase = true) -> "warn"
+                else -> continue
+            }
+            val message = text.substringAfter(':').trim()
+                .take(MAX_MESSAGE_CHARS)
+            if (message.isBlank()) continue
+            val duplicate = entries.any {
+                it.projectKey == projectKey && it.level == level &&
+                    it.message == message
+            }
+            if (duplicate) continue
+            // add() re-acquires the same monitor (reentrant).
+            add(level, message, projectKey = projectKey)
+            added++
+        }
+        return added
+    }
+
+    @Synchronized
+    fun size(): Int = entries.size
+
+    private fun normalizeLevel(level: String): String =
+        when (level.lowercase()) {
+            "error", "warn", "warning", "info", "log", "debug" ->
+                if (level.equals("warning", ignoreCase = true)) {
+                    "warn"
+                } else {
+                    level.lowercase()
+                }
+            else -> "log"
+        }
+
+    /**
+     * Parse `__WB_PREVIEW__ {"level":"error","message":"..."}`.
+     * Hand-rolled (org.json is a stub under unit tests); returns
+     * null for anything that is not exactly that shape.
+     */
+    fun parseStructured(raw: String): Pair<String, String>? {
+        if (!raw.startsWith(STRUCTURED_PREFIX)) return null
+        val json = raw.removePrefix(STRUCTURED_PREFIX).trim()
+        val level = jsonStringField(json, "level") ?: return null
+        val message = jsonStringField(json, "message") ?: return null
+        return level to message
+    }
+
+    private fun jsonStringField(json: String, field: String): String? {
+        val key = "\"$field\""
+        var i = json.indexOf(key)
+        if (i < 0) return null
+        i += key.length
+        while (i < json.length && json[i].isWhitespace()) i++
+        if (i >= json.length || json[i] != ':') return null
+        i++
+        while (i < json.length && json[i].isWhitespace()) i++
+        if (i >= json.length || json[i] != '"') return null
+        i++
+        val sb = StringBuilder()
+        while (i < json.length) {
+            val c = json[i]
+            when {
+                c == '"' -> return sb.toString()
+                c == '\\' && i + 1 < json.length -> {
+                    when (val esc = json[i + 1]) {
+                        '"' -> sb.append('"')
+                        '\\' -> sb.append('\\')
+                        '/' -> sb.append('/')
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        'b' -> sb.append('\b')
+                        'f' -> sb.append('\u000C')
+                        'u' -> {
+                            if (i + 5 >= json.length) return null
+                            val hex = json.substring(i + 2, i + 6)
+                            val code = hex.toIntOrNull(16) ?: return null
+                            sb.append(code.toChar())
+                            i += 4
+                        }
+                        else -> sb.append(esc)
+                    }
+                    i += 2
+                }
+                else -> {
+                    sb.append(c)
+                    i++
+                }
+            }
+        }
+        return null
+    }
+}

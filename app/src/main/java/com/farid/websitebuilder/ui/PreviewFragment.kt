@@ -5,11 +5,14 @@ import android.content.Intent
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
+import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -23,6 +26,8 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import com.farid.websitebuilder.R
+import com.farid.websitebuilder.chat.BuildVerify
+import com.farid.websitebuilder.core.Json
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
@@ -100,6 +105,15 @@ class PreviewFragment : Fragment() {
     // shared projects/current fallback keeps its session toggle
     // without persisting it for the next site (pass-4 L4).
     private var internetRootPath: String? = null
+    // React phone-preview entry (e.g. src/main.tsx) for the current
+    // project, or null for a plain static site. @Volatile:
+    // shouldInterceptRequest reads it on a background thread.
+    @Volatile
+    private var reactEntry: String? = null
+    // Application context for asset reads from the intercept
+    // thread (fragment context is main-thread state).
+    @Volatile
+    private var appContext: Context? = null
 
     private fun effectiveProjectArg(): String? =
         if (hasProjectDirOverride) projectDirOverride
@@ -126,6 +140,7 @@ class PreviewFragment : Fragment() {
                 projectDirOverride = savedInstanceState.getString(STATE_PROJECT_DIR)
             }
         }
+        appContext = view.context.applicationContext
         projectDir = resolveProjectDir(effectiveProjectArg())
         indexFile = projectDir?.let { findIndex(it) }
         loadInternetPreference()
@@ -408,6 +423,34 @@ class PreviewFragment : Fragment() {
         // browser: untrusted preview pages must not receive/send
         // third-party cookies for sites the user is logged into there.
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, false)
+        // Console/error capture into the preview/agent log: what
+        // the generated site actually did (including the React
+        // loader's structured reports) must be visible to the
+        // agent and in logcat, not lost in a blank page. No JS
+        // bridge is added — console is one-way, page -> host.
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(
+                consoleMessage: ConsoleMessage?,
+            ): Boolean {
+                val msg = consoleMessage ?: return true
+                val level = when (msg.messageLevel()) {
+                    ConsoleMessage.MessageLevel.ERROR -> "error"
+                    ConsoleMessage.MessageLevel.WARNING -> "warn"
+                    ConsoleMessage.MessageLevel.DEBUG -> "debug"
+                    ConsoleMessage.MessageLevel.TIP -> "info"
+                    else -> "log"
+                }
+                val entry = PreviewConsoleLog.add(
+                    level = level,
+                    message = msg.message(),
+                    source = msg.sourceId(),
+                    line = msg.lineNumber(),
+                    projectKey = projectKey(),
+                )
+                Log.i(PREVIEW_LOG_TAG, entry.format())
+                return true
+            }
+        }
         web.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
@@ -532,18 +575,41 @@ class PreviewFragment : Fragment() {
                 request: WebResourceRequest?
             ): WebResourceResponse? {
                 val url = request?.url ?: return blockedResponse()
+                // Snapshot once (audit S5): a chat switch or
+                // internet toggle on the main thread mid-load must
+                // not serve the previous project's files (or the
+                // wrong CSP) to this page. The request host must
+                // match the snapshotted project's host.
+                val rootSnapshot = projectDir
+                val hostSnapshot = rootSnapshot?.let {
+                    PreviewFilePolicy.hostForProject(it.canonicalPath)
+                }
+                val internetSnapshot = internetAllowed
                 return when (url.scheme?.lowercase()) {
                     "https" -> when {
-                        url.host == previewHost() -> serveProjectFile(url)
+                        // Reserved host prefix first: the React
+                        // preview runtime (host page, loader,
+                        // bundled assets, files.json) is served by
+                        // the app, never shadowable by project
+                        // files under the same path.
+                        url.host == hostSnapshot &&
+                            url.encodedPath?.startsWith(
+                                "/" + PreviewReactPolicy.RESERVED_PREFIX,
+                            ) == true -> serveReserved(
+                            url, rootSnapshot, internetSnapshot,
+                        )
+                        url.host == hostSnapshot -> serveProjectFile(
+                            url, rootSnapshot, internetSnapshot,
+                        )
                         PreviewFilePolicy.isPreviewHost(url.host) ->
                             blockedResponse()
-                        internetAllowed -> null
+                        internetSnapshot -> null
                         else -> blockedResponse()
                     }
                     "data", "blob", "about" -> null
                     "file" -> {
                         val target = fileUrlTarget(url)
-                        val root = projectDir
+                        val root = rootSnapshot
                         if (target != null && root != null &&
                             isInside(root, target) &&
                             !isProtectedProjectFile(root, target)
@@ -562,17 +628,123 @@ class PreviewFragment : Fragment() {
                 request: WebResourceRequest?,
                 error: WebResourceError?
             ) {
+                val url = request?.url?.toString().orEmpty()
                 // Ignore the deliberate about:blank on switch/empty.
-                if (request?.isForMainFrame == true &&
-                    request.url?.toString() != "about:blank"
-                ) {
+                if (url == "about:blank") return
+                val description = error?.description?.toString()
+                    ?: "load error"
+                if (request?.isForMainFrame == true) {
+                    // Visible, named failure instead of a blank
+                    // WebView with a stale empty-state label.
+                    val entry = PreviewConsoleLog.add(
+                        "error",
+                        "preview page failed to load: $description ($url)",
+                        projectKey = projectKey(),
+                    )
+                    Log.i(PREVIEW_LOG_TAG, entry.format())
+                    emptyView?.text =
+                        "The preview could not load this site: " +
+                            "$description. Tap the reload button " +
+                            "above to try again."
                     showEmpty(true)
+                } else {
+                    PreviewConsoleLog.add(
+                        "warn",
+                        "preview resource failed: $description ($url)",
+                        projectKey = projectKey(),
+                    )
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?,
+            ) {
+                val status = errorResponse?.statusCode ?: return
+                if (status < 400) return
+                val url = request?.url?.toString().orEmpty()
+                if (request?.isForMainFrame == true &&
+                    request.url?.host == previewHost()
+                ) {
+                    val entry = PreviewConsoleLog.add(
+                        "error",
+                        "preview page HTTP $status: $url",
+                        projectKey = projectKey(),
+                    )
+                    Log.i(PREVIEW_LOG_TAG, entry.format())
+                    emptyView?.text =
+                        "The preview could not load this site " +
+                            "(HTTP $status). The entry file may be " +
+                            "missing — tap reload after the agent " +
+                            "fixes it."
+                    showEmpty(true)
+                } else {
+                    PreviewConsoleLog.add(
+                        "info",
+                        "preview resource HTTP $status: $url",
+                        projectKey = projectKey(),
+                    )
                 }
             }
             override fun onPageFinished(view: WebView?, url: String?) {
                 val host = url?.let { runCatching { Uri.parse(it).host }
                     .getOrNull() }
                 if (host == null || host != previewHost()) return
+                // Plain static pages get the same error capture
+                // the React loader installs for itself: window
+                // errors / unhandled rejections are forwarded to
+                // console.error with the structured prefix, which
+                // onConsoleMessage records in the preview log.
+                // (Page-writable, so treated as untrusted text.)
+                if (url?.contains(PreviewReactPolicy.RESERVED_PREFIX) != true) {
+                    view?.evaluateJavascript(ERROR_HOOK_JS, null)
+                }
+                // Early errors the page-finished hook above cannot
+                // see (script-load window errors, rejections) were
+                // buffered by the BuildVerify capture hook injected
+                // into served HTML; merge them into the log that
+                // verify_build reads. Page-writable, so untrusted
+                // text only, de-duplicated against onConsoleMessage.
+                val keyAtFinish = projectKey()
+                view?.evaluateJavascript(CONSOLE_READBACK_JS) { value ->
+                    val lines = runCatching {
+                        val inner = Json.parseOrNull(value.orEmpty())
+                            ?.asStringOrNull() ?: return@runCatching null
+                        Json.parseOrNull(inner)?.asArray()?.items
+                            ?.mapNotNull { it.asStringOrNull() }
+                    }.getOrNull().orEmpty()
+                    if (lines.isNotEmpty()) {
+                        PreviewConsoleLog.addHookEntries(
+                            lines, keyAtFinish,
+                        )
+                        // Early errors (before the page-finished
+                        // hook existed) must also be VISIBLE on
+                        // plain pages, not only in the log. The
+                        // React loader banners its own errors.
+                        val firstError = lines.firstOrNull {
+                            it.startsWith("error:", ignoreCase = true)
+                        }
+                        if (firstError != null &&
+                            url?.contains(
+                                PreviewReactPolicy.RESERVED_PREFIX,
+                            ) != true
+                        ) {
+                            val escaped = firstError
+                                .substringAfter(':').trim().take(300)
+                                .replace("\\", "\\\\")
+                                .replace("'", "\\'")
+                                .replace("\n", " ")
+                                .replace("\r", " ")
+                            view?.evaluateJavascript(
+                                "window.__wbShowPreviewError&&" +
+                                    "window.__wbShowPreviewError(" +
+                                    "'Preview error: $escaped')",
+                                null,
+                            )
+                        }
+                    }
+                }
                 // Pass-4 L3: finishing is not surviving — a page that
                 // loads then OOMs the renderer from JS must still
                 // count toward the give-up limit. Reset only if this
@@ -632,6 +804,10 @@ class PreviewFragment : Fragment() {
         }
     }
 
+    /** Console-log scope key for the current project. */
+    private fun projectKey(): String? =
+        runCatching { projectDir?.canonicalPath }.getOrNull()
+
     /** file:// URL -> local file; remote-host file URLs are refused. */
     private fun fileUrlTarget(url: Uri): File? {
         val host = url.host
@@ -653,15 +829,46 @@ class PreviewFragment : Fragment() {
         val web = webView ?: return
         val index = indexFile
         val root = projectDir
+        // React source project? (src/main.tsx or a module script
+        // into src/.) Detected fresh each load so agent rewrites
+        // that add/remove the entry switch modes correctly.
+        reactEntry = if (root != null) detectReactEntry(root, index) else null
+        updateInternetLabel()
         // Re-validate at load time: index.html could have been swapped
         // for a symlink out of the project since it was resolved.
-        if (index == null || root == null || !index.isFile ||
-            !isInside(root, index) || isProtectedProjectFile(root, index)
-        ) {
+        // A React project may preview from its entry even before
+        // index.html exists; a static site still needs its index.
+        val indexOk = index != null && root != null && index.isFile &&
+            isInside(root, index) && !isProtectedProjectFile(root, index)
+        if (root == null || (!indexOk && reactEntry == null)) {
             emptyView?.setText(R.string.preview_no_index)
             showEmpty(true)
             web.loadUrl("about:blank")
             return
+        }
+        // index.html points at a React source entry that does
+        // not exist: loading it statically is a guaranteed blank
+        // page (empty #root + 404 module script). Name the
+        // missing file instead.
+        if (reactEntry == null && indexOk) {
+            val missing = missingSourceEntry(root, index)
+            if (missing != null) {
+                val entry = PreviewConsoleLog.add(
+                    "error",
+                    "preview entry missing: index.html loads " +
+                        "$missing but that file does not exist",
+                    projectKey = root.canonicalPath,
+                )
+                Log.i(PREVIEW_LOG_TAG, entry.format())
+                emptyView?.text =
+                    "This site's entry file is missing: " +
+                        "index.html loads $missing, but that file " +
+                        "does not exist yet. Ask the agent to " +
+                        "create it, then tap reload."
+                showEmpty(true)
+                web.loadUrl("about:blank")
+                return
+            }
         }
         // Pass-5 M2: while internet is OFF, a service worker
         // registered during an ON period (or by an older build)
@@ -707,9 +914,250 @@ class PreviewFragment : Fragment() {
         // Per-project virtual https origin: each chat's localStorage /
         // cookies are isolated (shared file:// origin bled across
         // chats). Files are served from disk in shouldInterceptRequest.
-        web.loadUrl(
-            "https://" + previewHost() + "/" + Uri.encode(index.name),
+        // React projects load the host page instead: it transforms
+        // TSX/JSX on-device (approximate phone preview, labelled
+        // as such) rather than rendering the raw index.html blank.
+        // Fresh load = fresh console record for this project:
+        // verify_build must not fail on errors from the previous
+        // build of the site (fixed since) or another chat's page.
+        PreviewConsoleLog.beginLoad(root.canonicalPath)
+        val entry = reactEntry
+        if (entry != null) {
+            PreviewConsoleLog.add(
+                "info", "phone preview (React) entry: $entry",
+                projectKey = root.canonicalPath,
+            )
+            web.loadUrl("https://" + previewHost() +
+                PreviewReactPolicy.HOST_PATH)
+        } else {
+            web.loadUrl(
+                "https://" + previewHost() + "/" +
+                    Uri.encode(index!!.name),
+            )
+        }
+    }
+
+    /**
+     * Cheap React-entry detection for load time: existence of the
+     * Vite entry candidates plus the index.html module script.
+     * Full file collection happens later, on the intercept thread.
+     */
+    /** Source entry named by index.html but absent on disk. */
+    private fun missingSourceEntry(root: File, index: File?): String? {
+        val indexHtml = index?.takeIf {
+            it.isFile && isInside(root, it) &&
+                !isProtectedProjectFile(root, it) && it.length() <= 262_144
+        }?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrNull() }
+            ?: return null
+        // Only hijack pages that are React hosts (empty root
+        // mount point); a static page with a stray module script
+        // still renders its HTML.
+        if (!Regex("""id\s*=\s*["'](root|app)["']""")
+                .containsMatchIn(indexHtml)
+        ) {
+            return null
+        }
+        val scriptEntry = PreviewReactPolicy.moduleScriptEntry(indexHtml)
+            ?: return null
+        val file = File(root, scriptEntry)
+        return if (file.isFile && isInside(root, file)) {
+            null
+        } else {
+            scriptEntry
+        }
+    }
+
+    private fun detectReactEntry(root: File, index: File?): String? {
+        val paths = mutableSetOf<String>()
+        for (candidate in PreviewReactPolicy.ENTRY_CANDIDATES) {
+            val f = File(root, candidate)
+            if (f.isFile && isInside(root, f) &&
+                !isProtectedProjectFile(root, f)
+            ) {
+                paths.add(candidate)
+            }
+        }
+        val indexHtml = index?.takeIf {
+            it.isFile && isInside(root, it) &&
+                !isProtectedProjectFile(root, it) && it.length() <= 262_144
+        }?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrNull() }
+        if (indexHtml != null) {
+            // The module-script entry may be a non-candidate path;
+            // confirm it exists before offering it to the policy.
+            val scriptEntry = PreviewReactPolicy.moduleScriptEntry(indexHtml)
+            if (scriptEntry != null && scriptEntry !in paths) {
+                val f = File(root, scriptEntry)
+                if (f.isFile && isInside(root, f) &&
+                    !isProtectedProjectFile(root, f)
+                ) {
+                    paths.add(scriptEntry)
+                }
+            }
+        }
+        return PreviewReactPolicy.detectEntry(paths, indexHtml)
+    }
+
+    /**
+     * Serve the reserved /__wb_preview/ namespace: host page,
+     * files.json (built fresh from disk), and bundled runtime
+     * assets. Runs on a background thread. Project files can
+     * never shadow these paths (serveProjectFile refuses the
+     * prefix, and this branch is matched first).
+     */
+    private fun serveReserved(
+        url: Uri,
+        root: File?,
+        internet: Boolean,
+    ): WebResourceResponse {
+        val name = url.encodedPath
+            ?.removePrefix("/" + PreviewReactPolicy.RESERVED_PREFIX)
+            ?: return blockedResponse()
+        // Single path segment only, from the whitelist.
+        if (name.contains('/') || name.contains("..")) {
+            return blockedResponse()
+        }
+        val mime = PreviewReactPolicy.reservedAssetMime(name)
+            ?: return blockedResponse()
+        val headers = if (internet) {
+            mapOf("Cache-Control" to "no-store")
+        } else {
+            mapOf(
+                "Cache-Control" to "no-store",
+                "Content-Security-Policy" to PreviewFilePolicy.OFFLINE_CSP,
+            )
+        }
+        val body: ByteArray = when (name) {
+            "host.html" -> BuildVerify.injectPreviewConsoleHook(
+                PreviewReactPolicy.hostHtml(),
+            ).toByteArray(Charsets.UTF_8)
+            "files.json" -> buildFilesJsonBody(root, internet)
+                ?: return blockedResponse()
+            else -> {
+                val ctx = appContext ?: return blockedResponse()
+                runCatching {
+                    ctx.assets.open("preview/$name").use { it.readBytes() }
+                }.getOrNull() ?: return blockedResponse()
+            }
+        }
+        return WebResourceResponse(
+            mime, "utf-8", 200, "OK", headers,
+            ByteArrayInputStream(body),
         )
+    }
+
+    /**
+     * Collect the project's text files (bounded, protected paths
+     * excluded) and build files.json for the loader. Entry,
+     * index.html and src/ code are collected FIRST so the caps
+     * can never truncate the entry out of a large project (which
+     * previewed as a blank page). Also logs the named
+     * unsupported-import list so the agent sees it even before
+     * the loader's banner renders. [root]/[internet] are the
+     * intercept-thread snapshots (audit S5).
+     */
+    private fun buildFilesJsonBody(
+        root: File?,
+        internet: Boolean,
+    ): ByteArray? {
+        val projectRoot = root ?: return null
+        val entry = reactEntry ?: return null
+        var truncated = false
+        // Walk first (bounded), then read in priority order.
+        val candidates = mutableListOf<Pair<String, File>>()
+        val stack = ArrayDeque<Pair<File, Int>>()
+        stack.addLast(projectRoot to 0)
+        while (stack.isNotEmpty()) {
+            val (dir, depth) = stack.removeLast()
+            val children = dir.listFiles()?.sortedBy { it.name }
+                ?: continue
+            for (child in children) {
+                if (candidates.size >= MAX_WALK_CANDIDATES) {
+                    truncated = true
+                    break
+                }
+                val rel = child.canonicalPath
+                    .removePrefix(
+                        projectRoot.canonicalPath + File.separator,
+                    )
+                    .replace(File.separatorChar, '/')
+                if (child.isDirectory) {
+                    if (depth < PreviewReactPolicy.MAX_DEPTH &&
+                        !PreviewFilePolicy.isProtectedRelativePath(rel) &&
+                        child.name != "node_modules" &&
+                        rel != PreviewReactPolicy.RESERVED_PREFIX
+                            .trimEnd('/')
+                    ) {
+                        if (isInside(projectRoot, child)) {
+                            stack.addLast(child to depth + 1)
+                        }
+                    }
+                    continue
+                }
+                if (!child.isFile || !isInside(projectRoot, child) ||
+                    !PreviewReactPolicy.isPreviewTextPath(rel)
+                ) {
+                    continue
+                }
+                candidates.add(rel to child)
+            }
+        }
+        fun priority(rel: String): Int = when {
+            rel == entry -> 0
+            rel == "index.html" -> 1
+            rel == "package.json" -> 2
+            rel.startsWith("src/") -> 3
+            rel.substringAfterLast('.', "").lowercase() in
+                setOf("tsx", "jsx", "ts", "js", "mjs", "css",
+                    "scss", "sass", "less") -> 4
+            else -> 5
+        }
+        candidates.sortWith(
+            compareBy({ priority(it.first) }, { it.first }),
+        )
+        val files = linkedMapOf<String, String>()
+        var totalChars = 0
+        for ((rel, child) in candidates) {
+            if (files.size >= PreviewReactPolicy.MAX_FILES) {
+                truncated = true
+                break
+            }
+            // The entry is exempt from the per-file cap: without
+            // it there is no preview at all, only an overlay.
+            if (rel != entry &&
+                child.length() > PreviewReactPolicy.MAX_FILE_CHARS
+            ) {
+                truncated = true
+                continue
+            }
+            val text = runCatching {
+                child.readText(Charsets.UTF_8)
+            }.getOrNull() ?: continue
+            if (totalChars + text.length >
+                PreviewReactPolicy.MAX_TOTAL_CHARS
+            ) {
+                truncated = true
+                continue
+            }
+            totalChars += text.length
+            files[rel] = text
+        }
+        val unsupported = PreviewReactPolicy.unsupportedImports(files)
+        if (unsupported.isNotEmpty()) {
+            val entryLog = PreviewConsoleLog.add(
+                "error",
+                "unsupported imports in phone preview " +
+                    "(stubbed so the site still renders): " +
+                    unsupported.joinToString(", "),
+                projectKey = projectRoot.canonicalPath,
+            )
+            Log.i(PREVIEW_LOG_TAG, entryLog.format())
+        }
+        return PreviewReactPolicy.buildFilesJson(
+            entry = entry,
+            internetAllowed = internet,
+            files = files,
+            truncated = truncated,
+        ).toByteArray(Charsets.UTF_8)
     }
 
     /**
@@ -811,9 +1259,17 @@ class PreviewFragment : Fragment() {
         return PreviewFilePolicy.isProtectedRelativePath(rel)
     }
 
-    /** Serve one project file for the virtual origin; traversal-proof. */
-    private fun serveProjectFile(url: Uri): WebResourceResponse {
-        val root = projectDir ?: return blockedResponse()
+    /**
+     * Serve one project file for the virtual origin;
+     * traversal-proof. [root]/[internet] are the intercept-thread
+     * snapshots (audit S5), never re-read from fragment state.
+     */
+    private fun serveProjectFile(
+        url: Uri,
+        root: File?,
+        internet: Boolean,
+    ): WebResourceResponse {
+        val projectRoot = root ?: return blockedResponse()
         // encodedPath + one percent-decode in the policy: url.path is
         // already decoded, and decoding twice 404s names with %/+.
         val rel = PreviewFilePolicy.resolveRelativePath(url.encodedPath)
@@ -824,18 +1280,26 @@ class PreviewFragment : Fragment() {
         if (PreviewFilePolicy.isProtectedRelativePath(rel)) {
             return blockedResponse()
         }
-        var target = File(root, rel)
+        // The reserved preview-runtime prefix is host-served only;
+        // a project file there must never be served as project
+        // content (it would shadow the loader/host page).
+        if (rel == PreviewReactPolicy.RESERVED_PREFIX.trimEnd('/') ||
+            rel.startsWith(PreviewReactPolicy.RESERVED_PREFIX)
+        ) {
+            return blockedResponse()
+        }
+        var target = File(projectRoot, rel)
         if (target.isDirectory) {
             target = findIndex(target.canonicalFile) ?: return blockedResponse()
         }
-        if (!target.isFile || !isInside(root, target) ||
-            isProtectedProjectFile(root, target)
+        if (!target.isFile || !isInside(projectRoot, target) ||
+            isProtectedProjectFile(projectRoot, target)
         ) {
             return blockedResponse()
         }
         val mime = when (target.extension.lowercase()) {
             "html", "htm" -> "text/html"
-            "css" -> "text/css"
+            "css", "scss", "sass", "less" -> "text/css"
             "js", "mjs" -> "text/javascript"
             "json" -> "application/json"
             "svg" -> "image/svg+xml"
@@ -861,7 +1325,7 @@ class PreviewFragment : Fragment() {
         // service-worker scripts, which get their own policy from
         // their script response): connect-src 'self' refuses wss://
         // and cross-origin fetch/XHR/EventSource at the engine level.
-        val headers = if (internetAllowed) {
+        val headers = if (internet) {
             mapOf("Cache-Control" to "no-store")
         } else {
             mapOf(
@@ -870,13 +1334,28 @@ class PreviewFragment : Fragment() {
             )
         }
         return try {
+            // HTML documents get the BuildVerify console-capture
+            // hook as first head script (served copy only, never
+            // written to the user's file) so early window errors
+            // reach verify_build; bounded, raw stream otherwise.
+            val body = if (mime == "text/html" &&
+                target.length() <= MAX_HOOK_HTML_BYTES
+            ) {
+                ByteArrayInputStream(
+                    BuildVerify.injectPreviewConsoleHook(
+                        target.readText(Charsets.UTF_8),
+                    ).toByteArray(Charsets.UTF_8),
+                )
+            } else {
+                FileInputStream(target)
+            }
             WebResourceResponse(
                 mime,
                 "utf-8",
                 200,
                 "OK",
                 headers,
-                FileInputStream(target),
+                body,
             )
         } catch (_: Exception) {
             blockedResponse()
@@ -985,12 +1464,20 @@ class PreviewFragment : Fragment() {
     }
 
     private fun updateInternetLabel() {
-        internetLabel?.text = if (internetAllowed) {
+        val internet = if (internetAllowed) {
             "🌐 Internet is on in the preview — the site can load " +
                 "images/scripts online. Tap to turn off."
         } else {
             "🚫 Internet is off in the preview — only project files will run. " +
                 "Tap to turn on."
+        }
+        // Honest labelling: React mode is an approximate on-phone
+        // transform, not a full Vite build.
+        internetLabel?.text = if (reactEntry != null) {
+            "📱 Phone preview (React, approximate — not a full " +
+                "Vite build). $internet"
+        } else {
+            internet
         }
         internetLabel?.contentDescription = internetLabel?.text
     }
@@ -1079,6 +1566,73 @@ class PreviewFragment : Fragment() {
         private const val RENDERER_SURVIVE_MS = 10_000L
         private const val SW_CLEAR_PATH = "/__wb_sw_clear"
         private const val SW_CLEAR_MAX_POLLS = 25 // ~5s
+        private const val PREVIEW_LOG_TAG = "WbPreview"
+        private const val MAX_HOOK_HTML_BYTES = 512L * 1024L
+        // Bound on the files.json directory walk itself, before
+        // priority ordering applies the tighter read caps.
+        private const val MAX_WALK_CANDIDATES = 4_000
+        // Read back the injected capture hook's buffer
+        // (window.__wbConsole) as a JSON string array.
+        private const val CONSOLE_READBACK_JS =
+            "(function(){try{return JSON.stringify(" +
+                "window.__wbConsole||[])}catch(e){return '[]'}})()"
+        // Forward plain-page errors to the preview log via
+        // console.error (captured in onConsoleMessage) AND show
+        // them in a dismissible in-page banner: a static site
+        // that throws must not sit silently broken/blank.
+        // Idempotent across onPageFinished calls in one document.
+        // Page-writable, so messages are textContent only.
+        private const val ERROR_HOOK_JS =
+            "(function(){if(window.__wbErrHook)return;" +
+                "window.__wbErrHook=true;" +
+                "function banner(m){try{" +
+                "var el=document.getElementById('__wb_err_banner');" +
+                "if(!el){el=document.createElement('div');" +
+                "el.id='__wb_err_banner';" +
+                "el.setAttribute('style','position:fixed;left:0;" +
+                "right:0;top:0;z-index:2147483647;background:#7f1d1d;" +
+                "color:#fff;font:13px/1.45 system-ui,sans-serif;" +
+                "padding:10px 36px 10px 12px;white-space:pre-wrap;" +
+                "word-break:break-word;max-height:40vh;overflow:auto');" +
+                "var t=document.createElement('div');" +
+                "t.id='__wb_err_text';el.appendChild(t);" +
+                "var b=document.createElement('button');" +
+                "b.textContent='\u00d7';" +
+                "b.setAttribute('style','position:absolute;top:2px;" +
+                "right:6px;background:none;border:none;color:#fff;" +
+                "font-size:20px;line-height:1;padding:6px;cursor:pointer');" +
+                "b.onclick=function(){el.remove();};" +
+                "el.appendChild(b);" +
+                "(document.body||document.documentElement)" +
+                ".appendChild(el);}" +
+                "var tx=document.getElementById('__wb_err_text');" +
+                "if(tx&&tx.textContent.indexOf(m)<0)" +
+                "tx.textContent=(tx.textContent?tx.textContent+'\\n':'')" +
+                "+String(m).slice(0,600);}catch(e){}}" +
+                "window.__wbShowPreviewError=banner;" +
+                "function rep(m){try{console.error('__WB_PREVIEW__ '+" +
+                "JSON.stringify({level:'error',message:m}));}catch(e){}" +
+                "banner('Preview error: '+m);}" +
+                "var origError=console.error.bind(console);" +
+                "console.error=function(){origError.apply(null,arguments);" +
+                "try{var t=[].map.call(arguments,function(a){" +
+                "return typeof a==='string'?a:" +
+                "String(a&&a.message?a.message:a);}).join(' ');" +
+                "if(t.indexOf('__WB_PREVIEW__')!==0)" +
+                "banner('Preview error: '+t);}catch(e){}};" +
+                "window.addEventListener('error',function(e){" +
+                "var tg=e.target;" +
+                "if(tg&&tg!==window&&tg.tagName){" +
+                "var u=tg.src||tg.href||'';" +
+                "if(u&&(tg.tagName==='SCRIPT'||tg.tagName==='LINK'))" +
+                "rep('resource failed to load: '+u);return;}" +
+                "rep('window.onerror: '+(e.message||e.type)+" +
+                "(e.filename?' ('+e.filename+':'+e.lineno+')':''));" +
+                "},true);" +
+                "window.addEventListener('unhandledrejection'," +
+                "function(e){var r=e.reason;" +
+                "rep('unhandledrejection: '+" +
+                "(r&&r.message?r.message:String(r)));});})()"
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"

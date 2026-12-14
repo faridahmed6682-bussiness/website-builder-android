@@ -142,6 +142,8 @@ class AgentEnginePolicyTest {
             includeAskQuestion = true,
             googleToolNames = ToolDefs.GOOGLE_TOOLS,
             includeSkills = true,
+            includeMemoryTools = true,
+            includeVersionTools = true,
         )
         assertEquals(ToolDefs.ALL_TOOL_NAMES, full)
         val bare = ToolDefs.allowedNames(
@@ -167,7 +169,8 @@ class AgentEnginePolicyTest {
                 ToolDefs.DELETE_FILE, args("""{"path":"a.txt"}"""),
             ),
         )
-        assertTrue(
+        // Overwriting a project file is normal build flow: no card.
+        assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.WRITE_FILE, args("""{"path":"a.txt","content":"x"}"""),
                 writeTargetExists = true,
@@ -180,10 +183,11 @@ class AgentEnginePolicyTest {
                 writeTargetExists = false,
             ),
         )
-        // Planting sensitive/executable config gates even when new (H1).
+        // Secret/executable config still gates even when new (H1);
+        // package.json is ordinary website-build config (below).
         for (path in listOf(
             ".env", ".github/workflows/ci.yml", "build.gradle.kts",
-            "deploy.sh", "package.json",
+            "deploy.sh",
         )) {
             assertTrue(
                 path,
@@ -194,12 +198,21 @@ class AgentEnginePolicyTest {
                 ),
             )
         }
-        // Every edit gates, single-occurrence included (H1).
-        assertTrue(
+        // Ordinary edits are build flow: no card. A secret-path
+        // edit still gates.
+        assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.EDIT_FILE,
                 args(
                     """{"path":"a.txt","old_text":"x","new_text":"y"}""",
+                ),
+            ),
+        )
+        assertTrue(
+            ToolDefs.requiresConfirmation(
+                ToolDefs.EDIT_FILE,
+                args(
+                    """{"path":".env","old_text":"x","new_text":"y"}""",
                 ),
             ),
         )
@@ -265,7 +278,8 @@ class AgentEnginePolicyTest {
                 ToolDefs.GITHUB_READ_FILE, args("""{"path":"a"}"""),
             ),
         )
-        assertTrue(
+        // Delegating coder slices is build work: no card.
+        assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.DELEGATE_SLICES,
                 args(
@@ -1460,5 +1474,127 @@ class AgentEnginePolicyTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun errorAfterPlanAndToolsReportsRealErrorOnceAndRetriesRound() {
+        // Screenshot regression: plan + list_files ran, then the
+        // provider died. The old turn ended with the truncated
+        // plan repeated as the "Error" bubble (result.text was
+        // the partial visible text) and no round retry.
+        val script = ConcurrentLinkedQueue<String>()
+        script.add(
+            "data: " + Json.stringify(
+                mapOf(
+                    "choices" to listOf(
+                        mapOf(
+                            "delta" to mapOf(
+                                "content" to "Plan: build the shop",
+                                "tool_calls" to listOf(
+                                    mapOf(
+                                        "index" to 0,
+                                        "id" to "c1",
+                                        "type" to "function",
+                                        "function" to mapOf(
+                                            "name" to ToolDefs.LIST_FILES,
+                                            "arguments" to "{}",
+                                        ),
+                                    ),
+                                ),
+                            ),
+                            "finish_reason" to "tool_calls",
+                        ),
+                    ),
+                ),
+            ) + "\n\ndata: [DONE]\n\n",
+        )
+        // Round 2: script empty -> transport failure on every
+        // candidate, twice (initial walk + one round retry).
+        val bodies = ArrayList<String>()
+        val events = ArrayList<com.farid.websitebuilder.core.AgentEvent>()
+        val dir = Files.createTempDirectory("agent-err-test").toFile()
+        try {
+            val engine = AgentEngine(
+                router = scriptedRouter(script, bodies),
+                files = ProjectFiles(dir),
+                config = AgentEngineConfig(allowKeyless = false),
+            )
+            val result = runBlocking {
+                engine.runTurn(
+                    TurnRequest(
+                        sessionId = "s-err",
+                        userText = "build a shop website",
+                        persist = false,
+                    ),
+                ) { events.add(it) }
+            }
+            assertEquals("error", result.finishReason)
+            assertEquals(1, result.toolCalls.size)
+            // Real error, not the plan repeated as Error.
+            assertTrue(result.text.contains("No provider available"))
+            assertFalse(result.text.contains("Plan: build the shop"))
+            // Exactly one error event.
+            assertEquals(
+                1,
+                events.count {
+                    it.type ==
+                        com.farid.websitebuilder.core.AgentEvent.Type.ERROR
+                },
+            )
+            // Round 1 + round 2 + one recovery retry of round 2.
+            assertEquals(3, bodies.size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+}
+
+/** Audit B4/B5: whole-round retry eligibility + deadline bound. */
+class AgentEngineRoundRetryAuditTest {
+
+    private fun apiError(status: Int?, body: String = "x") =
+        com.farid.websitebuilder.net.ApiException(
+            "gemini", "m", status, body,
+        )
+
+    @Test
+    fun authFailuresNeverWholeRoundRetry() {
+        // Router already walked/disabled every key for these.
+        assertFalse(AgentEngine.isRoundRetryable(apiError(401)))
+        assertFalse(AgentEngine.isRoundRetryable(apiError(403)))
+        assertFalse(
+            AgentEngine.isRoundRetryable(
+                apiError(400, "API key not valid"),
+            ),
+        )
+        assertFalse(AgentEngine.isRoundRetryable(apiError(400)))
+        assertFalse(AgentEngine.isRoundRetryable(apiError(404)))
+    }
+
+    @Test
+    fun transientFailuresStillWholeRoundRetry() {
+        assertTrue(AgentEngine.isRoundRetryable(apiError(429)))
+        assertTrue(AgentEngine.isRoundRetryable(apiError(408)))
+        assertTrue(AgentEngine.isRoundRetryable(apiError(500)))
+        assertTrue(AgentEngine.isRoundRetryable(apiError(503)))
+        // Transport: no HTTP status, not a local deadline.
+        assertTrue(AgentEngine.isRoundRetryable(apiError(null)))
+    }
+
+    @Test
+    fun roundBudgetDerivesFromRemainingTurnTime() {
+        // Full round cap while plenty of turn time remains.
+        assertEquals(
+            180_000L,
+            AgentEngine.boundedRoundDeadlineMs(45L * 60_000L),
+        )
+        // A retry late in the turn gets only what is left,
+        // never a fresh full round budget.
+        assertEquals(
+            30_000L,
+            AgentEngine.boundedRoundDeadlineMs(30_000L),
+        )
+        assertEquals(0L, AgentEngine.boundedRoundDeadlineMs(0L))
+        assertEquals(0L, AgentEngine.boundedRoundDeadlineMs(-5_000L))
     }
 }

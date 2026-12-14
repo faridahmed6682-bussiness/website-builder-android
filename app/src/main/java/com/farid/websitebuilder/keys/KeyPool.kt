@@ -23,9 +23,13 @@ import java.time.ZoneId
  * - Success clears RPM/ERROR parks only, never an RPD park or a
  *   401/leaked-key disable. 400/404 never park (not the key's fault).
  * - Pre-send daily budgets (Pacific day): Gemini 500/day per
- *   group/project (unlabeled key = its own project), Groq 1000/day
- *   and OpenRouter 50/day shared across all keys of the provider —
- *   rotation does not multiply those. Custom: no assumed budget.
+ *   key/project, so a Gmail group of N project keys has an
+ *   N×500/day group budget (unlabeled key = its own group of one);
+ *   Groq 1000/day and OpenRouter 50/day shared across all keys of
+ *   the provider — rotation does not multiply those. Custom: no
+ *   assumed budget. (Two keys from the SAME project in one group
+ *   share that project's real quota; the group budget then
+ *   over-estimates, and the 429 RPD park is the backstop.)
  *
  * State is persisted per key id (random UUID for new keys, never the key
  * value) in its own encrypted prefs file, so a key parked until
@@ -87,7 +91,19 @@ internal data class KeyState(
 internal object KeyPoolRules {
     val PACIFIC: ZoneId = ZoneId.of("America/Los_Angeles")
 
-    const val GEMINI_DAILY_BUDGET_PER_GROUP = 500
+    /** Gemini requests/day for ONE key/project. */
+    const val GEMINI_DAILY_BUDGET_PER_KEY = 500
+
+    /**
+     * Legacy name: the per-key/project budget a Gmail group's
+     * budget is built from — see [geminiGroupBudget]. Kept so
+     * existing callers/tests keep compiling with the same value.
+     */
+    const val GEMINI_DAILY_BUDGET_PER_GROUP = GEMINI_DAILY_BUDGET_PER_KEY
+
+    /** Daily budget of a Gmail group holding [keyCount] project keys. */
+    fun geminiGroupBudget(keyCount: Int): Int =
+        GEMINI_DAILY_BUDGET_PER_KEY * keyCount.coerceAtLeast(1)
     const val GROQ_DAILY_BUDGET_SHARED = 1000
     const val OPENROUTER_DAILY_BUDGET_SHARED = 50
 
@@ -290,11 +306,20 @@ internal object KeyPoolRules {
     )
 
     /**
-     * Orders candidates least-used first, interleaved across groups:
-     * within a group by (usesToday, lastUsedAtMs); groups are then
-     * round-robined in order of their head key's usage, so the second
-     * key of a group is only reached after every other group's first.
-     * Blank group = the key is its own group.
+     * Orders candidates least-used first, interleaved across Gmail
+     * groups: within a group by (usesToday, lastUsedAtMs); groups
+     * are round-robined so a group's second key is only reached
+     * after every other group's first (Gmail1-P1, Gmail2-P1, …,
+     * Gmail1-P2). Blank group = the key is its own group.
+     *
+     * Group order is by AVERAGE uses per key in the group, not by
+     * head-key usage: [KeyPool.acquire] takes only the first
+     * candidate and then recomputes, and head-only ordering let
+     * the same Gmail win again on the next acquire (its new head
+     * was still unused), draining one Gmail's projects before
+     * touching the next. Average ordering makes sequential
+     * acquires interleave Gmail-wise and spreads load in
+     * proportion to group size, matching the per-key budget.
      */
     fun orderCandidates(candidates: List<Candidate>): List<String> {
         val byGroup = candidates.groupBy {
@@ -304,13 +329,26 @@ internal object KeyPoolRules {
             .map { group ->
                 group.sortedWith(compareBy({ it.usesToday }, { it.lastUsedAtMs }, { it.id }))
             }
-            .sortedWith(
-                compareBy(
-                    { it.first().usesToday },
-                    { it.first().lastUsedAtMs },
-                    { it.first().id },
-                )
-            )
+            .sortedWith { a, b ->
+                // Compare average uses/key without floating point:
+                // aTotal/aSize vs bTotal/bSize.
+                val aTotal = a.sumOf { it.usesToday.toLong() }
+                val bTotal = b.sumOf { it.usesToday.toLong() }
+                val byAverage = (aTotal * b.size).compareTo(bTotal * a.size)
+                if (byAverage != 0) {
+                    byAverage
+                } else {
+                    compareBy<List<Candidate>>(
+                        { it.first().usesToday },
+                        // Least-recently-used Gmail first, so a
+                        // recomputed order does not hand the next
+                        // acquire back to the Gmail just used.
+                        { group -> group.maxOf { it.lastUsedAtMs } },
+                        { it.first().lastUsedAtMs },
+                        { it.first().id },
+                    ).compare(a, b)
+                }
+            }
         val ordered = mutableListOf<String>()
         var index = 0
         while (ordered.size < candidates.size) {
@@ -321,6 +359,124 @@ internal object KeyPoolRules {
         }
         return ordered
     }
+
+    private fun groupKeyOf(candidate: Candidate): String =
+        candidate.group.trim().lowercase().ifBlank { candidate.id }
+
+    /**
+     * Sequential-acquire interleave guard: when the ordered head
+     * belongs to the Gmail group leased last time ([lastGroupKey])
+     * and another group is tied on average uses, lease that other
+     * group instead. Pure ordering cannot guarantee alternation
+     * when uses and millisecond timestamps all tie (fast acquires
+     * share a timestamp, and the id tiebreak is arbitrary), so
+     * [KeyPool.acquire] remembers the last group leased. A group
+     * that is strictly least-used still wins — fairness first,
+     * alternation only breaks ties.
+     */
+    fun pickInterleaved(
+        candidates: List<Candidate>,
+        orderedIds: List<String>,
+        lastGroupKey: String,
+    ): String {
+        val firstId = orderedIds.first()
+        if (lastGroupKey.isBlank()) return firstId
+        val byId = candidates.associateBy { it.id }
+        val firstGroup = byId[firstId]?.let { groupKeyOf(it) }
+            ?: return firstId
+        if (firstGroup != lastGroupKey) return firstId
+        val otherId = orderedIds.firstOrNull { id ->
+            byId[id]?.let { groupKeyOf(it) } != firstGroup
+        } ?: return firstId
+        val otherGroup = groupKeyOf(byId.getValue(otherId))
+        fun totalAndSize(groupKey: String): Pair<Long, Int> {
+            val group = candidates.filter { groupKeyOf(it) == groupKey }
+            return group.sumOf { it.usesToday.toLong() } to group.size
+        }
+        val (firstTotal, firstSize) = totalAndSize(firstGroup)
+        val (otherTotal, otherSize) = totalAndSize(otherGroup)
+        // Other group tied or ahead on average uses: rotate to it.
+        return if (otherTotal * firstSize <= firstTotal * otherSize) {
+            otherId
+        } else {
+            firstId
+        }
+    }
+
+    /** Per-Gmail/group usage totals for one provider (display-safe). */
+    data class GroupUsage(
+        val provider: KeyProvider,
+        /** Display group label; "" = unlabelled keys. */
+        val group: String,
+        val keyCount: Int,
+        val usableCount: Int,
+        val disabledCount: Int,
+        val parkedCount: Int,
+        val usesToday: Int,
+        /**
+         * Requests left today in this group, or null when the
+         * provider budget is shared provider-wide (Groq/OpenRouter)
+         * or unassumed (Custom/Jina) and cannot be split per Gmail.
+         * Gemini: sum of per-key remainders (500/key/project).
+         */
+        val remainingToday: Int?,
+    )
+
+    /**
+     * Gmail-wise usage aggregation over [statuses]: one row per
+     * (provider, group), groups matched case-insensitively with
+     * the first-seen display label kept, unlabelled keys in one
+     * "" row per provider. Sorted by provider, then group label
+     * (unlabelled last), so a 30-Gmail pool reads as a stable list.
+     */
+    fun groupUsage(
+        statuses: List<KeyStatus>,
+        nowMs: Long,
+    ): List<GroupUsage> =
+        statuses
+            .groupBy {
+                it.key.provider to
+                    it.key.group.trim().lowercase().ifBlank { "" }
+            }
+            .map { (providerAndGroup, keys) ->
+                val provider = providerAndGroup.first
+                GroupUsage(
+                    provider = provider,
+                    group = keys.firstOrNull {
+                        it.key.group.isNotBlank()
+                    }?.key?.group?.trim() ?: "",
+                    keyCount = keys.size,
+                    usableCount = keys.count { status ->
+                        status.isUsable(nowMs) &&
+                            (provider != KeyProvider.GEMINI ||
+                                status.usesToday <
+                                GEMINI_DAILY_BUDGET_PER_KEY)
+                    },
+                    disabledCount = keys.count { it.key.disabled },
+                    parkedCount = keys.count {
+                        !it.key.disabled && it.isParked(nowMs)
+                    },
+                    usesToday = keys.sumOf {
+                        it.usesToday.coerceAtLeast(0)
+                    },
+                    remainingToday = if (provider == KeyProvider.GEMINI) {
+                        keys.sumOf { status ->
+                            (GEMINI_DAILY_BUDGET_PER_KEY -
+                                status.usesToday.coerceAtLeast(0))
+                                .coerceAtLeast(0)
+                        }
+                    } else {
+                        null
+                    },
+                )
+            }
+            .sortedWith(
+                compareBy(
+                    { it.provider.id },
+                    { it.group.isBlank() },
+                    { it.group.lowercase() },
+                )
+            )
 }
 
 class KeyPool internal constructor(
@@ -412,13 +568,17 @@ class KeyPool internal constructor(
             return null
         }
 
-        // Gemini budget is per group/project; an unlabeled key is its
-        // own project.
-        val geminiGroupUses: Map<String, Int> =
+        // Gemini budget is per key/project: a Gmail group of N
+        // project keys may spend N×500/day in total, and no single
+        // key more than 500/day. An unlabeled key is its own
+        // group of one. Disabled keys do not lend their budget.
+        val geminiGroups: Map<String, Pair<Int, Int>> =
             if (provider == KeyProvider.GEMINI) {
-                stored.groupBy { it.group.trim().lowercase().ifBlank { it.id } }
+                stored.filter { !it.disabled }
+                    .groupBy { it.group.trim().lowercase().ifBlank { it.id } }
                     .mapValues { (_, keys) ->
-                        keys.sumOf { states[it.id]?.usesToday ?: 0 }
+                        keys.sumOf { states[it.id]?.usesToday ?: 0 } to
+                            keys.size
                     }
             } else {
                 emptyMap()
@@ -426,27 +586,37 @@ class KeyPool internal constructor(
 
         val eligible = stored.filter { key ->
             val state = states.getValue(key.id)
+            val groupKey = key.group.trim().lowercase().ifBlank { key.id }
+            val (groupUses, groupKeys) = geminiGroups[groupKey] ?: (0 to 1)
             !key.disabled &&
                 key.id !in excludeIds &&
                 state.cooldownUntilMs <= now &&
                 (provider != KeyProvider.GEMINI ||
-                    (geminiGroupUses[key.group.trim().lowercase().ifBlank { key.id }] ?: 0) <
-                    KeyPoolRules.GEMINI_DAILY_BUDGET_PER_GROUP)
+                    (state.usesToday <
+                        KeyPoolRules.GEMINI_DAILY_BUDGET_PER_KEY &&
+                        groupUses <
+                        KeyPoolRules.geminiGroupBudget(groupKeys)))
         }
         if (eligible.isEmpty()) return null
 
-        val orderedIds = KeyPoolRules.orderCandidates(
-            eligible.map { key ->
-                val state = states.getValue(key.id)
-                KeyPoolRules.Candidate(
-                    id = key.id,
-                    group = key.group,
-                    usesToday = state.usesToday,
-                    lastUsedAtMs = state.lastUsedAtMs,
-                )
-            }
+        val candidates = eligible.map { key ->
+            val state = states.getValue(key.id)
+            KeyPoolRules.Candidate(
+                id = key.id,
+                group = key.group,
+                usesToday = state.usesToday,
+                lastUsedAtMs = state.lastUsedAtMs,
+            )
+        }
+        val orderedIds = KeyPoolRules.orderCandidates(candidates)
+        val chosenId = KeyPoolRules.pickInterleaved(
+            candidates,
+            orderedIds,
+            lastAcquiredGroup[provider] ?: "",
         )
-        val chosen = eligible.first { it.id == orderedIds.first() }
+        val chosen = eligible.first { it.id == chosenId }
+        lastAcquiredGroup[provider] =
+            chosen.group.trim().lowercase().ifBlank { chosen.id }
         val state = states.getValue(chosen.id)
         saveLocked(
             chosen.id,
@@ -498,18 +668,29 @@ class KeyPool internal constructor(
         if (sharedBudget != null && all.sumOf { it.usesToday } >= sharedBudget) {
             return false
         }
-        val geminiGroupUses: Map<String, Int> =
+        val geminiGroups: Map<String, Pair<Int, Int>> =
             if (provider == KeyProvider.GEMINI) {
-                all.groupBy { it.key.group.trim().lowercase().ifBlank { it.key.id } }
-                    .mapValues { (_, keys) -> keys.sumOf { it.usesToday } }
+                all.filter { !it.key.disabled }
+                    .groupBy {
+                        it.key.group.trim().lowercase()
+                            .ifBlank { it.key.id }
+                    }
+                    .mapValues { (_, keys) ->
+                        keys.sumOf { it.usesToday } to keys.size
+                    }
             } else {
                 emptyMap()
             }
         return all.any { status ->
+            val groupKey = status.key.group.trim().lowercase()
+                .ifBlank { status.key.id }
+            val (groupUses, groupKeys) = geminiGroups[groupKey] ?: (0 to 1)
             status.isUsable(now) &&
                 (provider != KeyProvider.GEMINI ||
-                    (geminiGroupUses[status.key.group.trim().lowercase().ifBlank { status.key.id }] ?: 0) <
-                    KeyPoolRules.GEMINI_DAILY_BUDGET_PER_GROUP)
+                    (status.usesToday <
+                        KeyPoolRules.GEMINI_DAILY_BUDGET_PER_KEY &&
+                        groupUses <
+                        KeyPoolRules.geminiGroupBudget(groupKeys)))
         }
     }
 
@@ -517,7 +698,18 @@ class KeyPool internal constructor(
         synchronized(lock) {
             val bucket = KeyPoolRules.pacificDayBucket(nowMs())
             store.allStored(provider)
-                .sortedWith(compareBy({ it.provider.id }, { it.addedAtMs }))
+                // Gmail-wise order: provider, then group label
+                // (unlabelled last), then oldest first — a 300+-key
+                // list reads as Gmail sections, not add order.
+                .sortedWith(
+                    compareBy(
+                        { it.provider.id },
+                        { it.group.isBlank() },
+                        { it.group.trim().lowercase() },
+                        { it.addedAtMs },
+                        { it.id },
+                    )
+                )
                 .map { key ->
                     val state = stateLocked(key.id, bucket)
                     KeyStatus(
@@ -533,6 +725,15 @@ class KeyPool internal constructor(
                     )
                 }
         }
+
+    /**
+     * Per-Gmail/group usage totals (keys, usable, uses today,
+     * Gemini requests left) for the Keys/Usage screens.
+     */
+    internal fun groupUsage(
+        provider: KeyProvider? = null,
+    ): List<KeyPoolRules.GroupUsage> =
+        KeyPoolRules.groupUsage(statuses(provider), nowMs())
 
     /**
      * Records a successful call: clears an RPM/ERROR park only.
@@ -839,6 +1040,15 @@ class KeyPool internal constructor(
     private companion object {
         const val PREFS_FILE = "wba_key_pool_state_encrypted"
         val sharedLock = Any()
+
+        /**
+         * Gmail group leased last per provider, for tie-break
+         * alternation in [KeyPoolRules.pickInterleaved]. Guarded
+         * by [sharedLock] (acquire is synchronized on it);
+         * process-wide so parallel callers through different
+         * KeyPool instances still interleave.
+         */
+        val lastAcquiredGroup = HashMap<KeyProvider, String>()
         val prunedOnce = java.util.concurrent.atomic.AtomicBoolean(false)
         val pruneExecutor: java.util.concurrent.ExecutorService =
             java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->

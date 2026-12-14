@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
@@ -12,6 +13,9 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.farid.websitebuilder.chat.BuildEventType
+import com.farid.websitebuilder.chat.BuildPhase
+import com.farid.websitebuilder.chat.SessionStore
 
 /**
  * Boot / app-update receiver (R5 §6).
@@ -244,6 +248,29 @@ class ResumeCheckWorker(
                     // Reload so the prompt carries the post-save
                     // updatedAtMs (P3-BG-10 dismiss guard).
                     checkpoint = AgentCheckpoint.load(context) ?: checkpoint
+                    // Build checkpoint: the dead process's build is
+                    // interrupted/resumable with its plan, files,
+                    // tool calls and phase intact for the resume.
+                    checkpoint?.let { interrupted ->
+                        interrupted.chatId?.takeIf { it.isNotBlank() }
+                            ?.let { chatId ->
+                                runCatching {
+                                    SessionStore(context)
+                                        .markBuildInterrupted(
+                                            chatId, interrupted.jobId,
+                                            errorMessage =
+                                                "App stopped during the build.",
+                                        )
+                                }
+                                Log.i(
+                                    "BuildCheckpoint",
+                                    "${BuildEventType.CHECKPOINT_SAVED} " +
+                                        "chat=$chatId " +
+                                        "turn=${interrupted.jobId} " +
+                                        BuildPhase.INTERRUPTED.wire,
+                                )
+                            }
+                    }
                 }
             }
 

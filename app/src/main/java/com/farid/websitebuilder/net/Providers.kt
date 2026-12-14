@@ -11,6 +11,35 @@ package com.farid.websitebuilder.net
 
 enum class TaskClass { CHEAP, CODING, PLANNING, CHAT }
 
+/** What a browser-work prompt asks the in-app browser to do. */
+enum class BrowserIntentKind {
+    /** Surface the browser tab; no destination named ("ব্রাউজার খোলো"). */
+    OPEN,
+
+    /** Open a named URL / domain / well-known site in the browser. */
+    NAVIGATE,
+
+    /** Act on the page already in the browser (click/type/scroll/…). */
+    ACT,
+}
+
+/**
+ * One detected browser-work ask (see [Providers.detectBrowserIntent]).
+ *
+ * [url] is the exact destination when the prompt named one (a pasted
+ * URL/domain, or a well-known site name mapped to its home page);
+ * null for a bare "open the browser". [restrictTools] is true only
+ * when the browser ask IS the whole turn: a mixed prompt ("ব্রাউজার
+ * খোলো, তারপর ওয়েবসাইট বানাও") still surfaces the browser but must
+ * keep the full toolset for the coding half, so the engine must not
+ * narrow tools for it.
+ */
+data class BrowserIntent(
+    val kind: BrowserIntentKind,
+    val url: String? = null,
+    val restrictTools: Boolean = true,
+)
+
 /**
  * One OpenAI-compatible endpoint. Chat URL = [baseUrl] + [chatPath]
  * (Pollinations is the odd one out: its chat path is `/openai`).
@@ -358,14 +387,173 @@ object Providers {
         RegexOption.IGNORE_CASE,
     )
 
+    // ---- Browser-work intent (screenshot bug: "ব্রাউজার খোলো" ran
+    // list_files/read_file and never opened the browser) ----
+    // There was NO browser classification at all: the prompt fell to
+    // CHAT, every file tool stayed on offer, and a weak free model
+    // picked file tools. Detection is deliberately narrow — an
+    // explicit browser noun, a named site/URL, or a web-page object
+    // plus an open/go/act verb, in Bengali, English, or romanised
+    // Bengali. "What is a browser", "build a browser app", "open
+    // index.html" and "open the preview" are NOT browser work.
+
+    private val BROWSER_NOUN_RE = Regex(
+        "ব্রাউজার|\\bbrowser\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val BROWSER_OPEN_VERB_RE = Regex(
+        "খোলো|খুলো|খুলুন|খুলে|খুলবো|চালু\\s*করো|ওপেন|যাও|যান|ঢোকো|" +
+            "ঢুকো|নিয়ে\\s*যাও|দেখাও|আনো|\\bkholo\\b|\\bkhulo\\b|" +
+            "\\b(open|launch|start|show|visit|navigate|load)\\b|" +
+            "bring\\s+up|go\\s+to|browse\\s+to",
+        RegexOption.IGNORE_CASE,
+    )
+    private val BROWSER_ACT_VERB_RE = Regex(
+        "ক্লিক|টাইপ|স্ক্রল|রিলোড|পিছনে\\s*যাও|স্ন্যাপশট|" +
+            "\\b(click|type|scroll|reload|refresh|snapshot)\\b|" +
+            "go\\s+back|read\\s+the\\s+page|" +
+            "পেজটা\\s*পড়ো|পেজ\\s*পড়ো",
+        RegexOption.IGNORE_CASE,
+    )
+    /** Web object an open verb can target without naming the browser. */
+    private val WEB_OBJECT_RE = Regex(
+        "ওয়েবসাইট|ওয়েবপেজ|লিংক|website|web\\s?page|webpage|\\blink\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val PASTED_URL_RE = Regex(
+        "https?://[^\\s]+|www\\.[^\\s]+",
+        RegexOption.IGNORE_CASE,
+    )
+    private val DOMAIN_RE = Regex(
+        "\\b[a-z0-9-]+(\\.[a-z0-9-]+)*\\." +
+            "(com|net|org|io|dev|app|co|bd|in|me|ai|xyz|site|online|" +
+            "info|edu|gov)(\\.[a-z]{2})?(/[^\\s]*)?",
+        RegexOption.IGNORE_CASE,
+    )
+    /** Well-known site names (EN + Bengali) -> home page. */
+    private val KNOWN_SITES: List<Pair<Regex, String>> = listOf(
+        "youtube|ইউটিউব" to "https://www.youtube.com",
+        "facebook|ফেসবুক" to "https://www.facebook.com",
+        "instagram|ইনস্টাগ্রাম" to "https://www.instagram.com",
+        "whatsapp|হোয়াটসঅ্যাপ|হোয়াটস অ্যাপ" to "https://web.whatsapp.com",
+        "github|গিটহাব" to "https://github.com",
+        "gmail|জিমেইল" to "https://mail.google.com",
+        "chatgpt|চ্যাটজিপিটি" to "https://chatgpt.com",
+        "wikipedia|উইকিপিডিয়া" to "https://www.wikipedia.org",
+        "daraz|দারাজ" to "https://www.daraz.com.bd",
+        "amazon|অ্যামাজন" to "https://www.amazon.com",
+        "linkedin|লিংকডইন" to "https://www.linkedin.com",
+        "google|গুগল" to "https://www.google.com",
+    ).map { (pattern, url) ->
+        Regex(pattern, RegexOption.IGNORE_CASE) to url
+    }
+
+    private fun cleanUrl(raw: String): String {
+        val trimmed = raw.trim().trimEnd('.', ',', '!', '?', '।', ')', ']', '"', '\'')
+        return if (trimmed.startsWith("http", ignoreCase = true)) {
+            trimmed
+        } else {
+            "https://$trimmed"
+        }
+    }
+
+    /**
+     * The browser-work ask in [prompt], or null when the prompt is
+     * not asking to open / navigate / act in the in-app browser.
+     * Pure and side-effect free so the engine, the voice path and
+     * tests all route on the same verdict.
+     */
+    fun detectBrowserIntent(prompt: String): BrowserIntent? {
+        val text = prompt.trim()
+        if (text.isEmpty()) return null
+        val hasBrowserNoun = BROWSER_NOUN_RE.containsMatchIn(text)
+        val hasOpenVerb = BROWSER_OPEN_VERB_RE.containsMatchIn(text)
+        val hasActVerb = BROWSER_ACT_VERB_RE.containsMatchIn(text)
+        val pastedUrl = PASTED_URL_RE.find(text)?.value
+        val domain = if (pastedUrl == null) {
+            DOMAIN_RE.find(text)?.value
+        } else {
+            null
+        }
+        val knownSite = KNOWN_SITES.firstOrNull { (re, _) ->
+            re.containsMatchIn(text)
+        }?.second
+        val url = pastedUrl?.let(::cleanUrl)
+            ?: domain?.let(::cleanUrl)
+            ?: knownSite
+
+        val explicitBrowserAsk = hasBrowserNoun && (hasOpenVerb || hasActVerb)
+        val namedDestinationAsk = hasOpenVerb &&
+            (pastedUrl != null || domain != null || knownSite != null)
+        val webObjectAsk = hasOpenVerb && WEB_OBJECT_RE.containsMatchIn(text)
+        // A bare pasted URL is a navigate ask, not coding input —
+        // unless a build verb makes it the subject of code work.
+        val bareUrlAsk = (pastedUrl != null || domain != null) &&
+            !text.contains('@') &&
+            text.split(Regex("\\s+")).size <= 3
+        if (!explicitBrowserAsk && !namedDestinationAsk &&
+            !webObjectAsk && !bareUrlAsk
+        ) {
+            return null
+        }
+        // Explanation about browsers ("ব্রাউজার কী", "how does a
+        // browser work") with no destination is chat, not work.
+        if (hasBrowserNoun && url == null &&
+            EXPLAIN_RE.containsMatchIn(text) && !hasActVerb &&
+            Regex("কী|কি|কীভাবে|কিভাবে|what|how|explain|ব্যাখ্যা")
+                .containsMatchIn(text) &&
+            !Regex("খোলো|খুলো|খুলুন|open\\s+(the\\s+)?browser|browser\\s+খোল")
+                .containsMatchIn(text)
+        ) {
+            return null
+        }
+        // Mixed turn: a build/change ask rides along, so the
+        // browser surfaces but tools must NOT narrow to browse_*.
+        val mixedWithWork = BUILD_CHANGE_RE.containsMatchIn(text) ||
+            text.split(Regex("\\s+")).size > 20
+        if (mixedWithWork && !explicitBrowserAsk &&
+            !namedDestinationAsk
+        ) {
+            // e.g. "build a website like https://…" — the URL is
+            // reference material for coding, not a navigate ask.
+            return null
+        }
+        val kind = when {
+            url != null && (hasOpenVerb || bareUrlAsk) ->
+                BrowserIntentKind.NAVIGATE
+            // "ব্রাউজারে পিছনে যাও" carries the open verb যাও but is
+            // page actuation, not a surface-only open.
+            hasActVerb && !Regex(
+                "খোলো|খুলো|খুলুন|open|launch|show|দেখাও",
+                RegexOption.IGNORE_CASE,
+            ).containsMatchIn(text) -> BrowserIntentKind.ACT
+            else -> BrowserIntentKind.OPEN
+        }
+        return BrowserIntent(
+            kind = kind,
+            url = if (kind == BrowserIntentKind.NAVIGATE) url else null,
+            restrictTools = !mixedWithWork,
+        )
+    }
+
+    /** True when [prompt] asks for in-app browser work. */
+    fun isBrowserWork(prompt: String): Boolean =
+        detectBrowserIntent(prompt) != null
+
     /**
      * Model tier for one user prompt (site classifyTask + intent
      * gate): greeting / casual / pure explanation -> [TaskClass.CHAT]
-     * (cheap chain, never Hydrogen); explicit plan/review or
-     * reasoning -> [TaskClass.PLANNING]; build/code work ->
-     * [TaskClass.CODING]; anything else is chat on the cheap chain
-     * (tools stay available — only the model tier differs, so a
-     * misread costs quality, never capability).
+     * (cheap chain, never Hydrogen); browser work ("ব্রাউজার খোলো",
+     * "open youtube") -> [TaskClass.CHEAP], the tool-capable cheap
+     * chain — never CHAT (a casual/no-tool read is how the browser
+     * ask ended up running file tools) and never CODING/Hydrogen;
+     * explicit plan/review or reasoning -> [TaskClass.PLANNING];
+     * build/code work -> [TaskClass.CODING]; anything else is chat
+     * on the cheap chain (tools stay available — only the model
+     * tier differs, so a misread costs quality, never capability).
+     * A mixed browser+coding turn keeps its coding classification;
+     * only a sole browser ask ([BrowserIntent.restrictTools])
+     * short-circuits here.
      */
     fun classifyPrompt(prompt: String): TaskClass {
         val trimmed = prompt.trim()
@@ -389,6 +577,14 @@ object Providers {
             clean.split(Regex("\\s+")).size <= 8
         ) {
             return TaskClass.CHAT
+        }
+        // Browser work before explanation/coding: "open
+        // https://…" carries a URL (coding by URL_OR_CODE_RE) and
+        // "ব্রাউজার খোলো" matches nothing (chat) — both are CHEAP
+        // tool work. Mixed browser+coding turns fall through so
+        // the coding half keeps its tier.
+        if (detectBrowserIntent(trimmed)?.restrictTools == true) {
+            return TaskClass.CHEAP
         }
         // Pure explanation (site STEP 7): cheap direct answer, unless
         // a build/change verb or the user's own code keeps it work.

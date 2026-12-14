@@ -25,6 +25,7 @@ import com.farid.websitebuilder.bg.PendingTurnStore
 import com.farid.websitebuilder.bg.ResumeCheckWorker
 import com.farid.websitebuilder.chat.AgentEngine
 import com.farid.websitebuilder.chat.AgentEngineConfig
+import com.farid.websitebuilder.chat.BuildScaffold
 import com.farid.websitebuilder.chat.ChatSync
 import com.farid.websitebuilder.chat.ChatWorkspaceStore
 import com.farid.websitebuilder.chat.SessionStore
@@ -35,6 +36,7 @@ import com.farid.websitebuilder.net.ModelCatalog
 import com.farid.websitebuilder.net.Providers
 import com.farid.websitebuilder.net.Router
 import com.farid.websitebuilder.net.TaskClass
+import com.farid.websitebuilder.skills.SkillStore
 import com.farid.websitebuilder.ui.MainActivity
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -86,6 +88,8 @@ class App : Application() {
 
     /** Per-chat Firestore sync; no-ops signed-out / unconfigured. */
     private val chatSync by lazy { ChatSync(this, sessionStore) }
+    /** Bundled skills for the build-turn preload (BuildScaffold). */
+    private val skillStore by lazy { SkillStore.fromContext(this) }
     private val keyStore by lazy { KeyStore(this) }
     private val keyPool by lazy { KeyPool(this, keyStore) }
 
@@ -590,6 +594,12 @@ class App : Application() {
         // the mode buttons have not written it yet.
         runCatching { Prefs.get(this).agentMode = mode }
         progress(job.label)
+        // Site build parity: deterministic scaffold + top-3 skill
+        // preload + PLAN.md/tasks.md before the loop starts
+        // (chat/BuildScaffold.kt). Non-build turns seed nothing.
+        val scaffoldSuffix = buildScaffoldSuffix(
+            sessionId, mode, pending.text,
+        )
         val engine = newEngine(sessionId, mode, userText = pending.text)
         registerActiveEngine(sessionId, engine, EngineKind.TYPED)
         val result = try {
@@ -599,7 +609,9 @@ class App : Application() {
                     userText = pending.text,
                     history = sessionStore.messages(sessionId).takeLast(40),
                     mode = mode,
-                    systemPrompt = systemPromptFor(mode),
+                    systemPrompt = systemPromptWithScaffold(
+                        mode, scaffoldSuffix,
+                    ),
                     persist = true,
                     // Job id as idempotency key: a resume re-run of
                     // this job returns the finished reply instead of
@@ -607,6 +619,11 @@ class App : Application() {
                     clientTurnId = job.jobId,
                     preAuthorizedProjectEdits =
                         pending.preAuthorizedProjectEdits,
+                    // Audit B2: checkpoint continuation computed
+                    // by AgentWorkService.beginBuildResume; the
+                    // engine appends it to the system prompt so
+                    // the resumed build continues, not restarts.
+                    resumeContext = job.resumePrompt,
                 ),
             ) { event -> onEngineEvent(sessionId, event, progress) }
         } catch (e: CancellationException) {
@@ -751,6 +768,10 @@ class App : Application() {
         val mode = AgentEngine.effectiveMode(
             Prefs.get(this).agentMode, spoken,
         )
+        // Same scaffold/preload seeding as a typed build turn.
+        val scaffoldSuffix = buildScaffoldSuffix(
+            sessionId, mode, spoken,
+        )
         val engine = newEngine(
             sessionId, mode, spoken = true, userText = spoken,
         )
@@ -770,7 +791,9 @@ class App : Application() {
                         consumeLivePreAuthorizedEdits(sessionId),
                     // Same honest capability notes as a typed turn
                     // (image mode must say so on voice turns too).
-                    systemPrompt = systemPromptFor(mode),
+                    systemPrompt = systemPromptWithScaffold(
+                        mode, scaffoldSuffix,
+                    ),
                     persist = true,
                 ),
             ) { event ->
@@ -930,6 +953,45 @@ class App : Application() {
         MainActivity.MODE_IMAGE -> AgentMode.IMAGE
         MainActivity.MODE_SEARCH -> AgentMode.SEARCH
         else -> AgentMode.CODER
+    }
+
+    /**
+     * Build-turn preparation (chat/BuildScaffold.kt): seeds the
+     * deterministic React+TS+Tailwind scaffold (plain HTML only
+     * on an explicit ask / existing HTML project), preloads the
+     * top-3 matching skills + frontend-developer, and persists
+     * PLAN.md/tasks.md. Returns the system-prompt suffix, or ""
+     * for a non-build turn. Fail-safe: a seeding failure never
+     * fails the turn — it proceeds exactly as before.
+     */
+    private fun buildScaffoldSuffix(
+        sessionId: String,
+        mode: AgentMode,
+        userText: String,
+    ): String = runCatching {
+        BuildScaffold.prepare(
+            files = workspaceStore.ensureWorkspace(sessionId).files,
+            prompt = userText,
+            mode = mode,
+            skillStore = skillStore,
+            projectName = sessionId,
+        )?.systemPromptSuffix.orEmpty()
+    }.getOrDefault("")
+
+    /**
+     * The mode's system prompt plus the scaffold suffix. With no
+     * suffix this is exactly [systemPromptFor] (null = engine
+     * default); with one, the default prompt is made explicit so
+     * the suffix has something to append to.
+     */
+    private fun systemPromptWithScaffold(
+        mode: AgentMode,
+        scaffoldSuffix: String,
+    ): String? = if (scaffoldSuffix.isBlank()) {
+        systemPromptFor(mode)
+    } else {
+        (systemPromptFor(mode)
+            ?: AgentEngine.DEFAULT_SYSTEM_PROMPT) + scaffoldSuffix
     }
 
     /** Honest capability notes for modes with no on-device backend yet. */

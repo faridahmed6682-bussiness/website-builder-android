@@ -180,6 +180,10 @@ class FrontendDesignGate {
         private val WRITE_TOOLS: Set<String> = setOf(
             ToolDefs.WRITE_FILE,
             ToolDefs.EDIT_FILE,
+            // Extra build writes land frontend files too; the
+            // engine passes move_file's destination as the path.
+            "multi_replace",
+            "move_file",
             ToolDefs.GITHUB_WRITE_FILE,
             ToolDefs.GITHUB_PUSH_FILES,
         )

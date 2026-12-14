@@ -704,6 +704,33 @@ object VoiceCommands {
             .filter { it.isNotBlank() }
             .distinctBy { it.lowercase() }
 
+    /** How long MainActivity waits for the service to confirm a call
+     *  start (inCall=true) before treating the optimistic UI state as
+     *  a failed start. Past the system's ~5 s FGS promotion deadline:
+     *  a start not confirmed by then was refused/killed. */
+    const val CALL_START_CONFIRM_TIMEOUT_MS = 6_000L
+
+    /**
+     * Unconfirmed-start latch guard: MainActivity paints callActive=true
+     * optimistically when it fires startForegroundService. If promotion
+     * is then refused (while-in-use mic rule, focus denied, permission
+     * revoked), the service never enters inCall and — before the
+     * terminal-state emission in LiveCallService — no state change ever
+     * arrived to clear the optimistic flag, so every later phone-icon
+     * tap only reopened the panel and never retried the call. Clear the
+     * optimistic state once the confirm window passes with the service
+     * still not in a call.
+     */
+    fun shouldClearUnconfirmedCall(
+        optimisticActive: Boolean,
+        serviceInCall: Boolean,
+        startedAtMs: Long,
+        nowMs: Long,
+        timeoutMs: Long = CALL_START_CONFIRM_TIMEOUT_MS,
+    ): Boolean =
+        optimisticActive && !serviceInCall && startedAtMs > 0L &&
+            nowMs - startedAtMs >= timeoutMs
+
     fun tapAction(muted: Boolean, focusSuspended: Boolean): TapAction =
         if (muted && !focusSuspended) {
             TapAction.UNMUTE_ONLY

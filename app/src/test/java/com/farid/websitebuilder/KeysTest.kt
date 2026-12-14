@@ -670,7 +670,7 @@ class KeysCodecHardeningTest {
 
     @Test
     fun `bulk cap keeps first tokens and counts dropped`() {
-        val many = (1..250).map { "token-$it" }
+        val many = (1..KeyCodec.MAX_BULK_TOKENS + 50).map { "token-$it" }
         val (kept, dropped) = KeyCodec.capBulk(many)
         assertEquals(KeyCodec.MAX_BULK_TOKENS, kept.size)
         assertEquals(50, dropped)
@@ -1104,10 +1104,11 @@ class KeysPass4FixesTest {
         )
         assertEquals(listOf("not-a-key", GROQ_1), remainder)
         // Over-cap tokens are remainder too.
-        val many = (1..205).joinToString("\n") { "token-$it" }
+        val many = (1..KeyCodec.MAX_BULK_TOKENS + 5)
+            .joinToString("\n") { "token-$it" }
         val capped = KeyCodec.bulkRemainder(
             many,
-            List(200) { AddKeyResult.Added(masked) },
+            List(KeyCodec.MAX_BULK_TOKENS) { AddKeyResult.Added(masked) },
         )
         assertEquals(5, capped.size)
         // Char-cap boundary: partial tail token never parses.

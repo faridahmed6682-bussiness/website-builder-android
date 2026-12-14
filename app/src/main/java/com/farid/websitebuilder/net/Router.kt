@@ -348,9 +348,13 @@ class NoProviderAvailableException(
 )
 
 /**
- * A stream failed AFTER visible content was already emitted. The router
- * does not silently restart on another model (the UI would show the text
- * twice); the caller decides whether to retry the whole turn.
+ * A stream failed AFTER visible content was already emitted with a
+ * request-shaped error that would fail identically on every
+ * candidate. Recoverable failures (429/401/403/408/5xx/transport/
+ * truncated stream) do NOT throw this: the router falls through to
+ * the next Gmail/key/model and the caller rolls the partial round
+ * text back on onAttempt, so a mid-build lane death no longer ends
+ * the turn.
  */
 class PartialStreamException(
     val causeError: ApiException,
@@ -500,7 +504,13 @@ class Router(
         explicit: ModelRef? = null,
         preferFree: Boolean = false,
         allowKeyless: Boolean = true,
-        maxAttempts: Int = 24,
+        // Gmail-wise rotation budget: the owner pool is 20-30
+        // Gmails x several projects, so a 24-attempt cap died
+        // inside the FIRST candidate's key walk (429 -> next
+        // Gmail/key) before a working key/model/lane was ever
+        // reached — the build turn stopped after its first tool
+        // round. The total deadline still bounds the walk.
+        maxAttempts: Int = 120,
         deadlineMs: Long? = null,
         idleDeadlineMs: Long = DEFAULT_IDLE_DEADLINE_MS,
         totalDeadlineMs: Long? = null,
@@ -524,18 +534,25 @@ class Router(
             trainsOnPrompts: Boolean,
         ) -> Unit = { _, _, _ -> },
     ): RoutedResult {
+        // Audit B4: every retry dimension is hard-bounded here,
+        // whatever the caller asked for — an unbounded/overflowed
+        // total or attempt count must not turn the key walk into
+        // an hours-long quota burn. Caps match the documented
+        // task defaults (coding total / default idle / the
+        // Gmail-rotation attempt budget).
+        val boundedMaxAttempts = maxAttempts.coerceIn(0, MAX_ATTEMPTS)
         val callerTotalMs = totalDeadlineMs ?: deadlineMs
-        val totalCapMs = callerTotalMs ?: when (task) {
+        val totalCapMs = (callerTotalMs ?: when (task) {
             TaskClass.CODING, TaskClass.PLANNING -> CODING_TOTAL_DEADLINE_MS
             else -> DEFAULT_TOTAL_DEADLINE_MS
-        }
+        }).coerceIn(0L, MAX_TOTAL_DEADLINE_MS)
         // Legacy single-budget callers get idle == min(default, total)
         // so their one number bounds both, as it did pre-M3.
-        val idleMs = if (totalDeadlineMs == null && deadlineMs != null) {
+        val idleMs = (if (totalDeadlineMs == null && deadlineMs != null) {
             minOf(idleDeadlineMs, deadlineMs)
         } else {
             idleDeadlineMs
-        }
+        }).coerceIn(1L, MAX_IDLE_DEADLINE_MS)
         val deadline = clock() + totalCapMs
         cooldowns.prune(clock())
 
@@ -600,7 +617,15 @@ class Router(
                 }
             }
             for (index in indices) {
-                if (attempts >= maxAttempts || clock() >= deadline) break
+                if (attempts >= boundedMaxAttempts ||
+                    clock() >= deadline ||
+                    // Audit B4: a retry starting with <1 s of
+                    // budget only burns an RPM reservation on a
+                    // deadline kill; the first attempt is exempt
+                    // (a caller may legitimately budget <1 s).
+                    (attempts > 0 &&
+                        deadline - clock() < MIN_RETRY_REMAINING_MS)
+                ) break
                 if (transportAborted()) break
                 val candidate = candidates[index]
                 val provider = Providers.byId(candidate.providerId) ?: continue
@@ -696,7 +721,7 @@ class Router(
                     val cached = discoveryCache[provider.id]
                     val cacheLive = cached != null &&
                         cached.first > discoveryNow
-                    if (!cacheLive && attempts + 2 > maxAttempts) continue
+                    if (!cacheLive && attempts + 2 > boundedMaxAttempts) continue
                 }
                 val discoveryKey = usableKeys.firstOrNull()
                     ?: keys.firstOrNull()
@@ -725,7 +750,11 @@ class Router(
                 if (ModelCatalog.isLiveModelId(model)) continue
 
                 for (key in keys) {
-                    if (attempts >= maxAttempts || clock() >= deadline) break
+                    if (attempts >= boundedMaxAttempts ||
+                        clock() >= deadline ||
+                        (attempts > 0 &&
+                            deadline - clock() < MIN_RETRY_REMAINING_MS)
+                    ) break
                     if (transportAborted()) break
                     val attemptStartMs = clock()
                     val stateId = key?.id ?: laneId(provider.id)
@@ -931,7 +960,9 @@ class Router(
                                 }
                                 if (e.mentionsTools && sendTools.isNotEmpty() &&
                                     !toolRetryUsed && !emitted &&
-                                    attempts < maxAttempts && clock() < deadline
+                                    attempts < boundedMaxAttempts &&
+                                    deadline - clock() >=
+                                    MIN_RETRY_REMAINING_MS
                                 ) {
                                     // The bare retry is a second real
                                     // request: reserve for it too, or it
@@ -1009,7 +1040,37 @@ class Router(
                                 // so the next candidate cannot
                                 // duplicate visible text.
                                 val emptyReply = syntheticEmptyReply
-                                if (emitted && !emptyReply) {
+                                // Stream-end recovery: visible text
+                                // already streamed, then the lane
+                                // died (429/401/403 key-shaped,
+                                // 408/5xx/transport/truncated
+                                // stream). Throwing Partial here
+                                // killed the whole build turn after
+                                // its plan + first tools even with
+                                // hundreds of keys left. The engine
+                                // rolls the round's text back on
+                                // onAttempt (>1) and the final
+                                // bubble replaces the partial, so
+                                // recoverable failures fall through
+                                // to the next Gmail/key/model like
+                                // any other failure. Only
+                                // request-shaped errors (generic
+                                // 400 etc., which would fail
+                                // identically everywhere) stay
+                                // Partial.
+                                val recoverablePartial =
+                                    e.isRateLimited ||
+                                        e.httpStatus == 401 ||
+                                        e.httpStatus == 403 ||
+                                        e.httpStatus == 408 ||
+                                        e.isInvalidKey ||
+                                        isTransport ||
+                                        ((e.httpStatus ?: 0) >= 500) ||
+                                        (e.isLocalDeadline &&
+                                            clock() < deadline)
+                                if (emitted && !emptyReply &&
+                                    !recoverablePartial
+                                ) {
                                     throw PartialStreamException(e, trainsAttempted)
                                 }
                                 // Pass-3 H1/M4/M9: model/provider/
@@ -1818,6 +1879,11 @@ class Router(
         private const val CODING_TOTAL_DEADLINE_MS = 600_000L
         private const val DEFAULT_TOTAL_DEADLINE_MS = 180_000L
         private const val DEFAULT_IDLE_DEADLINE_MS = 180_000L
+        // Audit B4 hard bounds on caller-supplied retry budgets.
+        private const val MAX_ATTEMPTS = 120
+        private const val MAX_TOTAL_DEADLINE_MS = CODING_TOTAL_DEADLINE_MS
+        private const val MAX_IDLE_DEADLINE_MS = DEFAULT_IDLE_DEADLINE_MS
+        private const val MIN_RETRY_REMAINING_MS = 1_000L
         private const val DISCOVERY_TIMEOUT_MS = 8_000L
         private const val MIN_DISCOVERY_REMAINING_MS = 1_000L
         private const val MAX_COOLDOWN_JSON_CHARS = 1_048_576

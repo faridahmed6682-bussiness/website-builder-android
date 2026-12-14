@@ -1,5 +1,17 @@
 package com.farid.websitebuilder.chat
 
+import com.farid.websitebuilder.agents.AgentRole
+import com.farid.websitebuilder.agents.MAX_ACCEPTANCE_CHARS
+import com.farid.websitebuilder.agents.MAX_ARCHITECTURE_CHARS
+import com.farid.websitebuilder.agents.MAX_DEPENDS_ON
+import com.farid.websitebuilder.agents.MAX_FILES_PER_SLICE
+import com.farid.websitebuilder.agents.MAX_FILE_PATH_CHARS
+import com.farid.websitebuilder.agents.MAX_GOAL_CHARS
+import com.farid.websitebuilder.agents.MAX_SLICES
+import com.farid.websitebuilder.agents.MAX_SLICE_ID_CHARS
+import com.farid.websitebuilder.agents.MAX_SLICE_PROMPT_CHARS
+import com.farid.websitebuilder.agents.MAX_SLICE_TITLE_CHARS
+import com.farid.websitebuilder.agents.MIN_SLICES
 import com.farid.websitebuilder.connectors.isExecutableConfigPath
 import com.farid.websitebuilder.core.AgentMode
 import com.farid.websitebuilder.core.Json
@@ -30,6 +42,16 @@ object ToolDefs {
     const val LIST_FILES = "list_files"
     const val SEARCH_FILES = "search_files"
     const val DELETE_FILE = "delete_file"
+
+    /**
+     * Deterministic on-device build check (chat/BuildVerify.kt).
+     * [VERIFY_BUILD] is the coordinator-facing name, [RUN_CHECK]
+     * the same check under the name tester/reviewer slices use;
+     * both dispatch to BuildVerify and share one repair-round
+     * budget in the engine, so alternating names cannot evade it.
+     */
+    const val VERIFY_BUILD = "verify_build"
+    const val RUN_CHECK = "run_check"
 
     const val BROWSE_NAVIGATE = "browse_navigate"
     const val BROWSE_SNAPSHOT = "browse_snapshot"
@@ -111,6 +133,37 @@ object ToolDefs {
      */
     val SKILL_TOOLS: Set<String> = setOf(READ_SKILL, LIST_SKILLS)
 
+    /** Build-check aliases; pure read, no confirmation. */
+    val VERIFY_TOOLS: Set<String> = setOf(VERIFY_BUILD, RUN_CHECK)
+
+    /**
+     * Site-parity build tools (chat/ExtraBuildTools.kt owns the
+     * schemas/executor/policy; names folded in here so advertised
+     * == dispatchable): analyze/read-multiple/multi-replace/move/
+     * delete-dir/generate-image/plan.
+     */
+    val EXTRA_BUILD_TOOLS: Set<String> = ExtraBuildTools.NAMES
+
+    /**
+     * Durable memory/goal/reminder tools (chat/MemoryTools.kt).
+     * Advertised only when the engine wires the executor
+     * (includeMemoryTools), CODER/GENERAL only, never subagents.
+     */
+    val MEMORY_TOOLS: Set<String> = MemoryTools.ALL_NAMES
+
+    /**
+     * Local project version snapshots (chat/ProjectVersions.kt):
+     * save/list only as agent tools — restore/delete stay in the
+     * menu UI behind their own confirm dialogs, never model-run.
+     * Advertised only when wiring injects the session store
+     * (includeVersionTools).
+     */
+    const val SAVE_VERSION_SNAPSHOT = "save_version_snapshot"
+    const val LIST_VERSIONS = "list_versions"
+    val VERSION_TOOLS: Set<String> = setOf(
+        SAVE_VERSION_SNAPSHOT, LIST_VERSIONS,
+    )
+
     /** Synthetic name echoed for blank/unknown/unadvertised calls. */
     const val UNKNOWN_TOOL = "unknown_tool"
 
@@ -120,7 +173,8 @@ object ToolDefs {
         BROWSE_NAVIGATE, BROWSE_SNAPSHOT, BROWSE_READ_TEXT, BROWSE_CLICK,
         BROWSE_TYPE, BROWSE_BACK, BROWSE_RELOAD, BROWSE_SCROLL,
         DELEGATE_SLICES, ASK_QUESTION, WEB_SEARCH, WEB_FETCH,
-    ) + GITHUB_TOOLS + GOOGLE_TOOLS + SKILL_TOOLS
+    ) + GITHUB_TOOLS + GOOGLE_TOOLS + SKILL_TOOLS + VERIFY_TOOLS +
+        EXTRA_BUILD_TOOLS + MEMORY_TOOLS + VERSION_TOOLS
 
     val READ_ONLY_FILE_TOOLS: Set<String> = setOf(READ_FILE, LIST_FILES, SEARCH_FILES)
 
@@ -155,7 +209,11 @@ object ToolDefs {
         WRITE_FILE, EDIT_FILE, DELETE_FILE, DELEGATE_SLICES, ASK_QUESTION,
         BROWSE_CLICK, BROWSE_TYPE, BROWSE_NAVIGATE, BROWSE_BACK,
         BROWSE_RELOAD, WEB_FETCH,
-    ) + GITHUB_WRITE_TOOLS
+        // Plan persists/shows via the engine sink; an identical
+        // repeat is a duplicate, not progress.
+        ExtraBuildTools.PLAN, SAVE_VERSION_SNAPSHOT,
+    ) + GITHUB_WRITE_TOOLS + ExtraBuildTools.SIDE_EFFECTING_TOOLS +
+        MemoryTools.SIDE_EFFECTING_NAMES
 
     /**
      * Tools that read private data (mail, files, repo, live page).
@@ -164,6 +222,8 @@ object ToolDefs {
      */
     val PRIVATE_READ_TOOLS: Set<String> =
         READ_ONLY_FILE_TOOLS + GITHUB_READ_TOOLS + GOOGLE_TOOLS +
+            VERIFY_TOOLS + ExtraBuildTools.PRIVATE_READ_TOOLS +
+            MemoryTools.READ_ONLY_NAMES + setOf(LIST_VERSIONS) +
             setOf(BROWSE_SNAPSHOT, BROWSE_READ_TEXT)
 
     /**
@@ -182,7 +242,12 @@ object ToolDefs {
      * never subagents). [includeSkills] advertises the bundled
      * skill tools (CODER and GENERAL) once the engine wires the
      * skill store dispatch; default off keeps advertised ==
-     * dispatchable until then.
+     * dispatchable until then. Extra build tools dispatch in the
+     * engine against the project sandbox (always present), so
+     * [includeExtraBuildTools] defaults on and mode-gates via
+     * [ExtraBuildTools.allowedNames]; memory/version tools need
+     * injected executors, so they default off until wiring
+     * supplies them (CODER/GENERAL only, never IMAGE/SEARCH).
      */
     fun allowedNames(
         mode: AgentMode,
@@ -193,12 +258,16 @@ object ToolDefs {
         includeAskQuestion: Boolean,
         googleToolNames: Set<String> = emptySet(),
         includeSkills: Boolean = false,
+        includeExtraBuildTools: Boolean = true,
+        includeMemoryTools: Boolean = false,
+        includeVersionTools: Boolean = false,
     ): Set<String> {
         val googleNames = googleToolNames intersect GOOGLE_TOOLS
         val names = LinkedHashSet<String>()
         when (mode) {
             AgentMode.CODER -> {
                 names.addAll(READ_ONLY_FILE_TOOLS)
+                names.addAll(VERIFY_TOOLS)
                 names.addAll(setOf(WRITE_FILE, EDIT_FILE, DELETE_FILE))
                 if (includeBrowser) names.addAll(BROWSER_TOOLS)
                 if (includeGitHub) names.addAll(GITHUB_TOOLS)
@@ -208,6 +277,7 @@ object ToolDefs {
             }
             AgentMode.GENERAL -> {
                 names.addAll(READ_ONLY_FILE_TOOLS)
+                names.addAll(VERIFY_TOOLS)
                 if (includeBrowser) names.addAll(BROWSER_TOOLS)
                 if (includeGitHub) names.addAll(GITHUB_READ_TOOLS)
                 names.addAll(googleNames)
@@ -222,6 +292,15 @@ object ToolDefs {
             AgentMode.SEARCH -> {
                 if (includeBrowser) names.addAll(BROWSER_READ_TOOLS)
             }
+        }
+        if (includeExtraBuildTools) {
+            names.addAll(ExtraBuildTools.allowedNames(mode))
+        }
+        // Memory + version snapshots: private on-device state,
+        // CODER/GENERAL only (never IMAGE/SEARCH, never slices).
+        if (mode == AgentMode.CODER || mode == AgentMode.GENERAL) {
+            if (includeMemoryTools) names.addAll(MEMORY_TOOLS)
+            if (includeVersionTools) names.addAll(VERSION_TOOLS)
         }
         if (includeAskQuestion) names.add(ASK_QUESTION)
         if (includeWebSearch) {
@@ -372,7 +451,8 @@ object ToolDefs {
                     (urlHostLength(url) - 24).coerceAtLeast(0)
             }
             WEB_SEARCH -> args.optString("query").length
-            else -> 0
+            // The image prompt leaves the device (Pollinations).
+            else -> ExtraBuildTools.outboundChars(name, args)
         }
 
     fun isExfilRisk(
@@ -395,19 +475,93 @@ object ToolDefs {
                     url.length > 160
             }
             WEB_SEARCH -> args.optString("query").length > 80
-            else -> false
+            else -> ExtraBuildTools.isExfilRisk(
+                name, args, outboundCharsBefore,
+            )
         }
     }
 
     /**
+     * Whether [path] is secret-shaped (never merely executable
+     * config): `.env*`, credential/key files, `.git/` internals.
+     * Writing one always needs confirmation, build or not.
+     */
+    fun isSecretPath(path: String): Boolean {
+        val normalized = path.trim().replace('\\', '/').lowercase()
+            .removePrefix("./")
+        if (normalized.isBlank()) return true // fail closed
+        val segments = normalized.split('/').filter { it.isNotEmpty() }
+        val base = segments.lastOrNull() ?: return true
+        if (segments.any { it == ".git" }) return true
+        return base == ".env" || base.startsWith(".env.") ||
+            base == ".envrc" ||
+            base in setOf(
+                ".npmrc", ".pypirc", ".netrc", "credentials",
+                "credentials.json", "id_rsa", "id_ed25519", "id_ecdsa",
+            ) ||
+            base.startsWith("credentials.") ||
+            base.startsWith("secret") ||
+            listOf(
+                ".pem", ".key", ".p12", ".pfx", ".keystore", ".jks",
+            ).any { base.endsWith(it) }
+    }
+
+    /**
+     * Ordinary website-build config a site build writes as a
+     * matter of course (manifest/lockfile + the JS tool configs
+     * the scaffold emits). These are executable-config-shaped for
+     * the GitHub fence ([isSensitivePath] stays fence-true), but
+     * locally they are the build itself, so they never raise a
+     * confirmation card.
+     */
+    fun isWebsiteBuildConfigPath(path: String): Boolean {
+        val base = path.trim().replace('\\', '/').lowercase()
+            .substringAfterLast('/')
+        if (base in setOf(
+                "package.json", "package-lock.json", "pnpm-lock.yaml",
+                "yarn.lock", "pnpm-workspace.yaml", "index.html",
+                "jsconfig.json",
+            )
+        ) {
+            return true
+        }
+        if (base.startsWith("tsconfig") && base.endsWith(".json")) {
+            return true
+        }
+        val configStem = base.substringBefore(".config.")
+        return base.contains(".config.") && configStem in setOf(
+            "vite", "vitest", "tailwind", "postcss", "babel",
+            "eslint", "prettier", "next", "nuxt", "astro", "svelte",
+        )
+    }
+
+    /**
+     * Whether writing [path] locally needs a confirmation card:
+     * secret-shaped paths always; other sensitive/executable
+     * paths (CI workflows, shell scripts, Gradle/Docker, hooks)
+     * too — except ordinary website-build config, which is the
+     * build the user asked for. The engine's canonical-target
+     * gate must use this same predicate (not [isSensitivePath])
+     * or package.json/vite.config writes card again there.
+     */
+    fun requiresPathConfirmation(path: String): Boolean =
+        isSecretPath(path) ||
+            (isSensitivePath(path) && !isWebsiteBuildConfigPath(path))
+
+    /**
      * Whether one call needs explicit user confirmation before it
-     * runs (audit C1/H1/H2). Every edit and every overwrite or
-     * sensitive-path write is gated (a single-occurrence edit can
-     * gut a whole file; a new workflow/.env plants executable or
-     * secret config). Browser navigation/actuation is gated: it
-     * fires GETs and types into the signed-in browser. A fetch
-     * carrying a long query string is gated as an exfiltration
-     * channel. Pure reads of the current page/files never gate.
+     * runs. Website-build work never cards: creating, overwriting
+     * or editing project files (incl. package.json / vite.config)
+     * and delegating slices — coder slices included — run
+     * straight through, because the user asked for the build and
+     * the work is visible in the working panel. Cards stay for
+     * the destructive/secret/external cases: delete, secret or
+     * executable-config paths ([requiresPathConfirmation]),
+     * browser navigation/actuation in the signed-in browser,
+     * GitHub writes, and outbound calls that look like
+     * exfiltration after a private read (pass-4 H2 / pass-5 H3).
+     * [writeTargetExists] is kept for call-site compatibility;
+     * an overwrite alone no longer gates.
      */
     fun requiresConfirmation(
         name: String,
@@ -428,9 +582,50 @@ object ToolDefs {
         }
         return when (name) {
             DELETE_FILE -> true
-            WRITE_FILE -> writeTargetExists ||
-                isSensitivePath(args.optString("path"))
-            EDIT_FILE -> true
+            WRITE_FILE, EDIT_FILE ->
+                requiresPathConfirmation(args.optString("path"))
+            // ExtraBuildTools names (chat/ExtraBuildTools.kt),
+            // gated here too so folding them into the advertised
+            // set cannot resurrect build-write cards: multi_replace
+            // is an edit, move_file is a rename (gates only when
+            // it would overwrite or touch a gated path),
+            // delete_dir is a delete, generate_image sends the
+            // prompt off-device (external send: overwrite / gated
+            // destination / exfil-shaped prompt still card).
+            "multi_replace", "multi_replace_file_content" ->
+                requiresPathConfirmation(
+                    args.optString("path").ifBlank {
+                        args.optString("TargetFile")
+                    },
+                )
+            "move_file", "move" ->
+                args.optBoolean("overwrite", false) ||
+                    requiresPathConfirmation(
+                        args.optString("source_path").ifBlank {
+                            args.optString("SourcePath")
+                        },
+                    ) ||
+                    requiresPathConfirmation(
+                        args.optString("destination_path").ifBlank {
+                            args.optString("DestinationPath")
+                        },
+                    )
+            "delete_dir" -> true
+            "generate_image", "generate_image_pollinations" ->
+                args.optBoolean("overwrite", false) ||
+                    (args.optString("path").isNotBlank() &&
+                        // An image landing on any sensitive path
+                        // (package.json included) is not build
+                        // config writing; keep the fence predicate.
+                        isSensitivePath(args.optString("path"))) ||
+                    (privateDataRead &&
+                        (args.optString("prompt").ifBlank {
+                            args.optString("Prompt")
+                        }.length > 80 ||
+                            outboundCharsBefore +
+                            args.optString("prompt").ifBlank {
+                                args.optString("Prompt")
+                            }.length > EXFIL_OUTBOUND_BUDGET_CHARS))
             BROWSE_CLICK, BROWSE_TYPE, BROWSE_NAVIGATE,
             BROWSE_BACK, BROWSE_RELOAD -> true
             // Path-carried data gates too, not just a long query
@@ -441,8 +636,19 @@ object ToolDefs {
                 args.optString("url").length > 512
             WEB_SEARCH -> args.optString("query").length > 200
             in GITHUB_WRITE_TOOLS -> true
-            DELEGATE_SLICES -> (args["slices"]?.asArray()?.items ?: emptyList())
-                .any { it.asObject()?.optString("role") == "coder" }
+            // Delegation is build work the user asked for; the
+            // slices' own delete/secret/external calls still gate
+            // at their own dispatch. No card for spawning coders.
+            DELEGATE_SLICES -> false
+            // Memory/goals/reminders + version snapshots are
+            // local, reversible, user-asked state (MemoryTools /
+            // ProjectVersions); no card. Restore/delete of a
+            // snapshot is menu-only behind its own dialog.
+            in MEMORY_TOOLS -> MemoryTools.requiresConfirmation(name)
+            in VERSION_TOOLS -> false
+            ExtraBuildTools.ANALYZE_PROJECT,
+            ExtraBuildTools.READ_MULTIPLE_FILES,
+            ExtraBuildTools.PLAN -> false
             else -> false
         }
     }
@@ -488,7 +694,11 @@ object ToolDefs {
         WEB_FETCH to setOf("url"),
         READ_SKILL to setOf("name"),
         LIST_SKILLS to setOf("query"),
-    )
+        VERIFY_BUILD to setOf("round"),
+        RUN_CHECK to setOf("round"),
+        SAVE_VERSION_SNAPSHOT to setOf("label"),
+        LIST_VERSIONS to emptySet(),
+    ) + ExtraBuildTools.ARG_KEYS + MemoryTools.ARG_KEYS
 
     /**
      * The full advertised set. Turn off groups whose handler is not wired
@@ -506,6 +716,9 @@ object ToolDefs {
         allowedNames: Set<String>? = null,
         googleTools: List<ToolDef> = emptyList(),
         includeSkills: Boolean = false,
+        includeExtraBuildTools: Boolean = true,
+        includeMemoryTools: Boolean = false,
+        includeVersionTools: Boolean = false,
     ): List<ToolDef> = buildList {
         addAll(fileTools())
         if (includeBrowser) addAll(browserTools())
@@ -523,7 +736,42 @@ object ToolDefs {
             add(webFetch())
         }
         if (includeSkills) addAll(skillTools())
+        if (includeExtraBuildTools) addAll(ExtraBuildTools.toolDefs())
+        if (includeMemoryTools) addAll(MemoryTools.toolDefs())
+        if (includeVersionTools) addAll(versionTools())
     }.filter { allowedNames == null || it.name in allowedNames }
+
+    /**
+     * Local version snapshots for this chat's project. Save/list
+     * only: restoring or deleting a snapshot is the user's own
+     * menu action (ProjectExportUi confirm dialogs), never a
+     * model call. No confirmation card — a snapshot only copies
+     * project files inside the app sandbox.
+     */
+    fun versionTools(): List<ToolDef> = listOf(
+        tool(
+            SAVE_VERSION_SNAPSHOT,
+            "Save a local version snapshot of the current project " +
+                "files (inside the app only) so the user can " +
+                "restore it later from the menu. Call before a " +
+                "big redesign or risky rewrite. Saving again with " +
+                "no changes does not duplicate. This does not " +
+                "publish or send anything.",
+            props(
+                "label" to str(
+                    "Optional short label, e.g. \"before redesign\".",
+                    ProjectVersions.MAX_LABEL_CHARS,
+                ),
+            ),
+        ),
+        tool(
+            LIST_VERSIONS,
+            "List saved local version snapshots of this project " +
+                "(newest first) with labels, dates and sizes. " +
+                "Restoring one is done by the user from the menu.",
+            props(),
+        ),
+    )
 
     /**
      * Bundled skill playbooks (assets/skills). The system prompt
@@ -634,6 +882,37 @@ object ToolDefs {
                 "recursive" to bool("Delete a folder and its contents. Default false."),
             ),
             required = listOf("path"),
+        ),
+        verifyTool(VERIFY_BUILD),
+        verifyTool(RUN_CHECK),
+    )
+
+    /**
+     * One build-check definition per alias name. Static and
+     * deterministic (scaffold, index.html entry, import
+     * resolution, TSX balance, Tailwind pipeline) plus captured
+     * preview console errors; never a bundler build.
+     */
+    fun verifyTool(name: String): ToolDef = tool(
+        name,
+        "Verify the current project build deterministically on " +
+            "device: scaffold completeness, index.html entry/root, " +
+            "import and package.json resolution, TSX/JSX syntax " +
+            "balance, Tailwind pipeline, and captured preview " +
+            "console errors. Call after writing/editing site files " +
+            "and before claiming done. If it FAILs, fix only the " +
+            "listed errors, then call again with round incremented " +
+            "(max 3 repair rounds per turn, enforced by the app; " +
+            "verify_build and run_check are the same check). This " +
+            "is a static check, not a bundler build — never claim " +
+            "`vite build` passed.",
+        props(
+            "round" to int(
+                "Repair round, 1-3. Default 1; increment after " +
+                    "each fix. The app counts rounds itself, so " +
+                    "repeating round=1 does not reset the cap.",
+                1, 3,
+            ),
         ),
     )
 
@@ -889,50 +1168,94 @@ object ToolDefs {
         ),
     )
 
+    /**
+     * The parallel-coders tool (site omo_coordinate + parallelBuild
+     * parity). Schema caps are the agents constants themselves, so
+     * advertised == validated == executed; the role enum is
+     * [AgentRole] verbatim (tester included — it is a real read-only
+     * verification role, not a schema-only promise).
+     */
     fun delegateSlices(): ToolDef = tool(
         DELEGATE_SLICES,
-        "Run independent subagent slices in parallel and wait for their " +
-            "summaries. Use for work that splits cleanly (research, separate " +
-            "files). Coder slices must own disjoint file sets; subagents " +
-            "cannot ask the user, deploy, or delegate further. Do small or " +
-            "sequential work yourself instead.",
+        "Run subagent slices and wait for their summaries. DEFAULT " +
+            "FOR BUILDS: one batch shaped planner -> parallel coders " +
+            "-> tester. The planner slice (no files) writes the " +
+            "ARCHITECTURE/PARTS plan; 2-4 coder slices with DISJOINT " +
+            "file sets depends_on the planner and run in parallel, " +
+            "each on its own Gmail key group when available, writing " +
+            "to staging that merges sequentially with hold-back; a " +
+            "tester (and/or reviewer) slice depends_on the coders, " +
+            "is assigned the merged files, and verifies acceptance. " +
+            "Dependent slices receive their dependencies' results. " +
+            "Research slices investigate in parallel. Subagents " +
+            "cannot ask the user, deploy, or delegate further. Do " +
+            "small, single-file or strictly sequential work yourself " +
+            "instead; never split work that does not split cleanly.",
         props(
-            "goal" to str("Overall goal the slices serve.", 2_000),
+            "goal" to str("Overall goal the slices serve.", MAX_GOAL_CHARS),
             "architecture" to str(
                 "Shared contracts every slice must follow (file layout, " +
                     "interfaces, naming). Keep it short.",
-                8_000,
+                MAX_ARCHITECTURE_CHARS,
             ),
             "slices" to mapOf(
                 "type" to "array",
-                "description" to "1-8 independent slices.",
-                "minItems" to 1,
-                "maxItems" to 8,
+                "description" to "$MIN_SLICES-$MAX_SLICES slices. " +
+                    "Build shape: planner, then coders depends_on it, " +
+                    "then tester depends_on the coders.",
+                "minItems" to MIN_SLICES,
+                "maxItems" to MAX_SLICES,
                 "items" to mapOf(
                     "type" to "object",
                     "properties" to mapOf(
-                        "id" to str("Short unique slice id, e.g. \"s1\".", 64),
+                        "id" to str(
+                            "Short unique slice id, e.g. \"s1\".",
+                            MAX_SLICE_ID_CHARS,
+                        ),
                         "role" to mapOf(
                             "type" to "string",
-                            "enum" to listOf("research", "planner", "coder", "reviewer", "tester"),
-                            "description" to "Fixed subagent role.",
+                            "enum" to AgentRole.entries.map { it.id },
+                            "description" to "Fixed subagent role: " +
+                                "planner plans (no files), coder writes " +
+                                "its disjoint files, tester/reviewer " +
+                                "verify assigned files read-only, " +
+                                "research investigates.",
                         ),
-                        "title" to str("One-line slice title.", 200),
+                        "title" to str(
+                            "One-line slice title.",
+                            MAX_SLICE_TITLE_CHARS,
+                        ),
                         "files" to mapOf(
                             "type" to "array",
-                            "items" to mapOf("type" to "string", "maxLength" to 512),
-                            "maxItems" to 50,
-                            "description" to "Coder: disjoint files it may write. " +
-                                "Research/reviewer: files it may read.",
+                            "items" to mapOf(
+                                "type" to "string",
+                                "maxLength" to MAX_FILE_PATH_CHARS,
+                            ),
+                            "maxItems" to MAX_FILES_PER_SLICE,
+                            "description" to "Coder: disjoint files it " +
+                                "may write. Tester/reviewer/research: " +
+                                "files it may read (tester: required). " +
+                                "Planner: none.",
                         ),
                         "depends_on" to mapOf(
                             "type" to "array",
-                            "items" to mapOf("type" to "string", "maxLength" to 64),
-                            "maxItems" to 8,
-                            "description" to "Slice ids that must finish first.",
+                            "items" to mapOf(
+                                "type" to "string",
+                                "maxLength" to MAX_SLICE_ID_CHARS,
+                            ),
+                            "maxItems" to MAX_DEPENDS_ON,
+                            "description" to "Slice ids that must " +
+                                "finish (and merge) first; their " +
+                                "results are given to this slice.",
                         ),
-                        "prompt" to str("Complete, self-contained slice instructions.", 20_000),
-                        "acceptance" to str("How to tell the slice is done.", 2_000),
+                        "prompt" to str(
+                            "Complete, self-contained slice instructions.",
+                            MAX_SLICE_PROMPT_CHARS,
+                        ),
+                        "acceptance" to str(
+                            "How to tell the slice is done.",
+                            MAX_ACCEPTANCE_CHARS,
+                        ),
                     ),
                     "required" to listOf("id", "role", "title", "prompt"),
                     "additionalProperties" to false,

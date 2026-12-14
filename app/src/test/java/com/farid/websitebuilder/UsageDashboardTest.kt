@@ -18,7 +18,8 @@ import org.junit.Test
 /**
  * Usage dashboard aggregation ([buildUsageReport]): remaining
  * requests must mirror KeyPool's enforced budgets (Gemini per
- * group, Groq/OpenRouter shared), unknown-budget providers stay
+ * key/project, summed per Gmail group; Groq/OpenRouter shared),
+ * unknown-budget providers stay
  * unknown (never zero), and provider-reported credit is carried
  * through from the health snapshot. Fixtures are masked hints
  * only — no key values anywhere.
@@ -52,7 +53,7 @@ class UsageDashboardTest {
     )
 
     @Test
-    fun `gemini remaining is per group, unlabelled key is its own group`() {
+    fun `gemini remaining is per key, summed per gmail group`() {
         val report = buildUsageReport(
             statuses = listOf(
                 status("g1", KeyProvider.GEMINI, usesToday = 120, group = "Gmail1"),
@@ -63,18 +64,28 @@ class UsageDashboardTest {
             nowMs = now,
         )
         val gemini = report.providers.single()
-        // Group Gmail1: 500 - 150 = 350 left, shown on both its keys.
+        // Per key/project: g1 has 380 left, g2 has 470 left; the
+        // Gmail1 group (2 project keys, 1,000/day) has 850 left.
         val byId = gemini.rows.associateBy { it.status.key.id }
-        assertEquals(350, byId.getValue("g1").remainingRequests)
-        assertEquals(350, byId.getValue("g2").remainingRequests)
+        assertEquals(380, byId.getValue("g1").remainingRequests)
+        assertEquals(470, byId.getValue("g2").remainingRequests)
+        assertTrue(
+            byId.getValue("g1").remainingScope!!.contains("850"),
+        )
         // Unlabelled key spent its own 500: nothing left, not usable.
         assertEquals(0, byId.getValue("g3").remainingRequests)
         assertFalse(byId.getValue("g3").usableNow)
         assertTrue(byId.getValue("g1").usableNow)
-        // Provider total counts each group once: 350 + 0.
-        assertEquals(350, gemini.remainingRequests)
+        // Provider total is the sum of per-key remainders: 850 + 0.
+        assertEquals(850, gemini.remainingRequests)
         assertEquals(650, gemini.usesToday)
-        assertEquals(350, report.knownRemainingRequests)
+        assertEquals(850, report.knownRemainingRequests)
+        // Per-Gmail totals: Gmail1 (case-insensitive) + unlabelled.
+        val gmail1 = gemini.groups.single { it.group == "Gmail1" }
+        assertEquals(2, gmail1.keyCount)
+        assertEquals(150, gmail1.usesToday)
+        assertEquals(850, gmail1.remainingToday)
+        assertEquals(2, gmail1.usableCount)
         assertTrue(report.unknownRemainingProviders.isEmpty())
     }
 

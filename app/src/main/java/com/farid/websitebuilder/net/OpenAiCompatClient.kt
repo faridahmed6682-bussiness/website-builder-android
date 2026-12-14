@@ -1243,7 +1243,7 @@ class OpenAiCompatClient(
                 splitTopLevelObjects(body).forEach { handleChunk(it) }
             }
         } else {
-            readSseEvents(
+            val sawDone = readSseEvents(
                 source,
                 isCancelled = { handle.markCancelled() },
                 onActivity = { activity() },
@@ -1251,9 +1251,43 @@ class OpenAiCompatClient(
                 handleChunk(event.data)
                 true
             }
+            // Stream-end recovery: EOF with neither [DONE] nor a
+            // finish_reason is a truncated stream (lane died
+            // mid-reply), not a finished one. Returning the
+            // partial plan as success ended build turns after
+            // list_files/read_skill with no next round; a 502
+            // here lets the Router fall through to the next
+            // Gmail/key/model. Gemini's EOF terminator still
+            // sends finish_reason first, so it is unaffected.
+            // An entirely empty stream keeps the Router's
+            // empty-reply handling.
+            if (!sawDone && finishReason == null &&
+                !handle.markCancelled() &&
+                (content.isNotEmpty() || reasoning.isNotEmpty() ||
+                    tools.values.any { it.name.isNotEmpty() })
+            ) {
+                throw ApiException(
+                    provider.id, model, 502,
+                    "stream ended without finish (truncated reply)",
+                )
+            }
         }
 
         if (handle.markCancelled()) throw IOException("cancelled")
+        // A named tool call whose arguments never formed complete
+        // JSON is truncated/corrupt even if [DONE] arrived:
+        // executing it would fail argument parsing in the engine
+        // and burn a round; 502 routes to the next candidate.
+        if (tools.values.any {
+                it.name.isNotEmpty() && !it.isComplete &&
+                    it.lengthEstimate > 0
+            }
+        ) {
+            throw ApiException(
+                provider.id, model, 502,
+                "stream ended with incomplete tool-call arguments",
+            )
+        }
         return ChatResult(
             content = content.toString(),
             reasoning = reasoning.toString(),

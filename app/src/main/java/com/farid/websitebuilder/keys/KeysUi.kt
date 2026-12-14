@@ -430,9 +430,13 @@ private class KeysPanel(
         )
 
         bulkInput = EditText(context).apply {
-            hint = "Paste keys — one per line\n" +
+            hint = "Paste keys — one per line (up to " +
+                "${KeyCodec.MAX_BULK_TOKENS} at once)\n" +
                 "Gemini (AIza… / AQ.…), Groq (gsk_…), OpenRouter (sk-or-…), " +
-                "Jina AI (jina_…, optional) \u2014 detected automatically"
+                "Jina AI (jina_…, optional) \u2014 detected automatically\n" +
+                "Gmail-wise: put a header line like [gmail1@gmail.com] " +
+                "above that Gmail's keys, or label a line " +
+                "\"gmail1@gmail.com AIza…\""
             // Masked while pasting (M6): full keys must not sit in
             // plaintext for shoulder-surfing / accessibility readers.
             inputType = InputType.TYPE_CLASS_TEXT or
@@ -446,7 +450,7 @@ private class KeysPanel(
         column.addView(bulkInput, matchWrap(topMargin = dp(12)))
 
         groupInput = EditText(context).apply {
-            hint = "Gmail / group name (optional) — e.g. gmail1"
+            hint = "Gmail / group for unlabelled keys (optional) — e.g. gmail1"
             inputType = InputType.TYPE_CLASS_TEXT or
                 InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
@@ -481,8 +485,11 @@ private class KeysPanel(
                 "Note: a Jina AI key is optional — reading web pages works free " +
                     "without one; the key only raises the reader's rate limit. " +
                     "With Groq and OpenRouter, more keys do not mean more quota — " +
-                    "their daily limit is shared across all keys. With Gemini, keys from " +
-                    "different projects/Gmails get separate quota, so adding a group name helps. " +
+                    "their daily limit is shared across all keys. With Gemini, each " +
+                    "project key gets its own daily quota; label keys by Gmail " +
+                    "(header line or per-line label) and rotation interleaves " +
+                    "Gmail by Gmail instead of draining one Gmail first. " +
+                    "Re-pasting saved keys with Gmail labels regroups them. " +
                     "The clipboard is cleared after adding, but the key may remain in " +
                     "your keyboard's clipboard history.",
                 12f,
@@ -692,8 +699,20 @@ private class KeysPanel(
                     parts += "Storage not confirmed: $storageFailed " +
                         "(may be lost when the app closes)"
                 }
-                if (result.invalid - storageFailed > 0) {
-                    parts += "Invalid/incomplete: ${result.invalid - storageFailed}"
+                val poolFull = result.results.count {
+                    it is AddKeyResult.Invalid && it.reason == "pool-full"
+                }
+                if (poolFull > 0) {
+                    parts += "Pool full: $poolFull not taken " +
+                        "(maximum ${KeyCodec.MAX_KEYS_PER_PROVIDER} " +
+                        "keys per provider)"
+                }
+                if (result.invalid - storageFailed - poolFull > 0) {
+                    parts += "Invalid/incomplete: " +
+                        "${result.invalid - storageFailed - poolFull}"
+                }
+                if (result.groupCount > 0) {
+                    parts += "Gmail groups: ${result.groupCount}"
                 }
                 if (result.truncated > 0) {
                     parts += "Maximum ${KeyCodec.MAX_BULK_TOKENS} at a time — " +
@@ -816,7 +835,58 @@ private class KeysPanel(
                 return@launch
             }
             val now = System.currentTimeMillis()
+            // Pool summary + Gmail section headers: with 300+ keys
+            // a flat list is unreadable; statuses() already arrives
+            // in provider → Gmail-group order.
+            val groupUsage = KeyPoolRules.groupUsage(statuses, now)
+            val labelled = groupUsage.filter { it.group.isNotBlank() }
+            val summary = buildString {
+                append("${statuses.size} key(s)")
+                if (labelled.isNotEmpty()) {
+                    append(" • ${labelled.size} Gmail group(s)")
+                }
+                append(
+                    " • ${statuses.count { it.isUsable(now) }} usable now",
+                )
+                append(
+                    " • ${statuses.sumOf { it.usesToday }} used today",
+                )
+            }
+            listContainer.addView(
+                text(context, summary, 13f),
+                matchWrap(topMargin = dp(8)),
+            )
+            var lastSection: String? = null
             for (status in statuses) {
+                val section = status.key.provider.id + "|" +
+                    status.key.group.trim().lowercase()
+                if (section != lastSection) {
+                    lastSection = section
+                    val usage = groupUsage.firstOrNull {
+                        it.provider == status.key.provider &&
+                            it.group.trim().lowercase() ==
+                            status.key.group.trim().lowercase()
+                    }
+                    val title = buildString {
+                        append(status.key.provider.displayName)
+                        append(" • ")
+                        append(
+                            status.key.group.ifBlank { "No Gmail/group" },
+                        )
+                        if (usage != null) {
+                            append(" — ${usage.keyCount} key(s), ")
+                            append("${usage.usableCount} usable, ")
+                            append("${usage.usesToday} used today")
+                            usage.remainingToday?.let {
+                                append(", $it left today")
+                            }
+                        }
+                    }
+                    listContainer.addView(
+                        text(context, title, 14f, bold = true),
+                        matchWrap(topMargin = dp(16)),
+                    )
+                }
                 listContainer.addView(
                     keyRow(context, status, now),
                     matchWrap(topMargin = dp(12)),

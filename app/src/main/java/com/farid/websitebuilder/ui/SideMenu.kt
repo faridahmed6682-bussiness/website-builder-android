@@ -152,6 +152,12 @@ data class SideMenuCallbacks(
      * route elsewhere.
      */
     val onOpenUsage: (() -> Unit)? = null,
+    /**
+     * Open the current project's export/versions/deploy menu
+     * (ProjectExportUi: share/save ZIP, version snapshots,
+     * GitHub Pages / Render deploy). Null = row says so honestly.
+     */
+    val onOpenProject: (() -> Unit)? = null,
     /** A space row was tapped (selection + chat filter already applied). */
     val onOpenSpace: ((SideMenuSpace) -> Unit)? = null,
     /** A space was just created via the dialog (already persisted+selected). */
@@ -637,6 +643,7 @@ class SideMenuView(
     private val scrollContent: LinearLayout
     private var connectorsRow: View? = null
     private var usageRow: View? = null
+    private var projectRow: View? = null
 
     init {
         orientation = VERTICAL
@@ -797,6 +804,33 @@ class SideMenuView(
         usageRow = usage
         addView(
             usage,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+                .apply { setMargins(dp(8), dp(2), dp(8), dp(2)) },
+        )
+
+        // ---- Project row (pinned under Usage) --------------------------
+        // Current chat's project: share/save ZIP, version
+        // snapshots (save/restore/delete), deploy
+        // (ProjectExportUi, wired by MainActivity).
+        val project = actionRow(
+            glyph = "🗂",
+            glyphBackground = rounded(COLOR_PRIMARY_CONTAINER, 10),
+            title = "Project",
+            subtitle = "Export ZIP, versions, deploy",
+            trailing = "›",
+            selected = false,
+        ) {
+            val hook = callbacks.onOpenProject
+            if (hook != null) {
+                hook()
+            } else {
+                toast("Open a chat first — the project menu " +
+                    "is not linked yet.")
+            }
+        }
+        projectRow = project
+        addView(
+            project,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
                 .apply { setMargins(dp(8), dp(2), dp(8), dp(2)) },
         )
@@ -1127,6 +1161,18 @@ class SideMenuView(
                 listOf(
                     "usage", "token", "quota", "limit", "ব্যবহার",
                     "টোকেন", "লিমিট",
+                ),
+            )
+        ) {
+            VISIBLE
+        } else {
+            GONE
+        }
+        projectRow?.visibility = if (
+            !searching || keywordMatches(
+                listOf(
+                    "project", "export", "zip", "version",
+                    "snapshot", "deploy", "প্রজেক্ট", "জিপ",
                 ),
             )
         ) {

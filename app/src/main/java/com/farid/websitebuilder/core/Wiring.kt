@@ -2,8 +2,11 @@ package com.farid.websitebuilder.core
 
 import android.content.Context
 import com.farid.websitebuilder.agents.AgentRole
+import com.farid.websitebuilder.agents.DelegateEvent
+import com.farid.websitebuilder.agents.DelegateEventKind
 import com.farid.websitebuilder.agents.DelegateRequest
 import com.farid.websitebuilder.agents.MAX_FILES_PER_SLICE
+import com.farid.websitebuilder.agents.MAX_GOAL_CHARS
 import com.farid.websitebuilder.agents.MAX_SLICES
 import com.farid.websitebuilder.agents.MAX_SLICE_PROMPT_CHARS
 import com.farid.websitebuilder.agents.MAX_TIMEOUT_MS
@@ -29,14 +32,20 @@ import com.farid.websitebuilder.agents.canonicalisePath
 import com.farid.websitebuilder.bg.ToolConfirmationNotification
 import com.farid.websitebuilder.browser.BrowserController
 import com.farid.websitebuilder.chat.AgentEngine
+import com.farid.websitebuilder.chat.AgentToolPolicy
+import com.farid.websitebuilder.chat.BuildVerify
 import com.farid.websitebuilder.chat.AgentEngineConfig
 import com.farid.websitebuilder.chat.BrowserToolHandler
 import com.farid.websitebuilder.chat.ConfirmationOutcome
 import com.farid.websitebuilder.chat.DetailedConfirmationHandler
 import com.farid.websitebuilder.chat.ChatWorkspaceStore
 import com.farid.websitebuilder.chat.DelegateToolHandler
+import com.farid.websitebuilder.chat.ExtraBuildTools
 import com.farid.websitebuilder.chat.GoogleToolHandler
+import com.farid.websitebuilder.chat.MemoryToolExecutor
+import com.farid.websitebuilder.chat.MemoryTools
 import com.farid.websitebuilder.chat.ProjectFiles
+import com.farid.websitebuilder.chat.ProjectVersions
 import com.farid.websitebuilder.chat.SearchMatch
 import com.farid.websitebuilder.chat.QuestionHandler
 import com.farid.websitebuilder.chat.SessionStore
@@ -55,6 +64,7 @@ import com.farid.websitebuilder.keys.KeyPoolRules
 import com.farid.websitebuilder.keys.KeyProvider
 import com.farid.websitebuilder.keys.KeyStore
 import com.farid.websitebuilder.keys.StoredKey
+import com.farid.websitebuilder.net.CooldownStore
 import com.farid.websitebuilder.net.Http
 import com.farid.websitebuilder.net.KeyEntry
 import com.farid.websitebuilder.net.KeySource
@@ -66,6 +76,7 @@ import com.farid.websitebuilder.net.Providers
 import com.farid.websitebuilder.net.Router
 import com.farid.websitebuilder.net.TaskClass
 import com.farid.websitebuilder.skills.SkillStore
+import com.farid.websitebuilder.ui.PreviewConsoleLog
 import java.io.File
 import java.io.IOException
 import java.net.InetAddress
@@ -111,11 +122,14 @@ import com.farid.websitebuilder.net.ToolCall as WireToolCall
  *    interleaved, daily budgets honoured) plus lease/cooldown recording
  *    at the real HTTP call site (see [recordingInterceptor]);
  *  - browser: `browse_*` tools -> the browser tab's [BrowserController]
- *    (registered by MainActivity; the tab is hosted eagerly so the
- *    controller exists before the first turn);
+ *    (registered by MainActivity; always advertised — surfacing the
+ *    tab is what creates the controller when it was never hosted in
+ *    this process, audit B1);
  *  - delegate: `delegate_slices` -> [SubagentEngine] with a restricted
- *    per-role slice runner (staging writes for coders, base-hash
- *    hold-back merge) and live [sliceStates] for the ActivityFeed;
+ *    per-role slice runner (planner -> parallel coders on distinct
+ *    Gmail key groups -> tester; staging writes for coders, base-hash
+ *    hold-back merge, delegate events logged) and live [sliceStates]
+ *    for the ActivityFeed;
  *  - web: `web_fetch` is real (https, private hosts refused, HTML
  *    stripped) with a Jina AI reader fallback (`https://r.jina.ai/`
  *    + the same guarded URL, free with no key; an optional stored
@@ -150,13 +164,14 @@ object Wiring {
 
     /**
      * Auto-surface hook, registered by MainActivity while it exists:
-     * invoked on the first browse_navigate of a turn (after the
-     * confirmation gate, at dispatch) so the user watching the chat
-     * actually sees the page the agent opened. Returns true when
-     * the browser tab was shown (or already was); false leaves the
-     * per-turn latch unset so a later navigate can still surface
-     * once the user is back in the chat. Null (no activity) = the
-     * turn browses unseen, exactly as before.
+     * invoked before the first model round of a browser-work turn
+     * (AgentEngine, audit B1) and again at the first browse_* call
+     * if that surface did not show, so the user watching the chat
+     * actually sees the browser open — and hosting the tab creates
+     * the controller. Returns true when the browser tab was shown
+     * (or already was); false leaves the per-turn latch unset so a
+     * later browse_* call can still surface once the user is back
+     * in the chat. Null (no activity) = the turn browses unseen.
      */
     @Volatile
     var browserSurfaceHandler: (() -> Boolean)? = null
@@ -1029,14 +1044,33 @@ object Wiring {
         val prefs = context.applicationContext.getSharedPreferences(
             COOLDOWN_PREFS, Context.MODE_PRIVATE,
         )
+        // Audit B5: ONE cooldown store + persist hook for the
+        // shared router AND every per-coder router. Fresh
+        // per-coder stores meant parallel coders re-hit keys/
+        // lanes another coder had just parked/disabled, and
+        // their parks/budgets were never persisted.
+        val cooldowns = CooldownStore()
+        val onCooldownsChanged:
+            (Map<String, Map<String, Any>>) -> Unit = { snapshot ->
+                scheduleCooldownPersist(prefs, snapshot)
+            }
+        // Remember the key routing so delegateHandler can build
+        // per-coder routers pinned to distinct Gmail groups (same
+        // recording interceptor, so every send still leases/records
+        // through KeyPool exactly like the shared router).
+        registeredKeyRouting = RegisteredKeyRouting(
+            store = store, pool = pool, cache = cache,
+            recordingHttp = recordingHttp,
+            cooldowns = cooldowns,
+            onCooldownsChanged = onCooldownsChanged,
+        )
         val router = Router(
             keySource = KeyPoolKeySource(store, pool, cache),
+            cooldowns = cooldowns,
             clientFor = { provider ->
                 OpenAiCompatClient(provider, http = recordingHttp)
             },
-            onCooldownsChanged = { snapshot ->
-                scheduleCooldownPersist(prefs, snapshot)
-            },
+            onCooldownsChanged = onCooldownsChanged,
         )
         runCatching {
             normalizeCooldownJsonForRestore(
@@ -1131,11 +1165,13 @@ object Wiring {
         checkpointPrefs = context.getSharedPreferences(
             AgentEngine.CHECKPOINT_PREFS, Context.MODE_PRIVATE,
         ),
-        // Per-turn snapshot: no registered controller (browser tab
-        // destroyed under a background turn, recreate window) means
-        // browse_* is not advertised at all, instead of burning a
-        // round on a guaranteed "open the Browser tab" error.
-        browser = if (browserController != null) browserHandler() else null,
+        // Always advertised (audit B1): gating on a registered
+        // controller made a first-ever "ব্রাউজার খোলো" run file
+        // tools instead, because browse_* was never on offer and
+        // surfacing (which creates the controller) was unreachable.
+        // The handler surfaces first, waits for registration, and
+        // only then reports honestly if no controller appears.
+        browser = browserHandler(),
         delegate = delegateHandler(context, router, sessionId, config.preferFree, config.allowKeyless),
         questions = questionHandler(),
         webSearch = webSearchHandler(context, preferFree = config.preferFree),
@@ -1210,7 +1246,40 @@ object Wiring {
         // Bundled skills (slice H): read_skill/list_skills +
         // trigger injection + frontend-design gate.
         skillStore = SkillStore.fromContext(context),
+        // verify_build/run_check: captured preview console
+        // error/warn lines for this chat's project, latest load
+        // only (PreviewFragment clears per load, keyed by root).
+        previewConsoleEntries = { root ->
+            PreviewConsoleLog.verifyEntries(root.canonicalPath)
+        },
+        // Durable memory/goals/reminders (chat/MemoryTools.kt):
+        // shared executor, reminders re-armed once at creation.
+        // Extra build tools need no injection — the engine
+        // dispatches them against the project sandbox directly.
+        memoryTools = memoryToolExecutor(context),
+        // Local version snapshots (chat/ProjectVersions.kt):
+        // save/list agent tools for this chat; restore/delete
+        // stay in the menu UI behind confirm dialogs.
+        projectVersions = { id ->
+            runCatching {
+                ProjectVersions.forSession(context, id)
+            }.getOrNull()
+        },
     )
+
+    @Volatile
+    private var sharedMemoryTools: MemoryToolExecutor? = null
+
+    /**
+     * One memory executor per process: MemoryTools.create also
+     * re-arms pending reminders, which must not repeat per turn.
+     */
+    fun memoryToolExecutor(context: Context): MemoryToolExecutor =
+        sharedMemoryTools ?: synchronized(this) {
+            sharedMemoryTools ?: MemoryTools.create(
+                context.applicationContext,
+            ).also { sharedMemoryTools = it }
+        }
 
     /** Adapt connectors/GoogleToolExecutor to the chat port. */
     fun googleHandler(context: Context): GoogleToolHandler {
@@ -1244,29 +1313,80 @@ object Wiring {
 
     /**
      * One handler per engine, and one engine per turn, so the
-     * surface latch below is exactly "first browse_navigate of
-     * this turn": later navigates in the same turn never yank the
-     * user back to the browser after they returned to the chat.
+     * surface latch below is exactly "first surface of this
+     * turn": later browse_* calls never yank the user back to
+     * the browser after they returned to the chat.
+     *
+     * Surface runs BEFORE the controller check (audit B1): when
+     * the tab was never hosted in this process there is no
+     * controller until surfacing hosts it, so checking first
+     * threw before the surface hook could ever run. The surface
+     * hook posts to the UI thread, so [execute] then waits
+     * briefly for registration. [controllerWaitMs] is a test
+     * seam; production waits [BROWSER_CONTROLLER_WAIT_MS].
      */
-    fun browserHandler(): BrowserToolHandler {
+    fun browserHandler(
+        controllerWaitMs: Long = BROWSER_CONTROLLER_WAIT_MS,
+    ): BrowserToolHandler {
         val surfacedThisTurn = AtomicBoolean(false)
-        return BrowserToolHandler { toolName, args ->
-            val controller = browserController ?: throw IllegalStateException(
-                "Browser is not available yet (the browser tab has not been " +
-                    "opened in this process). Tell the user to open the " +
-                    "Browser tab once, then retry. Do not invent page content.",
-            )
-            when (toolName) {
-                ToolDefs.BROWSE_NAVIGATE -> {
-                    // Auto-surface before the page loads so the
-                    // user sees it open; only latched when the UI
-                    // actually showed the tab (chat in front).
-                    if (surfacedThisTurn.compareAndSet(false, true)) {
-                        val shown = runCatching {
-                            browserSurfaceHandler?.invoke() == true
-                        }.getOrDefault(false)
-                        if (!shown) surfacedThisTurn.set(false)
+        // True once a surface actually showed (or was already
+        // showing) the tab: only then is a controller on its
+        // way and worth waiting for. A refused surface (user on
+        // another tab, call panel up, no activity) creates
+        // nothing — waiting would just stall the tool result.
+        val surfaceShown = AtomicBoolean(false)
+        fun surfaceOnce() {
+            if (surfacedThisTurn.compareAndSet(false, true)) {
+                val shown = runCatching {
+                    browserSurfaceHandler?.invoke() == true
+                }.getOrDefault(false)
+                if (shown) {
+                    surfaceShown.set(true)
+                } else {
+                    // Not latched: a later browse_* call retries
+                    // once the user is back in the chat.
+                    surfacedThisTurn.set(false)
+                }
+            }
+        }
+        suspend fun awaitController(): BrowserController? {
+            browserController?.let { return it }
+            if (!surfaceShown.get()) return null
+            val deadlineMs = System.currentTimeMillis() +
+                controllerWaitMs.coerceAtLeast(0L)
+            while (System.currentTimeMillis() < deadlineMs) {
+                delay(BROWSER_CONTROLLER_POLL_MS)
+                browserController?.let { return it }
+            }
+            return browserController
+        }
+        return object : BrowserToolHandler {
+            override suspend fun surface() = surfaceOnce()
+
+            override suspend fun execute(
+                toolName: String,
+                args: JsonValue.Obj,
+            ): String {
+                // Surface first, controller check second (B1).
+                surfaceOnce()
+                val controller = awaitController()
+                    ?: run {
+                        // No controller arrived: unlatch so the
+                        // next browse_* call surfaces again
+                        // instead of failing on a stale latch.
+                        surfacedThisTurn.set(false)
+                        surfaceShown.set(false)
+                        throw IllegalStateException(
+                            "Browser is not available yet (the " +
+                                "browser tab could not be opened " +
+                                "in this process). Tell the user " +
+                                "to open the Browser tab once, " +
+                                "then retry. Do not invent page " +
+                                "content.",
+                        )
                     }
+                return when (toolName) {
+                ToolDefs.BROWSE_NAVIGATE -> {
                     val url = args.requireString("url")
                     val finalUrl = controller.navigate(url).getOrThrow()
                     val title = withContext(Dispatchers.Main) {
@@ -1310,9 +1430,14 @@ object Wiring {
                     pages = args.optInt("pages", 1),
                 ).getOrThrow()
                 else -> throw IllegalArgumentException("Unknown browser tool: $toolName")
+                }
             }
         }
     }
+
+    /** How long a browse_* call waits for the surfaced tab's controller. */
+    internal const val BROWSER_CONTROLLER_WAIT_MS = 5_000L
+    private const val BROWSER_CONTROLLER_POLL_MS = 50L
 
     // ---------------------------------------------------------------- web
 
@@ -2121,6 +2246,150 @@ object Wiring {
     private val heldBackStagingRuns: MutableSet<File> =
         ConcurrentHashMap.newKeySet()
 
+    // ------------------------------------------- distinct coder keys
+
+    /**
+     * Key routing captured by [router] so a delegate batch can build
+     * per-coder routers. Null when the shared Router was built
+     * elsewhere (tests/other paths): coders then share it, exactly
+     * as before — fail-soft, never a delegate failure.
+     */
+    private class RegisteredKeyRouting(
+        val store: KeyStore,
+        val pool: KeyPool,
+        val cache: KeyLookupCache,
+        val recordingHttp: okhttp3.OkHttpClient,
+        // Audit B5: shared with the main Router (see router()).
+        val cooldowns: CooldownStore,
+        val onCooldownsChanged:
+            (Map<String, Map<String, Any>>) -> Unit,
+    )
+
+    @Volatile
+    private var registeredKeyRouting: RegisteredKeyRouting? = null
+
+    /**
+     * Assign each coder slice a DISTINCT Gmail key group, in slice
+     * order, from the usable Gemini groups in pool order (already
+     * least-used, Gmail-interleaved). Pure for tests. Returns empty
+     * when fewer than two coders or two groups exist — one coder
+     * needs no pin, and pinning two coders to one group would only
+     * pretend at distinctness. Extra coders beyond the group count
+     * wrap around (they run in a later wave, so reuse is sequential,
+     * not parallel sharing).
+     */
+    /**
+     * Audit B4: slice time remaining for one round's Router
+     * total — the budget minus elapsed, floored at zero so an
+     * expired slice makes no further attempts. Pure for tests.
+     */
+    internal fun sliceRemainingMs(
+        budgetMs: Long,
+        startedAtMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Long = (budgetMs - (nowMs - startedAtMs)).coerceAtLeast(0L)
+
+    internal fun assignCoderKeyGroups(
+        coderSliceIds: List<String>,
+        usableGroupsInOrder: List<String>,
+    ): Map<String, String> {
+        val groups = usableGroupsInOrder
+            .map { it.trim().lowercase() }
+            .filter { it.isNotBlank() }
+            .distinct()
+        if (coderSliceIds.size < 2 || groups.size < 2) return emptyMap()
+        return coderSliceIds.mapIndexed { index, sliceId ->
+            sliceId to groups[index % groups.size]
+        }.toMap()
+    }
+
+    /**
+     * Key source that offers [group]'s keys first, then every other
+     * group — the site's pin semantics (assignDistinctKeys): the
+     * assigned Gmail's key is tried first so parallel coders do not
+     * share one key/RPM budget, and a 429/park still rotates to the
+     * next key instead of starving the coder on a hard pin. Group
+     * match is the entry's Gmail label; an unlabeled key is its own
+     * group (its id), matching KeyPool's grouping.
+     */
+    internal class GroupFirstKeySource(
+        private val delegate: KeySource,
+        private val group: String,
+    ) : KeySource {
+        override fun keysFor(providerId: String): List<KeyEntry> {
+            val entries = delegate.keysFor(providerId)
+            if (entries.size < 2) return entries
+            val (pinned, rest) = entries.partition { entry ->
+                (entry.group?.trim()?.lowercase()
+                    ?.takeIf { it.isNotBlank() } ?: entry.id) == group
+            }
+            return if (pinned.isEmpty()) entries else pinned + rest
+        }
+
+        override fun hasKeys(providerId: String): Boolean =
+            delegate.hasKeys(providerId)
+    }
+
+    /**
+     * Per-coder routers for one delegate batch: sliceId -> Router
+     * pinned to a distinct Gmail group. Empty (shared router for
+     * everyone) when key routing was never registered, the batch
+     * has <2 coders, or the pool offers <2 usable Gemini groups.
+     * Audit B5: per-coder Routers SHARE the main Router's
+     * CooldownStore and persist hook — a park/disable/budget
+     * earned by one coder (or the coordinator) is honoured by
+     * every other coder and survives process death. KeyPool
+     * remains the send-time authority (the shared recording
+     * interceptor leases/refuses/records every own-key send), and
+     * free/keyless lanes are unaffected — preferFree still decides
+     * lane order inside each coder's router.
+     */
+    private fun coderRouters(
+        request: DelegateRequest,
+    ): Map<String, Router> {
+        val routing = registeredKeyRouting ?: return emptyMap()
+        val coderIds = request.slices
+            .filter { it.role == AgentRole.CODER }
+            .map { it.id }
+        if (coderIds.size < 2) return emptyMap()
+        val groups = runCatching {
+            KeyPoolKeySource(routing.store, routing.pool, routing.cache)
+                .keysFor(Providers.GEMINI.id)
+                .map { entry ->
+                    entry.group?.trim()?.lowercase()
+                        ?.takeIf { it.isNotBlank() } ?: entry.id
+                }
+        }.getOrDefault(emptyList())
+        val assignments = assignCoderKeyGroups(coderIds, groups)
+        if (assignments.isEmpty()) return emptyMap()
+        return assignments.mapValues { (_, group) ->
+            Router(
+                keySource = GroupFirstKeySource(
+                    KeyPoolKeySource(
+                        routing.store, routing.pool, routing.cache,
+                    ),
+                    group,
+                ),
+                // Audit B5: shared cooldowns + persistence.
+                cooldowns = routing.cooldowns,
+                clientFor = { provider ->
+                    OpenAiCompatClient(
+                        provider, http = routing.recordingHttp,
+                    )
+                },
+                onCooldownsChanged = routing.onCooldownsChanged,
+            )
+        }
+    }
+
+    /** Log one delegate event (ids/roles/files only, no secrets). */
+    private fun logDelegateEvent(event: DelegateEvent) {
+        // runCatching: android.util.Log is a stub in JVM unit tests.
+        runCatching {
+            android.util.Log.i("DelegateSlices", event.toLogLine())
+        }
+    }
+
     fun delegateHandler(
         context: Context,
         router: Router,
@@ -2177,14 +2446,35 @@ object Wiring {
         // stop-all/stop-slice during the prune+mkdirs window must
         // reach this batch (requestStopAll honours pre-delegate),
         // not find no engine and silently do nothing.
+        // Distinct Gmail key group per parallel coder (site
+        // assignDistinctKeys parity); empty = shared router.
+        val perCoderRouters = coderRouters(request)
+        if (perCoderRouters.isNotEmpty()) {
+            // Log the pin by slice only — never the Gmail label.
+            perCoderRouters.keys.forEach { sliceId ->
+                logDelegateEvent(
+                    DelegateEvent(
+                        kind = DelegateEventKind.SLICE_STARTED,
+                        sliceId = sliceId,
+                        role = AgentRole.CODER,
+                        detail = "key_group=pinned-distinct",
+                    ),
+                )
+            }
+        }
         val engine = SubagentEngine(
             runner = SliceRunner { sliceContext ->
-                runSlice(sliceContext, router, project, preferFree, allowKeyless, context)
+                runSlice(
+                    sliceContext,
+                    perCoderRouters[sliceContext.slice.id] ?: router,
+                    project, preferFree, allowKeyless, context,
+                )
             },
             merger = sliceMerger(project, stagingRoot, baseHashes),
             stagingRoot = stagingRoot,
             batchId = batchId,
             sessionId = sessionId,
+            onEvent = { event -> logDelegateEvent(event) },
         )
         activeEngines.add(engine)
         try {
@@ -2287,7 +2577,8 @@ object Wiring {
             val role = AgentRole.fromId(roleId)
                 ?: throw IllegalArgumentException(
                     "Unknown slice role \"$roleId\". Valid roles: " +
-                        "research, planner, coder, reviewer.",
+                        AgentRole.entries.joinToString(", ") { it.id } +
+                        ".",
                 )
             val prompt = obj.requireString("prompt")
             require(prompt.length <= MAX_SLICE_PROMPT_CHARS) {
@@ -2326,13 +2617,14 @@ object Wiring {
     }
 
     /**
-     * One subagent loop on the shared [Router] (so slices lease/record
-     * keys through the same KeyPool path; the router's per-key RPM and
-     * KeyPool budgets keep parallel slices off one drained key as far
-     * as the pool allows). Tool surface is the role allowlist only:
-     * coders write staging via write_file and nothing else mutates;
-     * research/reviewer/planner cannot write at all. No delegate, no
-     * ask_question, no browser — depth stays 1.
+     * One subagent loop on [router] — the shared Router, or a
+     * per-coder Router pinned to a distinct Gmail key group (see
+     * [coderRouters]); either way sends lease/record keys through
+     * the same KeyPool recording interceptor. Tool surface is the
+     * role allowlist only: coders write staging via write_file and
+     * nothing else mutates; research/reviewer/tester/planner cannot
+     * write at all. No delegate, no ask_question, no browser —
+     * depth stays 1.
      */
     private suspend fun runSlice(
         context: SliceContext,
@@ -2346,6 +2638,10 @@ object Wiring {
         val tools = buildList {
             // Advertised name is search_files; the role allowlist calls
             // it grep. Offer it when grep is allowed, execute both.
+            // fileTools also carries verify_build/run_check: the
+            // allowlist filter advertises run_check to
+            // tester/reviewer only, never verify_build or to
+            // coder/research/planner slices.
             addAll(
                 ToolDefs.fileTools().filter { tool ->
                     context.isToolAllowed(tool.name) ||
@@ -2377,6 +2673,16 @@ object Wiring {
             ) {
                 addAll(ToolDefs.skillTools())
             }
+            // Extra build tools, role-scoped (AgentRoles):
+            // research analyze/read-multiple/plan, coder
+            // multi_replace (staged assigned file) + plan,
+            // reviewer/tester analyze/plan. Dispatch below
+            // re-checks the allowlist and the file scope.
+            addAll(
+                ExtraBuildTools.toolDefs().filter { tool ->
+                    context.isToolAllowed(tool.name)
+                },
+            )
         }
         val wire = mutableListOf(
             WireMessage.system(context.systemPrompt),
@@ -2397,9 +2703,18 @@ object Wiring {
         // CHEAP via loopTaskClass (net H2), like the main loop.
         val task = when (context.role) {
             AgentRole.CODER -> TaskClass.CODING
-            AgentRole.PLANNER, AgentRole.REVIEWER -> TaskClass.PLANNING
+            AgentRole.PLANNER, AgentRole.REVIEWER, AgentRole.TESTER ->
+                TaskClass.PLANNING
             AgentRole.RESEARCH -> TaskClass.CHEAP
         }
+        // Audit B4: the slice's one timeout budget (the engine's
+        // deadline, mirrored here) bounds every round's Router
+        // walk — previously each round got Router's 600 s coding
+        // default and only engine cancellation stopped the key
+        // walk, after reservations were already spent.
+        val sliceBudgetMs = (context.slice.timeoutMs
+            ?: context.role.timeoutMs).coerceIn(1L, MAX_TIMEOUT_MS)
+        val sliceStartedAtMs = System.currentTimeMillis()
         for (round in 0 until context.role.maxRounds) {
             currentCoroutineContext().ensureActive()
             // The last round offers no tools, so it always produces a
@@ -2416,9 +2731,20 @@ object Wiring {
                     maxTokens = context.role.maxOutputTokens,
                     preferFree = preferFree,
                     allowKeyless = allowKeyless,
-                    // Explicit idle bound (net M2); total keeps the
-                    // Router task-class default for slices.
-                    idleDeadlineMs = SLICE_IDLE_DEADLINE_MS,
+                    // Audit B4: total = slice time REMAINING at
+                    // this round (recomputed per round, so later
+                    // rounds/retries share the one slice deadline);
+                    // idle keeps its explicit bound (net M2),
+                    // capped by the same remainder.
+                    totalDeadlineMs = sliceRemainingMs(
+                        sliceBudgetMs, sliceStartedAtMs,
+                    ),
+                    idleDeadlineMs = minOf(
+                        SLICE_IDLE_DEADLINE_MS,
+                        sliceRemainingMs(
+                            sliceBudgetMs, sliceStartedAtMs,
+                        ).coerceAtLeast(1L),
+                    ),
                     // Ledger the trains label at SEND time (agents
                     // M-1): if the slice is stopped/times out
                     // mid-call, the engine ledger already has it.
@@ -2828,6 +3154,129 @@ object Wiring {
                 "Wrote $canonical (${info.sizeBytes} bytes) to staging; " +
                     "it merges into the project when the slice finishes."
             }
+            ToolDefs.RUN_CHECK -> withContext(Dispatchers.IO) {
+                // Tester/reviewer build check: read-only, findings
+                // only (no file contents, secrets never read).
+                // Project-wide by design — scaffold/import checks
+                // need the whole merged project, while read_file
+                // stays scoped to the slice's assigned files.
+                // Staged-but-unmerged writes overlay the disk
+                // copy when present.
+                val roundArg = args["round"]
+                val round = roundArg?.asIntOrNull() ?: 1
+                if ((roundArg != null && roundArg.asIntOrNull() == null) ||
+                    round !in 1..BuildVerify.MAX_REPAIR_ROUNDS
+                ) {
+                    throw IllegalArgumentException(
+                        "run_check round must be between 1 and " +
+                            "${BuildVerify.MAX_REPAIR_ROUNDS}.",
+                    )
+                }
+                val overlay = if (staging == null) {
+                    emptyMap()
+                } else {
+                    written.mapNotNull { path ->
+                        val file = File(staging.root, path)
+                        val canonical = runCatching {
+                            file.canonicalFile
+                        }.getOrNull() ?: return@mapNotNull null
+                        if (!canonical.path.startsWith(
+                                staging.root.path + File.separator,
+                            ) || !canonical.isFile ||
+                            canonical.length() > 512L * 1024L
+                        ) {
+                            return@mapNotNull null
+                        }
+                        val text = runCatching {
+                            canonical.readBytes()
+                                .toString(Charsets.UTF_8)
+                        }.getOrNull() ?: return@mapNotNull null
+                        if ('\u0000' in text) null else path to text
+                    }.toMap()
+                }
+                AgentToolPolicy.redactSecrets(
+                    BuildVerify.toolResult(
+                        BuildVerify.verifyProject(
+                            project,
+                            PreviewConsoleLog.verifyEntries(
+                                project.root.canonicalPath,
+                            ),
+                            overlayContents = overlay,
+                        ),
+                        round = round,
+                        toolName = ToolDefs.RUN_CHECK,
+                    ),
+                )
+            }
+            ExtraBuildTools.ANALYZE_PROJECT,
+            ExtraBuildTools.READ_MULTIPLE_FILES,
+            ExtraBuildTools.PLAN -> {
+                // Research/reviewer/tester only (allowlist above):
+                // analyze returns structure/package names, never
+                // file contents or secrets; read_multiple is
+                // research's wide read; plan writes nothing.
+                AgentToolPolicy.redactSecrets(
+                    ExtraBuildTools.execute(project, call.name, args),
+                )
+            }
+            ExtraBuildTools.MULTI_REPLACE -> {
+                // Coder only, staged assigned file only: seed the
+                // staged copy from the project (raw bytes, capped)
+                // when this slice has not written it yet, then let
+                // ExtraBuildTools validate+apply against staging.
+                // Merge/hold-back then works exactly like
+                // write_file; a failed replace merges nothing
+                // (written is only marked on success).
+                val rawPath = args.requireString("path")
+                val canonical = context.allowedWritePath(rawPath)
+                    ?: throw IllegalArgumentException(
+                        "multi_replace path \"$rawPath\" is outside " +
+                            "this slice's assigned files " +
+                            "${context.slice.files}.",
+                    )
+                val stage = staging ?: throw IllegalStateException(
+                    "No staging area for this slice; cannot edit.",
+                )
+                withContext(Dispatchers.IO) {
+                    if (!stage.exists(canonical)) {
+                        val source = project.resolve(canonical)
+                        if (!source.isFile) {
+                            throw IllegalArgumentException(
+                                "No such file: $canonical",
+                            )
+                        }
+                        if (source.length() > 2L * 1024L * 1024L) {
+                            throw IllegalArgumentException(
+                                "$canonical is too large to edit " +
+                                    "in a slice; use write_file.",
+                            )
+                        }
+                        val dest = stage.resolve(canonical)
+                        dest.parentFile?.mkdirs()
+                        source.inputStream().use { input ->
+                            dest.outputStream().use { output ->
+                                input.copyTo(output)
+                            }
+                        }
+                    }
+                }
+                val effectiveArgs = JsonValue.Obj(
+                    LinkedHashMap(args.entries).apply {
+                        put("path", JsonValue.Str(canonical))
+                    },
+                )
+                val result = ExtraBuildTools.execute(
+                    stage, call.name, effectiveArgs,
+                )
+                written.add(canonical)
+                context.reportProgress(
+                    detail = "Edited: $canonical",
+                    currentTool = call.name,
+                    filesDone = written.size,
+                )
+                "$result (in staging; it merges into the project " +
+                    "when the slice finishes.)"
+            }
             ToolDefs.WEB_SEARCH, ToolDefs.WEB_FETCH ->
                 webSearchHandler(appContext, preferFree).execute(call.name, args)
             in ToolDefs.SKILL_TOOLS -> {
@@ -3123,7 +3572,6 @@ object Wiring {
     private const val SLICE_PERSIST_DEBOUNCE_MS = 500L
     private const val SLICE_IDLE_DEADLINE_MS = 180_000L
     private const val SLICE_WIRE_MAX_CHARS = 160_000
-    private const val MAX_GOAL_CHARS = 4_000
 }
 
 /**

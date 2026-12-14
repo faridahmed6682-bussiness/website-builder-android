@@ -103,7 +103,10 @@ import kotlinx.coroutines.withContext
  *     workingPanel?.refreshAvatar()
  * }
  *
- * // wherever the panel should open (header avatar tap / status tap):
+ * // wherever the panel should open (header avatar tap / status
+ * // tap / assistant bubble header tap — this panel is the ONLY
+ * // place tool activity is visible; chat hides it by default):
+ * chatAdapter.onAvatarClick = { showWorkingPanel() }
  * workingPanel = WorkingPanel.show(
  *     this,
  *     WorkingPanelHooks(
@@ -743,15 +746,15 @@ internal class WorkingPanelView(
             while (isActive && !dismissed) {
                 delay(1_000L)
                 checkSessionChanged()
-                // Header elapsed/counts advance too; text-only
-                // update, no view-tree rebuild.
-                if (tasks.any { it.isActive } ||
-                    AgentWorkService.state.value.running ||
-                    LiveCallService.state.value.inCall
-                ) {
-                    // Live thinking/tool rows have no flow of their
-                    // own; re-merge so their elapsed/summary stays
-                    // current while the sheet is open.
+                // Always re-merge: live main-agent thinking/tool
+                // rows have no flow of their own, and since chat
+                // hides tool activity this panel is the only
+                // place it is visible — a step that lands while
+                // nothing was active must still appear here
+                // within a second. rebuildTasks fingerprint-skips
+                // when nothing changed; the view tree rebuilds
+                // only when the merged list actually differs.
+                run {
                     val before = tasks
                     rebuildTasks()
                     renderHeader()

@@ -209,6 +209,8 @@ data class ChatSnapshot(
     val activity: ChatActivitySummary = ChatActivitySummary(),
     val memoryNotes: List<ChatMemoryNote> = emptyList(),
     val checkpoint: TurnCheckpoint? = null,
+    /** Per-chat build checkpoint (plan/files/tools/phase), when one exists. */
+    val buildCheckpoint: BuildCheckpoint? = null,
     val fileManifest: List<ChatFileManifestEntry> = emptyList(),
     /** Last-write-wins key. */
     val updatedAtMs: Long = session.updatedAtMs,
@@ -531,9 +533,13 @@ class ChatSync(
     fun clearCheckpoint(chatId: String) {
         val hadCheckpoint = runCatching {
             workspaces.checkpoint(chatId) != null ||
-                localState.get(chatId).checkpoint != null
+                localState.get(chatId).checkpoint != null ||
+                sessions.buildCheckpoint(chatId) != null
         }.getOrDefault(false)
         runCatching { workspaces.markTurnFinished(chatId) }
+        // Clean finish: the build checkpoint's resume point is
+        // spent (event log stays in SessionStore for diagnosis).
+        runCatching { sessions.clearBuildCheckpoint(chatId) }
         runCatching {
             localState.update(chatId) {
                 it.copy(
@@ -2005,6 +2011,30 @@ class ChatSync(
         } else {
             workspaces.clearDeletedTombstone(chatId)
         }
+        // Build checkpoint slice: a pulled checkpoint lands only
+        // when newer than the local one (a checkpoint written
+        // during the pull is this device's live resume point and
+        // must not be overwritten); no pulled checkpoint (older
+        // app/cloud copy) never clears the local one. Derivative
+        // state — fail-soft, the messages above are the truth.
+        snapshot.buildCheckpoint?.let { pulled ->
+            runCatching {
+                val local = sessions.buildCheckpoint(chatId)
+                if (local == null ||
+                    pulled.updatedAtMs > local.updatedAtMs
+                ) {
+                    sessions.saveBuildCheckpoint(
+                        pulled.copy(
+                            phase = if (pulled.phase == BuildPhase.RESUMING) {
+                                BuildPhase.INTERRUPTED
+                            } else {
+                                pulled.phase
+                            },
+                        ),
+                    )
+                }
+            }
+        }
         // Workspace slice landed: now the superset stamp may land.
         if (superset) {
             runCatching {
@@ -2155,6 +2185,9 @@ class ChatSync(
             activity = ChatSyncCodec.deriveActivity(messages, activityLines),
             memoryNotes = notes,
             checkpoint = checkpoint,
+            buildCheckpoint = runCatching {
+                sessions.buildCheckpoint(chatId)
+            }.getOrNull(),
             fileManifest = manifest.first,
             fileManifestTruncated = manifest.second,
             updatedAtMs = updatedAtMs,
@@ -2356,6 +2389,7 @@ object ChatSyncCodec {
     private const val MAX_MANIFEST_JSON_BYTES = 128_000
     private const val MAX_ACTIVITY_JSON_BYTES = 32_000
     private const val MAX_CHECKPOINT_TAIL_CHARS = 4_000
+    private const val MAX_BUILD_CHECKPOINT_JSON_BYTES = 64_000
     private const val MAX_WORKSPACE_UI_JSON_BYTES = 200_000
     private const val MAX_ID_CHARS = 500
     /** Small clock-skew allowance for cloud stamps (pass 4 H4). */
@@ -2830,6 +2864,8 @@ object ChatSyncCodec {
             // "" (not omission) so merge-write can clear a checkpoint.
             "checkpointJson" to (snapshot.checkpoint
                 ?.let { Json.stringify(checkpointToMap(it)) } ?: ""),
+            "buildCheckpointJson" to (snapshot.buildCheckpoint
+                ?.let { encodeBuildCheckpointCapped(it) } ?: ""),
             // Explicit nulls (not omission) so merge-write clears a
             // removed space / preview instead of resurrecting it.
             "projectId" to session.projectId?.take(500),
@@ -2903,6 +2939,9 @@ object ChatSyncCodec {
                 ?.let { Json.parseObjectOrNull(it) }
                 ?.let { checkpointFromMap(it) }
                 ?.takeIf { it.sessionId == chatId },
+            buildCheckpoint = decodeBuildCheckpoint(
+                data["buildCheckpointJson"] as? String, chatId,
+            ),
             fileManifest = decodeManifest(data["fileManifestJson"] as? String),
             fileManifestTruncated =
                 data["fileManifestTruncated"] as? Boolean ?: false,
@@ -3158,6 +3197,54 @@ object ChatSyncCodec {
             partialTextTail = m.str("partialTextTail")
                 .takeLast(MAX_CHECKPOINT_TAIL_CHARS),
         )
+    }
+
+    /**
+     * Build checkpoint encoding that sheds tool-call history, then
+     * plan text, to fit the doc budget — never `{}` (an empty
+     * encoding pulled over a good checkpoint would erase the
+     * resume point). Phase/files/skills survive longest: they are
+     * what a resume on another device actually needs.
+     */
+    fun encodeBuildCheckpointCapped(c: BuildCheckpoint): String {
+        var current = c.normalized()
+        while (true) {
+            val json = Json.stringify(buildCheckpointToMap(current))
+            if (utf8Bytes(json) <= MAX_BUILD_CHECKPOINT_JSON_BYTES) {
+                return json
+            }
+            current = when {
+                current.toolCalls.isNotEmpty() -> current.copy(
+                    toolCalls = current.toolCalls.drop(
+                        maxOf(1, current.toolCalls.size / 2),
+                    ),
+                )
+                current.plan.length > 500 -> current.copy(
+                    plan = current.plan.take(current.plan.length / 2),
+                )
+                current.partialTextTail.isNotEmpty() -> current.copy(
+                    partialTextTail = "",
+                )
+                current.filesWritten.size > 50 -> current.copy(
+                    filesWritten = current.filesWritten.takeLast(50),
+                )
+                else -> return json
+            }
+        }
+    }
+
+    /** Decode a build checkpoint; null on absent/foreign/oversized. */
+    fun decodeBuildCheckpoint(
+        json: String?,
+        chatId: String,
+    ): BuildCheckpoint? {
+        if (json.isNullOrBlank() ||
+            utf8Bytes(json) > MAX_BUILD_CHECKPOINT_JSON_BYTES * 4
+        ) {
+            return null
+        }
+        val map = Json.parseObjectOrNull(json) ?: return null
+        return buildCheckpointFromMap(map, chatId)
     }
 
     // ------------------------------------------------------------ messages

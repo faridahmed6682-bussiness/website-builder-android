@@ -25,8 +25,8 @@ import org.junit.Test
  * matching/injection, the mandatory frontend-design gate, the
  * read_skill/list_skills executor, and ToolDefs gating. The real
  * catalog + every bundled asset are parsed too (5 core + 629
- * website skills), so a malformed SKILL.md fails here, not on
- * the user's phone.
+ * website file skills + 37 inline-only website skills = 671), so
+ * a malformed SKILL.md fails here, not on the user's phone.
  */
 class SkillsTest {
 
@@ -40,6 +40,30 @@ class SkillsTest {
             "triggers: $triggers\n---\n\n$body\n"
 
     private val extraIds = listOf("pandas", "pocock-tdd", "react-19")
+
+    // The 37 inline-only website registry skills extracted by
+    // tools/bundle_skills.py (of 41 inline-only; the other 4 are
+    // already hand-written core skills). Pinned by name so a swap
+    // cannot hide behind the exact catalog count.
+    private val inlineOnlyIds = listOf(
+        "applet-seo", "bd-blog-frontend", "bd-business-frontend",
+        "bd-media-frontend", "bd-shop-frontend",
+        "clawhip-event-routing", "cloudsql-execute-sql",
+        "cloudsql-setup", "cloudsql-update-schema",
+        "debugging-error-analysis", "figma-import",
+        "firebase-integration", "focus-mode", "gemini-api",
+        "gemini-interactions-api", "github-import-migration",
+        "github-import-rewrite", "google-maps-platform",
+        "image-generation", "motion-brew-components",
+        "multi-file-context-diff", "oauth-integration",
+        "omo-multi-agent-coordination", "omx-structured-execution",
+        "open-code-review-delegate", "performance-optimization",
+        "planning-mode", "precise-edits", "pwa-integration",
+        "real-time-and-multi-user", "security-audit", "shadcn-ui",
+        "structured-code-output", "system-instructions-persona",
+        "threejs", "ultraworkers-claw-harness",
+        "workspace-integration",
+    )
 
     private val openedPaths = mutableListOf<String>()
 
@@ -117,8 +141,18 @@ class SkillsTest {
         val catalogFile = File(assetsDir, SkillCatalog.CATALOG_PATH)
         assertTrue("missing catalog $catalogFile", catalogFile.isFile)
         val metas = SkillCatalog.parseCatalog(catalogFile.readText())
-        // 5 core first, then the 629 website skills, ids unique.
-        assertEquals(634, metas.size)
+        // 5 core first, then 629 website file skills + 37 of the
+        // website's 41 inline-only registry skills (the other 4 —
+        // frontend-design, code-review, testing, accessibility —
+        // are already core), ids unique: 671 = the website's 670
+        // registry skills + the app-only core `security`.
+        assertEquals(671, metas.size)
+        val ids = metas.map { it.id }.toSet()
+        for (inlineId in inlineOnlyIds) {
+            assertTrue("inline-only skill missing: $inlineId", inlineId in ids)
+        }
+        // security-audit (inline) is distinct from core security.
+        assertTrue("security" in ids && "security-audit" in ids)
         assertEquals(
             SkillCatalog.CORE_IDS,
             metas.take(SkillCatalog.CORE_IDS.size).map { it.id },
@@ -171,6 +205,24 @@ class SkillsTest {
         assertEquals(listOf("pandas"), pandas.map { it.id })
         assertTrue(
             SkillTriggers.match("hello there", metas).isEmpty(),
+        )
+        // Inline-only skills keep their registry triggers and win
+        // their niche prompts.
+        assertEquals(
+            "bd-shop-frontend",
+            SkillTriggers.match(
+                "bkash diye payment nibo, online shop banao", metas,
+            ).first().id,
+        )
+        assertEquals(
+            "motion-brew-components",
+            SkillTriggers.match("motion brew animation chai", metas)
+                .first().id,
+        )
+        assertEquals(
+            "firebase-integration",
+            SkillTriggers.match("add firebase login", metas)
+                .first().id,
         )
         // Any bundled skill is readable by its catalog id, and a
         // unique bare suffix resolves to the prefixed id.
@@ -458,6 +510,8 @@ class SkillsTest {
             includeAskQuestion = true,
             googleToolNames = ToolDefs.GOOGLE_TOOLS,
             includeSkills = true,
+            includeMemoryTools = true,
+            includeVersionTools = true,
         )
         assertEquals(ToolDefs.ALL_TOOL_NAMES, with)
         // SEARCH/IMAGE never get skills, even when wired.
