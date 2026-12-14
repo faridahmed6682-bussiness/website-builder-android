@@ -31,6 +31,8 @@ import com.farid.websitebuilder.core.JsonValue
 import com.farid.websitebuilder.core.Wiring
 import com.farid.websitebuilder.net.KeyEntry
 import com.farid.websitebuilder.net.KeySource
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -236,8 +238,8 @@ class ParallelCodersParityTest {
 
     @Test
     fun plannerCodersTesterBatchHandsOverAndLogsMerge() = runBlocking {
-        val prompts = mutableMapOf<String, String>()
-        val events = mutableListOf<DelegateEventKind>()
+        val prompts = ConcurrentHashMap<String, String>()
+        val events = CopyOnWriteArrayList<DelegateEventKind>()
         val engine = SubagentEngine(
             runner = SliceRunner { context ->
                 prompts[context.slice.id] = context.systemPrompt
