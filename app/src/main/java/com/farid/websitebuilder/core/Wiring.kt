@@ -1290,6 +1290,31 @@ object Wiring {
      * the snapshot carries ids/counters only — no secrets, and no
      * `disabled` flag (KeyPool owns that).
      */
+    /** Site-free client with account-scoped pairing header. */
+    private fun siteFreeAwareClient(
+        context: Context,
+        provider: com.farid.websitebuilder.net.ProviderConfig,
+        http: okhttp3.OkHttpClient,
+    ): OpenAiCompatClient {
+        val effective = if (provider.id == Providers.SITE_FREE.id) {
+            val pairing = runCatching {
+                val uid = AuthManager(context).currentUser()?.uid
+                if (uid == null) null else SiteClient(context).pairingIdFor(uid)
+            }.getOrNull()
+            if (pairing != null) {
+                provider.copy(
+                    extraHeaders = provider.extraHeaders +
+                        (SiteClient.PAIRING_HEADER to pairing),
+                )
+            } else {
+                provider
+            }
+        } else {
+            provider
+        }
+        return OpenAiCompatClient(effective, http = http)
+    }
+
     fun router(context: Context, store: KeyStore, pool: KeyPool): Router {
         val cache = sharedKeyCache
         val interceptor = recordingInterceptor(store, pool, cache)
@@ -1314,6 +1339,7 @@ object Wiring {
         // recording interceptor, so every send still leases/records
         // through KeyPool exactly like the shared router).
         registeredKeyRouting = RegisteredKeyRouting(
+            appContext = context.applicationContext,
             store = store, pool = pool, cache = cache,
             recordingHttp = recordingHttp,
             cooldowns = cooldowns,
@@ -1323,23 +1349,7 @@ object Wiring {
             keySource = KeyPoolKeySource(store, pool, cache),
             cooldowns = cooldowns,
             clientFor = { provider ->
-                val effective = if (provider.id == Providers.SITE_FREE.id) {
-                    val pairing = runCatching {
-                        val uid = AuthManager(context).currentUser()?.uid
-                        if (uid == null) null else SiteClient(context).pairingIdFor(uid)
-                    }.getOrNull()
-                    if (pairing != null) {
-                        provider.copy(
-                            extraHeaders = provider.extraHeaders +
-                                (SiteClient.PAIRING_HEADER to pairing),
-                        )
-                    } else {
-                        provider
-                    }
-                } else {
-                    provider
-                }
-                OpenAiCompatClient(effective, http = recordingHttp)
+                siteFreeAwareClient(context, provider, recordingHttp)
             },
             onCooldownsChanged = onCooldownsChanged,
         )
@@ -2580,6 +2590,7 @@ object Wiring {
      * as before — fail-soft, never a delegate failure.
      */
     private class RegisteredKeyRouting(
+        val appContext: Context,
         val store: KeyStore,
         val pool: KeyPool,
         val cache: KeyLookupCache,
@@ -2698,8 +2709,8 @@ object Wiring {
                 // Audit B5: shared cooldowns + persistence.
                 cooldowns = routing.cooldowns,
                 clientFor = { provider ->
-                    OpenAiCompatClient(
-                        provider, http = routing.recordingHttp,
+                    siteFreeAwareClient(
+                        routing.appContext, provider, routing.recordingHttp,
                     )
                 },
                 onCooldownsChanged = routing.onCooldownsChanged,
