@@ -200,6 +200,41 @@ jobs:
           tail -100 /tmp/gradle-test.log
           grep -E '^e: |error:|FAILED|What went wrong|AAPT|attribute|not found' /tmp/gradle-test.log | head -80 | while IFS= read -r line; do echo "::error::$(esc "$line")"; done
           for f in app/build/test-results/test${VARIANT}UnitTest/*.xml; do [ -f "$f" ] && grep -o '<failure message="[^"]*"' "$f" | head -20 | while IFS= read -r line; do echo "::error::$(esc "$line")"; done; done
+          if [ "$code" -ne 0 ]; then
+            {
+              echo "## ❌ FAILED: job test (${VARIANT}) — step Unit tests (${VARIANT} variant), exit $code"
+              echo ""
+              echo "### Exact error lines (file:line)"
+              echo '```'
+              grep -E '^e: |^w: .*error|error:|AAPT|attribute|not found' /tmp/gradle-test.log | head -80 || true
+              echo '```'
+              echo "### Failing tests"
+              echo '```'
+              grep -E ' > .* FAILED$' /tmp/gradle-test.log | head -40 || true
+              python3 - "$VARIANT" <<'PY'
+          import glob, sys, xml.etree.ElementTree as ET
+          variant = sys.argv[1]
+          for f in sorted(glob.glob(f"app/build/test-results/test{variant}UnitTest/*.xml")):
+              try:
+                  root = ET.parse(f).getroot()
+              except Exception:
+                  continue
+              for case in root.iter("testcase"):
+                  for fail in list(case):
+                      if fail.tag in ("failure", "error"):
+                          msg = (fail.get("message") or "").strip()
+                          text = (fail.text or "").strip().splitlines()
+                          print(f"{case.get('classname')} > {case.get('name')}: {msg}")
+                          for line in text[:6]:
+                              print(f"    {line.strip()}")
+          PY
+              echo '```'
+              echo "### Gradle failure tail"
+              echo '```'
+              grep -A 12 'What went wrong' /tmp/gradle-test.log | head -30 || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
           exit $code
       - name: Upload test logs on failure
         if: failure()
@@ -405,6 +440,21 @@ jobs:
           code=$?
           tail -60 /tmp/gradle-build.log
           grep -E '^e: |error:|FAILED|What went wrong' /tmp/gradle-build.log | head -80 | while IFS= read -r line; do echo "::error::$(esc "$line")"; done
+          if [ "$code" -ne 0 ]; then
+            {
+              echo "## ❌ FAILED: job build — step Build release APK, exit $code"
+              echo ""
+              echo "### Exact error lines (file:line)"
+              echo '```'
+              grep -E '^e: |error:|AAPT|attribute|not found' /tmp/gradle-build.log | head -80 || true
+              echo '```'
+              echo "### Gradle failure tail"
+              echo '```'
+              grep -A 12 'What went wrong' /tmp/gradle-build.log | head -30 || true
+              tail -30 /tmp/gradle-build.log || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
           exit $code
 
       - name: Collect release APK
@@ -567,10 +617,15 @@ jobs:
                   if tag in ("activity", "activity-alias", "service", "receiver", "provider"):
                       components.append(el)
               elif stripped.startswith("A: ") and stack:
-                  m = re.match(r"A: ([\w:.-]+)(?:\([^)]*\))?=(.*)$", stripped)
+                  m = re.match(r"A: (\S+?)(?:\([^)]*\))?=(.*)$", stripped)
                   if m:
-                      stack[-1][1]["attrs"][m.group(1)] = m.group(2).strip()
-                      if stack[-1][1]["tag"] in ("uses-permission", "uses-permission-sdk-23") and m.group(1) == "android:name":
+                      # aapt2 prints full namespace URIs:
+                      # http://schemas.android.com/apk/res/android:name
+                      attr = m.group(1)
+                      if "/android:" in attr or attr.startswith("android:"):
+                          attr = "android:" + attr.rsplit(":", 1)[-1]
+                      stack[-1][1]["attrs"][attr] = m.group(2).strip()
+                      if stack[-1][1]["tag"] in ("uses-permission", "uses-permission-sdk-23") and attr == "android:name":
                           q = re.search(r'"([^"]*)"', m.group(2))
                           permissions.add(q.group(1) if q else m.group(2).strip())
           def name(el):
@@ -711,6 +766,26 @@ jobs:
       - name: Remove decoded keystore
         if: always()
         run: rm -rf "$RUNNER_TEMP/signing"
+
+      # User order: any build-job failure must be readable from
+      # the job summary alone (exact lines, no log opening).
+      - name: Failure summary (build job)
+        if: failure()
+        run: |
+          {
+            echo "## ❌ FAILED: job build (see step above for the failing step)"
+            echo ""
+            echo "Commit: $GITHUB_SHA · Run: $GITHUB_RUN_NUMBER"
+            for log in /tmp/gradle-build.log /tmp/apksigner.txt /tmp/badging.txt app/build/packaged-manifest.txt; do
+              if [ -f "$log" ]; then
+                echo ""
+                echo "### Key lines from $log"
+                echo '```'
+                grep -E '^e: |error:|FAILED|What went wrong|aapt2|apksigner|Refusing|missing|Unexpected|does not match|not found|failed' "$log" | head -60 || true
+                echo '```'
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
 
 
   # Publish job: the ONLY job with contents: write. It checks out
