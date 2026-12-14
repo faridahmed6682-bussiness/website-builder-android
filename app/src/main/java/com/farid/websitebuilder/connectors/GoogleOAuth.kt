@@ -160,7 +160,12 @@ internal suspend fun <T> withCallCancellation(
     block: suspend () -> T,
 ): T = coroutineScope {
     val parentJob = currentCoroutineContext()[Job]
-    val watcher = launch {
+    // Unconfined: the watcher starts eagerly in this thread and
+    // reaches awaitCancellation before block() runs. A plain
+    // launch races cancellation — cancelled before its first
+    // dispatch, its body never runs and the call is never
+    // cancelled (CI run 28 failure).
+    val watcher = launch(Dispatchers.Unconfined) {
         try {
             awaitCancellation()
         } catch (e: CancellationException) {

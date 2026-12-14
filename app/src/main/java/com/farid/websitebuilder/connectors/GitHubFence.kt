@@ -296,9 +296,11 @@ fun envTemplateHasRealValues(content: String): Boolean {
     return false
 }
 
-/** `KEY=value`, `key: value` (YAML) and `"key": "value"` (JSON). */
+/** `KEY=value`, `key: value` (YAML) and `"key": "value"` (JSON).
+ * Empty value (`DATABASE_URL=`) is an assignment too — a template
+ * blank, not a bare token (CI run 28). */
 private val ENV_ASSIGNMENT: Regex = Regex(
-    """^"?([A-Za-z_][A-Za-z0-9_.\-]*)"?\s*[:=]\s*(.+)$""",
+    """^"?([A-Za-z_][A-Za-z0-9_.\-]*)"?\s*[:=]\s*(.*)$""",
 )
 
 private val SECRET_ENV_KEY: Regex = Regex(
@@ -558,7 +560,23 @@ private fun isPlaceholderUrl(value: String): Boolean {
 }
 
 private fun isPlaceholderHost(hostPort: String): Boolean {
-    val host = hostPort.substringBefore(':').lowercase()
+    val rawHost = hostPort.substringBefore(':').trim()
+    // Template-reference host (`${DB_HOST}`, `{{ db_host }}`,
+    // `<db-host>`) is a placeholder when the inside is itself
+    // reference-shaped — same rule as placeholder secret values.
+    val templateInside = when {
+        rawHost.startsWith("\${") && rawHost.endsWith("}") ->
+            rawHost.substring(2, rawHost.length - 1).trim()
+        rawHost.startsWith("{{") && rawHost.endsWith("}}") ->
+            rawHost.substring(2, rawHost.length - 2).trim()
+        rawHost.startsWith("<") && rawHost.endsWith(">") ->
+            rawHost.substring(1, rawHost.length - 1).trim()
+        else -> null
+    }
+    if (templateInside != null) {
+        return isPlaceholderReferenceName(templateInside)
+    }
+    val host = rawHost.lowercase()
     return host == "localhost" || host == "127.0.0.1" ||
         host == "example.com" || host == "example.org" ||
         host == "example.net" || host.endsWith(".example.com") ||

@@ -831,7 +831,11 @@ class CoreWiringTest {
         val threads = (0 until 8).map { t ->
             Thread {
                 repeat(500) { i ->
-                    val id = t * 100_000 + i
+                    // Offset so loop ids never collide with the
+                    // final LIVE ids below (thread 0's loop ids
+                    // 0..499 used to unregister other threads'
+                    // final registrations 1..7 — CI run 28).
+                    val id = (t + 1) * 100_000 + i
                     registry.register("s", id, EngineKind.TYPED)
                     registry.unregister("s", id)
                 }
