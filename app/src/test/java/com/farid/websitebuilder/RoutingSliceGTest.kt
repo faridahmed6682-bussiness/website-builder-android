@@ -75,29 +75,79 @@ class RoutingSliceGTest {
 
     @Test
     fun freeLaneFallbackPreservedPerTask() {
-        // Coding/planning: Hydrogen own-key leads, but Kilo (the
-        // only native-tool keyless lane) stays as last fallback —
-        // no usable own key must not kill a build in round 1.
-        // Chat-only lanes never enter: they cannot run tools.
+        // 24 server free lanes first, in site registry order,
+        // reached through the site-free proxy (keys stay on
+        // Render); local Kilo is demoted behind them.
+        val serverLanes = listOf(
+            "zai", "freeai", "sensenova", "requesty", "sambanova",
+            "routeway", "bazaarlink", "novita", "cloudflare",
+            "inferencenet", "agnes", "kilo", "tokenharbor", "xkiro",
+            "uncloseai", "pollinations", "aihorde", "nara", "sealion",
+            "longcat", "nscale", "publicai", "bytez", "morph",
+        )
+        assertEquals(24, serverLanes.size)
+        assertEquals(
+            serverLanes, Providers.serverFreeLanes.map { it.first },
+        )
+        // Chat-only server lanes: no native tool calling.
+        val chatOnly = setOf(
+            "uncloseai", "pollinations", "aihorde", "sealion", "bytez",
+        )
+
+        // Coding/planning: Hydrogen own-key leads, but the
+        // tool-capable server lanes stay as fallback — no usable
+        // own key must not kill a build in round 1. Chat-only
+        // lanes never enter: they cannot run tools. Local Kilo
+        // is last, behind every server lane.
         for (task in listOf(TaskClass.CODING, TaskClass.PLANNING)) {
             val free = Providers.freeChain(task)
+            val toolLanes = serverLanes.filter { it !in chatOnly }
             assertEquals(
-                listOf(Providers.KILO.id, Providers.KILO.id),
+                toolLanes.map { "free:$it" } +
+                    listOf("kilo-auto/free", "openrouter/free"),
+                free.map { it.model },
+            )
+            assertEquals(
+                List(toolLanes.size) { Providers.SITE_FREE.id } +
+                    listOf(Providers.KILO.id, Providers.KILO.id),
                 free.map { it.providerId },
             )
             assertTrue(free.all { it.supportsTools })
-        }
-        // Chat/cheap: all keyless lanes by priority.
-        for (task in listOf(TaskClass.CHEAP, TaskClass.CHAT)) {
-            val providers = Providers.freeChain(task).map { it.providerId }
-            assertEquals(
-                listOf(
-                    Providers.KILO.id, Providers.KILO.id,
-                    Providers.UNCLOSEAI.id, Providers.POLLINATIONS.id,
-                    Providers.AI_HORDE.id,
-                ),
-                providers,
+            assertFalse(
+                free.any { it.model.removePrefix("free:") in chatOnly },
             )
+        }
+
+        // Chat/cheap: all 24 server lanes in site order (chat-only
+        // ones flagged supportsTools=false), then the local
+        // chat-only lanes, then demoted local Kilo last.
+        for (task in listOf(TaskClass.CHEAP, TaskClass.CHAT)) {
+            val free = Providers.freeChain(task)
+            assertEquals(
+                serverLanes.map { "free:$it" } + listOf(
+                    "", "openai-fast", "",
+                    "kilo-auto/free", "openrouter/free",
+                ),
+                free.map { it.model },
+            )
+            assertEquals(
+                List(serverLanes.size) { Providers.SITE_FREE.id } +
+                    listOf(
+                        Providers.UNCLOSEAI.id,
+                        Providers.POLLINATIONS.id,
+                        Providers.AI_HORDE.id,
+                        Providers.KILO.id, Providers.KILO.id,
+                    ),
+                free.map { it.providerId },
+            )
+            assertEquals(
+                serverLanes.map { it !in chatOnly } +
+                    listOf(false, false, false, true, true),
+                free.map { it.supportsTools },
+            )
+            // Kilo (local) is never first any more.
+            assertEquals(Providers.SITE_FREE.id, free.first().providerId)
+            assertEquals("free:zai", free.first().model)
         }
     }
 

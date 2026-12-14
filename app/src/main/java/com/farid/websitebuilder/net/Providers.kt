@@ -178,9 +178,54 @@ object Providers {
         notes = "Anonymous = lowest kudos priority; queue latency seconds–minutes.",
     )
 
+    /**
+     * Server free lanes: keys stay on Render, app calls the site
+     * proxy with its pairing header (injected in Wiring). Model
+     * ids are `free:<laneId>`; the server walks lanes in registry
+     * priority order with fallback.
+     */
+    val SITE_FREE = ProviderConfig(
+        id = "site-free",
+        displayName = "Server free lanes",
+        baseUrl = "https://website-builder-agent-1vp3.onrender.com/api/free",
+        keyless = true,
+        trainsOnPrompts = true, // server walk may land on Kilo/Agnes
+        priority = 40,
+        notes = "18+ server free providers via site proxy; keys on Render only.",
+    )
+
+    /** Site registry order (freeProviders.ts priority). */
+    val serverFreeLanes: List<Pair<String, String>> = listOf(
+        "zai" to "Z.ai (free)",
+        "freeai" to "FreeAI (free)",
+        "sensenova" to "SenseNova (free)",
+        "requesty" to "Requesty (free)",
+        "sambanova" to "SambaNova (free)",
+        "routeway" to "Routeway (free)",
+        "bazaarlink" to "BazaarLink (free)",
+        "novita" to "Novita (free)",
+        "cloudflare" to "Cloudflare (free)",
+        "inferencenet" to "Inference.net (free)",
+        "agnes" to "Agnes AI (free)",
+        "kilo" to "Kilo Gateway (free)",
+        "tokenharbor" to "TokenHarbor (free)",
+        "xkiro" to "xKiro (free)",
+        "uncloseai" to "UncloseAI (free)",
+        "pollinations" to "Pollinations (free)",
+        "aihorde" to "AI Horde (free)",
+        "nara" to "Nara (free)",
+        "sealion" to "SEA-LION (free)",
+        "longcat" to "LongCat (free)",
+        "nscale" to "Nscale (free)",
+        "publicai" to "PublicAI (free)",
+        "bytez" to "Bytez (free)",
+        "morph" to "Morph (free)",
+    )
+
     val ownKey: List<ProviderConfig> = listOf(GEMINI, GROQ, OPENROUTER)
     val keylessLanes: List<ProviderConfig> =
-        listOf(KILO, UNCLOSEAI, POLLINATIONS, AI_HORDE).sortedBy { it.priority }
+        listOf(SITE_FREE, KILO, UNCLOSEAI, POLLINATIONS, AI_HORDE)
+            .sortedBy { it.priority }
     val all: List<ProviderConfig> = ownKey + keylessLanes
 
     fun byId(id: String): ProviderConfig? = all.firstOrNull { it.id == id }
@@ -295,18 +340,27 @@ object Providers {
      * chat-only lanes never enter coding/planning: they cannot run
      * the tool loop. Empty model = discovery.
      */
-    fun freeChain(task: TaskClass): List<ModelRef> = when (task) {
-        TaskClass.CODING, TaskClass.PLANNING -> listOf(
-            ModelRef(KILO.id, "kilo-auto/free"),
-            ModelRef(KILO.id, "openrouter/free"),
-        )
-        TaskClass.CHEAP, TaskClass.CHAT -> listOf(
-            ModelRef(KILO.id, "kilo-auto/free"),
-            ModelRef(KILO.id, "openrouter/free"),
-            ModelRef(UNCLOSEAI.id, "", supportsTools = false),
-            ModelRef(POLLINATIONS.id, "openai-fast", supportsTools = false),
-            ModelRef(AI_HORDE.id, "", supportsTools = false),
-        )
+    fun freeChain(task: TaskClass): List<ModelRef> {
+        // Site order first (server lanes), Kilo demoted behind them:
+        // it trains on prompts and was always picked first locally.
+        val chatOnly = setOf("uncloseai", "pollinations", "aihorde", "sealion", "bytez")
+        val server = serverFreeLanes.map { (lane, _) ->
+            ModelRef(SITE_FREE.id, "free:$lane", supportsTools = lane !in chatOnly)
+        }
+        val serverTool = server.filter { it.supportsTools }
+        return when (task) {
+            TaskClass.CODING, TaskClass.PLANNING -> serverTool + listOf(
+                ModelRef(KILO.id, "kilo-auto/free"),
+                ModelRef(KILO.id, "openrouter/free"),
+            )
+            TaskClass.CHEAP, TaskClass.CHAT -> server + listOf(
+                ModelRef(UNCLOSEAI.id, "", supportsTools = false),
+                ModelRef(POLLINATIONS.id, "openai-fast", supportsTools = false),
+                ModelRef(AI_HORDE.id, "", supportsTools = false),
+                ModelRef(KILO.id, "kilo-auto/free"),
+                ModelRef(KILO.id, "openrouter/free"),
+            )
+        }
     }
 
     // ---- Turn routing (site parity: llmClient.classifyTask +
@@ -871,6 +925,7 @@ object Providers {
         // through an explicit pick or a discovery catalog.
         if (NON_CHAT_MARKERS.any { m.contains(it) }) return false
         return when (providerId) {
+            SITE_FREE.id -> serverFreeLanes.any { m == "free:${it.first}" }
             OPENROUTER.id, KILO.id ->
                 isFreeOpenRouterModel(m) || m == "kilo-auto/free"
             GEMINI.id -> PAID_GEMINI_MARKERS.none { m.contains(it) }

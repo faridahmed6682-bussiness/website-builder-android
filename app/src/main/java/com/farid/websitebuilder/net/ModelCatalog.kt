@@ -44,7 +44,13 @@ object ModelCatalog {
     private fun freeChoices(): List<ModelChoice> =
         Providers.freeChain(TaskClass.CHAT).map { ref ->
             val provider = Providers.byId(ref.providerId)
-            val notes = mutableListOf("Free lane")
+            val notes = mutableListOf(
+                if (ref.providerId == Providers.SITE_FREE.id) {
+                    "Server free lane · site order fallback"
+                } else {
+                    "Free lane"
+                },
+            )
             if (ref.model.isBlank()) notes += "model auto-discovered"
             if (provider?.trainsOnPrompts == true) {
                 notes += "may train on prompts"
@@ -55,7 +61,10 @@ object ModelCatalog {
             ModelChoice(
                 ref = ref,
                 kind = ModelChoiceKind.FREE,
-                title = Providers.modelLabel(ref.providerId, ref.model),
+                title = Providers.serverFreeLanes
+                    .firstOrNull { "free:${it.first}" == ref.model }
+                    ?.second
+                    ?: Providers.modelLabel(ref.providerId, ref.model),
                 detail = notes.joinToString(" · "),
             )
         }

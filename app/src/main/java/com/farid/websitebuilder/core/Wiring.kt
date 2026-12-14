@@ -57,6 +57,8 @@ import com.farid.websitebuilder.chat.WorkspaceActivityEntry
 import com.farid.websitebuilder.chat.WorkspaceSubagent
 import com.farid.websitebuilder.connectors.GitHubToolExecutor
 import com.farid.websitebuilder.connectors.GoogleToolExecutor
+import com.farid.websitebuilder.auth.AuthManager
+import com.farid.websitebuilder.auth.SiteClient
 import com.farid.websitebuilder.connectors.GoogleTools
 import com.farid.websitebuilder.keys.KeyCodec
 import com.farid.websitebuilder.keys.KeyPool
@@ -1321,7 +1323,23 @@ object Wiring {
             keySource = KeyPoolKeySource(store, pool, cache),
             cooldowns = cooldowns,
             clientFor = { provider ->
-                OpenAiCompatClient(provider, http = recordingHttp)
+                val effective = if (provider.id == Providers.SITE_FREE.id) {
+                    val pairing = runCatching {
+                        val uid = AuthManager(context).currentUser()?.uid
+                        if (uid == null) null else SiteClient(context).pairingIdFor(uid)
+                    }.getOrNull()
+                    if (pairing != null) {
+                        provider.copy(
+                            extraHeaders = provider.extraHeaders +
+                                (SiteClient.PAIRING_HEADER to pairing),
+                        )
+                    } else {
+                        provider
+                    }
+                } else {
+                    provider
+                }
+                OpenAiCompatClient(effective, http = recordingHttp)
             },
             onCooldownsChanged = onCooldownsChanged,
         )

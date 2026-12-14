@@ -39,6 +39,10 @@ class ModelSelectorTest {
 
         val free = choices.filter { it.kind == ModelChoiceKind.FREE }
         assertEquals(Providers.freeChain(TaskClass.CHAT), free.map { it.ref })
+        // All server free providers shown, site order, Kilo not first.
+        assertTrue(free.size >= 24)
+        assertEquals("free:zai", free.first().ref?.model)
+        assertTrue(free.first().ref?.providerId != Providers.KILO.id)
 
         val own = choices.filter { it.kind == ModelChoiceKind.OWN }
         val chainOwn = (

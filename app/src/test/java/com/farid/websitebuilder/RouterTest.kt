@@ -200,6 +200,16 @@ private class Harness(
     }
 }
 
+/**
+ * Park the site-free proxy lane (all 24 server free lanes) so a
+ * test about local Kilo's own parking/pacing reaches Kilo, which
+ * is now demoted behind the server lanes in the free chain.
+ */
+private fun parkSiteFree(harness: Harness) {
+    harness.cooldowns.entry("lane:${Providers.SITE_FREE.id}")
+        .cooldownUntilMs = NOW + HOUR
+}
+
 // ------------------------------------------------------------ key entries
 
 class RouterKeyEntryTest {
@@ -523,25 +533,34 @@ class RouterGatingTest {
 
     @Test
     fun `tool turns never land on chat-only lanes or models`() {
-        // Browsing tool: Kilo (native tools, trains on prompts) may
-        // serve it. A private tool (write_file) defers Kilo behind
+        // Browsing tool: the server free lanes (native tools on
+        // the tool-capable ones, trains on prompts) may serve it.
+        // A private tool (write_file) defers trains lanes behind
         // own keys, last resort only — asserted at the end.
         val tools = listOf(ToolDef("browse_navigate", "browse"))
-        // Explicit pick is a chat-only lane: skipped, Kilo (native tools)
-        // serves instead; the other chat-only lanes are never called.
+        // Explicit pick is a chat-only lane: skipped, the first
+        // tool-capable server lane serves instead; chat-only
+        // lanes (local and server) are never called.
         val harness = Harness()
-        harness.transport.enqueue(200, sseReply("kilo"))
+        harness.transport.enqueue(200, sseReply("server free"))
         val result = harness.chat(
             tools = tools,
             explicit = ModelRef(Providers.POLLINATIONS.id, "openai-fast"),
             allowKeyless = true,
         )
-        assertEquals(Providers.KILO.id, result.providerId)
+        assertEquals(Providers.SITE_FREE.id, result.providerId)
+        assertEquals("free:zai", result.model)
         assertEquals(1, harness.transport.requests.size)
-        assertTrue(harness.transport.requests.single().url.contains("kilo.ai"))
+        assertTrue(
+            harness.transport.requests.single().url
+                .contains("onrender.com/api/free"),
+        )
 
-        // A model flagged chat-only on a tool-capable lane is also skipped.
+        // A model flagged chat-only on a tool-capable lane is also
+        // skipped (server lanes parked so Kilo's own second model
+        // is the fallback under test).
         val modelFlagged = Harness()
+        parkSiteFree(modelFlagged)
         modelFlagged.transport.enqueue(200, sseReply("kilo2"))
         val result2 = modelFlagged.chat(
             tools = tools,
@@ -551,31 +570,34 @@ class RouterGatingTest {
         assertEquals("openrouter/free", result2.model)
         assertEquals(1, modelFlagged.transport.requests.size)
 
-        // Private tool turn with no own keys: Kilo trains on
-        // prompts, so it is deferred behind own-key candidates —
-        // but with none usable it still serves as last resort
-        // (labelled), instead of the build dying outright. The
-        // chat-only lanes stay gated.
+        // Private tool turn with no own keys: the server lanes
+        // train on prompts, so they are deferred behind own-key
+        // candidates — but with none usable the first server
+        // lane still serves as last resort (labelled), instead
+        // of the build dying outright. Chat-only lanes (local
+        // and server) stay gated.
         val privateTool = Harness()
-        privateTool.transport.enqueue(200, sseReply("kilo builds"))
+        privateTool.transport.enqueue(200, sseReply("server builds"))
         val r3 = privateTool.chat(
             tools = listOf(ToolDef("write_file", "write a file")),
             allowKeyless = true,
         )
-        assertEquals(Providers.KILO.id, r3.providerId)
+        assertEquals(Providers.SITE_FREE.id, r3.providerId)
+        assertEquals("free:zai", r3.model)
         assertTrue(r3.trainsOnPrompts)
         assertEquals(1, privateTool.transport.requests.size)
     }
 
     @Test
-    fun `free-first tool turn runs on kilo before own keys`() {
-        // Owner order: free lanes first for tool calling. Every
+    fun `free-first tool turn runs on server free lanes before own keys`() {
+        // Owner order: free lanes first for tool calling, server
+        // lanes (site order) ahead of demoted local Kilo. Every
         // coder turn offers file tools, so the trains gate must
-        // not defer Kilo when preferFree is on.
+        // not defer the server lanes when preferFree is on.
         val harness = Harness(
             mapOf(Providers.GEMINI.id to listOf(geminiKey(1))),
         )
-        harness.transport.enqueue(200, sseReply("kilo first"))
+        harness.transport.enqueue(200, sseReply("server free first"))
         val result = harness.chat(
             tools = listOf(
                 ToolDef("write_file", "write"),
@@ -584,51 +606,57 @@ class RouterGatingTest {
             preferFree = true,
             allowKeyless = true,
         )
-        assertEquals(Providers.KILO.id, result.providerId)
+        assertEquals(Providers.SITE_FREE.id, result.providerId)
+        assertEquals("free:zai", result.model)
         assertTrue(result.trainsOnPrompts)
         assertEquals(1, harness.transport.requests.size)
     }
 
     @Test
-    fun `private tool turn prefers own keys then falls back to kilo`() {
+    fun `private tool turn prefers own keys then falls back to server free`() {
         // preferFree off: own cheap chain first; when it fails,
-        // deferred Kilo is the last resort, not a hard skip.
+        // the deferred trains lanes are the last resort, not a
+        // hard skip — server lanes first, Kilo demoted behind.
         val harness = Harness(
             mapOf(Providers.GEMINI.id to listOf(geminiKey(1))),
         )
-        // Both Gemini cheap models 500, then Kilo serves.
+        // Both Gemini cheap models 500, then the server lane serves.
         harness.transport.enqueue(500, errorJson("boom"))
         harness.transport.enqueue(500, errorJson("boom"))
-        harness.transport.enqueue(200, sseReply("kilo fallback"))
+        harness.transport.enqueue(200, sseReply("server free fallback"))
         val result = harness.chat(
             tools = listOf(ToolDef("write_file", "write")),
             preferFree = false,
             allowKeyless = true,
         )
-        assertEquals(Providers.KILO.id, result.providerId)
+        assertEquals(Providers.SITE_FREE.id, result.providerId)
+        assertEquals("free:zai", result.model)
         assertTrue(
             harness.transport.requests.first().url
                 .contains("generativelanguage"),
         )
         assertTrue(
-            harness.transport.requests.last().url.contains("kilo.ai"),
+            harness.transport.requests.last().url
+                .contains("onrender.com/api/free"),
         )
     }
 
     @Test
-    fun `coding turn with no own keys falls back to kilo`() {
+    fun `coding turn with no own keys falls back to server free lanes`() {
         // Round 1 of a build is CODING: freeChain used to be
         // empty there, so a keyless build died before planning.
+        // Now the tool-capable server lanes lead it (chat-only
+        // server lanes excluded), local Kilo demoted last.
         val harness = Harness()
-        harness.transport.enqueue(200, sseReply("kilo plan"))
+        harness.transport.enqueue(200, sseReply("server free plan"))
         val result = harness.chat(
             task = TaskClass.CODING,
             tools = listOf(ToolDef("write_file", "write")),
             preferFree = true,
             allowKeyless = true,
         )
-        assertEquals(Providers.KILO.id, result.providerId)
-        assertEquals("kilo-auto/free", result.model)
+        assertEquals(Providers.SITE_FREE.id, result.providerId)
+        assertEquals("free:zai", result.model)
     }
 
     @Test
@@ -1494,11 +1522,12 @@ class RouterKeylessTest {
 
         val result = harness.chat(allowKeyless = true)
 
-        assertEquals(Providers.KILO.id, result.providerId)
-        assertEquals("kilo-auto/free", result.model)
+        // Server free lanes first (site order), Kilo demoted.
+        assertEquals(Providers.SITE_FREE.id, result.providerId)
+        assertEquals("free:zai", result.model)
         assertNull(result.keyId)
         assertTrue(result.usedKeylessLane)
-        // Kilo may train on prompts: the UI must be able to label it.
+        // The server walk may land on a trains lane: label it.
         assertTrue(result.trainsOnPrompts)
         assertNull(harness.transport.requests.single().authorization)
     }
@@ -1517,7 +1546,8 @@ class RouterKeylessTest {
         val freeFirst = Harness(keys)
         freeFirst.transport.enqueue(200, sseReply("free"))
         val freeResult = freeFirst.chat(allowKeyless = true, preferFree = true)
-        assertEquals(Providers.KILO.id, freeResult.providerId)
+        assertEquals(Providers.SITE_FREE.id, freeResult.providerId)
+        assertEquals("free:zai", freeResult.model)
         assertTrue(freeResult.usedKeylessLane)
         assertEquals(1, freeFirst.transport.requests.size)
         assertNull(freeFirst.transport.requests.single().authorization)
@@ -1533,7 +1563,8 @@ class RouterKeylessTest {
 
         val result = harness.chat(allowKeyless = true)
 
-        assertEquals(Providers.KILO.id, result.providerId)
+        assertEquals(Providers.SITE_FREE.id, result.providerId)
+        assertEquals("free:zai", result.model)
         assertEquals(2, result.attempts)
         assertTrue(result.usedKeylessLane)
         assertEquals(2, harness.transport.requests.size)
@@ -1541,7 +1572,9 @@ class RouterKeylessTest {
 
     @Test
     fun `keyless auth and server failures park the lane, not a key`() {
-        // Tool turns isolate Kilo, the only native-tool keyless lane.
+        // Kilo parking under test: park the server lanes first
+        // (they now lead the free chain), so a tool turn isolates
+        // local Kilo as the only native-tool keyless lane left.
         val tools = listOf(ToolDef("browse_navigate", "browse"))
         val cases = listOf(
             401 to ("lane:kilo" to 15 * MINUTE),
@@ -1551,6 +1584,7 @@ class RouterKeylessTest {
         )
         for ((status, park) in cases) {
             val harness = Harness()
+            parkSiteFree(harness)
             harness.transport.enqueue(status, errorJson("lane down"))
             val e = assertThrows(NoProviderAvailableException::class.java) {
                 harness.chat(tools = tools, allowKeyless = true)
@@ -1569,6 +1603,7 @@ class RouterKeylessTest {
         // entry), and the lane's other model is NOT sent this turn —
         // a gateway fault is lane-shaped.
         val serverError = Harness()
+        parkSiteFree(serverError)
         serverError.transport.enqueue(500, errorJson("lane down"))
         val e500 = assertThrows(NoProviderAvailableException::class.java) {
             serverError.chat(tools = tools, allowKeyless = true)
@@ -1585,9 +1620,11 @@ class RouterKeylessTest {
 
     @Test
     fun `keyless 429 park is clamped between five and sixty minutes`() {
+        // Kilo's lane park under test; server lanes parked first.
         val tools = listOf(ToolDef("browse_navigate", "browse"))
 
         val tooShort = Harness()
+        parkSiteFree(tooShort)
         tooShort.transport.enqueue(
             429,
             errorJson("slow down"),
@@ -1603,6 +1640,7 @@ class RouterKeylessTest {
         )
 
         val tooLong = Harness()
+        parkSiteFree(tooLong)
         tooLong.transport.enqueue(
             429,
             errorJson("slow down"),
@@ -1621,8 +1659,10 @@ class RouterKeylessTest {
     @Test
     fun `parked lane is skipped for its other models too`() {
         val harness = Harness()
+        parkSiteFree(harness)
         harness.cooldowns.entry("lane:kilo").cooldownUntilMs = NOW + MINUTE
-        // Next chat lane is UncloseAI, which needs model discovery first.
+        // Server lanes and Kilo parked: next chat lane is
+        // UncloseAI, which needs model discovery first.
         harness.transport.enqueue(200, """{"data":[{"id":"hermes-x"}]}""")
         harness.transport.enqueue(200, sseReply("unclose answer"))
 
@@ -1679,12 +1719,13 @@ class RouterKeylessTest {
         val harness = Harness()
         val explicit = ModelRef(Providers.UNCLOSEAI.id, "", supportsTools = false)
         harness.transport.enqueue(500, errorJson("no catalog"))
-        harness.transport.enqueue(200, sseReply("kilo fallback"))
+        harness.transport.enqueue(200, sseReply("server free fallback"))
         harness.transport.enqueue(200, """{"data":[{"id":"hermes-x"}]}""")
         harness.transport.enqueue(200, sseReply("unclose again"))
 
         val result = harness.chat(explicit = explicit, allowKeyless = true)
-        assertEquals(Providers.KILO.id, result.providerId)
+        assertEquals(Providers.SITE_FREE.id, result.providerId)
+        assertEquals("free:zai", result.model)
         // Failed discovery fetch + fallback send (L12).
         assertEquals(2, result.attempts)
         assertEquals(
@@ -1844,9 +1885,10 @@ class RouterPass2Test {
         val harness = Harness()
         val explicit = ModelRef(Providers.UNCLOSEAI.id, "", supportsTools = false)
         harness.transport.enqueue(401, errorJson("unauthorized"))
-        harness.transport.enqueue(200, sseReply("kilo fallback"))
+        harness.transport.enqueue(200, sseReply("server free fallback"))
         val result = harness.chat(explicit = explicit, allowKeyless = true)
-        assertEquals(Providers.KILO.id, result.providerId)
+        assertEquals(Providers.SITE_FREE.id, result.providerId)
+        assertEquals("free:zai", result.model)
         assertEquals(
             NOW + 15 * MINUTE,
             harness.cooldowns.entry("lane:uncloseai").cooldownUntilMs,
@@ -1948,15 +1990,16 @@ class RouterPass2Test {
             supportsTools = false,
         )
         harness.transport.enqueue(200, sseReply("pollinations"))
-        harness.transport.enqueue(200, sseReply("kilo"))
+        harness.transport.enqueue(200, sseReply("server free"))
         assertEquals(
             Providers.POLLINATIONS.id,
             harness.chat(explicit = explicit, allowKeyless = true).providerId,
         )
         // M12: 1 req/45s/IP — the immediate second send is paced out
-        // and the turn falls to the next lane instead of eating a 429.
+        // and the turn falls to the next lane (server free first)
+        // instead of eating a 429.
         assertEquals(
-            Providers.KILO.id,
+            Providers.SITE_FREE.id,
             harness.chat(explicit = explicit, allowKeyless = true).providerId,
         )
         harness.now = NOW + 46_000L
@@ -2000,9 +2043,11 @@ class RouterPass2Test {
             ),
         )
         try {
-            // Tool turn: Kilo is the only native-tool keyless lane.
-            // Fail-open second pass must still try it.
+            // Tool turn with the server lanes parked: Kilo is the
+            // only native-tool keyless lane left. Fail-open second
+            // pass must still try it despite the health skip.
             val harness = Harness()
+            parkSiteFree(harness)
             harness.transport.enqueue(200, sseReply("kilo anyway"))
             val result = harness.chat(
                 tools = listOf(ToolDef("browse_navigate", "browse")),
@@ -2554,6 +2599,8 @@ class RouterPass3Test {
     @Test
     fun `kilo hourly cap paces the lane out`() {
         val harness = Harness()
+        // Server lanes parked first: Kilo's pacing is under test.
+        parkSiteFree(harness)
         val lane = harness.cooldowns.entry("lane:kilo")
         repeat(200) { lane.recentUsesMs.addLast(NOW - it * 1_000L) }
         val e = assertThrows(NoProviderAvailableException::class.java) {
@@ -2572,6 +2619,8 @@ class RouterPass3Test {
     @Test
     fun `keyless bare retry counts against lane pacing`() {
         val harness = Harness()
+        // Server lanes parked first: Kilo's pacing is under test.
+        parkSiteFree(harness)
         harness.transport.enqueue(400, errorJson("tools are not supported here"))
         harness.transport.enqueue(200, sseReply("bare kilo"))
         val result = harness.chat(
@@ -2581,6 +2630,7 @@ class RouterPass3Test {
             allowKeyless = true,
         )
         assertTrue(result.toolsDropped)
+        assertEquals(Providers.KILO.id, result.providerId)
         assertEquals(2, harness.cooldowns.entry("lane:kilo").usesToday)
         assertEquals(2, harness.cooldowns.entry("lane:kilo").recentUsesMs.size)
     }
@@ -2609,12 +2659,13 @@ class RouterPass3Test {
             200,
             """{"data":[{"id":"text-embedding-3-small"}]}""",
         )
-        harness.transport.enqueue(200, sseReply("kilo fallback"))
+        harness.transport.enqueue(200, sseReply("server free fallback"))
         val result = harness.chat(
             explicit = ModelRef(Providers.UNCLOSEAI.id, "", supportsTools = false),
             allowKeyless = true,
         )
-        assertEquals(Providers.KILO.id, result.providerId)
+        assertEquals(Providers.SITE_FREE.id, result.providerId)
+        assertEquals("free:zai", result.model)
     }
 
     @Test
@@ -2768,7 +2819,10 @@ class RouterPass3Test {
         // three distinct transport failures.
         assertEquals(3, e.attempts)
         assertTrue(
-            harness.transport.requests.none { it.url.contains("kilo.ai") },
+            harness.transport.requests.none {
+                it.url.contains("kilo.ai") ||
+                    it.url.contains("onrender.com/api/free")
+            },
         )
     }
 
@@ -2929,6 +2983,8 @@ class RouterPass4Test {
     @Test
     fun `kilo 429 parks lane so second model is not sent`() {
         val harness = Harness()
+        // Server lanes parked first: Kilo's park is under test.
+        parkSiteFree(harness)
         harness.transport.enqueue(429, errorJson("slow down"))
         val e = assertThrows(NoProviderAvailableException::class.java) {
             harness.chat(
@@ -2946,7 +3002,9 @@ class RouterPass4Test {
     @Test
     fun `empty discovery catalog is short cached not one hour`() {
         val harness = Harness()
-        for (lane in listOf("lane:kilo", "lane:pollinations")) {
+        for (lane in listOf(
+            "lane:site-free", "lane:kilo", "lane:pollinations",
+        )) {
             harness.cooldowns.entry(lane).cooldownUntilMs = NOW + HOUR
         }
         harness.transport.enqueue(200, """{"data":[]}""")
@@ -2975,7 +3033,7 @@ class RouterPass4Test {
     fun `discovery skipped while lane parked and uses unparked key`() {
         val harness = Harness()
         for (lane in listOf(
-            "lane:kilo", "lane:uncloseai",
+            "lane:site-free", "lane:kilo", "lane:uncloseai",
             "lane:pollinations", "lane:aihorde",
         )) {
             harness.cooldowns.entry(lane).cooldownUntilMs = NOW + HOUR
@@ -3262,7 +3320,13 @@ class RouterPass4Test {
 class RouterPass5Test {
 
     private fun parkDiscoveryLanes(harness: Harness) {
-        for (lane in listOf("lane:uncloseai", "lane:aihorde")) {
+        // Server lanes too: they lead the free chain now, and
+        // Pollinations sits ahead of demoted Kilo, so Kilo tests
+        // pin Kilo explicitly and park everything ahead of the
+        // Pollinations fallback.
+        for (lane in listOf(
+            "lane:site-free", "lane:uncloseai", "lane:aihorde",
+        )) {
             harness.cooldowns.entry(lane).cooldownUntilMs = NOW + HOUR
         }
     }
@@ -3273,7 +3337,10 @@ class RouterPass5Test {
         parkDiscoveryLanes(harness)
         harness.transport.enqueue(500, errorJson("gateway down"))
         harness.transport.enqueue(200, sseReply("pollinations"))
-        val result = harness.chat(allowKeyless = true)
+        val result = harness.chat(
+            explicit = ModelRef(Providers.KILO.id, "kilo-auto/free"),
+            allowKeyless = true,
+        )
         assertEquals("pollinations", result.result.content)
         assertEquals(2, harness.transport.requests.size)
         assertTrue(harness.transport.requests[0].url.contains("kilo.ai"))
@@ -3296,6 +3363,7 @@ class RouterPass5Test {
         }
         harness.transport.enqueue(200, sseReply("pollinations"))
         val result = harness.chat(
+            explicit = ModelRef(Providers.KILO.id, "kilo-auto/free"),
             allowKeyless = true,
             deadlineMs = 60_000L,
             idleDeadlineMs = 2_000L,
@@ -3747,7 +3815,7 @@ class RouterRoutingFixTest {
     fun `key walk reserve leaves an attempt for a later provider`() {
         // 30 Gemini keys all quota-parked model after model used
         // to consume the whole attempt budget; Groq (and, in the
-        // real chain, the free Kilo lane) was never reached.
+        // real chain, the free server lanes) was never reached.
         val geminiKeys = (1..30).map { geminiKey(it, group = "gmail-$it") }
         val harness = Harness(
             mapOf(
@@ -3863,9 +3931,10 @@ class RouterRoutingFixTest {
     @Test
     fun `interleaved chain reserve does not starve groq`() {
         // Coding chain: Gemini x5, OpenRouter x3, Groq x2,
-        // OpenRouter-free, Kilo x2. Counting already-attempted
+        // OpenRouter-free, then the free chain (server lanes,
+        // Kilo x2 demoted last). Counting already-attempted
         // OpenRouter in Groq's reserve used to skip Groq entirely
-        // and hand its attempt to OpenRouter-free / Kilo.
+        // and hand its attempt to OpenRouter-free / free lanes.
         val harness = Harness(
             mapOf(
                 Providers.GEMINI.id to (1..10).map {
@@ -3879,7 +3948,9 @@ class RouterRoutingFixTest {
                 ),
             ),
         )
-        // Budget 10, reserve OR+Groq+Kilo=3: Gemini cap 7.
+        // Budget 11, reserve OR+Groq+site-free+Kilo=4 (the
+        // server lanes are one more reserve provider than the
+        // old Kilo-only free chain): Gemini cap 7.
         repeat(7) {
             harness.transport.enqueue(429, errorJson("quota per minute"))
         }
@@ -3890,7 +3961,7 @@ class RouterRoutingFixTest {
         val result = harness.chat(
             task = TaskClass.CODING,
             allowKeyless = true,
-            maxAttempts = 10,
+            maxAttempts = 11,
         )
         assertEquals(Providers.GROQ.id, result.providerId)
         assertEquals(9, result.attempts)
