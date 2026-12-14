@@ -52,6 +52,8 @@ import com.farid.websitebuilder.bg.PushTokenRegistrar
 import com.farid.websitebuilder.health.ApiHealthChecker
 import com.farid.websitebuilder.health.HealthScheduler
 import com.farid.websitebuilder.health.HealthUi
+import com.farid.websitebuilder.net.ModelCatalog
+import com.farid.websitebuilder.net.ModelChoiceKind
 import com.farid.websitebuilder.net.RenderWake
 import com.farid.websitebuilder.net.RenderWakeState
 import com.farid.websitebuilder.bg.PendingTurnStore
@@ -163,6 +165,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnSend: Button
     private lateinit var tvStatus: TextView
     private lateinit var tvTitle: TextView
+    private lateinit var tvModel: TextView
     private lateinit var avatarHeader: AvatarView
 
     /** Drawer side menu (installed in setupDrawer, replaces old panel). */
@@ -423,7 +426,7 @@ class MainActivity : AppCompatActivity() {
     private val watchdogJobs = mutableMapOf<String, Job>()
 
     // লাইভ কল অবস্থা। কল UI: উপরের বারে শুধু 📞 আইকন (btnCallTop);
-    // ট্যাপে ফুল-স্ক্রিন CallPanel খোলে, বড় পিন-প্যানেল ডিফল্টে লুকানো।
+    // ট্যাপে চ্যাটের ভিতরে কল প্যানেল খোলে, বড় পিন-প্যানেল ডিফল্টে লুকানো।
     private var callPanel: CallPanel? = null
 
     /** Deleted chat a stopping call is still bound to, until the
@@ -514,6 +517,9 @@ class MainActivity : AppCompatActivity() {
         btnSend = findViewById(R.id.btnSend)
         tvStatus = findViewById(R.id.tvStatus)
         tvTitle = findViewById(R.id.tvTitle)
+        tvModel = findViewById(R.id.tvModel)
+        tvModel.setOnClickListener { showModelSelector() }
+        refreshModelLabel()
         avatarHeader = findViewById(R.id.avatarHeader)
         avatarHeader.showStatusDot = true
         avatarHeader.isWorking = agentWorking
@@ -557,7 +563,7 @@ class MainActivity : AppCompatActivity() {
         observeServiceStates()
         setupStartupServices()
         setupBackPress()
-        // 📞 আইকন (btnCallTop) + ফুল-স্ক্রিন কল স্ক্রিন। setupBackPress()-এর
+        // 📞 আইকন (btnCallTop) + চ্যাটের ভিতরে কল প্যানেল। setupBackPress()-এর
         // পরে বসাতে হয় (Back callback LIFO — কল স্ক্রিনের minimize আগে
         // জিততে হবে)। আইকন ট্যাপে: কল না চললে startCall(), চললে কল
         // স্ক্রিন আবার খোলে; কল শেষে স্ক্রিন বন্ধ হয়ে শুধু আইকন থাকে।
@@ -1203,6 +1209,7 @@ class MainActivity : AppCompatActivity() {
         }
         // Avatar/name may have changed elsewhere (panel, settings).
         if (::avatarHeader.isInitialized) refreshAvatars()
+        if (::tvModel.isInitialized) refreshModelLabel()
         sideMenu?.refresh()
         // Returning from system app settings (permissions tab) or the
         // photo picker: re-read panel state instead of showing stale
@@ -2433,6 +2440,80 @@ class MainActivity : AppCompatActivity() {
                     "will still ask for permission as before.",
             )
         }
+    }
+
+    /** Header model label: pinned model title, or Auto (default). */
+    private fun refreshModelLabel() {
+        val prefs = Prefs.get(this)
+        val label = ModelCatalog.headerLabel(
+            prefs.pinnedModelProvider,
+            prefs.pinnedModelId,
+        )
+        tvModel.text = "$label ▾"
+        tvModel.contentDescription =
+            "Model: $label. Tap to choose a model"
+    }
+
+    /**
+     * Header model selector: Auto (default) plus every available
+     * model — free lanes, own-key Gemini/Groq/OpenRouter and the
+     * live-call models (net/ModelCatalog). Picking one pins it as
+     * the routing preference (Prefs); the Router tries it first
+     * and still falls back, so a dead/parked pin never strands a
+     * turn. A live pin orders live calls only; chat stays Auto.
+     */
+    private fun showModelSelector() {
+        val prefs = Prefs.get(this)
+        val choices = ModelCatalog.choices()
+        val labels = choices
+            .map { "${it.title}\n${it.detail}" }
+            .toTypedArray()
+        val checked = choices.indexOfFirst { choice ->
+            val ref = choice.ref
+            if (ref == null) {
+                prefs.pinnedModelProvider.isBlank()
+            } else {
+                ref.providerId == prefs.pinnedModelProvider &&
+                    ref.model == prefs.pinnedModelId
+            }
+        }.takeIf { it >= 0 } ?: 0
+        trackDialog(
+            AlertDialog.Builder(this)
+                .setTitle(R.string.select_model)
+                .setMessage(
+                    "The pinned model is tried first; if it fails, " +
+                        "Auto fallback continues. Coding and planning " +
+                        "stay on your own keys, free lanes still " +
+                        "follow the free-lane switch, and live " +
+                        "models are for calls only.",
+                )
+                .setSingleChoiceItems(labels, checked) { dialog, which ->
+                    val choice = choices[which]
+                    prefs.setPinnedModel(
+                        choice.ref?.providerId,
+                        choice.ref?.model,
+                    )
+                    refreshModelLabel()
+                    dialog.dismiss()
+                    toast(
+                        when (choice.kind) {
+                            ModelChoiceKind.AUTO ->
+                                "Model: Auto — best available " +
+                                    "for each message."
+                            ModelChoiceKind.LIVE ->
+                                "Live-call model pinned: " +
+                                    "${choice.title}. Chat stays " +
+                                    "on Auto."
+                            else ->
+                                "Model pinned: ${choice.title}. " +
+                                    "It is tried first, with Auto " +
+                                    "fallback if it fails."
+                        },
+                    )
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        )
     }
 
     /**
@@ -4828,7 +4909,12 @@ class MainActivity : AppCompatActivity() {
         }.getOrNull()
         // Unknown owner (never resolved, not a store/ui-only row)
         // is not "unowned": refuse until a refresh resolves it.
-        val ownerResolved = owner != null ||
+        // Same resolution rule as selectSession: a chat that can be
+        // OPENED must be callable. The old check missed blank-but-
+        // resolved owners (containsKey), so an open chat could refuse
+        // the call with "no longer available".
+        val ownerResolved = sessionId in ownerHashBySession ||
+            sessionOwnerCache.containsKey(sessionId) ||
             sessionId in uiOnlySessionIds ||
             cachedStoredSessions.any { it.id == sessionId }
         if (!known || !ownerResolved ||
@@ -4849,10 +4935,6 @@ class MainActivity : AppCompatActivity() {
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             return
         }
-        // In-context notification ask at first live call.
-        NotificationPermission.maybeRequestOnce(
-            this, notificationPermissionLauncher,
-        )
         // LiveCallService session_id extra পড়ে না — ব্রিজকে সরাসরি জানাই
         // কোন চ্যাটে বলা কথা/উত্তর যাবে।
         App.activeCallSessionId = sessionId
@@ -4874,6 +4956,14 @@ class MainActivity : AppCompatActivity() {
         callStartedAtMs = System.currentTimeMillis()
         paintCallPanel()
         setCallStatus(getString(R.string.call_connecting))
+        // In-context notification ask at first live call — AFTER the
+        // mic FGS start, never before: launching the permission prompt
+        // first backgrounds this activity, and a microphone FGS
+        // promoted while backgrounded is refused (while-in-use rule),
+        // so the first-ever call died before it started.
+        NotificationPermission.maybeRequestOnce(
+            this, notificationPermissionLauncher,
+        )
         timerHandler.removeCallbacks(timerTick)
         timerHandler.post(timerTick)
     }

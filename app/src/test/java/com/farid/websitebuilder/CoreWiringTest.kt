@@ -17,6 +17,8 @@ import com.farid.websitebuilder.core.Wiring
 import com.farid.websitebuilder.core.capBroadcastText
 import com.farid.websitebuilder.core.decodeEntities
 import com.farid.websitebuilder.core.freeLanePolicy
+import com.farid.websitebuilder.core.spokenTaskClass
+import com.farid.websitebuilder.net.TaskClass
 import com.farid.websitebuilder.core.htmlAttribute
 import com.farid.websitebuilder.core.htmlTagEnd
 import com.farid.websitebuilder.core.isSearchUrlAllowed
@@ -208,6 +210,30 @@ class CoreWiringTest {
         // Toggle off + no usable own key: keyless free lanes still run.
         assertEquals(false, freeLanePolicy(toggleOn = false, hasUsableOwnKey = false).preferFree)
         assertEquals(true, freeLanePolicy(toggleOn = false, hasUsableOwnKey = false).allowKeyless)
+    }
+
+    @Test
+    fun spokenTurnsClassifyLikeTypedTurns() {
+        // Greeting / chat on a call: cheap chain, free lanes first,
+        // never Hydrogen.
+        assertEquals(
+            TaskClass.CHAT,
+            spokenTaskClass(AgentMode.CODER, "আসসালামু আলাইকুম, কেমন আছো?"),
+        )
+        // A spoken build ask is coding work, same as typed: Hydrogen
+        // chain, not the cheap chat chain it was forced onto before.
+        assertEquals(
+            TaskClass.CODING,
+            spokenTaskClass(AgentMode.CODER, "একটা দোকানের ওয়েবসাইট বানাও"),
+        )
+        assertEquals(
+            TaskClass.CHEAP,
+            spokenTaskClass(AgentMode.SEARCH, "আজকের খবর কী"),
+        )
+        assertEquals(
+            TaskClass.CHAT,
+            spokenTaskClass(AgentMode.GENERAL, "একটা ওয়েবসাইট বানাও"),
+        )
     }
 
     @Test

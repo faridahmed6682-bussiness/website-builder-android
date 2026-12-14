@@ -31,6 +31,7 @@ import com.farid.websitebuilder.chat.SessionStore
 import com.farid.websitebuilder.chat.TurnRequest
 import com.farid.websitebuilder.keys.KeyPool
 import com.farid.websitebuilder.keys.KeyStore
+import com.farid.websitebuilder.net.ModelCatalog
 import com.farid.websitebuilder.net.Providers
 import com.farid.websitebuilder.net.Router
 import com.farid.websitebuilder.net.TaskClass
@@ -879,15 +880,23 @@ class App : Application() {
                 // decides, so "hi" in the default coder mode is
                 // casual chat (cheap), a build ask is CODING, and
                 // a plan/review ask is PLANNING.
-                taskClass = when {
-                    spoken -> TaskClass.CHAT
-                    mode == AgentMode.SEARCH -> TaskClass.CHEAP
-                    mode == AgentMode.CODER ->
-                        Providers.classifyPrompt(userText)
+                taskClass = if (spoken) {
+                    spokenTaskClass(mode, userText)
+                } else when (mode) {
+                    AgentMode.SEARCH -> TaskClass.CHEAP
+                    AgentMode.CODER -> Providers.classifyPrompt(userText)
                     else -> TaskClass.CHAT
                 },
                 preferFree = freeLanes.preferFree,
                 allowKeyless = freeLanes.allowKeyless,
+                // Header model-selector pin (Auto = null): tried
+                // first, normal chain still falls back. A live-call
+                // pin yields null here — it only orders live calls
+                // (ModelCatalog.liveCallOrder).
+                explicitModel = ModelCatalog.chatPin(
+                    Prefs.get(this).pinnedModelProvider,
+                    Prefs.get(this).pinnedModelId,
+                ),
                 // Parity I: persona + standing custom
                 // instruction ride every non-casual turn; the
                 // engine composes them (and this chat's memory
@@ -1636,6 +1645,21 @@ internal class PendingTurnQueue(
         const val SEND_ID_RETENTION_MS = 5L * 60L * 1_000L
     }
 }
+
+/**
+ * Model tier for a SPOKEN turn. Spoken used to be forced to CHAT, so
+ * "একটা দোকানের ওয়েবসাইট বানাও" on a call ran the cheap chat chain and
+ * never Hydrogen, unlike the same typed sentence. Classify spoken
+ * exactly like typed in CODER mode (greeting/explain -> CHAT cheap +
+ * free lanes first; build -> CODING Hydrogen-first; plan/reason ->
+ * PLANNING); SEARCH stays CHEAP, other modes CHAT.
+ */
+internal fun spokenTaskClass(mode: AgentMode, userText: String): TaskClass =
+    when (mode) {
+        AgentMode.SEARCH -> TaskClass.CHEAP
+        AgentMode.CODER -> Providers.classifyPrompt(userText)
+        else -> TaskClass.CHAT
+    }
 
 /** Free-lane routing decision for one engine construction. */
 internal data class FreeLanePolicy(val preferFree: Boolean, val allowKeyless: Boolean)

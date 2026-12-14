@@ -41,8 +41,9 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 
 /**
- * Modern call screen (full-screen-ish overlay) + call button in the
- * chat header.
+ * In-chat call panel (bottom sheet over the chat, never a full-screen
+ * homepage takeover: the conversation stays visible above it) + call
+ * button in the chat header.
  *
  * MainActivity needs only a two-line hook (in onCreate, after
  * setupBackPress() — back callbacks are LIFO, so the call screen's
@@ -195,7 +196,8 @@ class CallPanel private constructor(
             overlay,
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM,
             ),
         )
         activity.onBackPressedDispatcher.addCallback(activity, backCallback)
@@ -362,23 +364,31 @@ class CallPanel private constructor(
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(24), dp(16), dp(24), dp(28))
+            setPadding(dp(20), dp(8), dp(20), dp(20))
+            // Rounded-top sheet: chat remains visible above the panel.
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(color(R.color.surface), color(R.color.primary_container)),
-            )
+            ).apply {
+                cornerRadii = floatArrayOf(
+                    dp(24).toFloat(), dp(24).toFloat(),
+                    dp(24).toFloat(), dp(24).toFloat(),
+                    0f, 0f, 0f, 0f,
+                )
+            }
+            elevation = dp(12).toFloat()
             // Keep taps from falling through to the chat below.
             isClickable = true
             isFocusable = true
         }
         // IME insets (pass-2 L7): an open keyboard must not squeeze
         // the call controls off the bottom.
-        val baseBottomPadding = dp(28)
+        val baseBottomPadding = dp(20)
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
             val imeBottom = insets
                 .getInsets(WindowInsetsCompat.Type.ime()).bottom
             view.setPadding(
-                dp(24), dp(16), dp(24), baseBottomPadding + imeBottom,
+                dp(20), dp(8), dp(20), baseBottomPadding + imeBottom,
             )
             insets
         }
@@ -411,43 +421,40 @@ class CallPanel private constructor(
         topRow.addView(View(activity), LinearLayout.LayoutParams(dp(96), dp(1)))
         root.addView(topRow, matchWrap())
 
-        root.addView(View(activity), LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
-        ))
-
-        // Avatar + pulse ring
+        // Avatar + pulse ring (compact: this is an in-chat panel,
+        // not a full-screen call takeover)
         val avatarFrame = FrameLayout(activity)
         ring = View(activity).apply {
             background = ringDrawable(color(R.color.tertiary))
             alpha = 0f
         }
-        avatarFrame.addView(ring, FrameLayout.LayoutParams(dp(148), dp(148)).apply {
+        avatarFrame.addView(ring, FrameLayout.LayoutParams(dp(92), dp(92)).apply {
             gravity = Gravity.CENTER
         })
         // The real avatar (user-chosen photo or generated default)
         // and assistant name — this used to be a hardcoded initial glyph
         // on a gradient, ignoring avatar set/change entirely.
-        avatarView = AvatarView.create(activity, sizeDp = 112f).apply {
+        avatarView = AvatarView.create(activity, sizeDp = 68f).apply {
             contentDescription = activity.getString(R.string.call_assistant)
         }
         avatarFrame.addView(
             avatarView,
-            FrameLayout.LayoutParams(dp(112), dp(112)).apply {
+            FrameLayout.LayoutParams(dp(68), dp(68)).apply {
                 gravity = Gravity.CENTER
             },
         )
-        root.addView(avatarFrame, LinearLayout.LayoutParams(dp(160), dp(160)))
+        root.addView(avatarFrame, LinearLayout.LayoutParams(dp(100), dp(100)))
 
         nameText = TextView(activity).apply {
             text = AvatarStore.assistantDisplayName(activity)
-            textSize = 26f
+            textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(color(R.color.text_primary))
         }
-        root.addView(nameText, matchWrap(topMargin = 18))
+        root.addView(nameText, matchWrap(topMargin = 6))
 
         statusText = TextView(activity).apply {
             text = activity.getString(R.string.call_connecting)
@@ -477,11 +484,7 @@ class CallPanel private constructor(
             background = rounded(color(R.color.surface_container), 16)
             visibility = View.GONE
         }
-        root.addView(transcriptText, matchWrap(topMargin = 18))
-
-        root.addView(View(activity), LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
-        ))
+        root.addView(transcriptText, matchWrap(topMargin = 10))
 
         // Big tap-to-talk button
         tapButton = Button(activity).apply {
@@ -493,8 +496,8 @@ class CallPanel private constructor(
             setOnClickListener { onTapToTalk() }
         }
         root.addView(tapButton, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(56),
-        ).apply { bottomMargin = dp(22) })
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(52),
+        ).apply { topMargin = dp(14); bottomMargin = dp(14) })
 
         // Mute | Speaker | End call
         val controls = LinearLayout(activity).apply {

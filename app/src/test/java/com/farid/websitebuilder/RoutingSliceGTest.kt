@@ -155,6 +155,31 @@ class RoutingSliceGTest {
     }
 
     @Test
+    fun liveCallChainIs4LiveThen38LiveAndNeverInChatChains() {
+        // Owner order: gemini-4-live first, gemini-3.8-live fallback.
+        // Site catalog (voiceLive.ts VOICE_LIVE_MODELS) verifies
+        // gemini-3.8-live; gemini-4-live is not in it and falls through.
+        assertEquals(
+            listOf("gemini-4-live", "gemini-3.8-live"),
+            Providers.liveCallChain().map { it.model },
+        )
+        assertEquals(
+            listOf("gemini", "gemini"),
+            Providers.liveCallChain().map { it.providerId },
+        )
+        // Live (WebSocket audio) models must never enter a chat chain:
+        // the OpenAI-compat chat endpoint cannot serve them.
+        for (task in TaskClass.entries) {
+            assertTrue(
+                Providers.chainFor(task).none { it.model.endsWith("-live") },
+            )
+            assertTrue(
+                Providers.freeChain(task).none { it.model.endsWith("-live") },
+            )
+        }
+    }
+
+    @Test
     fun engineDefaultTierIsCheapChatNotHydrogen() {
         assertEquals(TaskClass.CHAT, AgentEngineConfig().taskClass)
     }

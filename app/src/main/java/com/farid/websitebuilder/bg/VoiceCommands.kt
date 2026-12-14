@@ -690,6 +690,20 @@ object VoiceCommands {
      * which owns suspended re-request and thinking feedback. The old
      * panel THINKING early-return blocked both recoveries.
      */
+    /**
+     * STT language fallback chain. bn-BD is what the owner speaks, but
+     * some OEM recognition services (Samsung's default among them)
+     * report ERROR_LANGUAGE_NOT_SUPPORTED / _UNAVAILABLE for bn-BD even
+     * though generic bn or the device language works — treating that
+     * first error as fatal ended every call at once on such phones.
+     * LiveCall walks this chain before giving up, and says so on the
+     * panel when it leaves Bengali.
+     */
+    fun recognitionLanguageChain(defaultTag: String): List<String> =
+        listOf("bn-BD", "bn", defaultTag.trim())
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+
     fun tapAction(muted: Boolean, focusSuspended: Boolean): TapAction =
         if (muted && !focusSuspended) {
             TapAction.UNMUTE_ONLY

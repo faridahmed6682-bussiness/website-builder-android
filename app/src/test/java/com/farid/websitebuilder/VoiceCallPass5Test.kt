@@ -35,6 +35,27 @@ import org.junit.Test
  */
 class VoiceCallPass5Test {
 
+    // -- STT language fallback chain ------------------------------------
+    // bn-BD first (owner's language), then generic bn, then the device
+    // language: an OEM recognizer refusing bn-BD must not end the call.
+
+    @Test
+    fun recognitionLanguageChainFallsBackFromBnBd() {
+        assertEquals(
+            listOf("bn-BD", "bn", "en-US"),
+            VoiceCommands.recognitionLanguageChain("en-US"),
+        )
+        // Device already Bengali: no duplicate entries.
+        assertEquals(
+            listOf("bn-BD", "bn"),
+            VoiceCommands.recognitionLanguageChain("bn"),
+        )
+        assertEquals(
+            listOf("bn-BD", "bn"),
+            VoiceCommands.recognitionLanguageChain(""),
+        )
+    }
+
     // -- M1: noisy-route hold bound -------------------------------------
 
     @Test

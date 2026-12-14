@@ -59,6 +59,9 @@
     <string name="restore">Restore</string>
     <string name="see_live_preview">View in live preview</string>
     <string name="agent_working">Working…</string>
+    <string name="model_auto">Auto ▾</string>
+    <string name="model_selector_description">Model: Auto. Tap to choose a model</string>
+    <string name="select_model">Choose model</string>
     <string name="agent_thinking">Thinking…</string>
     <string name="agent_done">Done</string>
     <string name="agent_failed">Something went wrong</string>

@@ -683,8 +683,10 @@ class Router(
                 } ?: continue
                 if (cooldowns.isParked(modelParkId(provider.id, model), clock())) continue
                 // Free-only re-check on the resolved id (M8): a
-                // discovery catalog must not rotate in a paid model.
+                // discovery catalog must not rotate in a paid model,
+                // nor a live-call (audio-only) model.
                 if (!Providers.isFreeModel(provider.id, model)) continue
+                if (ModelCatalog.isLiveModelId(model)) continue
 
                 for (key in keys) {
                     if (attempts >= maxAttempts || clock() >= deadline) break
@@ -1152,11 +1154,23 @@ class Router(
         }
         // Explicit pick is gated like everything else (M8): no keyless
         // lane when keyless is off, no paid model on a free-only
-        // provider. Unknown providers are dropped here too.
+        // provider. Unknown providers are dropped here too. A
+        // live-call model is never a chat candidate (audio WebSocket
+        // only), and a keyless pin does not pull coding/planning
+        // onto a free lane — those stay own-key/Hydrogen-first so
+        // private code never reaches a trains-on-prompts lane
+        // (Providers.freeChain rule); the pin applies to chat,
+        // search and tool-loop rounds.
         val gatedExplicit = explicit?.takeIf { ref ->
             val provider = Providers.byId(ref.providerId)
             provider != null &&
                 (allowKeyless || !provider.keyless) &&
+                !ModelCatalog.isLiveModelId(ref.model) &&
+                !(
+                    provider.keyless &&
+                        (task == TaskClass.CODING ||
+                            task == TaskClass.PLANNING)
+                    ) &&
                 Providers.isFreeModel(ref.providerId, ref.model)
         }
         val withExplicit = if (gatedExplicit != null) {

@@ -207,6 +207,23 @@ object Providers {
         openRouter("openrouter/free"),
     )
 
+    /**
+     * Calling (Gemini Live, bidirectional audio) models, in try order:
+     * gemini-4-live first, gemini-3.8-live fallback (owner order).
+     * Verified against the site catalog 2026-12-14: the site's
+     * VOICE_LIVE_MODELS (server/agent/voiceLive.ts) lists
+     * gemini-3.8-live + gemini-3.8-live-extended-thinking only —
+     * gemini-4-live is NOT in the site catalog, so it is attempted
+     * first per owner order and honestly falls through to
+     * gemini-3.8-live when unavailable. These are Live-API (WebSocket
+     * audio) models: they must NEVER enter a chat chain — the
+     * OpenAI-compat chat endpoint cannot serve them.
+     */
+    fun liveCallChain(): List<ModelRef> = listOf(
+        gemini("gemini-4-live"),
+        gemini("gemini-3.8-live"),
+    )
+
     fun chainFor(task: TaskClass): List<ModelRef> = when (task) {
         TaskClass.CHEAP, TaskClass.CHAT -> cheapChain()
         TaskClass.CODING -> codingChain()
@@ -438,6 +455,8 @@ object Providers {
         "gemini-3.1-flash-lite" to "Gemini 3.1 Flash Lite",
         "gemini-3.1-pro" to "Gemini 3.1 Pro",
         "gemini-4-hydrogen" to "Gemini 4 Hydrogen",
+        "gemini-4-live" to "Gemini 4 Live",
+        "gemini-3.8-live" to "Gemini 3.8 Live",
         "openrouter/free" to "OpenRouter Free Auto-Router",
         "kilo-auto/free" to "Kilo Free Auto-Router",
         "openai/gpt-oss-120b" to "GPT-OSS 120B",

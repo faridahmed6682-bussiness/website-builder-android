@@ -2,6 +2,7 @@ package com.farid.websitebuilder.bg
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -66,14 +67,27 @@ interface GeminiLiveTransport {
     suspend fun stop()
 }
 
-class UnavailableGeminiLiveTransport : GeminiLiveTransport {
+/**
+ * Realtime Live transport seam, ordered by [models] (owner order:
+ * gemini-4-live first, gemini-3.8-live fallback — see
+ * Providers.liveCallChain for the site-catalog verification).
+ * The PCM/WebSocket client is not built yet, so this transport is
+ * honestly unavailable: [LiveCall.startWithTransport] names the
+ * models it could not connect and falls back to tap-to-talk, which
+ * runs the full agent/tool path. It never pretends a realtime
+ * Gemini Live session is running.
+ */
+class UnavailableGeminiLiveTransport(
+    val models: List<String> = listOf("gemini-4-live", "gemini-3.8-live"),
+) : GeminiLiveTransport {
     override val isAvailable: Boolean = false
 
-    override suspend fun start(listener: LiveCallListener) {
-        // Deliberately silent (pass-2 M1): unavailability is the normal
-        // state today and tap-to-talk takes over — reporting it via
-        // onError put a fake error line on every working call.
-    }
+    override suspend fun start(listener: LiveCallListener) = Unit
+
+    /** Honest one-line fallback notice for the call panel. */
+    fun fallbackNotice(): String =
+        "Live calling models (${models.joinToString(" → ")}) are not " +
+            "connected yet — tap-to-talk mode: tap, speak, tap when done."
 
     override suspend fun sendAudio(pcm16: ByteArray) = Unit
     override suspend fun stop() = Unit
@@ -192,6 +206,8 @@ class LiveCall(
     /** Last user/turn activity, for the idle-call timeout (pass-2 H1). */
     private var lastActivityMs = 0L
     private var fatalReported = false
+    /** Index into VoiceCommands.recognitionLanguageChain (STT fallback). */
+    private var recognitionLanguageIndex = 0
     private var lastSpokenText: String? = null
 
     private val bengali: Locale = Locale.forLanguageTag("bn-BD")
@@ -211,6 +227,7 @@ class LiveCall(
             muted = false
             consecutiveErrors = 0
             fatalReported = false
+            recognitionLanguageIndex = 0
             ducked = false
             speechInterrupted = false
             routeHeld = false
@@ -378,7 +395,12 @@ class LiveCall(
      */
     fun startWithTransport(transport: GeminiLiveTransport) {
         if (!transport.isAvailable) {
-            // Silent fallback (pass-2 M1): no fake error on every call.
+            // Honest fallback: name the Live models that could not
+            // connect (gemini-4-live → gemini-3.8-live) and that this
+            // call is tap-to-talk, instead of pretending realtime.
+            (transport as? UnavailableGeminiLiveTransport)?.let {
+                listener.onError(it.fallbackNotice())
+            }
             start()
             return
         }
@@ -470,8 +492,11 @@ class LiveCall(
                 // can be spoken; a tap has nothing to add.
                 LiveCallPhase.THINKING -> acted = false
                 else -> {
-                    // Fresh retry budget after an ERROR/IDLE verdict.
+                    // Fresh retry budget after an ERROR/IDLE verdict,
+                    // and Bengali first again: the user may have
+                    // downloaded the bn-BD pack since the fallback.
                     consecutiveErrors = 0
+                    recognitionLanguageIndex = 0
                     ensureTts()
                     startListening()
                 }
@@ -722,6 +747,7 @@ class LiveCall(
             muted = false
             consecutiveErrors = 0
             fatalReported = false
+            recognitionLanguageIndex = 0
             ttsErrorReported.clear()
             setPhase(LiveCallPhase.IDLE)
         }
@@ -918,8 +944,17 @@ class LiveCall(
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                 RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
             )
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-BD")
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "bn-BD")
+            // Current chain entry: bn-BD normally; a recognizer that
+            // refuses it advances the chain (see onRecognitionError)
+            // instead of the call dying on the first language error.
+            val chain = VoiceCommands.recognitionLanguageChain(
+                Locale.getDefault().toLanguageTag(),
+            )
+            val language = chain[
+                recognitionLanguageIndex.coerceIn(0, chain.lastIndex)
+            ]
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, language)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
@@ -981,6 +1016,18 @@ class LiveCall(
                     return@post
                 }
                 val ready = tts ?: return@post
+                // Call audio, not media: without this TTS defaults to
+                // the music stream, so the panel's speaker route
+                // (setCommunicationDevice, which only routes
+                // VOICE_COMMUNICATION) did nothing for the voice and
+                // replies played at media volume / earpiece in
+                // MODE_IN_COMMUNICATION — inaudible on a call.
+                ready.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build(),
+                )
                 ready.setSpeechRate(0.95f)
                 ready.setOnUtteranceProgressListener(utteranceListener)
                 ttsReady = true
@@ -1386,14 +1433,34 @@ class LiveCall(
             }
             SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
             SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
-                // Count it (M2): without the increment this restarted
-                // at minimum delay for the whole turn.
-                bumpConsecutiveErrors()
-                if (bridgeBusy) {
+                // Walk the language chain before giving up: OEM
+                // recognizers refuse bn-BD while bn / the device
+                // language works, and the old fatal-on-first-error
+                // ended every call instantly on such phones.
+                val chain = VoiceCommands.recognitionLanguageChain(
+                    Locale.getDefault().toLanguageTag(),
+                )
+                if (recognitionLanguageIndex < chain.lastIndex) {
+                    recognitionLanguageIndex++
+                    consecutiveErrors = 0
+                    val next = chain[recognitionLanguageIndex]
+                    if (!next.startsWith("bn", ignoreCase = true)) {
+                        listener.onError(
+                            "Bengali voice recognition is not available " +
+                                "on this phone — listening in $next instead. " +
+                                "Downloading the Bengali voice pack in " +
+                                "Settings fixes this."
+                        )
+                    }
+                    ensureListeningDelayed()
+                } else if (bridgeBusy) {
+                    // Count it (M2): without the increment this
+                    // restarted at minimum delay for the whole turn.
+                    bumpConsecutiveErrors()
                     ensureListeningDelayed(errorBackoffMs())
                 } else {
                     failFatally(
-                        "Bengali voice recognition is not available on this phone — please type instead."
+                        "Voice recognition is not available on this phone — please type instead."
                     )
                 }
             }

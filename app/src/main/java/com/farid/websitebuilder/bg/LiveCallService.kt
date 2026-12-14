@@ -20,6 +20,7 @@ import android.os.PowerManager
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.farid.websitebuilder.R
+import com.farid.websitebuilder.net.Providers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -331,9 +332,15 @@ class LiveCallService : Service() {
                 phase = LiveCallPhase.LISTENING, startedAtWallMs = startedAtWallMs
             )
             startCallWatchdog(gen)
-            // Realtime Gemini Live is a stub today; this falls back honestly
-            // to the tap-to-talk loop (see LiveCall.startWithTransport).
-            call.startWithTransport(UnavailableGeminiLiveTransport())
+            // Calling models in owner order (gemini-4-live first,
+            // gemini-3.8-live fallback; Providers.liveCallChain).
+            // Realtime transport is not built yet, so this falls back
+            // honestly to tap-to-talk and says so on the panel.
+            call.startWithTransport(
+                UnavailableGeminiLiveTransport(
+                    Providers.liveCallChain().map { it.model },
+                ),
+            )
             replayPendingSetupEvents(gen)
         } catch (_: RuntimeException) {
             // BG-19: setup threw after promotion — tear down fully

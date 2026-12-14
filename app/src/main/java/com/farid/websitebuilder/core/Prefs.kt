@@ -104,6 +104,35 @@ class Prefs internal constructor(private val prefs: SharedPreferences) {
         get() = boolean(KEY_FREE_LANES, default = true)
         set(value) = putBoolean(KEY_FREE_LANES, value, commit = true)
 
+    /**
+     * Header model-selector pin: provider id + model id of the
+     * user's preferred model (net/ModelCatalog rows). Blank
+     * provider = Auto (the default: normal task chains decide).
+     * A blank model with a provider set is a discovery free lane.
+     * The pin is a preference only — routing tries it first and
+     * still falls back; a live-call pin never enters chat routing.
+     * Device-level choice like [freeLanesEnabled]: it survives
+     * sign-out ([clearAccount] leaves it).
+     */
+    val pinnedModelProvider: String
+        get() = string(KEY_PINNED_MODEL_PROVIDER)
+
+    val pinnedModelId: String
+        get() = string(KEY_PINNED_MODEL_ID)
+
+    /** Pin [providerId]/[model], or clear to Auto when null/blank. */
+    fun setPinnedModel(providerId: String?, model: String?) {
+        // One committed edit: provider and model must never be
+        // observed from two different picks after a process kill.
+        prefs.edit()
+            .putString(KEY_PINNED_MODEL_PROVIDER, providerId.orEmpty())
+            .putString(
+                KEY_PINNED_MODEL_ID,
+                if (providerId.isNullOrBlank()) "" else model.orEmpty(),
+            )
+            .commit()
+    }
+
     /** Assistant display name (rename in the working panel). */
     var assistantName: String
         get() = string(KEY_ASSISTANT_NAME)
@@ -154,6 +183,8 @@ class Prefs internal constructor(private val prefs: SharedPreferences) {
         private const val KEY_ACCOUNT_NAME = "account_display_name"
         private const val KEY_AGENT_MODE = "agent_mode"
         private const val KEY_FREE_LANES = "free_lanes_enabled"
+        private const val KEY_PINNED_MODEL_PROVIDER = "pinned_model_provider"
+        private const val KEY_PINNED_MODEL_ID = "pinned_model_id"
         private const val KEY_ASSISTANT_NAME = "assistant_name"
         private const val KEY_CUSTOM_INSTRUCTION = "custom_instruction"
         private const val KEY_ACTIVE_SESSION = "active_session_id"

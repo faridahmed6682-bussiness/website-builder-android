@@ -84,6 +84,18 @@ import kotlinx.coroutines.withTimeoutOrNull
  * - Takeover: while [paused] is true, agent actions fail fast with
  *   [BrowserError.Paused] (the on-device equivalent of the site's typed 409).
  *   The fragment persists [paused] across process death.
+ * - Site approval: before the agent opens, reads or drives a public
+ *   https site it must be approved — always-allowed ([AllowedSites],
+ *   persisted per account), allowed once for this tab session, or
+ *   approved in the [siteApprover] dialog, which also offers
+ *   "Take over myself". No approval UI attached fails closed.
+ *   Always-allow never covers private/cleartext origins and never
+ *   skips the consequential-action confirmations below.
+ * - Visible cursor: click/type first scroll the target into view,
+ *   glide the native [CursorSink] overlay onto it and ripple, then
+ *   dispatch; scroll shows a centre swipe gesture. The cursor is
+ *   native (a page cannot fake it) and best-effort/time-boxed, so it
+ *   can never block or change the action it announces.
  * - Consequential actions need the user's own confirmation ([confirmer],
  *   fail-closed when unset): form submits (click or type+submit),
  *   sensitive-labelled clicks (pay/delete/send/sign-in/…), file-upload
@@ -147,6 +159,12 @@ class BrowserController(initialWebView: WebView) {
         val confirmLabel: String = "Continue",
     )
 
+    /** The user's answer to "may the agent use this site?" */
+    enum class SiteApproval { ALLOW_ONCE, ALWAYS_ALLOW, TAKE_OVER, DENY }
+
+    /** [origin] is the exact normalised site; [action] e.g. "open", "click on". */
+    data class SiteApprovalRequest(val origin: String, val action: String)
+
     enum class JsDialogKind { ALERT, CONFIRM, PROMPT, BEFORE_UNLOAD }
 
     data class JsDialogRequest(
@@ -189,6 +207,26 @@ class BrowserController(initialWebView: WebView) {
      * uploads and downloads are refused rather than done silently.
      */
     var confirmer: (suspend (ConfirmationRequest) -> Boolean)? = null
+
+    /**
+     * Site-approval dialog (allow once / always allow / take over /
+     * deny). Null (no UI attached) fails closed for any site that is
+     * not already always- or session-allowed.
+     */
+    var siteApprover: (suspend (SiteApprovalRequest) -> SiteApproval)? = null
+
+    /** Persisted always-allowed origins for this account ([AllowedSites]). */
+    var alwaysAllowedSitesProvider: (() -> Collection<String>)? = null
+
+    /** Persist an "Always allow" answer; session-allow applies regardless. */
+    var onAlwaysAllowSite: ((String) -> Unit)? = null
+
+    /** Native cursor overlay; null = actions run without the visual. */
+    var cursor: CursorSink? = null
+
+    /** Origins allowed once in this tab session (cleared on session close). */
+    private val sessionAllowedSites: MutableSet<String> =
+        Collections.synchronizedSet(mutableSetOf())
 
     /** JS alert/confirm/prompt/beforeunload UI; null = alert acked, rest cancelled. */
     var jsDialogHandler: (suspend (JsDialogRequest) -> JsDialogResult)? = null
@@ -275,6 +313,13 @@ class BrowserController(initialWebView: WebView) {
         if (sessionReady != ready) {
             sessionReady = ready
             sessionEpoch.incrementAndGet()
+            if (!ready) {
+                // Account switch / clear: "allow once" was this
+                // account's answer, and the cursor must not linger
+                // over the next account's page.
+                sessionAllowedSites.clear()
+                cursor?.hide()
+            }
         }
     }
 
@@ -1685,7 +1730,154 @@ class BrowserController(initialWebView: WebView) {
     fun setPaused(value: Boolean) {
         if (paused == value) return
         paused = value
+        if (value) cursor?.hide()
         onPausedChanged?.invoke(value)
+    }
+
+    /** True when [url]'s site needs no approval prompt right now. */
+    fun isSiteApproved(url: String?): Boolean =
+        AllowedSites.approvalSatisfied(
+            url,
+            runCatching { alwaysAllowedSitesProvider?.invoke() }.getOrNull().orEmpty(),
+            sessionAllowedSites,
+        )
+
+    /** Forget a session allowance (the UI revoked the site). */
+    fun revokeSiteApproval(urlOrOrigin: String?) {
+        AllowedSites.normaliseOrigin(urlOrOrigin)?.let { sessionAllowedSites.remove(it) }
+    }
+
+    /**
+     * Site-approval gate for one agent action on [url]. Returns the
+     * refusal to propagate, or null when the agent may proceed.
+     * Non-always-allowable origins (private/cleartext/nonstandard
+     * port/about:blank) return null here: the navigation/perception
+     * gates and the private-network confirmation own those, and they
+     * must never gain a standing allowance through this path.
+     */
+    private suspend fun ensureSiteApproved(url: String?, action: String): BrowserError? {
+        val origin = AllowedSites.normaliseOrigin(url) ?: return null
+        if (isSiteApproved(origin)) return null
+        if (paused) return BrowserError.Paused()
+        if (destroyed || !sessionReady) {
+            return BrowserError.PageError("Browser session is not ready; action paused.")
+        }
+        val approver = siteApprover ?: return BrowserError.ConfirmationDeclined(
+            "$action $origin — the site is not on the always-allowed list " +
+                "and no approval UI is attached. Ask the user to open the " +
+                "browser tab and approve the site, or to take over."
+        )
+        val decision = askSiteApproval(approver, SiteApprovalRequest(origin, action))
+        return when (decision) {
+            SiteApproval.ALLOW_ONCE -> {
+                sessionAllowedSites.add(origin)
+                if (paused) BrowserError.Paused() else null
+            }
+            SiteApproval.ALWAYS_ALLOW -> {
+                sessionAllowedSites.add(origin)
+                runCatching { onAlwaysAllowSite?.invoke(origin) }
+                if (paused) BrowserError.Paused() else null
+            }
+            SiteApproval.TAKE_OVER -> {
+                setPaused(true)
+                BrowserError.Paused()
+            }
+            SiteApproval.DENY -> BrowserError.ConfirmationDeclined(
+                "$action $origin — the user did not approve this site. " +
+                    "Stop, tell the user, and do not retry the site unless they ask."
+            )
+        }
+    }
+
+    /** [ensureSiteApproved] for the page already open (gated first). */
+    private suspend fun ensureCurrentSiteApproved(action: String): BrowserError? {
+        gateCurrentPageResolved()?.let { return it }
+        val url = withContext(Dispatchers.Main) { webView.url }
+        return ensureSiteApproved(url, action)
+    }
+
+    /** Bounded, one-at-a-time site prompt; any failure means DENY. */
+    private suspend fun askSiteApproval(
+        approver: suspend (SiteApprovalRequest) -> SiteApproval,
+        request: SiteApprovalRequest,
+    ): SiteApproval {
+        if (destroyed) return SiteApproval.DENY
+        if (pendingConfirms.incrementAndGet() > MAX_PENDING_CONFIRMS) {
+            pendingConfirms.decrementAndGet()
+            return SiteApproval.DENY
+        }
+        try {
+            return withTimeoutOrNull(CONFIRM_TIMEOUT_MS) {
+                confirmMutex.withLock {
+                    if (destroyed) {
+                        SiteApproval.DENY
+                    } else {
+                        try {
+                            approver(request)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            SiteApproval.DENY
+                        }
+                    }
+                }
+            } ?: SiteApproval.DENY
+        } finally {
+            pendingConfirms.decrementAndGet()
+        }
+    }
+
+    /**
+     * Glide the visible cursor onto the element [ref] (or the focused
+     * field when null) and ripple, after scrolling it into view.
+     * Best-effort and time-boxed: a missing overlay, a vanished
+     * element or a stalled animation never blocks or alters the real
+     * click/type that follows (which re-checks the fingerprint).
+     */
+    private suspend fun showCursorAt(ref: String?, fingerprint: String) {
+        val sink = cursor ?: return
+        if (paused || destroyed) return
+        val js = fillTemplate(
+            JS_LOCATE,
+            mapOf(
+                "__REF__" to if (ref == null) "null" else quoteJs(ref),
+                "__FP__" to quoteJs(fingerprint),
+            ),
+        )
+        val reply = evalFixed(js).getOrNull() ?: return
+        val parts = reply.split('|').mapNotNull { it.toFloatOrNull() }
+        if (parts.size != 4) return
+        val (cx, cy, vw, vh) = parts
+        if (vw <= 0f || vh <= 0f) return
+        val (widthPx, heightPx) = withContext(Dispatchers.Main) {
+            webView.width to webView.height
+        }
+        if (widthPx <= 0 || heightPx <= 0) return
+        // CSS-px rect -> WebView px (covers density and page zoom).
+        withTimeoutOrNull(CURSOR_TIMEOUT_MS) {
+            try {
+                sink.pointAt(cx * widthPx / vw, cy * heightPx / vh, tap = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Visual only; the action itself proceeds.
+            }
+        }
+    }
+
+    /** Centre swipe gesture announcing an agent scroll. Best-effort. */
+    private suspend fun showScrollCursor(down: Boolean) {
+        val sink = cursor ?: return
+        if (paused || destroyed) return
+        withTimeoutOrNull(CURSOR_TIMEOUT_MS) {
+            try {
+                sink.scrollGesture(down)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Visual only; the scroll itself proceeds.
+            }
+        }
     }
 
     /**
@@ -1863,6 +2055,17 @@ class BrowserController(initialWebView: WebView) {
         // main-frame request callbacks. Charging/gating/confirmation
         // already passed, so a refused attempt never touched the user's
         // existing allowance.
+        if (paused) return Result.failure(BrowserError.Paused())
+        if (!sessionEpochCurrent(epoch)) {
+            return Result.failure(
+                BrowserError.PageError(
+                    "Browser session changed; navigation cancelled."
+                )
+            )
+        }
+        // Site approval (public https only; private/cleartext kept
+        // its own confirmation above and is never always-allowed).
+        ensureSiteApproved(url, "open")?.let { return Result.failure(it) }
         if (paused) return Result.failure(BrowserError.Paused())
         if (!sessionEpochCurrent(epoch)) {
             return Result.failure(
@@ -2069,6 +2272,7 @@ class BrowserController(initialWebView: WebView) {
 
     private suspend fun reloadInternal(): Result<String?> {
         chargeAction()?.let { return Result.failure(it) }
+        ensureCurrentSiteApproved("reload")?.let { return Result.failure(it) }
         val epoch = sessionEpoch.get()
         val current = withContext(Dispatchers.Main) { webView.url }
         if (current != null) {
@@ -2184,6 +2388,12 @@ class BrowserController(initialWebView: WebView) {
             }
         }
         if (target != null) dnsGate(target)?.let { return Result.failure(it) }
+        // Approve the page being landed on, not the one being left
+        // (leaving a user-opened private page by going back stays
+        // possible; landing on a new site asks first).
+        if (target != null) {
+            ensureSiteApproved(target, "open")?.let { return Result.failure(it) }
+        }
         return historyMoveMain(back, epoch)
     }
 
@@ -2274,6 +2484,7 @@ class BrowserController(initialWebView: WebView) {
         // Capture the generation BEFORE evaluating: if the page navigates
         // mid-evaluation the refs belong to the old page and must read as
         // stale, not be re-stamped with the new page's generation.
+        ensureCurrentSiteApproved("read")?.let { return Result.failure(it) }
         val gen = generation
         val text = evalFixed(JS_SNAPSHOT)
             .getOrElse { return Result.failure(it) }
@@ -2323,6 +2534,7 @@ class BrowserController(initialWebView: WebView) {
 
     private suspend fun readTextInternal(): Result<String> {
         chargeAction()?.let { return Result.failure(it) }
+        ensureCurrentSiteApproved("read")?.let { return Result.failure(it) }
         val epoch = sessionEpoch.get()
         val text = evalFixed(JS_READ_TEXT)
             .getOrElse { return Result.failure(it) }
@@ -2371,6 +2583,7 @@ class BrowserController(initialWebView: WebView) {
                 )
             )
         }
+        ensureCurrentSiteApproved("scroll")?.let { return Result.failure(it) }
         val clampedPages = pages.coerceIn(1, 5)
         val deltaPages = sign * clampedPages
         // Fixed template; deltaPages is a clamped Int, never raw input.
@@ -2383,6 +2596,8 @@ class BrowserController(initialWebView: WebView) {
             "var pct=max>0?Math.round(100*Math.min(y,max)/max):100;" +
             "return pct+'|'+(y>=max-2?'bottom':'more')+'|'+(y<=2?'top':'above');" +
             "})()"
+        showScrollCursor(down = sign > 0)
+        if (paused) return Result.failure(BrowserError.Paused())
         val reply = evalFixed(js).getOrElse { return Result.failure(it) }
             ?: return Result.failure(
                 BrowserError.PageError("Scroll failed (page not ready?).")
@@ -2421,6 +2636,7 @@ class BrowserController(initialWebView: WebView) {
 
     private suspend fun screenshotInternal(): Result<Bitmap> {
         chargeAction()?.let { return Result.failure(it) }
+        ensureCurrentSiteApproved("screenshot")?.let { return Result.failure(it) }
         val epoch = sessionEpoch.get()
         gateCurrentPageResolved()?.let { return Result.failure(it) }
         if (!sessionEpochCurrent(epoch)) {
@@ -2504,6 +2720,7 @@ class BrowserController(initialWebView: WebView) {
         if (snapshotGeneration != generation) {
             return Result.failure(BrowserError.StaleRef(ref))
         }
+        ensureCurrentSiteApproved("click on")?.let { return Result.failure(it) }
         val gen = generation
         var probe = probeElement(ref).getOrElse { return Result.failure(it) }
         // Non-web link targets are never agent-clicked (the WebViewClient
@@ -2571,6 +2788,11 @@ class BrowserController(initialWebView: WebView) {
         }
         if (paused) return Result.failure(BrowserError.Paused())
         if (generation != gen) return Result.failure(BrowserError.StaleRef(ref))
+        // Visible cursor glides onto the target and ripples first;
+        // takeover during the glide still stops the click.
+        showCursorAt(ref, probe.fingerprint)
+        if (paused) return Result.failure(BrowserError.Paused())
+        if (generation != gen) return Result.failure(BrowserError.StaleRef(ref))
         val epoch = sessionEpoch.get()
         val js = fillTemplate(
             JS_CLICK,
@@ -2619,6 +2841,7 @@ class BrowserController(initialWebView: WebView) {
             if (!REF_PATTERN.matches(ref)) return Result.failure(BrowserError.ElementNotFound(ref))
             if (snapshotGeneration != generation) return Result.failure(BrowserError.StaleRef(ref))
         }
+        ensureCurrentSiteApproved("type on")?.let { return Result.failure(it) }
         val gen = generation
         var probe = probeElement(ref).getOrElse { return Result.failure(it) }
         sensitiveFieldReason(probe)?.let { reason ->
@@ -2704,6 +2927,11 @@ class BrowserController(initialWebView: WebView) {
             }
             probe = reprobe
         }
+        if (paused) return Result.failure(BrowserError.Paused())
+        if (generation != gen) {
+            return Result.failure(BrowserError.StaleRef(ref ?: "focused field"))
+        }
+        showCursorAt(ref, probe.fingerprint)
         if (paused) return Result.failure(BrowserError.Paused())
         if (generation != gen) {
             return Result.failure(BrowserError.StaleRef(ref ?: "focused field"))
@@ -2873,6 +3101,7 @@ class BrowserController(initialWebView: WebView) {
             }
             return
         }
+        cursor?.hide()
         pendingAllowance = null
         privateAllowance = null
         dnsAllowance = null
@@ -2969,6 +3198,12 @@ class BrowserController(initialWebView: WebView) {
         onError = null
         onProgress = null
         confirmer = null
+        siteApprover = null
+        alwaysAllowedSitesProvider = null
+        onAlwaysAllowSite = null
+        cursor?.hide()
+        cursor = null
+        sessionAllowedSites.clear()
         jsDialogHandler = null
         fileChooserHandler = null
         onWebViewReplaced = null
@@ -3212,6 +3447,7 @@ class BrowserController(initialWebView: WebView) {
         private const val LOAD_TIMEOUT_MS = 30_000L
         private const val EVAL_TIMEOUT_MS = 10_000L
         private const val SETTLE_MS = 600L
+        private const val CURSOR_TIMEOUT_MS = 1_200L
         private val ALLOWED_SCHEMES = setOf("http", "https", "about")
         private val REF_PATTERN = Regex("e\\d{1,4}")
         private const val CONFIRM_TIMEOUT_MS = 120_000L
@@ -4954,6 +5190,34 @@ class BrowserController(initialWebView: WebView) {
               }
               if(!el||el===document.body)return 'notfound';
               return wbProbeLines(el);
+            })()
+        """.trimIndent()
+
+        /**
+         * Scroll the target into view and report its centre + the CSS
+         * viewport size (`cx|cy|vw|vh`) so the native cursor can glide
+         * onto it before the real click/type. Fingerprint-checked like
+         * the action itself; any failure just skips the visual.
+         */
+        private val JS_LOCATE = JS_WB_PROBE_FN + """
+            (function(){
+              var ref=__REF__;
+              var el;
+              if(ref){
+                var els=document.querySelectorAll('[data-wb-ref="'+ref+'"]');
+                if(els.length!==1)return 'notfound';
+                el=els[0];
+              }else{
+                el=document.activeElement;
+              }
+              if(!el||el===document.body)return 'notfound';
+              if(wbProbe(el).fp!==__FP__)return 'err changed';
+              el.scrollIntoView({block:'center',inline:'center'});
+              var r=el.getBoundingClientRect();
+              if(r.width<1||r.height<1)return 'err not visible';
+              var vw=window.innerWidth||document.documentElement.clientWidth||0;
+              var vh=window.innerHeight||document.documentElement.clientHeight||0;
+              return (r.left+r.width/2)+'|'+(r.top+r.height/2)+'|'+vw+'|'+vh;
             })()
         """.trimIndent()
 

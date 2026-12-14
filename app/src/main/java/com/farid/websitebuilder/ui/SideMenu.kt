@@ -46,6 +46,8 @@ import java.util.concurrent.atomic.AtomicInteger
  *    name / description, case-insensitive).
  *  - Connectors row → [SideMenuCallbacks.onOpenConnectors] (the host
  *    selects its connectors tab).
+ *  - Usage row → [SideMenuCallbacks.onOpenUsage], or [UsageUi]
+ *    directly when unwired (per-key + total API usage/remaining).
  *  - Spaces / Projects: persisted locally by
  *    [SpaceStore] (SharedPreferences + JSON via core/Json). Tap selects
  *    a space (persisted) and filters the chat list to chats whose
@@ -143,6 +145,13 @@ enum class WhatsAppStatus {
 data class SideMenuCallbacks(
     /** Open the connectors tab. */
     val onOpenConnectors: (() -> Unit)? = null,
+    /**
+     * Open the Usage dashboard. Null = the menu opens
+     * [UsageUi] itself, so the row is reachable with no host
+     * wiring; wire this only to close the drawer first or to
+     * route elsewhere.
+     */
+    val onOpenUsage: (() -> Unit)? = null,
     /** A space row was tapped (selection + chat filter already applied). */
     val onOpenSpace: ((SideMenuSpace) -> Unit)? = null,
     /** A space was just created via the dialog (already persisted+selected). */
@@ -627,6 +636,7 @@ class SideMenuView(
     private val clearSearchButton: TextView
     private val scrollContent: LinearLayout
     private var connectorsRow: View? = null
+    private var usageRow: View? = null
 
     init {
         orientation = VERTICAL
@@ -762,6 +772,31 @@ class SideMenuView(
         connectorsRow = connectors
         addView(
             connectors,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+                .apply { setMargins(dp(8), dp(2), dp(8), dp(2)) },
+        )
+
+        // ---- Usage row (pinned under Connectors) -----------------------
+        // Per-key + total API usage/remaining (UsageUi). Unwired hosts
+        // still reach it: the menu opens the dashboard itself.
+        val usage = actionRow(
+            glyph = "📊",
+            glyphBackground = rounded(COLOR_TERTIARY_CONTAINER, 10),
+            title = "Usage",
+            subtitle = "API usage and remaining limit, per key",
+            trailing = "›",
+            selected = false,
+        ) {
+            val hook = callbacks.onOpenUsage
+            if (hook != null) {
+                hook()
+            } else {
+                UsageUi.show(context)
+            }
+        }
+        usageRow = usage
+        addView(
+            usage,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
                 .apply { setMargins(dp(8), dp(2), dp(8), dp(2)) },
         )
@@ -1081,6 +1116,18 @@ class SideMenuView(
         connectorsRow?.visibility = if (
             !searching || keywordMatches(
                 listOf("কানেক্টর", "connector", "github", "gmail", "drive"),
+            )
+        ) {
+            VISIBLE
+        } else {
+            GONE
+        }
+        usageRow?.visibility = if (
+            !searching || keywordMatches(
+                listOf(
+                    "usage", "token", "quota", "limit", "ব্যবহার",
+                    "টোকেন", "লিমিট",
+                ),
             )
         ) {
             VISIBLE

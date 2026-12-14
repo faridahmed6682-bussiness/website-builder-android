@@ -15,6 +15,7 @@ import android.webkit.MimeTypeMap
 import android.webkit.WebView
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -37,6 +38,9 @@ import kotlinx.coroutines.withContext
 /**
  * Browser tab UI: address bar, back/forward/reload, the real [WebView] (the
  * user touches the page directly — no screencast translation layer), a
+ * native mouse-like cursor overlay showing where the agent clicks/types/
+ * scrolls (with tap ripple), site-approval dialogs (allow once / always
+ * allow / take over / deny) with an always-allowed sites list, a
  * takeover toggle (persisted across process death), confirmation dialogs
  * for consequential agent actions / JS dialogs / downloads / uploads, a
  * real file picker, and cookies.txt import into the encrypted [CookieVault].
@@ -62,6 +66,9 @@ class BrowserFragment : Fragment() {
     private var takeoverNote: TextView? = null
     private var progressBar: ProgressBar? = null
     private var vault: CookieVault? = null
+    private var cursorOverlay: CursorOverlayView? = null
+    private var pageContainer: FrameLayout? = null
+    private var allowedSites: AllowedSites? = null
     private var rootLayout: LinearLayout? = null
     private var uid: String = "local"
     private var activeDialog: AlertDialog? = null
@@ -562,6 +569,7 @@ class BrowserFragment : Fragment() {
         val context = requireContext()
         uid = arguments?.getString(ARG_UID)?.takeIf { it.isNotBlank() } ?: "local"
         vault = CookieVault(context, uid)
+        allowedSites = AllowedSites(context, uid)
         // Claim jar ownership before anything can navigate/harvest.
         // A previous fragment for another account is superseded here:
         // its pending harvest/clear will be dropped by the vault.
@@ -663,11 +671,18 @@ class BrowserFragment : Fragment() {
             contentDescription = "Saved sign-ins: import cookies.txt or clear them"
             setOnClickListener { showCookiesMenu() }
         }
+        val sitesButton = Button(context).apply {
+            text = "Sites"
+            contentDescription =
+                "Sites the agent may always use without asking; tap to review or revoke"
+            setOnClickListener { showAllowedSitesMenu() }
+        }
         takeoverRow.addView(
             takeoverNote,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
         )
         takeoverRow.addView(takeoverButton)
+        takeoverRow.addView(sitesButton)
         takeoverRow.addView(cookiesButton)
         root.addView(takeoverRow)
         // Honest residual (audit M12): WebSocket/WebRTC traffic does not
@@ -726,6 +741,11 @@ class BrowserFragment : Fragment() {
         ctrl.confirmer = { request ->
             showConfirmDialog(request.title, request.message, request.confirmLabel)
         }
+        // Site approval + always-allowed list (per account). The
+        // controller fails closed when these are unwired.
+        ctrl.siteApprover = { request -> showSiteApprovalDialog(request) }
+        ctrl.alwaysAllowedSitesProvider = { allowedSites?.list().orEmpty() }
+        ctrl.onAlwaysAllowSite = { origin -> allowedSites?.allow(origin) }
         ctrl.jsDialogHandler = { request -> showJsDialog(request) }
         ctrl.fileChooserHandler = { request -> pickFiles(request) }
         ctrl.onWebViewReplaced = { _, newView ->
@@ -736,12 +756,13 @@ class BrowserFragment : Fragment() {
             // detached view.
             webView = newView
             if (newView.parent == null) {
-                rootLayout?.addView(
+                // Under the cursor overlay (index 0), never above it.
+                pageContainer?.addView(
                     newView,
-                    LinearLayout.LayoutParams(
+                    0,
+                    FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
-                        0,
-                        1f,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
                     ),
                 )
             }
@@ -749,13 +770,45 @@ class BrowserFragment : Fragment() {
         }
         // Persist takeover so a process death / tab recreation cannot
         // silently hand the page back to the agent mid sign-in/payment.
-        ctrl.onPausedChanged = { paused -> persistPaused(paused) }
+        ctrl.onPausedChanged = { paused ->
+            persistPaused(paused)
+            // Pause can also come from the site-approval dialog's
+            // "Take over myself"; keep the toggle/note honest.
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                syncTakeoverUi()
+            } else {
+                Handler(Looper.getMainLooper()).post { syncTakeoverUi() }
+            }
+        }
         if (restorePaused()) {
             ctrl.setPaused(true)
         }
         syncTakeoverUi()
+        // Page with the agent's visible cursor floating over it. The
+        // overlay consumes no touches, so the user can tap the page
+        // (and take over) straight through it.
+        val overlay = CursorOverlayView(context)
+        cursorOverlay = overlay
+        ctrl.cursor = overlay
+        val container = FrameLayout(context).apply {
+            pageContainer = this
+            addView(
+                page,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            addView(
+                overlay,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+        }
         root.addView(
-            page,
+            container,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
@@ -793,6 +846,172 @@ class BrowserFragment : Fragment() {
         }
 
         return root
+    }
+
+    /**
+     * "May the agent use this site?" — one modal at a time, on the
+     * activity window (visible even from the chat tab). Cancel /
+     * detached UI answers DENY. "Take over myself" pauses the agent
+     * (the controller applies it) so sign-in/CAPTCHA/payment stay in
+     * the user's hands.
+     */
+    private suspend fun showSiteApprovalDialog(
+        request: BrowserController.SiteApprovalRequest,
+    ): BrowserController.SiteApproval = dialogMutex.withLock {
+        withContext(Dispatchers.Main) {
+            val activity = activity
+                ?: return@withContext BrowserController.SiteApproval.DENY
+            if (!isAdded || activity.isFinishing || activity.isDestroyed) {
+                return@withContext BrowserController.SiteApproval.DENY
+            }
+            suspendCancellableCoroutine { cont ->
+                val choices = arrayOf(
+                    "Allow once",
+                    "Always allow this site",
+                    "Take over myself (pause the agent)",
+                    "Deny",
+                )
+                val dialog = AlertDialog.Builder(activity)
+                    .setTitle("Allow the agent on this site?")
+                    .setMessage(
+                        "The agent wants to ${request.action} ${request.origin}.\n\n" +
+                            "“Always allow” covers only this exact site and " +
+                            "can be revoked any time with the Sites button. " +
+                            "Submits, payments, sign-ins, uploads and " +
+                            "downloads still ask you separately."
+                    )
+                    .setItems(choices) { _, which ->
+                        if (cont.isActive) {
+                            cont.resume(
+                                when (which) {
+                                    0 -> BrowserController.SiteApproval.ALLOW_ONCE
+                                    1 -> BrowserController.SiteApproval.ALWAYS_ALLOW
+                                    2 -> BrowserController.SiteApproval.TAKE_OVER
+                                    else -> BrowserController.SiteApproval.DENY
+                                }
+                            )
+                        }
+                    }
+                    .setOnCancelListener {
+                        if (cont.isActive) {
+                            cont.resume(BrowserController.SiteApproval.DENY)
+                        }
+                    }
+                    .create()
+                activeDialog = dialog
+                cont.invokeOnCancellation {
+                    if (activeDialog === dialog) activeDialog = null
+                    runCatching { dialog.dismiss() }
+                }
+                dialog.setOnDismissListener {
+                    if (activeDialog === dialog) activeDialog = null
+                }
+                runCatching { dialog.show() }.onFailure {
+                    if (cont.isActive) {
+                        cont.resume(BrowserController.SiteApproval.DENY)
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Always-allowed sites list: allow/revoke the current site, tap a
+     * listed site to revoke it, or clear the whole list. Revoking
+     * also drops any "allow once" for that site in this tab.
+     */
+    private fun showAllowedSitesMenu() {
+        val activity = activity ?: return
+        if (!isAdded || activity.isFinishing || activity.isDestroyed) return
+        if (activeDialog != null) return // one modal at a time
+        val store = allowedSites ?: return
+        val allowed = store.list()
+        val currentOrigin = AllowedSites.normaliseOrigin(controller?.currentUrl)
+        val items = mutableListOf<String>()
+        val actions = mutableListOf<() -> Unit>()
+        if (currentOrigin != null) {
+            if (currentOrigin in allowed) {
+                items += "Revoke current site: $currentOrigin"
+                actions += {
+                    store.revoke(currentOrigin)
+                    controller?.revokeSiteApproval(currentOrigin)
+                    toast("Revoked $currentOrigin. The agent will ask again.")
+                }
+            } else {
+                items += "Always allow current site: $currentOrigin"
+                actions += {
+                    if (store.allow(currentOrigin)) {
+                        toast("Always allowed: $currentOrigin")
+                    } else {
+                        toast("This site cannot be always-allowed.")
+                    }
+                }
+            }
+        }
+        for (origin in allowed) {
+            if (origin == currentOrigin) continue
+            items += "Revoke: $origin"
+            actions += {
+                viewLifecycleOwner.lifecycleScope.launch {
+                    val approved = showConfirmDialog(
+                        title = "Revoke this site?",
+                        message = "The agent will have to ask again before " +
+                            "using $origin.",
+                        confirmLabel = "Revoke",
+                    )
+                    if (approved) {
+                        store.revoke(origin)
+                        controller?.revokeSiteApproval(origin)
+                        toast("Revoked $origin.")
+                    }
+                }
+            }
+        }
+        if (allowed.isNotEmpty()) {
+            items += "Clear all always-allowed sites (${allowed.size})"
+            actions += {
+                viewLifecycleOwner.lifecycleScope.launch {
+                    val approved = showConfirmDialog(
+                        title = "Clear all sites?",
+                        message = "The agent will ask again for every site, " +
+                            "including the ${allowed.size} always-allowed one(s).",
+                        confirmLabel = "Clear all",
+                    )
+                    if (approved) {
+                        val cleared = store.clear()
+                        allowed.forEach { controller?.revokeSiteApproval(it) }
+                        toast(
+                            if (cleared) {
+                                "Always-allowed sites cleared."
+                            } else {
+                                "Could not clear the list."
+                            }
+                        )
+                    }
+                }
+            }
+        }
+        val title = if (allowed.isEmpty()) {
+            "Always-allowed sites: none yet"
+        } else {
+            "Always-allowed sites (${allowed.size})"
+        }
+        val shownItems = items.ifEmpty {
+            listOf("No site is always-allowed. The agent asks first, " +
+                "or open a site and allow it here.")
+        }
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle(title)
+            .setItems(shownItems.toTypedArray()) { _, which ->
+                actions.getOrNull(which)?.invoke()
+            }
+            .setNegativeButton("Close", null)
+            .create()
+        activeDialog = dialog
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) activeDialog = null
+        }
+        dialog.show()
     }
 
     private fun showCookiesMenu() {
@@ -1180,6 +1399,10 @@ class BrowserFragment : Fragment() {
         controller?.destroy()
         controller = null
         webView = null
+        cursorOverlay?.hide()
+        cursorOverlay = null
+        pageContainer = null
+        allowedSites = null
         rootLayout = null
         addressBar = null
         backButton = null
