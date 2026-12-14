@@ -49,8 +49,9 @@ import com.farid.websitebuilder.agents.StopReason
  *
  * Hidden from chat by default: [ActivityFeedView.showInlineActivity]
  * defaults to false, so the pinned feed above the transcript takes
- * no space and shows nothing — work activity is visible only in
- * the working panel (assistant avatar / header tap). Steps are
+ * no space and shows nothing — in-chat activity is the grouped
+ * Action history card, full detail the working panel (assistant
+ * avatar / header tap). Steps are
  * still stored on submit, so flipping the flag on renders the
  * current checklist immediately. Hosts should simply stop
  * pinning this view over the chat; the default exists so an
@@ -476,8 +477,8 @@ class ActivityFeedView @JvmOverloads constructor(
 
     /**
      * Show the checklist inline (pinned over the chat). Default
-     * false: tool/subagent activity is working-panel-only, seen
-     * by tapping the assistant avatar/header. While false the
+     * false: this feed stays off; activity shows as the grouped
+     * Action history card + working panel instead. While false the
      * view and a direct ScrollView parent (the chat pin wrapper)
      * are GONE, so the transcript keeps the full height even if
      * the host still flips the wrapper VISIBLE on every render.

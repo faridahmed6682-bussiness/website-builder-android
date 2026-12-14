@@ -459,9 +459,10 @@ class MainActivity : AppCompatActivity() {
     private var restoredSliceSessionId: String = ""
 
     /**
-     * Tap-only activity hook (see setupActivityFeed): retained
-     * for event/session call sites; activity renders only in
-     * the is-working panel, never pinned over the chat.
+     * Activity-feed hook (see setupActivityFeed): retained for
+     * event/session call sites; in-chat activity is the grouped
+     * Action history card, full detail the is-working panel —
+     * never a feed pinned over the chat.
      */
     private var refreshActivityFeed: ((Boolean) -> Unit)? = null
 
@@ -700,8 +701,9 @@ class MainActivity : AppCompatActivity() {
         tvTitle = findViewById(R.id.tvTitle)
         tvModel = findViewById(R.id.tvModel)
         tvModel.setOnClickListener { showModelSelector() }
-        // Tap-only activity: the status line is a tap target for
-        // the is-working panel, like the header/bubble avatars.
+        // The status line is a tap target for the is-working
+        // panel (full detail), like the header/bubble avatars;
+        // grouped Action history cards sit in the transcript.
         tvStatus.isClickable = true
         tvStatus.isFocusable = true
         tvStatus.contentDescription =
@@ -830,13 +832,18 @@ class MainActivity : AppCompatActivity() {
             // Capped: unbounded steps with full details risk
             // TransactionTooLargeException on save.
             chatAdapter.toolSteps().takeLast(30).forEach { step ->
-                steps.put(
-                    JSONObject()
-                        .put("id", step.id)
-                        .put("title", step.title.take(200))
-                        .put("detail", step.detail.take(500))
-                        .put("status", step.status.name)
-                )
+                val obj = JSONObject()
+                    .put("id", step.id)
+                    .put("title", step.title.take(200))
+                    .put("detail", step.detail.take(500))
+                    .put("status", step.status.name)
+                // Timestamps place the step in its turn's Action
+                // history card after a recreate (submit
+                // interleaves by time); without them restored
+                // steps merge at the bottom.
+                step.startedAtMs?.let { obj.put("startedAt", it) }
+                step.finishedAtMs?.let { obj.put("finishedAt", it) }
+                steps.put(obj)
             }
         }
         outState.putString(STATE_TOOL_STEPS, steps.toString())
@@ -867,6 +874,10 @@ class MainActivity : AppCompatActivity() {
                         status = runCatching {
                             ChatItem.ToolStatus.valueOf(obj.optString("status"))
                         }.getOrDefault(ChatItem.ToolStatus.INFO),
+                        startedAtMs = obj.optLong("startedAt")
+                            .takeIf { it > 0L },
+                        finishedAtMs = obj.optLong("finishedAt")
+                            .takeIf { it > 0L },
                     )
                 )
             }
@@ -1525,8 +1536,9 @@ class MainActivity : AppCompatActivity() {
             }
         })
         // In-chat assistant avatar/header tap opens the working
-        // panel — the only place tool activity is visible. This
-        // was never wired, so bubble avatars were dead taps.
+        // panel (full activity detail; grouped Action history
+        // cards render in the transcript itself). This was never
+        // wired, so bubble avatars were dead taps.
         chatAdapter.onAvatarClick = { showWorkingPanel() }
         rvChat.layoutManager = LinearLayoutManager(this).apply { stackFromEnd = true }
         rvChat.adapter = chatAdapter
@@ -1534,15 +1546,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Tap-only activity: tool steps / subagent slices never pin
-     * above (or inside) the chat. They live in the is-working
-     * panel, opened by tapping the header avatar, an assistant
-     * bubble avatar/header, or the status line. The old pinned
-     * ActivityFeed auto-surfaced every tool step over the chat
-     * (38% of the screen), contradicting that policy; the feed
-     * refresh hook is kept as a no-op so event/session call
-     * sites stay valid; restored slice state reaches the panel
-     * through the restoredSlices hook in showWorkingPanel.
+     * Tool steps render in the transcript as grouped Action
+     * history cards (one per turn); subagent slices and full
+     * detail live in the is-working panel, opened by tapping
+     * the header avatar, an assistant bubble header, or the
+     * status line. The old pinned ActivityFeed auto-surfaced
+     * every tool step over the chat (38% of the screen); the
+     * feed refresh hook is kept as a no-op so event/session
+     * call sites stay valid; restored slice state reaches the
+     * panel through the restoredSlices hook in showWorkingPanel.
      */
     private fun setupActivityFeed() {
         refreshActivityFeed = { }
@@ -2069,7 +2081,8 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
                 refreshEmptyState()
-                // Tap-only: steps go to the working panel store.
+                // Step is in the store: grouped Action history
+                // card in chat + full detail in the panel.
                 refreshActivityFeed?.invoke(true)
                 scrollChatToBottomIfNear()
             }
@@ -2223,9 +2236,9 @@ class MainActivity : AppCompatActivity() {
             // updates / finishes the per-chat row the working
             // panel reads (liveThinking) — nothing else called
             // showWorking/hideWorking, so the panel's thinking
-            // section was always empty. The row itself stays
-            // tap-only (hidden from the transcript); the avatar
-            // working chip + header/status/avatar tap surface it.
+            // section was always empty. In the transcript the
+            // step renders inside the grouped Action history
+            // card; the avatar working chip + panel stay too.
             // Idempotent in the adapter, so calling it on every
             // refresh does not churn binds or move the timer.
             when {
@@ -3612,9 +3625,11 @@ class MainActivity : AppCompatActivity() {
             if (::chatAdapter.isInitialized) {
                 toolStepsBySession[currentSessionId] =
                     chatAdapter.toolSteps()
-                chatAdapter.workingRow(currentSessionId)?.let { row ->
-                    thinkingBySession[currentSessionId] = row
-                }
+                // All thinking steps, not just the live row:
+                // preserved previous-turn thoughts belong to
+                // their turns' cards and must survive the switch.
+                thinkingBySession[currentSessionId] =
+                    chatAdapter.thinkingSteps()
             }
             currentSessionId = session.id
             publishForegroundChat()
@@ -3732,16 +3747,24 @@ class MainActivity : AppCompatActivity() {
         } else {
             emptySet()
         }
-        val snapshotSteps = if (::chatAdapter.isInitialized) {
-            chatAdapter.toolSteps().associateBy { it.id }
+        val snapshotStepList = if (::chatAdapter.isInitialized) {
+            chatAdapter.toolSteps()
         } else {
-            emptyMap()
+            emptyList()
         }
-        val snapshotThinking = if (::chatAdapter.isInitialized) {
-            chatAdapter.workingRow(sessionId)
+        val snapshotSteps = snapshotStepList.associateBy { it.id }
+        val snapshotThinkingList = if (::chatAdapter.isInitialized) {
+            chatAdapter.thinkingSteps()
         } else {
-            null
+            emptyList()
         }
+        val snapshotThinkingById =
+            snapshotThinkingList.associateBy { it.id }
+        // Same-chat reload: the on-screen steps/thoughts are this
+        // chat's and are the base (the switch stash may be stale
+        // or absent). Chat switch: they are the previous chat's,
+        // so only changes during the load may join (below).
+        val snapshotIsThisChat = displayedSessionId == sessionId
         // Reading anchor for same-chat reloads.
         val layoutManager = rvChat.layoutManager as? LinearLayoutManager
         val anchorPos = layoutManager?.findFirstVisibleItemPosition() ?: -1
@@ -3778,24 +3801,48 @@ class MainActivity : AppCompatActivity() {
                     item.id !in loadedIds
             }
             // Tool steps appended/updated during the load survive:
-            // merge them over the switch-time snapshot by id.
+            // merge them over the switch-time stash by id. On a
+            // same-chat reload the on-screen steps are the base,
+            // or steps never stashed would vanish.
             val liveSteps = chatAdapter.toolSteps().filter { step ->
                 snapshotSteps[step.id] != step
             }
             val stepsById = LinkedHashMap<String, ChatItem.ToolStep>()
             toolStepsBySession[sessionId].orEmpty()
                 .forEach { stepsById[it.id] = it }
+            if (snapshotIsThisChat) {
+                snapshotStepList.forEach { stepsById[it.id] = it }
+            }
             liveSteps.forEach { stepsById[it.id] = it }
             val steps = stepsById.values.toList()
-            // Thinking row survives the submit (it is not in the
-            // persisted messages): live row wins, then the
-            // load-start snapshot, then the switch-away stash.
-            val thinking = listOfNotNull(
-                chatAdapter.workingRow(sessionId)
-                    ?: snapshotThinking
-                    ?: thinkingBySession[sessionId],
-            )
+            // Thinking steps survive the submit (they are not in
+            // the persisted messages): switch-away stash, then
+            // same-chat on-screen thoughts, then anything
+            // appended/updated during the load (live working row
+            // included) — preserved previous-turn thoughts keep
+            // their turns' cards instead of only the live row
+            // coming back.
+            val thinkingById =
+                LinkedHashMap<String, ChatItem.Thinking>()
+            thinkingBySession[sessionId].orEmpty()
+                .forEach { thinkingById[it.id] = it }
+            if (snapshotIsThisChat) {
+                snapshotThinkingList.forEach {
+                    thinkingById[it.id] = it
+                }
+            }
+            chatAdapter.thinkingSteps()
+                .filter { snapshotThinkingById[it.id] != it }
+                .forEach { thinkingById[it.id] = it }
+            chatAdapter.workingRow(sessionId)?.let {
+                thinkingById[it.id] = it
+            }
+            val thinking = thinkingById.values.toList()
             chatAdapter.boundSessionId = sessionId
+            // Tail-append is safe: submit interleaves stamped
+            // steps/thinking into the transcript by timestamp,
+            // so each turn groups into its own Action history
+            // card instead of one merged card at the bottom.
             chatAdapter.submit(
                 items + appendedTail + steps + thinking, sessionId,
             )
@@ -6552,11 +6599,12 @@ class MainActivity : AppCompatActivity() {
             Collections.newSetFromMap(ConcurrentHashMap())
         private val toolStepsBySession =
             ConcurrentHashMap<String, List<ChatItem.ToolStep>>()
-        /** Thinking row per chat, kept across switches like tool
-         *  steps so the panel keeps "Thought for …" / the live
-         *  timer when the user switches away and back. */
+        /** Thinking steps per chat (live working row + preserved
+         *  previous-turn thoughts), kept across switches like
+         *  tool steps so each turn's Action history card keeps
+         *  its thought when the user switches away and back. */
         private val thinkingBySession =
-            ConcurrentHashMap<String, ChatItem.Thinking>()
+            ConcurrentHashMap<String, List<ChatItem.Thinking>>()
         private val localWorkingChatIds: MutableSet<String> =
             Collections.newSetFromMap(ConcurrentHashMap())
         private val localWorkingSinceMs = ConcurrentHashMap<String, Long>()

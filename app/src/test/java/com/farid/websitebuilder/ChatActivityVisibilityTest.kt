@@ -10,8 +10,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Tool activity hidden from chat by default (working panel only,
- * via assistant avatar/header tap), and no confirmation cards
+ * Tool activity shown in chat by default as grouped Action
+ * history cards (full detail also in the working panel, via
+ * assistant avatar/header tap), and no confirmation cards
  * for website-build file writes / delegation / GitHub writes /
  * browser actuation — while delete and secret paths still gate.
  */
@@ -20,8 +21,8 @@ class ChatActivityVisibilityTest {
     private fun args(json: String) = Json.parse(json).asObject()!!
 
     @Test
-    fun toolAndThinkingRowsHiddenFromChatByDefault() {
-        assertFalse(
+    fun toolAndThinkingShownGroupedInChatByDefault() {
+        assertTrue(
             ChatActivityVisibility.SHOW_TOOL_ACTIVITY_IN_CHAT_DEFAULT,
         )
         val items = listOf(
@@ -32,24 +33,33 @@ class ChatActivityVisibilityTest {
             ChatItem.Message("m3", ChatItem.Role.ERROR, "oops"),
             ChatItem.Message("m4", ChatItem.Role.SYSTEM, "note"),
         )
-        // Default projection: messages only, order preserved.
-        assertEquals(
-            listOf("m1", "m2", "m3", "m4"),
-            ChatActivityVisibility.visibleItems(items).map { it.id },
-        )
-        // Explicit opt-in renders everything.
+        // Default: activity contributes to the transcript (the
+        // adapter groups k1+t1 into one Action history card —
+        // see ActionHistoryTest), order preserved.
         assertEquals(
             items.map { it.id },
-            ChatActivityVisibility.visibleItems(items, true).map { it.id },
+            ChatActivityVisibility.visibleItems(items).map { it.id },
+        )
+        // Explicit opt-out hides activity (working panel only).
+        assertEquals(
+            listOf("m1", "m2", "m3", "m4"),
+            ChatActivityVisibility.visibleItems(items, false)
+                .map { it.id },
         )
         assertTrue(
             ChatActivityVisibility.isVisibleInChat(items[0]),
         )
-        assertFalse(
+        assertTrue(
             ChatActivityVisibility.isVisibleInChat(items[1]),
         )
-        assertFalse(
+        assertTrue(
             ChatActivityVisibility.isVisibleInChat(items[2]),
+        )
+        assertFalse(
+            ChatActivityVisibility.isVisibleInChat(items[1], false),
+        )
+        assertFalse(
+            ChatActivityVisibility.isVisibleInChat(items[2], false),
         )
     }
 
