@@ -3,6 +3,7 @@ package com.farid.websitebuilder.agents
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
@@ -44,7 +45,12 @@ import kotlinx.coroutines.withTimeout
  *    merge is idempotent per delegate call (applied slice ids are ledgered).
  *    Only a slice that ended [StopReason.COMPLETED] is DONE or merged: a
  *    round-cap / loop / error outcome is FAILED, its partial staging is
- *    kept for inspection, and it never counts towards `allDone`.
+ *    kept for inspection, and it never counts towards `allDone`. A coder
+ *    must write ALL its assigned files, or write none and declare the
+ *    exact [NO_CHANGE_NEEDED_MARKER] first summary line; a partial write
+ *    set is FAILED ([StopReason.MISSING_ASSIGNED_FILES]), never merged.
+ *    Merger reports are intersected with the written set, and a written
+ *    file the merger does not account for settles held back.
  *  - One batch token budget ([DEFAULT_BATCH_TOKEN_BUDGET], in+out, retries
  *    included) caps delegate spend; a slice reserves worst-case output
  *    PLUS an estimated input allowance per round before starting (input
@@ -116,6 +122,8 @@ enum class StopReason {
     DEPENDENCY_FAILED, MERGE_ERROR, BUDGET_EXCEEDED,
     /** Coder reported completion but wrote none of its assigned files. */
     NO_FILES_WRITTEN,
+    /** Coder reported completion but wrote only some assigned files. */
+    MISSING_ASSIGNED_FILES,
 }
 
 /** Immutable UI/persistence snapshot of one slice; keyed by stable [id]. */
@@ -884,6 +892,18 @@ class SubagentEngine(
     private val activeJobs = ConcurrentHashMap<String, Deferred<SliceResult>>()
     private val individuallyStopped = ConcurrentHashMap.newKeySet<String>()
 
+    /**
+     * One batch at a time per engine instance. A second concurrent
+     * [delegate] used to overwrite [_states], clear the first
+     * batch's stop set and reset its token ledger mid-flight, so
+     * both batches settled against each other's bookkeeping. The
+     * wiring layer creates one engine per batch; a concurrent call
+     * is a caller bug and is rejected fail-soft (serial fallback),
+     * never interleaved. Sequential reuse after settlement is fine
+     * and starts from clean per-batch state.
+     */
+    private val delegateActive = AtomicBoolean(false)
+
     /** Collected [DelegateEvent]s for [DelegateResult.events]. */
     private val events: MutableList<DelegateEvent> =
         java.util.Collections.synchronizedList(mutableListOf())
@@ -1054,10 +1074,39 @@ class SubagentEngine(
      * Run one `delegate_slices` batch to settlement. Validation failure
      * spawns nothing and returns [DelegateResult.validationErrors].
      * Cancellation of the caller cancels all slices and propagates.
+     * A second concurrent call on the same engine is rejected (see
+     * [delegateActive]) instead of corrupting the running batch.
      */
     suspend fun delegate(request: DelegateRequest): DelegateResult {
+        if (!delegateActive.compareAndSet(false, true)) {
+            return DelegateResult(
+                slices = emptyList(),
+                validationErrors = listOf(
+                    "a delegate batch is already running on this " +
+                        "engine; do the work serially or re-plan",
+                ),
+            )
+        }
+        try {
+            return delegateInternal(request)
+        } finally {
+            delegateActive.set(false)
+        }
+    }
+
+    private suspend fun delegateInternal(
+        request: DelegateRequest,
+    ): DelegateResult {
         val validation = validateDelegateRequest(request)
         if (validation.errors.isNotEmpty()) {
+            // Nothing spawned: pre-delegate stops recorded for this
+            // batch are moot. Clearing them (and marking settled)
+            // stops a rejected batch's stop-all from silently
+            // cancelling every slice of a later sequential reuse.
+            delegateSettled = true
+            pendingStopped.clear()
+            stopAllRequested = false
+            synchronized(events) { events.clear() }
             emit(
                 DelegateEventKind.BATCH_REJECTED,
                 detail = "errors=" + validation.errors.size,
@@ -1070,6 +1119,9 @@ class SubagentEngine(
         }
         val normalised = validation.normalised
         delegateSettled = false
+        // Sequential reuse: the result must carry THIS batch's
+        // events only, not the previous batch's log as well.
+        synchronized(events) { events.clear() }
         individuallyStopped.clear()
         // Honour stops recorded before states existed (M-6).
         individuallyStopped += pendingStopped
@@ -1270,17 +1322,29 @@ class SubagentEngine(
         }
     }
 
+    /**
+     * [paths] intersected with the files the coder actually wrote,
+     * in written order with assigned spelling. Merger reports are
+     * never trusted verbatim: an unassigned, unwritten, duplicate
+     * or case-variant path must not enter the merge ledger.
+     */
+    private fun intersectWritten(
+        paths: List<String>,
+        result: SliceResult,
+    ): List<String> {
+        val canonical = paths.mapNotNull { canonicalisePath(it) }
+        return result.filesWritten.filter { written ->
+            canonical.any { it.equals(written, ignoreCase = true) }
+        }
+    }
+
     /** Applied files from the incremental ledger, assigned spelling. */
     private fun appliedSoFar(
         ledger: List<String>,
         result: SliceResult,
     ): List<String> {
         val snapshot = synchronized(ledger) { ledger.toList() }
-        return snapshot.mapNotNull { path ->
-            result.filesWritten.firstOrNull {
-                it.equals(path, ignoreCase = true)
-            }
-        }.distinctBy { it.lowercase() }
+        return intersectWritten(snapshot, result)
     }
 
     /**
@@ -1294,12 +1358,11 @@ class SubagentEngine(
         result: SliceResult,
         applied: List<String> = emptyList(),
     ): SliceResult {
-        val heldBack = result.filesWritten.filter { written ->
-            applied.none { it.equals(written, ignoreCase = true) }
-        }
+        val merged = intersectWritten(applied, result)
+        val heldBack = result.filesWritten.filter { it !in merged }
         emit(
             DelegateEventKind.SLICE_CANCELLED, slice,
-            "merge_stopped merged=" + applied + " held_back=" + heldBack,
+            "merge_stopped merged=" + merged + " held_back=" + heldBack,
         )
         updateState(slice.id) {
             it.copy(
@@ -1307,7 +1370,7 @@ class SubagentEngine(
                 detail = "Stopped",
                 currentTool = null,
                 finishedAtMs = clock(),
-                filesDone = applied.size,
+                filesDone = merged.size,
                 stopReason = StopReason.CANCELLED,
                 mergePending = false,
                 trainsOnPrompts = it.trainsOnPrompts ||
@@ -1317,7 +1380,7 @@ class SubagentEngine(
         return result.copy(
             status = SliceStatus.CANCELLED,
             stopReason = StopReason.CANCELLED,
-            filesMerged = applied,
+            filesMerged = merged,
             filesHeldBack = heldBack,
         )
     }
@@ -1341,12 +1404,34 @@ class SubagentEngine(
         return try {
             val outcome = merger!!.merge(slice, result) { path ->
                 appliedLedger += path
-                emit(
-                    DelegateEventKind.MERGE_APPLIED, slice,
-                    "file=" + path,
-                )
+                // Only a written file can land: a merger reporting
+                // an unassigned/unwritten path must not put it in
+                // the merge ledger or the event log.
+                intersectWritten(listOf(path), result)
+                    .firstOrNull()?.let { assigned ->
+                        emit(
+                            DelegateEventKind.MERGE_APPLIED, slice,
+                            "file=" + assigned,
+                        )
+                    }
             }
-            outcome.heldBack.forEach { path ->
+            // Intersect the merger's report with what the coder
+            // actually wrote (assigned spelling, written order):
+            // bogus, duplicate or case-variant paths in the outcome
+            // must not count as merged/held back, and every written
+            // file must end up accounted for — merged XOR held
+            // back. A written file the merger neither applied nor
+            // held back is held back, never silently complete
+            // (an empty outcome used to settle DONE/isComplete
+            // with nothing in the workspace).
+            val applied = intersectWritten(
+                outcome.applied + appliedSoFar(appliedLedger, result),
+                result,
+            )
+            val heldBack = result.filesWritten.filter { written ->
+                written !in applied
+            }
+            heldBack.forEach { path ->
                 emit(
                     DelegateEventKind.MERGE_HELD_BACK, slice,
                     "file=" + path,
@@ -1356,17 +1441,11 @@ class SubagentEngine(
                 // Stop landed during the last file's blocking write,
                 // which completed anyway (M-2): settle CANCELLED
                 // with the merger's true applied/held-back split.
-                val applied = (outcome.applied +
-                    appliedSoFar(appliedLedger, result))
-                    .distinctBy { it.lowercase() }
-                val heldBack = (outcome.heldBack +
-                    result.filesWritten.filter { written ->
-                        applied.none {
-                            it.equals(written, ignoreCase = true)
-                        } && outcome.heldBack.none {
-                            it.equals(written, ignoreCase = true)
-                        }
-                    }).distinctBy { it.lowercase() }
+                emit(
+                    DelegateEventKind.SLICE_CANCELLED, slice,
+                    "merge_stopped merged=" + applied +
+                        " held_back=" + heldBack,
+                )
                 updateState(slice.id) {
                     it.copy(
                         status = SliceStatus.CANCELLED,
@@ -1388,14 +1467,14 @@ class SubagentEngine(
             updateState(slice.id) {
                 it.copy(
                     status = SliceStatus.DONE,
-                    detail = if (outcome.heldBack.isEmpty()) "Done" else
-                        outcome.heldBack.size.toString() + " file(s) held back",
-                    filesDone = outcome.applied.size,
+                    detail = if (heldBack.isEmpty()) "Done" else
+                        heldBack.size.toString() + " file(s) held back",
+                    filesDone = applied.size,
                     finishedAtMs = clock(),
                     mergePending = false,
                 )
             }
-            result.copy(filesMerged = outcome.applied, filesHeldBack = outcome.heldBack)
+            result.copy(filesMerged = applied, filesHeldBack = heldBack)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1638,10 +1717,48 @@ class SubagentEngine(
                         }
                         .distinctBy { it.lowercase() }
                     val summary = outcome.summary.take(MAX_SUMMARY_CHARS)
+                    // The coder prompt documents the marker as a
+                    // summary first line containing EXACTLY the
+                    // marker. Accepting it anywhere — or with a
+                    // suffix ("NO_CHANGE_NEEDED: …", "…_NEEDED.") —
+                    // let a summary that merely quoted/discussed it
+                    // settle DONE with zero writes.
+                    val firstSummaryLine = outcome.summary
+                        .lineSequence()
+                        .map { it.trim() }
+                        .firstOrNull { it.isNotEmpty() }
                     val noChange = outcome.noChangeNeeded ||
-                        outcome.summary.lineSequence().any {
-                            it.trim().startsWith(NO_CHANGE_NEEDED_MARKER)
+                        firstSummaryLine == NO_CHANGE_NEEDED_MARKER
+                    if (outcome.stopReason == StopReason.COMPLETED &&
+                        slice.role.writesAllowed && written.isNotEmpty() &&
+                        written.size < slice.files.size
+                    ) {
+                        // Partial write set is not complete: the
+                        // unwritten assigned files were never
+                        // verified no-change (the marker is only
+                        // for writing nothing), so dependents must
+                        // not build on them and the partial staging
+                        // must not merge as if the slice landed.
+                        val missing = slice.files.filter {
+                            it !in written
                         }
+                        return settleFailed(
+                            slice, startedAt, attempt,
+                            status = SliceStatus.FAILED,
+                            stopReason =
+                                StopReason.MISSING_ASSIGNED_FILES,
+                            error = "coder slice completed but did " +
+                                "not write assigned file(s) " +
+                                missing.toString() +
+                                "; partial files kept in staging, " +
+                                "not merged",
+                            tokensIn = tokensInTotal,
+                            tokensOut = tokensOutTotal,
+                            trainsOnPrompts = trainsOnPrompts,
+                            summary = summary,
+                            filesWritten = written,
+                        )
+                    }
                     if (outcome.stopReason == StopReason.COMPLETED &&
                         slice.role.writesAllowed && written.isEmpty() &&
                         !noChange
@@ -1922,8 +2039,15 @@ class SubagentEngine(
 
     /** Settles a slice whose Deferred was cancelled by [stopSlice]. */
     private fun cancelledResult(slice: SliceSpec): SliceResult {
-        emit(DelegateEventKind.SLICE_CANCELLED, slice)
         val state = _states.value.firstOrNull { it.id == slice.id }
+        // A slice that caught the cancellation itself already
+        // settled (and emitted) via settleFailed; its cancelled
+        // Deferred still throws at await(), landing here. Emit
+        // only when this call is the one settling it, so the log
+        // never carries the same cancellation twice.
+        if (state?.status != SliceStatus.CANCELLED) {
+            emit(DelegateEventKind.SLICE_CANCELLED, slice)
+        }
         // Progress ledger (M-1): state tokens carry reported spend;
         // add the per-round floor for usage-less rounds run.
         val ledger = attemptLedgers.remove(slice.id)

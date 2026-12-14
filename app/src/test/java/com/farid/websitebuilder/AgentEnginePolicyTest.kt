@@ -946,10 +946,26 @@ class AgentEnginePolicyTest {
             ),
         ) + "\n\ndata: [DONE]\n\n"
 
+    private fun sseTextFinish(
+        content: String,
+        finishReason: String,
+    ): String =
+        "data: " + Json.stringify(
+            mapOf(
+                "choices" to listOf(
+                    mapOf(
+                        "delta" to mapOf("content" to content),
+                        "finish_reason" to finishReason,
+                    ),
+                ),
+            ),
+        ) + "\n\ndata: [DONE]\n\n"
+
     private fun sseTool(
         id: String,
         name: String,
         argumentsJson: String,
+        finishReason: String = "tool_calls",
     ): String = "data: " + Json.stringify(
         mapOf(
             "choices" to listOf(
@@ -967,7 +983,7 @@ class AgentEnginePolicyTest {
                             ),
                         ),
                     ),
-                    "finish_reason" to "tool_calls",
+                    "finish_reason" to finishReason,
                 ),
             ),
         ),
@@ -1477,6 +1493,276 @@ class AgentEnginePolicyTest {
     }
 
     @Test
+    fun exfilGateCoversBrowseTypeDelegateAndPathAtSign() {
+        // Typed text is an outbound channel after a private read.
+        val typed = args(
+            "{\"ref\":\"e1\",\"text\":\"" + "x".repeat(100) + "\"}",
+        )
+        assertEquals(
+            100, ToolDefs.outboundChars(ToolDefs.BROWSE_TYPE, typed),
+        )
+        assertTrue(ToolDefs.isExfilRisk(ToolDefs.BROWSE_TYPE, typed))
+        assertTrue(
+            ToolDefs.requiresConfirmation(
+                ToolDefs.BROWSE_TYPE, typed, privateDataRead = true,
+            ),
+        )
+        // Ordinary typing with no private read stays card-free
+        // (owner rule), and short typing after a read is fine.
+        assertFalse(
+            ToolDefs.requiresConfirmation(ToolDefs.BROWSE_TYPE, typed),
+        )
+        assertFalse(
+            ToolDefs.requiresConfirmation(
+                ToolDefs.BROWSE_TYPE,
+                args("""{"ref":"e1","text":"hello"}"""),
+                privateDataRead = true,
+            ),
+        )
+        // Delegate summaries carry subagent file reads back.
+        assertTrue(ToolDefs.DELEGATE_SLICES in ToolDefs.PRIVATE_READ_TOOLS)
+        // An '@' in the path must not hide a long subdomain host.
+        val host = "a".repeat(60) + ".example.com"
+        assertEquals(
+            host.length,
+            ToolDefs.urlHostLength("https://$host/@user/page"),
+        )
+        assertEquals(
+            "example.com".length,
+            ToolDefs.urlHostLength("https://user:pass@example.com/x"),
+        )
+        assertTrue(
+            ToolDefs.isExfilRisk(
+                ToolDefs.WEB_FETCH,
+                args("{\"url\":\"https://$host/@user\"}"),
+            ),
+        )
+    }
+
+    @Test
+    fun secretDirectorySegmentsGateWrites() {
+        for (path in listOf(
+            "credentials/token.txt", ".ssh/config",
+            ".aws/session.json", "sub/.gnupg/private.asc",
+        )) {
+            assertTrue(path, ToolDefs.isSecretPath(path))
+            assertTrue(path, ToolDefs.requiresPathConfirmation(path))
+        }
+        assertFalse(
+            ToolDefs.requiresPathConfirmation("src/pages/Login.tsx"),
+        )
+    }
+
+    @Test
+    fun delegateAndScrollValidationMatchesSchema() {
+        fun slice(id: String, prompt: String = "do it") = mapOf(
+            "id" to id, "role" to "coder", "title" to "t",
+            "prompt" to prompt,
+        )
+        fun delegate(
+            goal: String,
+            slices: List<Map<String, String>>,
+            architecture: String? = null,
+        ): String? {
+            val map = LinkedHashMap<String, Any?>()
+            map["goal"] = goal
+            if (architecture != null) map["architecture"] = architecture
+            map["slices"] = slices
+            return AgentToolPolicy.validateArguments(
+                ToolDefs.DELEGATE_SLICES,
+                args(Json.stringify(map)),
+            )
+        }
+        // Schema-legal goal (advertised max 4_000) must validate.
+        assertNull(
+            delegate(
+                "g".repeat(3_000),
+                listOf(slice("s1"), slice("s2")),
+            ),
+        )
+        // Schema minItems is 2; one slice fails here, not later.
+        assertNotNull(delegate("g", listOf(slice("s1"))))
+        // Schema prompt/architecture caps are enforced pre-dispatch.
+        assertNotNull(
+            delegate(
+                "g",
+                listOf(slice("s1", "p".repeat(4_001)), slice("s2")),
+            ),
+        )
+        assertNotNull(
+            delegate(
+                "g", listOf(slice("s1"), slice("s2")),
+                architecture = "a".repeat(2_001),
+            ),
+        )
+        // browse_scroll direction/pages are type- and enum-checked.
+        assertNull(
+            AgentToolPolicy.validateArguments(
+                ToolDefs.BROWSE_SCROLL,
+                args("""{"direction":"up","pages":2}"""),
+            ),
+        )
+        assertNotNull(
+            AgentToolPolicy.validateArguments(
+                ToolDefs.BROWSE_SCROLL,
+                args("""{"direction":"sideways"}"""),
+            ),
+        )
+        assertNotNull(
+            AgentToolPolicy.validateArguments(
+                ToolDefs.BROWSE_SCROLL,
+                args("""{"pages":"2"}"""),
+            ),
+        )
+        assertNotNull(
+            AgentToolPolicy.validateArguments(
+                ToolDefs.BROWSE_SCROLL,
+                args("""{"pages":99}"""),
+            ),
+        )
+    }
+
+    @Test
+    fun systemPromptDoesNotAskPermissionBeforeBrowsing() {
+        val prompt = AgentEngine.DEFAULT_SYSTEM_PROMPT
+        assertFalse(prompt.contains("browser navigation/click/type) need"))
+        assertTrue(prompt.contains("not ask permission before browsing"))
+    }
+
+    private fun sseTools(
+        calls: List<Triple<String, String, String>>,
+    ): String = "data: " + Json.stringify(
+        mapOf(
+            "choices" to listOf(
+                mapOf(
+                    "delta" to mapOf(
+                        "tool_calls" to calls.mapIndexed { index, call ->
+                            mapOf(
+                                "index" to index,
+                                "id" to call.first,
+                                "type" to "function",
+                                "function" to mapOf(
+                                    "name" to call.second,
+                                    "arguments" to call.third,
+                                ),
+                            )
+                        },
+                    ),
+                    "finish_reason" to "tool_calls",
+                ),
+            ),
+        ),
+    ) + "\n\ndata: [DONE]\n\n"
+
+    @Test
+    fun planStepAfterWriteInSameBatchDoesNotAuthoriseWrite() {
+        val script = ConcurrentLinkedQueue<String>()
+        val write = Json.stringify(
+            mapOf("path" to "index.html", "content" to "<h1>Shop</h1>"),
+        )
+        // Round 1: write BEFORE the look — the write is refused,
+        // the list runs. Round 2: identical write now runs.
+        script.add(
+            sseTools(
+                listOf(
+                    Triple("c1", ToolDefs.WRITE_FILE, write),
+                    Triple("c2", ToolDefs.LIST_FILES, "{}"),
+                ),
+            ),
+        )
+        script.add(sseTool("c3", ToolDefs.WRITE_FILE, write))
+        script.add(sseText("Done."))
+        val bodies = ArrayList<String>()
+        val dir = Files.createTempDirectory("agent-plan-order").toFile()
+        try {
+            val engine = AgentEngine(
+                router = scriptedRouter(script, bodies),
+                files = ProjectFiles(dir),
+                config = AgentEngineConfig(
+                    allowKeyless = false,
+                    taskClass = TaskClass.CODING,
+                ),
+            )
+            val result = runBlocking {
+                engine.runTurn(
+                    TurnRequest(
+                        sessionId = "s-plan-order",
+                        userText = "build a shop website",
+                        persist = false,
+                    ),
+                )
+            }
+            assertEquals("stop", result.finishReason)
+            assertEquals(3, result.toolCalls.size)
+            assertEquals(
+                ToolCallStatus.CANCELLED, result.toolCalls[0].status,
+            )
+            assertEquals(
+                ToolCallStatus.SUCCEEDED, result.toolCalls[1].status,
+            )
+            assertEquals(
+                ToolCallStatus.SUCCEEDED, result.toolCalls[2].status,
+            )
+            assertTrue(bodies[1].contains("PLAN-FIRST"))
+            assertTrue(
+                File(dir, "index.html").readText().contains("Shop"),
+            )
+            assertTrue(script.isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun blockedOnlyRoundsStopInsteadOfBurningModelRounds() {
+        val script = ConcurrentLinkedQueue<String>()
+        script.add(sseTool("c1", ToolDefs.LIST_FILES, "{}"))
+        // Turn cap is 1: every later call is blocked. Three
+        // blocked-only rounds end the turn; no fifth model call.
+        for (i in 2..4) {
+            script.add(
+                sseTool(
+                    "c$i", ToolDefs.WRITE_FILE,
+                    Json.stringify(
+                        mapOf(
+                            "path" to "f$i.txt", "content" to "x",
+                        ),
+                    ),
+                ),
+            )
+        }
+        val bodies = ArrayList<String>()
+        val dir = Files.createTempDirectory("agent-blocked").toFile()
+        try {
+            val engine = AgentEngine(
+                router = scriptedRouter(script, bodies),
+                files = ProjectFiles(dir),
+                config = AgentEngineConfig(
+                    allowKeyless = false,
+                    taskClass = TaskClass.CHAT,
+                    maxToolCallsPerTurn = 1,
+                ),
+            )
+            val result = runBlocking {
+                engine.runTurn(
+                    TurnRequest(
+                        sessionId = "s-blocked",
+                        userText = "write the files",
+                        persist = false,
+                    ),
+                )
+            }
+            assertEquals("loop_detected", result.finishReason)
+            assertEquals(4, result.rounds)
+            assertEquals(4, bodies.size)
+            assertTrue(script.isEmpty())
+            assertFalse(File(dir, "f2.txt").exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun errorAfterPlanAndToolsReportsRealErrorOnceAndRetriesRound() {
         // Screenshot regression: plan + list_files ran, then the
         // provider died. The old turn ended with the truncated
@@ -1543,6 +1829,214 @@ class AgentEnginePolicyTest {
             )
             // Round 1 + round 2 + one recovery retry of round 2.
             assertEquals(3, bodies.size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun truncatedLengthTextContinuesInsteadOfStopping() {
+        // finishReason "length": cut off mid-answer. The old
+        // loop ignored it and finished "stop" on half a reply.
+        assertTrue(AgentEngine.isTruncatedFinish("length"))
+        assertTrue(AgentEngine.isTruncatedFinish("MAX_TOKENS"))
+        assertFalse(AgentEngine.isTruncatedFinish("stop"))
+        assertFalse(AgentEngine.isTruncatedFinish(null))
+        val script = ConcurrentLinkedQueue<String>()
+        script.add(sseTextFinish("Part one of the answer ", "length"))
+        script.add(sseText("and part two."))
+        val bodies = ArrayList<String>()
+        val dir = Files.createTempDirectory("agent-trunc-text").toFile()
+        try {
+            val engine = AgentEngine(
+                router = scriptedRouter(script, bodies),
+                files = ProjectFiles(dir),
+                config = AgentEngineConfig(
+                    allowKeyless = false,
+                    taskClass = TaskClass.CHAT,
+                ),
+            )
+            val result = runBlocking {
+                engine.runTurn(
+                    TurnRequest(
+                        sessionId = "s-trunc",
+                        userText = "explain the whole plan",
+                        persist = false,
+                    ),
+                )
+            }
+            assertEquals("stop", result.finishReason)
+            assertEquals(2, result.rounds)
+            assertTrue(result.text.contains("Part one of the answer"))
+            assertTrue(result.text.contains("and part two."))
+            // Continuation round carries the partial + the note.
+            assertEquals(2, bodies.size)
+            assertTrue(bodies[1].contains("Part one of the answer"))
+            assertTrue(bodies[1].contains("was cut off"))
+            assertTrue(script.isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun truncatedLengthToolCallIsNotExecuted() {
+        // A length-cut tool call's arguments may be sliced
+        // mid-JSON: never execute it; the model re-issues it
+        // complete on the continuation round.
+        val script = ConcurrentLinkedQueue<String>()
+        script.add(
+            sseTool(
+                "c1", ToolDefs.WRITE_FILE,
+                "{\"path\":\"a.txt\",\"content\":\"partial",
+                finishReason = "length",
+            ),
+        )
+        script.add(
+            sseTool(
+                "c2", ToolDefs.WRITE_FILE,
+                Json.stringify(
+                    mapOf("path" to "a.txt", "content" to "complete"),
+                ),
+            ),
+        )
+        script.add(sseText("done"))
+        val bodies = ArrayList<String>()
+        val dir = Files.createTempDirectory("agent-trunc-tool").toFile()
+        try {
+            val engine = AgentEngine(
+                router = scriptedRouter(script, bodies),
+                files = ProjectFiles(dir),
+                config = AgentEngineConfig(allowKeyless = false),
+            )
+            val result = runBlocking {
+                engine.runTurn(
+                    TurnRequest(
+                        sessionId = "s-trunc-tool",
+                        userText = "write the file",
+                        persist = false,
+                    ),
+                )
+            }
+            assertEquals("stop", result.finishReason)
+            // Only the re-issued complete call ran.
+            assertEquals(1, result.toolCalls.size)
+            assertEquals("complete", File(dir, "a.txt").readText())
+            assertEquals(3, bodies.size)
+            assertTrue(bodies[1].contains("were NOT run"))
+            assertTrue(bodies[1].contains(ToolDefs.WRITE_FILE))
+            assertTrue(script.isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun truncatedLengthExhaustedFinishesTruncatedNotStop() {
+        // Initial reply + 2 continuations, all cut off: finish
+        // honestly as "truncated" with the note, never "stop",
+        // and no fourth model call.
+        val script = ConcurrentLinkedQueue<String>()
+        repeat(3) { script.add(sseTextFinish("segment $it ", "length")) }
+        val bodies = ArrayList<String>()
+        val dir = Files.createTempDirectory("agent-trunc-cap").toFile()
+        try {
+            val engine = AgentEngine(
+                router = scriptedRouter(script, bodies),
+                files = ProjectFiles(dir),
+                config = AgentEngineConfig(
+                    allowKeyless = false,
+                    taskClass = TaskClass.CHAT,
+                ),
+            )
+            val result = runBlocking {
+                engine.runTurn(
+                    TurnRequest(
+                        sessionId = "s-trunc-cap",
+                        userText = "explain everything in detail",
+                        persist = false,
+                    ),
+                )
+            }
+            assertEquals("truncated", result.finishReason)
+            assertEquals(3, result.rounds)
+            assertTrue(result.text.contains("Reply cut off"))
+            assertEquals(3, bodies.size)
+            assertTrue(script.isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun errorRowContentNotReplayedButExecutedToolsKept() {
+        // Error rows persist as ASSISTANT + isError, so the
+        // MessageRole.ERROR drop never caught them: partial plan
+        // + "[Error: …]" replayed into later turns. Content must
+        // not replay; the tool that really ran still echoes with
+        // its result so side effects stay known.
+        val script = ConcurrentLinkedQueue<String>()
+        script.add(sseText("continuing"))
+        val bodies = ArrayList<String>()
+        val dir = Files.createTempDirectory("agent-err-replay").toFile()
+        try {
+            val engine = AgentEngine(
+                router = scriptedRouter(script, bodies),
+                files = ProjectFiles(dir),
+                config = AgentEngineConfig(allowKeyless = false),
+            )
+            val history = listOf(
+                ChatMessage(
+                    id = "u-old", sessionId = "s-err-replay",
+                    role = MessageRole.USER, content = "build it",
+                ),
+                ChatMessage(
+                    id = "a-err", sessionId = "s-err-replay",
+                    role = MessageRole.ASSISTANT,
+                    content = "Plan: secret-plan-text\n\n" +
+                        "[Error: provider exploded]",
+                    isError = true,
+                    toolCalls = listOf(
+                        ToolCall(
+                            id = "c-old",
+                            name = ToolDefs.LIST_FILES,
+                            argumentsJson = "{}",
+                            status = ToolCallStatus.SUCCEEDED,
+                            resultJson = Json.stringify(
+                                mapOf("result" to "listed-ok"),
+                            ),
+                            summary = "list_files",
+                            startedAtMs = 1L,
+                            finishedAtMs = 2L,
+                        ),
+                    ),
+                ),
+                // Error row with no tool calls drops entirely.
+                ChatMessage(
+                    id = "a-err-2", sessionId = "s-err-replay",
+                    role = MessageRole.ASSISTANT,
+                    content = "[Error: second failure text]",
+                    isError = true,
+                ),
+            )
+            val result = runBlocking {
+                engine.runTurn(
+                    TurnRequest(
+                        sessionId = "s-err-replay",
+                        userText = "continue the work",
+                        history = history,
+                        persist = false,
+                    ),
+                )
+            }
+            assertEquals("stop", result.finishReason)
+            val body = bodies.single()
+            assertFalse(body.contains("secret-plan-text"))
+            assertFalse(body.contains("provider exploded"))
+            assertFalse(body.contains("second failure text"))
+            assertTrue(body.contains(ToolDefs.LIST_FILES))
+            assertTrue(body.contains("listed-ok"))
+            assertTrue(script.isEmpty())
         } finally {
             dir.deleteRecursively()
         }

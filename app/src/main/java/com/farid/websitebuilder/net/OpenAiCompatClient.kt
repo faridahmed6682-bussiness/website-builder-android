@@ -191,32 +191,48 @@ class ApiException(
         get() = httpStatus == 400 &&
             TOOL_MARKERS.any { body.contains(it, ignoreCase = true) }
 
-    /** Gemini-style invalid key reported as 400, not 401 (M9). */
+    /**
+     * Invalid/expired key reported as 400/403, not 401 (M9).
+     * Unrecognised, it read as a request fault: the candidate was
+     * skipped, healthy keys on the same model were never tried,
+     * and the dead key stayed first for every later model/turn.
+     */
     val isInvalidKey: Boolean
-        get() = httpStatus == 400 &&
+        get() = (httpStatus == 400 || httpStatus == 403) &&
             INVALID_KEY_MARKERS.any { body.contains(it, ignoreCase = true) }
 
     private companion object {
         val DAILY_MARKERS = listOf(
-            "per_day", "perday", "per day", "daily", "requests per day", "rpd",
+            "per_day", "perday", "per day", "per-day", "daily",
+            "requests per day", "rpd",
         )
         val PER_MINUTE_MARKERS = listOf(
-            "per_minute", "perminute", "per minute", "requests per minute", "rpm",
+            "per_minute", "perminute", "per minute", "per-minute",
+            "requests per minute", "rpm",
         )
         val MODEL_MARKERS = listOf(
             "model not found", "no such model", "unknown model", "invalid model",
             "model_not_found", "not a valid model", "model does not exist",
             "model doesn't exist", "no endpoints found for",
+            "unsupported model", "model unavailable", "model is not available",
         )
         val TOOL_MARKERS = listOf(
             "tools are not supported", "tool_choice", "unknown field: tools",
             "does not support tools", "tools not supported",
             "tool calling is not supported", "function calling is not supported",
             "unsupported parameter: tools", "tools is not supported",
+            "tool use is not supported", "tools are unsupported",
+            "doesn't support tool", "does not support tool",
+            "function calling is unsupported",
+            "unknown field: parallel_tool_calls",
         )
         val INVALID_KEY_MARKERS = listOf(
             "api_key_invalid", "api key not valid", "invalid api key",
             "incorrect api key", "invalid_api_key", "api key invalid",
+            "api key expired", "expired api key", "api key revoked",
+            "api key disabled", "key is invalid", "invalid key",
+            "key not valid", "invalid credentials",
+            "credentials are invalid",
         )
     }
 }

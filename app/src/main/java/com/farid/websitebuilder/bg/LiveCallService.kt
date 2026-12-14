@@ -74,6 +74,8 @@ data class LiveCallUiState(
      */
     val lastEndedAtWallMs: Long = 0L,
     val statusText: String? = null,
+    /** Gemini Live realtime transport running (vs tap-to-talk). */
+    val liveTransport: Boolean = false,
 )
 
 /**
@@ -354,7 +356,8 @@ class LiveCallService : Service() {
             startCallWatchdog(gen)
             // Calling models in owner order (gemini-4-live first,
             // gemini-3.8-live fallback; Providers.liveCallChain).
-            // Realtime transport is not built yet, so this falls back
+            // With an own-key provider the Gemini Live transport runs;
+            // without one (or on its failure) LiveCall falls back
             // honestly to tap-to-talk and says so on the panel.
             val models = LiveCallBridge.liveModelOrderProvider?.invoke()
                 ?.takeIf { it.isNotEmpty() }
@@ -366,12 +369,18 @@ class LiveCallService : Service() {
                         context = this,
                         models = models,
                         keyProvider = keyProvider,
-                        agentRunner = { request ->
+                        agentRunner = { request, progress ->
+                            // Progress feeds the call notification/panel
+                            // status via the client; discarding it left
+                            // a long Live build showing "Working on it…".
                             val rich = LiveCallBridge.richReplyProvider
-                            if (rich != null) rich(request) {}.text
-                            else LiveCallBridge.replyProvider
-                                ?.invoke(request) {}
-                                ?: "Assistant is not ready yet."
+                            if (rich != null) {
+                                rich(request, progress).text
+                            } else {
+                                LiveCallBridge.replyProvider
+                                    ?.invoke(request, progress)
+                                    ?: "Assistant is not ready yet."
+                            }
                         },
                     ),
                 )
@@ -527,6 +536,17 @@ class LiveCallService : Service() {
     private fun isCurrentCall(gen: Int): Boolean =
         gen == callGeneration && liveCall != null
 
+    /**
+     * Gemini Live callbacks arrive on WebSocket/IO threads, unlike
+     * tap-to-talk's main-thread ones: serializing state/notification
+     * updates on main prevents lost-update races between concurrent
+     * _state.copy calls (phase vs status vs suspension).
+     */
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block()
+        else mainHandler.post(block)
+    }
+
 
     /**
      * Transcript/phase events go to the UI listener and our own state.
@@ -556,8 +576,8 @@ class LiveCallService : Service() {
             LiveCallBridge.listener?.onSpokenReply(summary)
         }
 
-        override fun onCallStatus(title: String, text: String) {
-            if (!isCurrentCall(gen)) return
+        override fun onCallStatus(title: String, text: String) = runOnMain {
+            if (!isCurrentCall(gen)) return@runOnMain
             // Bridge detail (working on X / spoken summary) beats the
             // generic phase label on the background call notification.
             // Pass-5 M2: but never overwrite the focus-suspended
@@ -592,8 +612,8 @@ class LiveCallService : Service() {
             LiveCallBridge.listener?.onEndCallRequested()
         }
 
-        override fun onPhase(phase: LiveCallPhase) {
-            if (!isCurrentCall(gen)) return
+        override fun onPhase(phase: LiveCallPhase) = runOnMain {
+            if (!isCurrentCall(gen)) return@runOnMain
             _state.value = _state.value.copy(
                 phase = if (_state.value.focusSuspended &&
                     (phase == LiveCallPhase.LISTENING ||
@@ -612,13 +632,24 @@ class LiveCallService : Service() {
             LiveCallBridge.listener?.onPhase(phase)
         }
 
-        override fun onError(messageBn: String) {
-            if (!isCurrentCall(gen)) return
+        override fun onError(messageBn: String) = runOnMain {
+            if (!isCurrentCall(gen)) return@runOnMain
+            // Panel + notification must show the problem too, not
+            // only the transcript broadcast: a Live failure otherwise
+            // left the panel claiming "Listening".
+            if (_state.value.inCall) {
+                callStatusText = messageBn
+                _state.value = _state.value.copy(statusText = messageBn)
+                Notifications.notifyForegroundSafe(
+                    this@LiveCallService, Notifications.ID_LIVE_CALL,
+                    callNotification()
+                )
+            }
             LiveCallBridge.listener?.onError(messageBn)
         }
 
-        override fun onFocusSuspendedChanged(suspended: Boolean) {
-            if (!isCurrentCall(gen)) return
+        override fun onFocusSuspendedChanged(suspended: Boolean) = runOnMain {
+            if (!isCurrentCall(gen)) return@runOnMain
             setFocusSuspendedUi(suspended)
             if (suspended) showFocusSuspendedStatus()
             if (_state.value.inCall) {
@@ -628,6 +659,16 @@ class LiveCallService : Service() {
                 )
             }
             LiveCallBridge.listener?.onFocusSuspendedChanged(suspended)
+        }
+
+        override fun onLiveTransportChanged(active: Boolean) = runOnMain {
+            if (!isCurrentCall(gen)) return@runOnMain
+            if (_state.value.inCall &&
+                _state.value.liveTransport != active
+            ) {
+                _state.value = _state.value.copy(liveTransport = active)
+            }
+            LiveCallBridge.listener?.onLiveTransportChanged(active)
         }
     }
 

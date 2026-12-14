@@ -97,8 +97,10 @@ class SseParser {
                 dataChars += value.length + 1
             }
             "event" -> if (value.length <= MAX_SSE_FIELD_CHARS) event = value
-            "id" -> if (!value.contains('\u0000') &&
-                value.length <= MAX_SSE_FIELD_CHARS
+            // Length first: contains() must not scan a line-sized
+            // value that is going to be dropped anyway.
+            "id" -> if (value.length <= MAX_SSE_FIELD_CHARS &&
+                !value.contains('\u0000')
             ) {
                 id = value
             }
@@ -135,6 +137,9 @@ fun parseSse(text: String): List<SseEvent> {
     parser.finish()?.let(out::add)
     return out
 }
+
+/** Max buffered bytes scanned for a terminator per step (one okio segment). */
+private const val SSE_SCAN_WINDOW_BYTES = 8_192L
 
 /**
  * Stateful capped line reader (pass-3 M12). A CR terminator returns
@@ -182,12 +187,24 @@ private class CappedLineReader(
             // Scan at most cap+1 bytes (pass-5 L6): a huge buffered
             // line is refused without scanning it all, and indexOf
             // walks okio segments instead of per-byte indexing.
+            // The bound must be passed TO indexOf (FIX2): the
+            // unbounded overload scans the whole buffer, so on a
+            // pre-buffered LF-only stream the CR search rescanned
+            // every remaining byte for every line (quadratic), and
+            // a line past the cap was scanned in full before being
+            // refused. The extra window cap keeps each byte scanned
+            // O(1) times even when the buffer holds far more than
+            // one line: no terminator in the window means those
+            // bytes are safe to move into [line] and scan the next
+            // window, instead of rescanning the buffered remainder
+            // on the next line.
             val scanLimit = minOf(
                 buffered,
                 MAX_SSE_LINE_BYTES + 1L - line.size,
+                SSE_SCAN_WINDOW_BYTES,
             ).coerceAtLeast(0L)
-            val lf = source.buffer.indexOf('\n'.code.toByte())
-            val cr = source.buffer.indexOf('\r'.code.toByte())
+            val lf = source.buffer.indexOf('\n'.code.toByte(), 0L, scanLimit)
+            val cr = source.buffer.indexOf('\r'.code.toByte(), 0L, scanLimit)
             val termAt = listOf(lf, cr).filter { it >= 0 }.minOrNull()
             var i = 0L
             var terminator: Byte? = null

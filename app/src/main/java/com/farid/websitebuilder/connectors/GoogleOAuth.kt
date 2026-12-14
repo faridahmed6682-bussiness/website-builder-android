@@ -130,7 +130,16 @@ internal fun accessTokenNeedsRefresh(
  * pin a stale token forever (pass-2 M8). Pure; unit-tested.
  */
 internal fun tokenExpiryEpochMs(expiresInSec: Long, nowEpochMs: Long): Long =
-    nowEpochMs + if (expiresInSec > 0) expiresInSec * 1_000L else 5 * 60 * 1_000L
+    // FIX2: cap at a day. An absurd expires_in (broken/malicious
+    // endpoint response) overflowed Long multiplication into a
+    // negative/past expiry — or, wrapping to <= 0, the "never
+    // refresh" sentinel that pins a stale token forever. Refreshing
+    // a genuinely longer-lived token early is harmless.
+    nowEpochMs + if (expiresInSec > 0) {
+        expiresInSec.coerceAtMost(24 * 60 * 60L) * 1_000L
+    } else {
+        5 * 60 * 1_000L
+    }
 
 /** PKCE S256 challenge for [verifier] (RFC 7636). Pure; unit-tested. */
 internal fun pkceChallengeS256(verifier: String): String {
@@ -332,9 +341,16 @@ class GoogleOAuth(
         if (stored != null &&
             !accessTokenNeedsRefresh(status.expiresAtEpochMs, System.currentTimeMillis())
         ) {
+            // FIX2: status/token are separate reads; a swap between
+            // the pin check above and here must not hand the new
+            // account's token to a caller pinned to the old one
+            // (executeText re-checked, direct callers did not).
+            requirePinCurrent(def)
             return stored
         }
-        return refreshAccessToken(def)
+        val refreshed = refreshAccessToken(def)
+        requirePinCurrent(def)
+        return refreshed
     }
 
     /**
@@ -408,10 +424,16 @@ class GoogleOAuth(
                 // the mutex; reuse it instead of stampeding the
                 // token endpoint once per concurrent message.
                 if (!force || (staleAccessToken != null && stored != staleAccessToken)) {
+                    // FIX2: same re-check as freshAccessToken — the
+                    // reads above are not atomic with the pin check
+                    // at mutex entry.
+                    requirePinCurrent(def)
                     return@withLock stored
                 }
             }
-            doRefresh(def)
+            val refreshed = doRefresh(def)
+            requirePinCurrent(def)
+            refreshed
         }
     }
 
@@ -475,7 +497,12 @@ class GoogleOAuth(
         // refresh token; disconnect/reconnect/client-ID change
         // during the network call makes this refresh stale and its
         // store write (or invalid_grant erase) must not land.
-        val generation = store.generation(def.id)
+        // FIX2: generation + refresh token in one locked snapshot
+        // (see ConnectorStore.refreshCredentialSnapshot); the token
+        // is read below from the snapshot, not re-read after the
+        // pin check where a reconnect could have swapped it.
+        val (generation, snapshotRefreshToken) =
+            store.refreshCredentialSnapshot(def.id)
         // H4: under a tool pin the generation captured here must
         // be the pinned one — otherwise this refresh would mint
         // (and the caller would use) a swapped credential's token
@@ -490,7 +517,19 @@ class GoogleOAuth(
                     "nothing further was read. Try again.",
             )
         }
-        val refreshToken = store.refreshTokenFor(def.id)
+        // FIX2: while account scoping is pending/failed the store
+        // withholds every token; that is a transient safety block,
+        // not a dead grant — reporting needsReconnect sent the user
+        // to reconnect a healthy connection (and the reconnect save
+        // would itself be refused until scoping settles).
+        if (store.isScopeBlocked()) {
+            throw GoogleAuthException(
+                "credential_changed", needsReconnect = false,
+                def.name + "'s connection is being linked to the " +
+                    "signed-in account — try again in a moment.",
+            )
+        }
+        val refreshToken = snapshotRefreshToken
             ?: throw GoogleAuthException(
                 "no_refresh_token", needsReconnect = true,
                 def.name + ": reconnect — there is no saved refresh token, " +
@@ -577,6 +616,16 @@ class GoogleOAuth(
         }
 
         val errorCode = json?.str("error")
+        if (httpCode in 200..299) {
+            // FIX2: 2xx without an access token is a malformed
+            // response, not an HTTP failure; classifyRefreshFailure
+            // would have reported it as a bogus "HTTP 200" transient.
+            throw GoogleAuthException(
+                "malformed_response", needsReconnect = false,
+                def.name + "'s token could not be renewed " +
+                    "(unexpected response) — try again later.",
+            )
+        }
         when (classifyRefreshFailure(httpCode, errorCode)) {
             RefreshFailure.RECONNECT -> {
                 // Dead grant: erase it so status/UI honestly show
@@ -1061,24 +1110,31 @@ internal fun stripHtmlToText(html: String): String {
         .replace(Regex("(?i)<br\\s*/?>"), "\n")
         .replace(Regex("(?i)</(p|div|li|tr|h[1-6])>"), "\n")
         .replace(Regex("<[^>]+>"), " ")
-    text = Regex("""&#(x[0-9a-fA-F]+|\d+);""").replace(text) { match ->
-        val raw = match.groupValues[1]
-        val codePoint = if (raw.startsWith("x", true)) {
-            raw.drop(1).toIntOrNull(16)
-        } else {
-            raw.toIntOrNull()
+    // FIX2: single-pass entity decode. Sequential replaces
+    // double-decoded sender text like "&#38;#39;" (numeric pass
+    // produced "&#39;", the named pass then turned it into a quote
+    // the sender never wrote).
+    text = Regex("""&(#[xX][0-9a-fA-F]+|#\d+|nbsp|lt|gt|quot|apos|amp);""")
+        .replace(text) { match ->
+            when (val raw = match.groupValues[1]) {
+                "nbsp" -> " "
+                "lt" -> "<"
+                "gt" -> ">"
+                "quot" -> "\""
+                "apos" -> "'"
+                "amp" -> "&"
+                else -> {
+                    val codePoint = if (raw.startsWith("#x", true)) {
+                        raw.drop(2).toIntOrNull(16)
+                    } else {
+                        raw.drop(1).toIntOrNull()
+                    }
+                    codePoint?.takeIf { it in 1..0x10FFFF }
+                        ?.let { String(Character.toChars(it)) } ?: " "
+                }
+            }
         }
-        codePoint?.takeIf { it in 1..0x10FFFF }
-            ?.let { String(Character.toChars(it)) } ?: " "
-    }
     return text
-        .replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
         .replace(Regex("[ \\t]+"), " ")
         .replace(Regex("\n\\s*\n+"), "\n\n")
         .trim()
@@ -1168,8 +1224,10 @@ object GoogleTools {
 // not know — access tokens, refresh tokens, client secrets. Exactly
 // the shapes most likely to sit in the user's own mail/Drive text.
 private val GOOGLE_SECRET_PATTERNS: List<Regex> = listOf(
-    Regex("""ya29\.[A-Za-z0-9_-]+"""),
-    Regex("""1//[A-Za-z0-9_-]{20,}"""),
+    // FIX2: dots inside the token body — stopping at the first dot
+    // left the remainder of a dotted ya29 token in the clear.
+    Regex("""ya29\.[A-Za-z0-9_.-]+"""),
+    Regex("""1//[A-Za-z0-9_.-]{20,}"""),
     Regex("""GOCSPX-[A-Za-z0-9_-]+"""),
 )
 

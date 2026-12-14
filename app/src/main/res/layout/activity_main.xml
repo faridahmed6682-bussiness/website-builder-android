@@ -49,19 +49,25 @@
 
             <!-- Session title over the model-selector label: tapping
                  the model label (Auto by default, or the pinned
-                 model) lists every available model. -->
-            <LinearLayout
+                 model) lists every available model. The title is not
+                 itself tappable, so tvModel overlays the whole column:
+                 its text sits at the bottom under the title while the
+                 touch target is the full 56dp top-bar height and the
+                 full column width (was a 24dp-high label, well under
+                 the 48dp minimum). -->
+            <FrameLayout
                 android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:orientation="vertical">
+                android:layout_height="match_parent"
+                android:layout_weight="1">
 
                 <TextView
                     android:id="@+id/tvTitle"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:layout_gravity="top"
                     android:ellipsize="end"
                     android:maxLines="1"
+                    android:paddingTop="6dp"
                     android:text="@string/app_name"
                     android:textColor="@color/text_primary"
                     android:textSize="16sp"
@@ -70,20 +76,20 @@
                 <TextView
                     android:id="@+id/tvModel"
                     android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
+                    android:layout_height="match_parent"
                     android:background="?android:attr/selectableItemBackgroundBorderless"
                     android:clickable="true"
                     android:contentDescription="@string/model_selector_description"
                     android:ellipsize="end"
                     android:focusable="true"
+                    android:gravity="bottom|start"
                     android:maxLines="1"
-                    android:minHeight="24dp"
-                    android:paddingTop="2dp"
-                    android:paddingBottom="2dp"
+                    android:minHeight="48dp"
+                    android:paddingBottom="6dp"
                     android:text="@string/model_auto"
                     android:textColor="@color/primary"
                     android:textSize="11sp" />
-            </LinearLayout>
+            </FrameLayout>
 
             <TextView
                 android:id="@+id/tvStatus"
@@ -124,7 +130,7 @@
         <com.google.android.material.tabs.TabLayout
             android:id="@+id/tabLayout"
             android:layout_width="match_parent"
-            android:layout_height="44dp"
+            android:layout_height="48dp"
             android:background="@color/surface"
             android:elevation="1dp"
             app:tabGravity="start"
@@ -309,7 +315,7 @@
                     style="@style/Widget.WebsiteBuilder.Button.ModeChip"
                     android:layout_width="wrap_content"
                     android:layout_height="48dp"
-                    android:minWidth="0dp"
+                    android:minWidth="48dp"
                     android:tag="coder"
                     android:ellipsize="end"
                     android:maxLines="1"
@@ -322,7 +328,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="48dp"
                     android:layout_marginStart="8dp"
-                    android:minWidth="0dp"
+                    android:minWidth="48dp"
                     android:tag="general"
                     android:ellipsize="end"
                     android:maxLines="1"
@@ -335,7 +341,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="48dp"
                     android:layout_marginStart="8dp"
-                    android:minWidth="0dp"
+                    android:minWidth="48dp"
                     android:tag="image"
                     android:ellipsize="end"
                     android:maxLines="1"
@@ -348,7 +354,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="48dp"
                     android:layout_marginStart="8dp"
-                    android:minWidth="0dp"
+                    android:minWidth="48dp"
                     android:tag="search"
                     android:ellipsize="end"
                     android:maxLines="1"

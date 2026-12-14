@@ -251,3 +251,72 @@ class ProjectFilesTest {
         assertFalse(files.listWithTruncation().truncated)
     }
 }
+
+/** Website-build fixes: symlink write, CRLF edit, exact-cap flags. */
+class ProjectFilesBuildFixTest {
+
+    @get:Rule
+    val tmp = TemporaryFolder()
+
+    private fun project(): ProjectFiles =
+        ProjectFiles(File(tmp.root, "project"))
+
+    @Test
+    fun `write through in-project symlink does not destroy target`() {
+        val files = project()
+        files.write("src/App.tsx", "export default function App() {}")
+        val link = File(files.root, "PLAN.md")
+        try {
+            Files.createSymbolicLink(
+                link.toPath(),
+                File(files.root, "src/App.tsx").toPath(),
+            )
+        } catch (e: Exception) {
+            return // filesystem without symlinks
+        }
+        try {
+            files.write("PLAN.md", "# Plan\n")
+            fail("write through symlink must be refused")
+        } catch (e: ProjectFileException) {
+            assertTrue(e.message!!.contains("symlink"))
+        }
+        assertEquals(
+            "export default function App() {}",
+            File(files.root, "src/App.tsx").readText(),
+        )
+    }
+
+    @Test
+    fun `edit matches lf snippet in crlf file and keeps crlf`() {
+        val files = project()
+        File(files.root, "src").mkdirs()
+        File(files.root, "src/App.tsx").writeText(
+            "line one\r\nline two\r\nline three\r\n",
+        )
+        files.edit(
+            "src/App.tsx",
+            "line one\nline two",
+            "line one\nline 2",
+        )
+        assertEquals(
+            "line one\r\nline 2\r\nline three\r\n",
+            File(files.root, "src/App.tsx").readText(),
+        )
+    }
+
+    @Test
+    fun `exact cap search is not truncated`() {
+        val files = project()
+        files.write("a.txt", "needle one\nneedle two\n")
+        val exact = files.searchWithTruncation(
+            "needle", maxResults = 2,
+        )
+        assertEquals(2, exact.matches.size)
+        assertFalse(exact.truncated)
+        val capped = files.searchWithTruncation(
+            "needle", maxResults = 1,
+        )
+        assertEquals(1, capped.matches.size)
+        assertTrue(capped.truncated)
+    }
+}

@@ -220,6 +220,18 @@ class SiteClient internal constructor(
     /** True when a pairing bound to [uid] (or legacy unbound) exists. */
     fun hasPairingFor(uid: String): Boolean = pairingIdFor(uid) != null
 
+    /**
+     * True when a persisted session for [uid] has no usable stored
+     * pairing (never minted, cleared on account mismatch, storage
+     * reset, or scoping failed/blocked) and the caller should
+     * restore it via the site sign-in handoff. False when a pairing
+     * for [uid] (or a legacy unbound one scoping will claim) is
+     * already stored, so app start makes no extra site call.
+     * Reads encrypted prefs: call off the main thread.
+     */
+    fun needsPairingRestore(uid: String): Boolean =
+        uid.isNotBlank() && !hasPairingFor(uid)
+
     /** True when pairing storage had to be reset (audit M3). */
     val pairingStorageWasReset: Boolean
         get() = encryptedPrefsWasReset(PAIRING_PREFS_FILE)

@@ -460,6 +460,8 @@ class CallPanel private constructor(
             text = activity.getString(R.string.call_connecting)
             textSize = 15f
             gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(color(R.color.text_secondary))
         }
         root.addView(statusText, matchWrap(topMargin = 6))
@@ -659,6 +661,13 @@ class CallPanel private constructor(
             // is on the wiring list.)
             state.focusSuspended ->
                 "Paused for another call — it will resume when that call ends"
+            // Working detail / progress / error line from the service
+            // (Live tool progress, connection failures): the panel
+            // used to show a bare phase label and hide all of it.
+            (state.phase == LiveCallPhase.THINKING ||
+                state.phase == LiveCallPhase.ERROR) &&
+                !state.statusText.isNullOrBlank() ->
+                VoiceCommands.truncateGraphemeSafe(state.statusText, 90)
             state.muted && state.phase == LiveCallPhase.THINKING ->
                 activity.getString(R.string.call_muted_status)
             state.phase == LiveCallPhase.SPEAKING ->
@@ -711,6 +720,12 @@ class CallPanel private constructor(
                 "🎤  ${activity.getString(R.string.call_unmute)}"
             state.phase == LiveCallPhase.THINKING ->
                 "⏳  ${activity.getString(R.string.agent_thinking)}"
+            // Live mode streams continuously: a tap interrupts
+            // playback, it never stops-and-sends an utterance.
+            state.liveTransport &&
+                (state.phase == LiveCallPhase.LISTENING ||
+                    state.phase == LiveCallPhase.SPEAKING) ->
+                "🎤  ${activity.getString(R.string.call_tap_interrupt)}"
             state.phase == LiveCallPhase.LISTENING && !state.muted ->
                 "■  ${activity.getString(R.string.call_tap_done)}"
             state.phase == LiveCallPhase.SPEAKING ->

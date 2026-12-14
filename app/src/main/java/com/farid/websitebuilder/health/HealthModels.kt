@@ -179,6 +179,10 @@ object HealthClassifier {
     private val PER_MINUTE_MARKERS = listOf(
         "per_minute", "per-minute", "perminute", "per minute",
         "requests per minute", "generaterequestsperminute",
+        // "limit per day resets each minute" is per-minute prose
+        // carrying a bare "per day" daily marker (mirrors the
+        // KeyPool L7 anchor); without this it parked to midnight.
+        "each minute",
     )
 
     fun isDailyQuota(httpStatus: Int?, retryAfterSec: Long?, errorSnippet: String?): Boolean {
@@ -270,7 +274,10 @@ object HealthClassifier {
         HealthStatus.QUOTA_429 -> if (dailyQuota) {
             nextPacificMidnightMs(nowMs)
         } else {
-            nowMs + ((retryAfterSec ?: 0L) * 1000L)
+            // Cap BEFORE multiplying: a huge Retry-After overflowed
+            // Long and could wrap into a short/arbitrary skip
+            // (KeyPool's RPM park already caps this way).
+            nowMs + ((retryAfterSec ?: 0L).coerceIn(0L, 3_600L) * 1000L)
                 .coerceIn(QUOTA_MIN_SKIP_MS, QUOTA_MAX_SKIP_MS)
         }
 
@@ -368,9 +375,15 @@ internal object HealthCodec {
             }
             else -> return HealthSnapshot()
         }
+        // Dedupe by id (last wins, as saveMerged's map does): a
+        // duplicated line in a corrupt/hand-edited file otherwise
+        // double-counted in every snapshot total.
         val entries = lines.drop(1).mapNotNull { decodeEntry(it) }
+            .associateBy { it.id }.values.toList()
         return HealthSnapshot(
-            entries = entries, checkedAtMs = checkedAt, lastRunAtMs = lastRunAt,
+            entries = entries,
+            checkedAtMs = checkedAt.coerceAtLeast(0L),
+            lastRunAtMs = lastRunAt.coerceAtLeast(0L),
         )
     }
 
@@ -385,14 +398,18 @@ internal object HealthCodec {
             maskedLabel = dec(p[5]),
             group = dec(p[6]),
             status = HealthStatus.valueOf(p[7]),
-            httpStatus = p[8].toIntOrNull(),
-            latencyMs = p[9].toLong(),
-            modelCount = p[10].toIntOrNull(),
+            httpStatus = p[8].toIntOrNull()?.takeIf { it in 100..599 },
+            latencyMs = p[9].toLong().coerceAtLeast(0L),
+            modelCount = p[10].toIntOrNull()?.coerceAtLeast(0),
             dailyQuota = p[11] == "1",
-            limitRemainingUsd = p[12].toDoubleOrNull(),
+            // "NaN"/"Infinity" parse as doubles: they would render
+            // as $NaN and never read as exhausted (NaN <= 0 is
+            // false), so only finite balances survive decode.
+            limitRemainingUsd = p[12].toDoubleOrNull()
+                ?.takeIf { it.isFinite() },
             disabled = p[13] == "1",
-            checkedAtMs = p[14].toLong(),
-            skipUntilMs = p[15].toLong(),
+            checkedAtMs = p[14].toLong().coerceAtLeast(0L),
+            skipUntilMs = p[15].toLong().coerceAtLeast(0L),
         )
     }.getOrNull()
 }

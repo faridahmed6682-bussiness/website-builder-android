@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -15,6 +16,7 @@ import androidx.core.app.Person
 import androidx.core.content.ContextCompat
 import com.farid.websitebuilder.R
 import com.farid.websitebuilder.ui.AvatarStore
+import java.security.MessageDigest
 
 /**
  * Notification channels + builders for background work (R5 §7).
@@ -105,6 +107,45 @@ object Notifications {
     /** Push PendingIntent request code; range distinct from done/resume. */
     fun pushRequestCode(seed: String): Int =
         3_000_000 + (seed.hashCode() and 0xFFFFF)
+
+    /**
+     * PendingIntent identity ignores extras, so identity used to
+     * rest entirely on the ~1M-bucket request codes above: two
+     * jobs whose ids hash into one bucket shared a PendingIntent,
+     * and the older notification's tap opened whichever chat/job
+     * was posted last (FLAG_UPDATE_CURRENT rewrote the extras).
+     * The intent DATA uri is part of PendingIntent identity, so
+     * stamping a SHA-256 of the identity parts there makes
+     * collisions negligible while keeping the same identity for
+     * re-posts of the same job (updates still replace). Only the
+     * hash rides in the uri — chat/job ids and push payload values
+     * stay in extras, never in a uri other apps could read from a
+     * dumpsys. The host is `notification`, never `oauth`, so the
+     * launcher's connector-redirect handling ignores it.
+     */
+    internal fun pendingIntentIdentityUri(
+        kind: String,
+        parts: List<String?>,
+    ): String {
+        val joined = buildString {
+            append(kind)
+            for (part in parts) {
+                append('\u0000')
+                // Length-prefix so ("ab","c") and ("a","bc") differ.
+                if (part == null) append("-1:") else {
+                    append(part.length).append(':').append(part)
+                }
+            }
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(joined.toByteArray(Charsets.UTF_8))
+        val hex = digest.joinToString("") { byte ->
+            val value = byte.toInt() and 0xFF
+            val digits = "0123456789abcdef"
+            "" + digits[value shr 4] + digits[value and 0x0F]
+        }
+        return "websitebuilder://notification/$kind/$hex"
+    }
 
     private const val CHANNEL_PREFS = "notification_channels"
     private const val KEY_ALERT_CHANNELS_CREATED = "alert_channels_created"
@@ -381,12 +422,33 @@ object Notifications {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_CLEAR_TOP or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP
-            chatId?.let { putExtra(EXTRA_CHAT_ID, it) }
-            jobId?.let { putExtra(EXTRA_JOB_ID, it) }
-            if (openLiveCall) putExtra(EXTRA_OPEN_LIVE_CALL, true)
-            if (resumeJob) putExtra(EXTRA_RESUME_JOB, true)
-            // Extra deep-link values (e.g. FCM data payload as push_*).
+            // Extra deep-link values (e.g. FCM data payload as
+            // push_*) first: caller extras must never override the
+            // bg_* routing keys below (a payload carrying its own
+            // bg_chat_id / bg_resume_job would otherwise redirect
+            // the tap or arm a resume the sender never asked for).
             for ((key, value) in extras) putExtra(key, value)
+            if (chatId != null) putExtra(EXTRA_CHAT_ID, chatId)
+            else removeExtra(EXTRA_CHAT_ID)
+            if (jobId != null) putExtra(EXTRA_JOB_ID, jobId)
+            else removeExtra(EXTRA_JOB_ID)
+            if (openLiveCall) putExtra(EXTRA_OPEN_LIVE_CALL, true)
+            else removeExtra(EXTRA_OPEN_LIVE_CALL)
+            if (resumeJob) putExtra(EXTRA_RESUME_JOB, true)
+            else removeExtra(EXTRA_RESUME_JOB)
+            // Identity beyond the request-code bucket (see
+            // pendingIntentIdentityUri): extras are sorted so map
+            // iteration order cannot split one identity in two.
+            data = Uri.parse(
+                pendingIntentIdentityUri(
+                    "open",
+                    listOf(
+                        chatId, jobId,
+                        openLiveCall.toString(), resumeJob.toString(),
+                    ) + extras.entries.sortedBy { it.key }
+                        .flatMap { listOf(it.key, it.value) },
+                )
+            )
         }
         return PendingIntent.getActivity(
             context, requestCode, intent,
@@ -413,6 +475,15 @@ object Notifications {
             if (checkpointUpdatedAtMs > 0L) {
                 putExtra(EXTRA_CHECKPOINT_UPDATED_AT, checkpointUpdatedAtMs)
             }
+            // Same bucket-collision guard as openAppPendingIntent:
+            // dismissing one job's prompt must never clear another
+            // job whose id hashed into the same request code.
+            data = Uri.parse(
+                pendingIntentIdentityUri(
+                    "dismiss",
+                    listOf(jobId, checkpointUpdatedAtMs.toString()),
+                )
+            )
         }
         return PendingIntent.getBroadcast(
             context, 4_000_000 + ((jobId?.hashCode() ?: 0) and 0xFFFFF), intent,
@@ -427,7 +498,13 @@ object Notifications {
         chatId: String?,
         stopPendingIntent: PendingIntent
     ): Notification {
-        ensureChannels(context)
+        // FGS builder: re-ensure the FGS channels on every build,
+        // like liveCallNotification. ensureChannels latches after
+        // its first run, so a user-deleted agent_work channel was
+        // never recreated and progress updates posted to a dead
+        // channel; it also must not resurrect deleted alert
+        // channels (P3-BG-09).
+        ensureFgsChannels(context)
         val name = assistantName(context)
         return NotificationCompat.Builder(context, CHANNEL_AGENT_WORK)
             .setSmallIcon(R.drawable.ic_stat_notification)
@@ -504,13 +581,20 @@ object Notifications {
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setAutoCancel(true)
             .setOnlyAlertOnce(onlyAlertOnce)
-            // Body may contain assistant/user text: lock screen gets a
-            // generic version only (audit A5).
+            // Title/body may contain assistant/user text: lock screen
+            // gets a generic version only (audit A5) — generic title
+            // too, never the caller's [title], which a future caller
+            // could fill with the task/request text.
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(
                 NotificationCompat.Builder(context, channel)
                     .setSmallIcon(R.drawable.ic_stat_notification)
-                    .setContentTitle(title)
+                    .setContentTitle(
+                        context.getString(
+                            if (needsInput) R.string.ask_question_title
+                            else R.string.notif_agent_done_title
+                        )
+                    )
                     .build()
             )
             .setCategory(
@@ -554,9 +638,21 @@ object Notifications {
          */
         clearCheckpointOnDismiss: Boolean = true
     ): Notification {
-        ensureChannels(context)
+        // The clearCheckpointOnDismiss=false variant IS the
+        // ResumeCheckWorker FGS notification (its only caller), so
+        // it belongs on the FGS channel: agent_done is an alert
+        // channel the user may have deleted (and P3-BG-09 keeps it
+        // deleted), which left the worker's foreground notification
+        // invisible while it ran. The alert variant keeps
+        // agent_done. FGS channels are re-ensured at build time
+        // (ensureChannels latches; see agentWorkNotification).
+        val foregroundService = !clearCheckpointOnDismiss
+        if (foregroundService) ensureFgsChannels(context)
+        else ensureChannels(context)
+        val channel = if (foregroundService) CHANNEL_AGENT_WORK
+            else CHANNEL_AGENT_DONE
         val name = assistantName(context)
-        val builder = NotificationCompat.Builder(context, CHANNEL_AGENT_DONE)
+        val builder = NotificationCompat.Builder(context, channel)
             .setSmallIcon(R.drawable.ic_stat_notification)
             .setLargeIcon(AvatarStore.notificationLargeIcon(context, name = name))
             .setSubText(name)
@@ -567,7 +663,7 @@ object Notifications {
             // public version is the generic prompt only.
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(
-                NotificationCompat.Builder(context, CHANNEL_AGENT_DONE)
+                NotificationCompat.Builder(context, channel)
                     .setSmallIcon(R.drawable.ic_stat_notification)
                     .setContentTitle("Work paused")
                     .build()
@@ -578,7 +674,19 @@ object Notifications {
             // different builder without this, so it still alerts.
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setPriority(
+                if (foregroundService) NotificationCompat.PRIORITY_LOW
+                else NotificationCompat.PRIORITY_DEFAULT
+            )
+            .apply {
+                if (foregroundService) {
+                    // Show immediately; Android 12+ otherwise may
+                    // delay FGS notifications by up to 10s.
+                    setForegroundServiceBehavior(
+                        NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE
+                    )
+                }
+            }
             .setContentIntent(
                 openAppPendingIntent(
                     context, resumeRequestCode(jobId),

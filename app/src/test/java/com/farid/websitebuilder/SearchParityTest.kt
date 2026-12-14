@@ -8,6 +8,7 @@ import com.farid.websitebuilder.core.GROUNDING_MODELS
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.core.groundedSearchRequestJson
 import com.farid.websitebuilder.core.parseGroundedSearchResponse
+import com.farid.websitebuilder.core.Wiring
 import com.farid.websitebuilder.core.shouldAttemptGrounding
 import com.farid.websitebuilder.core.sliceWebToolNames
 import com.farid.websitebuilder.ui.WorkingPanelData
@@ -60,6 +61,55 @@ class SearchParityTest {
                 hasOwnKeyContext = false,
             ),
         )
+    }
+
+    @Test
+    fun groundingBudgetFitsInsideToolTimeoutWithFallback() {
+        // Engine web_search timeout is 90 s and the free
+        // fallback fetch needs up to 30 s of it: grounding gets
+        // 45 s total across ALL attempts (was 60 s x 4), 20 s
+        // per attempt, so the fallback can still run.
+        assertEquals(45_000L, Wiring.GROUNDING_BUDGET_MS)
+        assertEquals(20_000L, Wiring.GROUNDING_ATTEMPT_MS)
+        assertTrue(Wiring.GROUNDING_BUDGET_MS + 30_000L < 90_000L)
+        assertTrue(
+            Wiring.GROUNDING_ATTEMPT_MS <= Wiring.GROUNDING_BUDGET_MS,
+        )
+        // Attempt timeout is the cap, or the remaining budget
+        // when smaller; exhausted budget starts no attempt.
+        assertEquals(
+            20_000L, Wiring.groundingAttemptTimeoutMs(45_000L),
+        )
+        assertEquals(
+            5_000L, Wiring.groundingAttemptTimeoutMs(5_000L),
+        )
+        assertTrue(Wiring.groundingAttemptTimeoutMs(0L) <= 0L)
+        assertTrue(Wiring.groundingAttemptTimeoutMs(-1L) <= 0L)
+    }
+
+    @Test
+    fun grounding403And5xxDoNotParkKey() {
+        // 403 = grounding/API not enabled for that project,
+        // 5xx = Google-side fault: neither parks a chat key.
+        assertNull(Wiring.classifyGroundingKeyFailure(403, null))
+        assertNull(Wiring.classifyGroundingKeyFailure(500, null))
+        assertNull(Wiring.classifyGroundingKeyFailure(503, "oops"))
+        // Chat classification is unchanged.
+        assertEquals(403, Wiring.classifyKeyFailure(403, null))
+        assertEquals(503, Wiring.classifyKeyFailure(503, null))
+        // True key faults still park on grounding too.
+        assertEquals(401, Wiring.classifyGroundingKeyFailure(401, null))
+        assertEquals(429, Wiring.classifyGroundingKeyFailure(429, null))
+        assertEquals(
+            401,
+            Wiring.classifyGroundingKeyFailure(
+                400, "API_KEY_INVALID",
+            ),
+        )
+        assertNull(
+            Wiring.classifyGroundingKeyFailure(400, "bad model"),
+        )
+        assertNull(Wiring.classifyGroundingKeyFailure(404, null))
     }
 
     @Test

@@ -130,10 +130,27 @@ internal fun googleRedirectScheme(clientId: String?): String? {
     if (prefix.isEmpty() || !prefix.all { it in 'a'..'z' || it in '0'..'9' || it == '-' }) {
         return null
     }
+    // A scheme segment cannot start/end with a hyphen or carry a
+    // doubled one; such an id is a truncated/mangled paste.
+    if (prefix.startsWith("-") || prefix.endsWith("-") || "--" in prefix) {
+        return null
+    }
     // Pass-3 L8: the build-time placeholder must never pass as a real
     // client id (it previously passed validation + the resolve check
-    // and launched to Google with a bogus client).
-    if (prefix == "replace-with-client-id-prefix") return null
+    // and launched to Google with a bogus client). Any
+    // placeholder-shaped prefix is the same mistake, not only the
+    // one exact build-time string.
+    // Token-wise, so a real random suffix that merely contains
+    // e.g. "todo" as a substring is not rejected.
+    if (prefix.split('-').any {
+            it in setOf(
+                "replace", "placeholder", "your", "example",
+                "todo", "xxx", "client",
+            )
+        }
+    ) {
+        return null
+    }
     return "com.googleusercontent.apps.$prefix"
 }
 
@@ -165,13 +182,21 @@ internal fun clientIdValidationErrorBn(def: ConnectorDef, raw: String?): String?
     // Pass-5 M3: a pasted GitHub PAT / client secret must never
     // land in plaintext prefs as a "client id" (it was stored,
     // pre-filled back into the dialog, and sent as client_id).
-    if (def.id == Connectors.GITHUB.id &&
-        listOf(
+    // That holds for EVERY connector's client-id field, not only
+    // GitHub's: the generic shape check below happily accepted a
+    // ghp_… token as some other provider's "client id".
+    if (listOf(
             "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
         ).any { value.startsWith(it, ignoreCase = true) }
     ) {
         return "This looks like a GitHub token — do not enter a token here; " +
             "enter only the OAuth App's Client ID."
+    }
+    // No client id here contains '='; a base64-padded value is a
+    // pasted secret/key, whatever field it was pasted into.
+    if ('=' in value) {
+        return "This looks like a Secret — do not enter the Secret here; " +
+            "enter only the Client ID."
     }
     return when {
         def.isGoogle ->
@@ -220,7 +245,7 @@ internal fun clientIdValidationErrorBn(def: ConnectorDef, raw: String?): String?
 internal fun missingGrantedScopes(requested: List<String>, granted: String?): List<String> {
     if (granted.isNullOrBlank()) return emptyList()
     val grantedSet = granted.split(' ', ',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-    return requested.filter { scope ->
+    return requested.distinct().filter { scope ->
         scope !in grantedSet &&
             // Google sometimes echoes the short form of its own scopes.
             scope.removePrefix("https://www.googleapis.com/auth/") !in grantedSet
@@ -238,10 +263,16 @@ internal fun excessGrantedScopes(def: ConnectorDef, granted: List<String>): List
     val requestedShort = requested.map {
         it.removePrefix("https://www.googleapis.com/auth/")
     }.toSet()
-    return granted.filter { scope ->
-        scope !in requested &&
-            scope.removePrefix("https://www.googleapis.com/auth/") !in requestedShort
-    }
+    // Stored granted scopes are space-joined and re-split by
+    // callers; blank/whitespace/duplicate fragments are storage
+    // artefacts, not excess permissions to warn about.
+    return granted.map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+        .filter { scope ->
+            scope !in requested &&
+                scope.removePrefix("https://www.googleapis.com/auth/") !in requestedShort
+        }
 }
 
 /** Known GitHub OAuth/GitHub App client-id shapes (pass-5 M3). Pure. */

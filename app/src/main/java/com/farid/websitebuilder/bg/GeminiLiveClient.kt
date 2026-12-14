@@ -8,18 +8,23 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AudioEffect
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
@@ -28,10 +33,11 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
-import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** One leased own-Gemini key for a Live session. Value never logged. */
 class LiveKeyLease(
@@ -42,28 +48,87 @@ class LiveKeyLease(
     val recordFailure: (Int) -> Unit,
 )
 
+/** How one connect attempt ended; decides whether its key may be reused. */
+enum class LiveConnectOutcome { CONNECTED, KEY_REJECTED, SETUP_FAILED }
+
 /** Pure helpers (JVM-testable, no org.json). */
 object GeminiLiveProtocol {
     const val INPUT_RATE = 16000
     const val OUTPUT_RATE = 24000
 
+    /** "models/gemini-3.8-live" and stray characters must not break setup. */
+    fun normalizeModel(model: String): String =
+        model.trim().removePrefix("models/")
+            .filter { it.isLetterOrDigit() || it == '-' || it == '.' || it == '_' }
+
+    /**
+     * JSON string escaping that cannot produce invalid JSON: control
+     * characters are escaped, and truncation happens BEFORE escaping
+     * (the old escape-then-take cut `\n`/`\"` pairs in half and left
+     * raw tabs/control bytes in tool responses, so the server
+     * rejected the toolResponse and the model never spoke the result).
+     */
+    fun escapeJson(text: String, maxChars: Int = 6000): String {
+        var raw = text.take(maxChars)
+        if (raw.isNotEmpty() && raw.last().isHighSurrogate()) {
+            raw = raw.dropLast(1)
+        }
+        val out = StringBuilder(raw.length + 16)
+        for (c in raw) {
+            when (c) {
+                '"' -> out.append("\\\"")
+                '\\' -> out.append("\\\\")
+                '\n' -> out.append("\\n")
+                '\r' -> out.append("\\r")
+                '\t' -> out.append("\\t")
+                '\b' -> out.append("\\b")
+                '\u000C' -> out.append("\\f")
+                else -> if (c < ' ') {
+                    out.append("\\u%04x".format(c.code))
+                } else {
+                    out.append(c)
+                }
+            }
+        }
+        return out.toString()
+    }
+
     fun setupJson(model: String): String {
-        val m = model.replace("\\", "").replace("\"", "")
-        return """{"setup":{"model":"models/$m","generationConfig":{"responseModalities":["AUDIO"]},"systemInstruction":{"parts":[{"text":"You are the Website Builder assistant in a live voice call. Reply in the user's language, Bengali first. For any task that needs tools, files, browsing, building a website, or actions, call run_agent_task with the full request, then speak its result briefly. Keep spoken replies short."}]},"inputAudioTranscription":{},"outputAudioTranscription":{},"tools":[{"functionDeclarations":[{"name":"run_agent_task","description":"Run the full agent with all tools/skills to do a task (build website, browse, files, GitHub, etc.) and return its result.","parameters":{"type":"OBJECT","properties":{"request":{"type":"STRING","description":"The user's full request"}},"required":["request"]}}]}]}}"""
+        val m = normalizeModel(model)
+        return """{"setup":{"model":"models/$m","generationConfig":{"responseModalities":["AUDIO"]},"systemInstruction":{"parts":[{"text":"You are the Website Builder assistant in a live voice call. Reply in the user's language, Bengali first. For any task that needs tools, files, browsing, building a website, or actions, call run_agent_task with the full request, then speak its result briefly. If the user asks to end or hang up the call, call end_call. Keep spoken replies short."}]},"inputAudioTranscription":{},"outputAudioTranscription":{},"tools":[{"functionDeclarations":[{"name":"run_agent_task","description":"Run the full agent with all tools/skills to do a task (build website, browse, files, GitHub, etc.) and return its result.","parameters":{"type":"OBJECT","properties":{"request":{"type":"STRING","description":"The user's full request"}},"required":["request"]}},{"name":"end_call","description":"Hang up the live call when the user asks to end it.","parameters":{"type":"OBJECT","properties":{}}}]}]}}"""
     }
 
     fun audioJson(base64Pcm: String): String =
         """{"realtimeInput":{"audio":{"data":"$base64Pcm","mimeType":"audio/pcm;rate=$INPUT_RATE"}}}"""
 
-    fun toolResponseJson(id: String, name: String, result: String): String {
-        fun esc(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"")
-            .replace("\n", "\\n").replace("\r", "\\r").take(6000)
-        return """{"toolResponse":{"functionResponses":[{"id":"${esc(id)}","name":"${esc(name)}","response":{"result":"${esc(result)}"}}]}}"""
-    }
+    fun toolResponseJson(id: String, name: String, result: String): String =
+        """{"toolResponse":{"functionResponses":[{"id":"${escapeJson(id, 200)}","name":"${escapeJson(name, 200)}","response":{"result":"${escapeJson(result)}"}}]}}"""
 
     /** Attempt order: models outer, keys inner, bounded. */
     fun attemptPlan(models: List<String>, maxKeysPerModel: Int): List<Pair<String, Int>> =
         models.flatMap { m -> (0 until maxKeysPerModel).map { m to it } }
+
+    /**
+     * Only an auth/quota rejection burns the key for the remaining
+     * models. A setup failure (e.g. gemini-4-live not existing yet)
+     * says nothing about the key: excluding those keys globally meant
+     * a pool of <=3 keys never got to try the working fallback model.
+     */
+    fun keyStaysExcluded(outcome: LiveConnectOutcome): Boolean =
+        outcome == LiveConnectOutcome.KEY_REJECTED
+
+    /** Classify a pre-setup socket close; returns outcome + HTTP-ish code. */
+    fun closeOutcome(reason: String): Pair<LiveConnectOutcome, Int> {
+        val r = reason.lowercase()
+        return when {
+            "quota" in r || "rate limit" in r || "resource_exhausted" in r ->
+                LiveConnectOutcome.KEY_REJECTED to 429
+            "api key" in r || "permission" in r || "unauthenticated" in r ||
+                "unauthorized" in r ->
+                LiveConnectOutcome.KEY_REJECTED to 403
+            else -> LiveConnectOutcome.SETUP_FAILED to 0
+        }
+    }
 }
 
 /**
@@ -78,98 +143,205 @@ class GeminiLiveClient(
     context: Context,
     private val models: List<String>,
     private val keyProvider: (excludeIds: Set<String>) -> LiveKeyLease?,
-    private val agentRunner: suspend (String) -> String,
+    private val agentRunner: suspend (String, (String) -> Unit) -> String,
 ) : GeminiLiveTransport {
 
+    @Suppress("unused")
     private val appContext = context.applicationContext
-    override val isAvailable: Boolean = models.isNotEmpty()
+    override val isAvailable: Boolean =
+        models.any { GeminiLiveProtocol.normalizeModel(it).isNotEmpty() }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Playback writes must stay in chunk order: scope (IO) launched one
+    // job per chunk, so writes raced/reordered and audio garbled.
+    private val playbackDispatcher = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "live-playback").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
+    private val playbackScope = CoroutineScope(SupervisorJob() + playbackDispatcher)
     private val http = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
-    @Volatile private var ws: WebSocket? = null
+    @Volatile private var activeSocket: WebSocket? = null
     @Volatile private var listener: LiveCallListener? = null
     @Volatile private var muted = false
     @Volatile private var suspended = false
+    @Volatile private var ducked = false
+    @Volatile private var toolRunning = false
+    @Volatile private var toolResultMirroredThisTurn = false
     private val stopped = AtomicBoolean(false)
+    private val playbackGeneration = AtomicInteger(0)
+    private val trackLock = Any()
+    private val captureLock = Any()
+    private val toolMutex = Mutex()
+    private val toolJobsById = mutableMapOf<String, Job>()
+    private val seenToolCallIds = LinkedHashSet<String>()
     private var recordJob: Job? = null
     private var recorder: AudioRecord? = null
+    private var effects: List<AudioEffect> = emptyList()
     private var track: AudioTrack? = null
     private val inputBuf = StringBuilder()
     private val outputBuf = StringBuilder()
 
     override suspend fun start(listener: LiveCallListener) {
         this.listener = listener
-        val excluded = mutableSetOf<String>()
-        var lastError = "no usable Gemini key"
-        for ((model, _) in GeminiLiveProtocol.attemptPlan(models, MAX_KEYS_PER_MODEL)) {
-            if (stopped.get()) return
-            val lease = withContext(Dispatchers.IO) { keyProvider(excluded) }
-                ?: run { lastError = "no usable Gemini key — add one in Keys"; break }
-            excluded += lease.id
-            if (!lease.isStillValid()) { lastError = "key session changed"; continue }
-            val ok = connectOnce(model, lease)
-            if (ok) {
-                lease.recordSuccess()
-                listener.onCallStatus("Live call", "Connected · $model")
-                listener.onPhase(LiveCallPhase.LISTENING)
-                startCapture()
-                // Stay alive until stop() / socket death.
-                while (!stopped.get() && ws != null) delay(500)
-                if (!stopped.get()) throw IllegalStateException("Live connection closed")
-                return
+        // Keys rejected for auth/quota stay out for every model; keys
+        // that merely failed setup on one model are retried on the next.
+        val authExcluded = mutableSetOf<String>()
+        var sawLease = false
+        var lastError = "no usable Gemini key — add one in Keys"
+        val orderedModels = models
+            .map { GeminiLiveProtocol.normalizeModel(it) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        for (model in orderedModels) {
+            val excludedForModel = authExcluded.toMutableSet()
+            for (attempt in 0 until MAX_KEYS_PER_MODEL) {
+                if (stopped.get()) return
+                val lease = withContext(Dispatchers.IO) {
+                    keyProvider(excludedForModel)
+                } ?: break // no key left for THIS model; try next
+                sawLease = true
+                excludedForModel += lease.id
+                if (!lease.isStillValid()) {
+                    lastError = "key session changed"
+                    continue
+                }
+                when (val outcome = connectOnce(model, lease)) {
+                    LiveConnectOutcome.CONNECTED -> {
+                        lease.recordSuccess()
+                        listener.onCallStatus("Live call", "Connected · $model")
+                        listener.onPhase(LiveCallPhase.LISTENING)
+                        startCapture()
+                        // Stay alive until stop() / socket death.
+                        while (!stopped.get() && activeSocket != null) delay(500)
+                        if (!stopped.get()) {
+                            // Release mic/playback BEFORE LiveCall
+                            // falls back to tap-to-talk, or capture
+                            // keeps the microphone against the
+                            // recognizer for the rest of the call.
+                            shutdownCaptureAndPlayback()
+                            throw IllegalStateException("Live connection closed")
+                        }
+                        return
+                    }
+                    LiveConnectOutcome.KEY_REJECTED -> {
+                        if (GeminiLiveProtocol.keyStaysExcluded(outcome)) {
+                            authExcluded += lease.id
+                        }
+                        lastError = "Gemini key rejected for $model"
+                    }
+                    LiveConnectOutcome.SETUP_FAILED ->
+                        lastError = "setup failed for $model"
+                }
             }
-            lastError = "setup failed for $model"
         }
+        if (!sawLease) lastError = "no usable Gemini key — add one in Keys"
         throw IllegalStateException(lastError)
     }
 
-    private suspend fun connectOnce(model: String, lease: LiveKeyLease): Boolean {
-        val done = CompletableDeferred<Boolean>()
+    private suspend fun connectOnce(
+        model: String,
+        lease: LiveKeyLease,
+    ): LiveConnectOutcome {
+        val done = CompletableDeferred<Pair<LiveConnectOutcome, Int>>()
         val req = Request.Builder()
             .url(WS_URL)
             .header("x-goog-api-key", lease.value)
             .build()
         val socket = http.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                webSocket.send(GeminiLiveProtocol.setupJson(model))
+                activeSocket = webSocket
+                if (!webSocket.send(GeminiLiveProtocol.setupJson(model))) {
+                    done.complete(LiveConnectOutcome.SETUP_FAILED to 0)
+                }
             }
+
             override fun onMessage(webSocket: WebSocket, text: String) {
+                // A cancelled attempt's late frames must not drive the
+                // live session (transcripts, tool calls, phases).
+                if (webSocket !== activeSocket) return
                 handleMessage(text, done)
             }
+
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (webSocket !== activeSocket) return
                 handleMessage(bytes.utf8(), done)
             }
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+
+            override fun onFailure(
+                webSocket: WebSocket,
+                t: Throwable,
+                response: Response?,
+            ) {
                 val code = response?.code ?: 0
+                if (activeSocket === webSocket) activeSocket = null
                 if (!done.isCompleted) {
-                    if (code == 401 || code == 403 || code == 429) lease.recordFailure(code)
-                    done.complete(false)
+                    done.complete(
+                        if (code == 401 || code == 403 || code == 429) {
+                            LiveConnectOutcome.KEY_REJECTED to code
+                        } else {
+                            LiveConnectOutcome.SETUP_FAILED to code
+                        },
+                    )
                 } else if (!stopped.get()) {
-                    ws = null
                     listener?.onError("Live connection lost — tap to restart.")
                 }
             }
+
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (!done.isCompleted) done.complete(false)
-                else if (!stopped.get()) ws = null
+                if (activeSocket === webSocket) activeSocket = null
+                if (!done.isCompleted) {
+                    done.complete(GeminiLiveProtocol.closeOutcome(reason))
+                }
             }
         })
-        ws = socket
-        val ok = withTimeoutOrNull(SETUP_TIMEOUT_MS) { done.await() } ?: false
-        if (!ok) { runCatching { socket.cancel() }; if (ws === socket) ws = null }
-        return ok
+        // onOpen may not have fired yet; claim the socket so its first
+        // frames are not dropped as stale, without clobbering a newer one.
+        if (activeSocket == null && !done.isCompleted) activeSocket = socket
+        val (outcome, code) = withTimeoutOrNull(SETUP_TIMEOUT_MS) { done.await() }
+            ?: (LiveConnectOutcome.SETUP_FAILED to 0)
+        if (outcome == LiveConnectOutcome.KEY_REJECTED && code != 0) {
+            lease.recordFailure(code)
+        }
+        if (outcome != LiveConnectOutcome.CONNECTED) {
+            runCatching { socket.cancel() }
+            if (activeSocket === socket) activeSocket = null
+        }
+        return outcome
     }
 
-    private fun handleMessage(text: String, setupDone: CompletableDeferred<Boolean>? = null) {
+    private fun handleMessage(
+        text: String,
+        setupDone: CompletableDeferred<Pair<LiveConnectOutcome, Int>>? = null,
+    ) {
         val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
-        if (obj.has("setupComplete")) { setupDone?.complete(true); return }
+        if (obj.has("setupComplete")) {
+            setupDone?.complete(LiveConnectOutcome.CONNECTED to 0)
+            return
+        }
+        if (obj.has("error")) {
+            if (setupDone != null && !setupDone.isCompleted) {
+                setupDone.complete(LiveConnectOutcome.SETUP_FAILED to 0)
+            } else if (!stopped.get()) {
+                listener?.onError("Live session error — tap to restart if it stops.")
+            }
+            return
+        }
         obj.optJSONObject("serverContent")?.let { sc ->
-            if (sc.optBoolean("interrupted")) flushPlayback()
+            if (sc.optBoolean("interrupted")) {
+                flushPlayback()
+                // The interrupted reply must not prefix the next one,
+                // nor suppress the next turn's reply mirror.
+                outputBuf.setLength(0)
+                toolResultMirroredThisTurn = false
+                listener?.onPhase(
+                    if (toolRunning) LiveCallPhase.THINKING
+                    else LiveCallPhase.LISTENING,
+                )
+            }
             sc.optJSONObject("inputTranscription")?.optString("text")
                 ?.takeIf { it.isNotBlank() }?.let {
                     inputBuf.append(it)
@@ -182,20 +354,34 @@ class GeminiLiveClient(
                 }
             val parts = sc.optJSONObject("modelTurn")?.optJSONArray("parts")
             if (parts != null) {
-                listener?.onPhase(LiveCallPhase.SPEAKING)
+                var hasAudio = false
                 for (i in 0 until parts.length()) {
-                    val inline = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
+                    val inline = parts.optJSONObject(i)
+                        ?.optJSONObject("inlineData") ?: continue
                     val data = inline.optString("data")
-                    if (data.isNotBlank()) playPcm(Base64.decode(data, Base64.DEFAULT))
+                    if (data.isNotBlank()) {
+                        hasAudio = true
+                        runCatching { Base64.decode(data, Base64.DEFAULT) }
+                            .getOrNull()?.let { playPcm(it) }
+                    }
                 }
+                if (hasAudio) listener?.onPhase(LiveCallPhase.SPEAKING)
             }
             if (sc.optBoolean("turnComplete")) {
                 val user = inputBuf.toString().trim()
                 val reply = outputBuf.toString().trim()
                 inputBuf.setLength(0); outputBuf.setLength(0)
                 if (user.isNotBlank()) listener?.onUserTurn(user)
-                if (reply.isNotBlank()) listener?.onReply(reply)
-                listener?.onPhase(LiveCallPhase.LISTENING)
+                // A tool result was already mirrored in full; mirroring
+                // the spoken summary too duplicated the assistant bubble.
+                if (reply.isNotBlank() && !toolResultMirroredThisTurn) {
+                    listener?.onReply(reply)
+                }
+                toolResultMirroredThisTurn = false
+                listener?.onPhase(
+                    if (toolRunning) LiveCallPhase.THINKING
+                    else LiveCallPhase.LISTENING,
+                )
             }
         }
         obj.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
@@ -205,18 +391,116 @@ class GeminiLiveClient(
                 val name = call.optString("name")
                 val request = call.optJSONObject("args")?.optString("request")
                     ?.takeIf { it.isNotBlank() } ?: inputBuf.toString()
-                listener?.onPhase(LiveCallPhase.THINKING)
-                listener?.onCallStatus("Live call", "Working on it…")
-                scope.launch {
-                    val result = runCatching { agentRunner(request) }
-                        .getOrElse { "Task failed: ${it.message ?: "error"}" }
-                    ws?.send(GeminiLiveProtocol.toolResponseJson(id, name, result))
-                    listener?.onReply(result)
+                // A resent functionCall must not run the agent twice.
+                val duplicate = id.isNotEmpty() && synchronized(seenToolCallIds) {
+                    val seen = !seenToolCallIds.add(id)
+                    while (seenToolCallIds.size > 64) {
+                        seenToolCallIds.remove(seenToolCallIds.first())
+                    }
+                    seen
                 }
+                if (!duplicate) handleToolCall(id, name, request)
+            }
+        }
+        obj.optJSONObject("toolCallCancellation")?.optJSONArray("ids")?.let { ids ->
+            for (i in 0 until ids.length()) {
+                val id = ids.optString(i)
+                synchronized(toolJobsById) { toolJobsById.remove(id) }?.cancel()
             }
         }
         if (obj.has("goAway")) {
             listener?.onError("Live session ending — tap to restart if it stops.")
+            listener?.onPhase(LiveCallPhase.IDLE)
+        }
+    }
+
+    private fun sendToolResponse(id: String, name: String, result: String): Boolean =
+        activeSocket?.send(
+            GeminiLiveProtocol.toolResponseJson(id, name, result),
+        ) == true
+
+    private fun handleToolCall(id: String, name: String, request: String) {
+        val intent = VoiceCommands.classify(request)
+        when {
+            name == "end_call" || intent == VoiceIntent.END_CALL -> {
+                sendToolResponse(id, name, "Ending the call.")
+                listener?.onEndCallRequested()
+                return
+            }
+            intent == VoiceIntent.STOP -> {
+                // থামো/stop cancels the running agent task locally; it
+                // must never queue as a new agent turn.
+                flushPlayback()
+                val jobs = synchronized(toolJobsById) {
+                    toolJobsById.values.toList().also { toolJobsById.clear() }
+                }
+                jobs.forEach { it.cancel() }
+                sendToolResponse(id, name, "Stopped.")
+                listener?.onPhase(LiveCallPhase.LISTENING)
+                return
+            }
+        }
+        listener?.onPhase(LiveCallPhase.THINKING)
+        listener?.onCallStatus("Live call", "Working on it…")
+        // Serialized: parallel functionCalls (or a second spoken task
+        // mid-build) ran concurrent agent turns on the same chat.
+        val job = scope.launch {
+            var responseSent = false
+            try {
+              toolMutex.withLock {
+                toolRunning = true
+                try {
+                    val result = agentRunner(request) { progress ->
+                        if (!stopped.get()) {
+                            listener?.onCallStatus(
+                                "Live call",
+                                VoiceCommands.truncateGraphemeSafe(progress, 120),
+                            )
+                        }
+                    }
+                    if (stopped.get()) return@withLock
+                    toolResultMirroredThisTurn = true
+                    listener?.onReply(result)
+                    responseSent = sendToolResponse(id, name, result)
+                    if (!responseSent) {
+                        listener?.onError(
+                            "Live connection lost — the result is in the chat.",
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    if (!stopped.get() && !responseSent) {
+                        responseSent = sendToolResponse(
+                            id, name, "Stopped by user.",
+                        )
+                    }
+                    throw e
+                } catch (e: Exception) {
+                    val result = "Task failed: ${e.message ?: "error"}"
+                    if (!stopped.get()) {
+                        toolResultMirroredThisTurn = true
+                        listener?.onReply(result)
+                        responseSent = sendToolResponse(id, name, result)
+                    }
+                } finally {
+                    toolRunning = false
+                }
+              }
+            } catch (e: CancellationException) {
+                // Cancelled while QUEUED on the mutex: still answer
+                // the functionCall or the model waits on it forever.
+                if (!stopped.get() && !responseSent) {
+                    sendToolResponse(id, name, "Stopped by user.")
+                }
+                throw e
+            }
+        }
+        if (id.isNotEmpty()) {
+            synchronized(toolJobsById) { toolJobsById[id] = job }
+            job.invokeOnCompletion {
+                synchronized(toolJobsById) {
+                    if (toolJobsById[id] === job) toolJobsById.remove(id)
+                }
+            }
         }
     }
 
@@ -229,44 +513,140 @@ class GeminiLiveClient(
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
             )
-            val rec = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                GeminiLiveProtocol.INPUT_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBuf, 8192),
-            )
-            recorder = rec
-            runCatching {
-                if (AcousticEchoCanceler.isAvailable()) {
-                    AcousticEchoCanceler.create(rec.audioSessionId)?.enabled = true
-                }
-                if (NoiseSuppressor.isAvailable()) {
-                    NoiseSuppressor.create(rec.audioSessionId)?.enabled = true
-                }
-                if (AutomaticGainControl.isAvailable()) {
-                    AutomaticGainControl.create(rec.audioSessionId)?.enabled = true
-                }
-            }
-            if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                listener?.onError("Microphone could not start.")
+            val rec = runCatching {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    GeminiLiveProtocol.INPUT_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    maxOf(minBuf, 8192),
+                )
+            }.getOrNull()
+            if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+                rec?.let { runCatching { it.release() } }
+                failCapture("Microphone could not start.")
                 return@launch
             }
-            rec.startRecording()
-            val buf = ByteArray(3200) // 100ms @16k PCM16
-            while (isActive && !stopped.get()) {
-                val n = rec.read(buf, 0, buf.size)
-                if (n > 0 && !muted && !suspended) {
-                    val b64 = Base64.encodeToString(buf.copyOf(n), Base64.NO_WRAP)
-                    ws?.send(GeminiLiveProtocol.audioJson(b64))
-                }
+            synchronized(captureLock) {
+                recorder = rec
+                effects = listOfNotNull(
+                    runCatching {
+                        if (AcousticEchoCanceler.isAvailable()) {
+                            AcousticEchoCanceler.create(rec.audioSessionId)
+                                ?.apply { enabled = true }
+                        } else {
+                            null
+                        }
+                    }.getOrNull(),
+                    runCatching {
+                        if (NoiseSuppressor.isAvailable()) {
+                            NoiseSuppressor.create(rec.audioSessionId)
+                                ?.apply { enabled = true }
+                        } else {
+                            null
+                        }
+                    }.getOrNull(),
+                    runCatching {
+                        if (AutomaticGainControl.isAvailable()) {
+                            AutomaticGainControl.create(rec.audioSessionId)
+                                ?.apply { enabled = true }
+                        } else {
+                            null
+                        }
+                    }.getOrNull(),
+                )
             }
-            runCatching { rec.stop() }
-            rec.release()
+            val buf = ByteArray(3200) // 100ms @16k PCM16
+            val silenceJson = GeminiLiveProtocol.audioJson(
+                Base64.encodeToString(ByteArray(buf.size), Base64.NO_WRAP),
+            )
+            var recording = false
+            var readErrors = 0
+            try {
+                while (isActive && !stopped.get()) {
+                    if (muted || suspended) {
+                        // Mic really off while muted/suspended (it used
+                        // to keep capturing and merely discard), but
+                        // silence frames keep the session/VAD alive and
+                        // let a mid-utterance mute end the turn.
+                        if (recording) {
+                            runCatching { rec.stop() }
+                            recording = false
+                        }
+                        activeSocket?.send(silenceJson)
+                        delay(100)
+                        continue
+                    }
+                    if (!recording) {
+                        runCatching { rec.startRecording() }
+                        recording = rec.recordingState ==
+                            AudioRecord.RECORDSTATE_RECORDING
+                        if (!recording) {
+                            if (++readErrors >= MAX_READ_ERRORS) {
+                                failCapture("Microphone could not start.")
+                                break
+                            }
+                            delay(200)
+                            continue
+                        }
+                    }
+                    val n = rec.read(buf, 0, buf.size)
+                    when {
+                        n > 0 -> {
+                            readErrors = 0
+                            if (!muted && !suspended) {
+                                val b64 = Base64.encodeToString(
+                                    buf.copyOf(n), Base64.NO_WRAP,
+                                )
+                                activeSocket?.send(
+                                    GeminiLiveProtocol.audioJson(b64),
+                                )
+                            }
+                        }
+                        n == 0 -> delay(10)
+                        else -> {
+                            // A revoked/broken mic returns errors
+                            // forever; the old loop spun hot on them
+                            // with the call pretending to listen.
+                            if (++readErrors >= MAX_READ_ERRORS) {
+                                failCapture("Microphone stopped working.")
+                                break
+                            }
+                            delay(50)
+                        }
+                    }
+                }
+            } finally {
+                if (recording) runCatching { rec.stop() }
+                releaseRecorder(rec)
+            }
         }
     }
 
-    private fun ensureTrack(): AudioTrack {
+    /**
+     * Capture is dead but the socket is up: close the session so
+     * [start] throws and LiveCall falls back to tap-to-talk instead of
+     * sitting in LISTENING deaf forever.
+     */
+    private fun failCapture(message: String) {
+        if (stopped.get()) return
+        listener?.onError("$message Continuing in tap-to-talk mode.")
+        val socket = activeSocket
+        activeSocket = null
+        runCatching { socket?.close(1011, "microphone failed") }
+    }
+
+    private fun releaseRecorder(rec: AudioRecord) {
+        synchronized(captureLock) {
+            if (recorder !== rec) return
+            recorder = null
+            effects.forEach { runCatching { it.release() } }
+            effects = emptyList()
+        }
+        runCatching { rec.release() }
+    }
+
+    private fun ensureTrack(): AudioTrack = synchronized(trackLock) {
         track?.let { return it }
         val minBuf = AudioTrack.getMinBufferSize(
             GeminiLiveProtocol.OUTPUT_RATE,
@@ -290,41 +670,81 @@ class GeminiLiveClient(
             .setBufferSizeInBytes(maxOf(minBuf, 16384))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
+        t.setVolume(if (ducked) DUCK_VOLUME else 1f)
         t.play()
         track = t
-        return t
+        t
     }
 
     private fun playPcm(pcm: ByteArray) {
-        if (suspended) return
-        scope.launch { runCatching { ensureTrack().write(pcm, 0, pcm.size) } }
+        if (suspended || stopped.get()) return
+        val generation = playbackGeneration.get()
+        playbackScope.launch {
+            // Queued chunks from before an interrupt/suspend/stop are
+            // dropped, not played after the flush.
+            if (generation != playbackGeneration.get() ||
+                suspended || stopped.get()
+            ) {
+                return@launch
+            }
+            runCatching { ensureTrack().write(pcm, 0, pcm.size) }
+        }
     }
 
     private fun flushPlayback() {
-        runCatching { track?.pause(); track?.flush(); track?.play() }
+        playbackGeneration.incrementAndGet()
+        synchronized(trackLock) {
+            runCatching { track?.pause(); track?.flush(); track?.play() }
+        }
     }
 
     override suspend fun sendAudio(pcm16: ByteArray) {
+        if (stopped.get() || muted || suspended) return
         val b64 = Base64.encodeToString(pcm16, Base64.NO_WRAP)
-        ws?.send(GeminiLiveProtocol.audioJson(b64))
+        activeSocket?.send(GeminiLiveProtocol.audioJson(b64))
     }
 
     override fun setMuted(value: Boolean) { muted = value }
+
     override fun setSuspended(value: Boolean) {
         suspended = value
         if (value) flushPlayback()
     }
+
+    override fun setDucked(value: Boolean) {
+        ducked = value
+        synchronized(trackLock) {
+            runCatching { track?.setVolume(if (value) DUCK_VOLUME else 1f) }
+        }
+    }
+
     override fun interrupt() { flushPlayback() }
+
+    private fun shutdownCaptureAndPlayback() {
+        playbackGeneration.incrementAndGet()
+        recordJob?.cancel()
+        synchronized(captureLock) { recorder }?.let { rec ->
+            runCatching { rec.stop() }
+            releaseRecorder(rec)
+        }
+        synchronized(trackLock) {
+            runCatching { track?.stop(); track?.release() }
+            track = null
+        }
+    }
 
     override suspend fun stop() {
         stopped.set(true)
-        recordJob?.cancel()
-        runCatching { recorder?.stop() }
-        runCatching { track?.stop(); track?.release() }
-        track = null
-        runCatching { ws?.close(1000, "end") }
-        ws = null
+        shutdownCaptureAndPlayback()
+        runCatching { activeSocket?.close(1000, "end") }
+        activeSocket = null
+        synchronized(toolJobsById) { toolJobsById.clear() }
         scope.cancel()
+        playbackScope.cancel()
+        playbackDispatcher.close()
+        // One client per call: its dispatcher threads must not linger.
+        http.dispatcher.executorService.shutdown()
+        http.connectionPool.evictAll()
     }
 
     private companion object {
@@ -333,5 +753,7 @@ class GeminiLiveClient(
                 "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
         const val SETUP_TIMEOUT_MS = 12_000L
         const val MAX_KEYS_PER_MODEL = 3
+        const val MAX_READ_ERRORS = 50
+        const val DUCK_VOLUME = 0.3f
     }
 }

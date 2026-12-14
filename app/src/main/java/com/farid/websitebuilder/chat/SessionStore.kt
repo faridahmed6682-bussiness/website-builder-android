@@ -378,7 +378,13 @@ class SessionStore(private val dir: File) {
 
     /** Stamp the owning account (ChatSync, on push/pull). Hash only. */
     fun stampOwner(sessionId: String, ownerUidHash: String) {
-        if (sessionId.isBlank() || ownerUidHash.isBlank()) return
+        // Unbounded id/hash would bloat owners.json forever (it is
+        // re-parsed on every owner check); real hashes are 64 hex.
+        if (sessionId.isBlank() || sessionId.length > MAX_ID_CHARS ||
+            ownerUidHash.isBlank() || ownerUidHash.length > 128
+        ) {
+            return
+        }
         synchronized(LOCK) {
             val owners = readOwners().toMutableMap()
             val existing = owners[sessionId]
@@ -415,7 +421,10 @@ class SessionStore(private val dir: File) {
             require(sessionId.isNotBlank()) { "sessionId must not be blank" }
             val stamp = if (deletedAtMs > 0L) deletedAtMs else System.currentTimeMillis()
             val tombstones = readTombstones().toMutableMap()
-            val kept = maxOf(tombstones[sessionId] ?: 0L, stamp)
+            val kept = minOf(
+                maxOf(tombstones[sessionId] ?: 0L, stamp),
+                System.currentTimeMillis(),
+            )
             if (tombstones[sessionId] != kept) {
                 tombstones[sessionId] = kept
                 writeJsonAtomic(tombstoneFile, tombstones)
@@ -491,11 +500,11 @@ class SessionStore(private val dir: File) {
         val now = System.currentTimeMillis()
         val session = Session(
             id = "local-" + UUID.randomUUID().toString(),
-            title = title,
+            title = title.trim().take(MAX_TITLE_CHARS),
             mode = mode,
             createdAtMs = now,
             updatedAtMs = now,
-            projectId = projectId,
+            projectId = projectId?.take(500),
         )
         val existing = readIndex()
         // Index first (pass 4 L5): a failed message-file write must
@@ -540,7 +549,7 @@ class SessionStore(private val dir: File) {
      */
     fun applyPulledSession(session: Session, messages: List<ChatMessage>) {
         synchronized(LOCK) {
-            require(session.id.isNotBlank()) { "session.id must not be blank" }
+            requireValidSessionId(session.id)
             val normalised = LinkedHashMap<String, ChatMessage>()
             for (message in messages) {
                 val id = message.id.ifBlank {
@@ -560,7 +569,9 @@ class SessionStore(private val dir: File) {
         val session = readIndex().firstOrNull { it.id == sessionId } ?: return null
         val updated = session.copy(
             title = title.trim().take(MAX_TITLE_CHARS),
-            updatedAtMs = System.currentTimeMillis(),
+            updatedAtMs = maxOf(
+                System.currentTimeMillis(), session.updatedAtMs,
+            ),
         )
         upsertLocked(updated)
         updated
@@ -691,7 +702,7 @@ class SessionStore(private val dir: File) {
      */
     fun appendMessage(message: ChatMessage): ChatMessage = synchronized(LOCK) {
         val sessionId = message.sessionId
-        require(sessionId.isNotBlank()) { "message.sessionId must not be blank" }
+        requireValidSessionId(sessionId)
         val stored = if (message.id.isBlank()) {
             message.copy(id = "local-" + UUID.randomUUID().toString())
         } else {
@@ -752,7 +763,12 @@ class SessionStore(private val dir: File) {
         writeMessages(sessionId, all)
 
         val existing = index.firstOrNull { it.id == sessionId }
-        val now = System.currentTimeMillis()
+        // Monotonic: a clock set backwards must not stamp the edit
+        // older than the row it replaces, or sync LWW pulls the
+        // older cloud copy over this newer local text.
+        val now = maxOf(
+            System.currentTimeMillis(), existing?.updatedAtMs ?: 0L,
+        )
         val title = when {
             existing != null && existing.title.isNotBlank() -> existing.title
             stored.role == MessageRole.USER && stored.content.isNotBlank() ->
@@ -797,7 +813,7 @@ class SessionStore(private val dir: File) {
         updatedAtMs: Long? = null,
     ) {
         synchronized(LOCK) {
-            require(sessionId.isNotBlank()) { "sessionId must not be blank" }
+            requireValidSessionId(sessionId)
             if (readTombstones().containsKey(sessionId)) return
             val normalised = LinkedHashMap<String, ChatMessage>()
             for (message in messages) {
@@ -1404,10 +1420,40 @@ class SessionStore(private val dir: File) {
 
     // ----------------------------------------------------------------- IO
 
+    /**
+     * A row whose id is blank or over [MAX_ID_CHARS] is rejected by
+     * [sessionFromMap] on the next read, which makes the WHOLE index
+     * strict-corrupt and bricks every chat. Refuse it at write time
+     * instead of persisting a store that can never be read back.
+     */
+    private fun requireValidSessionId(sessionId: String) {
+        require(sessionId.isNotBlank() && sessionId.length <= MAX_ID_CHARS) {
+            "sessionId must be 1..$MAX_ID_CHARS chars"
+        }
+    }
+
     private fun upsertLocked(session: Session) {
+        requireValidSessionId(session.id)
+        // Persist exactly what sessionFromMap reads back, so the
+        // in-memory row and the stored row never diverge (an
+        // over-cap title/preview silently truncated on next launch,
+        // a future stamp clamped only after a restart).
+        val now = System.currentTimeMillis()
+        val normalised = session.copy(
+            title = session.title.take(MAX_TITLE_CHARS),
+            createdAtMs = session.createdAtMs.coerceIn(0L, now),
+            updatedAtMs = session.updatedAtMs.coerceIn(0L, now),
+            messageCount = session.messageCount
+                .coerceIn(0, MAX_MESSAGES_PER_CHAT),
+            projectId = session.projectId?.take(500),
+            previewUrl = session.previewUrl?.take(2_000),
+            lastMessagePreview = session.lastMessagePreview
+                .take(MAX_PREVIEW_CHARS),
+        )
         val sessions = readIndex().toMutableList()
-        val index = sessions.indexOfFirst { it.id == session.id }
-        if (index >= 0) sessions[index] = session else sessions.add(0, session)
+        val index = sessions.indexOfFirst { it.id == normalised.id }
+        if (index >= 0) sessions[index] = normalised
+        else sessions.add(0, normalised)
         writeIndex(sessions)
     }
 
@@ -1558,11 +1604,21 @@ class SessionStore(private val dir: File) {
                 }
             }
         } ?: return emptyList()
-        return root.mapNotNull { item ->
+        val parsed = root.mapNotNull { item ->
             val map = item as? Map<*, *> ?: return@mapNotNull null
             @Suppress("UNCHECKED_CAST")
             messageFromMap(map as Map<String, Any?>, sessionId)
         }
+        // Duplicate ids (torn/merged file): keep the last copy at
+        // its last position, like replaceMessages — duplicates
+        // double-render, break the row count, and append's
+        // replace-in-place would clone one copy over both slots.
+        val byId = LinkedHashMap<String, ChatMessage>()
+        for (message in parsed) {
+            byId.remove(message.id)
+            byId[message.id] = message
+        }
+        return byId.values.toList()
     }
 
     private fun writeMessages(sessionId: String, messages: List<ChatMessage>) {
@@ -1594,9 +1650,20 @@ class SessionStore(private val dir: File) {
         }
 
     private fun recordTombstoneLocked(sessionId: String, deletedAtMs: Long): Long {
-        val stamp = if (deletedAtMs > 0L) deletedAtMs else System.currentTimeMillis()
+        // Clamp future stamps to now: a far-future tombstone can
+        // never be pruned and out-stamps every legitimate revive
+        // (cloud stamps are already clamped by ChatSync; this is
+        // the belt for direct callers / a skewed local clock).
+        val stamp = if (deletedAtMs > 0L) {
+            minOf(deletedAtMs, System.currentTimeMillis())
+        } else {
+            System.currentTimeMillis()
+        }
         val tombstones = readTombstones().toMutableMap()
-        val kept = maxOf(tombstones[sessionId] ?: 0L, stamp)
+        val kept = minOf(
+            maxOf(tombstones[sessionId] ?: 0L, stamp),
+            System.currentTimeMillis(),
+        )
         if (tombstones[sessionId] != kept) {
             tombstones[sessionId] = kept
             writeJsonAtomic(tombstoneFile, tombstones)

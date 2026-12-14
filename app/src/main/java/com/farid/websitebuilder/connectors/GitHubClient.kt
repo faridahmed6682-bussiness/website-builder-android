@@ -234,7 +234,10 @@ class GitHubClient(
                     "GitHub user response missing a valid login",
                 ),
             id = json.long("id") ?: 0L,
-            name = json.str("name"),
+            // Display name is server text: one-line/redact it like
+            // every other echoed field, never raw newlines/tokens.
+            name = json.str("name")?.let { oneLineGitHubText(it, 100) }
+                ?.takeIf { it.isNotBlank() },
             avatarUrl = safeGitHubUrl(json.str("avatar_url")),
             htmlUrl = safeGitHubUrl(json.str("html_url")),
             oauthScopes = parseOAuthScopesHeader(
@@ -258,11 +261,25 @@ class GitHubClient(
         val repos = arr.mapNotNull { item ->
             val repo = item.asObjectOrNull() ?: return@mapNotNull null
             val fullName = repo.str("full_name") ?: return@mapNotNull null
+            // full_name must really be owner/name with both halves
+            // valid; a malformed echo must not become a repo whose
+            // owner/name later address a different path.
+            val ownerPart = fullName.substringBefore('/', "")
+            val namePart = fullName.substringAfter('/', "")
+            if (!isValidGitHubLogin(ownerPart) ||
+                !REPO.matches(namePart) || '/' in namePart
+            ) {
+                return@mapNotNull null
+            }
             GitHubRepo(
                 fullName = fullName,
-                owner = repo.obj("owner")?.str("login") ?: fullName.substringBefore('/'),
-                name = repo.str("name") ?: fullName.substringAfter('/'),
-                private = repo.bool("private") ?: false,
+                owner = repo.obj("owner")?.str("login")
+                    ?.takeIf { isValidGitHubLogin(it) } ?: ownerPart,
+                name = repo.str("name")?.takeIf { REPO.matches(it) }
+                    ?: namePart,
+                // Never guess "public": a missing private flag
+                // drops the repo instead of mislabelling it.
+                private = repo.bool("private") ?: return@mapNotNull null,
                 // Pass-4 L2: never guess "main" — a wrong default
                 // defeats the default-branch fence. No field, no repo.
                 defaultBranch = repo.str("default_branch")
@@ -290,8 +307,17 @@ class GitHubClient(
     suspend fun branchSha(owner: String, repo: String, branch: String): String? {
         requireValidGitRefName(branch)
         return try {
-            request("GET", "${repoPath(owner, repo)}/git/ref/heads/${branch.urlPath()}")
-                .asObject().obj("object")?.str("sha")
+            val sha = request(
+                "GET",
+                "${repoPath(owner, repo)}/git/ref/heads/${branch.urlPath()}",
+            ).asObject().obj("object")?.str("sha")
+            // A present-but-malformed sha is a broken response, not
+            // "branch does not exist" (which would invite creating
+            // over / pushing onto an unchecked ref).
+            if (sha != null && !SHA.matches(sha)) {
+                throw GitHubException(0, "GitHub branch response had a malformed sha")
+            }
+            sha
         } catch (e: GitHubException) {
             if (e.statusCode == 404) null else throw e
         }
@@ -567,8 +593,12 @@ class GitHubClient(
                 "draft" to true,
             ),
         ).asObject()
+        val number = json.long("number")?.toInt()
+        if (number == null || number <= 0) {
+            throw GitHubException(0, "Unexpected GitHub pull request response")
+        }
         return GitHubPullRequest(
-            number = (json.long("number") ?: 0L).toInt(),
+            number = number,
             title = json.str("title") ?: title,
             htmlUrl = safeGitHubUrl(json.str("html_url")),
             draft = json.bool("draft") ?: true,
@@ -722,12 +752,34 @@ internal data class GitHubHttpResult(
 ) {
     /** True when the Link header advertises a next page (M6). */
     val hasNextPage: Boolean
-        get() = headers["link"]?.contains("rel=\"next\"") == true
+        get() = headers["link"]?.let { link ->
+            // Parse link-values, not a substring: a URL merely
+            // containing rel="next" in its query is not a next page.
+            Regex("""<[^>]*>\s*;\s*rel=["]next["]""").containsMatchIn(link)
+        } == true
 }
 
 private val GITHUB_JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 private const val MAX_GITHUB_RESPONSE_BYTES = 4 * 1024 * 1024
 private const val MAX_RATE_LIMIT_WAIT_SEC = 20L
+
+/**
+ * `Retry-After` as seconds: delta-seconds OR an HTTP-date
+ * (RFC 9110 allows both; GitHub/CDN edges send the date form on
+ * some 403/429s, and ignoring it lost the backoff entirely).
+ * Null when absent/unparseable; past dates clamp to 0. Pure.
+ */
+internal fun parseRetryAfterSec(header: String?, nowMs: Long): Long? {
+    val value = header?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    value.toLongOrNull()?.let { return it.coerceAtLeast(0L) }
+    val instant = runCatching {
+        java.time.ZonedDateTime.parse(
+            value,
+            java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME,
+        ).toInstant().toEpochMilli()
+    }.getOrNull() ?: return null
+    return ((instant - nowMs) / 1_000L).coerceAtLeast(0L)
+}
 
 /**
  * The one GitHub API transport shared by [GitHubClient] and [GitHubWork]
@@ -754,8 +806,10 @@ internal suspend fun gitHubApiRequest(
             val waitSec = e.retryAfterSec ?: e.rateLimitResetEpochSec?.let {
                 it - System.currentTimeMillis() / 1_000L
             }
+            // A reset instant already in the past means "retry
+            // now", not "never retry": clamp instead of refusing.
             if (method != "GET" || !e.isRateLimited || attempt >= 2 ||
-                waitSec == null || waitSec !in 0..MAX_RATE_LIMIT_WAIT_SEC
+                waitSec == null || waitSec > MAX_RATE_LIMIT_WAIT_SEC
             ) {
                 throw e
             }
@@ -812,7 +866,10 @@ private suspend fun gitHubApiRequestOnce(
                 .associate { name -> name.lowercase() to (response.header(name) ?: "") }
             if (!response.isSuccessful) {
                 val detail = gitHubErrorDetail(text)
-                val retryAfter = response.header("Retry-After")?.toLongOrNull()
+                val retryAfter = parseRetryAfterSec(
+                    response.header("Retry-After"),
+                    System.currentTimeMillis(),
+                )
                     ?: if (
                         (response.code == 403 || response.code == 429) &&
                         detail?.contains(
@@ -1095,7 +1152,17 @@ internal object MiniJson {
                             else -> throw IllegalArgumentException("Bad JSON escape: \\$esc")
                         }
                     }
-                    else -> sb.append(c)
+                    else -> {
+                        // Raw control characters are invalid JSON;
+                        // accepting them let a malformed body parse
+                        // into strings no other parser would produce.
+                        if (c < ' ') {
+                            throw IllegalArgumentException(
+                                "Control character in JSON string",
+                            )
+                        }
+                        sb.append(c)
+                    }
                 }
             }
             throw IllegalArgumentException("Unterminated JSON string")
@@ -1104,10 +1171,45 @@ internal object MiniJson {
         private fun parseNumber(): Number {
             val start = pos
             if (!atEnd() && text[pos] == '-') pos++
-            while (!atEnd() && (text[pos].isDigit() || text[pos] in ".eE+-")) pos++
+            // Strict JSON number grammar: int part is 0 or
+            // [1-9][0-9]* (no leading zeros, no bare '+'), frac
+            // needs digits after '.', exp needs digits after e/E.
+            // The old scan accepted +1, 01, 1., 1e, --1 shapes that
+            // toDoubleOrNull then blessed as numbers.
+            if (atEnd() || !text[pos].isDigit()) {
+                throw IllegalArgumentException("Invalid JSON number at $start")
+            }
+            if (text[pos] == '0') {
+                pos++
+            } else {
+                while (!atEnd() && text[pos].isDigit()) pos++
+            }
+            var isDouble = false
+            if (!atEnd() && text[pos] == '.') {
+                isDouble = true
+                pos++
+                if (atEnd() || !text[pos].isDigit()) {
+                    throw IllegalArgumentException("Invalid JSON number at $start")
+                }
+                while (!atEnd() && text[pos].isDigit()) pos++
+            }
+            if (!atEnd() && (text[pos] == 'e' || text[pos] == 'E')) {
+                isDouble = true
+                pos++
+                if (!atEnd() && (text[pos] == '+' || text[pos] == '-')) pos++
+                if (atEnd() || !text[pos].isDigit()) {
+                    throw IllegalArgumentException("Invalid JSON number at $start")
+                }
+                while (!atEnd() && text[pos].isDigit()) pos++
+            }
             val raw = text.substring(start, pos)
-            return raw.toLongOrNull() ?: raw.toDoubleOrNull()
-                ?: throw IllegalArgumentException("Invalid JSON number: $raw")
+            return if (isDouble) {
+                raw.toDoubleOrNull()
+                    ?: throw IllegalArgumentException("Invalid JSON number: $raw")
+            } else {
+                raw.toLongOrNull() ?: raw.toDoubleOrNull()
+                    ?: throw IllegalArgumentException("Invalid JSON number: $raw")
+            }
         }
     }
 }

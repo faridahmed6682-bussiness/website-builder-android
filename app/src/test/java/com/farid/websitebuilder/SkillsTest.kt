@@ -245,14 +245,127 @@ class SkillsTest {
                 "good-one\tGood.\talpha, beta phrase\n" +
                 "good-one\tDuplicate.\talpha\n" +
                 "Bad Id\tNope.\talpha\n" +
-                "missing-cols\tOnly two\n" +
-                "blank-desc\t\talpha\n" +
+                "one-col-only\n" +
                 "\n",
         )
         assertEquals(listOf("good-one"), metas.map { it.id })
         assertEquals(
             listOf("alpha", "beta phrase"), metas[0].triggers,
         )
+    }
+
+    @Test
+    fun parseCatalogRecoversDegradedRowsInsteadOfDroppingSkills() {
+        // BOM on the first (core) row, a tab inside a
+        // description, a two-column row and a blank description
+        // must not make skills unloadable.
+        val metas = SkillCatalog.parseCatalog(
+            "\uFEFFfrontend-design\tDesign.\tdesign, landing page\n" +
+                "tabbed\tHas\ta tab inside.\talpha\n" +
+                "two-cols\tOnly a description.\n" +
+                "blank-desc\t\talpha\n",
+        )
+        assertEquals(
+            listOf(
+                "frontend-design", "tabbed", "two-cols",
+                "blank-desc",
+            ),
+            metas.map { it.id },
+        )
+        assertEquals("Has a tab inside.", metas[1].description)
+        assertEquals(listOf("alpha"), metas[1].triggers)
+        assertEquals("Only a description.", metas[2].description)
+        assertTrue(metas[2].triggers.isEmpty())
+        assertEquals("blank desc", metas[3].description)
+    }
+
+    @Test
+    fun resolveIdAcceptsEverySpellingModelsUse() {
+        val metas = SkillCatalog.CORE_IDS.map {
+            SkillMeta(it, "Core.", listOf("x"))
+        } + listOf(
+            SkillMeta("pocock-tdd", "TDD.", listOf("tdd")),
+            SkillMeta("playwright-skill", "PW.", listOf("pw")),
+            SkillMeta("canvas-design", "Canvas.", listOf("canvas")),
+        )
+        for (spelling in listOf(
+            "frontend-design",
+            " Frontend_Design ",
+            "`frontend-design`",
+            "\"frontend-design\"",
+            "frontend design",
+            "skills/frontend-design/SKILL.md",
+            "./skills/frontend-design/",
+            "assets/skills/frontend-design",
+            "frontend-design.md",
+            "frontend-design skill",
+            "skill: frontend-design",
+            "website/frontend-design",
+        )) {
+            assertEquals(
+                spelling,
+                "frontend-design",
+                SkillCatalog.resolveId(spelling, metas),
+            )
+        }
+        // Website namespaced name flattens to the catalog id.
+        assertEquals(
+            "pocock-tdd",
+            SkillCatalog.resolveId("pocock/tdd", metas),
+        )
+        // A real id ending in -skill still resolves exactly,
+        // not to a stripped non-existent id.
+        assertEquals(
+            "playwright-skill",
+            SkillCatalog.resolveId("playwright-skill", metas),
+        )
+        // Ambiguous bare name: no guess, exact candidates named.
+        assertNull(SkillCatalog.resolveId("design", metas))
+        assertEquals(
+            listOf("frontend-design", "canvas-design"),
+            SkillCatalog.ambiguousIds("design", metas),
+        )
+        assertNull(SkillCatalog.resolveId("../catalog", metas))
+        assertNull(SkillCatalog.resolveId("no-such-skill", metas))
+    }
+
+    @Test
+    fun parseAcceptsAuthorDialectFrontmatter() {
+        // BOM + CRLF + trailing-space delimiters + quoted
+        // scalars + flow-style triggers.
+        val quoted = SkillCatalog.parse(
+            "testing",
+            "\uFEFF--- \r\nname: \"testing\"\r\n" +
+                "description: 'Tests things.'\r\n" +
+                "triggers: [alpha, \"beta phrase\"]\r\n" +
+                "--- \r\n\r\n# testing\r\n\r\nBody.\r\n",
+        )
+        assertNotNull(quoted)
+        assertEquals("Tests things.", quoted!!.meta.description)
+        assertEquals(
+            listOf("alpha", "beta phrase"), quoted.meta.triggers,
+        )
+        // Block-style trigger list + folded description.
+        val block = SkillCatalog.parse(
+            "testing",
+            "---\nname: testing\ndescription: >\n" +
+                "  Tests things\n  thoroughly.\n" +
+                "triggers:\n  - alpha\n  - beta phrase\n" +
+                "---\n\nBody.\n",
+        )
+        assertNotNull(block)
+        assertEquals(
+            "Tests things thoroughly.", block!!.meta.description,
+        )
+        assertEquals(
+            listOf("alpha", "beta phrase"), block.meta.triggers,
+        )
+        // Namespaced frontmatter name matches the flattened id.
+        val namespaced = SkillCatalog.parse(
+            "pocock-tdd",
+            skillMd("pocock/tdd"),
+        )
+        assertNotNull(namespaced)
     }
 
     @Test
@@ -546,6 +659,243 @@ class SkillsTest {
         assertEquals(
             setOf("query"),
             ToolDefs.ARG_KEYS[ToolDefs.LIST_SKILLS],
+        )
+    }
+
+    @Test
+    fun storeLoadsCatalogEvenWhenCoreRowsAreShuffledOrMissing() {
+        // Catalog with core rows shuffled and one core row
+        // (security) missing entirely: the old acceptance test
+        // rejected the whole catalog to the 5-skill fallback.
+        val rows = listOf(
+            "pandas", "testing", "frontend-design",
+            "accessibility", "code-review", "react-19",
+        )
+        val catalog = rows.joinToString("\n") {
+            "$it\tDoes $it things.\talpha"
+        }
+        val store = SkillStore { path ->
+            when {
+                path == SkillCatalog.CATALOG_PATH -> catalog
+                else -> {
+                    val id = path.removePrefix("skills/")
+                        .removeSuffix("/SKILL.md")
+                    if (id in SkillCatalog.CORE_IDS + extraIds) {
+                        skillMd(id)
+                    } else {
+                        null
+                    }
+                }
+            }
+        }
+        assertEquals(
+            SkillCatalog.CORE_IDS + listOf("pandas", "react-19"),
+            store.list().map { it.id },
+        )
+        assertTrue(
+            store.readText("pandas").contains("# Skill: pandas"),
+        )
+        assertTrue(
+            store.readText("security")
+                .contains("# Skill: security"),
+        )
+    }
+
+    @Test
+    fun storeRecoversAfterTransientCatalogReadFailure() {
+        var catalogReads = 0
+        val store = SkillStore { path ->
+            when {
+                path == SkillCatalog.CATALOG_PATH -> {
+                    catalogReads++
+                    // First read fails transiently.
+                    if (catalogReads == 1) null else catalogText()
+                }
+                else -> {
+                    val id = path.removePrefix("skills/")
+                        .removeSuffix("/SKILL.md")
+                    if (id in SkillCatalog.CORE_IDS + extraIds) {
+                        skillMd(id)
+                    } else {
+                        null
+                    }
+                }
+            }
+        }
+        // Degraded to core, but not pinned there.
+        assertEquals(
+            SkillCatalog.CORE_IDS,
+            store.list().map { it.id },
+        )
+        assertEquals(
+            SkillCatalog.CORE_IDS + extraIds,
+            store.list().map { it.id },
+        )
+    }
+
+    @Test
+    fun readTextDistinguishesUnloadableAndAmbiguous() {
+        // Catalog lists pandas, but its asset is missing:
+        // "bundled but could not be loaded", not "unknown".
+        val broken = SkillStore { path ->
+            when {
+                path == SkillCatalog.CATALOG_PATH -> catalogText()
+                path == "skills/pandas/SKILL.md" -> null
+                else -> {
+                    val id = path.removePrefix("skills/")
+                        .removeSuffix("/SKILL.md")
+                    if (id in SkillCatalog.CORE_IDS + extraIds) {
+                        skillMd(id)
+                    } else {
+                        null
+                    }
+                }
+            }
+        }
+        try {
+            broken.readText("pandas")
+            fail("unloadable skill must throw")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message!!.contains("could not be loaded"))
+            assertTrue(e.message!!.contains("Do not retry"))
+        }
+        // Ambiguous bare name names the exact candidates.
+        val ambiguous = SkillStore { path ->
+            when (path) {
+                SkillCatalog.CATALOG_PATH ->
+                    SkillCatalog.CORE_IDS.joinToString("\n") {
+                        "$it\tCore.\talpha"
+                    } + "\ncanvas-design\tCanvas.\talpha\n"
+                else -> {
+                    val id = path.removePrefix("skills/")
+                        .removeSuffix("/SKILL.md")
+                    skillMd(id)
+                }
+            }
+        }
+        try {
+            ambiguous.readText("design")
+            fail("ambiguous skill must throw")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message!!.contains("ambiguous"))
+            assertTrue(e.message!!.contains("frontend-design"))
+            assertTrue(e.message!!.contains("canvas-design"))
+        }
+    }
+
+    @Test
+    fun skillToolsAcceptAliasArgumentSpellings() {
+        val store = store()
+        val bySkill = SkillTools.execute(
+            store, ToolDefs.READ_SKILL,
+            Json.parse("""{"skill":"testing"}""").asObject()!!,
+        )
+        assertTrue(bySkill.contains("# Skill: testing"))
+        val byPath = SkillTools.execute(
+            store, ToolDefs.READ_SKILL,
+            Json.parse(
+                """{"path":"skills/testing/SKILL.md"}""",
+            ).asObject()!!,
+        )
+        assertTrue(byPath.contains("# Skill: testing"))
+        val byArray = SkillTools.execute(
+            store, ToolDefs.READ_SKILL,
+            Json.parse("""{"name":["testing"]}""").asObject()!!,
+        )
+        assertTrue(byArray.contains("# Skill: testing"))
+        val searched = SkillTools.execute(
+            store, ToolDefs.LIST_SKILLS,
+            Json.parse("""{"q":"pandas"}""").asObject()!!,
+        )
+        assertTrue(searched.contains("- pandas:"))
+    }
+
+    @Test
+    fun triggerMatchHandlesSeparatorAndCaseVariants() {
+        val variantMetas = listOf(
+            SkillMeta(
+                "frontend-design", "UI.",
+                listOf("front-end", "landing-page"),
+            ),
+            SkillMeta(
+                "pipeline", "CI.",
+                listOf("ci/cd", "Don't Break"),
+            ),
+        )
+        // Hyphenated trigger, spaced prompt (and a newline
+        // inside the phrase).
+        assertEquals(
+            "frontend-design",
+            SkillTriggers.match(
+                "build the front\nend please", variantMetas,
+            ).first().id,
+        )
+        assertEquals(
+            "frontend-design",
+            SkillTriggers.match(
+                "a landing page please", variantMetas,
+            ).first().id,
+        )
+        // Slash trigger, spaced prompt; curly apostrophe and
+        // mixed-case trigger.
+        assertEquals(
+            "pipeline",
+            SkillTriggers.match(
+                "set up ci cd", variantMetas,
+            ).first().id,
+        )
+        assertEquals(
+            "pipeline",
+            SkillTriggers.match(
+                "don\u2019t break it", variantMetas,
+            ).first().id,
+        )
+    }
+
+    @Test
+    fun searchRanksExactIdFirst() {
+        val metas = listOf(
+            SkillMeta("pocock-code-review", "Review.", listOf("x")),
+            SkillMeta("code-review", "Review.", listOf("x")),
+        )
+        assertEquals(
+            "code-review",
+            SkillCatalog.search(metas, "code-review", 25)
+                .first().id,
+        )
+        assertEquals(
+            "pocock-code-review",
+            SkillCatalog.search(metas, "pocock/code-review", 25)
+                .first().id,
+        )
+    }
+
+    @Test
+    fun frontendGateAcceptsAliasSpellingsAndTools() {
+        for (spelling in listOf(
+            "skills/frontend-design/SKILL.md",
+            "frontend-design skill",
+            "`frontend-design`",
+        )) {
+            val gate = FrontendDesignGate()
+            gate.markSkillRead(spelling)
+            assertTrue(spelling, gate.isSatisfied)
+        }
+        val gate = FrontendDesignGate()
+        // Site-alias write tools must not bypass the gate.
+        assertNotNull(
+            gate.checkWrite(
+                "multi_replace_file_content", "src/App.tsx",
+            ),
+        )
+        assertNotNull(gate.checkWrite("move", "src/App.tsx"))
+        assertNotNull(
+            gate.checkWrite(ToolDefs.WRITE_FILE, "page.mdx"),
+        )
+        assertTrue(
+            FrontendDesignGate.isFrontendPath(
+                "src/widgets/Card.cts",
+            ),
         )
     }
 

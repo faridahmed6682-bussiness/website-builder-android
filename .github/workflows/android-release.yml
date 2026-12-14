@@ -163,6 +163,10 @@ jobs:
           elif [ -z "${GOOGLE_OAUTH_CLIENT_ID:-}" ]; then
             echo "::warning title=Google OAuth::vars.GOOGLE_OAUTH_CLIENT_ID is empty; the APK builds with a placeholder redirect scheme, so Google connector sign-in cannot return to the app in this build. Set the repo variable (Settings -> Secrets and variables -> Actions -> Variables) to fix."
           fi
+      - name: Failure summary (config job)
+        if: failure()
+        run: |
+          { echo "## ❌ FAILED: job config (see step above for the failing step)"; echo ""; echo "Commit: $GITHUB_SHA · Run: $GITHUB_RUN_NUMBER"; } >> "$GITHUB_STEP_SUMMARY"
 
 
   # Test job (M2/M3): unit tests execute repo/dependency code, so
@@ -219,11 +223,11 @@ jobs:
               echo "## ❌ FAILED: job test (${VARIANT}) — step Unit tests (${VARIANT} variant), exit $code"
               echo ""
               echo "### Exact error lines (file:line)"
-              echo '```'
+              echo '````'
               grep -E '^e: |^w: .*error|error:|AAPT|attribute|not found' /tmp/gradle-test.log | head -80 || true
-              echo '```'
+              echo '````'
               echo "### Failing tests"
-              echo '```'
+              echo '````'
               grep -E ' > .* FAILED$' /tmp/gradle-test.log | head -40 || true
               python3 - "$VARIANT" <<'PY'
           import glob, sys, xml.etree.ElementTree as ET
@@ -242,11 +246,11 @@ jobs:
                           for line in text[:6]:
                               print(f"    {line.strip()}")
           PY
-              echo '```'
+              echo '````'
               echo "### Gradle failure tail"
-              echo '```'
+              echo '````'
               grep -A 12 'What went wrong' /tmp/gradle-test.log | head -30 || true
-              echo '```'
+              echo '````'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
           exit $code
@@ -262,6 +266,21 @@ jobs:
             app/build/test-results/test${{ matrix.variant }}UnitTest/*.xml
           if-no-files-found: ignore
           retention-days: 3
+      - name: Failure summary (test job)
+        if: failure()
+        run: |
+          {
+            echo "## ❌ FAILED: job test (see step above for the failing step)"
+            echo ""
+            echo "Commit: $GITHUB_SHA · Run: $GITHUB_RUN_NUMBER"
+            if [ -f /tmp/gradle-test.log ]; then
+              echo ""
+              echo "### Key lines from /tmp/gradle-test.log"
+              echo '````'
+              grep -E '^e: |error:|FAILED|What went wrong' /tmp/gradle-test.log | head -60 || true
+              echo '````'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # Lint job (M3): lintRelease (FGS-type / exported / permission
   # checks unit tests cannot see) in parallel with tests, on its
@@ -308,7 +327,7 @@ jobs:
           if [ "$code" -ne 0 ]; then
             echo "::warning title=Lint::lintRelease reported problems (exit $code). Non-blocking for now; see the lint-report artifact. FLIP CONDITION (tracked here): after the first green main run whose lintRelease exits 0, or once every finding is triaged/fixed, remove continue-on-error from this step so lint blocks publish; do not leave it non-blocking past that point."
             grep -E 'Error:|Warning:' /tmp/gradle-lint.log | head -40 | while IFS= read -r line; do echo "::warning::$(esc "$line")"; done
-            { echo "## Lint (non-blocking)"; echo "lintRelease exit $code; report in lint-report artifact. Flip condition: first green main run with lintRelease exit 0 (or all findings triaged) -> remove continue-on-error from the lint step."; echo ""; echo "### Exact lint error lines"; echo '```'; grep -E 'Error:|Warning:' /tmp/gradle-lint.log | head -60 || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            { echo "## Lint (non-blocking)"; echo "lintRelease exit $code; report in lint-report artifact. Flip condition: first green main run with lintRelease exit 0 (or all findings triaged) -> remove continue-on-error from the lint step."; echo ""; echo "### Exact lint error lines"; echo '````'; grep -E 'Error:|Warning:' /tmp/gradle-lint.log | head -60 || true; echo '````'; } >> "$GITHUB_STEP_SUMMARY"
           else
             echo "::notice title=Lint::lintRelease clean. Flip condition candidate met: if this is a green main run, remove continue-on-error from the lint step in the next change so lint blocks publish."
             { echo "## Lint (non-blocking, clean)"; echo "lintRelease exit 0. Flip condition candidate met on a green main run: remove continue-on-error from the lint step so lint blocks publish."; } >> "$GITHUB_STEP_SUMMARY"
@@ -327,6 +346,23 @@ jobs:
             app/build/reports/lint-results-release.*
           if-no-files-found: ignore
           retention-days: 3
+      # Lint findings are continue-on-error above, so this fires only
+      # for checkout/setup failures, which otherwise left no summary.
+      - name: Failure summary (lint job)
+        if: failure()
+        run: |
+          {
+            echo "## ❌ FAILED: job lint (see step above for the failing step)"
+            echo ""
+            echo "Commit: $GITHUB_SHA · Run: $GITHUB_RUN_NUMBER"
+            if [ -f /tmp/gradle-lint.log ]; then
+              echo ""
+              echo "### Key lines from /tmp/gradle-lint.log"
+              echo '````'
+              grep -E 'Error:|Warning:|FAILED|What went wrong' /tmp/gradle-lint.log | head -60 || true
+              echo '````'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # Build job: assemble + verify + bundle ONLY, on a fresh runner
   # where no test/lint code has executed (M2). Residual, accepted
@@ -407,14 +443,25 @@ jobs:
           fi
           umask 077
           mkdir -p "$RUNNER_TEMP/signing"
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/signing/pinned.keystore"
+          ANDROID_KEY_ALIAS=$(printf '%s' "$ANDROID_KEY_ALIAS" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+          if ! printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/signing/pinned.keystore" 2>/tmp/keystore-decode.err; then
+            cat /tmp/keystore-decode.err
+            echo "::error title=Pinned signing::ANDROID_KEYSTORE_BASE64 is not valid base64; re-create the secret from the keystore file (base64 -w0) and re-run."
+            { echo "## ❌ FAILED: job build — step Decode pinned signing keystore"; echo '````'; echo "ANDROID_KEYSTORE_BASE64 is not valid base64."; cat /tmp/keystore-decode.err; echo '````'; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
           chmod 600 "$RUNNER_TEMP/signing/pinned.keystore"
           [ -s "$RUNNER_TEMP/signing/pinned.keystore" ] || { echo "::error title=Pinned signing::Decoded keystore is empty; check ANDROID_KEYSTORE_BASE64."; exit 1; }
           # JKS magic is FE ED FE ED; everything else is treated as PKCS12
           # (keytool default since JDK 9). Gradle reads ANDROID_KEYSTORE_TYPE.
           magic=$(head -c 4 "$RUNNER_TEMP/signing/pinned.keystore" | od -An -tx1 | tr -d ' \n')
           if [ "$magic" = "feedfeed" ]; then store_type=JKS; else store_type=PKCS12; fi
-          keytool -list -v -storetype "$store_type" -keystore "$RUNNER_TEMP/signing/pinned.keystore" -alias "$ANDROID_KEY_ALIAS" -storepass:env ANDROID_KEYSTORE_PASSWORD > "$RUNNER_TEMP/signing/cert.txt"
+          if ! keytool -list -v -storetype "$store_type" -keystore "$RUNNER_TEMP/signing/pinned.keystore" -alias "$ANDROID_KEY_ALIAS" -storepass:env ANDROID_KEYSTORE_PASSWORD > "$RUNNER_TEMP/signing/cert.txt" 2>/tmp/keytool.err; then
+            cat /tmp/keytool.err
+            echo "::error title=Pinned signing::keytool could not open the pinned keystore (wrong ANDROID_KEYSTORE_PASSWORD, unknown ANDROID_KEY_ALIAS, or corrupt ANDROID_KEYSTORE_BASE64). Fix the signing secrets and re-run."
+            { echo "## ❌ FAILED: job build — step Decode pinned signing keystore"; echo '````'; echo "keytool could not open the pinned keystore (wrong password, unknown alias, or corrupt keystore)."; cat /tmp/keytool.err; echo '````'; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
           sha1=$(sed -n 's/.*SHA1:[[:space:]]*//p' "$RUNNER_TEMP/signing/cert.txt" | head -n1 | tr -d '[:space:]' | tr 'a-f' 'A-F')
           sha256=$(sed -n 's/.*SHA256:[[:space:]]*//p' "$RUNNER_TEMP/signing/cert.txt" | head -n1 | tr -d '[:space:]' | tr 'a-f' 'A-F')
           # Fingerprints are what the owner copies into Firebase and
@@ -464,14 +511,14 @@ jobs:
               echo "## ❌ FAILED: job build — step Build release APK, exit $code"
               echo ""
               echo "### Exact error lines (file:line)"
-              echo '```'
+              echo '````'
               grep -E '^e: |error:|AAPT|attribute|not found' /tmp/gradle-build.log | head -80 || true
-              echo '```'
+              echo '````'
               echo "### Gradle failure tail"
-              echo '```'
+              echo '````'
               grep -A 12 'What went wrong' /tmp/gradle-build.log | head -30 || true
               tail -30 /tmp/gradle-build.log || true
-              echo '```'
+              echo '````'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
           exit $code
@@ -502,6 +549,9 @@ jobs:
         env:
           EXPECTED_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
         run: |
+          # pipefail is load-bearing: the manifest python below is
+          # tee'd to a log for the failure summary; without it a
+          # verifier failure would be masked by tee's exit 0.
           set -euo pipefail
           sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           if [ -z "$sdk" ] || [ ! -d "$sdk" ]; then
@@ -620,7 +670,7 @@ jobs:
             echo "::error title=Manifest::aapt2 dump permissions failed. Refusing to publish."
             exit 1
           fi
-          python3 - <<'PY'
+          python3 - <<'PY' 2>&1 | tee /tmp/manifest-verify.log
           import re, sys
           stack, components, permissions = [], [], set()
           for raw in open("app/build/packaged-manifest.txt", encoding="utf-8", errors="replace"):
@@ -681,6 +731,7 @@ jobs:
               "com.farid.websitebuilder.bg.BootReceiver": ("false", 0),
               "com.farid.websitebuilder.bg.AgentWorkService": ("false", 1 | 2048 | (1 << 30)),
               "com.farid.websitebuilder.bg.CheckpointDismissReceiver": ("false", 0),
+              "com.farid.websitebuilder.bg.ToolConfirmationReceiver": ("false", 0),
               "com.farid.websitebuilder.bg.PushService": ("false", 0),
               "com.farid.websitebuilder.bg.LiveCallService": ("false", 128 | 1 | 2048),
               "androidx.work.impl.foreground.SystemForegroundService": ("false", 1),
@@ -695,6 +746,10 @@ jobs:
               if fgs_bits(el) != exp_bits:
                   errors.append(f"{comp} foregroundServiceType bits {fgs_bits(el):#x}, expected exactly {exp_bits:#x}")
           required_perms = {
+              "android.permission.INTERNET",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.MODIFY_AUDIO_SETTINGS",
+              "android.permission.WAKE_LOCK",
               "android.permission.FOREGROUND_SERVICE",
               "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
               "android.permission.FOREGROUND_SERVICE_MICROPHONE",
@@ -807,13 +862,13 @@ jobs:
             echo "## ❌ FAILED: job build (see step above for the failing step)"
             echo ""
             echo "Commit: $GITHUB_SHA · Run: $GITHUB_RUN_NUMBER"
-            for log in /tmp/gradle-build.log /tmp/apksigner.txt /tmp/badging.txt app/build/packaged-manifest.txt; do
+            for log in /tmp/keystore-decode.err /tmp/keytool.err /tmp/gradle-build.log /tmp/apksigner.txt /tmp/badging.txt /tmp/manifest-verify.log app/build/packaged-manifest.txt; do
               if [ -f "$log" ]; then
                 echo ""
                 echo "### Key lines from $log"
-                echo '```'
+                echo '````'
                 grep -E '^e: |error:|FAILED|What went wrong|aapt2|apksigner|Refusing|missing|Unexpected|does not match|not found|failed' "$log" | head -60 || true
-                echo '```'
+                echo '````'
               fi
             done
           } >> "$GITHUB_STEP_SUMMARY"
@@ -1122,9 +1177,9 @@ jobs:
               if [ -f "$log" ]; then
                 echo ""
                 echo "### $log"
-                echo '```'
+                echo '````'
                 head -60 "$log" || true
-                echo '```'
+                echo '````'
               fi
             done
           } >> "$GITHUB_STEP_SUMMARY"

@@ -28,6 +28,8 @@ import com.farid.websitebuilder.keys.KeyProvider
 import com.farid.websitebuilder.keys.MaskedKey
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -70,10 +72,10 @@ class AgentsHealthPass3Test {
 
     @Test
     fun sliceThatCannotReserveInputPlusOutputDoesNotRun() = runBlocking {
-        var ran = 0
+        val ran = AtomicInteger(0)
         val engine = SubagentEngine(
             runner = SliceRunner {
-                ran++
+                ran.incrementAndGet()
                 SliceOutcome("done", filesWritten = listOf("a.kt"), tokensIn = 1, tokensOut = 1)
             },
             // Above the old output-only reservation (64k), below the
@@ -82,14 +84,14 @@ class AgentsHealthPass3Test {
             retryBackoffMs = 0L,
         )
         val result = engine.delegate(request(coder("a", "a.kt"), coder("b", "b.kt")))
-        assertEquals(0, ran)
+        assertEquals(0, ran.get())
         assertTrue(result.slices.all { it.stopReason == StopReason.BUDGET_EXCEEDED })
         assertFalse(result.allDone)
     }
 
     @Test
     fun unknownUsageIsFlooredNotReleasedAsZero() = runBlocking {
-        val ran = mutableListOf<String>()
+        val ran = CopyOnWriteArrayList<String>()
         val engine = SubagentEngine(
             runner = SliceRunner { context ->
                 ran += context.slice.id
@@ -149,10 +151,10 @@ class AgentsHealthPass3Test {
 
     @Test
     fun transientRetryCarriesTokensAndTrainsLabel() = runBlocking {
-        var attempts = 0
+        val attempts = AtomicInteger(0)
         val engine = SubagentEngine(
             runner = SliceRunner { context ->
-                if (context.slice.id == "a" && ++attempts == 1) {
+                if (context.slice.id == "a" && attempts.incrementAndGet() == 1) {
                     throw TransientSliceException(
                         "429", tokensIn = 10, tokensOut = 5,
                         trainsOnPrompts = true,
@@ -182,7 +184,7 @@ class AgentsHealthPass3Test {
 
     @Test
     fun coderThatWritesNothingFailsAndBlocksDependents() = runBlocking {
-        val ran = mutableListOf<String>()
+        val ran = CopyOnWriteArrayList<String>()
         val engine = SubagentEngine(
             runner = SliceRunner { context ->
                 ran += context.slice.id
@@ -213,7 +215,7 @@ class AgentsHealthPass3Test {
 
     @Test
     fun heldBackMergeIsNotAllDoneAndBlocksDependents() = runBlocking {
-        val ran = mutableListOf<String>()
+        val ran = CopyOnWriteArrayList<String>()
         val engine = SubagentEngine(
             runner = SliceRunner { context ->
                 ran += context.slice.id
@@ -248,7 +250,7 @@ class AgentsHealthPass3Test {
 
     @Test
     fun roundCapOutcomeIsFailedAndNeverMerged() = runBlocking {
-        var merges = 0
+        val merges = AtomicInteger(0)
         val engine = SubagentEngine(
             runner = SliceRunner { context ->
                 SliceOutcome(
@@ -260,13 +262,13 @@ class AgentsHealthPass3Test {
                 )
             },
             merger = SliceMerger { slice, _ ->
-                merges++
+                merges.incrementAndGet()
                 MergeOutcome(applied = slice.files)
             },
             retryBackoffMs = 0L,
         )
         val result = engine.delegate(request(coder("a", "a.kt"), coder("b", "b.kt")))
-        assertEquals(0, merges)
+        assertEquals(0, merges.get())
         assertTrue(result.slices.all { it.status == SliceStatus.FAILED })
         assertFalse(result.allDone)
     }

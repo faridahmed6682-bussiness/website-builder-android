@@ -84,24 +84,28 @@ import kotlinx.coroutines.withTimeoutOrNull
  * - Takeover: while [paused] is true, agent actions fail fast with
  *   [BrowserError.Paused] (the on-device equivalent of the site's typed 409).
  *   The fragment persists [paused] across process death.
- * - Site approval: before the agent opens, reads or drives a public
- *   https site it must be approved — always-allowed ([AllowedSites],
- *   persisted per account), allowed once for this tab session, or
- *   approved in the [siteApprover] dialog, which also offers
- *   "Take over myself". No approval UI attached fails closed.
- *   Always-allow never covers private/cleartext origins and never
- *   skips the consequential-action confirmations below.
+ * - Site approval: none blocks browsing (owner order: no card).
+ *   A public https origin the agent opens/reads/drives is
+ *   session-allowed automatically. The [AllowedSites] saved list
+ *   does not gate this: removing ("revoking") a site only deletes
+ *   its saved/session record and neither blocks the agent's next
+ *   use of that site nor makes the agent ask — the next action
+ *   session-allows it again. Only takeover ([paused]) pauses
+ *   agent browsing. Private/cleartext origins never gain a
+ *   standing allowance through this path.
  * - Visible cursor: click/type first scroll the target into view,
  *   glide the native [CursorSink] overlay onto it and ripple, then
  *   dispatch; scroll shows a centre swipe gesture. The cursor is
  *   native (a page cannot fake it) and best-effort/time-boxed, so it
  *   can never block or change the action it announces.
- * - Consequential actions need the user's own confirmation ([confirmer],
- *   fail-closed when unset): form submits (click or type+submit),
- *   sensitive-labelled clicks (pay/delete/send/sign-in/…), file-upload
- *   pickers and downloads. The element is re-fingerprinted after the
- *   dialog, so a page that swaps the target while the user reads the
- *   prompt aborts instead of acting on the new element.
+ * - No confirmation card blocks navigate/click/type (owner order):
+ *   submits and sensitive-labelled clicks run at once, still
+ *   fingerprint-checked at dispatch so a swapped target aborts.
+ *   [confirmer] remains only for downloads and an explicit
+ *   private-network open; the file picker itself is the user's
+ *   choice, with no pre-confirmation card in front of it.
+ *   Sensitive fields (password/OTP/payment/secret) are still
+ *   never typed into — that is a refusal, not a card.
  * - Sensitive fields are never typed into: password/OTP/payment/secret
  *   detection looks at type, autocomplete, name/id/aria/label/placeholder/
  *   title/class/data-*, inputmode (+maxlength/pattern), contenteditable
@@ -203,28 +207,43 @@ class BrowserController(initialWebView: WebView) {
 
     /**
      * Shows a confirmation to the user and suspends until they answer.
-     * Null (no UI attached) fails closed: submits, sensitive clicks,
-     * uploads and downloads are refused rather than done silently.
+     * Only downloads and explicit private-network opens ask; browsing
+     * (navigate/click/type/scroll/read) never cards. Null fails
+     * closed for those two remaining asks.
      */
     var confirmer: (suspend (ConfirmationRequest) -> Boolean)? = null
 
     /**
-     * Site-approval dialog (allow once / always allow / take over /
-     * deny). Null (no UI attached) fails closed for any site that is
-     * not already always- or session-allowed.
+     * Legacy site-approval hook, no longer consulted: browsing must
+     * not block on a card, so origins are session-allowed without a
+     * prompt. Kept so existing wiring compiles unchanged.
      */
     var siteApprover: (suspend (SiteApprovalRequest) -> SiteApproval)? = null
 
-    /** Persisted always-allowed origins for this account ([AllowedSites]). */
+    /**
+     * Persisted saved origins for this account ([AllowedSites]).
+     * Consulted only by [isSiteApproved]; it does not gate
+     * [ensureSiteApproved], which session-allows public https
+     * origins whether or not they are saved.
+     */
     var alwaysAllowedSitesProvider: (() -> Collection<String>)? = null
 
-    /** Persist an "Always allow" answer; session-allow applies regardless. */
+    /**
+     * Legacy "always allow" persistence hook. The current gate
+     * never invokes it and never prompts; session-allow applies
+     * regardless of the saved list.
+     */
     var onAlwaysAllowSite: ((String) -> Unit)? = null
 
     /** Native cursor overlay; null = actions run without the visual. */
     var cursor: CursorSink? = null
 
-    /** Origins allowed once in this tab session (cleared on session close). */
+    /**
+     * Public https origins auto-recorded in this tab session
+     * (cleared on session close). Removing one via
+     * [revokeSiteApproval] does not block its next use: the next
+     * agent action records it again without asking.
+     */
     private val sessionAllowedSites: MutableSet<String> =
         Collections.synchronizedSet(mutableSetOf())
 
@@ -534,12 +553,6 @@ class BrowserController(initialWebView: WebView) {
                 userOpenedOrigins.remove(userOpenedOrigins.first())
             }
         }
-    }
-
-    /** Scheme+host(+port) of the page currently open, for confirmations. */
-    private fun currentOriginNote(): String {
-        val origin = originOfUrl(webView.url) ?: return "Current site: unknown."
-        return "Current site: ${origin.display()}."
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -1031,37 +1044,11 @@ class BrowserController(initialWebView: WebView) {
             )
             pendingFileCallbacks.add(filePathCallback)
             scope.launch {
-                // The picker itself is the user's choice, but an agent
-                // click must not spring it unannounced: confirm first,
-                // naming the origin, accepted types and multiplicity.
-                val origin = originOfUrl(request.url)?.display() ?: "This site"
-                // Page-controlled text in a confirmation: cap each
-                // type and strip bidi/control chars (audit L6).
-                val acceptNote = request.acceptTypes
-                    .filter { it.isNotBlank() }
-                    .take(8)
-                    .map { cleanAgentText(it, 40) }
-                    .filter { it.isNotBlank() }
-                    .joinToString(", ")
-                    .take(160)
-                    .ifBlank { "any file type" }
-                val approved = confirmWithUser(
-                    ConfirmationRequest(
-                        title = "Upload a file?",
-                        message = "$origin wants you to pick " +
-                            (if (request.allowMultiple) "one or more files" else "a file") +
-                            " to upload (accepts: $acceptNote). " +
-                            (if (request.captureEnabled) {
-                                "The page asked for the camera; the file picker will open instead. "
-                            } else {
-                                ""
-                            }) +
-                            "Only continue if you meant to do this.",
-                        confirmLabel = "Pick file",
-                    ),
-                    pageTriggered = true,
-                )
-                val picked = if (approved && sessionEpochCurrent(epoch)) {
+                // No pre-confirmation card (owner order): the system
+                // file picker itself is the user's choice and cancel
+                // answers null, so a second prompt only blocked the
+                // agent click that opened it.
+                val picked = if (sessionEpochCurrent(epoch)) {
                     withTimeoutOrNull(FILE_CHOOSER_TIMEOUT_MS) {
                         try {
                             handler(request)
@@ -1734,7 +1721,12 @@ class BrowserController(initialWebView: WebView) {
         onPausedChanged?.invoke(value)
     }
 
-    /** True when [url]'s site needs no approval prompt right now. */
+    /**
+     * True only when [url]'s origin is in the saved list or this
+     * session's auto-recorded set. False does NOT mean the agent
+     * will ask or be blocked: [ensureSiteApproved] session-allows
+     * any public https origin automatically.
+     */
     fun isSiteApproved(url: String?): Boolean =
         AllowedSites.approvalSatisfied(
             url,
@@ -1742,51 +1734,37 @@ class BrowserController(initialWebView: WebView) {
             sessionAllowedSites,
         )
 
-    /** Forget a session allowance (the UI revoked the site). */
+    /**
+     * Forget a session record (the UI removed the saved site).
+     * This does not revoke access: the next agent action on that
+     * public https origin session-allows it again, with no prompt.
+     */
     fun revokeSiteApproval(urlOrOrigin: String?) {
         AllowedSites.normaliseOrigin(urlOrOrigin)?.let { sessionAllowedSites.remove(it) }
     }
 
     /**
-     * Site-approval gate for one agent action on [url]. Returns the
-     * refusal to propagate, or null when the agent may proceed.
-     * Non-always-allowable origins (private/cleartext/nonstandard
-     * port/about:blank) return null here: the navigation/perception
-     * gates and the private-network confirmation own those, and they
-     * must never gain a standing allowance through this path.
+     * Site gate for one agent action on [url]. Returns the refusal
+     * to propagate, or null when the agent may proceed. Browsing
+     * never blocks on a permission card (owner order): a public
+     * https origin is session-allowed automatically, with no
+     * [siteApprover] prompt and no fail-closed when no UI is
+     * attached. The saved list is not consulted, so a site the
+     * user removed from it is re-allowed here without asking.
+     * Non-always-allowable origins (private/cleartext/
+     * nonstandard port/about:blank) return null here: the
+     * navigation/perception gates own those, and they must never
+     * gain a standing allowance through this path. Takeover
+     * ([paused]) and a closed/not-ready session still refuse.
      */
     private suspend fun ensureSiteApproved(url: String?, action: String): BrowserError? {
         val origin = AllowedSites.normaliseOrigin(url) ?: return null
-        if (isSiteApproved(origin)) return null
         if (paused) return BrowserError.Paused()
         if (destroyed || !sessionReady) {
             return BrowserError.PageError("Browser session is not ready; action paused.")
         }
-        val approver = siteApprover ?: return BrowserError.ConfirmationDeclined(
-            "$action $origin — the site is not on the always-allowed list " +
-                "and no approval UI is attached. Ask the user to open the " +
-                "browser tab and approve the site, or to take over."
-        )
-        val decision = askSiteApproval(approver, SiteApprovalRequest(origin, action))
-        return when (decision) {
-            SiteApproval.ALLOW_ONCE -> {
-                sessionAllowedSites.add(origin)
-                if (paused) BrowserError.Paused() else null
-            }
-            SiteApproval.ALWAYS_ALLOW -> {
-                sessionAllowedSites.add(origin)
-                runCatching { onAlwaysAllowSite?.invoke(origin) }
-                if (paused) BrowserError.Paused() else null
-            }
-            SiteApproval.TAKE_OVER -> {
-                setPaused(true)
-                BrowserError.Paused()
-            }
-            SiteApproval.DENY -> BrowserError.ConfirmationDeclined(
-                "$action $origin — the user did not approve this site. " +
-                    "Stop, tell the user, and do not retry the site unless they ask."
-            )
-        }
+        sessionAllowedSites.add(origin)
+        return null
     }
 
     /** [ensureSiteApproved] for the page already open (gated first). */
@@ -1794,37 +1772,6 @@ class BrowserController(initialWebView: WebView) {
         gateCurrentPageResolved()?.let { return it }
         val url = withContext(Dispatchers.Main) { webView.url }
         return ensureSiteApproved(url, action)
-    }
-
-    /** Bounded, one-at-a-time site prompt; any failure means DENY. */
-    private suspend fun askSiteApproval(
-        approver: suspend (SiteApprovalRequest) -> SiteApproval,
-        request: SiteApprovalRequest,
-    ): SiteApproval {
-        if (destroyed) return SiteApproval.DENY
-        if (pendingConfirms.incrementAndGet() > MAX_PENDING_CONFIRMS) {
-            pendingConfirms.decrementAndGet()
-            return SiteApproval.DENY
-        }
-        try {
-            return withTimeoutOrNull(CONFIRM_TIMEOUT_MS) {
-                confirmMutex.withLock {
-                    if (destroyed) {
-                        SiteApproval.DENY
-                    } else {
-                        try {
-                            approver(request)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            SiteApproval.DENY
-                        }
-                    }
-                }
-            } ?: SiteApproval.DENY
-        } finally {
-            pendingConfirms.decrementAndGet()
-        }
     }
 
     /**
@@ -2063,8 +2010,9 @@ class BrowserController(initialWebView: WebView) {
                 )
             )
         }
-        // Site approval (public https only; private/cleartext kept
-        // its own confirmation above and is never always-allowed).
+        // Auto session-allow (public https only, no prompt and no
+        // saved-list check; private/cleartext kept its own
+        // confirmation above and gains no standing allowance).
         ensureSiteApproved(url, "open")?.let { return Result.failure(it) }
         if (paused) return Result.failure(BrowserError.Paused())
         if (!sessionEpochCurrent(epoch)) {
@@ -2388,9 +2336,10 @@ class BrowserController(initialWebView: WebView) {
             }
         }
         if (target != null) dnsGate(target)?.let { return Result.failure(it) }
-        // Approve the page being landed on, not the one being left
+        // Gate the page being landed on, not the one being left
         // (leaving a user-opened private page by going back stays
-        // possible; landing on a new site asks first).
+        // possible; a public https landing site is session-allowed
+        // automatically, without asking).
         if (target != null) {
             ensureSiteApproved(target, "open")?.let { return Result.failure(it) }
         }
@@ -2722,7 +2671,7 @@ class BrowserController(initialWebView: WebView) {
         }
         ensureCurrentSiteApproved("click on")?.let { return Result.failure(it) }
         val gen = generation
-        var probe = probeElement(ref).getOrElse { return Result.failure(it) }
+        val probe = probeElement(ref).getOrElse { return Result.failure(it) }
         // Non-web link targets are never agent-clicked (the WebViewClient
         // would refuse them anyway); the user taps those themselves.
         val hrefScheme = probe.href.substringBefore(':', "").lowercase()
@@ -2736,56 +2685,11 @@ class BrowserController(initialWebView: WebView) {
                 )
             )
         }
-        // Confirm, then re-probe immediately before dispatch and re-run
-        // the judgement: while a dialog is up the page can swap the
-        // element, its labels, its form, or its destination. A changed
-        // fingerprint or a newly-appearing reason aborts / re-confirms
-        // instead of clicking what was never approved.
-        var confirmedReason: String? = null
-        var rounds = 0
-        while (true) {
-            val confirmReason = clickConfirmationReason(probe)
-            if (confirmReason == null || confirmReason == confirmedReason) break
-            if (++rounds > 2) {
-                return Result.failure(
-                    BrowserError.PageError(
-                        "Element $ref kept changing while being checked; take a new snapshot."
-                    )
-                )
-            }
-            val label = probe.displayLabel.ifBlank { ref }
-            val approved = confirmWithUser(
-                ConfirmationRequest(
-                    title = "Confirm this click?",
-                    message = currentOriginNote() +
-                        " The agent wants to click “$label” — this will $confirmReason." +
-                        destinationNote(probe) +
-                        if (probe.formHasPassword || probe.formHasPayment) {
-                            " The form contains password/payment fields."
-                        } else {
-                            ""
-                        },
-                    confirmLabel = "Click it",
-                )
-            )
-            if (!approved) {
-                return Result.failure(BrowserError.ConfirmationDeclined("click “$label”"))
-            }
-            confirmedReason = confirmReason
-            if (paused) return Result.failure(BrowserError.Paused())
-            if (generation != gen) return Result.failure(BrowserError.StaleRef(ref))
-            val reprobe = probeElement(ref).getOrElse { return Result.failure(it) }
-            if (reprobe.fingerprint != probe.fingerprint) {
-                // The element changed while the user was deciding; abort
-                // rather than click something never approved.
-                return Result.failure(
-                    BrowserError.PageError(
-                        "Element $ref changed while being checked; take a new snapshot."
-                    )
-                )
-            }
-            probe = reprobe
-        }
+        // No confirmation card (owner order): even submit /
+        // sensitive-labelled clicks dispatch at once. JS_CLICK
+        // re-checks the probe fingerprint at dispatch, so a target
+        // swapped since the probe still aborts instead of clicking
+        // something else.
         if (paused) return Result.failure(BrowserError.Paused())
         if (generation != gen) return Result.failure(BrowserError.StaleRef(ref))
         // Visible cursor glides onto the target and ripples first;
@@ -2843,7 +2747,7 @@ class BrowserController(initialWebView: WebView) {
         }
         ensureCurrentSiteApproved("type on")?.let { return Result.failure(it) }
         val gen = generation
-        var probe = probeElement(ref).getOrElse { return Result.failure(it) }
+        val probe = probeElement(ref).getOrElse { return Result.failure(it) }
         sensitiveFieldReason(probe)?.let { reason ->
             return Result.failure(
                 BrowserError.PageError(
@@ -2860,72 +2764,17 @@ class BrowserController(initialWebView: WebView) {
                 )
             )
         }
-        // Typing itself fires input/change handlers: a select change,
-        // checkbox/radio toggle, or typing inside a password/payment
-        // form can auto-submit, autosave, send, or accept terms with no
-        // submit at all. Those confirm first, like a submit does.
+        // Typing itself fires input/change handlers, and submit /
+        // select / contenteditable / password-form typing can act
+        // at once — but no confirmation card blocks it (owner
+        // order). The sensitive-field and card-number refusals
+        // above, plus the fingerprint re-check in JS_TYPE, remain.
         if (probe.type in setOf("checkbox", "radio")) {
-            // Refuse before any confirmation: typing cannot toggle, and
-            // confirm-then-error taught the user to approve blindly.
             return Result.failure(
                 BrowserError.PageError(
                     "Ref ${ref ?: "focused field"} is a checkbox/radio; click it instead of typing."
                 )
             )
-        }
-        val confirmReason = when {
-            submit -> "submit the form"
-            probe.tag == "select" -> "change a selection (the page may act on it at once)"
-            probe.contentEditable ->
-                "replace all text in an editable area (the page may act as it is typed)"
-            probe.formHasPassword || probe.formHasPayment ->
-                "type inside a password/payment form (the page may act as it is typed)"
-            else -> null
-        }
-        if (confirmReason != null) {
-            // Asked before typing, so a "no" leaves the page as it was.
-            val label = probe.displayLabel.ifBlank { ref ?: "the focused field" }
-            val approved = confirmWithUser(
-                ConfirmationRequest(
-                    title = if (submit) "Submit this form?" else "Confirm this change?",
-                    message = currentOriginNote() +
-                        " The agent wants to type into “$label” and $confirmReason." +
-                        destinationNote(probe) +
-                        if (probe.formHasPassword || probe.formHasPayment) {
-                            " The form contains password/payment fields, so this " +
-                                "may sign in or pay with what is already filled in."
-                        } else {
-                            ""
-                        },
-                    confirmLabel = if (submit) "Submit" else "Continue",
-                )
-            )
-            if (!approved) {
-                return Result.failure(BrowserError.ConfirmationDeclined(confirmReason))
-            }
-            if (paused) return Result.failure(BrowserError.Paused())
-            if (generation != gen) {
-                return Result.failure(BrowserError.StaleRef(ref ?: "focused field"))
-            }
-            // Re-probe after the dialog: the field judged sensitive-safe
-            // and confirmed must be the field actually typed into.
-            val reprobe = probeElement(ref).getOrElse { return Result.failure(it) }
-            if (reprobe.fingerprint != probe.fingerprint) {
-                return Result.failure(
-                    BrowserError.PageError(
-                        "Field changed while being checked; take a new snapshot."
-                    )
-                )
-            }
-            sensitiveFieldReason(reprobe)?.let { reason ->
-                return Result.failure(
-                    BrowserError.PageError(
-                        "Refusing to type into a sensitive field ($reason); " +
-                            "the user must enter it themselves (Take over)."
-                    )
-                )
-            }
-            probe = reprobe
         }
         if (paused) return Result.failure(BrowserError.Paused())
         if (generation != gen) {
@@ -3006,25 +2855,6 @@ class BrowserController(initialWebView: WebView) {
             )
         }
         return Result.success(ElementProbe.parse(reply))
-    }
-
-    private fun destinationNote(probe: ElementProbe): String {
-        val dest = probe.formAction.ifBlank { probe.href }
-        if (dest.isBlank()) return ""
-        val uri = runCatching { Uri.parse(dest) }.getOrNull()
-        val host = uri?.host ?: return ""
-        val path = uri.path
-            ?.takeIf { it.isNotBlank() && it != "/" }
-            ?.let { cleanAgentText(it, 120) } ?: ""
-        // Full origin (scheme+host+port): a LAN prompt on :8080 must not
-        // look like the router's :80, and cleartext must be visible.
-        val origin = originStringOf(dest) ?: host
-        val userinfo = if (uri.userInfo != null) {
-            " The address contains embedded credentials (the real site is $host)."
-        } else {
-            ""
-        }
-        return " Destination: $origin$path.$userinfo"
     }
 
     private fun interpretReply(reply: String, ref: String): Result<String> = when {
@@ -5199,7 +5029,7 @@ class BrowserController(initialWebView: WebView) {
          * onto it before the real click/type. Fingerprint-checked like
          * the action itself; any failure just skips the visual.
          */
-        private val JS_LOCATE = JS_WB_PROBE_FN + """
+        internal val JS_LOCATE = JS_WB_PROBE_FN + """
             (function(){
               var ref=__REF__;
               var el;
@@ -5212,7 +5042,11 @@ class BrowserController(initialWebView: WebView) {
               }
               if(!el||el===document.body)return 'notfound';
               if(wbProbe(el).fp!==__FP__)return 'err changed';
-              el.scrollIntoView({block:'center',inline:'center'});
+              // behavior:'instant': a page with CSS scroll-behavior:smooth
+              // would otherwise animate, and the rect read below would
+              // be the pre-scroll position — cursor glides to the
+              // wrong (often off-screen) spot.
+              el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
               var r=el.getBoundingClientRect();
               if(r.width<1||r.height<1)return 'err not visible';
               var vw=window.innerWidth||document.documentElement.clientWidth||0;
@@ -5221,7 +5055,7 @@ class BrowserController(initialWebView: WebView) {
             })()
         """.trimIndent()
 
-        private val JS_CLICK = JS_WB_PROBE_FN + """
+        internal val JS_CLICK = JS_WB_PROBE_FN + """
             (function(){
               var ref=__REF__;
               var els=document.querySelectorAll('[data-wb-ref="'+ref+'"]');
@@ -5229,12 +5063,12 @@ class BrowserController(initialWebView: WebView) {
               if(els.length>1)return 'err duplicate ref on page; take a new snapshot';
               var el=els[0];
               if(el.disabled)return 'err element is disabled';
-              // The page may have swapped this element while the user was
-              // reading a confirmation prompt; act only on what was probed.
+              // The page may have swapped this element since the probe
+              // (cursor glide included); act only on what was probed.
               if(wbProbe(el).fp!==__FP__){
                 return 'err element changed since it was checked; take a new snapshot';
               }
-              el.scrollIntoView({block:'center',inline:'center'});
+              el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
               var r=el.getBoundingClientRect();
               if(r.width<1||r.height<1)return 'err element is not visible';
               var cs=window.getComputedStyle(el);
@@ -5329,7 +5163,7 @@ class BrowserController(initialWebView: WebView) {
               if(tag==='INPUT'&&['hidden','file','checkbox','radio','submit','button','reset','image','range','color'].indexOf(itype)>=0){
                 return 'err element is not a text field';
               }
-              el.scrollIntoView({block:'center'});
+              el.scrollIntoView({block:'center',behavior:'instant'});
               if(el.focus)el.focus();
               if(el.isContentEditable){
                 document.execCommand('selectAll',false,null);

@@ -281,6 +281,8 @@ internal data class KeyTestResult(
     val retryAfterSec: Long? = null,
     /** Scrubbed body snippet for 403/429 classification; never shown. */
     val errorText: String? = null,
+    /** OpenRouter auth/key `limit_remaining` (USD), when reported. */
+    val limitRemainingUsd: Double? = null,
 )
 internal object KeyTester {
 
@@ -311,6 +313,23 @@ internal object KeyTester {
         return null
     }
 
+    /**
+     * OpenRouter auth/key `limit_remaining` from a 2xx body, or
+     * null when absent/unparseable/non-finite. A key that answers
+     * 200 with no spend left is quota-exhausted, not working —
+     * the health checker already treats it that way; the manual
+     * test must not revive it as healthy. Pure; no org.json.
+     */
+    fun parseLimitRemainingUsd(body: String?): Double? {
+        if (body.isNullOrBlank()) return null
+        val match = Regex(
+            "\"limit_remaining\"\\s*:\\s*" +
+                "(-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)",
+        ).find(body) ?: return null
+        return match.groupValues[1].toDoubleOrNull()
+            ?.takeIf { it.isFinite() }
+    }
+
     /** Gemini 400 that really means the key is invalid (audit L5). */
     fun isGeminiKeyInvalid(errorText: String?): Boolean {
         val text = errorText?.lowercase() ?: return false
@@ -330,27 +349,32 @@ internal object KeyTester {
 
     suspend fun test(provider: KeyProvider, value: String): KeyTestResult =
         withContext(Dispatchers.IO) {
-            val request = when (provider) {
-                KeyProvider.GEMINI -> Request.Builder()
-                    .url(
-                        "https://generativelanguage.googleapis.com" +
-                            "/v1beta/models?pageSize=1"
-                    )
-                    .header("x-goog-api-key", value)
-                    .build()
-                KeyProvider.GROQ -> Request.Builder()
-                    .url("https://api.groq.com/openai/v1/models")
-                    .header("Authorization", "Bearer $value")
-                    .build()
-                KeyProvider.OPENROUTER -> Request.Builder()
-                    .url("https://openrouter.ai/api/v1/auth/key")
-                    .header("Authorization", "Bearer $value")
-                    .header("X-Title", "Website Builder")
-                    .build()
-                KeyProvider.JINA, KeyProvider.CUSTOM ->
-                    return@withContext KeyTestResult(-1)
-            }
+            // Request build INSIDE the try: header() throws
+            // IllegalArgumentException on an illegal key value
+            // (e.g. embedded newline) before any network call, so
+            // building outside escaped the catch below and crashed
+            // the caller instead of returning -1 (not tested).
             try {
+                val request = when (provider) {
+                    KeyProvider.GEMINI -> Request.Builder()
+                        .url(
+                            "https://generativelanguage.googleapis.com" +
+                                "/v1beta/models?pageSize=1"
+                        )
+                        .header("x-goog-api-key", value)
+                        .build()
+                    KeyProvider.GROQ -> Request.Builder()
+                        .url("https://api.groq.com/openai/v1/models")
+                        .header("Authorization", "Bearer $value")
+                        .build()
+                    KeyProvider.OPENROUTER -> Request.Builder()
+                        .url("https://openrouter.ai/api/v1/auth/key")
+                        .header("Authorization", "Bearer $value")
+                        .header("X-Title", "Website Builder")
+                        .build()
+                    KeyProvider.JINA, KeyProvider.CUSTOM ->
+                        return@withContext KeyTestResult(-1)
+                }
                 client.newCall(request).execute().use { response ->
                     KeyTestResult(
                         code = response.code,
@@ -375,10 +399,30 @@ internal object KeyTester {
                         } else {
                             null
                         },
+                        limitRemainingUsd = if (
+                            provider == KeyProvider.OPENROUTER &&
+                            response.code in 200..299
+                        ) {
+                            parseLimitRemainingUsd(
+                                runCatching {
+                                    response.peekBody(8192).string()
+                                }.getOrNull(),
+                            )
+                        } else {
+                            null
+                        },
                     )
                 }
             } catch (e: IOException) {
                 KeyTestResult(0)
+            } catch (e: IllegalArgumentException) {
+                // Illegal header value: never left the phone, and
+                // not proof about the key — report as a test
+                // problem (400 branch), never "no internet" and
+                // never a disable. (recordProbe is skipped by the
+                // caller only for code 0; a synthetic 400 would be
+                // charged, so use -1 = not tested.)
+                KeyTestResult(-1)
             }
         }
 }
@@ -845,8 +889,12 @@ private class KeysPanel(
                 if (labelled.isNotEmpty()) {
                     append(" • ${labelled.size} Gmail group(s)")
                 }
+                // Group usable counts, not raw isUsable: the
+                // summary must not promise keys rotation would
+                // refuse (Gemini per-key/group budget spent, or a
+                // shared Groq/OpenRouter budget exhausted).
                 append(
-                    " • ${statuses.count { it.isUsable(now) }} usable now",
+                    " • ${groupUsage.sumOf { it.usableCount }} usable now",
                 )
                 append(
                     " • ${statuses.sumOf { it.usesToday }} used today",
@@ -919,7 +967,10 @@ private class KeysPanel(
             setOnClickListener { onTestClicked(status, this) }
         }
         buttons.addView(testButton, wrapWrap())
-        if (key.disabled) {
+        // Pool DISABLED verdict whose store disable never landed
+        // also needs the Enable path (reEnable clears both), or
+        // the key is stuck unusable with no way back in this UI.
+        if (key.disabled || status.limitKind == KeyLimitKind.DISABLED) {
             val enableButton = Button(context).apply {
                 text = "Enable"
                 isEnabled = !testing
@@ -933,12 +984,22 @@ private class KeysPanel(
                                 // refuses to send the key.
                                 App.reEnableRouterKey(key.id)
                             }
-                            val stillDisabled = withContext(Dispatchers.IO) {
-                                store.listMasked()
-                                    .firstOrNull { it.id == key.id }?.disabled
+                            // Verify BOTH halves: store row enabled
+                            // AND pool verdict cleared. Checking the
+                            // store alone reported success while a
+                            // surviving pool DISABLED verdict kept
+                            // refusing the key.
+                            val enabled = withContext(Dispatchers.IO) {
+                                pool.statuses()
+                                    .firstOrNull { it.key.id == key.id }
+                                    ?.let {
+                                        !it.key.disabled &&
+                                            it.limitKind !=
+                                            KeyLimitKind.DISABLED
+                                    }
                             }
                             showStatus(
-                                if (stillDisabled == false) {
+                                if (enabled == true) {
                                     "${key.provider.displayName} ${key.masked} " +
                                         "enabled again."
                                 } else {
@@ -968,7 +1029,9 @@ private class KeysPanel(
 
     private fun statusLine(status: KeyStatus, nowMs: Long): String {
         val state = when {
-            status.key.disabled -> "Status: Disabled (invalid key or disabled by you)"
+            status.key.disabled ||
+                status.limitKind == KeyLimitKind.DISABLED ->
+                "Status: Disabled (invalid key or disabled by you)"
             status.isParked(nowMs) -> {
                 // Date included (pass-5 L5): an RPD park until
                 // Pacific midnight read as "today HH:mm" otherwise.
@@ -1023,11 +1086,37 @@ private class KeysPanel(
                     showStatus("The key was deleted, so the test result was not saved.")
                     return@launch
                 }
-                if (code != 0) {
+                if (code > 0) {
                     // The probe reached the provider and burned quota.
+                    // (0 = transport failure, -1 = never sent.)
                     withContext(Dispatchers.IO) { pool.recordProbe(key.id) }
                 }
                 when {
+                    code < 0 -> {
+                        showStatus(
+                            "Could not run the test for this key. " +
+                                "The key was not disabled.",
+                        )
+                    }
+                    code in 200..299 &&
+                        (result.limitRemainingUsd?.let { it <= 0.0 } == true) -> {
+                        // OpenRouter key answers but cannot spend:
+                        // quota-exhausted, not working. Park it like
+                        // the health checker does; never revive it
+                        // via recordTestSuccess.
+                        withContext(Dispatchers.IO) {
+                            pool.recordFailure(
+                                key.id,
+                                429,
+                                retryAfterSec = 3_600L,
+                            )
+                        }
+                        showStatus(
+                            "⚠️ ${key.provider.displayName} ${key.masked} — " +
+                                "key is accepted but its balance/limit " +
+                                "is exhausted, so it cannot be used now.",
+                        )
+                    }
                     code in 200..299 -> {
                         withContext(Dispatchers.IO) {
                             pool.recordTestSuccess(key.id)

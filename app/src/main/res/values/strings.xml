@@ -205,7 +205,7 @@
     <string name="avatar_content_description">Assistant avatar — tap to see work status, long-press to change the picture</string>
     <string name="attach_file">Attach image or file</string>
     <string name="voice_input">Voice input</string>
-    <string name="new_chat_plus">＋ New chat</string>
+    <string name="new_chat_plus">+ New chat</string>
     <string name="drawer_footer_hint">Long-press a session to delete it.</string>
     <string name="browser_placeholder">The browser will open here — the assistant can browse websites for you, and you can take over whenever you like.</string>
     <string name="connectors_placeholder">Connect services like GitHub, Gmail, Calendar and Drive from here with one tap.</string>
@@ -222,5 +222,15 @@
     <string name="preview_desktop_short">Desktop</string>
     <string name="preview_reload_short">Reload</string>
     <string name="preview_no_index">No index.html found to preview. Build a project first.</string>
+
+    <!-- Decorative glyphs / timer placeholder used by layouts. Kept here
+         so no layout hardcodes text (HardcodedText); not translatable and
+         marked not-important-for-accessibility in the layouts, so a
+         screen reader never reads the glyph names aloud. Code replaces
+         the icon/timer text at bind time. -->
+    <string name="step_icon_queued" translatable="false">○</string>
+    <string name="step_chevron_collapsed" translatable="false">▸</string>
+    <string name="tool_icon_pending" translatable="false">…</string>
+    <string name="call_timer_zero" translatable="false">00:00</string>
 
 </resources>

@@ -24,6 +24,7 @@ import com.farid.websitebuilder.keys.KeyProvider
 import com.farid.websitebuilder.keys.MaskedKey
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -211,7 +212,7 @@ class AgentsHealthPass4Test {
 
     @Test
     fun stopDuringMergeHoldsBackAndCancels() = runBlocking {
-        var mergeEntered = false
+        val mergeEntered = AtomicBoolean(false)
         val engine = SubagentEngine(
             runner = SliceRunner { context ->
                 SliceOutcome(
@@ -221,7 +222,7 @@ class AgentsHealthPass4Test {
             },
             merger = SliceMerger { slice, _ ->
                 if (slice.id == "a") {
-                    mergeEntered = true
+                    mergeEntered.set(true)
                     delay(60_000L) // stopped mid-merge
                 }
                 MergeOutcome(applied = slice.files)
@@ -232,7 +233,7 @@ class AgentsHealthPass4Test {
         val deferred = async {
             engine.delegate(request(coder("a", "a.kt"), coder("b", "b.kt")))
         }
-        withTimeout(5_000L) { while (!mergeEntered) delay(5L) }
+        withTimeout(5_000L) { while (!mergeEntered.get()) delay(5L) }
         assertTrue(engine.stopSlice("batch-merge/a"))
         val result = withTimeout(5_000L) { deferred.await() }
         val a = result.slices.first { it.id == "a" }

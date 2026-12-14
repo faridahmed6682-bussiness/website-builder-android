@@ -148,13 +148,16 @@ sealed interface RenderWakeState {
  *
  * @param ping returns the HTTP status code for [url], or null on any
  *   IO failure (timeout, refused, DNS). Must be cancellation-cooperative.
- * @param nowMs clock for elapsed/freshness bookkeeping.
+ * @param nowMs clock for elapsed/freshness bookkeeping. Defaults to
+ *   a monotonic clock: the wall clock can jump backwards (NTP, user
+ *   change), which made elapsed negative and stretched the wake
+ *   budget far past [timeoutMs].
  */
 class RenderWakePinger(
     private val ping: suspend (url: String) -> Int?,
     private val scope: CoroutineScope,
     private val timeoutMs: Long = RenderWake.TIMEOUT_MS,
-    private val nowMs: () -> Long = System::currentTimeMillis,
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     private val _state = MutableStateFlow<RenderWakeState>(RenderWakeState.Idle)
     val state: StateFlow<RenderWakeState> = _state.asStateFlow()
@@ -231,7 +234,7 @@ class RenderWakePinger(
             val current = _state.value
             if (current is RenderWakeState.Waking) {
                 _state.value = current.copy(
-                    elapsedMs = nowMs() - startedAtMs,
+                    elapsedMs = (nowMs() - startedAtMs).coerceAtLeast(0L),
                 )
             }
         }
@@ -246,10 +249,17 @@ class RenderWakePinger(
         var attempt = 0
         // Tick the chip's elapsed seconds while a round/backoff waits
         // (L8): without this the counter jumps once per round.
-        val ticker = CoroutineScope(currentCoroutineContext()).launch {
+        // Child SupervisorJob: the ticker is cosmetic, so its
+        // failure must never cancel the wake loop it merely
+        // annotates (a plain child launch propagates failure to
+        // the parent), while parent cancellation still stops it.
+        val ticker = CoroutineScope(
+            currentCoroutineContext() +
+                SupervisorJob(currentCoroutineContext()[Job]),
+        ).launch {
             while (isActive) {
                 delay(1_000L)
-                publishElapsed(gen, startedAtMs)
+                runCatching { publishElapsed(gen, startedAtMs) }
             }
         }
         try {
@@ -257,7 +267,7 @@ class RenderWakePinger(
                 attempt++
                 publish(gen, RenderWakeState.Waking(
                     attempt = attempt,
-                    elapsedMs = nowMs() - startedAtMs,
+                    elapsedMs = (nowMs() - startedAtMs).coerceAtLeast(0L),
                     apiReady = apiReady,
                     workerReady = workerReady,
                 ))
@@ -308,7 +318,7 @@ class RenderWakePinger(
                     publish(
                         gen,
                         RenderWakeState.Ready(
-                            elapsedMs = nowMs() - startedAtMs,
+                            elapsedMs = (nowMs() - startedAtMs).coerceAtLeast(0L),
                             apiCode = apiCode,
                             workerCode = workerCode,
                         ),
@@ -322,7 +332,27 @@ class RenderWakePinger(
             publish(
                 gen,
                 RenderWakeState.Failed(
-                    elapsedMs = nowMs() - startedAtMs,
+                    elapsedMs = (nowMs() - startedAtMs).coerceAtLeast(0L),
+                    apiReady = apiReady,
+                    workerReady = workerReady,
+                    lastApiCode = apiCode,
+                    lastWorkerCode = workerCode,
+                ),
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: VirtualMachineError) {
+            throw e
+        } catch (e: Throwable) {
+            // Ping failures are already per-round, but anything
+            // else escaping the loop (clock, publish, backoff)
+            // left the chip stuck in Waking forever. Land on
+            // Failed instead; the next start() can retry after
+            // the cooldown.
+            publish(
+                gen,
+                RenderWakeState.Failed(
+                    elapsedMs = (nowMs() - startedAtMs).coerceAtLeast(0L),
                     apiReady = apiReady,
                     workerReady = workerReady,
                     lastApiCode = apiCode,
@@ -403,8 +433,9 @@ object RenderWake {
                 }
 
                 override fun onResponse(call: Call, response: Response) {
-                    val code = response.code
-                    response.close()
+                    // use{}: close even if reading the code throws,
+                    // or the connection leaks out of the shared pool.
+                    val code = response.use { it.code }
                     if (cont.isActive) cont.resume(code)
                 }
             })

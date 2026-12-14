@@ -46,7 +46,17 @@ data class KeyStatus(
     val lastUsedAtMs: Long,
 ) {
     fun isParked(nowMs: Long): Boolean = cooldownUntilMs > nowMs
-    fun isUsable(nowMs: Long): Boolean = !key.disabled && !isParked(nowMs)
+
+    /**
+     * A pool DISABLED verdict blocks use even when the store row
+     * still reads enabled: recordFailure's store disable can fail
+     * (commit/ESP) while the pool verdict lands, and the dead key
+     * must not be leased again on the strength of that failure.
+     * Only reEnable / a successful explicit test clears it.
+     */
+    fun isUsable(nowMs: Long): Boolean =
+        !key.disabled && limitKind != KeyLimitKind.DISABLED &&
+            !isParked(nowMs)
 }
 
 /**
@@ -274,11 +284,16 @@ internal object KeyPoolRules {
         existingUntilMs: Long,
         decision: FailureDecision,
         nowMs: Long,
-    ): Boolean = !decision.disable &&
-        existingKind != KeyLimitKind.NONE &&
-        existingKind != KeyLimitKind.DISABLED &&
-        existingUntilMs > nowMs &&
-        existingUntilMs >= decision.cooldownUntilMs
+    ): Boolean = !decision.disable && (
+        // A DISABLED verdict has no expiry (cooldown 0): a weaker
+        // later failure must never overwrite it with a timed park
+        // that then lapses and revives a dead/leaked key whose
+        // store disable failed to land.
+        existingKind == KeyLimitKind.DISABLED ||
+            (existingKind != KeyLimitKind.NONE &&
+                existingUntilMs > nowMs &&
+                existingUntilMs >= decision.cooldownUntilMs)
+        )
 
     /**
      * Park surviving a successful explicit test (audit M7): a
@@ -417,7 +432,11 @@ internal object KeyPoolRules {
          * Requests left today in this group, or null when the
          * provider budget is shared provider-wide (Groq/OpenRouter)
          * or unassumed (Custom/Jina) and cannot be split per Gmail.
-         * Gemini: sum of per-key remainders (500/key/project).
+         * Gemini: what [KeyPool.acquire] could still lease from
+         * this group today — per-key remainders of enabled keys
+         * (disabled keys lend no budget; an RPD-parked key has no
+         * daily quota left whatever its counter says), capped by
+         * the group's N×500 headroom.
          */
         val remainingToday: Int?,
     )
@@ -432,39 +451,92 @@ internal object KeyPoolRules {
     fun groupUsage(
         statuses: List<KeyStatus>,
         nowMs: Long,
-    ): List<GroupUsage> =
-        statuses
+    ): List<GroupUsage> {
+        // Shared provider-wide budgets are spent by every key of
+        // the provider in [statuses], disabled ones included
+        // (they consumed quota before being disabled): once spent,
+        // no group of that provider has a usable key, however
+        // fresh its own keys look. Callers pass the provider's
+        // whole pool (Keys/Usage screens do).
+        fun sharedBudgetExhausted(provider: KeyProvider): Boolean {
+            val budget = when (provider) {
+                KeyProvider.GROQ -> GROQ_DAILY_BUDGET_SHARED
+                KeyProvider.OPENROUTER -> OPENROUTER_DAILY_BUDGET_SHARED
+                else -> return false
+            }
+            return statuses
+                .filter { it.key.provider == provider }
+                .sumOf { it.usesToday.coerceAtLeast(0) } >= budget
+        }
+        return statuses
             .groupBy {
                 it.key.provider to
                     it.key.group.trim().lowercase().ifBlank { "" }
             }
             .map { (providerAndGroup, keys) ->
                 val provider = providerAndGroup.first
+                fun effectivelyDisabled(status: KeyStatus): Boolean =
+                    status.key.disabled ||
+                        status.limitKind == KeyLimitKind.DISABLED
+                // Gemini group budget exactly as acquire computes
+                // it: enabled keys only, uses and size alike.
+                val enabled = keys.filter { !effectivelyDisabled(it) }
+                val enabledUses = enabled.sumOf {
+                    it.usesToday.coerceAtLeast(0)
+                }
+                val groupHeadroom = when {
+                    provider != KeyProvider.GEMINI -> 0
+                    // Unlabelled keys are each their OWN group of
+                    // one in acquire, however this row aggregates
+                    // them for display: no shared cap applies, or
+                    // one over-spent key would zero the row while
+                    // its unlabelled neighbours still lease.
+                    providerAndGroup.second.isBlank() -> Int.MAX_VALUE
+                    else -> (geminiGroupBudget(enabled.size) - enabledUses)
+                        .coerceAtLeast(0)
+                }
                 GroupUsage(
                     provider = provider,
                     group = keys.firstOrNull {
                         it.key.group.isNotBlank()
                     }?.key?.group?.trim() ?: "",
                     keyCount = keys.size,
-                    usableCount = keys.count { status ->
-                        status.isUsable(nowMs) &&
-                            (provider != KeyProvider.GEMINI ||
-                                status.usesToday <
-                                GEMINI_DAILY_BUDGET_PER_KEY)
+                    usableCount = if (sharedBudgetExhausted(provider)) {
+                        0
+                    } else {
+                        keys.count { status ->
+                            status.isUsable(nowMs) &&
+                                (provider != KeyProvider.GEMINI ||
+                                    (status.usesToday <
+                                        GEMINI_DAILY_BUDGET_PER_KEY &&
+                                        groupHeadroom > 0))
+                        }
                     },
-                    disabledCount = keys.count { it.key.disabled },
+                    disabledCount = keys.count { effectivelyDisabled(it) },
                     parkedCount = keys.count {
-                        !it.key.disabled && it.isParked(nowMs)
+                        !effectivelyDisabled(it) && it.isParked(nowMs)
                     },
                     usesToday = keys.sumOf {
                         it.usesToday.coerceAtLeast(0)
                     },
                     remainingToday = if (provider == KeyProvider.GEMINI) {
-                        keys.sumOf { status ->
-                            (GEMINI_DAILY_BUDGET_PER_KEY -
-                                status.usesToday.coerceAtLeast(0))
-                                .coerceAtLeast(0)
-                        }
+                        minOf(
+                            enabled
+                                .filter {
+                                    // Daily quota proven gone by the
+                                    // RPD park; the counter alone
+                                    // would promise requests the
+                                    // provider already refused.
+                                    !(it.limitKind == KeyLimitKind.RPD &&
+                                        it.isParked(nowMs))
+                                }
+                                .sumOf { status ->
+                                    (GEMINI_DAILY_BUDGET_PER_KEY -
+                                        status.usesToday.coerceAtLeast(0))
+                                        .coerceAtLeast(0)
+                                },
+                            groupHeadroom,
+                        )
                     } else {
                         null
                     },
@@ -477,6 +549,7 @@ internal object KeyPoolRules {
                     { it.group.lowercase() },
                 )
             )
+    }
 }
 
 class KeyPool internal constructor(
@@ -571,10 +644,14 @@ class KeyPool internal constructor(
         // Gemini budget is per key/project: a Gmail group of N
         // project keys may spend N×500/day in total, and no single
         // key more than 500/day. An unlabeled key is its own
-        // group of one. Disabled keys do not lend their budget.
+        // group of one. Disabled keys do not lend their budget
+        // (pool DISABLED verdicts included).
         val geminiGroups: Map<String, Pair<Int, Int>> =
             if (provider == KeyProvider.GEMINI) {
-                stored.filter { !it.disabled }
+                stored.filter {
+                    !it.disabled &&
+                        states[it.id]?.limitKind != KeyLimitKind.DISABLED
+                }
                     .groupBy { it.group.trim().lowercase().ifBlank { it.id } }
                     .mapValues { (_, keys) ->
                         keys.sumOf { states[it.id]?.usesToday ?: 0 } to
@@ -589,6 +666,9 @@ class KeyPool internal constructor(
             val groupKey = key.group.trim().lowercase().ifBlank { key.id }
             val (groupUses, groupKeys) = geminiGroups[groupKey] ?: (0 to 1)
             !key.disabled &&
+                // Pool DISABLED verdict whose store disable failed
+                // to land: still never lease (see KeyStatus.isUsable).
+                state.limitKind != KeyLimitKind.DISABLED &&
                 key.id !in excludeIds &&
                 state.cooldownUntilMs <= now &&
                 (provider != KeyProvider.GEMINI ||
@@ -615,10 +695,13 @@ class KeyPool internal constructor(
             lastAcquiredGroup[provider] ?: "",
         )
         val chosen = eligible.first { it.id == chosenId }
-        lastAcquiredGroup[provider] =
-            chosen.group.trim().lowercase().ifBlank { chosen.id }
         val state = states.getValue(chosen.id)
-        saveLocked(
+        // Count-the-use is what spreads parallel callers and
+        // enforces the daily budget: if that write fails, leasing
+        // anyway would hand the same key to every parallel caller
+        // uncounted. Fail closed like unreadable state (H2); the
+        // caller falls to the next lane instead.
+        val counted = saveLocked(
             chosen.id,
             state.copy(
                 usesToday = state.usesToday + 1,
@@ -626,6 +709,9 @@ class KeyPool internal constructor(
                 lastUsedAtMs = now,
             ),
         )
+        if (!counted) return null
+        lastAcquiredGroup[provider] =
+            chosen.group.trim().lowercase().ifBlank { chosen.id }
         KeyLease(
             id = chosen.id,
             provider = chosen.provider,
@@ -658,6 +744,11 @@ class KeyPool internal constructor(
      * that is merely not parked but over budget cannot be leased).
      */
     fun hasUsable(provider: KeyProvider): Boolean {
+        // Same fail-closed rule as acquire (H2): unreadable pool
+        // state reads as "no parks, no uses" in statuses(), so
+        // without this a daily-parked/disabled key reported usable
+        // and free-lane policy / routing trusted it.
+        if (safeAllOrNull() == null) return false
         val now = nowMs()
         val all = statuses(provider)
         val sharedBudget = when (provider) {
@@ -670,7 +761,10 @@ class KeyPool internal constructor(
         }
         val geminiGroups: Map<String, Pair<Int, Int>> =
             if (provider == KeyProvider.GEMINI) {
-                all.filter { !it.key.disabled }
+                all.filter {
+                    !it.key.disabled &&
+                        it.limitKind != KeyLimitKind.DISABLED
+                }
                     .groupBy {
                         it.key.group.trim().lowercase()
                             .ifBlank { it.key.id }
@@ -696,7 +790,8 @@ class KeyPool internal constructor(
 
     fun statuses(provider: KeyProvider? = null): List<KeyStatus> =
         synchronized(lock) {
-            val bucket = KeyPoolRules.pacificDayBucket(nowMs())
+            val now = nowMs()
+            val bucket = KeyPoolRules.pacificDayBucket(now)
             store.allStored(provider)
                 // Gmail-wise order: provider, then group label
                 // (unlabelled last), then oldest first — a 300+-key
@@ -718,7 +813,12 @@ class KeyPool internal constructor(
                         cooldownUntilMs = state.cooldownUntilMs,
                         limitKind = when {
                             key.disabled -> KeyLimitKind.DISABLED
-                            state.cooldownUntilMs > nowMs() -> state.limitKind
+                            // Pool disable verdict that never landed
+                            // in the store: surface it, or the key
+                            // reads Active while acquire refuses it.
+                            state.limitKind == KeyLimitKind.DISABLED ->
+                                KeyLimitKind.DISABLED
+                            state.cooldownUntilMs > now -> state.limitKind
                             else -> KeyLimitKind.NONE
                         },
                         lastUsedAtMs = state.lastUsedAtMs,

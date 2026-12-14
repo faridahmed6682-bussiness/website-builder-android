@@ -1143,11 +1143,13 @@ class PreviewFragment : Fragment() {
         }
         val unsupported = PreviewReactPolicy.unsupportedImports(files)
         if (unsupported.isNotEmpty()) {
+            // Info, not error: stubbed packages still render, so
+            // this must not fail verify_build (see policy).
             val entryLog = PreviewConsoleLog.add(
-                "error",
-                "unsupported imports in phone preview " +
-                    "(stubbed so the site still renders): " +
-                    unsupported.joinToString(", "),
+                "info",
+                PreviewReactPolicy.unsupportedImportsMessage(
+                    unsupported,
+                ),
                 projectKey = projectRoot.canonicalPath,
             )
             Log.i(PREVIEW_LOG_TAG, entryLog.format())

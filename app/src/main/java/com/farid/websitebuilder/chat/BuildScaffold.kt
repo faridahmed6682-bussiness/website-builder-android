@@ -142,14 +142,26 @@ object BuildScaffold {
      * under the user's feet, and vice versa).
      */
     fun diskStack(files: ProjectFiles): BuildStack? {
-        val reactSignal = files.exists("vite.config.ts") ||
-            files.exists("vite.config.js") ||
-            files.exists("src/main.tsx") ||
-            files.exists("src/App.tsx") ||
+        // Blank signal files are interrupted-build placeholders,
+        // not a stack: they must not pin the project either way.
+        fun signal(path: String): Boolean =
+            files.exists(path) &&
+                !readRaw(files, path).isNullOrBlank()
+        val reactSignal = signal("vite.config.ts") ||
+            signal("vite.config.js") ||
+            signal("src/main.tsx") ||
+            signal("src/App.tsx") ||
             readRaw(files, "package.json")
                 ?.contains("\"react\"") == true
         if (reactSignal) return BuildStack.REACT
-        if (files.exists("index.html")) return BuildStack.HTML
+        // A blank index.html is an interrupted-build placeholder,
+        // not a plain-HTML project: treating it as HTML blocked
+        // the React scaffold for every later build turn.
+        if (files.exists("index.html") &&
+            !readRaw(files, "index.html").isNullOrBlank()
+        ) {
+            return BuildStack.HTML
+        }
         return null
     }
 
@@ -167,8 +179,16 @@ object BuildScaffold {
      */
     private val CREATE_VERB_RE = Regex(
         "\\b(build|create|make|generate|design|develop)\\b|" +
-            "বানাও|বানান|তৈরি\\s*করো|তৈরি\\s*কর|" +
-            "\\b(banao|banaw|tori\\s+koro)\\b",
+            // Natural Bengali asks: "ওয়েবসাইট বানিয়ে দাও",
+            // "বানাতে চাই", "ডিজাইন করো" seeded nothing before.
+            "বানাও|বানান|বানিয়ে|বানাতে|বানাবো|বানানো|" +
+            "তৈরি\\s*করো|তৈরি\\s*কর|ডিজাইন\\s*করো|ডিজাইন\\s*কর|" +
+            "\\b(banao|banaw|baniye|banate|tori\\s+koro|" +
+            "design\\s+koro)\\b|" +
+            // "I want/need a shop website", "give me a landing
+            // page" — an explicit ask with no creation verb.
+            "\\b(?:i\\s+(?:want|need)|give\\s+me)\\s+" +
+            "(?:a|an|the)\\b",
         RegexOption.IGNORE_CASE,
     )
     private val ARTIFACT_NOUN_RE = Regex(
@@ -181,7 +201,8 @@ object BuildScaffold {
         "\\b(add|fix|change|update|edit|improve|remove|redesign|" +
             "build|create|make)\\b|" +
             "যোগ\\s*করো|যোগ\\s*কর|ঠিক\\s*করো|ঠিক\\s*কর|পরিবর্তন|" +
-            "বানাও|বানান|তৈরি\\s*করো|তৈরি\\s*কর",
+            "বদলাও|বদলে\\s*দাও|" +
+            "বানাও|বানান|বানিয়ে|তৈরি\\s*করো|তৈরি\\s*কর",
         RegexOption.IGNORE_CASE,
     )
     private val CHANGE_NOUN_RE = Regex(
@@ -402,6 +423,20 @@ object BuildScaffold {
                     written += path
                     continue
                 }
+                // A blank scaffold file is an interrupted-build
+                // placeholder, not user content: reseed it.
+                // Before this, an empty src/App.tsx / index.html
+                // counted as "existing", the suffix claimed the
+                // scaffold was complete, and the site stayed
+                // blank. Non-blank files are never overwritten;
+                // a symlink reads as null here and is left alone.
+                if (path != "package.json" &&
+                    readRaw(files, path)?.isBlank() == true
+                ) {
+                    files.write(path, content)
+                    written += path
+                    continue
+                }
                 if (path == "package.json") {
                     val outcome = repairPackageJson(
                         files, projectName,
@@ -482,6 +517,19 @@ object BuildScaffold {
                             changed = true
                         }
                     }
+                }
+                // Wrong-typed field ("scripts": "vite",
+                // "dependencies": []) can never build; the
+                // scaffold value replaces it. Correctly-typed
+                // existing values still always win.
+                scaffoldValue is JsonValue.Obj ||
+                    (key == "private" &&
+                        current !is JsonValue.Bool) ||
+                    ((key == "name" || key == "version" ||
+                        key == "type") &&
+                        current !is JsonValue.Str) -> {
+                    manifest.entries[key] = scaffoldValue
+                    changed = true
                 }
             }
         }
@@ -794,9 +842,17 @@ object BuildScaffold {
         return if (joined.length <= MAX_PLAN_EXCERPT_CHARS) {
             joined
         } else {
-            joined.take(MAX_PLAN_EXCERPT_CHARS) +
-                "\n[Plan excerpt truncated; read PLAN.md / " +
-                "tasks.md in the project for the rest.]"
+            // Head + tail: turn updates append at the END, so a
+            // head-only excerpt hid every later turn's task once
+            // the plan outgrew the cap and the model rebuilt
+            // from the stale first plan.
+            val marker = "\n[Plan excerpt truncated in the " +
+                "middle; read PLAN.md / tasks.md in the " +
+                "project for the rest.]\n"
+            val head = MAX_PLAN_EXCERPT_CHARS / 2
+            val tail = MAX_PLAN_EXCERPT_CHARS - head - marker.length
+            joined.take(head) + marker +
+                joined.takeLast(tail.coerceAtLeast(0))
         }
     }
 
@@ -875,9 +931,12 @@ object BuildScaffold {
                         )
                 } else {
                     append(
-                        "The React scaffold is already complete " +
-                            "on disk; build on it, do not " +
-                            "recreate it.\n",
+                        "The React scaffold files are already " +
+                            "present on disk; build on them, do " +
+                            "not recreate them. Present is not " +
+                            "proven correct: if verify_build " +
+                            "reports an entry/root mismatch in " +
+                            "an existing file, fix that file.\n",
                     )
                 }
                 scaffold.corruptBackup?.let {
@@ -963,6 +1022,13 @@ object BuildScaffold {
         files: ProjectFiles,
         path: String,
     ): String? = runCatching {
+        // Never read through a symlink: PLAN.md -> src/App.tsx
+        // would feed app code back as "the plan", and the
+        // persist step would then append the plan into App.tsx.
+        val lexical = java.io.File(files.root, path)
+        if (java.nio.file.Files.isSymbolicLink(lexical.toPath())) {
+            return@runCatching null
+        }
         val file = files.resolve(path)
         // A symlink named PLAN.md must not become a read of a
         // secret file inside the project (the fence

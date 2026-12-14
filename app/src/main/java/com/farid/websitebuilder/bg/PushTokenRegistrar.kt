@@ -14,6 +14,8 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.messaging.FirebaseMessaging
 import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
@@ -65,6 +67,20 @@ object PushTokenRegistrar {
      */
     private const val KEY_PENDING_DELETES = "fcm_pending_deletes"
 
+    /**
+     * Serialises every read-modify-write of the marker /
+     * pending-delete records. Entry points run on the FCM thread
+     * (onNewToken), the main thread (auth listener, Firestore
+     * callbacks) and sign-out coroutines; unsynchronised, two of
+     * them could each read the pending-delete map, add their own
+     * hash, and the later write silently dropped the other's
+     * record — the exact orphan the record exists to prevent.
+     * Lock order: stateLock -> prefsLock, never the reverse.
+     */
+    private val stateLock = Any()
+    private val prefsLock = Any()
+    private val authListenerLock = Any()
+
     /** True when Firebase initialised in this build (google-services.json). */
     fun isFirebaseConfigured(context: Context): Boolean {
         val appContext = context.applicationContext
@@ -83,6 +99,10 @@ object PushTokenRegistrar {
      */
     fun onNewToken(context: Context, token: String) {
         val clean = token.trim().takeIf { it.isNotEmpty() } ?: return
+        synchronized(stateLock) { onNewTokenLocked(context, clean) }
+    }
+
+    private fun onNewTokenLocked(context: Context, clean: String) {
         // BG-15: token rotation must not leave the old device doc
         // behind. If the previous token was uploaded for the account
         // still signed in, delete its doc and clear the marker before
@@ -95,15 +115,23 @@ object PushTokenRegistrar {
                 val currentUid = runCatching {
                     FirebaseAuth.getInstance().currentUser?.uid
                 }.getOrNull()
+                // P5-BG-07: record the pending delete FIRST and
+                // clear the marker only on confirmed delete (via
+                // clearPendingDelete). Fire-and-forget with the
+                // marker cleared immediately relied solely on
+                // server pruning when the delete was lost.
+                // Record it even when the delete cannot be issued
+                // from here (signed out / another account — rules
+                // see the wrong user): the record is per-uid, so
+                // when that account next signs in, uploadIfSignedIn
+                // retries the delete even if a different account's
+                // upload overwrote the marker in between. Keeping
+                // only the marker (P3-BG-12) lost the old doc
+                // forever in exactly that account-switch case.
+                recordPendingDelete(
+                    context, uploadedUid, setOf(uploadedHash)
+                )
                 if (isFirebaseConfigured(context) && currentUid == uploadedUid) {
-                    // P5-BG-07: record the pending delete FIRST and
-                    // clear the marker only on confirmed delete (via
-                    // clearPendingDelete). Fire-and-forget with the
-                    // marker cleared immediately relied solely on
-                    // server pruning when the delete was lost.
-                    recordPendingDelete(
-                        context, uploadedUid, setOf(uploadedHash)
-                    )
                     runCatching {
                         devicesRef(uploadedUid).document(uploadedHash).delete()
                             .addOnSuccessListener {
@@ -114,15 +142,6 @@ object PushTokenRegistrar {
                             .addOnFailureListener { /* pending stays */ }
                     }
                 }
-                // P3-BG-12: rotation while signed out / as another
-                // account cannot delete the old doc from here (rules
-                // see the wrong user). Keep the marker instead of
-                // clearing it: if the same account signs in again,
-                // uploadIfSignedIn deletes the old doc before
-                // uploading the new token. If a different account
-                // signs in, the marker is overwritten and the old doc
-                // holds a rotated-away (dead) token — the server
-                // sender must prune unregistered tokens.
             }
         }
         storeToken(context, clean)
@@ -136,24 +155,48 @@ object PushTokenRegistrar {
      * Firebase is not configured.
      */
     fun registerCurrentToken(context: Context) {
+        // A manual registration (app start / sign-in) after the
+        // in-process retry series was exhausted must get a fresh
+        // backoff series; previously the attempt counter stayed
+        // past the cap for the whole process and every later
+        // failure went unretried.
+        synchronized(retryLock) {
+            if (!tokenRetryScheduled) tokenFetchAttempts = 0
+        }
+        registerCurrentTokenInternal(context)
+    }
+
+    private fun registerCurrentTokenInternal(context: Context) {
         // The manifest's FCM default channel must exist before a
         // backgrounded notification-payload push can be displayed.
         Notifications.ensureChannels(context)
         if (!isFirebaseConfigured(context)) return
         val appContext = context.applicationContext
         ensureAuthListener(appContext)
-        runCatching {
+        // App start + auth listener + retry timer can all land at
+        // once; one in-flight fetch is enough (duplicates raced
+        // the marker/pending-delete bookkeeping in onNewToken).
+        if (!tokenFetchInFlight.compareAndSet(false, true)) return
+        val started = runCatching {
             FirebaseMessaging.getInstance().token
                 .addOnSuccessListener { token ->
-                    tokenFetchAttempts = 0
+                    tokenFetchInFlight.set(false)
+                    synchronized(retryLock) { tokenFetchAttempts = 0 }
                     if (!token.isNullOrBlank()) onNewToken(appContext, token)
                 }
                 // BG-15: failure (no Play services, offline first run)
                 // retries with backoff in-process instead of waiting
                 // for the next app start / auth change / token refresh.
-                .addOnFailureListener { scheduleTokenRetry(appContext) }
-        }
+                .addOnFailureListener {
+                    tokenFetchInFlight.set(false)
+                    scheduleTokenRetry(appContext)
+                }
+        }.isSuccess
+        if (!started) tokenFetchInFlight.set(false)
     }
+
+    private val tokenFetchInFlight = AtomicBoolean(false)
+    private val retryLock = Any()
 
     /**
      * P4-BG-09: every hash whose doc may exist for the outgoing
@@ -223,19 +266,39 @@ object PushTokenRegistrar {
 
     private fun recordPendingDelete(context: Context, uid: String, hashes: Set<String>) {
         // P5-BG-07: merge, never overwrite another uid's record.
-        val map = pendingDeletes(context)
-        map.getOrPut(uid) { mutableSetOf() }.addAll(hashes)
-        writePendingDeletes(context, map)
+        synchronized(stateLock) {
+            val map = pendingDeletes(context)
+            map.getOrPut(uid) { mutableSetOf() }.addAll(hashes)
+            writePendingDeletes(context, map)
+        }
     }
 
     private fun clearMarker(context: Context) {
-        writeStrings(
-            context,
-            mapOf(
-                KEY_UPLOADED_UID to null,
-                KEY_UPLOADED_HASH to null,
+        synchronized(stateLock) {
+            writeStrings(
+                context,
+                mapOf(
+                    KEY_UPLOADED_UID to null,
+                    KEY_UPLOADED_HASH to null,
+                )
             )
-        )
+        }
+    }
+
+    /**
+     * Clear the uploaded marker only when it belongs to [uid].
+     * The unregister paths used to clear it unconditionally when
+     * they found nothing to delete for their uid — wiping another
+     * account's marker, whose old device doc then had neither a
+     * marker nor (until now) a pending-delete record pointing at
+     * it.
+     */
+    private fun clearMarkerIfUid(context: Context, uid: String) {
+        synchronized(stateLock) {
+            if (readString(context, KEY_UPLOADED_UID) == uid) {
+                clearMarker(context)
+            }
+        }
     }
 
     /**
@@ -253,18 +316,27 @@ object PushTokenRegistrar {
      */
     fun unregisterCurrentDevice(context: Context, uid: String?) {
         val cleanUid = uid?.trim()?.takeIf { it.isNotEmpty() } ?: return
-        val hashes = hashesToDelete(context, cleanUid)
-        if (hashes.isEmpty()) {
-            clearMarker(context)
-            return
+        // Hash capture + pending record under one lock: a token
+        // rotation landing between them could otherwise swap the
+        // stored token/marker the hashes were derived from.
+        val hashes = synchronized(stateLock) {
+            hashesToDelete(context, cleanUid).also { captured ->
+                if (captured.isEmpty()) {
+                    clearMarkerIfUid(context, cleanUid)
+                } else {
+                    // Audit H4 / P4-BG-08: record the pending
+                    // delete FIRST and keep the uploaded marker
+                    // until Firestore confirms. Fire-and-forget
+                    // with the marker cleared immediately lost the
+                    // delete when auth flipped (or the process
+                    // died) before it landed; the record is retried
+                    // on the next same-account sign-in
+                    // (uploadIfSignedIn).
+                    recordPendingDelete(context, cleanUid, captured)
+                }
+            }
         }
-        // Audit H4 / P4-BG-08: record the pending delete FIRST and
-        // keep the uploaded marker until Firestore confirms.
-        // Fire-and-forget with the marker cleared immediately lost
-        // the delete when auth flipped (or the process died) before
-        // it landed; the record is retried on the next same-account
-        // sign-in (uploadIfSignedIn).
-        recordPendingDelete(context, cleanUid, hashes)
+        if (hashes.isEmpty()) return
         if (!isFirebaseConfigured(context)) return
         for (hash in hashes) {
             runCatching {
@@ -295,12 +367,16 @@ object PushTokenRegistrar {
         timeoutMs: Long = 5_000L
     ): Boolean {
         val cleanUid = uid?.trim()?.takeIf { it.isNotEmpty() } ?: return true
-        val hashes = hashesToDelete(context, cleanUid)
-        if (hashes.isEmpty()) {
-            clearMarker(context)
-            return true
+        val hashes = synchronized(stateLock) {
+            hashesToDelete(context, cleanUid).also { captured ->
+                if (captured.isEmpty()) {
+                    clearMarkerIfUid(context, cleanUid)
+                } else {
+                    recordPendingDelete(context, cleanUid, captured)
+                }
+            }
         }
-        recordPendingDelete(context, cleanUid, hashes)
+        if (hashes.isEmpty()) return true
         if (!isFirebaseConfigured(context)) return false
         val confirmed = withTimeoutOrNull(timeoutMs) {
             hashes.all { hash ->
@@ -334,18 +410,20 @@ object PushTokenRegistrar {
     }
 
     private fun clearPendingDelete(context: Context, uid: String, hash: String) {
-        val map = pendingDeletes(context)
-        if (map[uid]?.remove(hash) == true) {
-            if (map[uid]?.isEmpty() == true) map.remove(uid)
-            writePendingDeletes(context, map)
-        }
-        if (readString(context, KEY_UPLOADED_UID) == uid &&
-            readString(context, KEY_UPLOADED_HASH) == hash
-        ) {
-            writeStrings(
-                context,
-                mapOf(KEY_UPLOADED_UID to null, KEY_UPLOADED_HASH to null)
-            )
+        synchronized(stateLock) {
+            val map = pendingDeletes(context)
+            if (map[uid]?.remove(hash) == true) {
+                if (map[uid]?.isEmpty() == true) map.remove(uid)
+                writePendingDeletes(context, map)
+            }
+            if (readString(context, KEY_UPLOADED_UID) == uid &&
+                readString(context, KEY_UPLOADED_HASH) == hash
+            ) {
+                writeStrings(
+                    context,
+                    mapOf(KEY_UPLOADED_UID to null, KEY_UPLOADED_HASH to null)
+                )
+            }
         }
     }
 
@@ -398,10 +476,22 @@ object PushTokenRegistrar {
         if (uid != null) {
             unregisterCurrentDevice(context, uid)
         } else {
-            // Already signed out / unconfigured: the doc (if any) can no
-            // longer be deleted from here; at least forget the marker
-            // so the next sign-in re-uploads under its own uid.
-            clearMarker(context)
+            // Already signed out / unconfigured: the doc (if any)
+            // can no longer be deleted from here. Record a pending
+            // delete for the marker's uid BEFORE forgetting the
+            // marker, so that account's next sign-in retries the
+            // delete instead of the doc orphaning (and that
+            // account's pushes keep arriving here meanwhile).
+            synchronized(stateLock) {
+                val markerUid = readString(context, KEY_UPLOADED_UID)
+                val markerHash = readString(context, KEY_UPLOADED_HASH)
+                if (!markerUid.isNullOrBlank() && !markerHash.isNullOrBlank()) {
+                    recordPendingDelete(
+                        context, markerUid, setOf(markerHash),
+                    )
+                }
+                clearMarker(context)
+            }
         }
     }
 
@@ -432,22 +522,33 @@ object PushTokenRegistrar {
      * call [unregisterForSignOut] before FirebaseAuth.signOut().
      */
     private fun ensureAuthListener(appContext: Context) {
-        if (authListenerInstalled) return
-        synchronized(this) {
+        // Claim the install slot under the lock, but register
+        // OUTSIDE it: addAuthStateListener invokes the listener
+        // immediately with the current state, and that callback
+        // takes stateLock — holding a lock across registration
+        // inverted the lock order against onNewToken.
+        synchronized(authListenerLock) {
             if (authListenerInstalled) return
-            val installed = runCatching {
-                FirebaseAuth.getInstance().addAuthStateListener { auth ->
-                    if (auth.currentUser != null) {
-                        storedToken(appContext)?.let { uploadIfSignedIn(appContext, it) }
-                            ?: registerCurrentToken(appContext)
-                    }
+            authListenerInstalled = true
+        }
+        val installed = runCatching {
+            FirebaseAuth.getInstance().addAuthStateListener { auth ->
+                if (auth.currentUser != null) {
+                    storedToken(appContext)?.let { uploadIfSignedIn(appContext, it) }
+                        ?: registerCurrentToken(appContext)
                 }
-            }.isSuccess
-            authListenerInstalled = installed
+            }
+        }.isSuccess
+        if (!installed) {
+            synchronized(authListenerLock) { authListenerInstalled = false }
         }
     }
 
     private fun uploadIfSignedIn(context: Context, token: String) {
+        synchronized(stateLock) { uploadIfSignedInLocked(context, token) }
+    }
+
+    private fun uploadIfSignedInLocked(context: Context, token: String) {
         if (!isFirebaseConfigured(context)) return
         val uid = runCatching { FirebaseAuth.getInstance().currentUser?.uid }
             .getOrNull()
@@ -489,8 +590,19 @@ object PushTokenRegistrar {
         // P3-BG-12: same account, older token doc still recorded
         // (rotation happened while signed out) — delete it now that
         // rules see the right user, before uploading the new token.
+        // Record the pending delete first: this delete used to be
+        // fire-and-forget, and the upload below then overwrote the
+        // marker — a lost delete orphaned the old doc with nothing
+        // pointing at it.
         if (markerUid == uid && markerHash != null && markerHash != hash) {
-            runCatching { devicesRef(uid).document(markerHash).delete() }
+            recordPendingDelete(context, uid, setOf(markerHash))
+            runCatching {
+                devicesRef(uid).document(markerHash).delete()
+                    .addOnSuccessListener {
+                        clearPendingDelete(context, uid, markerHash)
+                    }
+                    .addOnFailureListener { /* pending stays */ }
+            }
         }
         val appContext = context.applicationContext
         val fields = HashMap<String, Any>()
@@ -512,14 +624,20 @@ object PushTokenRegistrar {
                     val currentUid = runCatching {
                         FirebaseAuth.getInstance().currentUser?.uid
                     }.getOrNull()
-                    if (currentUid == uid && storedToken(appContext) == token) {
-                        writeStrings(
-                            appContext,
-                            mapOf(
-                                KEY_UPLOADED_UID to uid,
-                                KEY_UPLOADED_HASH to hash,
+                    // Check + marker write atomically against a
+                    // concurrent rotation/unregister.
+                    synchronized(stateLock) {
+                        if (currentUid == uid &&
+                            storedToken(appContext) == token
+                        ) {
+                            writeStrings(
+                                appContext,
+                                mapOf(
+                                    KEY_UPLOADED_UID to uid,
+                                    KEY_UPLOADED_HASH to hash,
                                 )
-                        )
+                            )
+                        }
                     }
                 }
                 // Offline / rules failure: marker stays unset, so the
@@ -588,7 +706,7 @@ object PushTokenRegistrar {
     }
 
     private fun resetPrefs(context: Context) {
-        synchronized(this) {
+        synchronized(prefsLock) {
             cachedPrefs = null
             runCatching {
                 context.applicationContext.deleteSharedPreferences(PREFS_FILE)
@@ -605,18 +723,27 @@ object PushTokenRegistrar {
     private var tokenRetryScheduled = false
 
     private fun scheduleTokenRetry(appContext: Context) {
-        if (tokenRetryScheduled) return
-        val attempt = tokenFetchAttempts++
-        val delayMs = when (attempt) {
-            0 -> 30_000L
-            1 -> 120_000L
-            2 -> 600_000L
-            else -> return // next app start / auth change retries
+        // Check + claim + count atomically: concurrent failures
+        // used to schedule duplicate retries and double-count
+        // attempts, burning the backoff series in one burst.
+        val delayMs = synchronized(retryLock) {
+            if (tokenRetryScheduled) return
+            val attempt = tokenFetchAttempts++
+            val delay = when (attempt) {
+                0 -> 30_000L
+                1 -> 120_000L
+                2 -> 600_000L
+                else -> return // next app start / auth change retries
+            }
+            tokenRetryScheduled = true
+            delay
         }
-        tokenRetryScheduled = true
         Handler(Looper.getMainLooper()).postDelayed({
-            tokenRetryScheduled = false
-            registerCurrentToken(appContext)
+            synchronized(retryLock) { tokenRetryScheduled = false }
+            // Internal entry: the public one resets the attempt
+            // counter, which would restart the backoff series at
+            // 30s forever instead of backing off.
+            registerCurrentTokenInternal(appContext)
         }, delayMs)
     }
 
@@ -633,7 +760,7 @@ object PushTokenRegistrar {
         // the keystore, and the token success listener runs on the main
         // thread — recreating it on every store/check/upload janks the UI.
         cachedPrefs?.let { return it }
-        return synchronized(this) {
+        return synchronized(prefsLock) {
             cachedPrefs ?: runCatching {
                 val appContext = context.applicationContext
                 val masterKey = MasterKey.Builder(appContext)
@@ -655,9 +782,15 @@ object PushTokenRegistrar {
         context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""
     }.getOrDefault("")
 
-    /** SHA-256 hex of the token; used only as a stable document id. */
+    /**
+     * SHA-256 hex of the token; used only as a stable document id.
+     * Locale.ROOT is load-bearing: "%02x".format under a locale
+     * with localised digits (e.g. ar-EG) can render non-ASCII
+     * digits, so the same token hashed to a different document id
+     * after a locale change and deletes missed their doc.
+     */
     internal fun tokenHash(token: String): String =
         MessageDigest.getInstance("SHA-256")
             .digest(token.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
+            .joinToString("") { "%02x".format(Locale.ROOT, it) }
 }

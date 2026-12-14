@@ -293,11 +293,7 @@ class ConnectorStore internal constructor(
             // newline-bearing element cannot forge card lines.
             .putString(
                 key(connectorId, SUFFIX_LABEL),
-                if (connectorId == Connectors.GITHUB.id) {
-                    accountLabel?.takeIf { isValidGitHubLogin(it) }
-                } else {
-                    accountLabel
-                },
+                cleanAccountLabel(connectorId, accountLabel),
             )
             .putLong(key(connectorId, SUFFIX_CONNECTED_AT), System.currentTimeMillis())
             .putBoolean(key(connectorId, SUFFIX_VERIFIED), verified)
@@ -365,11 +361,7 @@ class ConnectorStore internal constructor(
         if (accountLabel != null) {
             editor.putString(
                 key(connectorId, SUFFIX_LABEL),
-                if (connectorId == Connectors.GITHUB.id) {
-                    accountLabel.takeIf { isValidGitHubLogin(it) }
-                } else {
-                    accountLabel
-                },
+                cleanAccountLabel(connectorId, accountLabel),
             )
         }
         if (grantedScopes != null) {
@@ -542,7 +534,7 @@ class ConnectorStore internal constructor(
     ): Boolean = synchronized(credentialLock) {
         if (!pendingVictimIdentityMatches(
                 expectedConnectedAtEpochMs,
-                prefs.getLong(key(connectorId, SUFFIX_CONNECTED_AT), 0L),
+                prefsLong(key(connectorId, SUFFIX_CONNECTED_AT)),
                 tokenFor(connectorId) != null,
             )
         ) {
@@ -567,7 +559,7 @@ class ConnectorStore internal constructor(
     ): String? = synchronized(credentialLock) {
         if (!pendingVictimIdentityMatches(
                 expectedConnectedAtEpochMs,
-                prefs.getLong(key(connectorId, SUFFIX_CONNECTED_AT), 0L),
+                prefsLong(key(connectorId, SUFFIX_CONNECTED_AT)),
                 tokenFor(connectorId) != null,
             )
         ) {
@@ -589,7 +581,12 @@ class ConnectorStore internal constructor(
         refreshToken: String,
         expectedGeneration: Long,
     ): Boolean = synchronized(credentialLock) {
+        // FIX2: scope-blocked like saveToken/updateOAuthAccessToken,
+        // and refresh even on commit failure (pass-5 L3: in-memory
+        // prefs already moved, so hasRefreshToken must not diverge
+        // from what refreshTokenFor returns).
         if (refreshToken.isBlank() || storageIsMemoryOnly ||
+            scopeBlockedForHash != null ||
             generation(connectorId) != expectedGeneration ||
             tokenFor(connectorId) == null
         ) {
@@ -598,7 +595,7 @@ class ConnectorStore internal constructor(
         val ok = prefs.edit()
             .putString(key(connectorId, SUFFIX_REFRESH), refreshToken)
             .commit()
-        if (ok) refresh()
+        refresh()
         ok
     }
 
@@ -617,14 +614,13 @@ class ConnectorStore internal constructor(
 
     /** Owner hash stamped on credentials saved right now ("" = unbound). */
     private fun sessionOwnerHash(): String =
-        prefs.getString(META_SESSION_UID, null)
+        prefsString(META_SESSION_UID)
             ?.takeIf { it.isNotBlank() }
             ?.let { KeyCodec.uidHash(it) } ?: ""
 
     /** Account uid credentials are bound to, or null if never scoped. */
     fun ownerUid(): String? = synchronized(credentialLock) {
-        runCatching { prefs.getString(META_OWNER_UID, null) }
-            .getOrNull()?.takeIf { it.isNotBlank() }
+        prefsString(META_OWNER_UID)?.takeIf { it.isNotBlank() }
     }
 
     /** True while a pending/failed scope blocks token use (H1). */
@@ -679,12 +675,23 @@ class ConnectorStore internal constructor(
             val accountChanged = previousOwner != clean ||
                 (previousSession != null && previousSession != clean)
             if (accountChanged) {
-                for (def in Connectors.ALL) {
-                    if (rawTokenFor(def.id) != null) bumpGeneration(def.id)
-                }
+                // FIX2: bump EVERY connector, not only ones holding a
+                // token. A handshake launched under the previous
+                // account for a not-yet-connected service has no token
+                // row, so its generation never moved: a callback that
+                // had already consumed the handshake (racing the row
+                // removal below) could still save the previous
+                // account's credential stamped as this account's.
+                for (def in Connectors.ALL) bumpGeneration(def.id)
             }
             val editor = prefs.edit()
             var quarantined = 0
+            // FIX2: active row quarantined over an existing
+            // quarantined row for the same account+service destroys
+            // the older copy — count it as evicted (reported), never
+            // silently, and do not count it as a new quarantine group.
+            var quarantineOverwritten = 0
+            val quarantineOverwrittenPrefixes = mutableSetOf<String>()
             var restored = 0
             var claimed = 0
             var restoreSkipped = 0
@@ -698,9 +705,8 @@ class ConnectorStore internal constructor(
                     }
                 }
                 if (rawTokenFor(def.id) == null) continue
-                val ownerHash = prefs.getString(
-                    key(def.id, SUFFIX_OWNER_HASH), null,
-                ).orEmpty()
+                val ownerHash =
+                    prefsString(key(def.id, SUFFIX_OWNER_HASH)).orEmpty()
                 when {
                     ownerHash == myHash -> Unit // already this account's
                     ownerHash.isEmpty() -> {
@@ -712,10 +718,17 @@ class ConnectorStore internal constructor(
                     }
                     else -> {
                         bumpGeneration(def.id)
+                        val qPrefix = "q:$ownerHash:connector.${def.id}."
+                        if ((all[qPrefix + SUFFIX_TOKEN] as? String)
+                                ?.isNotBlank() == true
+                        ) {
+                            quarantineOverwritten++
+                            quarantineOverwrittenPrefixes += qPrefix
+                        }
                         moveRowLocked(
                             editor,
                             fromPrefix = "connector.${def.id}.",
-                            toPrefix = "q:$ownerHash:connector.${def.id}.",
+                            toPrefix = qPrefix,
                             all = all,
                         )
                         quarantined++
@@ -735,9 +748,8 @@ class ConnectorStore internal constructor(
                 // Active row survives pass 1 iff it was this
                 // account's or unbound (claimed); another account's
                 // was just quarantined, freeing the slot.
-                val activeOwner = prefs.getString(
-                    key(def.id, SUFFIX_OWNER_HASH), null,
-                ).orEmpty()
+                val activeOwner =
+                    prefsString(key(def.id, SUFFIX_OWNER_HASH)).orEmpty()
                 val slotTaken = rawTokenFor(def.id) != null &&
                     (activeOwner == myHash || activeOwner.isEmpty())
                 if (slotTaken) {
@@ -761,8 +773,8 @@ class ConnectorStore internal constructor(
             val quarantinedGroups = quarantinedGroupPrefixes(all)
             // Post-move total: pre-existing groups, minus the ones
             // just restored, plus the ones just quarantined.
-            val totalQuarantined =
-                quarantinedGroups.size - restored + quarantined
+            val totalQuarantined = quarantinedGroups.size - restored +
+                quarantined - quarantineOverwritten
             if (totalQuarantined > MAX_QUARANTINED_CONNECTORS) {
                 var excess = totalQuarantined - MAX_QUARANTINED_CONNECTORS
                 val oldestFirst = quarantinedGroups.sortedBy { prefix ->
@@ -772,8 +784,12 @@ class ConnectorStore internal constructor(
                 for (prefix in oldestFirst) {
                     if (excess <= 0) break
                     // Never evict this account's rows in the scope
-                    // that just promised to keep/restore them.
+                    // that just promised to keep/restore them, nor a
+                    // row just (re)written this pass — its snapshot
+                    // connectedAt is the overwritten copy's, so it
+                    // could sort "oldest" and evict the fresh row.
                     if (prefix.startsWith("q:$myHash:")) continue
+                    if (prefix in quarantineOverwrittenPrefixes) continue
                     for (suffix in CREDENTIAL_SUFFIXES) {
                         editor.remove(prefix + suffix)
                     }
@@ -802,7 +818,8 @@ class ConnectorStore internal constructor(
                 restored = restored,
                 claimedUnbound = claimed,
                 restoreSkipped = restoreSkipped,
-                quarantineEvicted = quarantineEvicted,
+                quarantineEvicted = quarantineEvicted +
+                    quarantineOverwritten,
             )
         }
 
@@ -828,7 +845,7 @@ class ConnectorStore internal constructor(
                 scopeBlockedForHash = null
             }
             val stamp = runCatching {
-                prefs.getString(META_SESSION_UID, null)
+                prefsString(META_SESSION_UID)
             }
             if (stamp.isFailure) return false
             val current = stamp.getOrNull()?.takeIf { it.isNotBlank() }
@@ -839,6 +856,11 @@ class ConnectorStore internal constructor(
             if (previousUid != null && current != previousUid) {
                 return true // a newer session's stamp: leave it
             }
+            // FIX2: same handshake race as scopeToAccount — a
+            // callback that consumed the handshake just before
+            // sign-out must not save afterwards as an unbound
+            // credential the next account then claims.
+            for (def in Connectors.ALL) bumpGeneration(def.id)
             val editor = prefs.edit().remove(META_SESSION_UID)
             for (def in Connectors.ALL) {
                 for (suffix in OAUTH_SUFFIXES) {
@@ -931,7 +953,7 @@ class ConnectorStore internal constructor(
         if (scopeBlockedForHash != null) {
             null
         } else {
-            prefs.getString(key(connectorId, SUFFIX_TOKEN), null)
+            prefsString(key(connectorId, SUFFIX_TOKEN))
                 ?.takeIf { it.isNotBlank() }
         }
 
@@ -940,13 +962,27 @@ class ConnectorStore internal constructor(
         if (scopeBlockedForHash != null) {
             null
         } else {
-            prefs.getString(key(connectorId, SUFFIX_REFRESH), null)
+            prefsString(key(connectorId, SUFFIX_REFRESH))
                 ?.takeIf { it.isNotBlank() }
+        }
+
+    /**
+     * FIX2: connect generation + refresh token captured atomically
+     * under credentialLock. Reading them separately let a
+     * disconnect/reconnect slip between the reads, so a refresh
+     * could spend the NEW credential's refresh token (possibly
+     * rotating it) under the OLD generation and then discard the
+     * result. Refresh token is null while scope-blocked, exactly
+     * like [refreshTokenFor].
+     */
+    fun refreshCredentialSnapshot(connectorId: String): Pair<Long, String?> =
+        synchronized(credentialLock) {
+            generation(connectorId) to refreshTokenFor(connectorId)
         }
 
     /** Raw token read bypassing the scope block; store-internal only. */
     private fun rawTokenFor(connectorId: String): String? =
-        prefs.getString(key(connectorId, SUFFIX_TOKEN), null)
+        prefsString(key(connectorId, SUFFIX_TOKEN))
             ?.takeIf { it.isNotBlank() }
 
     // --- Transient OAuth handshake state (state nonce + PKCE verifier) ---
@@ -1020,11 +1056,11 @@ class ConnectorStore internal constructor(
         synchronized(handshakeLock) { peekOAuthHandshakeLocked(connectorId) }
 
     private fun peekOAuthHandshakeLocked(connectorId: String): OAuthHandshake? {
-        val state = prefs.getString(key(connectorId, SUFFIX_OAUTH_STATE), null)
-        val verifier = prefs.getString(key(connectorId, SUFFIX_OAUTH_VERIFIER), null)
-        val redirectUri = prefs.getString(key(connectorId, SUFFIX_OAUTH_REDIRECT), null)
-        val clientId = prefs.getString(key(connectorId, SUFFIX_OAUTH_CLIENT_ID), null)
-        val startedAt = prefs.getLong(key(connectorId, SUFFIX_OAUTH_AT), 0L)
+        val state = prefsString(key(connectorId, SUFFIX_OAUTH_STATE))
+        val verifier = prefsString(key(connectorId, SUFFIX_OAUTH_VERIFIER))
+        val redirectUri = prefsString(key(connectorId, SUFFIX_OAUTH_REDIRECT))
+        val clientId = prefsString(key(connectorId, SUFFIX_OAUTH_CLIENT_ID))
+        val startedAt = prefsLong(key(connectorId, SUFFIX_OAUTH_AT))
         // An abandoned handshake must not stay valid forever: without an
         // expiry, anyone who later obtains a code for this client could
         // inject it with the still-pending state (account-linking CSRF).
@@ -1044,7 +1080,7 @@ class ConnectorStore internal constructor(
                 connectGeneration = if (
                     prefs.contains(key(connectorId, SUFFIX_OAUTH_GENERATION))
                 ) {
-                    prefs.getLong(key(connectorId, SUFFIX_OAUTH_GENERATION), 0L)
+                    prefsLong(key(connectorId, SUFFIX_OAUTH_GENERATION))
                 } else {
                     null
                 },
@@ -1087,42 +1123,56 @@ class ConnectorStore internal constructor(
             editor.commit()
         }
 
+    // FIX2: type-safe prefs reads. SharedPreferences typed getters
+    // throw ClassCastException when a stored value has another type
+    // (an Int connected_at from an older build / restored backup —
+    // moveRowLocked already anticipates Int rows and preserves them,
+    // after which refresh()'s getLong crashed every store creation).
+    // A wrong-typed value reads as absent / numeric-converted, never
+    // as a crash on the connect path.
+    private fun prefsString(name: String): String? =
+        runCatching { prefs.getString(name, null) }.getOrNull()
+
+    private fun prefsLong(name: String): Long =
+        runCatching { prefs.getLong(name, 0L) }.getOrElse {
+            (runCatching { prefs.all[name] }.getOrNull() as? Number)
+                ?.toLong() ?: 0L
+        }
+
+    private fun prefsBoolean(name: String): Boolean =
+        runCatching { prefs.getBoolean(name, false) }.getOrDefault(false)
+
     private fun refresh() = synchronized(credentialLock) {
         // Pass-5 L3: refresh under credentialLock (re-entrant for
         // callers already holding it) — an init-time refresh racing
         // a save/disconnect could otherwise publish a stale/mixed
         // snapshot (ghost connected+verified after disconnect).
         sharedStatuses.value = Connectors.ALL.associate { def ->
-            val connected = prefs.getString(key(def.id, SUFFIX_TOKEN), null)?.isNotBlank() == true
+            val connected = prefsString(key(def.id, SUFFIX_TOKEN))?.isNotBlank() == true
             def.id to ConnectorStatus(
                 connectorId = def.id,
                 connected = connected,
                 accountLabel = if (connected) {
-                    prefs.getString(key(def.id, SUFFIX_LABEL), null)
-                        ?.let { label ->
-                            if (def.id == Connectors.GITHUB.id) {
-                                label.takeIf { isValidGitHubLogin(it) }
-                            } else {
-                                label
-                            }
-                        }
+                    cleanAccountLabel(
+                        def.id,
+                        prefsString(key(def.id, SUFFIX_LABEL)),
+                    )
                 } else {
                     null
                 },
-                connectedAtEpochMs = if (connected) prefs.getLong(key(def.id, SUFFIX_CONNECTED_AT), 0L) else 0L,
+                connectedAtEpochMs = if (connected) prefsLong(key(def.id, SUFFIX_CONNECTED_AT)) else 0L,
                 // Slice C: while scoping is blocked the card must
                 // not advertise a verified, usable connection.
                 verified = connected && scopeBlockedForHash == null &&
-                    prefs.getBoolean(key(def.id, SUFFIX_VERIFIED), false),
-                expiresAtEpochMs = if (connected) prefs.getLong(key(def.id, SUFFIX_EXPIRES_AT), 0L) else 0L,
+                    prefsBoolean(key(def.id, SUFFIX_VERIFIED)),
+                expiresAtEpochMs = if (connected) prefsLong(key(def.id, SUFFIX_EXPIRES_AT)) else 0L,
                 hasRefreshToken = connected &&
-                    prefs.getString(key(def.id, SUFFIX_REFRESH), null)?.isNotBlank() == true,
+                    prefsString(key(def.id, SUFFIX_REFRESH))?.isNotBlank() == true,
                 grantedScopes = if (connected) {
                     sanitizeStoredScopes(
                         def.id,
-                        prefs.getString(
-                            key(def.id, SUFFIX_GRANTED_SCOPES), null,
-                        )?.split(' ')?.filter { it.isNotBlank() }
+                        prefsString(key(def.id, SUFFIX_GRANTED_SCOPES))
+                            ?.split(' ')?.filter { it.isNotBlank() }
                             ?: emptyList(),
                     )
                 } else {
@@ -1130,19 +1180,33 @@ class ConnectorStore internal constructor(
                 },
                 gitHubWorkflowOptIn = connected &&
                     def.id == Connectors.GITHUB.id &&
-                    prefs.getBoolean(
-                        key(def.id, SUFFIX_WORKFLOW_OPT_IN), false,
-                    ),
+                    prefsBoolean(key(def.id, SUFFIX_WORKFLOW_OPT_IN)),
                 verifyErrorBn = if (connected && scopeBlockedForHash != null) {
                     SCOPE_BLOCKED_VERIFY_ERROR
                 } else if (connected) {
-                    prefs.getString(key(def.id, SUFFIX_VERIFY_ERROR), null)
+                    prefsString(key(def.id, SUFFIX_VERIFY_ERROR))
                         ?.takeIf { it.isNotBlank() }
                 } else {
                     null
                 },
             )
         }
+    }
+
+    /**
+     * FIX2: account label as stored/rendered. GitHub labels keep the
+     * strict login shape; other providers' labels (Gmail address,
+     * Calendar id) lose control characters/newlines and are capped,
+     * so a provider-supplied label cannot forge extra card lines.
+     */
+    private fun cleanAccountLabel(
+        connectorId: String,
+        label: String?,
+    ): String? = if (connectorId == Connectors.GITHUB.id) {
+        label?.takeIf { isValidGitHubLogin(it) }
+    } else {
+        label?.filterNot { it.isISOControl() }?.trim()
+            ?.take(320)?.takeIf { it.isNotBlank() }
     }
 
     /**
@@ -1379,9 +1443,14 @@ class ConnectorConfig(context: Context) {
     fun clientId(connectorId: String): String? {
         val def = Connectors.byId(connectorId)
         val raw = if (def?.isGoogle == true) {
+            // FIX2: a blank stored value (older build / restored
+            // prefs) must not shadow a valid legacy id — `?:` alone
+            // treated "" as present and normalised it to null.
             prefs.getString(KEY_GOOGLE_CLIENT_ID, null)
+                ?.takeIf { it.isNotBlank() }
                 ?: ConnectorDef.GOOGLE_IDS.firstNotNullOfOrNull { legacyId ->
                     prefs.getString("client_id.$legacyId", null)
+                        ?.takeIf { it.isNotBlank() }
                 }
         } else {
             prefs.getString("client_id.$connectorId", null)
@@ -1395,9 +1464,12 @@ class ConnectorConfig(context: Context) {
         }
         // Pass-5 M3: a GitHub value stored before shape validation
         // (e.g. a pasted PAT) is never read back, pre-filled, or
-        // sent as client_id.
-        return if (def?.id == Connectors.GITHUB.id &&
-            normalized != null && !isValidGitHubClientId(normalized)
+        // sent as client_id. FIX2: same for every connector — a
+        // stored Google client secret (GOCSPX-…) or Facebook app
+        // secret was read back, pre-filled into the dialog, and sent
+        // as client_id because only GitHub had the read guard.
+        return if (def != null && normalized != null &&
+            clientIdValidationErrorBn(def, normalized) != null
         ) {
             null
         } else {
@@ -1413,9 +1485,11 @@ class ConnectorConfig(context: Context) {
         val def = Connectors.byId(connectorId)
         // Pass-5 M3: never persist a rejected-shape GitHub value
         // (pasted PAT/client secret) in plaintext prefs, whoever
-        // the caller is. Blank (clear) stays allowed.
-        if (def?.id == Connectors.GITHUB.id &&
-            !clientId.isNullOrBlank() &&
+        // the caller is. Blank (clear) stays allowed. FIX2: the
+        // guard covers every connector, not only GitHub — a Google
+        // client secret pasted into the Google field reached plain
+        // prefs through any caller that skipped UI validation.
+        if (def != null && !clientId.isNullOrBlank() &&
             clientIdValidationErrorBn(def, clientId) != null
         ) {
             return false
@@ -1465,7 +1539,13 @@ class ConnectorConfig(context: Context) {
      * user to save one shared id (which clears the legacy keys).
      */
     fun hasConflictingLegacyGoogleClientIds(): Boolean {
-        if (prefs.getString(KEY_GOOGLE_CLIENT_ID, null) != null) return false
+        // FIX2: blank shared value is absent (see clientId), so
+        // conflicting legacy ids still warn instead of being masked.
+        if (!prefs.getString(KEY_GOOGLE_CLIENT_ID, null)
+                .isNullOrBlank()
+        ) {
+            return false
+        }
         val legacy = ConnectorDef.GOOGLE_IDS.mapNotNull { legacyId ->
             prefs.getString("client_id.$legacyId", null)
                 ?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }

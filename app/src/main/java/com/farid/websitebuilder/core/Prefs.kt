@@ -52,24 +52,37 @@ class Prefs internal constructor(private val prefs: SharedPreferences) {
         if (commit) editor.commit() else editor.apply()
     }
 
+    /** Cap without splitting a surrogate pair (emoji) in half. */
+    private fun capChars(text: String, maxChars: Int): String {
+        if (text.length <= maxChars) return text
+        val cut = if (maxChars > 0 && text[maxChars - 1].isHighSurrogate()) {
+            maxChars - 1
+        } else {
+            maxChars
+        }
+        return text.substring(0, cut)
+    }
+
     // -- Account (display state only, no credentials) ---------------------
 
     var accountEmail: String
         get() = string(KEY_ACCOUNT_EMAIL)
-        set(value) = putString(KEY_ACCOUNT_EMAIL, value, commit = true)
+        set(value) = putString(KEY_ACCOUNT_EMAIL, value.trim(), commit = true)
 
     var accountDisplayName: String
         get() = string(KEY_ACCOUNT_NAME)
-        set(value) = putString(KEY_ACCOUNT_NAME, value, commit = true)
+        set(value) = putString(KEY_ACCOUNT_NAME, value.trim(), commit = true)
 
     val isSignedIn: Boolean get() = accountEmail.isNotBlank()
 
     /**
      * Sign-out: account identity AND the per-account residue (unsent
-     * draft, active session) go together, so the next account on this
-     * device never inherits the previous one's draft or open chat.
-     * Device-level choices (agent mode, free-lane toggle, assistant
-     * name) stay.
+     * draft, active session, standing custom instruction) go
+     * together, so the next account on this device never inherits
+     * the previous one's draft, open chat, or instruction (which is
+     * injected into every turn's prompt and may carry personal or
+     * business detail). Device-level choices (agent mode, free-lane
+     * toggle, assistant name, pinned model) stay.
      */
     fun clearAccount() {
         prefs.edit()
@@ -77,6 +90,7 @@ class Prefs internal constructor(private val prefs: SharedPreferences) {
             .remove(KEY_ACCOUNT_NAME)
             .remove(KEY_ACTIVE_SESSION)
             .remove(KEY_UNSENT_DRAFT)
+            .remove(KEY_CUSTOM_INSTRUCTION)
             .commit()
     }
 
@@ -90,7 +104,12 @@ class Prefs internal constructor(private val prefs: SharedPreferences) {
      */
     var agentMode: AgentMode
         get() = runCatching {
-            AgentMode.valueOf(string(KEY_AGENT_MODE, AgentMode.CODER.name))
+            // Tolerate case/whitespace from an older build instead
+            // of silently resetting the user's mode to CODER.
+            AgentMode.valueOf(
+                string(KEY_AGENT_MODE, AgentMode.CODER.name)
+                    .trim().uppercase(),
+            )
         }.getOrDefault(AgentMode.CODER)
         set(value) = putString(KEY_AGENT_MODE, value.name, commit = true)
 
@@ -124,11 +143,15 @@ class Prefs internal constructor(private val prefs: SharedPreferences) {
     fun setPinnedModel(providerId: String?, model: String?) {
         // One committed edit: provider and model must never be
         // observed from two different picks after a process kill.
+        // Trimmed: a padded provider/model never equals a catalog
+        // row, so the pin silently never matched (Auto behaviour
+        // with a pin shown as set).
+        val provider = providerId?.trim().orEmpty()
         prefs.edit()
-            .putString(KEY_PINNED_MODEL_PROVIDER, providerId.orEmpty())
+            .putString(KEY_PINNED_MODEL_PROVIDER, provider)
             .putString(
                 KEY_PINNED_MODEL_ID,
-                if (providerId.isNullOrBlank()) "" else model.orEmpty(),
+                if (provider.isEmpty()) "" else model?.trim().orEmpty(),
             )
             .commit()
     }
@@ -136,7 +159,9 @@ class Prefs internal constructor(private val prefs: SharedPreferences) {
     /** Assistant display name (rename in the working panel). */
     var assistantName: String
         get() = string(KEY_ASSISTANT_NAME)
-        set(value) = putString(KEY_ASSISTANT_NAME, value)
+        set(value) = putString(
+            KEY_ASSISTANT_NAME, capChars(value.trim(), 200),
+        )
 
     /**
      * User-set standing custom instruction (parity I): injected
@@ -148,14 +173,16 @@ class Prefs internal constructor(private val prefs: SharedPreferences) {
     var customInstruction: String
         get() = string(KEY_CUSTOM_INSTRUCTION)
         set(value) = putString(
-            KEY_CUSTOM_INSTRUCTION, value.trim().take(2_000),
+            KEY_CUSTOM_INSTRUCTION, capChars(value.trim(), 2_000),
         )
 
     // -- Session / UI state -------------------------------------------------
 
     var activeSessionId: String
         get() = string(KEY_ACTIVE_SESSION)
-        set(value) = putString(KEY_ACTIVE_SESSION, value)
+        // Trimmed: a padded id never equals a real session id, so
+        // restore/call-session lookups silently missed.
+        set(value) = putString(KEY_ACTIVE_SESSION, value.trim())
 
     /**
      * Unsent composer text, restored after the app is closed mid-typing.
@@ -168,8 +195,14 @@ class Prefs internal constructor(private val prefs: SharedPreferences) {
 
     /** Last selected main tab: "chat", "preview", "artifacts" or "browser". */
     var lastTab: String
+        // Unknown stored values (older build, partial migration)
+        // read as chat instead of leaking a tab name no caller
+        // recognises; writes of unknown names are stored as chat.
         get() = string(KEY_LAST_TAB, TAB_CHAT)
-        set(value) = putString(KEY_LAST_TAB, value)
+            .takeIf { it in KNOWN_TABS } ?: TAB_CHAT
+        set(value) = putString(
+            KEY_LAST_TAB, value.takeIf { it in KNOWN_TABS } ?: TAB_CHAT,
+        )
 
     companion object {
         private const val FILE_NAME = "website_builder_prefs"
@@ -178,6 +211,9 @@ class Prefs internal constructor(private val prefs: SharedPreferences) {
         const val TAB_PREVIEW = "preview"
         const val TAB_ARTIFACTS = "artifacts"
         const val TAB_BROWSER = "browser"
+
+        private val KNOWN_TABS =
+            setOf(TAB_CHAT, TAB_PREVIEW, TAB_ARTIFACTS, TAB_BROWSER)
 
         private const val KEY_ACCOUNT_EMAIL = "account_email"
         private const val KEY_ACCOUNT_NAME = "account_display_name"

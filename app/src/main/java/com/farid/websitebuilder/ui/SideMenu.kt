@@ -1159,8 +1159,9 @@ class SideMenuView(
         usageRow?.visibility = if (
             !searching || keywordMatches(
                 listOf(
-                    "usage", "token", "quota", "limit", "ব্যবহার",
-                    "টোকেন", "লিমিট",
+                    "usage", "token", "quota", "limit", "api", "key",
+                    "keys", "remaining", "gemini", "groq",
+                    "openrouter", "ব্যবহার", "টোকেন", "লিমিট", "কী",
                 ),
             )
         ) {
@@ -1770,10 +1771,10 @@ class SideMenuView(
         }
     }
 
-    /** Prefix keyword match, min 2 chars: "g"/"ক" must not always
-     *  surface Connectors/WhatsApp. */
+    /** Prefix keyword match; even a 1-char query ("u", "ক") must
+     *  surface its pinned row instead of hiding every row. */
     private fun keywordMatches(keywords: List<String>): Boolean =
-        query.length >= 2 && keywords.any {
+        query.isNotEmpty() && keywords.any {
             it.startsWith(query) || query.startsWith(it)
         }
 

@@ -279,10 +279,15 @@ fun systemPromptFor(
      */
     dependencyContext: String = "",
 ): String {
+    // Defence in depth: engine validation already caps these, but
+    // this builder is also reachable directly — an uncapped goal /
+    // architecture / prompt / file list would blow every slice's
+    // context (and the batch token budget) in one call.
     val filesBlock = if (slice.files.isEmpty()) {
         "(no files assigned)"
     } else {
-        slice.files.joinToString("\n") { "- $it" }
+        slice.files.take(MAX_FILES_PER_SLICE)
+            .joinToString("\n") { "- ${it.take(MAX_FILE_PATH_CHARS)}" }
     }
     val roleRules = when (role) {
         AgentRole.RESEARCH -> """
@@ -372,13 +377,14 @@ fun systemPromptFor(
         must verify or finish. Report failure honestly; never fabricate a
         result, a file, or a check.
 
-        GOAL: $goal
+        GOAL: ${goal.take(MAX_GOAL_CHARS)}
 
         ARCHITECTURE (shared contracts — follow exactly):
-        ${architecture.ifBlank { "(none provided)" }}
+        ${architecture.take(MAX_ARCHITECTURE_CHARS)
+            .ifBlank { "(none provided)" }}
 
         YOUR SLICE: ${slice.title.take(MAX_SLICE_TITLE_CHARS)}
-        ${slice.prompt}$acceptance
+        ${slice.prompt.take(MAX_SLICE_PROMPT_CHARS)}$acceptance
 
         YOUR FILES:
         $filesBlock$dependencies

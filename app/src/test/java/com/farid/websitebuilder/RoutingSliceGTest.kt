@@ -228,4 +228,111 @@ class RoutingSliceGTest {
             Providers.modelLabel(Providers.UNCLOSEAI.id, ""),
         )
     }
+
+    @Test
+    fun substringTrapsDoNotRouteChatToHydrogenCoding() {
+        // Unbounded substrings used to classify plain chat as
+        // CODING (Hydrogen): information (form), important
+        // (import), report (repo), capital (api), exchange
+        // (change), credit (edit), lifestyle (style), reaction
+        // (react), decode (code), address (add), latest (test).
+        val chat = listOf(
+            "give me information about this",
+            "this is important",
+            "write a report summary",
+            "what is the capital of Bangladesh",
+            "exchange rate today",
+            "credit card bill",
+            "healthy lifestyle tips",
+            "reaction to the news",
+            "decode this message",
+            "what is your address",
+            "latest news please",
+            "shopping list for tomorrow",
+        )
+        for (prompt in chat) {
+            assertEquals(
+                prompt, TaskClass.CHAT, Providers.classifyPrompt(prompt),
+            )
+        }
+        // Real coding forms still classify CODING.
+        val coding = listOf(
+            "building websites for shops",
+            "fixing bugs in my apps",
+            "add a button to the form",
+            "update the dashboard pages",
+        )
+        for (prompt in coding) {
+            assertEquals(
+                prompt, TaskClass.CODING, Providers.classifyPrompt(prompt),
+            )
+        }
+    }
+
+    @Test
+    fun negatedBrowserOpenIsNotBrowserWork() {
+        assertEquals(null, Providers.detectBrowserIntent("ব্রাউজার খুলো না"))
+        assertEquals(
+            null, Providers.detectBrowserIntent("don't open the browser"),
+        )
+        assertTrue(Providers.detectBrowserIntent("ব্রাউজার খোলো") != null)
+        assertTrue(Providers.detectBrowserIntent("open youtube") != null)
+    }
+
+    @Test
+    fun bengaliTriviaDoesNotBurnHydrogen() {
+        // কেন matched REASONING (-> PLANNING/Hydrogen) and a bare
+        // coding noun matched CODING: Bengali trivia burned the
+        // Hydrogen chain while its English equivalent is chat.
+        val chat = listOf(
+            "ঢাকা কেন রাজধানী?",
+            "আকাশ নীল কেন?",
+            "বাংলাদেশের রাজধানী কী?",
+            "ওয়েবসাইট কী?",
+            "অ্যাপ কী জিনিস?",
+            "কোড কী?",
+            "দোকান কোথায়?",
+            "গেম কী?",
+            "দোকান খোলা আছে?",
+            "আজ কত তারিখ?",
+            "তুমি কখন আসবে?",
+            "dhaka keno rajdhani",
+            "website ki?",
+            "React কী?",
+        )
+        for (prompt in chat) {
+            assertEquals(
+                prompt, TaskClass.CHAT, Providers.classifyPrompt(prompt),
+            )
+        }
+    }
+
+    @Test
+    fun bengaliWorkQuestionsKeepHydrogenTiers() {
+        // Build verbs, plan/review context, failure reports and
+        // coding-tech comparisons are not trivia.
+        val coding = listOf(
+            "ওয়েবসাইট কীভাবে বানাবো?",
+            "দোকানের ওয়েবসাইট বানাও",
+            "অ্যাপ কেন crash করে?",
+            "কোড কেন কাজ করে না?",
+        )
+        for (prompt in coding) {
+            assertEquals(
+                prompt, TaskClass.CODING, Providers.classifyPrompt(prompt),
+            )
+        }
+        val planning = listOf(
+            "ওয়েবসাইটের পরিকল্পনা কী হবে?",
+            "কোডটা রিভিউ করো",
+            "কোনটা ভালো, React নাকি HTML?",
+            "কোনটা ভালো হবে",
+            "React কেন ভালো?",
+        )
+        for (prompt in planning) {
+            assertEquals(
+                prompt, TaskClass.PLANNING, Providers.classifyPrompt(prompt),
+            )
+        }
+    }
 }

@@ -189,9 +189,11 @@ data class AccountScopeResult(
                 )
             }
             if (corruptDropped > 0) {
+                // Not always "kept": past the quarantine cap (or a
+                // non-string row) the row is dropped, so do not
+                // promise it survives.
                 append(
-                    "Unreadable keys were not deleted — they are kept " +
-                        "separately: $corruptDropped.",
+                    "Unreadable keys were set aside: $corruptDropped.",
                 )
             }
         }.trim()
@@ -1392,7 +1394,13 @@ class KeyStore internal constructor(
 
     /** Rows held in quarantine for other accounts (audit M9). */
     fun quarantinedCount(): Int = synchronized(lock) {
-        safeAllOrNull()?.keys?.count { it.startsWith("q:") } ?: 0
+        // bad: rows (undecodable, pass-5 L3) count too: they are
+        // kept separately exactly like q: rows, and excluding them
+        // left the purge button disabled with no way to delete
+        // them short of clearing app data.
+        safeAllOrNull()?.keys?.count {
+            it.startsWith("q:") || it.startsWith("bad:")
+        } ?: 0
     }
 
     /**
@@ -1402,7 +1410,9 @@ class KeyStore internal constructor(
      */
     fun purgeQuarantined(): Int = synchronized(lock) {
         val all = safeAllOrNull() ?: return -1
-        val names = all.keys.filter { it.startsWith("q:") }
+        val names = all.keys.filter {
+            it.startsWith("q:") || it.startsWith("bad:")
+        }
         if (names.isEmpty()) return 0
         val editor = prefs.edit()
         names.forEach { editor.remove(it) }
@@ -1687,11 +1697,12 @@ class KeyStore internal constructor(
         val stored = storedLocked(id) ?: return false
         runCatching {
             val editor = prefs.edit().remove(prefKey(id))
+            val tombstone = tombstoneKey(stored.value)
             editor.putString(
-                tombstoneKey(stored.value),
+                tombstone,
                 "${if (stored.disabled) "1" else "0"}|${System.currentTimeMillis()}",
             )
-            pruneTombstonesLocked(editor)
+            pruneTombstonesLocked(editor, keepKey = tombstone)
             editor.commit()
         }.getOrDefault(false)
     }
@@ -1702,10 +1713,20 @@ class KeyStore internal constructor(
     private fun tombstoneDisabledLocked(value: String): Boolean =
         safeGet(tombstoneKey(value))?.startsWith("1|") == true
 
-    private fun pruneTombstonesLocked(editor: SharedPreferences.Editor) {
+    private fun pruneTombstonesLocked(
+        editor: SharedPreferences.Editor,
+        keepKey: String,
+    ) {
         val all = safeAllOrNull() ?: return
+        // The tombstone being written is excluded from eviction:
+        // at the cap, re-deleting a key whose OLD tombstone is the
+        // oldest made prune remove(keepKey) after putString(keepKey)
+        // in the same editor, silently dropping the disabled
+        // verdict this delete just recorded — a re-add then
+        // resurrected the dead key enabled. It also double-counted
+        // a rewrite as a new row, evicting one extra.
         val tombstones = all.entries
-            .filter { it.key.startsWith("t:") }
+            .filter { it.key.startsWith("t:") && it.key != keepKey }
             .sortedBy {
                 (it.value as? String)?.substringAfter('|')?.toLongOrNull() ?: 0L
             }

@@ -10,6 +10,9 @@ import java.util.TimeZone
  * text, tool-name labels, permission labels and the share summary are all
  * plain functions over epoch-ms values, so they can be compiled and unit
  * tested on the JVM without the Android SDK (same pattern as core/Models).
+ * The only shared helpers are the pure scrub/cap functions from
+ * ActivityFeed.kt, reused so share text is scrubbed exactly like
+ * on-screen activity text instead of by a second, drifting copy.
  *
  * The UI file maps the app's real sources onto [WorkingTask]:
  * subagent slices (`Wiring.sliceStates`), persisted tool calls
@@ -44,8 +47,18 @@ data class WorkingTask(
     /** Expandable detail shown when the row is tapped. */
     val detail: String = "",
 ) {
-    /** Best single timestamp for grouping/sorting; null = undated live row. */
-    val sortTimeMs: Long? get() = finishedAtMs ?: startedAtMs
+    /**
+     * Best single timestamp for grouping/sorting; null = undated
+     * live row. Non-positive stamps are the persisted "unknown"
+     * sentinel, not the epoch, and a finish before its start
+     * (clock skew on a restored row) must not group the row into
+     * an earlier day than it started.
+     */
+    val sortTimeMs: Long?
+        get() = listOfNotNull(
+            startedAtMs?.takeIf { it > 0L },
+            finishedAtMs?.takeIf { it > 0L },
+        ).maxOrNull()
 
     val isActive: Boolean
         get() = status == WorkingTaskStatus.RUNNING ||
@@ -60,6 +73,9 @@ enum class WorkingDayGroup(val labelBn: String) {
 }
 
 object WorkingPanelData {
+
+    private val CONTROL_CHARS_REGEX = Regex("[\\p{Cc}\\p{Cf}]+")
+    private val WHITESPACE_SPLIT_REGEX = Regex("\\s+")
 
     // ------------------------------------------------------------- grouping
 
@@ -105,16 +121,36 @@ object WorkingPanelData {
         nowMs: Long,
         timeZone: TimeZone = TimeZone.getDefault(),
     ): List<Pair<WorkingDayGroup, List<WorkingTask>>> {
-        val byGroup = tasks.groupBy { dayGroupOf(it.sortTimeMs, nowMs, timeZone) }
+        val byGroup = dedupeTasks(tasks)
+            .groupBy { dayGroupOf(it.sortTimeMs, nowMs, timeZone) }
         return WorkingDayGroup.entries.mapNotNull { group ->
             val rows = byGroup[group]?.sortedWith(taskComparator) ?: return@mapNotNull null
             if (rows.isEmpty()) null else group to rows
         }
     }
 
+    /**
+     * First row per non-blank id wins. The same task merged from
+     * two sources (live + persisted) must not render or count
+     * twice; blank ids are not an identity, so those rows are
+     * all kept.
+     */
+    private fun dedupeTasks(tasks: List<WorkingTask>): List<WorkingTask> {
+        val seen = HashSet<String>()
+        return tasks.filter { task ->
+            task.id.isBlank() || seen.add(task.id)
+        }
+    }
+
     private val taskComparator: Comparator<WorkingTask> =
         compareBy<WorkingTask> { statusRank(it.status) }
-            .thenByDescending { it.sortTimeMs ?: Long.MAX_VALUE }
+            .thenByDescending { task ->
+                // Undated = happening now, so an undated active row
+                // leads its group; an undated finished row has no
+                // claim to "newest" and sinks below dated rows.
+                task.sortTimeMs
+                    ?: if (task.isActive) Long.MAX_VALUE else Long.MIN_VALUE
+            }
 
     private fun statusRank(status: WorkingTaskStatus): Int = when (status) {
         WorkingTaskStatus.RUNNING -> 0
@@ -135,7 +171,9 @@ object WorkingPanelData {
         nowMs: Long,
         timeZone: TimeZone = TimeZone.getDefault(),
     ): List<WorkingTask> =
-        tasks.filter { dayGroupOf(it.sortTimeMs, nowMs, timeZone) == WorkingDayGroup.TODAY }
+        dedupeTasks(tasks).filter {
+            dayGroupOf(it.sortTimeMs, nowMs, timeZone) == WorkingDayGroup.TODAY
+        }
 
     // ------------------------------------------------------------- English text
     // The bn* / *Bn names below are legacy API kept for callers in
@@ -211,6 +249,9 @@ object WorkingPanelData {
         nowMs: Long,
         timeZone: TimeZone = TimeZone.getDefault(),
     ): String {
+        // Non-positive = unknown stamp (legacy/restored rows);
+        // "January 1, 1970" in a history list is never the truth.
+        if (timestampMs <= 0L) return "Unknown"
         val diffMs = (nowMs - timestampMs).coerceAtLeast(0L)
         val minutes = diffMs / 60_000L
         val hours = diffMs / 3_600_000L
@@ -267,7 +308,28 @@ object WorkingPanelData {
         "multi_replace" -> "Edit file"
         "move_file" -> "Move file"
         "delete_dir" -> "Delete folder"
-        "generate_image" -> "Generate image"
+        "generate_image", "generate_image_pollinations" -> "Generate image"
+        "read_skill" -> "Read skill"
+        "list_skills" -> "List skills"
+        "github_list_repos" -> "List GitHub repositories"
+        "github_create_repo" -> "Create GitHub repository"
+        "github_read_file" -> "Read GitHub file"
+        "github_write_file" -> "Write GitHub file"
+        "github_create_branch" -> "Create GitHub branch"
+        "github_push_files" -> "Push files to GitHub"
+        "github_list_issues" -> "List GitHub issues"
+        "github_create_issue" -> "Create GitHub issue"
+        "github_comment_issue" -> "Comment on GitHub issue"
+        "github_list_pull_requests" -> "List GitHub pull requests"
+        "github_create_draft_pull_request" -> "Create draft pull request"
+        "github_actions_runs" -> "Check GitHub Actions runs"
+        "github_list_releases" -> "List GitHub releases"
+        "gmail_list_recent" -> "List recent Gmail messages"
+        "gmail_read_message" -> "Read Gmail message"
+        "google_calendar_list_upcoming" -> "List upcoming calendar events"
+        "google_drive_list_files" -> "List Google Drive files"
+        "multi_replace_file_content" -> "Edit file"
+        "unknown_tool" -> "Unknown tool"
         "plan" -> "Plan"
         "verify_build", "run_check" -> "Verify build"
         "save_memory" -> "Save memory"
@@ -280,7 +342,20 @@ object WorkingPanelData {
         "list_goals" -> "List goals"
         "save_version_snapshot" -> "Save version snapshot"
         "list_versions" -> "List versions"
-        else -> toolName.replace('_', ' ').trim().ifBlank { "Task" }
+        else -> {
+            // Unknown tool: humanise, but never pass raw control
+            // chars/newlines or an unbounded name into a row title.
+            val humanised = toolName
+                .replace(CONTROL_CHARS_REGEX, " ")
+                .replace('_', ' ')
+                .replace(WHITESPACE_SPLIT_REGEX, " ")
+                .trim()
+                .replaceFirstChar { it.uppercase() }
+            ActivityStep.capText(
+                scrubActivityText(humanised).ifBlank { "Task" },
+                80,
+            )
+        }
     }
 
     // ------------------------------------------------------------- permissions
@@ -313,6 +388,10 @@ object WorkingPanelData {
             "Background live call",
             "To keep a live call going while the screen is off",
         )
+        "android.permission.FOREGROUND_SERVICE_SPECIAL_USE" -> PermissionLabel(
+            "Background work (special use)",
+            "To keep long-running agent work going in the background",
+        )
         "android.permission.MODIFY_AUDIO_SETTINGS" -> PermissionLabel(
             "Audio settings",
             "To run the call speaker/microphone correctly",
@@ -326,8 +405,10 @@ object WorkingPanelData {
             "To report unfinished work after a restart",
         )
         else -> PermissionLabel(
-            permission.substringAfterLast('.').replace('_', ' ').lowercase()
-                .replaceFirstChar { it.uppercase() },
+            permission.substringAfterLast('.').replace('_', ' ').trim()
+                .lowercase()
+                .replaceFirstChar { it.uppercase() }
+                .ifBlank { "Permission" },
             "Permission needed for the app to work",
         )
     }
@@ -348,8 +429,11 @@ object WorkingPanelData {
         val done = today.count { it.status == WorkingTaskStatus.DONE }
         val running = today.count { it.status == WorkingTaskStatus.RUNNING }
         val failed = today.count { it.status == WorkingTaskStatus.FAILED }
+        val cancelled = today.count { it.status == WorkingTaskStatus.CANCELLED }
         val builder = StringBuilder()
-        builder.append(sanitizeShareText(assistantName)).append(" — Today's tasks\n")
+        builder.append(
+            sanitizeShareText(assistantName, maxChars = 60, fallback = "Assistant"),
+        ).append(" — Today's tasks\n")
         if (today.isEmpty()) {
             builder.append("No tasks yet today.")
             return builder.toString()
@@ -362,6 +446,9 @@ object WorkingPanelData {
         }
         if (failed > 0) {
             builder.append(", ").append(bnNumber(failed)).append(" failed")
+        }
+        if (cancelled > 0) {
+            builder.append(", ").append(bnNumber(cancelled)).append(" cancelled")
         }
         builder.append("\n")
         for (task in today.take(MAX_SHARE_TASKS)) {
@@ -384,16 +471,34 @@ object WorkingPanelData {
         return builder.toString().trimEnd()
     }
 
-    /** One line, no control chars, no path-like tokens (share privacy). */
-    internal fun sanitizeShareText(text: String): String =
-        text.replace(Regex("[\\p{Cc}\\p{Cf}]+"), " ")
-            .split(Regex("\\s+"))
+    /**
+     * One line, capped, no control chars, no path-like or
+     * email-like tokens, secret shapes scrubbed (share privacy:
+     * a task title echoing "api_key=…" must not leave the phone
+     * via the share sheet, and an unbounded title can blow the
+     * share intent's transaction limit).
+     */
+    internal fun sanitizeShareText(
+        text: String,
+        maxChars: Int = 140,
+        fallback: String = "Task",
+    ): String {
+        val cleaned = scrubActivityText(text)
+            .replace(CONTROL_CHARS_REGEX, " ")
+            .split(WHITESPACE_SPLIT_REGEX)
             .filter { it.isNotBlank() }
             .joinToString(" ") { token ->
-                if (token.contains('/') || token.contains('\\')) "…" else token
+                when {
+                    token.contains('/') || token.contains('\\') -> "…"
+                    // Email-like token (account detail, per doc above).
+                    token.contains('@') &&
+                        token.substringAfter('@').contains('.') -> "…"
+                    else -> token
+                }
             }
-            .ifBlank { "Task" }
+            .ifBlank { fallback }
+        return ActivityStep.capText(cleaned, maxChars.coerceAtLeast(1))
+    }
 
-    private const val DAY_MS = 86_400_000L
     private const val MAX_SHARE_TASKS = 12
 }

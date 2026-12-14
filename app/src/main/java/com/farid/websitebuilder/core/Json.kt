@@ -257,14 +257,29 @@ object Json {
             require(!map.containsKey(key)) {
                 "Duplicate JSON object key: $key"
             }
-            map[key] = fromPlain(value)
+            // Depth 1: the object being built is itself a container,
+            // so a MAX_DEPTH-deep value must fail HERE, not build a
+            // MAX_DEPTH+1 tree that only stringify/toPlain reject.
+            map[key] = fromPlain(
+                value, 1,
+                java.util.Collections.newSetFromMap(
+                    java.util.IdentityHashMap(),
+                ),
+            )
         }
         return JsonValue.Obj(map)
     }
 
     /** Builds a JSON array; values may be plain or [JsonValue]. */
     fun arr(vararg values: Any?): JsonValue.Arr =
-        JsonValue.Arr(values.map { fromPlain(it) })
+        JsonValue.Arr(values.map {
+            fromPlain(
+                it, 1,
+                java.util.Collections.newSetFromMap(
+                    java.util.IdentityHashMap(),
+                ),
+            )
+        })
 
     /**
      * Converts plain Kotlin values into a [JsonValue] tree.
@@ -282,6 +297,7 @@ object Json {
         // them here a primitive array at the boundary sat one level
         // deeper than the aligned cap.
         if (value is Map<*, *> || value is Iterable<*> ||
+            value is Sequence<*> ||
             value is Array<*> || value is IntArray || value is LongArray ||
             value is DoubleArray || value is FloatArray ||
             value is BooleanArray || value is ByteArray ||
@@ -315,6 +331,14 @@ object Json {
             }
             is Iterable<*> -> withPath(value, path) {
                 JsonValue.Arr(value.map { fromPlain(it, depth + 1, path) })
+            }
+            // A Sequence is a container, not an unknown type: it
+            // used to fall through to toString() and serialise as
+            // its identity string instead of its elements.
+            is Sequence<*> -> withPath(value, path) {
+                JsonValue.Arr(
+                    value.map { fromPlain(it, depth + 1, path) }.toList(),
+                )
             }
             is Array<*> -> withPath(value, path) {
                 JsonValue.Arr(value.map { fromPlain(it, depth + 1, path) })
@@ -383,6 +407,7 @@ object Json {
         path: MutableSet<Any>,
     ) {
         if (value is Map<*, *> || value is Iterable<*> ||
+            value is Sequence<*> ||
             value is Array<*> || value is IntArray || value is LongArray ||
             value is DoubleArray || value is FloatArray ||
             value is BooleanArray || value is ByteArray ||
@@ -422,6 +447,16 @@ object Json {
                 sb.append('}')
             }
             is Iterable<*> -> withPath(value, path) {
+                sb.append('[')
+                var first = true
+                for (item in value) {
+                    if (!first) sb.append(',')
+                    first = false
+                    writeValue(sb, item, depth + 1, path)
+                }
+                sb.append(']')
+            }
+            is Sequence<*> -> withPath(value, path) {
                 sb.append('[')
                 var first = true
                 for (item in value) {
@@ -773,7 +808,10 @@ fun Map<String, Any?>.bool(key: String, default: Boolean = false): Boolean =
     (this[key] as? Boolean) ?: default
 
 fun Map<String, Any?>.double(key: String, default: Double = 0.0): Double =
-    (this[key] as? Number)?.toDouble()?.takeUnless { it.isNaN() } ?: default
+    // Non-finite is "no value" like NaN in long()/int() below: plain
+    // JSON values cannot hold Infinity, so handing it back only
+    // deferred the surprise to a later stringify-as-null.
+    (this[key] as? Number)?.toDouble()?.takeIf { it.isFinite() } ?: default
 
 fun Map<String, Any?>.long(key: String, default: Long = 0L): Long =
     (this[key] as? Number)?.let { number ->
@@ -820,7 +858,12 @@ fun Map<String, Any?>.int(key: String, default: Int = 0): Int =
 
 @Suppress("UNCHECKED_CAST")
 fun Map<String, Any?>.objMap(key: String): Map<String, Any?>? =
-    this[key] as? Map<String, Any?>
+    // Validate the keys, not just the map shape: an unchecked cast
+    // of a Map<Int, *> handed callers a Map<String, Any?> whose
+    // first key read threw ClassCastException far from here.
+    (this[key] as? Map<*, *>)
+        ?.takeIf { map -> map.keys.all { it is String } }
+        as? Map<String, Any?>
 
 @Suppress("UNCHECKED_CAST")
 fun Map<String, Any?>.arrList(key: String): List<Any?> =

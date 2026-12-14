@@ -18,14 +18,17 @@ import android.os.Looper
 import android.speech.RecognizerIntent
 import android.view.Gravity
 import android.text.Editable
+import android.text.InputType
 import android.text.TextWatcher
 import android.view.View
 import android.view.ViewGroup
+import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.EditText
+import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -42,7 +45,6 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.farid.websitebuilder.R
-import com.farid.websitebuilder.agents.SliceStatus
 import com.farid.websitebuilder.auth.SiteClient
 import com.farid.websitebuilder.bg.AgentWorkService
 import com.farid.websitebuilder.bg.LiveCallService
@@ -54,6 +56,7 @@ import com.farid.websitebuilder.health.ApiHealthChecker
 import com.farid.websitebuilder.health.HealthScheduler
 import com.farid.websitebuilder.health.HealthUi
 import com.farid.websitebuilder.net.ModelCatalog
+import com.farid.websitebuilder.net.ModelChoice
 import com.farid.websitebuilder.net.ModelChoiceKind
 import com.farid.websitebuilder.net.RenderWake
 import com.farid.websitebuilder.net.RenderWakeState
@@ -110,6 +113,69 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.Locale
 import java.util.UUID
 import kotlin.coroutines.resume
+
+/** One rendered row of the header model selector. */
+internal data class ModelSelectorRow(
+    /** Section header text; non-null only on header rows. */
+    val section: String?,
+    /** The model; null only on header rows. */
+    val choice: ModelChoice?,
+    val selected: Boolean = false,
+)
+
+/**
+ * Group + filter the model catalog for the selector dialog.
+ * The flat single-choice list had no sections, no search and
+ * never scrolled to the pinned model, so with every free lane +
+ * own-key Gemini/Groq/OpenRouter + live model listed the pin
+ * was effectively unfindable. Pure, so it is unit-testable.
+ * A stale pin (model left the catalog) selects Auto, matching
+ * [ModelCatalog.headerLabel].
+ */
+internal fun buildModelSelectorRows(
+    choices: List<ModelChoice>,
+    query: String,
+    pinnedProvider: String,
+    pinnedModel: String,
+): List<ModelSelectorRow> {
+    val pinKnown = choices.any { choice ->
+        choice.ref != null &&
+            choice.ref.providerId == pinnedProvider &&
+            choice.ref.model == pinnedModel
+    }
+    fun sectionOf(choice: ModelChoice): String = when (choice.kind) {
+        ModelChoiceKind.AUTO -> "Auto"
+        ModelChoiceKind.FREE -> "Free lanes (no key needed)"
+        ModelChoiceKind.OWN -> "Your keys · " +
+            choice.detail.substringAfter("·", "Own key").trim()
+        ModelChoiceKind.LIVE -> "Live call models"
+    }
+    val tokens = query.trim().lowercase(Locale.ROOT)
+        .split(Regex("\\s+")).filter { it.isNotEmpty() }
+    val rows = mutableListOf<ModelSelectorRow>()
+    var lastSection: String? = null
+    for (choice in choices) {
+        val haystack = listOf(
+            choice.title, choice.detail, choice.kind.name,
+            choice.ref?.providerId.orEmpty(),
+            choice.ref?.model.orEmpty(),
+        ).joinToString(" ").lowercase(Locale.ROOT)
+        if (!tokens.all { it in haystack }) continue
+        val section = sectionOf(choice)
+        if (section != lastSection) {
+            rows += ModelSelectorRow(section = section, choice = null)
+            lastSection = section
+        }
+        val selected = if (choice.ref == null) {
+            !pinKnown
+        } else {
+            choice.ref.providerId == pinnedProvider &&
+                choice.ref.model == pinnedModel
+        }
+        rows += ModelSelectorRow(null, choice, selected)
+    }
+    return rows
+}
 
 /**
  * মূল স্ক্রিন (S9): ড্রয়ারে সেশন, ট্যাব চ্যাট/প্রিভিউ/ফাইল/ব্রাউজার/কী/কানেক্টর,
@@ -385,18 +451,16 @@ class MainActivity : AppCompatActivity() {
     /** Composer "+" ছবি/ফাইল সংযুক্তি (setupComposer-এ তৈরি)। */
     private var attachmentPicker: AttachmentPicker? = null
 
-    /** Persisted slice rows restored for the open chat (feed shows
-     *  these when no live batch is publishing for it). */
+    /** Persisted slice rows restored for the open chat; read by
+     *  the working panel through its restoredSlices hook. */
     private var restoredSliceStates:
         List<com.farid.websitebuilder.agents.SliceState> = emptyList()
     private var restoredSliceSessionId: String = ""
 
     /**
-     * Re-render the activity feed for the open chat; set by
-     * setupActivityFeed, called after a restore lands. True = a
-     * live main-agent tool/done/error event for the open chat just
-     * landed, so its ToolStep snapshot may take the feed over when
-     * no delegate slices are running.
+     * Tap-only activity hook (see setupActivityFeed): retained
+     * for event/session call sites; activity renders only in
+     * the is-working panel, never pinned over the chat.
      */
     private var refreshActivityFeed: ((Boolean) -> Unit)? = null
 
@@ -413,6 +477,40 @@ class MainActivity : AppCompatActivity() {
 
     /** Chat the service says is running right now, or null. */
     private var runningChatId: String? = null
+
+    /**
+     * Chat whose turn just ended (done/error/cancel), with how.
+     * The done/error broadcast can land before the service-state
+     * collector clears [runningChatId]; without this marker the
+     * thinking-row sync in [refreshWorkingUi] would re-show a
+     * fresh running row after finishing it. Cleared on the next
+     * send, live-call user turn, or new running job for the chat.
+     */
+    private var thinkingFinishedSessionId: String? = null
+    private var thinkingFinishedFailed = false
+    private var thinkingFinishedCancelled = false
+    private var thinkingFinishedError: String = ""
+
+    private fun markThinkingFinished(
+        sessionId: String,
+        failed: Boolean = false,
+        cancelled: Boolean = false,
+        errorSummary: String = "",
+    ) {
+        thinkingFinishedSessionId = sessionId
+        thinkingFinishedFailed = failed
+        thinkingFinishedCancelled = cancelled
+        thinkingFinishedError = errorSummary
+    }
+
+    private fun clearThinkingFinished(sessionId: String) {
+        if (thinkingFinishedSessionId == sessionId) {
+            thinkingFinishedSessionId = null
+            thinkingFinishedFailed = false
+            thinkingFinishedCancelled = false
+            thinkingFinishedError = ""
+        }
+    }
 
     /** Chats with a turn sent from here not yet confirmed finished
      *  (covers the gap before the service state flow catches up and
@@ -562,6 +660,13 @@ class MainActivity : AppCompatActivity() {
         tvTitle = findViewById(R.id.tvTitle)
         tvModel = findViewById(R.id.tvModel)
         tvModel.setOnClickListener { showModelSelector() }
+        // Tap-only activity: the status line is a tap target for
+        // the is-working panel, like the header/bubble avatars.
+        tvStatus.isClickable = true
+        tvStatus.isFocusable = true
+        tvStatus.contentDescription =
+            "Status — tap to see what the assistant is doing"
+        tvStatus.setOnClickListener { showWorkingPanel() }
         refreshModelLabel()
         avatarHeader = findViewById(R.id.avatarHeader)
         avatarHeader.showStatusDot = true
@@ -1149,6 +1254,7 @@ class MainActivity : AppCompatActivity() {
         // recreation (theme flip, font-scale change).
         if (!startupServicesDone) {
             startupServicesDone = true
+            restoreSitePairingIfNeeded()
             PushTokenRegistrar.registerCurrentToken(this)
             val healthSnapshot = runCatching {
                 com.farid.websitebuilder.health.HealthStore(this).load()
@@ -1369,301 +1475,28 @@ class MainActivity : AppCompatActivity() {
                 sendUserText(option)
             }
         })
+        // In-chat assistant avatar/header tap opens the working
+        // panel — the only place tool activity is visible. This
+        // was never wired, so bubble avatars were dead taps.
+        chatAdapter.onAvatarClick = { showWorkingPanel() }
         rvChat.layoutManager = LinearLayoutManager(this).apply { stackFromEnd = true }
         rvChat.adapter = chatAdapter
         setupActivityFeed()
     }
 
     /**
-     * Activity checklist pinned above the chat list (W1): delegate
-     * slices fed live from [Wiring.sliceStates] filtered to the open
-     * chat (persisted rows restored on select when nothing is live),
-     * and — when no slices are running — the main agent's own
-     * ToolStep snapshot for the open chat's latest turn. Built in
-     * code so the layout file is untouched; the feed scrolls
-     * internally past ~38% of the page.
+     * Tap-only activity: tool steps / subagent slices never pin
+     * above (or inside) the chat. They live in the is-working
+     * panel, opened by tapping the header avatar, an assistant
+     * bubble avatar/header, or the status line. The old pinned
+     * ActivityFeed auto-surfaced every tool step over the chat
+     * (38% of the screen), contradicting that policy; the feed
+     * refresh hook is kept as a no-op so event/session call
+     * sites stay valid; restored slice state reaches the panel
+     * through the restoredSlices hook in showWorkingPanel.
      */
     private fun setupActivityFeed() {
-        val pageChat = findViewById<FrameLayout>(R.id.pageChat)
-        val feed = ActivityFeedView(this)
-        val feedScroll = ScrollView(this).apply {
-            visibility = View.GONE
-            setBackgroundColor(
-                ContextCompat.getColor(this@MainActivity, R.color.surface)
-            )
-            addView(
-                feed,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                ),
-            )
-        }
-        // Re-parent chat list + empty state under a column: feed on
-        // top, chat below. Their layout params are rebuilt to match.
-        pageChat.removeView(rvChat)
-        pageChat.removeView(emptyChat)
-        val chatFrame = FrameLayout(this).apply {
-            addView(
-                rvChat,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                ),
-            )
-            addView(
-                emptyChat,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                ),
-            )
-        }
-        val column = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(
-                feedScroll,
-                LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    (resources.displayMetrics.heightPixels * 0.38f).toInt(),
-                ),
-            )
-            addView(
-                chatFrame,
-                LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
-                ),
-            )
-        }
-        pageChat.addView(
-            column,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            ),
-        )
-        // Cap the feed at 38% of the *column* (not the display): with
-        // the keyboard open the column shrinks (adjustResize) but
-        // displayMetrics.heightPixels does not, so a display-based
-        // height would squeeze the chat to zero.
-        column.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
-            val target = ((bottom - top) * 0.38f).toInt()
-            val lp = feedScroll.layoutParams
-            if (target > 0 && lp.height != target) {
-                lp.height = target
-                feedScroll.layoutParams = lp
-            }
-        }
-        var hideJob: kotlinx.coroutines.Job? = null
-        var tickerJob: kotlinx.coroutines.Job? = null
-        var terminalSinceMs = 0L
-        var terminalStates: List<com.farid.websitebuilder.agents.SliceState>? =
-            null
-        var renderGeneration = 0
-        // Main-agent ToolStep feed state: only a live tool/done/error
-        // event for a chat arms it, so restored history steps never
-        // pin the feed on chat open. Slices running disarm it; the
-        // next live event after they finish re-arms it.
-        var toolFeedActive = false
-        var toolFeedSessionId = ""
-        var toolFeedTouchedAtMs = 0L
-        // Only the OPEN chat's slices render: live rows filtered by
-        // sessionId, else the persisted rows restored on select.
-        // Another chat's batch must never show in this chat's feed.
-        fun renderActivityFeed(
-            allStates: List<com.farid.websitebuilder.agents.SliceState>,
-            liveToolEvent: Boolean = false,
-        ) {
-            val generation = ++renderGeneration
-            val nowMs = System.currentTimeMillis()
-            if (liveToolEvent) {
-                toolFeedSessionId = currentSessionId
-                toolFeedTouchedAtMs = nowMs
-            }
-            val live = Wiring.sliceStatesForSession(
-                allStates, currentSessionId,
-            )
-            if (live.isNotEmpty()) {
-                // Keep the restore fallback at the latest batch, so
-                // the linger-clear cannot resurrect an older one.
-                restoredSliceStates = live
-                restoredSliceSessionId = currentSessionId
-            }
-            val states = live.ifEmpty {
-                if (restoredSliceSessionId == currentSessionId) {
-                    restoredSliceStates
-                } else {
-                    emptyList()
-                }
-            }
-            val slicesActive = states.any { !it.status.isTerminal }
-            if (liveToolEvent && !slicesActive) toolFeedActive = true
-            if (slicesActive) toolFeedActive = false
-            // Main-agent steps of the latest turn only (after the
-            // last user bubble), capped like the saved-state copy.
-            // The adapter must actually be showing this chat: during
-            // the post-switch load window it still holds the old one.
-            val toolSteps = if (
-                toolFeedActive &&
-                toolFeedSessionId == currentSessionId &&
-                currentSessionId.isNotBlank() &&
-                displayedSessionId == currentSessionId &&
-                ::chatAdapter.isInitialized
-            ) {
-                val items = chatAdapter.snapshot()
-                val lastUser = items.indexOfLast {
-                    it is ChatItem.Message &&
-                        it.role == ChatItem.Role.USER
-                }
-                items.drop(lastUser + 1)
-                    .filterIsInstance<ChatItem.ToolStep>()
-                    .takeLast(30)
-            } else {
-                emptyList()
-            }
-            val toolRunning = toolSteps.any {
-                it.status == ChatItem.ToolStatus.RUNNING
-            }
-            val chatWorking = runningChatId == currentSessionId ||
-                currentSessionId in localWorkingChatIds
-            // A RUNNING step whose finish event was missed (stopped
-            // activity) must not pin the feed forever: past ten
-            // minutes with no live event and no working chat, it is
-            // stale. A genuinely long tool keeps the chat working.
-            val showTools = toolSteps.isNotEmpty() &&
-                (nowMs - toolFeedTouchedAtMs < 60_000L ||
-                    (toolRunning && (chatWorking ||
-                        nowMs - toolFeedTouchedAtMs < 600_000L)))
-            if (!showTools && toolFeedActive && !slicesActive &&
-                toolFeedSessionId == currentSessionId &&
-                displayedSessionId == currentSessionId
-            ) {
-                // Expired (or the new turn has no steps yet): fall
-                // back to the slice checklist / hidden feed.
-                toolFeedActive = false
-            }
-            // Elapsed-time ticker only while a slice actually runs
-            // (was a perpetual 1s wakeup for the activity's life).
-            // ToolSteps carry no timestamps, so they never tick.
-            val anyRunning = !showTools && states.any {
-                it.status == SliceStatus.RUNNING ||
-                    it.status == SliceStatus.MERGING
-            }
-            if (anyRunning && tickerJob?.isActive != true) {
-                tickerJob = lifecycleScope.launch {
-                    while (isActive &&
-                        lifecycle.currentState
-                            .isAtLeast(Lifecycle.State.STARTED)
-                    ) {
-                        delay(1000)
-                        feed.tick()
-                    }
-                }
-            } else if (!anyRunning) {
-                tickerJob?.cancel()
-                tickerJob = null
-            }
-            hideJob?.cancel()
-            if (showTools) {
-                feed.submitSteps(
-                    toolSteps.map { step ->
-                        ActivityStep(
-                            id = "tool-" + step.id,
-                            title = ActivityStep.capText(step.title, 200),
-                            agentLabel = "Main agent",
-                            status = when (step.status) {
-                                ChatItem.ToolStatus.RUNNING ->
-                                    ActivityStepStatus.RUNNING
-                                ChatItem.ToolStatus.FAILED ->
-                                    ActivityStepStatus.FAILED
-                                ChatItem.ToolStatus.DONE,
-                                ChatItem.ToolStatus.INFO ->
-                                    ActivityStepStatus.DONE
-                            },
-                            detail = ActivityStep.capText(step.detail, 2_000),
-                            error = if (
-                                step.status == ChatItem.ToolStatus.FAILED
-                            ) {
-                                step.detail.takeIf { it.isNotBlank() }
-                                    ?.let { ActivityStep.capText(it, 2_000) }
-                            } else {
-                                null
-                            },
-                        )
-                    }
-                )
-                feedScroll.visibility = View.VISIBLE
-                if (toolRunning && !chatWorking) {
-                    // Re-check at the stale-running deadline above.
-                    val remaining = 600_000L - (nowMs - toolFeedTouchedAtMs)
-                    if (remaining > 0) {
-                        hideJob = lifecycleScope.launch {
-                            delay(remaining)
-                            if (renderGeneration == generation) {
-                                renderActivityFeed(Wiring.sliceStates.value)
-                            }
-                        }
-                    }
-                }
-                if (!toolRunning) {
-                    // Finished steps linger a minute from the last
-                    // live event (done/error re-touch it), then give
-                    // the chat its space back.
-                    val remaining = 60_000L - (nowMs - toolFeedTouchedAtMs)
-                    if (remaining <= 0) {
-                        toolFeedActive = false
-                        feedScroll.visibility = View.GONE
-                    } else {
-                        hideJob = lifecycleScope.launch {
-                            delay(remaining)
-                            if (renderGeneration == generation) {
-                                toolFeedActive = false
-                                feedScroll.visibility = View.GONE
-                            }
-                        }
-                    }
-                }
-                return
-            }
-            feedScroll.visibility =
-                if (states.isEmpty()) View.GONE else View.VISIBLE
-            if (states.isNotEmpty()) feed.submitSlices(states)
-            // Finished checklist lingers a minute for reading,
-            // then gives the chat its space back. The minute is
-            // measured from when the batch first went terminal,
-            // not restarted by every STARTED re-collect.
-            if (states.isNotEmpty() && states.all { it.status.isTerminal }) {
-                if (terminalStates != states) {
-                    terminalStates = states
-                    terminalSinceMs = System.currentTimeMillis()
-                }
-                val remaining = 60_000L -
-                    (System.currentTimeMillis() - terminalSinceMs)
-                if (remaining <= 0) {
-                    feedScroll.visibility = View.GONE
-                } else {
-                    hideJob = lifecycleScope.launch {
-                        delay(remaining)
-                        if (renderGeneration == generation) {
-                            feedScroll.visibility = View.GONE
-                        }
-                    }
-                }
-            } else {
-                terminalStates = null
-                terminalSinceMs = 0L
-            }
-        }
-        refreshActivityFeed = { liveToolEvent ->
-            renderActivityFeed(Wiring.sliceStates.value, liveToolEvent)
-        }
-        lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
-                Wiring.sliceStates.collect { states ->
-                    renderActivityFeed(states)
-                }
-            }
-        }
+        refreshActivityFeed = { }
     }
 
     /** Auto-scroll only when already near the bottom: a streaming
@@ -1704,7 +1537,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshEmptyState() {
-        emptyChat.visibility = if (chatAdapter.isEmpty) View.VISIBLE else View.GONE
+        // Activity-only store (first turn running, no bubble yet)
+        // is not an empty chat: the empty overlay must not cover
+        // the working state.
+        emptyChat.visibility = if (
+            chatAdapter.isEmpty && !agentWorking
+        ) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
     }
 
     /**
@@ -1784,9 +1626,9 @@ class MainActivity : AppCompatActivity() {
         localWorkingChatIds.add(currentSessionId)
         localWorkingSinceMs[currentSessionId] =
             System.currentTimeMillis()
+        clearThinkingFinished(currentSessionId)
         confirmationDeniedSessionIds.remove(currentSessionId)
         refreshWorkingUi()
-        // New turn: the previous turn's steps leave the pinned feed.
         refreshActivityFeed?.invoke(false)
         watchLocalWorking(currentSessionId)
         // In-context notification ask: first background job, when
@@ -1874,6 +1716,12 @@ class MainActivity : AppCompatActivity() {
             }
             localWorkingChatIds.remove(currentSessionId)
             localWorkingSinceMs.remove(currentSessionId)
+            markThinkingFinished(
+                currentSessionId,
+                failed = true,
+                errorSummary =
+                    "The assistant's background service hasn't started yet.",
+            )
             refreshWorkingUi()
             appendItem(
                 ChatItem.Message(
@@ -2089,6 +1937,7 @@ class MainActivity : AppCompatActivity() {
         when (intent.getStringExtra(EXTRA_TYPE)) {
             // লাইভ কলে বলা কথা (core/App-এর listener পাঠায়)।
             "user" -> {
+                clearThinkingFinished(currentSessionId)
                 confirmationDeniedSessionIds.remove(currentSessionId)
                 val text = intent.getStringExtra(EXTRA_TEXT).orEmpty()
                 if (text.isNotBlank()) {
@@ -2120,6 +1969,15 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             "tool" -> {
+                val toolStatus = when (
+                    intent.getStringExtra(EXTRA_STATUS)
+                ) {
+                    "done" -> ChatItem.ToolStatus.DONE
+                    "failed", "error" -> ChatItem.ToolStatus.FAILED
+                    "info" -> ChatItem.ToolStatus.INFO
+                    else -> ChatItem.ToolStatus.RUNNING
+                }
+                val nowMs = System.currentTimeMillis()
                 chatAdapter.upsertToolStep(
                     ChatItem.ToolStep(
                         id = intent.getStringExtra(EXTRA_STEP_ID)
@@ -2128,18 +1986,41 @@ class MainActivity : AppCompatActivity() {
                             ?: intent.getStringExtra(EXTRA_TEXT)
                             ?: "Working…",
                         detail = intent.getStringExtra(EXTRA_DETAIL).orEmpty(),
-                        status = when (intent.getStringExtra(EXTRA_STATUS)) {
-                            "done" -> ChatItem.ToolStatus.DONE
-                            "failed", "error" -> ChatItem.ToolStatus.FAILED
-                            "info" -> ChatItem.ToolStatus.INFO
-                            else -> ChatItem.ToolStatus.RUNNING
+                        status = toolStatus,
+                        // Broadcasts carry no timestamps; stamp
+                        // first-seen/finish here (adapter merge
+                        // keeps the earliest start) so the panel
+                        // shows real elapsed/duration.
+                        startedAtMs = nowMs,
+                        finishedAtMs = if (
+                            toolStatus == ChatItem.ToolStatus.RUNNING
+                        ) {
+                            null
+                        } else {
+                            nowMs
                         },
                     ),
                     currentSessionId,
                 )
+                if (toolStatus == ChatItem.ToolStatus.RUNNING &&
+                    thinkingFinishedSessionId != currentSessionId
+                ) {
+                    // Thinking row (panel) follows the live tool;
+                    // label capped, timer keeps the turn start.
+                    chatAdapter.updateWorking(
+                        sessionId = currentSessionId,
+                        label = (
+                            intent.getStringExtra(EXTRA_TITLE)
+                                ?: intent.getStringExtra(EXTRA_TEXT)
+                                ?: getString(R.string.agent_working)
+                            ).take(80),
+                        phase = ChatItem.ThinkingPhase.WORKING,
+                        startedAtMs =
+                            localWorkingSinceMs[currentSessionId],
+                    )
+                }
                 refreshEmptyState()
-                // Pinned feed follows the main agent's steps when
-                // no delegate slices are running.
+                // Tap-only: steps go to the working panel store.
                 refreshActivityFeed?.invoke(true)
                 scrollChatToBottomIfNear()
             }
@@ -2159,6 +2040,12 @@ class MainActivity : AppCompatActivity() {
                 localWorkingSinceMs.remove(currentSessionId)
                 retainedTurnBySession.remove(currentSessionId)
                 statusBySession[currentSessionId] = "Something went wrong"
+                markThinkingFinished(
+                    currentSessionId,
+                    failed = true,
+                    errorSummary = intent.getStringExtra(EXTRA_TEXT)
+                        ?: getString(R.string.error_generic),
+                )
                 refreshWorkingUi()
                 appendItem(
                     ChatItem.Message(
@@ -2173,7 +2060,6 @@ class MainActivity : AppCompatActivity() {
                         ),
                     )
                 )
-                // Linger the finished steps from the turn's end.
                 refreshActivityFeed?.invoke(true)
             }
             "done" -> {
@@ -2184,13 +2070,16 @@ class MainActivity : AppCompatActivity() {
                 localWorkingChatIds.remove(currentSessionId)
                 localWorkingSinceMs.remove(currentSessionId)
                 retainedTurnBySession.remove(currentSessionId)
+                markThinkingFinished(
+                    currentSessionId,
+                    cancelled = wasCancelledQueued,
+                )
                 statusBySession[currentSessionId] = if (wasCancelledQueued) {
                     "Queued job cancelled"
                 } else {
                     getString(R.string.agent_done)
                 }
                 refreshWorkingUi()
-                // Linger the finished steps from the turn's end.
                 refreshActivityFeed?.invoke(true)
                 previewFragment?.refresh()
                 refreshFilesFragment()
@@ -2252,6 +2141,75 @@ class MainActivity : AppCompatActivity() {
             }
             btnSend.contentDescription = btnSend.text
         }
+        if (::chatAdapter.isInitialized) {
+            // In-chat working chip follows the open chat only;
+            // another chat running must not mark this bubble.
+            chatAdapter.setAssistantState(
+                chatAdapter.assistantName,
+                working = currentRunning || currentQueued,
+                label = when {
+                    currentRunning -> serviceStatus
+                        ?.takeIf { it.isNotBlank() }
+                        ?: getString(R.string.agent_working)
+                    currentQueued -> "Queued"
+                    else -> ""
+                },
+            )
+            // Thinking row lifecycle: this sync is what creates /
+            // updates / finishes the per-chat row the working
+            // panel reads (liveThinking) — nothing else called
+            // showWorking/hideWorking, so the panel's thinking
+            // section was always empty. The row itself stays
+            // tap-only (hidden from the transcript); the avatar
+            // working chip + header/status/avatar tap surface it.
+            // Idempotent in the adapter, so calling it on every
+            // refresh does not churn binds or move the timer.
+            when {
+                thinkingFinishedSessionId == currentSessionId ->
+                    chatAdapter.hideWorking(
+                        sessionId = currentSessionId,
+                        failed = thinkingFinishedFailed,
+                        cancelled = thinkingFinishedCancelled,
+                        errorSummary = thinkingFinishedError,
+                        keepRow = true,
+                    )
+                currentQueued -> chatAdapter.showWorking(
+                    sessionId = currentSessionId,
+                    label = "Queued…",
+                    phase = ChatItem.ThinkingPhase.WAITING,
+                    startedAtMs =
+                        localWorkingSinceMs[currentSessionId],
+                )
+                currentRunning -> {
+                    val row = chatAdapter.workingRow(currentSessionId)
+                    val status = serviceStatus
+                        ?.takeIf { it.isNotBlank() }
+                    chatAdapter.showWorking(
+                        sessionId = currentSessionId,
+                        label = status
+                            ?: row?.takeIf {
+                                it.isRunning &&
+                                    it.phase ==
+                                    ChatItem.ThinkingPhase.WORKING
+                            }?.label
+                            ?: getString(R.string.agent_thinking),
+                        phase = when {
+                            status != null ->
+                                ChatItem.ThinkingPhase.WORKING
+                            else -> row?.takeIf { it.isRunning }?.phase
+                                ?: ChatItem.ThinkingPhase.THINKING
+                        },
+                        startedAtMs =
+                            localWorkingSinceMs[currentSessionId],
+                    )
+                }
+                else -> chatAdapter.hideWorking(
+                    sessionId = currentSessionId,
+                    keepRow = true,
+                )
+            }
+            if (::emptyChat.isInitialized) refreshEmptyState()
+        }
         if (::tvStatus.isInitialized) {
             tvStatus.text = when {
                 currentRunning -> serviceStatus?.takeIf { it.isNotBlank() }
@@ -2285,6 +2243,10 @@ class MainActivity : AppCompatActivity() {
         sideMenu = SideMenu.installInto(
             findViewById(R.id.drawerPanel),
             SideMenuCallbacks(
+                onOpenUsage = {
+                    drawer.closeDrawer(Gravity.START)
+                    UsageUi.show(this@MainActivity)
+                },
                 onOpenConnectors = {
                     drawer.closeDrawer(Gravity.START)
                     tabLayout.getTabAt(TAB_CONNECTORS)?.select()
@@ -2568,55 +2530,249 @@ class MainActivity : AppCompatActivity() {
     private fun showModelSelector() {
         val prefs = Prefs.get(this)
         val choices = ModelCatalog.choices()
-        val labels = choices
-            .map { "${it.title}\n${it.detail}" }
-            .toTypedArray()
-        val checked = choices.indexOfFirst { choice ->
-            val ref = choice.ref
-            if (ref == null) {
-                prefs.pinnedModelProvider.isBlank()
-            } else {
-                ref.providerId == prefs.pinnedModelProvider &&
-                    ref.model == prefs.pinnedModelId
-            }
-        }.takeIf { it >= 0 } ?: 0
-        trackDialog(
-            AlertDialog.Builder(this)
-                .setTitle(R.string.select_model)
-                .setMessage(
-                    "The pinned model is tried first; if it fails, " +
-                        "Auto fallback continues. Coding and planning " +
-                        "stay on your own keys, free lanes still " +
-                        "follow the free-lane switch, and live " +
-                        "models are for calls only.",
-                )
-                .setSingleChoiceItems(labels, checked) { dialog, which ->
-                    val choice = choices[which]
-                    prefs.setPinnedModel(
-                        choice.ref?.providerId,
-                        choice.ref?.model,
-                    )
-                    refreshModelLabel()
-                    dialog.dismiss()
-                    toast(
-                        when (choice.kind) {
-                            ModelChoiceKind.AUTO ->
-                                "Model: Auto — best available " +
-                                    "for each message."
-                            ModelChoiceKind.LIVE ->
-                                "Live-call model pinned: " +
-                                    "${choice.title}. Chat stays " +
-                                    "on Auto."
-                            else ->
-                                "Model pinned: ${choice.title}. " +
-                                    "It is tried first, with Auto " +
-                                    "fallback if it fails."
-                        },
-                    )
-                }
-                .setNegativeButton(R.string.cancel, null)
-                .show()
+        var rows = buildModelSelectorRows(
+            choices, "",
+            prefs.pinnedModelProvider, prefs.pinnedModelId,
         )
+
+        val note = TextView(this).apply {
+            text = "The pinned model is tried first; if it fails, " +
+                "Auto fallback continues. Coding and planning " +
+                "stay on your own keys, free lanes still " +
+                "follow the free-lane switch, and live " +
+                "models are for calls only."
+            textSize = 13f
+            setTextColor(
+                ContextCompat.getColor(
+                    this@MainActivity, R.color.text_secondary,
+                ),
+            )
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+        }
+        val search = EditText(this).apply {
+            hint = "Search models… (e.g. Gemini, Hydrogen, free)"
+            textSize = 14f
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            contentDescription = "Search models"
+            setPadding(dp(20), dp(10), dp(20), dp(10))
+        }
+        val empty = TextView(this).apply {
+            text = "No model matches that search."
+            textSize = 14f
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding(dp(20), dp(16), dp(20), dp(16))
+            setTextColor(
+                ContextCompat.getColor(
+                    this@MainActivity, R.color.text_secondary,
+                ),
+            )
+        }
+        lateinit var dialog: AlertDialog
+        val adapter = object : BaseAdapter() {
+            override fun getCount(): Int = rows.size
+            override fun getItem(position: Int): ModelSelectorRow =
+                rows[position]
+            override fun getItemId(position: Int): Long =
+                position.toLong()
+            override fun getViewTypeCount(): Int = 2
+            override fun getItemViewType(position: Int): Int =
+                if (rows[position].choice == null) 0 else 1
+            override fun areAllItemsEnabled(): Boolean = false
+            override fun isEnabled(position: Int): Boolean =
+                rows[position].choice != null
+
+            override fun getView(
+                position: Int,
+                convertView: View?,
+                parent: ViewGroup,
+            ): View {
+                val row = rows[position]
+                val section = row.section
+                if (section != null) {
+                    val header = (convertView as? TextView)
+                        ?: TextView(this@MainActivity)
+                    header.text = section
+                    header.textSize = 12f
+                    header.setTypeface(
+                        header.typeface, android.graphics.Typeface.BOLD,
+                    )
+                    header.setTextColor(
+                        ContextCompat.getColor(
+                            this@MainActivity, R.color.primary,
+                        ),
+                    )
+                    header.setBackgroundColor(
+                        ContextCompat.getColor(
+                            this@MainActivity,
+                            R.color.surface_container,
+                        ),
+                    )
+                    header.setPadding(
+                        dp(20), dp(8), dp(20), dp(8),
+                    )
+                    header.contentDescription = section
+                    return header
+                }
+                val choice = row.choice!!
+                val root = (convertView as? LinearLayout)
+                    ?: LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = dp(56)
+                        setPadding(dp(16), dp(8), dp(20), dp(8))
+                        val check = TextView(this@MainActivity).apply {
+                            textSize = 16f
+                            gravity = Gravity.CENTER
+                            layoutParams = LinearLayout.LayoutParams(
+                                dp(32),
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                            )
+                        }
+                        val column = LinearLayout(this@MainActivity)
+                            .apply {
+                                orientation = LinearLayout.VERTICAL
+                                layoutParams =
+                                    LinearLayout.LayoutParams(
+                                        0,
+                                        ViewGroup.LayoutParams
+                                            .WRAP_CONTENT,
+                                        1f,
+                                    )
+                                addView(
+                                    TextView(this@MainActivity)
+                                        .apply { textSize = 15f },
+                                )
+                                addView(
+                                    TextView(this@MainActivity)
+                                        .apply { textSize = 12f },
+                                )
+                            }
+                        addView(check)
+                        addView(column)
+                    }
+                val check = root.getChildAt(0) as TextView
+                val column = root.getChildAt(1) as LinearLayout
+                val title = column.getChildAt(0) as TextView
+                val detail = column.getChildAt(1) as TextView
+                check.text = if (row.selected) "✓" else ""
+                check.setTextColor(
+                    ContextCompat.getColor(
+                        this@MainActivity, R.color.success,
+                    ),
+                )
+                title.text = choice.title
+                title.setTypeface(
+                    title.typeface,
+                    if (row.selected) {
+                        android.graphics.Typeface.BOLD
+                    } else {
+                        android.graphics.Typeface.NORMAL
+                    },
+                )
+                title.setTextColor(
+                    ContextCompat.getColor(
+                        this@MainActivity, R.color.text_primary,
+                    ),
+                )
+                val modelId = choice.ref?.model
+                    ?.takeIf { it.isNotBlank() }
+                detail.text = listOfNotNull(
+                    choice.detail.takeIf { it.isNotBlank() },
+                    modelId?.takeIf { it != choice.title },
+                ).joinToString(" · ")
+                detail.setTextColor(
+                    ContextCompat.getColor(
+                        this@MainActivity, R.color.text_secondary,
+                    ),
+                )
+                root.contentDescription = buildString {
+                    append(choice.title)
+                    if (detail.text.isNotBlank()) {
+                        append(", ").append(detail.text)
+                    }
+                    if (row.selected) append(", selected")
+                }
+                return root
+            }
+        }
+        val list = ListView(this).apply {
+            this.adapter = adapter
+            divider = null
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.52f)
+                    .toInt(),
+            )
+            setOnItemClickListener { _, _, position, _ ->
+                val choice = rows.getOrNull(position)?.choice
+                    ?: return@setOnItemClickListener
+                prefs.setPinnedModel(
+                    choice.ref?.providerId,
+                    choice.ref?.model,
+                )
+                refreshModelLabel()
+                dialog.dismiss()
+                toast(
+                    when (choice.kind) {
+                        ModelChoiceKind.AUTO ->
+                            "Model: Auto — best available " +
+                                "for each message."
+                        ModelChoiceKind.LIVE ->
+                            "Live-call model pinned: " +
+                                "${choice.title}. Chat stays " +
+                                "on Auto."
+                        else ->
+                            "Model pinned: ${choice.title}. " +
+                                "It is tried first, with Auto " +
+                                "fallback if it fails."
+                    },
+                )
+            }
+        }
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(
+                s: CharSequence?, start: Int, count: Int, after: Int,
+            ) = Unit
+            override fun onTextChanged(
+                s: CharSequence?, start: Int, before: Int, count: Int,
+            ) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                rows = buildModelSelectorRows(
+                    choices, s?.toString().orEmpty(),
+                    prefs.pinnedModelProvider, prefs.pinnedModelId,
+                )
+                adapter.notifyDataSetChanged()
+                empty.visibility = if (
+                    rows.none { it.choice != null }
+                ) {
+                    View.VISIBLE
+                } else {
+                    View.GONE
+                }
+                list.setSelection(0)
+            }
+        })
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(note)
+            addView(search)
+            addView(empty)
+            addView(list)
+        }
+        dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.select_model)
+            .setView(container)
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+        trackDialog(dialog)
+        // Open scrolled to the pinned model, not always at Auto.
+        val selectedIndex = rows.indexOfFirst { it.selected }
+        if (selectedIndex > 0) {
+            list.post { list.setSelection(selectedIndex) }
+        }
     }
 
     /**
@@ -2877,6 +3033,20 @@ class MainActivity : AppCompatActivity() {
                     chatAdapter.snapshot()
                         .filterIsInstance<ChatItem.ToolStep>()
                 },
+                liveThinking = { chatAdapter.thinkingSteps() },
+                // Restored persisted slices for the open chat
+                // only: a stale restore (chat already left, or
+                // blank current session mid-delete) yields none.
+                // The panel re-checks each row's sessionId too.
+                restoredSlices = {
+                    if (currentSessionId.isNotBlank() &&
+                        restoredSliceSessionId == currentSessionId
+                    ) {
+                        restoredSliceStates
+                    } else {
+                        emptyList()
+                    }
+                },
                 browserState = {
                     browserFragment?.controller?.let { ctrl ->
                         WorkingBrowserState(
@@ -2926,6 +3096,47 @@ class MainActivity : AppCompatActivity() {
     private fun currentUid(): String =
         runCatching { WorkingPanel.auth(this).currentUser()?.uid }
             .getOrNull()?.takeIf { it.isNotBlank() } ?: "local"
+
+    /**
+     * Persisted-session pairing restore (once per process, from
+     * startup services): a Firebase session that survived process
+     * death never re-ran the site handoff, so a pairing that was
+     * never minted, cleared on account mismatch, or lost to a
+     * storage reset stayed missing until a manual re-sign-in.
+     * Only when no usable pairing is stored for the current uid —
+     * a stored pairing makes no extra site call. Serialised with
+     * sign-in/out via [authMutex] tryLock: if either is already in
+     * flight it owns the pairing outcome, so skip instead of
+     * queueing a second handoff behind it. signInToSite +
+     * SiteClient.signIn re-validate the uid around the network
+     * call and fail closed on mismatch. Best-effort and silent:
+     * failure retries next process start, never blocks the UI.
+     */
+    private fun restoreSitePairingIfNeeded() {
+        val appContext = applicationContext
+        appScope.launch {
+            if (!authMutex.tryLock()) return@launch
+            try {
+                val auth = WorkingPanel.auth(appContext)
+                val uid = runCatching { auth.currentUser()?.uid }
+                    .getOrNull()?.takeIf { it.isNotBlank() }
+                    ?: return@launch
+                val needsRestore = runCatching {
+                    SiteClient(appContext).needsPairingRestore(uid)
+                }.getOrDefault(false)
+                if (!needsRestore) return@launch
+                try {
+                    auth.signInToSite()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Silent: next process start retries.
+                }
+            } finally {
+                authMutex.unlock()
+            }
+        }
+    }
 
     /** Account-picker result: Firebase session, then site pairing.
      *  Runs on the process scope: activity death mid-exchange must
@@ -3185,6 +3396,9 @@ class MainActivity : AppCompatActivity() {
     private fun refreshAvatars() {
         val name = Prefs.get(this).assistantName
         if (::avatarHeader.isInitialized) avatarHeader.refresh(name)
+        // In-chat assistant bubble / thinking-row avatars too:
+        // without this they kept the old photo/name until recycle.
+        if (::chatAdapter.isInitialized) chatAdapter.refreshAvatars()
         workingPanel?.refreshAvatar()
         callPanel?.refreshAvatar()
     }
@@ -3334,11 +3548,12 @@ class MainActivity : AppCompatActivity() {
             if (::chatAdapter.isInitialized) {
                 toolStepsBySession[currentSessionId] =
                     chatAdapter.toolSteps()
+                chatAdapter.workingRow(currentSessionId)?.let { row ->
+                    thinkingBySession[currentSessionId] = row
+                }
             }
             currentSessionId = session.id
             publishForegroundChat()
-            // The pinned feed must not keep the outgoing chat's
-            // tool steps over the incoming chat.
             refreshActivityFeed?.invoke(false)
             if (::etComposer.isInitialized) {
                 val draft = composerDrafts[session.id].orEmpty()
@@ -3397,7 +3612,13 @@ class MainActivity : AppCompatActivity() {
      * shows again on reopen.
      */
     private fun restoreSliceStatesAsync(sessionId: String) {
-        if (sessionId.isBlank()) return
+        if (sessionId.isBlank()) {
+            // Blank session owns no slices: drop any stale restore
+            // so it cannot surface under a later blank state.
+            restoredSliceSessionId = ""
+            restoredSliceStates = emptyList()
+            return
+        }
         if (restoredSliceSessionId == sessionId) {
             refreshActivityFeed?.invoke(false)
             return
@@ -3420,6 +3641,12 @@ class MainActivity : AppCompatActivity() {
             }
             restoredSliceStates = restored
             refreshActivityFeed?.invoke(false)
+            // Panel may already be open (opened before the restore
+            // landed): re-render so the restored rows appear now,
+            // not only on the panel's next ticker rebuild.
+            if (workingPanel?.isShowing == true) {
+                workingPanel?.refresh()
+            }
         }
     }
 
@@ -3445,6 +3672,11 @@ class MainActivity : AppCompatActivity() {
             chatAdapter.toolSteps().associateBy { it.id }
         } else {
             emptyMap()
+        }
+        val snapshotThinking = if (::chatAdapter.isInitialized) {
+            chatAdapter.workingRow(sessionId)
+        } else {
+            null
         }
         // Reading anchor for same-chat reloads.
         val layoutManager = rvChat.layoutManager as? LinearLayoutManager
@@ -3491,9 +3723,24 @@ class MainActivity : AppCompatActivity() {
                 .forEach { stepsById[it.id] = it }
             liveSteps.forEach { stepsById[it.id] = it }
             val steps = stepsById.values.toList()
+            // Thinking row survives the submit (it is not in the
+            // persisted messages): live row wins, then the
+            // load-start snapshot, then the switch-away stash.
+            val thinking = listOfNotNull(
+                chatAdapter.workingRow(sessionId)
+                    ?: snapshotThinking
+                    ?: thinkingBySession[sessionId],
+            )
             chatAdapter.boundSessionId = sessionId
-            chatAdapter.submit(items + appendedTail + steps, sessionId)
+            chatAdapter.submit(
+                items + appendedTail + steps + thinking, sessionId,
+            )
             displayedSessionId = sessionId
+            // Adapter now shows this chat: re-sync working state
+            // so a running/queued chat's thinking row + chip are
+            // live immediately, not only on the next status/tool
+            // event (submit above replaced the whole store).
+            refreshWorkingUi()
             refreshEmptyState()
             // Adapter now shows this chat: re-evaluate the feed
             // (a live tool event during the load was held back).
@@ -3928,6 +4175,7 @@ class MainActivity : AppCompatActivity() {
                     approveEditsNextTurn.remove(sessionId)
                     modeBySession.remove(sessionId)
                     toolStepsBySession.remove(sessionId)
+                    thinkingBySession.remove(sessionId)
                     messageCache.remove(sessionId)
                     attachmentPicker?.discardChat(sessionId)
                     prefs.edit().remove(messagesKey(sessionId)).apply()
@@ -4034,6 +4282,7 @@ class MainActivity : AppCompatActivity() {
                     approveEditsNextTurn.remove(sessionId)
                     modeBySession.remove(sessionId)
                     toolStepsBySession.remove(sessionId)
+                    thinkingBySession.remove(sessionId)
                     messageCache.remove(sessionId)
                     attachmentPicker?.discardChat(sessionId)
                     prefs.edit().remove(messagesKey(sessionId)).apply()
@@ -4739,6 +4988,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     cancelledQueuedSessionIds.add(target)
                     statusBySession[target] = "Queued job cancelled"
+                    markThinkingFinished(target, cancelled = true)
                     refreshWorkingUi()
                     toast(
                         if (stopSent) {
@@ -5260,6 +5510,7 @@ class MainActivity : AppCompatActivity() {
                         // across the stop->restart (M10). Same job
                         // re-emissions never clear a stop denial.
                         lastSeenRunningJobId = state.jobId
+                        clearThinkingFinished(state.chatId)
                         confirmationDeniedSessionIds.remove(state.chatId)
                     }
                     if (!state.running) {
@@ -6089,6 +6340,11 @@ class MainActivity : AppCompatActivity() {
             Collections.newSetFromMap(ConcurrentHashMap())
         private val toolStepsBySession =
             ConcurrentHashMap<String, List<ChatItem.ToolStep>>()
+        /** Thinking row per chat, kept across switches like tool
+         *  steps so the panel keeps "Thought for …" / the live
+         *  timer when the user switches away and back. */
+        private val thinkingBySession =
+            ConcurrentHashMap<String, ChatItem.Thinking>()
         private val localWorkingChatIds: MutableSet<String> =
             Collections.newSetFromMap(ConcurrentHashMap())
         private val localWorkingSinceMs = ConcurrentHashMap<String, Long>()

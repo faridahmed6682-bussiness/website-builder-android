@@ -20,6 +20,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.farid.websitebuilder.R
 import com.farid.websitebuilder.agents.SliceState
 import com.farid.websitebuilder.agents.SliceStatus
+import com.farid.websitebuilder.agents.StopReason
 
 /**
  * S14 — Activity feed: per-subagent checklist, Claude-Code style.
@@ -109,8 +110,14 @@ data class ActivityStep(
     val thinkingSummary: String = "",
 ) {
     fun elapsedMs(nowMs: Long): Long? {
-        val start = startedAtMs ?: return null
-        return ((finishedAtMs ?: nowMs) - start).coerceAtLeast(0L)
+        // Non-positive stamps are the "unknown" sentinel used by
+        // persisted rows, not the epoch: elapsed from 1970 would
+        // render as decades. A future finish (clock skew on a
+        // restored row) clamps to now for the same reason.
+        val start = startedAtMs?.takeIf { it > 0L } ?: return null
+        val end = (finishedAtMs?.takeIf { it > 0L } ?: nowMs)
+            .coerceAtMost(nowMs)
+        return (end - start).coerceAtLeast(0L)
     }
 
     val hasExpandable: Boolean
@@ -140,19 +147,37 @@ data class ActivityStep(
                 state.summary?.takeIf { it.isNotBlank() },
                 state.currentTool?.takeIf { it.isNotBlank() }?.let { "Tool: $it" },
                 state.detail.takeIf { it.isNotBlank() },
+                // A failed/cancelled slice with no error text still
+                // owes the reader a reason when expanded.
+                state.stopReason
+                    ?.takeIf {
+                        it != StopReason.COMPLETED &&
+                            (state.status == SliceStatus.FAILED ||
+                                state.status == SliceStatus.INTERRUPTED ||
+                                state.status == SliceStatus.CANCELLED)
+                    }
+                    ?.let {
+                        "Stop reason: " +
+                            it.name.lowercase().replace('_', ' ')
+                    },
                 if (state.filesTotal > 0) {
-                    "Files: " + state.filesDone + "/" + state.filesTotal
+                    // Restored/tampered counts must not render as
+                    // "Files: 5/3" or a negative progress.
+                    "Files: " +
+                        state.filesDone.coerceIn(0, state.filesTotal) +
+                        "/" + state.filesTotal
                 } else {
                     null
                 },
-            ).joinToString("\n").let { capText(it, 2_000) },
+            // Summary and detail often carry the same line; show it once.
+            ).distinct().joinToString("\n").let { capText(it, 2_000) },
             error = state.error?.takeIf { it.isNotBlank() }
                 ?.let { capText(it, 2_000) },
-            startedAtMs = state.startedAtMs,
-            finishedAtMs = state.finishedAtMs,
+            startedAtMs = state.startedAtMs?.takeIf { it > 0L },
+            finishedAtMs = state.finishedAtMs?.takeIf { it > 0L },
             trainsOnPrompts = state.trainsOnPrompts,
             kind = ActivityStepKind.SUBAGENT,
-            toolName = state.currentTool.orEmpty(),
+            toolName = capText(state.currentTool.orEmpty(), 200),
         )
 
         /**
@@ -167,7 +192,7 @@ data class ActivityStep(
                 id = "tool-" + step.id,
                 title = capText(step.title, 200),
                 agentLabel = step.agentLabel.takeIf { it.isNotBlank() }
-                    ?: "Main agent",
+                    ?.let { capText(it, 200) } ?: "Main agent",
                 status = when {
                     step.cancelled -> ActivityStepStatus.CANCELLED
                     step.status == ChatItem.ToolStatus.RUNNING ->
@@ -192,11 +217,11 @@ data class ActivityStep(
                     } else {
                         null
                     },
-                startedAtMs = step.startedAtMs,
-                finishedAtMs = step.finishedAtMs,
+                startedAtMs = step.startedAtMs?.takeIf { it > 0L },
+                finishedAtMs = step.finishedAtMs?.takeIf { it > 0L },
                 trainsOnPrompts = step.trainsOnPrompts,
                 kind = ActivityStepKind.TOOL,
-                toolName = step.toolName,
+                toolName = capText(step.toolName, 200),
                 argumentsSummary = capText(step.argumentsSummary, 2_000),
                 resultSummary = capText(step.resultSummary, 2_000),
             )
@@ -206,9 +231,20 @@ data class ActivityStep(
         fun fromThinking(thinking: ChatItem.Thinking): ActivityStep =
             ActivityStep(
                 id = "thinking-" + thinking.id,
-                title = capText(thinking.label, 200),
-                agentLabel = thinking.modelLabel.takeIf { it.isNotBlank() }
-                    ?: "Main agent",
+                title = capText(
+                    thinking.label.takeIf { it.isNotBlank() }
+                        ?: thinking.phase.label,
+                    200,
+                ),
+                // Keep both who ran it and on which model; dropping
+                // agentLabel mislabelled subagent thinking as the
+                // main agent whenever the model label was blank.
+                agentLabel = listOf(
+                    thinking.agentLabel,
+                    thinking.modelLabel,
+                ).filter { it.isNotBlank() }
+                    .joinToString(" • ")
+                    .ifBlank { "Main agent" },
                 status = when {
                     thinking.cancelled -> ActivityStepStatus.CANCELLED
                     thinking.failed -> ActivityStepStatus.FAILED
@@ -218,8 +254,8 @@ data class ActivityStep(
                 detail = "",
                 error = thinking.errorSummary.takeIf { it.isNotBlank() }
                     ?.let { capText(it, 2_000) },
-                startedAtMs = thinking.startedAtMs,
-                finishedAtMs = thinking.finishedAtMs,
+                startedAtMs = thinking.startedAtMs?.takeIf { it > 0L },
+                finishedAtMs = thinking.finishedAtMs?.takeIf { it > 0L },
                 trainsOnPrompts = thinking.trainsOnPrompts,
                 kind = ActivityStepKind.THINKING,
                 thinkingSummary = capText(thinking.summary, 4_000),
@@ -263,27 +299,68 @@ data class ActivityStep(
 internal fun scrubActivityText(text: String): String {
     if (text.isEmpty()) return text
     var out = text
-    // Bearer first: "Authorization: Bearer <token>" must lose the
-    // token, not just the word Bearer (assignment value stops at
-    // the space and would leave the credential behind).
-    out = BEARER_REGEX.replace(out, "Bearer •••")
+    // Whole PEM blocks first: the base64 body lines match no
+    // assignment or known-key shape on their own.
+    out = PRIVATE_KEY_REGEX.replace(out, "•••")
+    // Bearer/Basic first: "Authorization: Bearer <token>" must lose
+    // the token, not just the word Bearer (the assignment value
+    // stops at the space and would leave the credential behind).
+    out = BEARER_REGEX.replace(out) { match ->
+        match.groupValues[1] + " •••"
+    }
+    // Credentials embedded in a URL authority: scheme://user:pass@host.
+    out = URL_CREDENTIAL_REGEX.replace(out) { match ->
+        match.groupValues[1] + "•••@"
+    }
     out = SECRET_ASSIGNMENT_REGEX.replace(out) { match ->
-        match.groupValues[1] + ": •••"
+        val prefix = match.groupValues[1]
+        val value = match.groupValues[2]
+        // Keep the value's quoting so JSON stays readable as JSON.
+        when {
+            value.startsWith("\"") -> prefix + "\"•••\""
+            value.startsWith("'") -> prefix + "'•••'"
+            else -> prefix + "•••"
+        }
     }
     out = KNOWN_KEY_REGEX.replace(out, "•••")
     return out
 }
 
-private val SECRET_ASSIGNMENT_REGEX = Regex(
-    "(?i)\\b(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|" +
-        "password|passwd|secret|client[_-]?secret|authorization|cookie)" +
-        "\\b\\s*[:=]\\s*\"?[^\",\\s}]+",
+private val WHITESPACE_REGEX = Regex("\\s+")
+private val PRIVATE_KEY_REGEX = Regex(
+    "(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?" +
+        "(?:-----END [A-Z ]*PRIVATE KEY-----|\\z)",
 )
-private val BEARER_REGEX = Regex("(?i)\\bBearer\\s+[A-Za-z0-9._~+/=-]{8,}")
+private val BEARER_REGEX = Regex(
+    "(?i)\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/=-]{8,}",
+)
+private val URL_CREDENTIAL_REGEX = Regex(
+    "(?i)(://[^/\\s:@]+:)[^@\\s/]+@",
+)
+// Quoted keys/values included: arguments summaries are JSON, so
+// {"api_key": "…"} is the common shape — an unquoted-key-only
+// pattern left exactly that value on screen. CamelCase names
+// (apiKey, accessToken, sessionId) match via the optional
+// separator under case-insensitive matching.
+private val SECRET_ASSIGNMENT_REGEX = Regex(
+    "(?i)([\"']?\\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|" +
+        "id[_-]?token|auth[_-]?token|token|password|passwd|pwd|secret|" +
+        "client[_-]?secret|private[_-]?key|authorization|cookie|" +
+        "session(?:[_-]?id)?|credentials?)" +
+        "\\b[\"']?\\s*[:=]\\s*)" +
+        // Negative lookahead: "Authorization: Bearer •••" was
+        // already masked above; matching "Bearer" as the value
+        // would double-mask it to "Authorization: ••• •••".
+        "(\"[^\"]*\"|'[^']*'|(?!(?:Bearer|Basic)\\s+•••)[^\\s,;}\\]]+)",
+)
 private val KNOWN_KEY_REGEX = Regex(
     "\\b(AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9_-]{10,}|" +
-        "ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|" +
-        "xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{12,})\\b",
+        "gsk_[A-Za-z0-9_-]{10,}|xai-[A-Za-z0-9_-]{10,}|" +
+        "gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|" +
+        "glpat-[A-Za-z0-9_-]{10,}|hf_[A-Za-z0-9]{10,}|" +
+        "npm_[A-Za-z0-9]{10,}|pypi-[A-Za-z0-9_-]{10,}|" +
+        "xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{12,}|" +
+        "eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})\\b",
 )
 
 /**
@@ -294,12 +371,46 @@ private val KNOWN_KEY_REGEX = Regex(
 internal fun activitySectionsText(
     sections: List<Pair<String, String>>,
     maxCharsPerSection: Int = 2_000,
-): String = sections
-    .filter { it.second.isNotBlank() }
-    .joinToString("\n\n") { (label, body) ->
-        label + ":\n" +
-            ActivityStep.capText(scrubActivityText(body.trim()), maxCharsPerSection)
+): String {
+    if (maxCharsPerSection <= 0) return ""
+    return sections
+        .filter { it.second.isNotBlank() }
+        .joinToString("\n\n") { (label, body) ->
+            val text = ActivityStep.capText(
+                scrubActivityText(body.trim()),
+                maxCharsPerSection,
+            )
+            if (label.isBlank()) text else label.trim() + ":\n" + text
+        }
+}
+
+/**
+ * Make row ids unique without dropping rows. Slice ids are
+ * model-chosen, so a slice literally named `tool-1` would collide
+ * with a tool row in [ActivityFeedView.submitUnified] (and blank
+ * ids collide with each other); DiffUtil identity and the
+ * expanded-row set both key on id, so duplicates corrupt both.
+ * First occurrence keeps its id; later ones gain a `#n` suffix.
+ */
+internal fun uniqueActivitySteps(
+    steps: List<ActivityStep>,
+): List<ActivityStep> {
+    val seen = HashSet<String>(steps.size)
+    return steps.mapIndexed { index, step ->
+        val base = step.id.ifBlank { "step-$index" }
+        if (seen.add(base)) {
+            if (base == step.id) step else step.copy(id = base)
+        } else {
+            var n = 2
+            var candidate = "$base#$n"
+            while (!seen.add(candidate)) {
+                n++
+                candidate = "$base#$n"
+            }
+            step.copy(id = candidate)
+        }
     }
+}
 
 /**
  * Header ("Work progress" + "x/y done" + progress bar) over the checklist.
@@ -314,6 +425,7 @@ class ActivityFeedView @JvmOverloads constructor(
 ) : LinearLayout(context, attrs) {
 
     private val avatarView: AvatarView
+    private val headerTitleColumn: LinearLayout
     private val titleView: TextView
     private val workingView: TextView
     private val progressLabel: TextView
@@ -328,6 +440,8 @@ class ActivityFeedView @JvmOverloads constructor(
     private var allSteps: List<ActivityStep> = emptyList()
     /** Selected filter tab; null = All. */
     private var selectedKind: ActivityStepKind? = null
+    /** Last rendered tab set, so steady emissions don't rebuild chips. */
+    private var lastTabSignature: String? = null
     private var assistantName: String = ""
     private var assistantWorking: Boolean = false
     private var assistantStatus: String = ""
@@ -339,8 +453,26 @@ class ActivityFeedView @JvmOverloads constructor(
             adapter.onStepClick = value
         }
 
-    /** Avatar tap (host opens the full is-working panel). */
+    /**
+     * Avatar/header tap (host opens the full is-working panel).
+     * The header is only clickable/focusable while a handler is
+     * set — a dead tap target that announces "tap to see…" and
+     * does nothing is worse than no target at all.
+     */
     var onAvatarClick: (() -> Unit)? = null
+        set(value) {
+            field = value
+            val clickable = value != null
+            avatarView.isClickable = clickable
+            avatarView.isFocusable = clickable
+            avatarView.contentDescription = if (clickable) {
+                "Assistant — tap to see what it is doing"
+            } else {
+                "Assistant"
+            }
+            headerTitleColumn.isClickable = clickable
+            headerTitleColumn.isFocusable = clickable
+        }
 
     /**
      * Show the checklist inline (pinned over the chat). Default
@@ -360,6 +492,9 @@ class ActivityFeedView @JvmOverloads constructor(
                 renderHeader(allSteps)
                 renderWorkingLine()
                 scheduleSelfTick()
+            } else {
+                removeCallbacks(selfTick)
+                selfTickPosted = false
             }
         }
 
@@ -388,19 +523,26 @@ class ActivityFeedView @JvmOverloads constructor(
         avatarView = AvatarView(context).apply {
             showStatusDot = true
             isWorking = false
-            contentDescription = "Assistant — tap to see what it is doing"
-            isClickable = true
-            isFocusable = true
+            contentDescription = "Assistant"
+            // Clickable only once the host sets onAvatarClick.
+            isClickable = false
+            isFocusable = false
             setOnClickListener { onAvatarClick?.invoke() }
             layoutParams = LayoutParams(dp(40), dp(40)).apply {
                 marginEnd = dp(10)
             }
         }
         header.addView(avatarView)
-        val titleColumn = LinearLayout(context).apply {
+        headerTitleColumn = LinearLayout(context).apply {
             orientation = VERTICAL
             layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+            isClickable = false
+            isFocusable = false
+            // The whole title block is the tap target, not just
+            // the 40dp avatar (doc: "avatar/header tap").
+            setOnClickListener { onAvatarClick?.invoke() }
         }
+        val titleColumn = headerTitleColumn
         titleView = TextView(context).apply {
             text = "Work progress"
             textSize = 14f
@@ -513,11 +655,24 @@ class ActivityFeedView @JvmOverloads constructor(
         isWorking: Boolean,
         statusText: String = "",
     ) {
-        assistantName = name.trim()
+        // Cap + scrub: status text is model/tool-derived and sits
+        // on screen (and in accessibility output) verbatim.
+        assistantName = ActivityStep.capText(
+            scrubActivityText(name.trim().replace(WHITESPACE_REGEX, " ")),
+            80,
+        )
         assistantWorking = isWorking
-        assistantStatus = statusText.trim()
+        assistantStatus = ActivityStep.capText(
+            scrubActivityText(statusText.trim().replace(WHITESPACE_REGEX, " ")),
+            200,
+        )
         avatarView.isWorking = isWorking
-        if (assistantName.isNotBlank()) avatarView.avatarName = assistantName
+        // Blank name resets to the stored identity instead of
+        // leaving the previous name's initial on the avatar while
+        // the title/working line fall back to "Assistant".
+        avatarView.avatarName = assistantName.ifBlank {
+            AvatarStore.assistantDisplayName(context)
+        }
         renderWorkingLine()
     }
 
@@ -552,8 +707,13 @@ class ActivityFeedView @JvmOverloads constructor(
     }
 
     fun submitSteps(steps: List<ActivityStep>) {
-        allSteps = steps
+        // Defensive copy + unique ids: a caller mutating its list
+        // after submit would otherwise corrupt DiffUtil's old/new
+        // comparison, and duplicate ids corrupt row identity.
+        allSteps = uniqueActivitySteps(steps.toList())
         if (!showInlineActivity) {
+            removeCallbacks(selfTick)
+            selfTickPosted = false
             // Store only. Post the collapse: hosts flip the pin
             // wrapper VISIBLE synchronously around this call, so
             // applying now would be overwritten in the same frame.
@@ -562,12 +722,14 @@ class ActivityFeedView @JvmOverloads constructor(
         }
         // A tab whose lane vanished falls back to All instead of
         // showing an empty list under a stale selection.
-        if (selectedKind != null && steps.none { it.kind == selectedKind }) {
+        if (selectedKind != null &&
+            allSteps.none { it.kind == selectedKind }
+        ) {
             selectedKind = null
         }
         renderTabs()
         adapter.submit(visibleSteps())
-        renderHeader(steps)
+        renderHeader(allSteps)
         renderWorkingLine()
         scheduleSelfTick()
     }
@@ -603,25 +765,35 @@ class ActivityFeedView @JvmOverloads constructor(
     }
 
     private fun renderTabs() {
-        val kinds = ActivityStepKind.entries.filter { kind ->
-            allSteps.any { it.kind == kind }
+        val counts = ActivityStepKind.entries.mapNotNull { kind ->
+            val count = allSteps.count { it.kind == kind }
+            if (count > 0) kind to count else null
         }
-        tabScroll.visibility = if (kinds.size > 1) VISIBLE else GONE
-        if (kinds.size <= 1) {
+        tabScroll.visibility = if (counts.size > 1) VISIBLE else GONE
+        if (counts.size <= 1) {
             selectedKind = null
-            tabRow.removeAllViews()
+            if (lastTabSignature != null) {
+                lastTabSignature = null
+                tabRow.removeAllViews()
+            }
             return
         }
+        // Emissions arrive far more often than the tab set changes;
+        // rebuilding chips each time churns views and drops focus
+        // from the selected chip.
+        val signature = buildString {
+            append(selectedKind?.name ?: "ALL")
+            append('|').append(allSteps.size)
+            for ((kind, count) in counts) {
+                append('|').append(kind.name).append('=').append(count)
+            }
+        }
+        if (signature == lastTabSignature) return
+        lastTabSignature = signature
         tabRow.removeAllViews()
         tabRow.addView(tabChip(null, "All", allSteps.size))
-        for (kind in kinds) {
-            tabRow.addView(
-                tabChip(
-                    kind,
-                    kind.tabLabel,
-                    allSteps.count { it.kind == kind },
-                ),
-            )
+        for ((kind, count) in counts) {
+            tabRow.addView(tabChip(kind, kind.tabLabel, count))
         }
     }
 
@@ -636,6 +808,7 @@ class ActivityFeedView @JvmOverloads constructor(
             textSize = 12f
             gravity = android.view.Gravity.CENTER
             minHeight = dp(48)
+            minWidth = dp(48)
             setPadding(dp(12), dp(6), dp(12), dp(6))
             setTextColor(
                 color(
@@ -705,9 +878,14 @@ class ActivityFeedView @JvmOverloads constructor(
         val running = steps.any { it.status == ActivityStepStatus.RUNNING }
         val failed = steps.count { it.status == ActivityStepStatus.FAILED }
         val cancelled = steps.count { it.status == ActivityStepStatus.CANCELLED }
+        // INFO rows are neutral notes, not work: counting them in
+        // the total kept the bar/label from ever reaching complete
+        // (and counting them as done would mislabel them).
+        val countedTotal = steps.size -
+            steps.count { it.status == ActivityStepStatus.INFO }
         progressLabel.text = activityProgressLabelBn(
             done = done,
-            total = steps.size,
+            total = countedTotal,
             running = running,
             failed = failed,
             cancelled = cancelled,
@@ -716,8 +894,8 @@ class ActivityFeedView @JvmOverloads constructor(
         // finished batch with failures still reaches 100%.
         val terminal = done + failed + cancelled
         progressBar.progress =
-            if (steps.isEmpty()) 0 else (terminal * 100 / steps.size)
-        progressBar.visibility = if (steps.isEmpty()) GONE else VISIBLE
+            if (countedTotal <= 0) 0 else (terminal * 100 / countedTotal)
+        progressBar.visibility = if (countedTotal <= 0) GONE else VISIBLE
         emptyView.visibility = if (steps.isEmpty()) VISIBLE else GONE
         listView.visibility = if (steps.isEmpty()) GONE else VISIBLE
         contentDescription = "Work progress: ${progressLabel.text}"
@@ -737,20 +915,42 @@ class ActivityFeedAdapter :
 
     private var steps: List<ActivityStep> = emptyList()
     private val expandedIds = mutableSetOf<String>()
+    /** Ids already auto-expanded for a failure (see [submit]). */
+    private val seenFailedIds = mutableSetOf<String>()
     private var nowMs: Long = System.currentTimeMillis()
 
-    fun submit(newSteps: List<ActivityStep>) {
+    fun submit(submitted: List<ActivityStep>) {
         nowMs = System.currentTimeMillis()
-        expandedIds.retainAll(newSteps.map { it.id }.toSet())
+        // Defensive copy + unique ids (see uniqueActivitySteps):
+        // DiffUtil identity breaks on duplicates, and a caller
+        // mutating its list would corrupt the old/new comparison.
+        val newSteps = uniqueActivitySteps(submitted.toList())
         val old = steps
         // Failed rows open themselves so the error is never hidden —
-        // only on the transition, else a user-collapsed failed row
-        // would re-open on every subsequent submit.
-        val oldById = old.associateBy { it.id }
-        newSteps.filter {
-            it.status == ActivityStepStatus.FAILED &&
-                oldById[it.id]?.status != ActivityStepStatus.FAILED
-        }.forEach { expandedIds.add(it.id) }
+        // only the first time an id is seen failed, else a
+        // user-collapsed failed row would re-open on every submit.
+        // Tracked in its own set, not derived from the previous
+        // list: tab-filtered submits omit rows, and deriving from
+        // the previous visible list re-expanded a collapsed failed
+        // row (and dropped every other lane's expanded state) on
+        // each tab switch. A row seen non-failed again (retry)
+        // clears the mark so a second failure re-opens it.
+        for (step in newSteps) {
+            if (step.status == ActivityStepStatus.FAILED) {
+                if (seenFailedIds.add(step.id)) expandedIds.add(step.id)
+            } else {
+                seenFailedIds.remove(step.id)
+            }
+        }
+        // Expanded state survives filtering, but not unboundedly:
+        // prune to the current rows once the sets grow past any
+        // plausible single feed.
+        if (expandedIds.size > MAX_TRACKED_IDS) {
+            expandedIds.retainAll(newSteps.map { it.id }.toSet())
+        }
+        if (seenFailedIds.size > MAX_TRACKED_IDS) {
+            seenFailedIds.retainAll(newSteps.map { it.id }.toSet())
+        }
         val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
             override fun getOldListSize(): Int = old.size
             override fun getNewListSize(): Int = newSteps.size
@@ -837,7 +1037,24 @@ class ActivityFeedAdapter :
 
         fun bind(step: ActivityStep) {
             val context = itemView.context
-            titleView.text = step.title
+            // Title/agent line are model/tool-derived and always
+            // visible collapsed: scrub + cap them like the expanded
+            // sections (a title echoing "api_key=…" painted the key
+            // with no tap at all). Blank titles fall back to the
+            // tool label so the row is never an empty card.
+            val displayTitle = ActivityStep.capText(
+                scrubActivityText(
+                    step.title.trim().replace(WHITESPACE_REGEX, " "),
+                ).ifBlank {
+                    if (step.toolName.isNotBlank()) {
+                        WorkingPanelData.toolLabelBn(step.toolName)
+                    } else {
+                        "Task"
+                    }
+                },
+                200,
+            )
+            titleView.text = displayTitle
             titleView.setTextColor(
                 color(
                     context,
@@ -855,7 +1072,14 @@ class ActivityFeedAdapter :
             val agentLine = listOfNotNull(
                 step.agentLabel?.takeIf { it.isNotBlank() },
                 step.toolName.takeIf { it.isNotBlank() },
-            ).joinToString(" • ")
+            ).joinToString(" • ") { part ->
+                ActivityStep.capText(
+                    scrubActivityText(
+                        part.trim().replace(WHITESPACE_REGEX, " "),
+                    ),
+                    120,
+                )
+            }
             agentView.text = when {
                 step.trainsOnPrompts && agentLine.isNotBlank() ->
                     ActivityStep.TRAINS_LABEL_BN + " • " + agentLine
@@ -896,10 +1120,19 @@ class ActivityFeedAdapter :
             iconView.setTextColor(statusColor)
 
             val expanded = step.id in expandedIds
-            detailView.text = scrubActivityText(step.detail)
+            // Cap at bind too: submitSteps is public, so a host can
+            // hand in an unbounded detail the from* mappers never
+            // capped — an unbounded selectable TextView janks/OOMs.
+            detailView.text = ActivityStep.capText(
+                scrubActivityText(step.detail),
+                2_000,
+            )
             detailView.visibility =
                 if (expanded && step.detail.isNotBlank()) View.VISIBLE else View.GONE
-            errorView.text = scrubActivityText(step.error.orEmpty())
+            errorView.text = ActivityStep.capText(
+                scrubActivityText(step.error.orEmpty()),
+                2_000,
+            )
             errorView.visibility =
                 if (expanded && !step.error.isNullOrBlank()) View.VISIBLE else View.GONE
             val sections = activitySectionsText(
@@ -921,24 +1154,31 @@ class ActivityFeedAdapter :
             itemView.isClickable = step.hasExpandable || onStepClick != null
             itemView.isFocusable = itemView.isClickable
             itemView.setOnClickListener {
-                if (step.hasExpandable) {
-                    // Read live state, not the bind-time capture.
-                    if (step.id in expandedIds) {
-                        expandedIds.remove(step.id)
+                // Resolve the current row, not the bind-time capture:
+                // payload ticks and in-place updates can leave the
+                // captured step stale (old status/detail) by tap time.
+                val pos = bindingAdapterPosition
+                val current = steps.getOrNull(pos) ?: step
+                if (current.hasExpandable) {
+                    if (current.id in expandedIds) {
+                        expandedIds.remove(current.id)
                     } else {
-                        expandedIds.add(step.id)
+                        expandedIds.add(current.id)
                     }
-                    val pos = bindingAdapterPosition
                     if (pos != RecyclerView.NO_POSITION) notifyItemChanged(pos)
                 }
-                onStepClick?.invoke(step)
+                onStepClick?.invoke(current)
             }
             itemView.contentDescription = buildString {
                 if (step.trainsOnPrompts) {
                     append(ActivityStep.TRAINS_LABEL_BN).append(", ")
                 }
-                step.agentLabel?.let { append(it).append(": ") }
-                append(step.title).append(", ").append(step.status.labelBn)
+                step.agentLabel?.takeIf { it.isNotBlank() }?.let {
+                    append(
+                        ActivityStep.capText(scrubActivityText(it.trim()), 120),
+                    ).append(": ")
+                }
+                append(displayTitle).append(", ").append(step.status.labelBn)
                 step.elapsedMs(nowMs)?.let {
                     append(", ").append(formatElapsed(it))
                 }
@@ -981,6 +1221,7 @@ class ActivityFeedAdapter :
 
     private companion object {
         const val PAYLOAD_ELAPSED = "elapsed"
+        const val MAX_TRACKED_IDS = 1_000
     }
 }
 
@@ -1008,15 +1249,20 @@ internal fun activityProgressLabelBn(
     cancelled: Int,
 ): String {
     if (total <= 0) return ""
+    // Clamp caller counts into range: "5/3 done, -1 failed" must
+    // never render from a miscounted/restored batch.
+    val safeDone = done.coerceIn(0, total)
+    val safeFailed = failed.coerceIn(0, total)
+    val safeCancelled = cancelled.coerceIn(0, total)
     return buildString {
-        append(done).append("/")
+        append(safeDone).append("/")
             .append(total).append(" done")
-        if (failed > 0) {
-            append(", ").append(failed)
+        if (safeFailed > 0) {
+            append(", ").append(safeFailed)
                 .append(" failed")
         }
-        if (cancelled > 0) {
-            append(", ").append(cancelled)
+        if (safeCancelled > 0) {
+            append(", ").append(safeCancelled)
                 .append(" cancelled")
         }
         if (running) append(" — running…")

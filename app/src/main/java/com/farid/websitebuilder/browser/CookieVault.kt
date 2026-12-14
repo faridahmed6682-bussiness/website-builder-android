@@ -276,14 +276,39 @@ class CookieVault(context: Context, private val uid: String) {
         // reports, and the jar must never receive cookies the vault
         // dropped.
         val live = capCookies(distinctLive(parsed, nowSec), nowSec)
-        val existing = synchronized(lock) { loadLocked() }
-        val (overwriteKeys, evictionKeys) = importChangeSets(existing, live, nowSec)
-        val overwrites = existing.filter { keyOf(it) in overwriteKeys }
-        val evicted = existing.filter { keyOf(it) in evictionKeys }
+        // Stamp the clear/import epoch BEFORE loading and re-check
+        // after: reading it after the load let a clear that landed
+        // mid-preview tag the preview with the post-clear epoch, so
+        // the import's version check passed and resurrected sign-ins
+        // the user had just cleared (same ordering as captureHarvest).
+        var existing: List<VaultCookie>? = null
+        var version = -1L
+        repeat(3) {
+            if (existing == null) {
+                val before = vaultVersion()
+                val loaded = synchronized(lock) { loadLocked() }
+                if (vaultVersion() == before) {
+                    existing = loaded
+                    version = before
+                }
+            }
+        }
+        val current = existing ?: throw IllegalStateException(
+            "Saved sign-ins changed while reading them; review the import again."
+        )
+        val (overwriteKeys, evictionKeys) = importChangeSets(current, live, nowSec)
+        val overwrites = current.filter { keyOf(it) in overwriteKeys }
+        val evicted = current.filter { keyOf(it) in evictionKeys }
+        // The merged cap can evict incoming rows too (a vault full of
+        // later-expiring imported rows outranks short-lived new ones):
+        // preview only what would actually be saved, never promise
+        // sign-ins the cap drops.
+        val savedLive = savedLiveCookies(current, live, nowSec)
         return ImportPreview(
-            imported = live.size,
-            skipped = parsed.size - live.size,
-            domains = live.map { it.domain.removePrefix(".") }.distinct().sorted(),
+            imported = savedLive.size,
+            skipped = parsed.size - savedLive.size,
+            domains = savedLive.map { it.domain.removePrefix(".") }
+                .distinct().sorted(),
             overwriteCount = overwrites.size,
             overwriteDomains = overwrites
                 .map { it.domain.removePrefix(".") }.distinct().sorted(),
@@ -292,7 +317,7 @@ class CookieVault(context: Context, private val uid: String) {
                 .map { it.domain.removePrefix(".") }.distinct().sorted(),
             overwriteKeys = overwriteKeys,
             evictionKeys = evictionKeys,
-            vaultVersion = vaultVersion(),
+            vaultVersion = version,
         )
     }
 
@@ -325,6 +350,7 @@ class CookieVault(context: Context, private val uid: String) {
         val live = capCookies(distinctLive(parsed, nowSec), nowSec)
         var evictedCount = 0
         var overwriteCount = 0
+        var savedLive: List<VaultCookie> = emptyList()
         synchronized(lock) {
             if (generation != null && !isSessionReady(generation)) {
                 throw IllegalStateException("The browser account changed; import cancelled.")
@@ -368,7 +394,8 @@ class CookieVault(context: Context, private val uid: String) {
             // success: the vault is saved, but the jar may not hold the
             // sessions yet, so say so instead of reporting signed-in.
             val liveKeys = live.map { keyOf(it) }.toSet()
-            if (!inject(capped.filter { keyOf(it) in liveKeys })) {
+            savedLive = capped.filter { keyOf(it) in liveKeys }
+            if (!inject(savedLive)) {
                 // Partial jar under a READY session: the next
                 // authoritative harvest would delete vault rows that
                 // never landed (audit M4). Mark not-ready so harvest
@@ -388,10 +415,14 @@ class CookieVault(context: Context, private val uid: String) {
                 )
             }
         }
+        // Report what the cap actually kept, not what was offered:
+        // incoming rows evicted by the merged cap were neither saved
+        // nor injected and must not read as imported sign-ins.
         return ImportResult(
-            imported = live.size,
-            skipped = parsed.size - live.size,
-            domains = live.map { it.domain.removePrefix(".") }.distinct().sorted(),
+            imported = savedLive.size,
+            skipped = parsed.size - savedLive.size,
+            domains = savedLive.map { it.domain.removePrefix(".") }
+                .distinct().sorted(),
             evictedCount = evictedCount,
             overwriteCount = overwriteCount,
         )
@@ -424,6 +455,19 @@ class CookieVault(context: Context, private val uid: String) {
             byKey[keyOf(bounded)] = bounded
         }
         return byKey.values.toList()
+    }
+
+    /** Incoming rows that survive the merged-vault cap. */
+    private fun savedLiveCookies(
+        existing: List<VaultCookie>,
+        live: List<VaultCookie>,
+        nowSec: Long,
+    ): List<VaultCookie> {
+        val merged = existing.associateBy { keyOf(it) }.toMutableMap()
+        for (cookie in live) merged[keyOf(cookie)] = cookie
+        val cappedKeys = capCookies(merged.values.toList(), nowSec)
+            .map { keyOf(it) }.toSet()
+        return live.filter { keyOf(it) in cappedKeys }
     }
 
     private fun sameCookies(a: List<VaultCookie>, b: List<VaultCookie>): Boolean =
@@ -536,6 +580,10 @@ class CookieVault(context: Context, private val uid: String) {
         val valid = cookies.filter {
             isValidCookie(it.domain, it.path, it.name, it.value)
         }
+        // A dropped row is not a confirmed injection: reporting
+        // success would mark the session READY and the first
+        // authoritative harvest would delete that vault row.
+        if (valid.size != cookies.size) return false
         val latch = CountDownLatch(valid.size)
         for (cookie in valid) {
             // Re-validated above at injection time: name/value/domain/path
@@ -753,7 +801,11 @@ class CookieVault(context: Context, private val uid: String) {
         // must not resurrect the sign-ins being cleared. Other uids'
         // captures keep their own epoch and are unaffected.
         bumpVaultVersion()
-        if (vaultFile.exists()) vaultFile.delete()
+        if (vaultFile.exists() && !vaultFile.delete() && vaultFile.exists()) {
+            // Do not claim cleared (or delete the key) while the
+            // ciphertext is still on disk; the user can retry.
+            return false
+        }
         // A leftover encrypted .tmp must not linger after the key goes.
         runCatching { File(vaultFile.parentFile, vaultFile.name + ".tmp").delete() }
         runCatching { File(vaultFile.parentFile, vaultFile.name + ".bak").delete() }
@@ -1562,7 +1614,10 @@ class CookieVault(context: Context, private val uid: String) {
         ): Boolean {
             if (!DOMAIN_RE.matches(domain) || domain.length > 253) return false
             if (!path.startsWith("/") || path.length > 512 ||
-                path.any { it == ';' || it == '\\' || it.isWhitespace() || it.code < 0x20 }
+                path.any {
+                    it == ';' || it == '\\' || it == '?' || it == '#' ||
+                        it.isWhitespace() || it.code < 0x20 || it.code == 0x7F
+                }
             ) return false
             if (!COOKIE_NAME_RE.matches(name) || name.length > 256) return false
             if (value.length > MAX_VALUE_CHARS) return false

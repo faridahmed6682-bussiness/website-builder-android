@@ -28,7 +28,10 @@ import kotlinx.coroutines.CompletableDeferred
  *  - resolving is one-shot: [PendingToolConfirmations.resolve]
  *    removes the token atomically, so a replayed or double-tapped
  *    action, or an action tapped after timeout/cancel, is a no-op;
- *  - swipe-dismiss resolves as DECLINED, timeout/cancellation of the
+ *  - swipe-dismiss resolves as DECLINED; tapping the body only
+ *    opens the app and neither resolves nor dismisses it (no
+ *    auto-cancel, or the wait would be stranded with no way to
+ *    answer); timeout/cancellation of the
  *    waiting turn removes the token and cancels the notification,
  *    and a denied notification permission / deleted channel returns
  *    UNAVAILABLE without posting — nobody approving never approves;
@@ -111,7 +114,14 @@ object ToolConfirmationNotification {
             // Secret: nothing on the lock screen, actions included;
             // approving needs an unlocked phone (see file doc).
             .setVisibility(NotificationCompat.VISIBILITY_SECRET)
-            .setAutoCancel(true)
+            // Never auto-cancel: tapping the body only opens the
+            // app — it resolves nothing and does not fire the
+            // delete intent, so auto-cancel would dismiss the
+            // sole approve/deny surface and strand the suspended
+            // confirmation until timeout. The notification stays
+            // until an action/dismiss resolves it, or the wait
+            // ends and confirm() cancels it explicitly.
+            .setAutoCancel(false)
             .setContentIntent(
                 Notifications.openAppPendingIntent(
                     context,

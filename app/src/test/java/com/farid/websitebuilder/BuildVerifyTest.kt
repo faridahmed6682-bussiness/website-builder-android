@@ -561,3 +561,146 @@ class BuildVerifyTest {
         assertEquals(emptyList<String>(), report.findings.map { it.code })
     }
 }
+
+/** Website-build fixes: script attr order, public assets, generics. */
+class BuildVerifyBuildFixTest {
+
+    private fun site(indexHtml: String): MutableMap<String, String> =
+        mutableMapOf(
+            "index.html" to indexHtml,
+            "package.json" to """
+                {"name":"shop","private":true,"type":"module",
+                 "scripts":{"dev":"vite","build":"vite build"},
+                 "dependencies":{"react":"^19.0.1",
+                   "react-dom":"^19.0.1"},
+                 "devDependencies":{"vite":"^8.0.0",
+                   "@vitejs/plugin-react":"^6.0.0",
+                   "typescript":"^6.0.0"}}
+            """.trimIndent(),
+            "tsconfig.json" to
+                """{"compilerOptions":{"jsx":"react-jsx"}}""",
+            "vite.config.ts" to """
+                import { defineConfig } from 'vite';
+                import react from '@vitejs/plugin-react';
+                export default defineConfig({ plugins: [react()] });
+            """.trimIndent(),
+            "src/main.tsx" to """
+                import { createRoot } from 'react-dom/client';
+                import App from './App';
+                import './index.css';
+                createRoot(document.getElementById('root')!)
+                  .render(<App />);
+            """.trimIndent(),
+            "src/App.tsx" to """
+                export default function App() {
+                  return <div className="flex p-4">Shop</div>;
+                }
+            """.trimIndent(),
+            "src/index.css" to "body { margin: 0; }\n",
+        )
+
+    private fun html(script: String, head: String = ""): String = """
+        <!DOCTYPE html>
+        <html lang="en">
+        <head><title>Shop</title>$head
+        <script src="https://cdn.tailwindcss.com"></script></head>
+        <body><div id="root"></div>$script</body>
+        </html>
+    """.trimIndent()
+
+    @Test
+    fun `module script with src before type is the entry`() {
+        val report = BuildVerify.verify(
+            site(html("""<script src="/src/main.tsx" type="module"></script>""")),
+        )
+        assertTrue(
+            report.findings.toString(),
+            report.findings.none {
+                it.code == "ENTRY_SCRIPT_MISSING"
+            },
+        )
+        assertTrue(report.summary(), report.ok)
+    }
+
+    @Test
+    fun `public assets resolve at site root`() {
+        val files = site(
+            html(
+                """<script type="module" src="/src/main.tsx"></script>""",
+                """<link rel="icon" href="/vite.svg" />""",
+            ),
+        )
+        files["public/vite.svg"] = "<svg></svg>"
+        val report = BuildVerify.verify(files)
+        assertTrue(
+            report.findings.toString(),
+            report.findings.none { it.code == "HTML_REF_MISSING" },
+        )
+    }
+
+    @Test
+    fun `generic arrow is not an unclosed tag`() {
+        val files = site(
+            html("""<script type="module" src="/src/main.tsx"></script>"""),
+        )
+        files["src/App.tsx"] = """
+            const identity = <T,>(value: T): T => value;
+            const label = <T extends string>(value: T): T => value;
+            export default function App() {
+              return <div>{identity(label("Shop"))}</div>;
+            }
+        """.trimIndent()
+        val report = BuildVerify.verify(files)
+        assertTrue(
+            report.findings.toString(),
+            report.findings.none {
+                it.code.startsWith("TAG_")
+            },
+        )
+    }
+
+    @Test
+    fun `missing named export is an error, destructured export counts`() {
+        val files = site(
+            html("""<script type="module" src="/src/main.tsx"></script>"""),
+        )
+        files["src/data.ts"] =
+            "export const { price, name: label } = " +
+                "{ price: 10, name: 'Guard' };\n"
+        files["src/App.tsx"] = """
+            import { price, label, missingThing } from './data';
+            export default function App() {
+              return <div>{label} {price} {missingThing}</div>;
+            }
+        """.trimIndent()
+        val report = BuildVerify.verify(files)
+        val named = report.findings.filter {
+            it.code == "NAMED_EXPORT_MISSING"
+        }
+        assertEquals(1, named.size)
+        assertTrue(named[0].message.contains("missingThing"))
+        assertEquals(
+            com.farid.websitebuilder.chat.BuildSeverity.ERROR,
+            named[0].severity,
+        )
+        assertFalse(report.ok)
+    }
+
+    @Test
+    fun `known but unloaded entry and manifest are not empty or missing`() {
+        val files = site(
+            html("""<script type="module" src="/src/main.tsx"></script>"""),
+        )
+        val known = files.keys.toSet()
+        files.remove("src/main.tsx")
+        files.remove("package.json")
+        val report = BuildVerify.verify(files, known)
+        val codes = report.findings.map { it.code }
+        assertFalse(codes.toString(), "ENTRY_EMPTY" in codes)
+        assertFalse(codes.toString(), "PACKAGE_JSON_MISSING" in codes)
+        assertTrue(codes.toString(), "ENTRY_NOT_CHECKED" in codes)
+        assertTrue(
+            codes.toString(), "PACKAGE_JSON_NOT_CHECKED" in codes,
+        )
+    }
+}

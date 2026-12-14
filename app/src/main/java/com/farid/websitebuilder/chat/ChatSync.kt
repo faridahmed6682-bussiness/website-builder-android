@@ -701,9 +701,11 @@ class ChatSync(
      */
     /** Cap sidecar notes/activity like the workspace does (M7). */
     private fun capNotes(notes: List<ChatMemoryNote>): List<ChatMemoryNote> =
-        notes.takeLast(200).map {
+        capPinnedNotes(notes, 200) { it.pinned }.map {
             it.copy(
-                id = it.id.take(500), text = it.text.take(10_000),
+                id = it.id.take(500)
+                    .ifBlank { "note-" + UUID.randomUUID().toString() },
+                text = it.text.take(10_000),
                 source = it.source.take(32),
             )
         }
@@ -2545,8 +2547,12 @@ object ChatSyncCodec {
 
     fun chunkId(index: Int): String = "m-%06d".format(index)
 
-    fun chunkIndexOf(docId: String): Int? =
-        docId.removePrefix("m-").toIntOrNull()?.takeIf { docId.startsWith("m-") }
+    fun chunkIndexOf(docId: String): Int? {
+        // Strict shape: "m--1" / "m-+1" parsed as indexes before,
+        // and a negative index fed stale-chunk cleanup decisions.
+        if (!docId.matches(Regex("m-[0-9]{1,9}"))) return null
+        return docId.removePrefix("m-").toIntOrNull()
+    }
 
     fun contentHash(chunks: List<String>): String =
         MessageDigest.getInstance("SHA-256")
@@ -2566,13 +2572,20 @@ object ChatSyncCodec {
             toolCallCount = toolCalls.size,
             toolCallsByStatus = toolCalls.groupingBy { it.status.name }.eachCount(),
             topTools = toolCalls.groupingBy { it.name }.eachCount().entries
-                .sortedByDescending { it.value }.take(10).map { it.key },
-            lastToolName = lastTool?.name ?: "",
-            lastActivityAtMs = maxOf(
-                messages.maxOfOrNull { it.createdAtMs } ?: 0L,
-                lastTool?.let { maxOf(it.finishedAtMs, it.startedAtMs) } ?: 0L,
+                .sortedByDescending { it.value }.take(10)
+                .map { it.key.take(MAX_NAME_CHARS) },
+            lastToolName = lastTool?.name?.take(MAX_NAME_CHARS) ?: "",
+            lastActivityAtMs = clampCloudStamp(
+                maxOf(
+                    messages.maxOfOrNull { it.createdAtMs } ?: 0L,
+                    lastTool?.let {
+                        maxOf(it.finishedAtMs, it.startedAtMs)
+                    } ?: 0L,
+                ),
             ),
-            totalToolDurationMs = toolCalls.sumOf { it.durationMs },
+            totalToolDurationMs = toolCalls
+                .sumOf { it.durationMs.coerceAtLeast(0L) }
+                .coerceAtLeast(0L),
             lines = lines.takeLast(MAX_ACTIVITY_LINES).map { it.take(500) },
         )
     }
@@ -2734,6 +2747,9 @@ object ChatSyncCodec {
         cloudTruncated: Boolean,
     ): List<ChatMessage> {
         if (!cloudTruncated) return pulled
+        // Preserve local order (sorting by createdAt/id reordered
+        // same-millisecond turns); pulled-only messages append in
+        // pulled order.
         val byId = LinkedHashMap<String, ChatMessage>()
         for (message in local) byId[message.id] = message
         for (message in pulled) {
@@ -2744,9 +2760,7 @@ object ChatSyncCodec {
                 else -> message
             }
         }
-        return byId.values.sortedWith(
-            compareBy<ChatMessage> { it.createdAtMs }.thenBy { it.id },
-        )
+        return byId.values.toList()
     }
 
     /**
@@ -2769,27 +2783,42 @@ object ChatSyncCodec {
         }
         val decisionById = decision.associateBy { it.id }
         val currentById = current.associateBy { it.id }
+        val pulledById = pulled.associateBy { it.id }
         val deletedDuringPull = decisionById.keys - currentById.keys
-        val pulledIds = pulled.map { it.id }.toSet()
         val out = LinkedHashMap<String, ChatMessage>()
+        // Decision order first: an edited local-only message keeps
+        // its place in history instead of moving to the end.
+        for (before in decision) {
+            val id = before.id
+            if (id in deletedDuringPull || id in out) continue
+            val local = currentById[id]
+            val pulledMessage = pulledById[id]
+            val edited = local != null && local != before
+            when {
+                edited -> out[id] = local
+                pulledMessage != null -> out[id] = pulledMessage
+                cloudTruncated && local != null -> out[id] = local
+                // Unchanged + absent from pulled = deleted in cloud.
+            }
+        }
         for (message in pulled) {
-            if (message.id in deletedDuringPull) continue
+            if (message.id in deletedDuringPull || message.id in out) {
+                continue
+            }
             val local = currentById[message.id]
             val edited = local != null &&
                 decisionById[message.id] != null &&
                 local != decisionById[message.id]
             out[message.id] = if (edited) local else message
         }
-        val localOnly = current.filter { message ->
-            message.id !in pulledIds && (
-                cloudTruncated ||
-                    decisionById[message.id] == null ||
-                    message != decisionById[message.id]
-                )
-        }.sortedWith(
-            compareBy<ChatMessage> { it.createdAtMs }.thenBy { it.id },
-        )
-        for (message in localOnly) out[message.id] = message
+        for (message in current) {
+            if (message.id in out || message.id in pulledById) continue
+            if (cloudTruncated || decisionById[message.id] == null ||
+                message != decisionById[message.id]
+            ) {
+                out[message.id] = message
+            }
+        }
         return out.values.toList()
     }
 
@@ -3046,12 +3075,21 @@ object ChatSyncCodec {
     }
 
     /** Newest notes first until the byte budget fills; order restored. */
-    private fun encodeNotesCapped(notes: List<ChatMemoryNote>): String {
-        val kept = mutableListOf<Map<String, Any?>>()
+    private fun encodeNotesCapped(rawNotes: List<ChatMemoryNote>): String {
+        val notes = capPinnedNotes(rawNotes, MAX_NOTES) { it.pinned }
+        val kept = mutableListOf<Pair<Int, Map<String, Any?>>>()
         var bytes = 2
-        for (note in notes.sortedByDescending { it.updatedAtMs }) {
+        // Pinned notes fill the budget first: a pinned note dropped
+        // for newer unpinned ones silently un-pins it on pull.
+        val ordered = notes.withIndex().sortedWith(
+            compareByDescending<IndexedValue<ChatMemoryNote>> {
+                it.value.pinned
+            }.thenByDescending { it.value.updatedAtMs },
+        )
+        for ((index, note) in ordered) {
             val map = linkedMapOf<String, Any?>(
-                "id" to note.id.take(MAX_ID_CHARS),
+                "id" to note.id.take(MAX_ID_CHARS)
+                    .ifBlank { "note-" + UUID.randomUUID().toString() },
                 "text" to note.text.take(10_000),
                 "createdAtMs" to note.createdAtMs,
                 "updatedAtMs" to note.updatedAtMs,
@@ -3061,10 +3099,10 @@ object ChatSyncCodec {
             val size = utf8Bytes(Json.stringify(map)) + 1
             // Skip an oversized note; older smaller notes still fit.
             if (bytes + size > MAX_NOTES_JSON_BYTES) continue
-            kept += map
+            kept += index to map
             bytes += size
         }
-        return Json.stringify(kept.reversed())
+        return Json.stringify(kept.sortedBy { it.first }.map { it.second })
     }
 
     private fun decodeNotes(json: String?): List<ChatMemoryNote> {
@@ -3072,7 +3110,7 @@ object ChatSyncCodec {
             return emptyList()
         }
         val root = Json.parseOrNull(json)?.asArray() ?: return emptyList()
-        return root.items.take(MAX_NOTES).mapNotNull { item ->
+        val decoded = root.items.mapNotNull { item ->
             val map = item.toPlain() as? Map<*, *> ?: return@mapNotNull null
             @Suppress("UNCHECKED_CAST")
             val m = map as Map<String, Any?>
@@ -3088,6 +3126,7 @@ object ChatSyncCodec {
                 pinned = m["pinned"] as? Boolean ?: false,
             )
         }
+        return capPinnedNotes(decoded, MAX_NOTES) { it.pinned }
     }
 
     private fun encodeManifestCapped(entries: List<ChatFileManifestEntry>): String {
@@ -3279,7 +3318,7 @@ object ChatSyncCodec {
             "content" to content,
             "createdAtMs" to m.createdAtMs,
             "model" to m.model.take(MAX_NAME_CHARS),
-            "toolCalls" to m.toolCalls.take(MAX_TOOL_CALLS_PER_MESSAGE).map { tc ->
+            "toolCalls" to m.toolCalls.takeLast(MAX_TOOL_CALLS_PER_MESSAGE).map { tc ->
                 // Oversized tool JSON becomes a valid stub object,
                 // never a take()-truncated invalid JSON string that
                 // would break tool replay on the other device.
@@ -3344,21 +3383,38 @@ object ChatSyncCodec {
             createdAtMs = clampCloudStamp(m.long("createdAtMs")),
             model = m.str("model").take(MAX_NAME_CHARS),
             toolCalls = (m["toolCalls"] as? List<*>)
-                ?.take(MAX_TOOL_CALLS_PER_MESSAGE)?.mapNotNull { item ->
+                // takeLast like the encoder: take() kept the OLDEST
+                // calls and dropped the newest on decode.
+                ?.takeLast(MAX_TOOL_CALLS_PER_MESSAGE)?.mapNotNull { item ->
                 val tc = item as? Map<*, *> ?: return@mapNotNull null
                 @Suppress("UNCHECKED_CAST")
                 val map = tc as Map<String, Any?>
                 ToolCall(
-                    id = map.str("id").take(MAX_ID_CHARS),
+                    id = map.str("id").take(MAX_ID_CHARS)
+                        .ifBlank { UUID.randomUUID().toString() },
                     name = map.str("name").take(MAX_NAME_CHARS),
+                    // Oversized tool JSON becomes the valid stub,
+                    // never a take()-truncated invalid JSON string.
                     argumentsJson = map.str("argumentsJson")
-                        .take(MAX_TOOL_JSON_CHARS).ifBlank { "{}" },
+                        .let {
+                            if (it.length > MAX_TOOL_JSON_CHARS) {
+                                TRUNCATED_JSON_STUB
+                            } else {
+                                it.ifBlank { "{}" }
+                            }
+                        },
                     status = enumOr(map.str("status"), ToolCallStatus.SUCCEEDED),
                     resultJson = (map["resultJson"] as? String)
-                        ?.take(MAX_TOOL_JSON_CHARS),
+                        ?.let {
+                            if (it.length > MAX_TOOL_JSON_CHARS) {
+                                TRUNCATED_JSON_STUB
+                            } else {
+                                it
+                            }
+                        },
                     summary = map.str("summary").take(MAX_SUMMARY_CHARS),
-                    startedAtMs = map.long("startedAtMs").coerceAtLeast(0L),
-                    finishedAtMs = map.long("finishedAtMs").coerceAtLeast(0L),
+                    startedAtMs = clampCloudStamp(map.long("startedAtMs")),
+                    finishedAtMs = clampCloudStamp(map.long("finishedAtMs")),
                     extraContentJson =
                         (map["extraContentJson"] as? String)
                             ?.takeIf { it.length <= 16_384 },
@@ -3370,7 +3426,8 @@ object ChatSyncCodec {
                 @Suppress("UNCHECKED_CAST")
                 val map = a as Map<String, Any?>
                 Attachment(
-                    id = map.str("id").take(MAX_ID_CHARS),
+                    id = map.str("id").take(MAX_ID_CHARS)
+                        .ifBlank { UUID.randomUUID().toString() },
                     name = map.str("name").take(MAX_NAME_CHARS),
                     mimeType = map.str("mimeType").take(200),
                     uri = "",
@@ -3464,12 +3521,63 @@ internal class ChatSyncLocalState(private val dir: File) {
 
     fun update(chatId: String, transform: (Entry) -> Entry): Entry =
         synchronized(LOCK) {
+            // A blank key fails validRoot on the next read and
+            // bricks the whole sidecar (every tombstone/owner).
+            require(chatId.isNotBlank() && chatId.length <= 500) {
+                "chatId must be 1..500 chars"
+            }
             val all = readAll().toMutableMap()
-            val updated = transform(all[chatId] ?: Entry())
+            val updated = normalise(transform(all[chatId] ?: Entry()))
             all[chatId] = updated
             writeAll(all)
             updated
         }
+
+    /**
+     * Persist only what entryFromMap reads back: unbounded notes/
+     * lines/owner hashes written here were silently truncated on
+     * the next read, and future stamps win LWW/prune comparisons
+     * forever. futureCloudRawStamp stays raw by design (H5).
+     */
+    private fun normalise(entry: Entry): Entry {
+        val now = System.currentTimeMillis()
+        fun stamp(value: Long): Long = value.coerceIn(0L, now)
+        return entry.copy(
+            ownerUidHash = entry.ownerUidHash.take(128),
+            pendingOwnerUidHash = entry.pendingOwnerUidHash.take(128),
+            pendingApplyUpdatedAtMs = stamp(entry.pendingApplyUpdatedAtMs),
+            memoryNotes = capPinnedNotes(entry.memoryNotes, 200) {
+                it.pinned
+            }.map { note ->
+                note.copy(
+                    id = note.id.take(500)
+                        .ifBlank { "note-" + UUID.randomUUID().toString() },
+                    text = note.text.take(10_000),
+                    createdAtMs = stamp(note.createdAtMs),
+                    updatedAtMs = stamp(note.updatedAtMs),
+                    source = note.source.take(32),
+                )
+            },
+            activityLines = entry.activityLines
+                .takeLast(ChatSyncCodec.MAX_ACTIVITY_LINES)
+                .map { it.take(500) },
+            checkpoint = entry.checkpoint?.let { cp ->
+                cp.copy(
+                    sessionId = cp.sessionId.take(500),
+                    turnId = cp.turnId.take(500),
+                    round = cp.round.coerceIn(0, 10_000),
+                    state = cp.state.take(64),
+                    updatedAtMs = stamp(cp.updatedAtMs),
+                    partialTextTail = cp.partialTextTail.takeLast(4_000),
+                )
+            },
+            deletedAtMs = stamp(entry.deletedAtMs),
+            updatedAtMs = stamp(entry.updatedAtMs),
+            lastSyncedUpdatedAtMs = stamp(entry.lastSyncedUpdatedAtMs),
+            futureCloudRawStamp =
+                entry.futureCloudRawStamp.coerceAtLeast(0L),
+        )
+    }
 
     /**
      * Record a deletion tombstone, clearing every content field
@@ -3486,8 +3594,25 @@ internal class ChatSyncLocalState(private val dir: File) {
                 } else {
                     ""
                 },
-                deletedAtMs = maxOf(entry.deletedAtMs, deletedAtMs),
-                updatedAtMs = maxOf(entry.deletedAtMs, deletedAtMs),
+                // A 0/negative stamp must still record a tombstone
+                // (content above is cleared either way); recording
+                // deletedAtMs=0 left the chat resurrectable.
+                deletedAtMs = maxOf(
+                    entry.deletedAtMs,
+                    if (deletedAtMs > 0L) {
+                        deletedAtMs
+                    } else {
+                        System.currentTimeMillis()
+                    },
+                ),
+                updatedAtMs = maxOf(
+                    entry.deletedAtMs,
+                    if (deletedAtMs > 0L) {
+                        deletedAtMs
+                    } else {
+                        System.currentTimeMillis()
+                    },
+                ),
                 lastSyncedUpdatedAtMs = entry.lastSyncedUpdatedAtMs,
             )
         }
@@ -3699,8 +3824,8 @@ internal class ChatSyncLocalState(private val dir: File) {
         pendingApplyUpdatedAtMs =
             ((m["pendingApplyUpdatedAtMs"] as? Number)?.toLong() ?: 0L)
                 .coerceAtLeast(0L),
-        memoryNotes = (m["memoryNotes"] as? List<*>)
-            ?.take(200)?.mapNotNull { item ->
+        memoryNotes = capPinnedNotes(
+            (m["memoryNotes"] as? List<*>)?.mapNotNull { item ->
             val map = item as? Map<*, *> ?: return@mapNotNull null
             @Suppress("UNCHECKED_CAST")
             val note = map as Map<String, Any?>
@@ -3708,6 +3833,7 @@ internal class ChatSyncLocalState(private val dir: File) {
                 ?: return@mapNotNull null
             ChatMemoryNote(
                 id = (note["id"] as? String)?.take(500)
+                    ?.ifBlank { "note-" + UUID.randomUUID().toString() }
                     ?: "note-" + UUID.randomUUID().toString(),
                 text = text,
                 createdAtMs = ((note["createdAtMs"] as? Number)?.toLong()
@@ -3717,7 +3843,9 @@ internal class ChatSyncLocalState(private val dir: File) {
                 source = (note["source"] as? String)?.take(32) ?: "user",
                 pinned = note["pinned"] as? Boolean ?: false,
             )
-        } ?: emptyList(),
+            } ?: emptyList(),
+            200,
+        ) { it.pinned },
         activityLines = (m["activityLines"] as? List<*>)
             ?.takeLast(ChatSyncCodec.MAX_ACTIVITY_LINES)
             ?.mapNotNull { (it as? String)?.take(500) } ?: emptyList(),

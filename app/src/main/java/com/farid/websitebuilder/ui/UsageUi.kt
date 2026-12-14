@@ -128,6 +128,38 @@ internal data class UsageReport(
 )
 
 /**
+ * Whether a key's remaining budget can actually be spent today:
+ * disabled keys are never leased — including a pool DISABLED
+ * verdict whose store row still reads enabled (no cooldown, so
+ * it is not "parked"; [KeyStatus.isUsable] blocks it all the
+ * same) — and a daily-limit (RPD) park lasts until the
+ * Pacific-midnight reset, so counting either in "requests left
+ * today" promised quota rotation would refuse. A per-minute
+ * (RPM) park lifts within the day and still counts.
+ */
+internal fun usageCountsTowardRemaining(
+    status: KeyStatus,
+    nowMs: Long,
+): Boolean = !status.key.disabled &&
+    status.limitKind != KeyLimitKind.DISABLED &&
+    !(status.isParked(nowMs) &&
+        status.limitKind == KeyLimitKind.RPD)
+
+/** Key cards rendered per provider before "show all" (300-key pools). */
+internal const val USAGE_KEY_ROW_LIMIT: Int = 15
+
+/** Rows to render for one provider; expanded shows every key. */
+internal fun <T> usageRowsToShow(
+    rows: List<T>,
+    expanded: Boolean,
+    limit: Int = USAGE_KEY_ROW_LIMIT,
+): List<T> = if (expanded || rows.size <= limit) {
+    rows
+} else {
+    rows.take(limit.coerceAtLeast(0))
+}
+
+/**
  * Pure aggregation over the existing stores' snapshots, mirroring
  * [KeyPool.acquire]/[KeyPool.hasUsable] budget semantics exactly so
  * the dashboard can never promise requests rotation would refuse:
@@ -152,7 +184,28 @@ internal fun buildUsageReport(
         val totalUses = keys.sumOf { it.usesToday.coerceAtLeast(0) }
 
         // Budget scope per key + provider-wide remaining.
-        val groups = KeyPoolRules.groupUsage(keys, nowMs)
+        // Group remaining is recomputed over keys that can still
+        // spend today (see usageCountsTowardRemaining); the raw
+        // groupUsage sum includes disabled/daily-parked keys.
+        val groups = KeyPoolRules.groupUsage(keys, nowMs).map { g ->
+            if (provider != KeyProvider.GEMINI) {
+                g
+            } else {
+                g.copy(
+                    remainingToday = keys
+                        .filter {
+                            it.key.group.trim()
+                                .equals(g.group, ignoreCase = true) &&
+                                usageCountsTowardRemaining(it, nowMs)
+                        }
+                        .sumOf {
+                            (KeyPoolRules.GEMINI_DAILY_BUDGET_PER_KEY -
+                                it.usesToday.coerceAtLeast(0))
+                                .coerceAtLeast(0)
+                        },
+                )
+            }
+        }
         val (remainingByKeyId, providerRemaining, scopeByKeyId) =
             when (provider) {
             KeyProvider.GEMINI -> {
@@ -163,10 +216,16 @@ internal fun buildUsageReport(
                         (it.remainingToday ?: 0)
                 }
                 val byKey = keys.associate { status ->
-                    status.key.id to (
-                        KeyPoolRules.GEMINI_DAILY_BUDGET_PER_KEY -
-                            status.usesToday.coerceAtLeast(0)
-                        ).coerceAtLeast(0)
+                    status.key.id to if (
+                        usageCountsTowardRemaining(status, nowMs)
+                    ) {
+                        (
+                            KeyPoolRules.GEMINI_DAILY_BUDGET_PER_KEY -
+                                status.usesToday.coerceAtLeast(0)
+                            ).coerceAtLeast(0)
+                    } else {
+                        0
+                    }
                 }
                 val scopes = keys.associate { status ->
                     val label = status.key.group.trim()
@@ -188,9 +247,21 @@ internal fun buildUsageReport(
                 } else {
                     KeyPoolRules.OPENROUTER_DAILY_BUDGET_SHARED
                 }
-                val remaining = (budget - totalUses).coerceAtLeast(0)
+                val sharedLeft = (budget - totalUses).coerceAtLeast(0)
+                val anySpendable = keys.any {
+                    usageCountsTowardRemaining(it, nowMs)
+                }
+                val remaining = if (anySpendable) sharedLeft else 0
                 Triple(
-                    keys.associate { it.key.id to remaining },
+                    keys.associate { status ->
+                        status.key.id to if (
+                            usageCountsTowardRemaining(status, nowMs)
+                        ) {
+                            remaining
+                        } else {
+                            0
+                        }
+                    },
                     remaining,
                     keys.associate {
                         it.key.id to
@@ -264,6 +335,8 @@ private class UsageDialog(private val context: Context) {
     }
     private var dialog: AlertDialog? = null
     private var loading = false
+    private var lastReport: UsageReport? = null
+    private val expandedProviders = mutableSetOf<KeyProvider>()
 
     private fun color(resId: Int): Int = ContextCompat.getColor(context, resId)
     private val textPrimary get() = color(R.color.text_primary)
@@ -347,6 +420,7 @@ private class UsageDialog(private val context: Context) {
     }
 
     private fun render(report: UsageReport) {
+        lastReport = report
         content.removeAllViews()
         val now = System.currentTimeMillis()
 
@@ -385,7 +459,8 @@ private class UsageDialog(private val context: Context) {
                     "Keys: ${report.totalKeys}  •  " +
                         "Usable now: ${report.usableModelKeys}",
                     "Requests used today: ${fmt(report.totalUsesToday)}",
-                    "Known requests left today: $knownLeft$unknownNote",
+                    "Usable requests left today: $knownLeft$unknownNote" +
+                        " (disabled / daily-limited keys excluded)",
                     "Token usage / remaining: Unknown " +
                         "(not reported per key — see each key below)",
                 ),
@@ -456,8 +531,48 @@ private class UsageDialog(private val context: Context) {
                     matchWrap(topDp = 4),
                 )
             }
-            for (row in providerTotal.rows) {
+            // A 200-300 key pool must not build 300 cards into one
+            // ScrollView: first rows + an explicit show-all tap.
+            val expanded =
+                providerTotal.provider in expandedProviders
+            for (row in usageRowsToShow(providerTotal.rows, expanded)) {
                 content.addView(keyCard(row, now), matchWrap(topDp = 8))
+            }
+            if (providerTotal.rows.size > USAGE_KEY_ROW_LIMIT) {
+                val hidden = providerTotal.rows.size -
+                    USAGE_KEY_ROW_LIMIT
+                content.addView(
+                    label(
+                        if (expanded) {
+                            "Show fewer keys"
+                        } else {
+                            "Show all ${providerTotal.rows.size} keys" +
+                                " ($hidden more)"
+                        },
+                        14f,
+                        color(R.color.primary),
+                        bold = true,
+                    ).apply {
+                        gravity = android.view.Gravity.CENTER
+                        minimumHeight = dp(48)
+                        isClickable = true
+                        isFocusable = true
+                        contentDescription = text
+                        setOnClickListener {
+                            if (expanded) {
+                                expandedProviders.remove(
+                                    providerTotal.provider,
+                                )
+                            } else {
+                                expandedProviders.add(
+                                    providerTotal.provider,
+                                )
+                            }
+                            lastReport?.let { render(it) }
+                        }
+                    },
+                    matchWrap(topDp = 6),
+                )
             }
         }
 
@@ -517,7 +632,8 @@ private class UsageDialog(private val context: Context) {
             title = name,
             lines = lines,
             titleColor = when {
-                key.disabled -> error
+                key.disabled ||
+                    row.status.limitKind == KeyLimitKind.DISABLED -> error
                 row.usableNow -> success
                 else -> warning
             },
@@ -527,7 +643,8 @@ private class UsageDialog(private val context: Context) {
     private fun statusLine(row: UsageKeyRow, nowMs: Long): String {
         val status = row.status
         val base = when {
-            status.key.disabled ->
+            status.key.disabled ||
+                status.limitKind == KeyLimitKind.DISABLED ->
                 "Status: Disabled (will not be used)"
             status.isParked(nowMs) -> when (status.limitKind) {
                 KeyLimitKind.RPD ->

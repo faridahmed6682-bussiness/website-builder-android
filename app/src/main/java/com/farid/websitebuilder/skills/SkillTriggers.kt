@@ -38,7 +38,12 @@ object SkillTriggers {
         limit: Int = MAX_INJECTED,
     ): List<SkillMeta> {
         if (prompt.isBlank() || limit <= 0) return emptyList()
+        // Collapse whitespace (a phrase split by a newline or a
+        // double space must still match) and unify apostrophes
+        // (phone keyboards emit the curly form).
         val haystack = prompt.lowercase()
+            .replace('\u2019', '\'').replace('\u2018', '\'')
+            .replace(Regex("\\s+"), " ")
         return metas
             .mapIndexed { index, meta -> Triple(meta, score(haystack, meta), index) }
             .filter { it.second > 0 }
@@ -56,33 +61,88 @@ object SkillTriggers {
         // ids: "frontend-design" / "frontend design" is a deliberate
         // mention, while a single-word id ("security", "testing")
         // is ordinary vocabulary and scores via its triggers only.
-        if ('-' in meta.id &&
-            (containsPhrase(haystack, meta.id) ||
-                containsPhrase(haystack, meta.id.replace('-', ' ')))
+        val id = meta.id.lowercase()
+        if ('-' in id &&
+            (containsPhrase(haystack, id) ||
+                containsPhrase(haystack, id.replace('-', ' ')))
         ) {
             total += 10
         }
-        for (trigger in meta.triggers) {
-            if (containsPhrase(haystack, trigger)) {
+        // Deduped, lowercased: catalog parsing already does both,
+        // but a hand-built meta must not double-score or silently
+        // never match on case.
+        val triggers = meta.triggers
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        for (trigger in triggers) {
+            if (phraseVariants(trigger).any {
+                    containsPhrase(haystack, it)
+                }
+            ) {
                 total += if (' ' in trigger) 3 else 2
             }
         }
         return total
     }
 
+    /**
+     * Separator spellings of one trigger: people write "front
+     * end", "ci cd" and "landing page" where the catalog says
+     * `front-end`, `ci/cd`, `landing-page` (and vice versa).
+     * Any variant matching scores the trigger once.
+     */
+    private fun phraseVariants(trigger: String): Set<String> {
+        val normalized = trigger
+            .replace('\u2019', '\'').replace('\u2018', '\'')
+            .replace(Regex("\\s+"), " ")
+        return setOf(
+            normalized,
+            normalized.replace('-', ' '),
+            normalized.replace('/', ' '),
+            normalized.replace(' ', '-'),
+            normalized.replace('/', '-'),
+        )
+    }
+
     private fun containsPhrase(haystack: String, phrase: String): Boolean {
         if (phrase.isBlank()) return false
-        // Cheap prefilter: with 600+ bundled skills this runs per
-        // trigger per turn, and a word-bounded regex match implies
-        // a plain substring hit — skip the regex compile otherwise.
-        if (phrase !in haystack) return false
-        // \b is ASCII-only in Java regex; use Unicode lookarounds so
-        // Bengali triggers and words with combining marks bound right.
-        val pattern = "(?<![\\p{L}\\p{M}\\p{N}])" +
-            Regex.escape(phrase) +
-            "(?![\\p{L}\\p{M}\\p{N}])"
-        return Regex(pattern).containsMatchIn(haystack)
+        // Word-bounded substring search without compiling a
+        // regex per trigger: with 671 skills x ~4 triggers this
+        // runs every turn on the phone, and the old code compiled
+        // a fresh Unicode-lookaround pattern for every substring
+        // hit. A boundary is any neighbour that is not a Unicode
+        // letter, mark or number, so Bengali triggers and words
+        // with combining marks bound right ("test" must not fire
+        // inside "latest").
+        var from = 0
+        while (true) {
+            val at = haystack.indexOf(phrase, from)
+            if (at < 0) return false
+            val beforeOk = at == 0 ||
+                !isWordCodePoint(
+                    Character.codePointBefore(haystack, at),
+                )
+            val end = at + phrase.length
+            val afterOk = end >= haystack.length ||
+                !isWordCodePoint(
+                    Character.codePointAt(haystack, end),
+                )
+            if (beforeOk && afterOk) return true
+            from = at + 1
+        }
     }
+
+    private fun isWordCodePoint(codePoint: Int): Boolean {
+        if (Character.isLetterOrDigit(codePoint)) return true
+        return Character.getType(codePoint) in MARK_TYPES
+    }
+
+    private val MARK_TYPES: Set<Int> = setOf(
+        Character.NON_SPACING_MARK.toInt(),
+        Character.COMBINING_SPACING_MARK.toInt(),
+        Character.ENCLOSING_MARK.toInt(),
+    )
 
     /**
      * System-prompt suffix naming the top matches for [prompt], or
@@ -134,22 +194,31 @@ class FrontendDesignGate {
     private var frontendDesignRead: Boolean = false
 
     fun seed(readSkillNames: Collection<String>) {
-        if (readSkillNames.any {
-                SkillCatalog.normalizeId(it) ==
-                    SkillCatalog.FRONTEND_DESIGN_ID
-            }
-        ) {
+        if (readSkillNames.any { isFrontendDesignName(it) }) {
             frontendDesignRead = true
         }
     }
 
     fun markSkillRead(rawName: String) {
-        if (SkillCatalog.normalizeId(rawName) ==
-            SkillCatalog.FRONTEND_DESIGN_ID
-        ) {
+        if (isFrontendDesignName(rawName)) {
             frontendDesignRead = true
         }
     }
+
+    /**
+     * Every spelling [SkillCatalog.resolveId] would load
+     * frontend-design for must also satisfy the gate — otherwise
+     * a successful read under an alias spelling (`skills/
+     * frontend-design/SKILL.md`, "frontend-design skill") left
+     * the gate shut and every frontend write refused in a loop.
+     */
+    private fun isFrontendDesignName(rawName: String): Boolean =
+        SkillCatalog.idCandidates(rawName).any {
+            it == SkillCatalog.FRONTEND_DESIGN_ID ||
+                it.endsWith(
+                    "-${SkillCatalog.FRONTEND_DESIGN_ID}",
+                )
+        }
 
     val isSatisfied: Boolean get() = frontendDesignRead
 
@@ -182,21 +251,27 @@ class FrontendDesignGate {
             ToolDefs.EDIT_FILE,
             // Extra build writes land frontend files too; the
             // engine passes move_file's destination as the path.
+            // The site-spelling aliases dispatch to the same
+            // writes, so they must not bypass the gate.
             "multi_replace",
+            "multi_replace_file_content",
             "move_file",
+            "move",
             ToolDefs.GITHUB_WRITE_FILE,
             ToolDefs.GITHUB_PUSH_FILES,
         )
 
         private val FRONTEND_EXTENSIONS: Set<String> = setOf(
             "html", "htm", "css", "scss", "sass", "less",
-            "tsx", "jsx", "vue", "svelte", "astro",
+            "tsx", "jsx", "vue", "svelte", "astro", "mdx",
+            "ejs", "hbs", "pug", "liquid", "erb",
         )
 
         /** Plain ts/js counts as frontend only inside UI folders. */
         private val UI_FOLDERS: Set<String> = setOf(
-            "components", "pages", "views", "layouts", "screens",
-            "ui",
+            "components", "component", "pages", "page", "views",
+            "view", "layouts", "layout", "screens", "screen",
+            "widgets", "ui",
         )
 
         fun isFrontendPath(rawPath: String): Boolean {
@@ -218,7 +293,8 @@ class FrontendDesignGate {
             val extension = base.substringAfterLast('.', "")
             if (extension in FRONTEND_EXTENSIONS) return true
             if (extension == "ts" || extension == "js" ||
-                extension == "mts" || extension == "mjs"
+                extension == "mts" || extension == "mjs" ||
+                extension == "cts" || extension == "cjs"
             ) {
                 return segments.dropLast(1).any { it in UI_FOLDERS }
             }

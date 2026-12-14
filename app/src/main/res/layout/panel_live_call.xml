@@ -28,7 +28,8 @@
             android:id="@+id/viewCallDot"
             android:layout_width="10dp"
             android:layout_height="10dp"
-            android:background="@drawable/bg_call_dot" />
+            android:background="@drawable/bg_call_dot"
+            android:importantForAccessibility="no" />
 
         <TextView
             android:id="@+id/tvCallTitle"
@@ -57,7 +58,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:fontFamily="monospace"
-            android:text="00:00"
+            android:text="@string/call_timer_zero"
             android:textColor="@color/tertiary"
             android:textSize="13sp"
             android:textStyle="bold"

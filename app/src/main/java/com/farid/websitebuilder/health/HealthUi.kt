@@ -18,7 +18,11 @@ import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * API health status screen: English, built in code like the Keys screen
@@ -34,30 +38,54 @@ import kotlinx.coroutines.launch
  */
 object HealthUi {
     fun showDialog(fragmentManager: FragmentManager) {
+        // Double-tap must not stack two dialogs (two panels, the
+        // second stuck on alreadyRunning), and showing after
+        // onSaveInstanceState throws IllegalStateException.
+        if (fragmentManager.isStateSaved) return
+        if (fragmentManager.findFragmentByTag("wba_health") != null) return
         HealthDialogFragment().show(fragmentManager, "wba_health")
     }
 }
 
 class HealthDialogFragment : DialogFragment() {
+    private var panel: HealthPanel? = null
+
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
         savedInstanceState: Bundle?,
-    ): View = HealthPanel(requireContext(), lifecycleScope).root
+    ): View = HealthPanel(requireContext()).also { panel = it }.root
+
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        // viewLifecycleOwner, NOT the fragment's lifecycleScope:
+        // on rotation the old view is destroyed while the fragment
+        // lives on, and a fragment-scoped check kept updating the
+        // detached panel while the new panel only saw
+        // alreadyRunning and never refreshed.
+        panel?.start(viewLifecycleOwner.lifecycleScope)
+    }
+
+    override fun onDestroyView() {
+        panel = null
+        super.onDestroyView()
+    }
 
     override fun onStart() {
         super.onStart()
+        // Fixed 90%-of-screen height, not WRAP_CONTENT: with a
+        // 200-300 key pool the ScrollView measured its full content
+        // height, the dialog grew past the screen, and the list
+        // could not actually be scrolled.
+        val height = (resources.displayMetrics.heightPixels * 0.9f).toInt()
         dialog?.window?.setLayout(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
+            height,
         )
     }
 }
 
-private class HealthPanel(
-    context: Context,
-    private val scope: CoroutineScope,
-) {
+private class HealthPanel(context: Context) {
     private val appContext: Context = context.applicationContext
     private val store = HealthStore(appContext)
     private val checker = ApiHealthChecker(appContext)
@@ -68,7 +96,13 @@ private class HealthPanel(
     private val listContainer: LinearLayout
 
     val root: View
+    private var scope: CoroutineScope? = null
     private var running = false
+    private var polling = false
+    private var checkJob: Job? = null
+    // Generation guard: a cancelled poll's finally must not reset
+    // the state of the manual check that replaced it.
+    private var runGeneration = 0
 
     init {
         // Self-arm the periodic check (idempotent) even before the
@@ -101,7 +135,21 @@ private class HealthPanel(
 
         recheckButton = Button(context).apply {
             text = "Check again"
-            setOnClickListener { runCheck(manual = true) }
+            // Enabled once the stored snapshot has loaded, so a
+            // tap cannot race the initial render.
+            isEnabled = false
+            setOnClickListener {
+                if (polling) {
+                    // Waiting on another run: a tap means "retry
+                    // now" — cancel the poll and probe directly
+                    // (the other run may have finished, or died
+                    // without stamping a snapshot).
+                    checkJob?.cancel()
+                    polling = false
+                    running = false
+                }
+                runCheck(manual = true)
+            }
         }
         column.addView(recheckButton, matchWrap(topMargin = dp(8)))
 
@@ -114,11 +162,28 @@ private class HealthPanel(
         column.addView(listContainer, matchWrap(topMargin = dp(8)))
 
         root = ScrollView(context).apply { addView(column) }
+        summaryText.text = "Loading…"
+    }
 
-        val snapshot = store.load()
-        render(snapshot)
-        if (ApiHealthChecker.isStale(snapshot, System.currentTimeMillis())) {
-            runCheck(manual = false)
+    /**
+     * Bind to the view lifecycle and load the stored snapshot.
+     * The load (encrypted-prefs decrypt + decode of up to ~300
+     * entries) runs on IO: doing it in init blocked the main
+     * thread on every dialog open.
+     */
+    fun start(scope: CoroutineScope) {
+        if (this.scope != null) return
+        this.scope = scope
+        scope.launch {
+            val snapshot = withContext(Dispatchers.IO) { store.load() }
+            render(snapshot)
+            recheckButton.isEnabled = true
+            if (ApiHealthChecker.isStale(
+                    snapshot, System.currentTimeMillis(),
+                )
+            ) {
+                runCheck(manual = false)
+            }
         }
     }
 
@@ -129,12 +194,14 @@ private class HealthPanel(
      * checker returns `alreadyRunning` and we just show the snapshot.
      */
     private fun runCheck(manual: Boolean) {
+        val scope = scope ?: return
         if (running) return
         running = true
+        val generation = ++runGeneration
         recheckButton.isEnabled = false
         recheckButton.text = "Checking…"
         progressText.text = "Starting…"
-        scope.launch {
+        checkJob = scope.launch {
             try {
                 val result = checker.checkAll(force = manual) { done, total, entry ->
                     progressText.text =
@@ -142,26 +209,43 @@ private class HealthPanel(
                             entry.maskedLabel
                 }
                 render(result.snapshot)
-                progressText.text = buildString {
-                    if (result.alreadyRunning) {
-                        append("Another check is already running — results will appear here when it finishes.")
+                if (result.alreadyRunning) {
+                    // Another run (worker / startup lanes / previous
+                    // view) holds the checker. The old text promised
+                    // "results will appear here" but nothing ever
+                    // reloaded the snapshot. Poll until that run's
+                    // save lands, bounded by the checker's own
+                    // 8-minute run budget plus slack.
+                    polling = true
+                    recheckButton.isEnabled = true
+                    recheckButton.text = "Check again"
+                    progressText.text =
+                        "Another check is already running — waiting for it to finish…"
+                    val landed = pollForOtherRun(result.snapshot)
+                    progressText.text = if (landed) {
+                        "Check complete."
                     } else {
+                        "The other check is taking unusually long. " +
+                            "Tap Check again to retry."
+                    }
+                } else {
+                    progressText.text = buildString {
                         append("Check complete: " + result.probed + " checked.")
-                    }
-                    if (result.partial) {
-                        append(" The check stopped early due to the time limit; the rest will be checked next time.")
-                    }
-                    if (result.deferredKeys > 0) {
-                        append(
-                            " Remaining keys to check next time: ${result.deferredKeys} " +
-                                "(they are not all checked at once).",
-                        )
-                    }
-                    if (result.skippedKeys > 0) {
-                        append(
-                            " Keys skipped in this check because they are " +
-                                "rate-limited/disabled: ${result.skippedKeys}.",
-                        )
+                        if (result.partial) {
+                            append(" The check stopped early due to the time limit; the rest will be checked next time.")
+                        }
+                        if (result.deferredKeys > 0) {
+                            append(
+                                " Remaining keys to check next time: ${result.deferredKeys} " +
+                                    "(they are not all checked at once).",
+                            )
+                        }
+                        if (result.skippedKeys > 0) {
+                            append(
+                                " Keys skipped in this check because they are " +
+                                    "rate-limited/disabled: ${result.skippedKeys}.",
+                            )
+                        }
                     }
                 }
             } catch (e: CancellationException) {
@@ -175,11 +259,41 @@ private class HealthPanel(
                     Toast.LENGTH_SHORT,
                 ).show()
             } finally {
-                running = false
-                recheckButton.isEnabled = true
-                recheckButton.text = "Check again"
+                if (generation == runGeneration) {
+                    running = false
+                    polling = false
+                    recheckButton.isEnabled = true
+                    recheckButton.text = "Check again"
+                }
             }
         }
+    }
+
+    /**
+     * Wait for the in-flight run's save to land in the store.
+     * Completion is detected by the snapshot stamp or any entry's
+     * checked-at advancing past [baseline] (a lanes-only run over a
+     * snapshot with key verdicts earns no lastRun stamp, but its
+     * lane entries still advance). Returns false on timeout — e.g.
+     * the other run probed nothing new, so nothing ever changes.
+     */
+    private suspend fun pollForOtherRun(baseline: HealthSnapshot): Boolean {
+        fun stamp(snapshot: HealthSnapshot): Long = maxOf(
+            snapshot.lastRunAtMs,
+            snapshot.checkedAtMs,
+            snapshot.entries.maxOfOrNull { it.checkedAtMs } ?: 0L,
+        )
+        val baselineStamp = stamp(baseline)
+        val deadlineMs = System.currentTimeMillis() + POLL_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadlineMs) {
+            delay(POLL_INTERVAL_MS)
+            val snapshot = withContext(Dispatchers.IO) { store.load() }
+            if (stamp(snapshot) > baselineStamp) {
+                render(snapshot)
+                return true
+            }
+        }
+        return false
     }
 
     private fun render(snapshot: HealthSnapshot) {
@@ -196,7 +310,8 @@ private class HealthPanel(
                 "✅ OK: ${snapshot.okCount}  •  " +
                 "⚠️ Rate-limited: ${snapshot.quotaCount}  •  " +
                 "❌ Dead: ${snapshot.deadCount}  •  " +
-                "Total problems: ${snapshot.problemCount}"
+                "Total problems: ${snapshot.problemCount}" +
+                notCheckedSuffix(snapshot)
         }
 
         listContainer.removeAllViews()
@@ -239,6 +354,14 @@ private class HealthPanel(
         }
     }
 
+    private fun notCheckedSuffix(snapshot: HealthSnapshot): String {
+        val count = snapshot.entries.count {
+            it.status == HealthStatus.NOT_CHECKED ||
+                it.status == HealthStatus.UNCHECKABLE
+        }
+        return if (count > 0) "\n— Not checked: $count" else ""
+    }
+
     private fun entryRow(context: Context, entry: HealthEntry, nowMs: Long): View {
         val row = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val title = buildString {
@@ -256,15 +379,25 @@ private class HealthPanel(
     private fun statusLine(entry: HealthEntry, nowMs: Long): String {
         val parts = mutableListOf(statusLabel(entry))
         entry.httpStatus?.let { parts += "HTTP $it" }
-        if (entry.checkedAtMs > 0L) {
+        // Latency only when a probe actually ran: UNCHECKABLE keys
+        // carry a checked-at stamp with latency 0, which rendered
+        // as a fake "Response 0 ms".
+        if (entry.httpStatus != null) {
             parts += "Response ${entry.latencyMs} ms"
+        }
+        if (entry.checkedAtMs > 0L &&
+            entry.status != HealthStatus.UNCHECKABLE
+        ) {
             parts += "Checked ${formatTime(entry.checkedAtMs)}"
         }
         entry.modelCount?.let { parts += "Models: $it" }
         entry.limitRemainingUsd?.let {
             parts += "Remaining balance \$${"%.2f".format(Locale.US, it)}"
         }
-        if (entry.disabled && entry.status == HealthStatus.OK) {
+        if (entry.disabled && entry.status != HealthStatus.DEAD_401) {
+            // Not only on OK: a manually disabled key that probed
+            // quota/forbidden still will not be used, and the row
+            // must say so. DEAD already says it via the status.
             parts += "Key is disabled (it will not be used unless you enable it)"
         }
         if (entry.isSkipped(nowMs)) {
@@ -323,4 +456,10 @@ private class HealthPanel(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply { this.topMargin = topMargin }
+
+    private companion object {
+        // Checker run budget is 8 min; poll a little past it.
+        const val POLL_TIMEOUT_MS = 9 * 60_000L
+        const val POLL_INTERVAL_MS = 5_000L
+    }
 }

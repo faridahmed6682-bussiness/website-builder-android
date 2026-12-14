@@ -32,6 +32,7 @@ class AllowedSites(context: Context, uid: String) {
             .mapNotNull { normaliseOrigin(it) }
             .distinct()
             .sorted()
+            .take(MAX_SITES)
 
     fun isAllowed(urlOrOrigin: String?): Boolean {
         val origin = normaliseOrigin(urlOrOrigin) ?: return false
@@ -41,24 +42,35 @@ class AllowedSites(context: Context, uid: String) {
     /** Add [urlOrOrigin]; false when it is not always-allowable. */
     fun allow(urlOrOrigin: String?): Boolean {
         val origin = normaliseOrigin(urlOrOrigin) ?: return false
-        val next = (list() + origin).distinct().take(MAX_SITES)
-        if (origin !in next) return false
-        // commit(): the user just tapped "Always allow"; a process kill
-        // right after must not silently un-allow (and re-prompt).
-        return prefs.edit().putStringSet(key, next.toSet()).commit()
+        // Serialised read-modify-write: concurrent allow/revoke from
+        // different instances (menu + controller callback) must not
+        // lose each other's update; SharedPreferences only makes the
+        // individual commit atomic, not the whole sequence.
+        synchronized(LOCK) {
+            val next = (list() + origin).distinct().take(MAX_SITES)
+            if (origin !in next) return false
+            // commit(): the user just tapped "Always allow"; a process
+            // kill right after must not silently un-allow (and re-prompt).
+            return prefs.edit().putStringSet(key, next.toSet()).commit()
+        }
     }
 
     fun revoke(urlOrOrigin: String?): Boolean {
         val origin = normaliseOrigin(urlOrOrigin) ?: return false
-        val current = list()
-        if (origin !in current) return false
-        return prefs.edit()
-            .putStringSet(key, (current - origin).toSet()).commit()
+        synchronized(LOCK) {
+            val current = list()
+            if (origin !in current) return false
+            return prefs.edit()
+                .putStringSet(key, (current - origin).toSet()).commit()
+        }
     }
 
-    fun clear(): Boolean = prefs.edit().remove(key).commit()
+    fun clear(): Boolean = synchronized(LOCK) {
+        prefs.edit().remove(key).commit()
+    }
 
     companion object {
+        private val LOCK = Any()
         private const val PREFS = "browser_allowed_sites"
         private const val KEY_PREFIX = "sites_"
         const val MAX_SITES = 200
@@ -79,6 +91,28 @@ class AllowedSites(context: Context, uid: String) {
             if (!uri.scheme.equals("https", ignoreCase = true)) return null
             if (uri.userInfo != null || '@' in (uri.rawAuthority ?: "")) return null
             if (uri.port != -1 && uri.port != 443) return null
+            // URI leaves port -1 (and host null) for a malformed port
+            // such as :abc or :443:443; the authority fallback below
+            // would strip it and accept the origin anyway. Validate
+            // the raw authority's port part explicitly: absent, or
+            // exactly the standard port (leading zeros allowed).
+            val rawAuthority = uri.rawAuthority ?: return null
+            val portPart = if (rawAuthority.startsWith("[")) {
+                val close = rawAuthority.indexOf(']')
+                if (close < 0) return null
+                val rest = rawAuthority.substring(close + 1)
+                if (rest.isNotEmpty() && !rest.startsWith(":")) return null
+                rest.removePrefix(":").takeIf { rest.isNotEmpty() }
+            } else {
+                val colon = rawAuthority.indexOf(':')
+                if (colon < 0) null else rawAuthority.substring(colon + 1)
+            }
+            if (portPart != null &&
+                (portPart.isEmpty() || portPart.any { !it.isDigit() } ||
+                    portPart.toLongOrNull() != 443L)
+            ) {
+                return null
+            }
             // java.net.URI leaves host null for a unicode (IDN) name;
             // fall back to the raw authority so it can be punycoded
             // below instead of becoming un-allowable.
@@ -93,15 +127,55 @@ class AllowedSites(context: Context, uid: String) {
                 }
                 ?.trim('[', ']')
             val rawHost = (uri.host ?: authorityHost)
-                ?.lowercase()?.trimEnd('.') ?: return null
+                ?.lowercase()?.trim('[', ']')?.trimEnd('.') ?: return null
             if ('%' in rawHost || '_' in rawHost) return null
             // IDN to ASCII so a unicode look-alike and its punycode
             // form are one entry, and the dialog shows the real host.
             val host = runCatching { IDN.toASCII(rawHost) }.getOrNull()
                 ?.lowercase() ?: return null
             if (host.isEmpty() || BrowserController.isPrivateHost(host)) return null
+            if (!isCanonicalPublicHost(host)) return null
             val shown = if (':' in host) "[$host]" else host
             return "https://$shown"
+        }
+
+        /**
+         * Post-IDN host shape: a canonical dotted-quad IPv4, an IPv6
+         * literal, or DNS labels of [a-z0-9-] not starting/ending with
+         * a hyphen. Rejects non-canonical IP spellings browsers would
+         * rewrite (0177.0.0.1, 8.8.8, 999.999.999.999, integer forms)
+         * so a stored entry always matches the origin the browser
+         * actually reports, and label shapes IDN.toASCII waves through.
+         */
+        private fun isCanonicalPublicHost(host: String): Boolean {
+            if (':' in host) {
+                return host.all { it.isDigit() || it in 'a'..'f' || it == ':' || it == '.' }
+            }
+            if (host.length > 253) return false
+            val labels = host.split('.')
+            if (labels.any {
+                    it.isEmpty() || it.length > 63 ||
+                        it.startsWith("-") || it.endsWith("-") ||
+                        it.any { c -> c !in 'a'..'z' && !c.isDigit() && c != '-' }
+                }
+            ) {
+                return false
+            }
+            val numeric = labels.all { label -> label.all { it.isDigit() } }
+            if (numeric) {
+                return labels.size == 4 && labels.all {
+                    (it.length == 1 || !it.startsWith("0")) &&
+                        (it.toIntOrNull() ?: 256) <= 255
+                }
+            }
+            // A numeric final label is an IP spelling to a browser,
+            // never a DNS name (example.123 cannot resolve as one).
+            if (labels.last().all { it.isDigit() }) return false
+            // Hex-integer IP spelling (0x7f000001): single label, but
+            // isPrivateHost's parseIpv4 can return a public verdict
+            // before its single-label check.
+            if (labels.size == 1 && host.startsWith("0x")) return false
+            return true
         }
 
         /** True when the agent may use [origin] without asking again. */
@@ -111,7 +185,11 @@ class AllowedSites(context: Context, uid: String) {
             sessionAllowed: Collection<String>,
         ): Boolean {
             val normalised = normaliseOrigin(origin) ?: return false
-            return normalised in alwaysAllowed || normalised in sessionAllowed
+            // Normalise entries too: a stored/session entry in a
+            // non-canonical spelling (case, :443, trailing dot) must
+            // still match the origin it was approved for.
+            return alwaysAllowed.any { normaliseOrigin(it) == normalised } ||
+                sessionAllowed.any { normaliseOrigin(it) == normalised }
         }
     }
 }

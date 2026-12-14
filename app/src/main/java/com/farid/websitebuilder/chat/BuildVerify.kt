@@ -97,26 +97,43 @@ object BuildVerify {
     private val SKIPPED_DIRS = setOf(
         "node_modules", "dist", "build", ".git", ".next", "coverage",
     )
-    private val CODE_EXTS = setOf("ts", "tsx", "js", "jsx", "mjs", "cjs")
+    private val CODE_EXTS = setOf(
+        "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts",
+    )
     private val TEXT_EXTS = CODE_EXTS + setOf(
         "html", "htm", "css", "scss", "json", "md", "txt", "svg", "xml",
     )
     private val RESOLVE_EXTS = listOf(
-        ".tsx", ".ts", ".jsx", ".js", ".mjs", ".css", ".json", ".svg",
+        ".tsx", ".ts", ".jsx", ".js", ".mjs", ".mts", ".cts",
+        ".css", ".scss", ".sass", ".json", ".svg",
     )
     private val ENTRY_CANDIDATES = listOf(
         "src/main.tsx", "src/main.jsx", "src/main.ts", "src/main.js",
+        "src/main.mts", "src/main.mjs",
         "src/index.tsx", "src/index.jsx", "src/index.ts", "src/index.js",
+        "src/index.mjs",
         "main.tsx", "main.jsx",
+    )
+    // HTML elements whose end tag is optional: valid markup omits
+    // them (`<li>a<li>b</ul>`, `<p>one<p>two`), so tag balance
+    // must not report them unclosed/mismatched.
+    private val OPTIONAL_CLOSE_TAGS = setOf(
+        "html", "head", "body", "p", "li", "dt", "dd", "tr", "td",
+        "th", "thead", "tbody", "tfoot", "option", "optgroup",
+        "colgroup", "caption",
     )
     private val VOID_TAGS = setOf(
         "area", "base", "br", "col", "embed", "hr", "img", "input",
         "link", "meta", "param", "source", "track", "wbr",
     )
     private val NODE_BUILTINS = setOf(
-        "assert", "buffer", "child_process", "crypto", "events", "fs",
-        "http", "https", "os", "path", "process", "stream", "url",
-        "util", "zlib",
+        "assert", "async_hooks", "buffer", "child_process",
+        "constants", "crypto", "diagnostics_channel", "dns",
+        "events", "fs", "http", "https", "inspector", "module",
+        "net", "os", "path", "perf_hooks", "process",
+        "querystring", "readline", "stream", "string_decoder",
+        "test", "timers", "tls", "tty", "url", "util", "vm",
+        "worker_threads", "zlib",
     )
 
     // ------------------------------------------------------------ public
@@ -191,8 +208,14 @@ object BuildVerify {
             return report(kind, contents.size, findings)
         }
 
-        val pkg = parsePackageJson(contents, kind, ::add)
+        val pkg = parsePackageJson(contents, known, kind, ::add)
+        // The module script index.html actually loads IS the entry,
+        // whatever it is named (src/bootstrap.tsx, src/entry.ts):
+        // insisting on main.* reported ENTRY_MISSING for a site
+        // that mounts fine.
         val entry = ENTRY_CANDIDATES.firstOrNull { it in known }
+            ?: htmlModuleEntries(contents["index.html"].orEmpty())
+                .firstOrNull { it in known }
         checkScaffold(contents, known, kind, pkg, entry, ::add)
         checkIndexHtml(contents, known, kind, entry, ::add)
         checkImports(contents, known, pkg, ::add)
@@ -404,15 +427,39 @@ object BuildVerify {
         return script + html
     }
 
-    /** Captured preview console lines -> findings (secrets redacted). */
+    /**
+     * Captured preview console lines -> findings (secrets redacted).
+     *
+     * Known-benign noise is dropped, not reported: the Tailwind
+     * Play CDN / browser build prints "cdn.tailwindcss.com should
+     * not be used in production…" on EVERY preview load, and the
+     * seeded scaffold uses that CDN by design — surfacing it made
+     * the model burn repair rounds trying to "fix" the intended
+     * setup (or rip the CDN out and unstyle the site). Same for
+     * the browser's benign ResizeObserver loop notice. Exact
+     * duplicates (StrictMode double-logging) collapse to one.
+     */
     fun consoleFindings(entries: List<String>): List<BuildFinding> {
         val out = ArrayList<BuildFinding>()
+        val seen = HashSet<String>()
         for (raw in entries.take(50)) {
             val text = AgentToolPolicy.redactSecrets(raw.trim())
                 .take(300)
-            if (text.isBlank()) continue
+            if (text.isBlank() || !seen.add(text)) continue
+            val lower = text.lowercase()
+            if ("tailwind" in lower &&
+                "should not be used in production" in lower
+            ) {
+                continue
+            }
+            if ("resizeobserver loop" in lower) continue
+            // React reports its warnings through console.error with
+            // a "Warning:" body; those are warnings, not build
+            // failures, and must not block the repair loop.
+            val body = text.substringAfter(':', text).trimStart()
             val isWarn = text.startsWith("warn:", ignoreCase = true) ||
-                text.startsWith("warning:", ignoreCase = true)
+                text.startsWith("warning:", ignoreCase = true) ||
+                body.startsWith("Warning:", ignoreCase = true)
             out.add(
                 BuildFinding(
                     if (isWarn) BuildSeverity.WARNING else BuildSeverity.ERROR,
@@ -480,12 +527,15 @@ object BuildVerify {
             ext == "tsx" || ext == "jsx"
         }
         val hasSrcEntry = ENTRY_CANDIDATES.any { it in known }
-        if (hasReactCode || hasSrcEntry ||
-            "\"react\"" in pkgText || "'react'" in pkgText
-        ) {
+        if (hasReactCode || hasSrcEntry) return "react"
+        // A standalone index.html is a plain site even when a
+        // package.json happens to mention react (tooling/widget
+        // dep, a script named "react"): demanding the React
+        // scaffold there was a false-positive error cascade.
+        if ("index.html" in known) return "plain-html"
+        if ("\"react\"" in pkgText || "'react'" in pkgText) {
             return "react"
         }
-        if ("index.html" in known) return "plain-html"
         return "unknown"
     }
 
@@ -497,10 +547,28 @@ object BuildVerify {
 
     private fun parsePackageJson(
         contents: Map<String, String>,
+        known: Set<String>,
         kind: String,
         add: AddFinding,
     ): PackageInfo? {
-        val text = contents["package.json"] ?: return null
+        val text = contents["package.json"] ?: run {
+            // Present on disk but not loaded (oversized/binary):
+            // claiming it missing sent the model to recreate a
+            // manifest that exists. Deps are simply unknown
+            // (valid=false suppresses dep findings downstream).
+            if ("package.json" in known) {
+                add(
+                    BuildSeverity.WARNING, "PACKAGE_JSON_NOT_CHECKED",
+                    "package.json", null,
+                    "package.json exists but was too large to " +
+                        "load, so dependencies were not checked.",
+                    "Shrink package.json; a manifest that large " +
+                        "is itself a problem.",
+                )
+                return PackageInfo(emptySet(), emptySet(), valid = false)
+            }
+            return null
+        }
         val root = Json.parseOrNull(text)?.asObject()
         if (root == null) {
             add(
@@ -518,6 +586,12 @@ object BuildVerify {
             "optionalDependencies",
         )) {
             root[field]?.asObject()?.keys?.let { deps.addAll(it) }
+        }
+        // bundledDependencies is an ARRAY of names, not an object.
+        for (field in listOf("bundledDependencies", "bundleDependencies")) {
+            root[field]?.asArray()?.items
+                ?.mapNotNull { it.asStringOrNull() }
+                ?.let { deps.addAll(it) }
         }
         val scripts = root["scripts"]?.asObject()?.keys ?: emptySet()
         if (kind == "react") {
@@ -596,7 +670,18 @@ object BuildVerify {
             )
         } else {
             val entryText = contents[entry].orEmpty()
-            if (entryText.isBlank()) {
+            if (entry !in contents) {
+                // Present but not loaded (oversized): ENTRY_EMPTY
+                // here sent the model to overwrite a real entry.
+                add(
+                    BuildSeverity.WARNING, "ENTRY_NOT_CHECKED",
+                    entry, null,
+                    "Entry file $entry exists but was too large " +
+                        "to load, so its mount code was not checked.",
+                    "Split $entry; an entry file that large " +
+                        "should delegate to components.",
+                )
+            } else if (entryText.isBlank()) {
                 add(
                     BuildSeverity.ERROR, "ENTRY_EMPTY", entry, null,
                     "Entry file $entry is empty; nothing mounts.",
@@ -615,13 +700,10 @@ object BuildVerify {
                         "getElementById('root')!).render(<App />).",
                 )
             }
-            val rootId = Regex(
-                """getElementById\(\s*['"]([^'"]+)['"]\s*\)""",
-            ).find(entryText)?.groupValues?.get(1)
+            val rootId = entryRootId(entryText)
             val html = contents["index.html"]
             if (rootId != null && html != null &&
-                !Regex("""id\s*=\s*['"]""" + Regex.escape(rootId) + """['"]""")
-                    .containsMatchIn(html)
+                !htmlHasId(stripHtmlComments(html), rootId)
             ) {
                 add(
                     BuildSeverity.ERROR, "ROOT_DIV_MISMATCH",
@@ -633,9 +715,12 @@ object BuildVerify {
                 )
             }
         }
+        // App may live at src/App.tsx, src/app/App.tsx,
+        // src/App/index.tsx, … — any App component file counts.
         val hasApp = known.any {
-            it == "src/App.tsx" || it == "src/App.jsx" ||
-                it == "src/App.ts" || it == "src/App.js"
+            Regex("""(^|/)App\.(tsx|jsx|ts|js)$""").containsMatchIn(it) ||
+                Regex("""(^|/)App/index\.(tsx|jsx|ts|js)$""")
+                    .containsMatchIn(it)
         }
         if (!hasApp) {
             add(
@@ -650,8 +735,9 @@ object BuildVerify {
             val ext = it.substringAfterLast('.', "").lowercase()
             ext == "ts" || ext == "tsx"
         }
-        if (usesTs && "tsconfig.json" !in known &&
-            "tsconfig.app.json" !in known
+        if (usesTs && known.none {
+                Regex("""^tsconfig(\..+)?\.json$""").matches(it)
+            }
         ) {
             add(
                 BuildSeverity.WARNING, "TSCONFIG_MISSING",
@@ -664,7 +750,12 @@ object BuildVerify {
         val hasViteConfig = known.any {
             it.startsWith("vite.config.")
         }
-        if (!hasViteConfig && pkg != null && "vite" in pkg.deps) {
+        // No config is fine when the React plugin is not a
+        // dependency either (Vite's esbuild handles JSX alone);
+        // warn only when the plugin is installed but never wired.
+        if (!hasViteConfig && pkg != null &&
+            "@vitejs/plugin-react" in pkg.deps
+        ) {
             add(
                 BuildSeverity.WARNING, "VITE_CONFIG_MISSING",
                 "vite.config.ts", null,
@@ -676,7 +767,9 @@ object BuildVerify {
         }
         for ((path, text) in contents) {
             val ext = path.substringAfterLast('.', "").lowercase()
-            if (ext in CODE_EXTS && text.isBlank() && path != entry) {
+            if (ext in CODE_EXTS && text.isBlank() && path != entry &&
+                !path.endsWith(".d.ts")
+            ) {
                 add(
                     BuildSeverity.WARNING, "FILE_EMPTY", path, null,
                     "$path is empty.",
@@ -704,22 +797,34 @@ object BuildVerify {
             )
             return
         }
-        if (!html.trimStart().startsWith("<!doctype", ignoreCase = true)) {
+        // Commented-out markup is not markup: a retired
+        // <script src="/old.js"> or <div id="root"> inside
+        // <!-- … --> must neither satisfy nor fail checks.
+        // Blanked in place so line numbers stay exact.
+        val live = stripHtmlComments(html)
+        if (!live.trimStart('\uFEFF', ' ', '\t', '\n', '\r')
+                .startsWith("<!doctype", ignoreCase = true)
+        ) {
             add(
                 BuildSeverity.WARNING, "DOCTYPE_MISSING", "index.html",
                 1, "index.html has no <!DOCTYPE html>.",
                 "Start index.html with <!DOCTYPE html>.",
             )
         }
-        if (!Regex("(?i)<title\\b[^>]*>\\s*\\S").containsMatchIn(html)) {
+        if (!Regex("(?i)<title\\b[^>]*>\\s*\\S").containsMatchIn(live)) {
             add(
                 BuildSeverity.WARNING, "TITLE_MISSING", "index.html",
                 null, "index.html has no non-empty <title>.",
                 "Add a real <title> naming the site.",
             )
         }
-        if (kind == "react" &&
-            !Regex("""id\s*=\s*['"]root['"]""").containsMatchIn(html)
+        // Mount id need not literally be "root": an entry mounting
+        // #app into <div id=app> (unquoted is valid HTML) is fine.
+        val mountId = entryRootId(
+            entry?.let { contents[it] }.orEmpty(),
+        )
+        if (kind == "react" && !htmlHasId(live, "root") &&
+            !(mountId != null && htmlHasId(live, mountId))
         ) {
             add(
                 BuildSeverity.ERROR, "ROOT_DIV_MISSING", "index.html",
@@ -728,50 +833,70 @@ object BuildVerify {
                 "Add <div id=\"root\"></div> inside <body>.",
             )
         }
-        // Local script/link/img references must exist in the project.
-        val refRegex = Regex(
-            """(?i)<(script|link|img)\b[^>]*?\b(?:src|href)\s*=\s*['"]([^'"]+)['"]""",
+        // Local script/link/img references must exist in the
+        // project. Match the WHOLE tag first: the old regex
+        // stopped at src=, so the perfectly valid
+        // <script src="/src/main.tsx" type="module"> (type
+        // after src) read as "no module entry" and failed
+        // every repair round. Unquoted attributes count too.
+        val tagRegex = Regex("""(?i)<(script|link|img)\b[^>]*>""")
+        // Whitespace before the attribute name: data-src= /
+        // data-type="module" are not src/type (lazy-load
+        // placeholders were reported as missing files).
+        val attrRegex = Regex(
+            """(?i)[\s](?:src|href)\s*=\s*(?:['"]([^'"]+)['"]|([^\s>]+))""",
         )
-        var moduleEntry: String? = null
-        for (match in refRegex.findAll(html)) {
+        val moduleEntries = ArrayList<String>()
+        for (match in tagRegex.findAll(live)) {
             val tag = match.groupValues[1].lowercase()
-            val ref = match.groupValues[2].trim()
-            val line = lineAt(html, match.range.first)
             val tagText = match.value
+            val attr = attrRegex.find(tagText) ?: continue
+            val ref = (attr.groupValues[1].ifEmpty {
+                attr.groupValues[2]
+            }).trim()
+            val line = lineAt(live, match.range.first)
             if (tag == "script" &&
-                Regex("""(?i)type\s*=\s*['"]module['"]""")
-                    .containsMatchIn(
-                        html.substring(
-                            match.range.first,
-                            minOf(html.length, match.range.last + 1),
-                        ),
-                    )
+                Regex(
+                    """(?i)[\s]type\s*=\s*(?:['"]module['"]|module(?=[\s>]))""",
+                ).containsMatchIn(tagText) &&
+                !Regex("""^[A-Za-z][A-Za-z0-9+.-]*:""")
+                    .containsMatchIn(ref) && !ref.startsWith("//")
             ) {
-                moduleEntry = ref
+                resolveHtmlRef(ref)?.let { moduleEntries.add(it) }
             }
+            // Any scheme (http:, DATA:, blob:, tel:, …, any case)
+            // or protocol-relative ref is external, not a file.
             if (ref.isEmpty() || ref.startsWith("#") ||
-                ref.startsWith("data:") || ref.startsWith("blob:") ||
-                ref.startsWith("http://") || ref.startsWith("https://") ||
-                ref.startsWith("//") || ref.startsWith("mailto:")
+                ref.startsWith("//") ||
+                Regex("""^[A-Za-z][A-Za-z0-9+.-]*:""")
+                    .containsMatchIn(ref)
             ) {
                 continue
             }
             val resolved = resolveHtmlRef(ref)
-            if (resolved == null || resolved !in known) {
+            // Vite serves public/ at the site root: /vite.svg
+            // and /generated/hero.png live at public/vite.svg
+            // and public/generated/hero.png. Without this,
+            // every favicon/generated image was a false
+            // HTML_REF_MISSING error burning repair rounds.
+            val exists = resolved != null &&
+                (resolved in known || "public/$resolved" in known)
+            if (!exists) {
                 add(
                     if (tag == "img") BuildSeverity.WARNING
                     else BuildSeverity.ERROR,
                     "HTML_REF_MISSING", "index.html", line,
                     "<$tag> references \"$ref\" which does not exist " +
                         "in the project.",
-                    "Create ${resolved ?: ref} or fix the reference " +
+                    "Create ${resolved ?: ref} (or " +
+                        "public/${resolved ?: ref} for a " +
+                        "root-served asset), or fix the reference " +
                         "to an existing file.",
                 )
             }
-            @Suppress("UNUSED_EXPRESSION") tagText
         }
         if (kind == "react") {
-            if (moduleEntry == null) {
+            if (moduleEntries.isEmpty()) {
                 add(
                     BuildSeverity.ERROR, "ENTRY_SCRIPT_MISSING",
                     "index.html", null,
@@ -781,11 +906,11 @@ object BuildVerify {
                         "src=\"/${entry ?: "src/main.tsx"}\"></script> " +
                         "before </body>.",
                 )
-            } else if (entry != null) {
-                val resolved = resolveHtmlRef(moduleEntry)
-                if (resolved != null && resolved != entry &&
-                    resolved in known
-                ) {
+            } else if (entry != null && entry !in moduleEntries) {
+                // Extra module scripts beside the entry are fine;
+                // only flag when NONE of them loads the entry.
+                val resolved = moduleEntries.firstOrNull { it in known }
+                if (resolved != null) {
                     add(
                         BuildSeverity.WARNING, "ENTRY_SCRIPT_MISMATCH",
                         "index.html", null,
@@ -800,11 +925,102 @@ object BuildVerify {
         checkTagBalance("index.html", html, isHtml = true, add)
     }
 
-    /** "/src/main.tsx" / "./src/main.tsx" / "src/main.tsx?v=1" -> path. */
+    /** Blank <!-- … --> (incl. unterminated) keeping length/lines. */
+    private fun stripHtmlComments(html: String): String {
+        fun blank(m: MatchResult): String =
+            m.value.map { if (it == '\n') '\n' else ' ' }
+                .joinToString("")
+        var out = Regex("""(?s)<!--.*?-->""").replace(html) { blank(it) }
+        out = Regex("""(?s)<!--.*$""").replace(out) { blank(it) }
+        return out
+    }
+
+    /** id="root" / id='root' / id=root; value match is exact-case. */
+    private fun htmlHasId(html: String, id: String): Boolean =
+        Regex(
+            """(?i:[\s]id\s*=\s*)(?:['"]""" + Regex.escape(id) +
+                """['"]|""" + Regex.escape(id) + """(?=[\s>/]))""",
+        ).containsMatchIn(html)
+
+    /** Mount element id from getElementById/querySelector('#…'). */
+    private fun entryRootId(entryText: String): String? =
+        Regex("""getElementById\(\s*['"]([^'"]+)['"]\s*\)""")
+            .find(entryText)?.groupValues?.get(1)
+            ?: Regex("""querySelector\(\s*['"]#([\w-]+)['"]\s*\)""")
+                .find(entryText)?.groupValues?.get(1)
+
+    /** Resolved local paths of every <script type="module" src>. */
+    private fun htmlModuleEntries(html: String): List<String> {
+        val live = stripHtmlComments(html)
+        val out = ArrayList<String>()
+        for (match in Regex("""(?i)<script\b[^>]*>""").findAll(live)) {
+            val tagText = match.value
+            if (!Regex(
+                    """(?i)[\s]type\s*=\s*(?:['"]module['"]|module(?=[\s>]))""",
+                ).containsMatchIn(tagText)
+            ) {
+                continue
+            }
+            val attr = Regex(
+                """(?i)[\s]src\s*=\s*(?:['"]([^'"]+)['"]|([^\s>]+))""",
+            ).find(tagText) ?: continue
+            val ref = attr.groupValues[1].ifEmpty { attr.groupValues[2] }
+            if (Regex("""^[A-Za-z][A-Za-z0-9+.-]*:""")
+                    .containsMatchIn(ref) || ref.startsWith("//")
+            ) {
+                continue
+            }
+            resolveHtmlRef(ref)?.let { out.add(it) }
+        }
+        return out
+    }
+
+    /**
+     * "/src/main.tsx" / "./src/main.tsx" / "src/main.tsx?v=1" ->
+     * path. Browsers also resolve "assets/../src/main.tsx" and
+     * percent-encoding ("/my%20image.png" -> "my image.png");
+     * both used to read as missing files.
+     */
     private fun resolveHtmlRef(ref: String): String? {
-        val clean = ref.substringBefore('?').substringBefore('#')
+        val clean = percentDecode(
+            ref.substringBefore('?').substringBefore('#'),
+        )
         if (clean.isBlank()) return null
-        return normalize(clean)
+        val segments = ArrayList<String>()
+        for (seg in clean.replace('\\', '/').split('/')) {
+            when (seg) {
+                "", "." -> Unit
+                ".." -> if (segments.isNotEmpty()) {
+                    segments.removeAt(segments.lastIndex)
+                }
+                else -> segments.add(seg)
+            }
+        }
+        return segments.joinToString("/").ifEmpty { null }
+    }
+
+    private fun percentDecode(text: String): String {
+        if ('%' !in text) return text
+        val bytes = ArrayList<Byte>()
+        var i = 0
+        while (i < text.length) {
+            val hex = if (text[i] == '%' && i + 2 < text.length) {
+                text.substring(i + 1, i + 3).toIntOrNull(16)
+            } else {
+                null
+            }
+            if (hex != null) {
+                bytes.add(hex.toByte())
+                i += 3
+            } else {
+                bytes.addAll(
+                    text[i].toString().toByteArray(Charsets.UTF_8)
+                        .toList(),
+                )
+                i++
+            }
+        }
+        return bytes.toByteArray().toString(Charsets.UTF_8)
     }
 
     // ------------------------------------------------------------ imports
@@ -914,8 +1130,29 @@ object BuildVerify {
         val masked = maskCode(text)
         val named = HashSet<String>()
         for (m in Regex(
-            """\bexport\s+(?:default\s+)?(?:async\s+)?""" +
-                """(?:function\*?|class|const|let|var|interface|type|enum|abstract\s+class)\s+([A-Za-z_$][\w$]*)""",
+            """\bexport\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?""" +
+                """(?:function\*?|class|const|let|var|interface|type|enum|namespace|abstract\s+class)\s+([A-Za-z_$][\w$]*)""",
+        ).findAll(masked)) {
+            named.add(m.groupValues[1])
+        }
+        // export const {a, b: c} = obj / export const [a, b] = arr
+        for (m in Regex(
+            """\bexport\s+(?:declare\s+)?(?:const|let|var)\s*""" +
+                """[\{\[]([^\}\]]*)[\}\]]""",
+        ).findAll(masked)) {
+            for (part in m.groupValues[1].split(',')) {
+                val name = part.trim().substringAfter(':').trim()
+                    .substringBefore('=').trim()
+                    .removePrefix("...")
+                if (Regex("""^[A-Za-z_$][\w$]*$""").matches(name)) {
+                    named.add(name)
+                }
+            }
+        }
+        // export const a = 1, b = 2 (later declarators)
+        for (m in Regex(
+            """\bexport\s+(?:declare\s+)?(?:const|let|var)\s+""" +
+                """[^;\n]*,\s*([A-Za-z_$][\w$]*)\s*=""",
         ).findAll(masked)) {
             named.add(m.groupValues[1])
         }
@@ -928,12 +1165,21 @@ object BuildVerify {
                 }
             }
         }
+        // CommonJS: module.exports = {...} is a default export
+        // whose named keys this heuristic cannot enumerate, so
+        // it also suppresses named-export findings (hasStar).
+        val commonJs = Regex("""\bmodule\.exports\b|\bexports\.[A-Za-z_$]""")
+            .containsMatchIn(masked) ||
+            // TS `export = Foo` is the default export.
+            Regex("""\bexport\s*=""").containsMatchIn(masked)
         return Exports(
-            hasDefault = Regex("""\bexport\s+default\b""")
-                .containsMatchIn(masked),
+            hasDefault = commonJs ||
+                Regex("""\bexport\s+default\b""")
+                    .containsMatchIn(masked),
             named = named,
-            hasStar = Regex("""\bexport\s*\*\s*(?:as\s+\w+\s+)?from\b""")
-                .containsMatchIn(masked),
+            hasStar = commonJs ||
+                Regex("""\bexport\s*\*\s*(?:as\s+\w+\s+)?from\b""")
+                    .containsMatchIn(masked),
         )
     }
 
@@ -943,10 +1189,23 @@ object BuildVerify {
         specifier: String,
         known: Set<String>,
     ): String? {
-        val base = when {
-            specifier.startsWith("@/") ->
-                "src/" + specifier.removePrefix("@/")
-            specifier.startsWith("/") -> specifier.trimStart('/')
+        // Candidate bases: "@/x" is src/x by convention but some
+        // scaffolds map @ to the project root; "~/x" likewise.
+        // Root-absolute "/x" may be a public/ asset (Vite serves
+        // public/ at /), in code and CSS @import alike.
+        val bases = when {
+            specifier.startsWith("@/") -> listOf(
+                "src/" + specifier.removePrefix("@/"),
+                specifier.removePrefix("@/"),
+            )
+            specifier.startsWith("~/") -> listOf(
+                "src/" + specifier.removePrefix("~/"),
+                specifier.removePrefix("~/"),
+            )
+            specifier.startsWith("/") -> listOf(
+                specifier.trimStart('/'),
+                "public/" + specifier.trimStart('/'),
+            )
             specifier.startsWith("./") || specifier.startsWith("../") -> {
                 val dir = fromPath.substringBeforeLast('/', "")
                 val segments = ArrayList<String>()
@@ -959,18 +1218,44 @@ object BuildVerify {
                         else -> segments.add(seg)
                     }
                 }
-                segments.joinToString("/")
+                listOf(segments.joinToString("/"))
             }
             else -> return null
         }
-        val clean = base.substringBefore('?').substringBefore('#')
-        if (clean in known) return clean
-        for (ext in RESOLVE_EXTS) {
-            if (clean + ext in known) return clean + ext
-        }
-        for (ext in RESOLVE_EXTS) {
-            val index = "$clean/index$ext"
-            if (index in known) return index
+        for (base in bases) {
+            val clean = percentDecode(
+                base.substringBefore('?').substringBefore('#'),
+            )
+            if (clean in known) return clean
+            // TS ESM convention: './foo.js' names foo.ts on disk
+            // (likewise .jsx->.tsx, .mjs->.mts, .cjs->.cts).
+            for ((written, actual) in listOf(
+                ".js" to listOf(".ts", ".tsx"),
+                ".jsx" to listOf(".tsx"),
+                ".mjs" to listOf(".mts"),
+                ".cjs" to listOf(".cts"),
+            )) {
+                if (clean.endsWith(written)) {
+                    val stem = clean.removeSuffix(written)
+                    for (ext in actual) {
+                        if (stem + ext in known) return stem + ext
+                    }
+                }
+            }
+            for (ext in RESOLVE_EXTS + ".d.ts") {
+                if (clean + ext in known) return clean + ext
+            }
+            // SCSS partial: @import './variables' -> _variables.scss
+            val dir = clean.substringBeforeLast('/', "")
+            val name = clean.substringAfterLast('/')
+            val partial = if (dir.isEmpty()) "_$name" else "$dir/_$name"
+            for (ext in listOf(".scss", ".sass", ".css")) {
+                if (partial + ext in known) return partial + ext
+            }
+            for (ext in RESOLVE_EXTS + ".d.ts") {
+                val index = "$clean/index$ext"
+                if (index in known) return index
+            }
         }
         return null
     }
@@ -999,7 +1284,9 @@ object BuildVerify {
                     if (spec.startsWith("http") || spec.startsWith("data:")) {
                         continue
                     }
-                    if ((spec.startsWith(".") || spec.startsWith("/")) &&
+                    if ((spec.startsWith(".") || spec.startsWith("/") ||
+                            spec.startsWith("@/") ||
+                            spec.startsWith("~/")) &&
                         resolveSpecifier(path, spec, known) == null
                     ) {
                         add(
@@ -1016,7 +1303,8 @@ object BuildVerify {
             for (imp in importsOf(path, text)) {
                 val spec = imp.specifier
                 val isRelative = spec.startsWith(".") ||
-                    spec.startsWith("@/") || spec.startsWith("/")
+                    spec.startsWith("@/") || spec.startsWith("~/") ||
+                    spec.startsWith("/")
                 if (!isRelative) {
                     if (spec.startsWith("virtual:") ||
                         spec.startsWith("data:")
@@ -1080,7 +1368,7 @@ object BuildVerify {
                             !(name == "default" && exports.hasDefault)
                         ) {
                             add(
-                                BuildSeverity.WARNING,
+                                BuildSeverity.ERROR,
                                 "NAMED_EXPORT_MISSING",
                                 path, imp.line,
                                 "Imports { $name } from \"$spec\" " +
@@ -1330,7 +1618,9 @@ object BuildVerify {
             for ((attr, replacement) in listOf(
                 "class" to "className", "for" to "htmlFor",
             )) {
-                val m = Regex("""\b$attr\s*=""").find(mask.text)
+                // Whitespace before the name: obj.class = … and
+                // data-class= are not JSX attributes.
+                val m = Regex("""[\s]$attr\s*=""").find(mask.text)
                 if (m != null) {
                     add(
                         BuildSeverity.WARNING, "JSX_ATTR_NAME", path,
@@ -1362,8 +1652,12 @@ object BuildVerify {
         text: String,
         add: AddFinding,
     ) {
+        // TODO/FIXME only as a comment marker or "TODO:" label:
+        // a Todo app's heading or a "todo" feature word is real
+        // content, not a placeholder. Lorem ipsum always is.
         val m = Regex(
-            """(?i)\b(TODO|FIXME|lorem ipsum)\b""",
+            """(?i)(?://|/\*|<!--|\{/\*)\s*(TODO|FIXME)\b""" +
+                """|\b(TODO|FIXME)\s*:|\b(lorem ipsum)\b""",
         ).find(text) ?: return
         add(
             BuildSeverity.WARNING, "PLACEHOLDER_LEFT", path,
@@ -1492,7 +1786,17 @@ object BuildVerify {
                 when {
                     top != null && top.first == name -> stack.removeLast()
                     stack.any { it.first == name } -> {
-                        if (reported < MAX_PER_FILE) {
+                        // Valid HTML omits optional end tags:
+                        // </ul> implicitly closes an open <li>,
+                        // </body> an open <p>. Only a non-optional
+                        // intervening tag is a real mismatch.
+                        val intervening = stack.takeLastWhile {
+                            it.first != name
+                        }
+                        val implicitOk = isHtml && intervening.all {
+                            it.first.lowercase() in OPTIONAL_CLOSE_TAGS
+                        }
+                        if (!implicitOk && reported < MAX_PER_FILE) {
                             add(
                                 BuildSeverity.ERROR, "TAG_MISMATCH",
                                 path, lineAt(text, i),
@@ -1531,6 +1835,19 @@ object BuildVerify {
                 i = tagEnd + 1
                 continue
             }
+            // Generic parameter list, not JSX: <T,>(x: T) => x,
+            // <T extends Foo>(...) and <T = string>(...) — a JSX
+            // tag name is never followed by ',', 'extends' or
+            // '='. Without this every generic arrow in .tsx was
+            // TAG_UNCLOSED.
+            if (!isHtml && !closing &&
+                Regex("""^\s*(,|extends\b|=)""").containsMatchIn(
+                    masked.substring(nameEnd, tagEnd),
+                )
+            ) {
+                i = tagEnd + 1
+                continue
+            }
             // Opening tag: expression-position gate outside JSX.
             if (!isHtml && stack.isEmpty()) {
                 val prev = prevSignificant(i)
@@ -1550,14 +1867,21 @@ object BuildVerify {
             }
             i = tagEnd + 1
         }
-        if (stack.isNotEmpty() && reported < MAX_PER_FILE) {
-            val shown = stack.takeLast(5).joinToString(", ") {
+        val unclosed = if (isHtml) {
+            stack.filter {
+                it.first.lowercase() !in OPTIONAL_CLOSE_TAGS
+            }
+        } else {
+            stack.toList()
+        }
+        if (unclosed.isNotEmpty() && reported < MAX_PER_FILE) {
+            val shown = unclosed.takeLast(5).joinToString(", ") {
                 "<${it.first.ifEmpty { "" }}> at line " +
                     lineAt(text, it.second)
             }
             add(
                 BuildSeverity.ERROR, "TAG_UNCLOSED", path,
-                lineAt(text, stack.last().second),
+                lineAt(text, unclosed.last().second),
                 "Unclosed tag(s): $shown.",
                 "Add the matching closing tag(s) in $path " +
                     "(void elements like <br /> and <img /> must " +
@@ -1568,18 +1892,39 @@ object BuildVerify {
 
     // ------------------------------------------------------------ tailwind
 
-    private val UTILITY_REGEX = Regex(
-        """className\s*=\s*(?:\{`[^`]*`|\{['"][^'"]*['"]\}|['"][^'"]*['"])""",
+    // Strong tokens are unmistakably Tailwind (spacing scale,
+    // colour scale, arbitrary values). Weak tokens (flex,
+    // container, border, …) are also perfectly ordinary custom
+    // CSS class names: a hand-styled site with className=
+    // "container" must not be told its Tailwind pipeline is
+    // missing. Weak tokens count only in combination (>= 3
+    // distinct in one class list).
+    private val UTILITY_STRONG = Regex(
+        """\b(?:mx-auto|my-auto|text-(?:xs|sm|base|lg|xl|\dxl|left|center|right|white|black|gray-\d+)|""" +
+            """bg-(?:[a-z]+-\d+|white|black|transparent)|p[xytrbl]?-\d+|m[xytrbl]?-\d+|""" +
+            """w-(?:full|screen|\d+/\d+|\d+)|h-(?:full|screen|\d+/\d+|\d+)|""" +
+            """rounded-\w+|shadow-\w+|font-(?:bold|semibold|medium|normal|extrabold|light)|""" +
+            """items-(?:center|start|end|baseline|stretch)|justify-(?:center|between|start|end|around|evenly)|""" +
+            """gap-\d+|space-[xy]-\d+|border-\d+|min-h-screen|min-w-full|max-w-\w+|""" +
+            """leading-\w+|tracking-\w+|grid-cols-\d+|col-span-\d+|flex-(?:col|row|wrap|1|none)|""" +
+            """inset-0|top-\d+|bottom-\d+|left-\d+|right-\d+|z-\d+|opacity-\d+|""" +
+            """duration-\d+|cursor-pointer|object-(?:cover|contain)|aspect-(?:video|square)|""" +
+            """overflow-(?:hidden|auto|scroll)|whitespace-nowrap|pointer-events-none|""" +
+            """select-none|sr-only|antialiased|truncate|shrink-0|order-\d+|ring-\d+|""" +
+            """(?:bg|text|w|h|p[xytrbl]?|m[xytrbl]?)-\[)""",
     )
-    private val UTILITY_TOKEN = Regex(
-        """\b(?:flex|grid|block|hidden|relative|absolute|fixed|sticky|""" +
-            """container|mx-auto|text-(?:xs|sm|base|lg|xl|\dxl|left|center|right|white|black|gray-\d+)|""" +
-            """bg-[a-z]+-\d+|p[xytrbl]?-\d+|m[xytrbl]?-\d+|w-(?:full|screen|\d+)|""" +
-            """h-(?:full|screen|\d+)|rounded(?:-\w+)?|shadow(?:-\w+)?|""" +
-            """font-(?:bold|semibold|medium|normal)|items-(?:center|start|end)|""" +
-            """justify-(?:center|between|start|end)|gap-\d+|space-[xy]-\d+|""" +
-            """border(?:-\d+)?|min-h-screen|max-w-\w+|leading-\w+|tracking-\w+)\b""",
+    private val UTILITY_WEAK = Regex(
+        """\b(?:flex|grid|block|inline-block|hidden|relative|absolute|""" +
+            """fixed|sticky|container|rounded|shadow|border|uppercase|""" +
+            """lowercase|capitalize|italic|underline|transition|grow)\b""",
     )
+
+    private fun classListIsUtility(classText: String): Boolean {
+        if (UTILITY_STRONG.containsMatchIn(classText)) return true
+        val weak = UTILITY_WEAK.findAll(classText)
+            .map { it.value }.toSet()
+        return weak.size >= 3
+    }
 
     private fun checkTailwind(
         contents: Map<String, String>,
@@ -1593,28 +1938,56 @@ object BuildVerify {
             it.substringAfterLast('.', "").lowercase() in
                 setOf("css", "scss")
         }
+        fun stripCssComments(css: String): String =
+            Regex("""(?s)/\*.*?\*/""").replace(css, " ")
         val directivesCss = cssFiles.filterValues {
+            val css = stripCssComments(it)
             Regex("""@tailwind\s+(base|components|utilities)""")
-                .containsMatchIn(it)
+                .containsMatchIn(css) ||
+                Regex(
+                    """@import\s+(?:url\(\s*)?['"]tailwindcss/""" +
+                        """(base|components|utilities)['"]""",
+                ).containsMatchIn(css)
         }.keys
         val v4Css = cssFiles.filterValues {
-            Regex("""@import\s+['"]tailwindcss['"]""").containsMatchIn(it)
+            Regex(
+                """@import\s+(?:url\(\s*)?['"]tailwindcss""" +
+                    """(?:/[^'"]*)?['"]""",
+            ).containsMatchIn(stripCssComments(it))
         }.keys
-        val configFile = known.firstOrNull {
-            it.substringBeforeLast('/', "").isEmpty() &&
-                it.startsWith("tailwind.config.")
-        } ?: known.firstOrNull { it.contains("tailwind.config.") }
-        val postcssFile = known.firstOrNull {
-            it.contains("postcss.config.")
-        }
-        val viteConfig = contents.entries.firstOrNull {
-            it.key.startsWith("vite.config.")
-        }
-        val vitePlugin = viteConfig?.value?.contains("@tailwindcss/vite") ==
-            true
-        val html = contents["index.html"].orEmpty()
-        val cdn = "cdn.tailwindcss.com" in html ||
-            "@tailwindcss/browser" in html
+        // Proper config filenames only: docs/tailwind.config.md
+        // or a .bak copy is not a pipeline. Shallowest wins.
+        val configFile = known.filter {
+            Regex(
+                """(^|/)tailwind\.config\.(js|ts|mjs|cjs|mts|cts)$""",
+            ).containsMatchIn(it)
+        }.minByOrNull { it.count { c -> c == '/' } }
+        val hasPostcssConfig = known.any {
+            Regex(
+                """(^|/)postcss\.config\.(js|ts|mjs|cjs|mts|cts)$""" +
+                    """|(^|/)\.postcssrc(\.(js|json|yaml|yml))?$""",
+            ).containsMatchIn(it)
+        } || contents["package.json"]?.contains("\"postcss\"") == true
+        val viteConfig = contents.entries.filter {
+            Regex(
+                """(^|/)vite\.config\.(js|ts|mjs|cjs|mts|cts)$""",
+            ).containsMatchIn(it.key)
+        }.minByOrNull { it.key.count { c -> c == '/' } }
+        val vitePlugin = viteConfig?.value?.let {
+            Regex(
+                """(?:from|import|require\()\s*['"]@tailwindcss/vite['"]""",
+            ).containsMatchIn(it)
+        } == true
+        val html = stripHtmlComments(contents["index.html"].orEmpty())
+        // CDN counts only as an actual script src: a mention in
+        // text/a comment generates no utilities, and a commented
+        // -out CDN tag must not mask a missing pipeline.
+        val cdn = Regex(
+            """(?i)<script\b[^>]*[\s]src\s*=\s*(?:['"][^'"]*""" +
+                """(?:cdn\.tailwindcss\.com|@tailwindcss/browser)""" +
+                """[^'"]*['"]|[^\s>]*(?:cdn\.tailwindcss\.com|""" +
+                """@tailwindcss/browser)[^\s>]*)""",
+        ).containsMatchIn(html)
         val hasTailwindDep = pkg?.deps?.any {
             it == "tailwindcss" || it == "@tailwindcss/vite" ||
                 it == "@tailwindcss/postcss"
@@ -1623,22 +1996,42 @@ object BuildVerify {
             configFile != null || vitePlugin || cdn
 
         var utilityFile: String? = null
-        for ((path, text) in contents.toSortedMap()) {
+        for ((path, rawText) in contents.toSortedMap()) {
             val ext = path.substringAfterLast('.', "").lowercase()
             if (ext !in CODE_EXTS && ext != "html") continue
-            for (m in UTILITY_REGEX.findAll(text)) {
-                if (UTILITY_TOKEN.containsMatchIn(m.value)) {
-                    utilityFile = path
-                    break
-                }
+            val text = if (ext == "html") {
+                stripHtmlComments(rawText)
+            } else {
+                rawText
             }
-            if (utilityFile == null && ext == "html" &&
-                Regex("""class\s*=\s*['"][^'"]*['"]""")
-                    .findAll(text).any { UTILITY_TOKEN.containsMatchIn(it.value) }
-            ) {
+            // Every class list shape: className="…", class="…",
+            // className={`… ${…} …`}, and expression containers
+            // like className={cn("…", cond && "…")} /
+            // className={cond ? "…" : "…"} (all string literals
+            // in the container form one class list).
+            val classLists = ArrayList<String>()
+            for (m in Regex(
+                """(?:className|[\s]class)\s*=\s*['"]([^'"]*)['"]""",
+            ).findAll(text)) {
+                classLists.add(m.groupValues[1])
+            }
+            for (m in Regex(
+                """className\s*=\s*\{\s*`([^`]*)`""",
+            ).findAll(text)) {
+                classLists.add(m.groupValues[1])
+            }
+            for (m in Regex(
+                """className\s*=\s*\{([^}]*)\}""",
+            ).findAll(text)) {
+                val literals = Regex("""['"`]([^'"`]*)['"`]""")
+                    .findAll(m.groupValues[1])
+                    .joinToString(" ") { it.groupValues[1] }
+                if (literals.isNotBlank()) classLists.add(literals)
+            }
+            if (classLists.any { classListIsUtility(it) }) {
                 utilityFile = path
+                break
             }
-            if (utilityFile != null) break
         }
 
         if (utilityFile != null && !pipeline && kind == "react") {
@@ -1658,7 +2051,7 @@ object BuildVerify {
             )
         }
         if (directivesCss.isNotEmpty() && configFile == null &&
-            postcssFile == null && !vitePlugin
+            !hasPostcssConfig && !vitePlugin
         ) {
             add(
                 BuildSeverity.WARNING, "TAILWIND_CONFIG_MISSING",
@@ -1698,36 +2091,88 @@ object BuildVerify {
                 )
             }
         }
-        // The stylesheet only applies if the entry imports it.
+        // The stylesheet only applies if something reachable
+        // imports it: the entry directly, App/a component, a
+        // CSS @import chain from an entry-imported stylesheet,
+        // or a <link> in index.html. Checking only the entry's
+        // own imports flagged all of those working shapes.
+        // Skipped when utilities are unused (an orphan sheet is
+        // harmless), when the CDN generates utilities anyway,
+        // and when the entry was too large to load.
         val tailwindCss = (directivesCss + v4Css).toSet()
-        if (kind == "react" && entry != null && tailwindCss.isNotEmpty()) {
-            val entryText = contents[entry].orEmpty()
-            val entryImportsCss = importsOf(entry, entryText).any {
-                val resolved = resolveSpecifier(entry, it.specifier, known)
-                resolved != null &&
-                    resolved.substringAfterLast('.', "").lowercase() ==
-                    "css"
+        if (kind == "react" && entry != null && entry in contents &&
+            tailwindCss.isNotEmpty() && utilityFile != null && !cdn
+        ) {
+            val reachableCss = HashSet<String>()
+            val queue = ArrayDeque<String>()
+            fun enqueue(path: String?) {
+                if (path != null && reachableCss.add(path)) {
+                    queue.addLast(path)
+                }
             }
-            if (!entryImportsCss) {
+            for (imp in importsOf(entry, contents[entry].orEmpty())) {
+                val resolved = resolveSpecifier(
+                    entry, imp.specifier, known,
+                )
+                if (resolved != null &&
+                    resolved.substringAfterLast('.', "").lowercase() in
+                    setOf("css", "scss")
+                ) {
+                    enqueue(resolved)
+                }
+            }
+            for (m in Regex(
+                """(?i)<link\b[^>]*[\s]href\s*=\s*""" +
+                    """(?:['"]([^'"]+)['"]|([^\s>]+))""",
+            ).findAll(html)) {
+                val ref = m.groupValues[1].ifEmpty { m.groupValues[2] }
+                val resolved = resolveHtmlRef(ref)
+                if (resolved != null && resolved in known) {
+                    enqueue(resolved)
+                }
+            }
+            while (queue.isNotEmpty()) {
+                val cssPath = queue.removeFirst()
+                val cssText = contents[cssPath] ?: continue
+                for (m in CSS_IMPORT_REGEX.findAll(cssText)) {
+                    enqueue(
+                        resolveSpecifier(cssPath, m.groupValues[1], known),
+                    )
+                }
+            }
+            val importedAnywhere = contents.any { (path, text) ->
+                path.substringAfterLast('.', "").lowercase() in
+                    CODE_EXTS &&
+                    importsOf(path, text).any {
+                        resolveSpecifier(path, it.specifier, known) in
+                            tailwindCss
+                    }
+            }
+            if (tailwindCss.none { it in reachableCss } &&
+                !importedAnywhere
+            ) {
                 add(
                     BuildSeverity.ERROR, "TAILWIND_CSS_NOT_IMPORTED",
                     entry, null,
                     "Tailwind stylesheet ${tailwindCss.first()} " +
-                        "exists but $entry imports no CSS; no " +
+                        "exists but nothing imports it (not $entry, " +
+                        "not App/a component, not index.html); no " +
                         "utilities will apply.",
                     "Add `import './index.css'` (the Tailwind " +
                         "stylesheet path) to $entry.",
                 )
             }
         }
-        if (kind == "react" && cssFiles.isEmpty() && !cdn &&
+        if (kind == "react" && tailwindCss.isEmpty() && !cdn &&
             utilityFile != null && pipeline
         ) {
             add(
                 BuildSeverity.WARNING, "CSS_FILE_MISSING", "src/index.css",
                 null,
-                "Utility classes are used but there is no CSS file " +
-                    "in the project.",
+                "Utility classes are used and a Tailwind config/" +
+                    "plugin exists, but no stylesheet carries the " +
+                    "@tailwind directives or @import \"tailwindcss\"; " +
+                    "no utilities will be generated.",
                 "Create src/index.css with the Tailwind directives " +
                     "and import it from the entry.",
             )

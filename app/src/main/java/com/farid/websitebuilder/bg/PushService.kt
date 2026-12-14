@@ -48,6 +48,68 @@ import com.google.firebase.messaging.RemoteMessage
  * FCM never starts this service, and the rest of the app (local
  * notifications from [AgentWorkService]) is unaffected.
  */
+/** Parsed push payload; see [parsePushPayload]. */
+internal data class PushPayload(
+    val title: String,
+    val body: String,
+    val chatId: String?,
+    val jobId: String?,
+    val needsInput: Boolean,
+    val resumeJob: Boolean,
+    val extras: Map<String, String>,
+)
+
+/**
+ * Normalise an FCM data payload. Sender payloads are not perfectly
+ * disciplined: ids arrived with surrounding whitespace (the deep
+ * link then matched no chat and the notification id seed differed
+ * from the local prompt's), `type` casing varied (`Needs_Input`
+ * silently lost its HIGH channel and heads-up), and title/body
+ * were unbounded. Everything is trimmed, type/flag matching is
+ * case-insensitive, text is capped, and forwarded `push_*` extras
+ * keep only well-formed keys with capped values.
+ */
+internal fun parsePushPayload(
+    data: Map<String, String>,
+    notificationTitle: String?,
+    notificationBody: String?,
+    defaultTitle: String,
+    defaultBody: String,
+): PushPayload {
+    fun clean(value: String?, maxChars: Int): String? =
+        value?.trim()?.takeIf { it.isNotEmpty() }?.take(maxChars)
+    val type = data["type"]?.trim()?.lowercase()
+    val needsInputFlag = data["needs_input"]?.trim()?.lowercase()
+    return PushPayload(
+        title = clean(data["title"], 200)
+            ?: clean(notificationTitle, 200) ?: defaultTitle,
+        body = clean(data["body"], 1_000)
+            ?: clean(notificationBody, 1_000) ?: defaultBody,
+        chatId = clean(data["chat_id"], 200)
+            ?: clean(data["session_id"], 200),
+        jobId = clean(data["job_id"], 200),
+        needsInput = needsInputFlag in setOf("true", "1", "yes") ||
+            type in setOf("needs_input", "agent_needs_input"),
+        // P5-BG-11: interrupted/resume pushes resume on tap, like
+        // the local resume prompt; other types only open the chat.
+        resumeJob = type in setOf(
+            "interrupted", "agent_interrupted", "resume", "agent_resume",
+        ),
+        // Forward the data payload as push_* extras so future
+        // deep-link types need no service change; bg_chat_id /
+        // bg_job_id are added by openAppPendingIntent itself and
+        // cannot be overridden from here (push_ prefix + the
+        // builder applies routing keys last).
+        extras = data.entries
+            .filter { (key, _) ->
+                key.length in 1..64 &&
+                    key.all { it.isLetterOrDigit() || it in "_.-" }
+            }
+            .take(32)
+            .associate { (key, value) -> "push_$key" to value.take(1_000) },
+    )
+}
+
 class PushService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
@@ -58,28 +120,20 @@ class PushService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
-        val data = message.data
-        val title = data["title"]?.takeIf { it.isNotBlank() }
-            ?: message.notification?.title?.takeIf { it.isNotBlank() }
-            ?: getString(R.string.notif_agent_done_title)
-        val body = data["body"]?.takeIf { it.isNotBlank() }
-            ?: message.notification?.body?.takeIf { it.isNotBlank() }
-            ?: getString(R.string.notif_tap_to_open)
-        val chatId = data["chat_id"]?.takeIf { it.isNotBlank() }
-            ?: data["session_id"]?.takeIf { it.isNotBlank() }
-        val jobId = data["job_id"]?.takeIf { it.isNotBlank() }
-        val needsInput = data["needs_input"]?.equals("true", ignoreCase = true) == true ||
-            data["type"] == "needs_input"
-        // P5-BG-11: interrupted/resume pushes resume on tap, like the
-        // local resume prompt; other types only open the chat.
-        val resumeJob = data["type"] in setOf(
-            "interrupted", "agent_interrupted", "resume"
+        val payload = parsePushPayload(
+            data = message.data,
+            notificationTitle = message.notification?.title,
+            notificationBody = message.notification?.body,
+            defaultTitle = getString(R.string.notif_agent_done_title),
+            defaultBody = getString(R.string.notif_tap_to_open),
         )
-
-        // Forward the whole data payload as push_* extras so future
-        // deep-link types need no service change; bg_chat_id / bg_job_id
-        // are added by openAppPendingIntent itself.
-        val extras = data.entries.associate { (key, value) -> "push_$key" to value }
+        val title = payload.title
+        val body = payload.body
+        val chatId = payload.chatId
+        val jobId = payload.jobId
+        val needsInput = payload.needsInput
+        val resumeJob = payload.resumeJob
+        val extras = payload.extras
 
         // Stable id per job (updates replace, not stack); messages without
         // a job fall back to the FCM message id, then to title+body.

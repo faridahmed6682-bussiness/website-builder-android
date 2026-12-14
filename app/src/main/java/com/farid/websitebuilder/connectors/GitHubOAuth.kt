@@ -168,8 +168,16 @@ class GitHubOAuth(
     fun disconnect(): Boolean {
         bumpGeneration()
         val erased = store.disconnect(Connectors.GITHUB.id)
-        _state.value =
-            if (clientId() == null) GitHubAuthState.NeedsClientId else GitHubAuthState.Idle
+        val status = store.status(Connectors.GITHUB.id)
+        _state.value = when {
+            // Erase failed and the credential is still stored:
+            // showing Idle/NeedsClientId would claim disconnected
+            // while the token remains usable.
+            !erased && status.connected ->
+                GitHubAuthState.Connected(status.accountLabel)
+            clientId() == null -> GitHubAuthState.NeedsClientId
+            else -> GitHubAuthState.Idle
+        }
         return erased
     }
 
@@ -177,7 +185,14 @@ class GitHubOAuth(
     fun markCancelled() {
         bumpGeneration()
         if (_state.value is GitHubAuthState.WaitingForUser) {
-            _state.value = GitHubAuthState.Cancelled
+            // Cancelling a RE-connect attempt does not disconnect
+            // the credential that was already stored.
+            val status = store.status(Connectors.GITHUB.id)
+            _state.value = if (status.connected) {
+                GitHubAuthState.Connected(status.accountLabel)
+            } else {
+                GitHubAuthState.Cancelled
+            }
         }
     }
 
@@ -228,7 +243,8 @@ class GitHubOAuth(
         // Pass-4 L4: the user code is rendered/clipboarded by the
         // UI; only the documented shape may reach it.
         if (deviceCode.isNullOrBlank() || userCode.isNullOrBlank() ||
-            !Regex("""[A-Za-z0-9-]{4,16}""").matches(userCode)
+            userCode.length !in 4..16 ||
+            !Regex("""[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+""").matches(userCode)
         ) {
             throw fail(
                 "bad_response",
@@ -248,7 +264,7 @@ class GitHubOAuth(
                 validGitHubUri(json.str("verification_uri_complete")),
             expiresAtMs = System.currentTimeMillis() + expiresInSec * 1_000L,
             intervalSec = (json.long("interval") ?: DEFAULT_INTERVAL_SEC)
-                .coerceIn(1L, 60L),
+                .coerceIn(1L, MAX_INTERVAL_SEC),
             deviceCode = deviceCode,
             clientId = clientId,
             scopes = safeScopes,
@@ -275,7 +291,7 @@ class GitHubOAuth(
         // configured now (M2).
         val clientId = device.clientId.ifBlank { clientId() }
             ?: throw GitHubOAuthException("no_client_id", "GitHub OAuth Client ID is not set.")
-        var intervalSec = device.intervalSec.coerceIn(1L, 60L)
+        var intervalSec = device.intervalSec.coerceIn(1L, MAX_INTERVAL_SEC)
         try {
             while (true) {
                 currentCoroutineContext().ensureActive()
@@ -371,10 +387,14 @@ class GitHubOAuth(
                         // than the current one must not make the
                         // poll hammer the token endpoint.
                         val serverInterval = json.long("interval") ?: 0L
+                        // Honour a server interval above the old
+                        // 60s cap instead of polling faster than
+                        // GitHub instructed and earning slow_down
+                        // forever; the code expiry still bounds it.
                         intervalSec = maxOf(
                             intervalSec + SLOW_DOWN_EXTRA_SEC,
                             serverInterval,
-                        ).coerceAtMost(60L)
+                        ).coerceAtMost(MAX_INTERVAL_SEC)
                     }
                     "expired_token" -> throw fail(
                         error,
@@ -629,6 +649,17 @@ class GitHubOAuth(
         } else {
             null
         }
+        val rotatedRefreshToken = json.str("refresh_token")
+            ?.takeIf { it.isNotBlank() }
+        if (rotatedRefreshToken != null &&
+            !isValidGitHubCredentialFormat(rotatedRefreshToken)
+        ) {
+            throw fail(
+                "bad_response",
+                "GitHub returned an unexpected token. Please reconnect.",
+                generation,
+            )
+        }
         requireGenerationCurrent(generation)
         if (clientId() != clientId) throw superseded()
         // Atomic check+write in the store (pass-4 M5): generation
@@ -641,7 +672,7 @@ class GitHubOAuth(
                 json.long("expires_in"),
                 System.currentTimeMillis(),
             ),
-            rotatedRefreshToken = json.str("refresh_token"),
+            rotatedRefreshToken = rotatedRefreshToken,
             grantedScopes = grantedScopes,
             expectedGeneration = snapshotGeneration,
             expectedRefreshToken = refreshToken,
@@ -737,7 +768,10 @@ class GitHubOAuth(
         device: GitHubDeviceCode? = null,
         grantedScopes: List<String>? = null,
     ): ConnectorStatus {
-        if (!isValidGitHubCredentialFormat(accessToken)) {
+        if (!isValidGitHubCredentialFormat(accessToken) ||
+            (!refreshToken.isNullOrBlank() &&
+                !isValidGitHubCredentialFormat(refreshToken))
+        ) {
             throw fail(
                 "bad_response",
                 "GitHub returned an unexpected token. Please try connecting again.",
@@ -782,14 +816,19 @@ class GitHubOAuth(
                 expiresInSec,
                 System.currentTimeMillis(),
             ),
-            refreshToken = refreshToken,
+            refreshToken = refreshToken?.takeIf { it.isNotBlank() },
             grantedScopes = grantedScopes ?: user?.oauthScopes
                 ?: emptyList(),
             // Pass-5 M1: opt-in is recorded only when THIS flow
-            // requested workflow (the explicit opt-in button). A
-            // workflow grant appearing on a default-scope flow
-            // (legacy grant) warns as excess instead.
-            workflowOptIn = device?.scopes?.contains("workflow") == true,
+            // requested workflow (the explicit opt-in button) AND
+            // GitHub actually granted it — recording opt-in for a
+            // grant the user unchecked would silence the excess
+            // warning if workflow appears on a later credential.
+            // A workflow grant on a default-scope flow (legacy
+            // grant) warns as excess instead.
+            workflowOptIn = device?.scopes?.contains("workflow") == true &&
+                (grantedScopes ?: user?.oauthScopes)
+                    ?.contains("workflow") == true,
             expectedGeneration = device?.snapshotGeneration,
         )
         if (!saved) throw superseded()
@@ -995,6 +1034,7 @@ class GitHubOAuth(
         private const val DEFAULT_EXPIRES_IN_SEC = 900L
         private const val DEFAULT_INTERVAL_SEC = 5L
         private const val SLOW_DOWN_EXTRA_SEC = 5L
+        private const val MAX_INTERVAL_SEC = 300L
 
         /**
          * Default scopes for repo work (contents, issues, PRs, Actions

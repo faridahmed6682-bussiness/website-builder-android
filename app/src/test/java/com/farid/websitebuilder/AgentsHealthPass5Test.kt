@@ -23,6 +23,8 @@ import com.farid.websitebuilder.health.healthRunEarnsLastRunStamp
 import com.farid.websitebuilder.health.shouldReviveHealthKey
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -58,8 +60,8 @@ class AgentsHealthPass5Test {
 
     @Test
     fun doneUnmergedSliceIsStoppableAndNeverMerges() = runBlocking {
-        var mergeEntered = false
-        val mergedSlices = mutableListOf<String>()
+        val mergeEntered = AtomicBoolean(false)
+        val mergedSlices = CopyOnWriteArrayList<String>()
         val engine = SubagentEngine(
             runner = SliceRunner { context ->
                 SliceOutcome(
@@ -70,7 +72,7 @@ class AgentsHealthPass5Test {
             merger = SliceMerger { slice, _ ->
                 mergedSlices += slice.id
                 if (slice.id == "a") {
-                    mergeEntered = true
+                    mergeEntered.set(true)
                     delay(60_000L) // a merging; b DONE-unmerged
                 }
                 MergeOutcome(applied = slice.files)
@@ -81,7 +83,7 @@ class AgentsHealthPass5Test {
         val deferred = async {
             engine.delegate(request(coder("a", "a.kt"), coder("b", "b.kt")))
         }
-        withTimeout(5_000L) { while (!mergeEntered) delay(5L) }
+        withTimeout(5_000L) { while (!mergeEntered.get()) delay(5L) }
         val bState = engine.states.value.first { it.id == "b" }
         // Not DONE/terminal while unmerged: stop must reach it.
         assertEquals(SliceStatus.RUNNING, bState.status)
@@ -186,7 +188,7 @@ class AgentsHealthPass5Test {
 
     @Test
     fun stopDuringMergeReportsAppliedSplit() = runBlocking {
-        var mergeEntered = false
+        val mergeEntered = AtomicBoolean(false)
         val engine = SubagentEngine(
             runner = SliceRunner { context ->
                 SliceOutcome(
@@ -207,7 +209,7 @@ class AgentsHealthPass5Test {
                 ): MergeOutcome {
                     if (slice.id == "a") {
                         onApplied("a.kt") // landed before the stop
-                        mergeEntered = true
+                        mergeEntered.set(true)
                         delay(60_000L)
                     }
                     return MergeOutcome(applied = slice.files)
@@ -220,7 +222,7 @@ class AgentsHealthPass5Test {
         val deferred = async {
             engine.delegate(request(twoFiles, coder("b", "b.kt")))
         }
-        withTimeout(5_000L) { while (!mergeEntered) delay(5L) }
+        withTimeout(5_000L) { while (!mergeEntered.get()) delay(5L) }
         assertTrue(engine.stopSlice("batch-m2/a"))
         val result = withTimeout(5_000L) { deferred.await() }
         val a = result.slices.first { it.id == "a" }
@@ -253,10 +255,10 @@ class AgentsHealthPass5Test {
 
     @Test
     fun stopBeforeDelegateIsHonoured() = runBlocking {
-        var ran = false
+        val ran = AtomicBoolean(false)
         val engine = SubagentEngine(
             runner = SliceRunner { context ->
-                ran = true
+                ran.set(true)
                 SliceOutcome("done", filesWritten = context.slice.files)
             },
             retryBackoffMs = 0L,
@@ -267,7 +269,7 @@ class AgentsHealthPass5Test {
         val result = engine.delegate(
             request(coder("a", "a.kt"), coder("b", "b.kt")),
         )
-        assertFalse(ran)
+        assertFalse(ran.get())
         assertTrue(
             result.slices.all { it.status == SliceStatus.CANCELLED },
         )

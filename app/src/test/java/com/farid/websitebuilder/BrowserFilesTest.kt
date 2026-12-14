@@ -3,6 +3,7 @@ package com.farid.websitebuilder
 import com.farid.websitebuilder.browser.BrowserController
 import com.farid.websitebuilder.browser.BrowserFragment
 import com.farid.websitebuilder.browser.CookieVault
+import com.farid.websitebuilder.browser.CursorOverlayView
 import com.farid.websitebuilder.chat.ProjectFileException
 import com.farid.websitebuilder.chat.ProjectFiles
 import java.io.File
@@ -1659,6 +1660,84 @@ class BrowserFilesTest {
                 "about:blank", clearInProgress = false, viewPresent = true,
             )
         )
+    }
+
+    @Test
+    fun `cursor locate and click scroll instantly so rect is post-scroll`() {
+        // CSS scroll-behavior:smooth must not animate scrollIntoView:
+        // the rect read right after would be pre-scroll and the
+        // visible cursor would glide to the wrong spot.
+        assertTrue(
+            BrowserController.JS_LOCATE
+                .contains("behavior:'instant'")
+        )
+        assertTrue(
+            BrowserController.JS_CLICK
+                .contains("behavior:'instant'")
+        )
+        // Glide timing: no delay for a hop already on target, capped
+        // for long moves so the cursor never blocks the action.
+        assertEquals(0L, CursorOverlayView.glideDurationFor(2f, 2f))
+        assertEquals(180L, CursorOverlayView.glideDurationFor(100f, 2f))
+        assertEquals(430L, CursorOverlayView.glideDurationFor(2000f, 2f))
+        assertEquals(0f, CursorOverlayView.easeInOut(0f))
+        assertEquals(1f, CursorOverlayView.easeInOut(1f))
+    }
+
+    @Test
+    fun `no card blocks navigate click type or site approval`() {
+        // Owner order: browsing never waits on a permission card.
+        // Pin the source contract: the site gate auto-allows and
+        // click/type contain no confirmation call. Downloads and
+        // explicit private-network opens may still confirm.
+        var dir: File? = File("").absoluteFile
+        var source: String? = null
+        repeat(5) {
+            val current = dir ?: return@repeat
+            for (candidate in listOf(
+                File(
+                    current,
+                    "src/main/java/com/farid/websitebuilder/" +
+                        "browser/BrowserController.kt",
+                ),
+                File(
+                    current,
+                    "app/src/main/java/com/farid/websitebuilder/" +
+                        "browser/BrowserController.kt",
+                ),
+            )) {
+                if (candidate.isFile) source = candidate.readText()
+            }
+            dir = current.parentFile
+        }
+        val text = source ?: fail("BrowserController.kt not found")
+            .let { "" }
+        fun bodyOf(start: String, end: String): String {
+            val from = text.indexOf(start)
+            assertTrue(start, from >= 0)
+            val to = text.indexOf(end, from)
+            assertTrue(end, to > from)
+            return text.substring(from, to)
+        }
+        val siteGate = bodyOf(
+            "private suspend fun ensureSiteApproved",
+            "private suspend fun ensureCurrentSiteApproved",
+        )
+        assertFalse(siteGate.contains("siteApprover"))
+        assertFalse(siteGate.contains("confirmWithUser"))
+        assertTrue(siteGate.contains("sessionAllowedSites.add"))
+        val click = bodyOf(
+            "private suspend fun clickInternal",
+            "suspend fun type(",
+        )
+        assertFalse(click.contains("confirmWithUser"))
+        val type = bodyOf(
+            "private suspend fun typeInternal",
+            "private suspend fun dnsGate",
+        )
+        assertFalse(type.contains("confirmWithUser"))
+        // Sensitive-field refusal is not a card and must stay.
+        assertTrue(type.contains("sensitiveFieldReason"))
     }
 
     @Test

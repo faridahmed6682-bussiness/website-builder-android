@@ -57,11 +57,15 @@ object StagingCleanup {
      */
     fun markHeldBack(runDir: File) {
         runCatching {
+            // Never write through a symlink: a linked run dir (or a
+            // linked marker) would stamp a file outside staging.
+            if (Files.isSymbolicLink(runDir.toPath())) return@runCatching
             // An empty run (rejected delegate) has nothing to keep
             // for inspection; marking it held it for the full TTL
             // (pass-5 L-4).
             if (runDir.isDirectory && hasStagedContent(runDir)) {
                 File(runDir, HELD_BACK_MARKER).apply {
+                    if (Files.isSymbolicLink(toPath())) return@runCatching
                     if (!exists()) createNewFile()
                     setLastModified(System.currentTimeMillis())
                 }
@@ -88,13 +92,23 @@ object StagingCleanup {
         var deleted = 0
         val sessions = root.listFiles()?.filter { it.isDirectory } ?: return 0
         for (session in sessions) {
+            // A symlinked session dir must not pull deletion outside
+            // root — nor alias a sibling session inside root, which
+            // the canonical-parent check alone allowed (the sibling
+            // was then pruned twice under two names).
+            if (Files.isSymbolicLink(session.toPath())) continue
             val sessionCanonical =
                 runCatching { session.canonicalFile }.getOrNull() ?: continue
-            // A symlinked session dir must not pull deletion outside root.
             if (sessionCanonical.parentFile != root) continue
             val runs = sessionCanonical.listFiles()
                 ?.filter { it.isDirectory }
                 ?.mapNotNull { run ->
+                    // Same aliasing guard for runs: a symlinked run
+                    // is left alone entirely (the link itself is
+                    // tiny; its target is pruned under its own name).
+                    if (Files.isSymbolicLink(run.toPath())) {
+                        return@mapNotNull null
+                    }
                     val runCanonical =
                         runCatching { run.canonicalFile }.getOrNull()
                             ?: return@mapNotNull null
@@ -116,7 +130,7 @@ object StagingCleanup {
                 // only): nothing to inspect, delete now instead of
                 // holding a cap slot / TTL (pass-5 L-4).
                 if (!hasStagedContent(runCanonical)) {
-                    if (runCatching { runCanonical.deleteRecursively() }
+                    if (runCatching { deleteTreeNoFollow(runCanonical) }
                             .getOrDefault(false)
                     ) {
                         deleted++
@@ -133,7 +147,7 @@ object StagingCleanup {
                     maxRunsPerSession >= 0 && index >= maxRunsPerSession
                 }
                 if ((tooOld || overCap) &&
-                    runCatching { runCanonical.deleteRecursively() }
+                    runCatching { deleteTreeNoFollow(runCanonical) }
                         .getOrDefault(false)
                 ) {
                     deleted++
@@ -145,6 +159,32 @@ object StagingCleanup {
             }
         }
         return deleted
+    }
+
+    /**
+     * Recursive delete that never follows symlinks. The stdlib
+     * `deleteRecursively()` descends into a symlinked directory and
+     * deletes the TARGET's contents, so one link planted inside a
+     * staged run could redirect prune's deletion anywhere the app
+     * can write — the canonical checks on the run/session dirs do
+     * not cover links deeper in the tree. Here a symlink is deleted
+     * as a link, and only real directories are descended into.
+     * True only when everything was removed.
+     */
+    private fun deleteTreeNoFollow(file: File): Boolean {
+        if (Files.isSymbolicLink(file.toPath()) || !file.isDirectory) {
+            return file.delete() || !file.exists()
+        }
+        var allDeleted = true
+        val children = file.listFiles()
+        if (children == null) {
+            allDeleted = false
+        } else {
+            for (child in children) {
+                if (!deleteTreeNoFollow(child)) allDeleted = false
+            }
+        }
+        return file.delete() && allDeleted
     }
 
     private fun canonicalPaths(dirs: Set<File>): Set<String> =

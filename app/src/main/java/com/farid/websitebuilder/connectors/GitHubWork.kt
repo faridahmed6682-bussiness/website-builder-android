@@ -275,9 +275,12 @@ class GitHubWork(
             )
         }
         return GhFileContent(
-            path = json.str("path") ?: safePath,
+            // The requested normalized path, never the server echo:
+            // an echoed path could name a different (secret) file
+            // than the one that was fenced and read.
+            path = safePath,
             sha = json.str("sha") ?: "",
-            sizeBytes = sizeBytes,
+            sizeBytes = sizeBytes.coerceAtLeast(0L),
             contentText = contentText,
             htmlUrl = safeGitHubUrl(json.str("html_url")),
             downloadUrl = safeGitHubUrl(json.str("download_url")),
@@ -359,6 +362,15 @@ class GitHubWork(
         }
         val existing = lookupExistingEntry(owner, repo, safePath, branch)
         val existingSha = existing?.sha
+        if (existing != null && existingSha == null) {
+            // An existing entry with no blob sha cannot be updated
+            // safely: a PUT without sha would either fail opaque
+            // or, worse, be treated as a create over it.
+            throw GitHubException(
+                0,
+                "GitHub contents response for $safePath had no sha",
+            )
+        }
         if (existing != null) {
             // Pass-4 M1: the contents API cannot change a file's
             // mode, so overwriting a symlink/executable keeps it.
@@ -403,7 +415,7 @@ class GitHubWork(
         ).asObjectOrNull() ?: throw GitHubException(0, "Unexpected GitHub write response")
         val contentJson = json.obj("content")
         return GhFileWriteResult(
-            path = contentJson?.str("path") ?: safePath,
+            path = safePath,
             contentSha = contentJson?.str("sha"),
             commitSha = json.obj("commit")?.str("sha"),
             htmlUrl = safeGitHubUrl(contentJson?.str("html_url")),
@@ -442,7 +454,11 @@ class GitHubWork(
         if (raw is List<*>) {
             throw GitHubException(0, "'$safePath' is a directory, not a file")
         }
-        val obj = raw.asObjectOrNull() ?: return ExistingEntry(null, null)
+        val obj = raw.asObjectOrNull()
+            ?: throw GitHubException(
+                0,
+                "Unexpected GitHub contents response for $safePath",
+            )
         return ExistingEntry(
             sha = obj.str("sha")?.takeIf { it.isNotBlank() },
             type = obj.str("type"),
@@ -558,7 +574,10 @@ class GitHubWork(
             val raw = result.body.asArray()
                 .mapNotNull { parseIssue(it.asObjectOrNull()) }
             collected += raw.filter { includePullRequests || !it.isPullRequest }
-            if (collected.size >= wanted || !hasNext || raw.isEmpty()) break
+            // An all-unparseable page (raw empty after parsing) is
+            // not "no more issues" while GitHub advertises a next
+            // page: keep scanning (bounded) instead of stopping.
+            if (collected.size >= wanted || !hasNext) break
             if (currentPage >= MAX_PAGE) {
                 hasNext = false
                 break
@@ -586,15 +605,19 @@ class GitHubWork(
         require(title.isNotBlank()) { "Issue title must not be blank" }
         require(title.length <= 256) { "Issue title is too long (max 256 chars)" }
         require((body?.length ?: 0) <= 65_536) { "Issue body is too long" }
-        require(labels.size <= 20 && labels.all { it.length <= 50 }) {
-            "Too many labels (max 20, each max 50 chars)"
+        val cleanLabels = labels.map { it.trim() }.distinct()
+        require(
+            cleanLabels.size <= 20 &&
+                cleanLabels.all { it.isNotEmpty() && it.length <= 50 },
+        ) {
+            "Too many labels (max 20, each 1-50 chars)"
         }
         requireNoSecretMaterial(title, "the issue title")
         body?.let { requireNoSecretMaterial(it, "the issue body") }
-        labels.forEach { requireNoSecretMaterial(it, "an issue label") }
+        cleanLabels.forEach { requireNoSecretMaterial(it, "an issue label") }
         val payload = mutableMapOf<String, Any?>("title" to title)
         if (!body.isNullOrBlank()) payload["body"] = body
-        if (labels.isNotEmpty()) payload["labels"] = labels
+        if (cleanLabels.isNotEmpty()) payload["labels"] = cleanLabels
         return parseIssue(
             request("POST", "${repoPath(owner, repo)}/issues", payload).asObjectOrNull(),
         ) ?: throw GitHubException(0, "Unexpected GitHub issue response")
@@ -799,7 +822,8 @@ class GitHubWork(
             ?: return GitHubPage(emptyList(), hasNext = false)
         val runs = (json["workflow_runs"].asArray())
             .mapNotNull { parseRun(it.asObjectOrNull()) }
-        val total = json.long("total_count")?.toInt()
+        val total = json.long("total_count")
+            ?.coerceIn(0L, Int.MAX_VALUE.toLong())?.toInt()
         return GitHubPage(
             items = runs,
             hasNext = result.hasNextPage ||
@@ -869,13 +893,21 @@ class GitHubWork(
     private fun parseRepo(json: Map<String, Any?>?): GitHubRepo? {
         if (json == null) return null
         val fullName = json.str("full_name") ?: return null
+        val ownerPart = fullName.substringBefore('/', "")
+        val namePart = fullName.substringAfter('/', "")
+        if (!isValidGitHubLogin(ownerPart) ||
+            !REPO.matches(namePart) || '/' in namePart
+        ) {
+            return null
+        }
         return GitHubRepo(
             fullName = fullName,
             owner = json.obj("owner")?.str("login")
-                ?.takeIf { isValidGitHubLogin(it) }
-                ?: fullName.substringBefore('/'),
-            name = json.str("name") ?: fullName.substringAfter('/'),
-            private = json.bool("private") ?: false,
+                ?.takeIf { isValidGitHubLogin(it) } ?: ownerPart,
+            name = json.str("name")?.takeIf { REPO.matches(it) }
+                ?: namePart,
+            // Never guess "public" (see GitHubClient.listReposPage).
+            private = json.bool("private") ?: return null,
             // Pass-4 L2: never guess "main" for the default branch.
             defaultBranch = json.str("default_branch")
                 ?.takeIf { it.isNotBlank() } ?: return null,
@@ -887,7 +919,8 @@ class GitHubWork(
 
     private fun parseIssue(json: Map<String, Any?>?): GhIssue? {
         if (json == null) return null
-        val number = json.long("number")?.toInt() ?: return null
+        val number = json.long("number")?.toInt()
+            ?.takeIf { it > 0 } ?: return null
         return GhIssue(
             number = number,
             title = json.str("title") ?: "",
@@ -899,7 +932,8 @@ class GitHubWork(
             labels = json["labels"].asArray().mapNotNull {
                 it.asObjectOrNull()?.str("name") ?: (it as? String)
             },
-            commentsCount = (json.long("comments") ?: 0L).toInt(),
+            commentsCount = (json.long("comments") ?: 0L)
+                .coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
             createdAt = json.str("created_at"),
             updatedAt = json.str("updated_at"),
             isPullRequest = json.containsKey("pull_request"),
@@ -909,7 +943,9 @@ class GitHubWork(
     private fun parseComment(json: Map<String, Any?>?): GhComment? {
         if (json == null) return null
         return GhComment(
-            id = json.long("id") ?: 0L,
+            // No id = not a real comment object; reporting id 0
+            // would claim a comment exists that cannot be found.
+            id = json.long("id")?.takeIf { it > 0 } ?: return null,
             body = redactSecrets(json.str("body") ?: ""),
             authorLogin = json.obj("user")?.str("login")
                 ?.takeIf { isValidGitHubLogin(it) },
@@ -920,7 +956,8 @@ class GitHubWork(
 
     private fun parsePullRequest(json: Map<String, Any?>?): GhPullRequest? {
         if (json == null) return null
-        val number = json.long("number")?.toInt() ?: return null
+        val number = json.long("number")?.toInt()
+            ?.takeIf { it > 0 } ?: return null
         return GhPullRequest(
             number = number,
             title = json.str("title") ?: "",
@@ -938,10 +975,11 @@ class GitHubWork(
     private fun parseRun(json: Map<String, Any?>?): GhActionsRun? {
         if (json == null) return null
         return GhActionsRun(
-            id = json.long("id") ?: return null,
+            id = json.long("id")?.takeIf { it > 0 } ?: return null,
             name = json.str("name"),
             displayTitle = json.str("display_title"),
-            runNumber = (json.long("run_number") ?: 0L).toInt(),
+            runNumber = (json.long("run_number") ?: 0L)
+                .coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
             event = json.str("event"),
             status = json.str("status"),
             conclusion = json.str("conclusion"),
@@ -956,21 +994,26 @@ class GitHubWork(
     private fun parseRelease(json: Map<String, Any?>?): GhRelease? {
         if (json == null) return null
         return GhRelease(
-            id = json.long("id") ?: 0L,
+            id = json.long("id")?.takeIf { it > 0 } ?: return null,
             tagName = json.str("tag_name") ?: return null,
             name = json.str("name"),
-            draft = json.bool("draft") ?: false,
-            prerelease = json.bool("prerelease") ?: false,
+            // Fail closed: a missing draft/prerelease flag must
+            // not promote a release to "newest stable" for the
+            // APK download path.
+            draft = json.bool("draft") ?: true,
+            prerelease = json.bool("prerelease") ?: true,
             htmlUrl = safeGitHubUrl(json.str("html_url")),
             publishedAt = json.str("published_at"),
             assets = json["assets"].asArray().mapNotNull { item ->
                 val asset = item.asObjectOrNull() ?: return@mapNotNull null
                 GhReleaseAsset(
-                    id = asset.long("id") ?: 0L,
+                    id = asset.long("id")?.takeIf { it > 0 }
+                        ?: return@mapNotNull null,
                     name = asset.str("name") ?: return@mapNotNull null,
                     sizeBytes = asset.long("size") ?: 0L,
                     contentType = asset.str("content_type"),
-                    downloadCount = (asset.long("download_count") ?: 0L).toInt(),
+                    downloadCount = (asset.long("download_count") ?: 0L)
+                        .coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
                     downloadUrl = safeGitHubUrl(
                         asset.str("browser_download_url"),
                     ),

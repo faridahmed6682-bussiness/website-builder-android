@@ -299,8 +299,7 @@ object ExtraBuildTools {
                 "validated first (old_text must occur exactly once " +
                 "unless replace_all is true), and if any chunk fails " +
                 "the file is left unchanged. Chunks apply in order, " +
-                "so a later chunk sees earlier chunks' output. The " +
-                "user is asked to confirm before anything is edited.",
+                "so a later chunk sees earlier chunks' output.",
             props(
                 "path" to str("Project-relative file path.", 512),
                 "replacements" to mapOf(
@@ -337,7 +336,7 @@ object ExtraBuildTools {
                 "creating destination folders as needed. Refuses the " +
                 "project root, secret paths, moving a folder into " +
                 "itself, and overwriting unless overwrite=true " +
-                "(file onto file only). The user is asked to confirm.",
+                "(file onto file only).",
             props(
                 "source_path" to str("Existing project-relative path.", 512),
                 "destination_path" to str("New project-relative path.", 512),
@@ -422,8 +421,31 @@ object ExtraBuildTools {
                     "minItems" to 1,
                     "maxItems" to MAX_PLAN_STEPS,
                     "items" to mapOf(
-                        "type" to "string",
-                        "maxLength" to MAX_PLAN_STEP_CHARS,
+                        "anyOf" to listOf(
+                            mapOf(
+                                "type" to "string",
+                                "maxLength" to MAX_PLAN_STEP_CHARS,
+                            ),
+                            mapOf(
+                                "type" to "object",
+                                "properties" to mapOf(
+                                    "text" to str(
+                                        "Step text.",
+                                        MAX_PLAN_STEP_CHARS,
+                                    ),
+                                    "status" to mapOf(
+                                        "type" to "string",
+                                        "enum" to listOf(
+                                            "pending",
+                                            "in_progress",
+                                            "completed",
+                                        ),
+                                    ),
+                                ),
+                                "required" to listOf("text"),
+                                "additionalProperties" to false,
+                            ),
+                        ),
                     ),
                 ),
             ),
@@ -524,7 +546,14 @@ object ExtraBuildTools {
             baseSegments.joinToString("/") + "/"
         }
         val pkg = readPackageJson(files, base + "package.json")
-        val stack = detectStack(entries.map { it.path }, pkg)
+        // Tailwind/React via CDN (the app scaffold's pipeline)
+        // leaves no dependency or config trace; without this
+        // analyze reported "no Tailwind" and the model added
+        // a second pipeline on top of the working CDN.
+        val indexHtml = runCatching {
+            readTextGuarded(files, base + "index.html")
+        }.getOrDefault("")
+        val stack = detectStack(entries.map { it.path }, pkg, indexHtml)
         val entryCandidates = listOf(
             "index.html", "src/main.tsx", "src/main.ts", "src/main.jsx",
             "src/main.js", "src/App.tsx", "src/App.jsx", "src/index.tsx",
@@ -563,7 +592,13 @@ object ExtraBuildTools {
                 )
                 append('\n')
             }
-            if (pkg != null) {
+            if (pkg != null && pkg.invalid) {
+                append(
+                    "package.json: present but invalid/unreadable " +
+                        "(not valid JSON or too large) — fix it, " +
+                        "do not assume there is none\n",
+                )
+            } else if (pkg != null) {
                 append("package.json")
                 pkg.name?.let { append(" name=").append(it) }
                 append('\n')
@@ -627,6 +662,7 @@ object ExtraBuildTools {
         val scripts: List<String>,
         val dependencies: List<String>,
         val devDependencies: List<String>,
+        val invalid: Boolean = false,
     )
 
     /**
@@ -639,8 +675,22 @@ object ExtraBuildTools {
         path: String,
     ): PackageSummary? {
         val text = runCatching { readTextGuarded(files, path) }.getOrNull()
-            ?: return null
-        val root = Json.parseOrNull(text)?.asObject() ?: return null
+        if (text == null) {
+            // Absent vs present-but-unreadable are different
+            // diagnoses; "package.json: none" for a corrupt
+            // manifest sent the model to recreate it blind.
+            return if (files.info(path) != null) {
+                PackageSummary(null, emptyList(), emptyList(),
+                    emptyList(), invalid = true)
+            } else {
+                null
+            }
+        }
+        val root = Json.parseOrNull(text)?.asObject()
+            ?: return PackageSummary(
+                null, emptyList(), emptyList(), emptyList(),
+                invalid = true,
+            )
         fun keysOf(key: String): List<String> =
             root[key]?.asObject()?.keys?.sorted()?.take(60) ?: emptyList()
         return PackageSummary(
@@ -655,6 +705,7 @@ object ExtraBuildTools {
     private fun detectStack(
         paths: List<String>,
         pkg: PackageSummary?,
+        indexHtml: String = "",
     ): List<String> {
         val deps = ((pkg?.dependencies ?: emptyList()) +
             (pkg?.devDependencies ?: emptyList())).toSet()
@@ -668,10 +719,16 @@ object ExtraBuildTools {
         add("Vite", "vite" in deps || names.any { it.startsWith("vite.config.") })
         add("Next.js", "next" in deps)
         add("Vue", "vue" in deps || paths.any { it.endsWith(".vue") })
-        add("Tailwind CSS", "tailwindcss" in deps || names.any { it.startsWith("tailwind.config.") })
+        add(
+            "Tailwind CSS",
+            "tailwindcss" in deps ||
+                names.any { it.startsWith("tailwind.config.") } ||
+                "cdn.tailwindcss.com" in indexHtml ||
+                "@tailwindcss/browser" in indexHtml,
+        )
         add("Firebase", "firebase" in deps || "firebase.json" in names)
         add("Express", "express" in deps)
-        add("Node.js", pkg != null)
+        add("Node.js", pkg != null && !pkg.invalid)
         add("PHP", paths.any { it.endsWith(".php") })
         add("Python", paths.any { it.endsWith(".py") })
         add("Static HTML", pkg == null && paths.any { it.endsWith(".html") })
@@ -700,7 +757,7 @@ object ExtraBuildTools {
                     "read_multiple_files paths must be non-empty strings.",
                 )
         }
-        val offset = strictInt(args, "offset", 1)
+        val offset = strictInt(args, "offset", 1).coerceAtLeast(1)
         val limit = strictInt(args, "limit", 200)
             .coerceIn(1, ProjectFiles.MAX_READ_LINES)
         val seen = HashSet<String>()
@@ -790,7 +847,19 @@ object ExtraBuildTools {
         var content = readTextGuarded(files, path)
         var totalReplaced = 0
         for ((index, chunk) in chunks.withIndex()) {
-            val occurrences = countOccurrences(content, chunk.oldText)
+            // CRLF file + LF old_text never matches (same fix
+            // as ProjectFiles.edit): convert the chunk to the
+            // file's line endings, preserving CRLF on disk.
+            var oldText = chunk.oldText
+            var newText = chunk.newText
+            if (oldText !in content && "\r\n" in content &&
+                '\n' in oldText && "\r\n" !in oldText
+            ) {
+                oldText = oldText.replace("\n", "\r\n")
+                newText = newText.replace("\r\n", "\n")
+                    .replace("\n", "\r\n")
+            }
+            val occurrences = countOccurrences(content, oldText)
             if (occurrences == 0) {
                 throw ProjectFileException(
                     "multi_replace replacement ${index + 1}: old_text " +
@@ -806,10 +875,37 @@ object ExtraBuildTools {
                         "No changes were written.",
                 )
             }
+            // OOM cap, checked BEFORE allocating the result:
+            // replace_all amplifies by occurrence count, so a
+            // 512 KB file of one repeated char plus a large
+            // new_text would build a hundreds-of-MB string and
+            // die before ProjectFiles.write's size check ever
+            // runs. Projected length is exact (countOccurrences
+            // is non-overlapping, like String.replace); Long math
+            // because occurrences x length overflows Int. Capping
+            // chars at MAX_WRITE_BYTES loses nothing writable —
+            // UTF-8 encodes every char to at least one byte, so
+            // a longer result could never pass write() anyway —
+            // and it bounds every intermediate chunk, so later
+            // chunks cannot amplify an already-huge string.
+            val replaced = if (chunk.all) occurrences else 1
+            val projectedChars = content.length.toLong() +
+                replaced.toLong() * (newText.length - oldText.length)
+            if (projectedChars > ProjectFiles.MAX_WRITE_BYTES) {
+                throw ProjectFileException(
+                    "multi_replace replacement ${index + 1}: " +
+                        "replacing $replaced occurrence(s) in $path " +
+                        "would grow the file to $projectedChars " +
+                        "chars (limit ${ProjectFiles.MAX_WRITE_BYTES}); " +
+                        "no changes were written. Shorten new_text " +
+                        "or use a more specific old_text so fewer " +
+                        "occurrences match.",
+                )
+            }
             content = if (chunk.all) {
-                content.replace(chunk.oldText, chunk.newText)
+                content.replace(oldText, newText)
             } else {
-                content.replaceFirst(chunk.oldText, chunk.newText)
+                content.replaceFirst(oldText, newText)
             }
             totalReplaced += if (chunk.all) occurrences else 1
         }
@@ -1185,11 +1281,21 @@ object ExtraBuildTools {
                     uniqueDefaultImagePath(files, nowMs, format.extension)
                 }
                 writeBinaryGuarded(files, targetPath, bytes, overwrite)
+                // Vite serves public/ at the site root, so the
+                // usable URL drops the public/ prefix; telling
+                // the model to reference public/generated/... 
+                // produced a broken <img> on every generated
+                // image. Non-public paths are imported instead.
+                val reference = if (targetPath.startsWith("public/")) {
+                    "/" + targetPath.removePrefix("public/")
+                } else {
+                    targetPath
+                }
                 "Image generated with Pollinations (free, no key): " +
                     "$targetPath (${bytes.size} bytes, " +
                     "${format.label}, requested ${width}x$height). " +
-                    "Reference it from the site code, e.g. " +
-                    "![generated image]($targetPath)."
+                    "Reference it from the site code as " +
+                    "\"$reference\" (e.g. <img src=\"$reference\" />)."
             }
         }
     }

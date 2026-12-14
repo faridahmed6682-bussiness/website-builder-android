@@ -84,6 +84,7 @@ import java.net.URI
 import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.nio.charset.Charset
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
@@ -93,6 +94,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -464,8 +467,13 @@ object Wiring {
             delay(SLICE_STATE_LINGER_MS)
             synchronized(sliceStatesLock) {
                 val key = "$sessionId\u0000$batchKey"
-                // Only clear if this batch was not republished since.
-                if (sliceStatesByBatch[key] === batch) {
+                // Clear this batch (batchKey is UUID-unique), but
+                // never a republished non-terminal snapshot of it.
+                val current = sliceStatesByBatch[key]
+                if (current === batch ||
+                    (current != null &&
+                        current.all { it.status.isTerminal })
+                ) {
                     sliceStatesByBatch.remove(key)
                     _sliceStates.value =
                         sliceStatesByBatch.values.flatten()
@@ -548,6 +556,33 @@ object Wiring {
         // learn whether any own key is usable.
         private val usableCache =
             ConcurrentHashMap<KeyProvider, Pair<Boolean, Long>>()
+
+        /**
+         * Owner/scope tag the provider-scoped entries belong to.
+         * Snapshots hold plaintext secrets and are keyed only by
+         * provider, so an account switch (or a scope-block) inside
+         * the TTL must never serve the previous account's keys to
+         * the Router — the interceptor would then resolve them
+         * against the new account, miss, and send them uncounted.
+         * A changed tag drops every provider-scoped entry (and the
+         * identity/negative maps, whose rows may be quarantined
+         * under the old account) before anything is served.
+         */
+        @Volatile
+        private var ownerTag: String? = null
+
+        fun checkOwner(tag: String) {
+            val previous = ownerTag
+            if (previous == tag) return
+            ownerTag = tag
+            if (previous == null) return
+            identities.clear()
+            negatives.clear()
+            siblings.clear()
+            snapshots.clear()
+            hasKeysCache.clear()
+            usableCache.clear()
+        }
 
         fun identity(hash: String): Identity? = identities[hash]
 
@@ -681,6 +716,16 @@ object Wiring {
         }
     }
 
+    /**
+     * Cache owner tag for [store]: hashed owner uid (never the uid
+     * itself in a long-lived field beyond the hash the rows already
+     * carry) plus the scope-block state, so entering/leaving a
+     * blocked scope also invalidates secret snapshots.
+     */
+    private fun keyCacheOwnerTag(store: KeyStore): String =
+        (if (store.isScopeBlocked()) "blocked:" else "") +
+            KeyCodec.uidHash(store.ownerUid().orEmpty())
+
     /** SHA-256 hex of a secret, for cache keys (never the secret). */
     internal fun secretHash(secret: String): String =
         MessageDigest.getInstance("SHA-256")
@@ -711,6 +756,20 @@ object Wiring {
          */
         override fun hasKeys(providerId: String): Boolean {
             val provider = KeyProvider.fromId(providerId) ?: return false
+            // No net lane for custom/jina: never report (or decrypt
+            // towards) keys the Router cannot send on a known lane.
+            if (provider == KeyProvider.CUSTOM ||
+                provider == KeyProvider.JINA
+            ) {
+                return false
+            }
+            cache.checkOwner(keyCacheOwnerTag(store))
+            // Scope-blocked: key use is blocked until scoping
+            // completes; a cached true must not offer the pool.
+            if (store.isScopeBlocked()) {
+                cache.invalidateProvider(provider)
+                return false
+            }
             cache.hasKeys(provider)?.let { return it }
             val result = runCatching {
                 store.listMasked(provider).any { !it.disabled }
@@ -721,9 +780,32 @@ object Wiring {
 
         override fun keysFor(providerId: String): List<KeyEntry> {
             val provider = KeyProvider.fromId(providerId) ?: return emptyList()
+            // Custom/jina keys have no Router lane (see hasKeys):
+            // refuse before any decrypt/snapshot of their secrets.
+            if (provider == KeyProvider.CUSTOM ||
+                provider == KeyProvider.JINA
+            ) {
+                return emptyList()
+            }
+            // Account-switch guard: a snapshot taken under the
+            // previous account must never be served to this one.
+            cache.checkOwner(keyCacheOwnerTag(store))
+            // Scope-blocked guard: statuses/allStored read empty
+            // while blocked, but the snapshot cache bypassed both —
+            // drop it and offer nothing until scoping completes.
+            if (store.isScopeBlocked()) {
+                cache.invalidateProvider(provider)
+                return emptyList()
+            }
             cache.snapshot(provider)?.let { return it }
             val now = System.currentTimeMillis()
-            val statuses = pool.statuses(provider)
+            // Fail closed to the keyless lanes on a store/pool
+            // read fault instead of crashing candidate building.
+            val statuses = runCatching { pool.statuses(provider) }
+                .getOrElse {
+                    cache.rememberSnapshot(provider, emptyList())
+                    return emptyList()
+                }
             // Shared daily budgets (Groq/OpenRouter): rotation does not
             // multiply them, so an exhausted provider offers no keys.
             val sharedCap = when (provider) {
@@ -766,11 +848,28 @@ object Wiring {
             // One decrypt pass for the values, not keyValue() per key
             // (each of those re-decrypts its entry; statuses() already
             // paid one provider pass for the state rows).
-            val valuesById = store.allStored(provider)
-                .associate { it.id to it.value }
+            val valuesById = runCatching {
+                store.allStored(provider)
+                    .filter { !it.disabled && it.provider == provider }
+                    .associate { it.id to it.value }
+            }.getOrElse {
+                cache.rememberSnapshot(provider, emptyList())
+                return emptyList()
+            }
+            // Blank secrets are never offered, and the same secret
+            // stored under two ids is offered once: the interceptor
+            // leases the first row matching the sent value, so a
+            // duplicate entry would lease/refuse against the wrong
+            // id and burn a use on an unsent key.
+            val seenSecretHashes = HashSet<String>()
             val entries = orderedIds.mapNotNull { id ->
                 val status = byId[id] ?: return@mapNotNull null
-                val secret = valuesById[id] ?: return@mapNotNull null
+                val secret = valuesById[id]
+                    ?.takeIf { it.isNotBlank() }
+                    ?: return@mapNotNull null
+                if (!seenSecretHashes.add(secretHash(secret))) {
+                    return@mapNotNull null
+                }
                 KeyEntry(
                     providerId = providerId,
                     secret = secret,
@@ -809,8 +908,13 @@ object Wiring {
      * web-reader key), so neither counts — a Jina-only user must
      * still get the keyless free lanes.
      */
-    fun hasUsableOwnKey(store: KeyStore, pool: KeyPool): Boolean =
-        KeyProvider.entries.any { provider ->
+    fun hasUsableOwnKey(store: KeyStore, pool: KeyPool): Boolean {
+        // Same account-switch / scope-block guards as keysFor: a
+        // cached usable=true from the previous account must not
+        // suppress the keyless lanes for this one.
+        sharedKeyCache.checkOwner(keyCacheOwnerTag(store))
+        if (store.isScopeBlocked()) return false
+        return KeyProvider.entries.any { provider ->
             if (provider == KeyProvider.CUSTOM ||
                 provider == KeyProvider.JINA
             ) {
@@ -823,6 +927,7 @@ object Wiring {
                 }
             }
         }
+    }
 
     /** Narrow store seam so [resolveSentKey] is fake-testable (M7). */
     internal interface SentKeyLookup {
@@ -925,30 +1030,168 @@ object Wiring {
      * for the turn (net H1). It never proceeds uncounted, which is
      * how parallel slices overshot daily budgets.
      */
+    /**
+     * Every credential-shaped value on [request] that could be a
+     * stored own key: ALL Authorization / x-goog-api-key /
+     * x-api-key headers (not just the last one OkHttp's header()
+     * returns, and not Authorization XOR x-goog — a keyless Bearer
+     * plus an own x-goog key used to sail through uncounted),
+     * Bearer scheme matched case-insensitively, plus key-shaped
+     * query parameters. Values are only compared in memory.
+     */
+    internal fun credentialCandidates(request: Request): List<String> {
+        val out = LinkedHashSet<String>()
+        fun add(raw: String?) {
+            val value = raw?.trim()?.takeIf { it.isNotBlank() } ?: return
+            out.add(value)
+            // "Bearer <key>" / "ApiKey <key>": the credential is
+            // the last token; also keep the whole value above so a
+            // stored key containing spaces still matches exactly.
+            val lastToken = value.substringAfterLast(' ').trim()
+            if (lastToken.isNotBlank()) out.add(lastToken)
+        }
+        request.headers("Authorization").forEach { header ->
+            val trimmed = header.trim()
+            if (trimmed.startsWith("bearer ", ignoreCase = true)) {
+                add(trimmed.substring(7))
+            } else {
+                add(trimmed)
+            }
+        }
+        request.headers("x-goog-api-key").forEach { add(it) }
+        request.headers("x-api-key").forEach { add(it) }
+        for (name in request.url.queryParameterNames) {
+            if (name.lowercase() in
+                setOf("key", "api_key", "apikey", "api-key", "access_token")
+            ) {
+                request.url.queryParameterValues(name).forEach { add(it) }
+            }
+        }
+        return out.toList()
+    }
+
+    /**
+     * Hosts a stored key of [provider] may be sent to through the
+     * recording client. A stored key headed anywhere else (a
+     * keyless lane, a misconfigured base URL, another provider) is
+     * refused before leasing, never leaked and never counted.
+     * Custom keys have no known host; https/loopback still applies.
+     */
+    internal fun storedKeyHostAllowed(
+        provider: KeyProvider,
+        host: String,
+    ): Boolean {
+        val clean = host.trim().lowercase().removeSuffix(".")
+        return when (provider) {
+            KeyProvider.GEMINI ->
+                clean == "generativelanguage.googleapis.com"
+            KeyProvider.GROQ -> clean == "api.groq.com"
+            KeyProvider.OPENROUTER -> clean == "openrouter.ai"
+            KeyProvider.JINA ->
+                clean == "r.jina.ai" || clean == "s.jina.ai"
+            KeyProvider.CUSTOM -> true
+        }
+    }
+
+    /** Lease + outcome recording interceptor (see doc above). */
     fun recordingInterceptor(
         store: KeyStore,
         pool: KeyPool,
         cache: KeyLookupCache = KeyLookupCache(),
+        // Grounding only: a 403 (Search grounding / API not
+        // enabled for that key's project) or a 5xx (Google-side
+        // fault) is not proof the key is bad for chat, so it must
+        // not park the key (see classifyGroundingKeyFailure).
+        // Lease/counting and 401/429 parking still apply.
+        grounding: Boolean = false,
     ): Interceptor =
         Interceptor { chain ->
             val request = chain.request()
-            // Bearer (OpenAI-compat lanes) or x-goog-api-key (native
-            // Gemini grounding): both must lease/record the exact
-            // own key sent, never proceed uncounted.
-            val secret = request.header("Authorization")
-                ?.removePrefix("Bearer ")?.trim()?.takeIf { it.isNotBlank() }
-                ?: request.header("x-goog-api-key")
-                    ?.trim()?.takeIf { it.isNotBlank() }
-            val stored = secret?.let {
-                    resolveSentKey(sentKeyLookup(store), cache, it)
+            // Account-switch guard for the shared snapshot cache:
+            // serving the previous account's snapshot after this
+            // call would re-offer its keys to the Router.
+            cache.checkOwner(keyCacheOwnerTag(store))
+            // Every credential on the wire must be checked, not
+            // just one header: the exact own key sent must
+            // lease/record, never proceed uncounted.
+            val candidates = credentialCandidates(request)
+            val lookup = sentKeyLookup(store)
+            val storedRows = candidates
+                .mapNotNull { resolveSentKey(lookup, cache, it) }
+                .distinctBy { it.id }
+            if (storedRows.size > 1) {
+                // Two distinct own keys on one request cannot both
+                // be leased/recorded exactly; refuse rather than
+                // send one of them uncounted.
+                storedRows.forEach { cache.invalidateProvider(it.provider) }
+                throw LocalKeyRefusalException(
+                    "Request carries more than one stored API key; " +
+                        "refusing to send any of them uncounted.",
+                )
+            }
+            val stored = storedRows.singleOrNull()
+            if (stored == null) {
+                // Scope-blocked guard: while scoping is incomplete
+                // every stored lookup reads null, so an own-shaped
+                // credential (e.g. from a pre-switch snapshot) must
+                // be refused, not sent uncounted under the new
+                // session. Keyless-lane tokens are not own-shaped
+                // for a routable provider and still pass.
+                if (store.isScopeBlocked() && candidates.any {
+                        val detected = KeyCodec.detectProvider(it)
+                        detected != null &&
+                            detected != KeyProvider.CUSTOM &&
+                            detected != KeyProvider.JINA
+                    }
+                ) {
+                    throw LocalKeyRefusalException(
+                        "Account key scoping is not complete; " +
+                            "retrying with the current account's keys.",
+                    )
                 }
-                ?: return@Interceptor chain.proceed(request)
+                return@Interceptor chain.proceed(request)
+            }
+            // Destination guards, before any lease is counted: a
+            // stored key only ever goes over https (loopback
+            // excepted, matching Http) to its own provider's host.
+            val url = request.url
+            if ((url.scheme != "https" &&
+                    !(url.scheme == "http" &&
+                        Http.isLoopbackHost(url.host))) ||
+                !storedKeyHostAllowed(stored.provider, url.host)
+            ) {
+                cache.invalidateProvider(stored.provider)
+                throw LocalKeyRefusalException(
+                    "Stored API key refused for this destination; " +
+                        "retrying with another key or lane.",
+                )
+            }
+            // Disabled / wrong-account guards before acquire:
+            // acquire counts the use immediately, so checking only
+            // leaseStillValid afterwards burned a use on a key that
+            // was never sent.
+            val sessionHash = store.currentSessionUidHash()
+            if (stored.disabled ||
+                sessionHash == null ||
+                sessionHash != stored.ownerUidHash
+            ) {
+                cache.invalidateProvider(stored.provider)
+                throw LocalKeyRefusalException(
+                    "API key is disabled or belongs to another " +
+                        "account; retrying with another key or lane.",
+                )
+            }
 
             // Count the use now (acquire semantics, every sibling
             // excluded so exactly the sent key is leased). Refusal =
             // parked/over-budget since selection: fail the call so the
             // Router re-picks, instead of sending uncounted.
+            // A cached sibling set that does not even contain the
+            // sent key is stale (key added since): refresh it, or
+            // acquire could lease a different, unexcluded key and
+            // count a use on a key that is never sent.
             val siblings = cache.siblingIds(stored.provider)
+                ?.takeIf { stored.id in it }
                 ?.filter { it != stored.id }?.toSet()
                 ?: store.listMasked(stored.provider)
                     .map { it.id }.toSet()
@@ -985,6 +1228,11 @@ object Wiring {
                 // outage (audit L7). No record; Router re-picks.
                 throw e
             }
+            // Outcome recording is fail-soft: the lease already
+            // counted the use, and a recording fault must not turn
+            // a good response into a call failure (leaking the
+            // unclosed response) or hide the provider's error.
+            runCatching {
             if (response.isSuccessful) {
                 // Call-start stamp: a park recorded after this call
                 // started (by a later call) is newer and survives.
@@ -1007,7 +1255,11 @@ object Wiring {
                 // Classification sees the FULL peeked body (audit L9):
                 // an invalid-key marker past the recorded truncation
                 // used to be missed and the dead key retried.
-                val recordCode = classifyKeyFailure(response.code, peeked)
+                val recordCode = if (grounding) {
+                    classifyGroundingKeyFailure(response.code, peeked)
+                } else {
+                    classifyKeyFailure(response.code, peeked)
+                }
                 if (recordCode != null) {
                     pool.recordFailure(
                         stored.id,
@@ -1018,6 +1270,7 @@ object Wiring {
                     )
                     cache.invalidateProvider(stored.provider)
                 }
+            }
             }
             response
         }
@@ -1546,14 +1799,27 @@ object Wiring {
      * API (`tools: [{type: "google_search"}]`, x-goog-api-key) on a
      * usable own key from the same pool the Router uses. The call
      * goes through [recordingInterceptor], so the exact key sent is
-     * leased/counted and a 401/403/429 parks it exactly like a chat
-     * call — grounding never bypasses budgets. Only models Google
-     * lists as grounding-supported are tried (Hydrogen and
-     * 3.1 Flash-Lite are not listed, so they are excluded even
-     * though they head other chains). A reply with no search
-     * citations is NOT accepted as grounded. Any failure returns a
-     * plain fallback reason (status only, never key/error bodies)
-     * and the caller runs the labelled free fallback.
+     * leased/counted and a 401/429 parks it exactly like a chat
+     * call — grounding never bypasses budgets. A grounding 403
+     * (grounding/API not enabled for that project) or 5xx
+     * (Google-side fault) does NOT park the key: neither proves
+     * the key is bad for chat. Only models Google lists as
+     * grounding-supported are tried (Hydrogen and 3.1 Flash-Lite
+     * are not listed, so they are excluded even though they head
+     * other chains). A reply with no search citations is NOT
+     * accepted as grounded. Any failure returns a plain fallback
+     * reason (status only, never key/error bodies) and the caller
+     * runs the labelled free fallback.
+     *
+     * Time budget: the engine gives web_search 90 s total and the
+     * free fallback needs up to [FETCH_DEADLINE_MS] of it, so all
+     * grounding attempts together get [GROUNDING_BUDGET_MS] with
+     * [GROUNDING_ATTEMPT_MS] per attempt (previously 60 s x up to
+     * 4 attempts, which the tool timeout killed before any
+     * fallback could run). Coroutine cancellation cancels the
+     * in-flight OkHttp call via a watcher — blocking execute()
+     * alone ignores it and would keep the key/thread busy past
+     * the tool timeout.
      */
     private suspend fun groundedWebSearch(
         appContext: Context,
@@ -1574,15 +1840,33 @@ object Wiring {
             )
         }
         val client = Http.standard.newBuilder()
-            .addInterceptor(recordingInterceptor(store, pool, sharedKeyCache))
-            .callTimeout(GROUNDING_DEADLINE_MS, TimeUnit.MILLISECONDS)
+            .addInterceptor(
+                recordingInterceptor(
+                    store, pool, sharedKeyCache, grounding = true,
+                ),
+            )
             .build()
+        // One deadline across every key/model attempt, like
+        // fetchRaw's hops: each attempt gets the smaller of the
+        // per-attempt cap and what is left of the budget.
+        val deadlineNanos = System.nanoTime() +
+            GROUNDING_BUDGET_MS * 1_000_000L
+        val parentJob = currentCoroutineContext()[Job]
         var reason = "Google Search grounding did not return citations"
         var attempts = 0
         for (key in keys.take(MAX_GROUNDING_KEYS)) {
             var keyFault = false
             for (model in GROUNDING_MODELS) {
                 if (attempts >= MAX_GROUNDING_ATTEMPTS) break
+                val remainingMs =
+                    (deadlineNanos - System.nanoTime()) / 1_000_000L
+                val attemptMs = groundingAttemptTimeoutMs(remainingMs)
+                if (attemptMs <= 0L) {
+                    reason = "Google Search grounding timed out " +
+                        "within its time budget"
+                    break
+                }
+                currentCoroutineContext().ensureActive()
                 attempts++
                 val request = Request.Builder()
                     .url(GEMINI_INTERACTIONS_URL)
@@ -1592,9 +1876,18 @@ object Wiring {
                             .toRequestBody(GROUNDING_JSON_MEDIA),
                     )
                     .build()
+                val call = client.newCall(request)
+                call.timeout().timeout(attemptMs, TimeUnit.MILLISECONDS)
+                // Cancel watcher: tool timeout / user stop cancels
+                // the coroutine, not the blocking execute() — cancel
+                // the call so the socket, thread and key lease end
+                // with the tool instead of running on past it.
+                val watcher = parentJob?.invokeOnCompletion { cause ->
+                    if (cause is CancellationException) call.cancel()
+                }
                 val outcome = try {
                     withContext(Dispatchers.IO) {
-                        client.newCall(request).execute().use { response ->
+                        call.execute().use { response ->
                             val body = readCappedBody(response)
                             response.code to body
                         }
@@ -1602,6 +1895,15 @@ object Wiring {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: IOException) {
+                    // A watcher-cancelled call surfaces as
+                    // IOException("Canceled"), not
+                    // CancellationException: never swallow a real
+                    // cancellation as a key fault / fallback.
+                    if (parentJob?.isCancelled == true) {
+                        throw CancellationException(
+                            "Grounding call cancelled",
+                        )
+                    }
                     // Parked/over-budget refusal from the recording
                     // interceptor, or a network fault: try the next
                     // key, never resend uncounted on this one.
@@ -1609,6 +1911,8 @@ object Wiring {
                         "(network or key parked/over budget)"
                     keyFault = true
                     null
+                } finally {
+                    watcher?.dispose()
                 }
                 if (outcome == null) break
                 val (code, body) = outcome
@@ -1638,14 +1942,17 @@ object Wiring {
                 reason = "Google Search grounding failed on your " +
                     "Gemini key (HTTP $code)"
                 // 400/404 = model/tool shape unsupported here: try
-                // the next supported model on the same key. Key
-                // faults (401/403/429) and 5xx move to the next key.
+                // the next supported model on the same key. Other
+                // faults (401/403/429, 5xx) move to the next key;
+                // only 401/429 park it (403/5xx grounding faults
+                // are not chat key faults, see interceptor).
                 if (code != 400 && code != 404) {
                     keyFault = true
                     break
                 }
             }
             if (!keyFault && attempts >= MAX_GROUNDING_ATTEMPTS) break
+            if (System.nanoTime() >= deadlineNanos) break
         }
         return GroundingOutcome(text = null, fallbackReason = reason)
     }
@@ -2438,7 +2745,14 @@ object Wiring {
         )
         // Register BEFORE mkdirs/prune: a parallel delegate's prune
         // must never see this run unregistered and cap-delete it.
+        // Everything from here is inside the try below: a failure
+        // in coderRouters/engine construction used to leak the
+        // active-staging registration forever (prune then exempted
+        // that run for the life of the process).
+        var registeredEngine: SubagentEngine? = null
+        var delegateStarted = false
         activeStagingRuns.add(stagingRoot)
+        try {
         // Batch identity stamped on every slice state. No '/':
         // qualified ids split on the first slash.
         val batchId = "$safeSession-${stagingRoot.name}"
@@ -2476,6 +2790,7 @@ object Wiring {
             sessionId = sessionId,
             onEvent = { event -> logDelegateEvent(event) },
         )
+        registeredEngine = engine
         activeEngines.add(engine)
         try {
             // Failed delegates keep staging for inspection; without a
@@ -2494,6 +2809,11 @@ object Wiring {
                     heldBackRunDirs = heldBackStagingRuns.toSet(),
                 )
             }
+            // Prune may have just deleted held-back runs the
+            // pre-prune sweep still saw: drop those registry
+            // entries now instead of leaking them to the next
+            // delegate (or forever, if none comes).
+            heldBackStagingRuns.removeIf { !it.exists() }
             stagingRoot.mkdirs()
             if (!stagingRoot.isDirectory) {
                 throw IOException(
@@ -2501,6 +2821,7 @@ object Wiring {
                 )
             }
             val batchKey = batchId
+            delegateStarted = true
             val result = try {
                 coroutineScope {
                     val collectJob = launch {
@@ -2511,7 +2832,14 @@ object Wiring {
                     try {
                         engine.delegate(request)
                     } finally {
-                        collectJob.cancel()
+                        // Join, not just cancel: a collector still
+                        // delivering after the terminal publish could
+                        // overwrite it with a stale snapshot whose
+                        // identity clearSliceStatesLater then never
+                        // matches — leaking the batch in the feed.
+                        withContext(NonCancellable) {
+                            collectJob.cancelAndJoin()
+                        }
                         val terminal = engine.states.value
                         // Flush: the terminal snapshot is the one a
                         // kill right after the batch must not lose.
@@ -2537,8 +2865,18 @@ object Wiring {
             val heldBack = result.slices.flatMap { it.filesHeldBack }
             if (result.allDone && heldBack.isEmpty()) {
                 // Merged cleanly: staging has served its purpose.
-                heldBackStagingRuns.remove(stagingRoot)
-                runCatching { stagingRoot.deleteRecursively() }
+                // If the delete fails, register it held-back so
+                // prune's TTL owns it instead of leaking an
+                // unregistered full copy of the staged files.
+                val deleted = runCatching {
+                    stagingRoot.deleteRecursively()
+                }.getOrDefault(false)
+                if (deleted && !stagingRoot.exists()) {
+                    heldBackStagingRuns.remove(stagingRoot)
+                } else {
+                    heldBackStagingRuns.add(stagingRoot)
+                    StagingCleanup.markHeldBack(stagingRoot)
+                }
                 result.toCoordinatorText()
             } else {
                 // Kept for inspection: mark before the active-remove
@@ -2552,6 +2890,24 @@ object Wiring {
             // Backstop for the prune/mkdirs failure paths, where the
             // inner finally around delegate() never ran.
             activeEngines.remove(engine)
+        }
+        } catch (e: Throwable) {
+            if (!delegateStarted) {
+                // Setup failed before any slice ran (coder routers,
+                // engine construction, prune, mkdirs): nothing was
+                // staged for inspection, so delete the (possibly
+                // partial) run dir instead of leaking it until a
+                // later prune happens to cap/age it out.
+                heldBackStagingRuns.remove(stagingRoot)
+                runCatching {
+                    if (stagingRoot.exists()) {
+                        stagingRoot.deleteRecursively()
+                    }
+                }
+            }
+            throw e
+        } finally {
+            registeredEngine?.let { activeEngines.remove(it) }
             activeStagingRuns.remove(stagingRoot)
         }
     }
@@ -2960,6 +3316,26 @@ object Wiring {
         )
     }
 
+    /**
+     * True when any existing component of [canonical] under [root]
+     * is a symlink. The multi_replace seed copy must refuse these:
+     * an innocent assigned name linked to `.env` would otherwise
+     * copy secret bytes into staging under the innocent name,
+     * where the staged edit/read path would then disclose them.
+     */
+    internal fun hasSymlinkComponent(
+        root: File,
+        canonical: String,
+    ): Boolean {
+        var current = root
+        for (segment in canonical.split('/')) {
+            if (segment.isEmpty() || segment == ".") continue
+            current = File(current, segment)
+            if (Files.isSymbolicLink(current.toPath())) return true
+        }
+        return false
+    }
+
     private suspend fun executeSliceTool(
         context: SliceContext,
         call: WireToolCall,
@@ -3237,27 +3613,115 @@ object Wiring {
                 val stage = staging ?: throw IllegalStateException(
                     "No staging area for this slice; cannot edit.",
                 )
+                // Secret-seed refusal, BEFORE any copy: seeding
+                // used raw File IO that bypassed ProjectFiles'
+                // secret fence, so an assigned `.env`/key file (or
+                // an innocent symlink to one) was copied into
+                // staging and only then refused by ExtraBuildTools
+                // — leaving secret bytes in the staging tree, and
+                // under an innocent name readable via the staged
+                // read path. Refuse the path outright instead.
+                if (ProjectFiles.isSecretPath(canonical) ||
+                    ToolDefs.isSecretPath(canonical)
+                ) {
+                    throw IllegalArgumentException(
+                        "Access to secret files (.env, key and " +
+                            "credentials files) is not allowed: " +
+                            canonical,
+                    )
+                }
+                var seededHere = false
                 withContext(Dispatchers.IO) {
                     if (!stage.exists(canonical)) {
+                        if (hasSymlinkComponent(project.root, canonical) ||
+                            hasSymlinkComponent(stage.root, canonical)
+                        ) {
+                            throw IllegalArgumentException(
+                                "multi_replace path \"$canonical\" " +
+                                    "goes through a symlink, which " +
+                                    "is not allowed for editing.",
+                            )
+                        }
                         val source = project.resolve(canonical)
+                        // Canonical target may be a secret file
+                        // behind an innocent name (symlink race /
+                        // case variant): refuse before reading it.
+                        if (ProjectFiles.isSecretPath(
+                                project.relative(source),
+                            )
+                        ) {
+                            throw IllegalArgumentException(
+                                "Access to secret files (.env, key " +
+                                    "and credentials files) is not " +
+                                    "allowed: $canonical",
+                            )
+                        }
                         if (!source.isFile) {
                             throw IllegalArgumentException(
                                 "No such file: $canonical",
                             )
                         }
-                        if (source.length() > 2L * 1024L * 1024L) {
+                        val cap = 2L * 1024L * 1024L
+                        if (source.length() > cap) {
                             throw IllegalArgumentException(
                                 "$canonical is too large to edit " +
                                     "in a slice; use write_file.",
                             )
                         }
                         val dest = stage.resolve(canonical)
-                        dest.parentFile?.mkdirs()
-                        source.inputStream().use { input ->
-                            dest.outputStream().use { output ->
-                                input.copyTo(output)
-                            }
+                        if (ProjectFiles.isSecretPath(
+                                stage.relative(dest),
+                            )
+                        ) {
+                            throw IllegalArgumentException(
+                                "Access to secret files (.env, key " +
+                                    "and credentials files) is not " +
+                                    "allowed: $canonical",
+                            )
                         }
+                        dest.parentFile?.mkdirs()
+                        // Re-check after mkdirs: a parent that
+                        // appeared as a symlink meanwhile must not
+                        // redirect the seed copy.
+                        if (hasSymlinkComponent(stage.root, canonical)) {
+                            throw IllegalArgumentException(
+                                "multi_replace path \"$canonical\" " +
+                                    "goes through a symlink, which " +
+                                    "is not allowed for editing.",
+                            )
+                        }
+                        try {
+                            // Capped copy: the length check above
+                            // races a growing file, so enforce the
+                            // cap while copying, not just before.
+                            source.inputStream().use { input ->
+                                dest.outputStream().use { output ->
+                                    val buffer = ByteArray(64 * 1024)
+                                    var copied = 0L
+                                    while (true) {
+                                        val read = input.read(buffer)
+                                        if (read < 0) break
+                                        copied += read
+                                        if (copied > cap) {
+                                            throw IllegalArgumentException(
+                                                "$canonical is too " +
+                                                    "large to edit in " +
+                                                    "a slice; use " +
+                                                    "write_file.",
+                                            )
+                                        }
+                                        output.write(buffer, 0, read)
+                                    }
+                                }
+                            }
+                        } catch (e: Throwable) {
+                            // No partial seed left behind: it would
+                            // be treated as the staged copy by the
+                            // next multi_replace/read.
+                            runCatching { dest.delete() }
+                            throw e
+                        }
+                        seededHere = true
                     }
                 }
                 val effectiveArgs = JsonValue.Obj(
@@ -3265,9 +3729,24 @@ object Wiring {
                         put("path", JsonValue.Str(canonical))
                     },
                 )
-                val result = ExtraBuildTools.execute(
-                    stage, call.name, effectiveArgs,
-                )
+                val result = try {
+                    ExtraBuildTools.execute(
+                        stage, call.name, effectiveArgs,
+                    )
+                } catch (e: Throwable) {
+                    // A failed replace merges nothing; also remove
+                    // the seed this call planted, or a stale copy
+                    // leaks into kept staging and the next edit
+                    // silently seeds from it instead of the project.
+                    if (seededHere &&
+                        canonical !in written
+                    ) {
+                        runCatching {
+                            stage.resolve(canonical).delete()
+                        }
+                    }
+                    throw e
+                }
                 written.add(canonical)
                 context.reportProgress(
                     detail = "Edited: $canonical",
@@ -3541,6 +4020,29 @@ object Wiring {
             code == 401 || code == 403 || code == 429 || code >= 500 -> code
             else -> null
         }
+
+    /**
+     * Grounding variant: same classification minus 403/5xx. A
+     * grounding 403 usually means Search grounding (or the API)
+     * is not enabled for that key's project and a 5xx is a
+     * Google-side fault — neither proves the key is bad for
+     * chat, so parking it would knock a working chat key out of
+     * the pool. True key faults (401, 429, 400 invalid-key)
+     * still park exactly like chat.
+     */
+    internal fun classifyGroundingKeyFailure(
+        code: Int,
+        errorText: String?,
+    ): Int? = classifyKeyFailure(code, errorText)
+        ?.takeUnless { it == 403 || it >= 500 }
+
+    /**
+     * Per-attempt grounding timeout: the attempt cap, or what is
+     * left of the total budget when that is smaller; <= 0 means
+     * the budget is exhausted and no attempt may start.
+     */
+    internal fun groundingAttemptTimeoutMs(remainingMs: Long): Long =
+        minOf(GROUNDING_ATTEMPT_MS, remainingMs)
     private const val PEEK_BYTES = 16_384L
     private const val ERROR_TEXT_CHARS = 2048
     private const val FETCH_MAX_BYTES = 512 * 1024
@@ -3548,7 +4050,13 @@ object Wiring {
     private const val MAX_SEARCH_QUERY_CHARS = 500
     private const val GEMINI_INTERACTIONS_URL =
         "https://generativelanguage.googleapis.com/v1beta/interactions"
-    private const val GROUNDING_DEADLINE_MS = 60_000L
+    // Grounding time budget (see groundedWebSearch): 45 s total
+    // across all attempts + the free fallback's 30 s fetch stays
+    // inside the engine's 90 s web_search tool timeout, with
+    // headroom for parsing/formatting. 20 s caps one slow
+    // key/model so another attempt can still run.
+    internal const val GROUNDING_BUDGET_MS = 45_000L
+    internal const val GROUNDING_ATTEMPT_MS = 20_000L
     private const val MAX_GROUNDING_KEYS = 3
     private const val MAX_GROUNDING_ATTEMPTS = 4
     private const val GROUNDED_TEXT_CHARS = 8_000

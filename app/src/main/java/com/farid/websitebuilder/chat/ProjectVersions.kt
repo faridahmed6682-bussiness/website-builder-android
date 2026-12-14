@@ -212,7 +212,23 @@ internal fun sha256Hex(file: File): String {
  * Content hash of a whole scan: path + size + per-file SHA-256, so
  * "nothing changed since the last snapshot" is exact, not mtime-based.
  */
-internal fun manifestHashOf(scan: ProjectTreeScan): String {
+internal fun manifestHashOf(scan: ProjectTreeScan): String =
+    manifestHashOf(scan, includeExecutable = true)
+
+/**
+ * Pre-executable-bit manifest hash. Snapshots written by older builds
+ * carry this form; restore accepts either so an upgrade does not
+ * declare every existing snapshot damaged. New snapshots always store
+ * the executable-aware hash, so a chmod-only change is no longer
+ * deduped away and then lost on restore.
+ */
+internal fun legacyManifestHashOf(scan: ProjectTreeScan): String =
+    manifestHashOf(scan, includeExecutable = false)
+
+private fun manifestHashOf(
+    scan: ProjectTreeScan,
+    includeExecutable: Boolean,
+): String {
     val digest = MessageDigest.getInstance("SHA-256")
     for (entry in scan.entries) {
         digest.update(entry.relPath.toByteArray(Charsets.UTF_8))
@@ -220,6 +236,10 @@ internal fun manifestHashOf(scan: ProjectTreeScan): String {
         digest.update(entry.sizeBytes.toString().toByteArray(Charsets.UTF_8))
         digest.update(0)
         digest.update(sha256Hex(entry.file).toByteArray(Charsets.UTF_8))
+        if (includeExecutable) {
+            digest.update(0)
+            digest.update(if (entry.executable) 1 else 0)
+        }
         digest.update('\n'.code.toByte())
     }
     return digest.digest().joinToString("") { "%02x".format(it) }
@@ -448,6 +468,7 @@ class ProjectVersions(
     // ------------------------------------------------------------- internals
 
     private fun listLocked(): List<ProjectVersion> {
+        sweepStaleStagingLocked()
         if (!versionsRoot.isDirectory) return emptyList()
         val children = versionsRoot.listFiles() ?: return emptyList()
         return children
@@ -461,22 +482,62 @@ class ProjectVersions(
 
     private fun readMeta(versionDir: File): ProjectVersion? {
         if (!ID_REGEX.matches(versionDir.name)) return null
+        // get()/restore() reach here directly (list() filters first):
+        // a planted symlinked version dir or meta file must not let
+        // a restore read a tree outside the versions root.
+        if (Files.isSymbolicLink(versionDir.toPath())) return null
         val metaFile = File(versionDir, META_FILE)
+        if (Files.isSymbolicLink(metaFile.toPath())) return null
         if (!metaFile.isFile || metaFile.length() > MAX_META_BYTES) return null
         val map = runCatching {
             Json.parseObjectOrNull(metaFile.readText(Charsets.UTF_8))
         }.getOrNull() ?: return null
         val id = map["id"] as? String ?: return null
         if (id != versionDir.name) return null
+        val createdAtMs = (map["createdAtMs"] as? Number)?.toLong() ?: 0L
+        val fileCount = (map["fileCount"] as? Number)?.toLong() ?: 0L
+        val totalBytes = (map["totalBytes"] as? Number)?.toLong() ?: 0L
+        // Negative/overflowing counts are a damaged record, not a
+        // version: they poison list order, dedupe and stored-bytes.
+        if (createdAtMs < 0L || fileCount !in 0..MAX_SNAPSHOT_FILES.toLong() ||
+            totalBytes !in 0..MAX_SNAPSHOT_BYTES
+        ) {
+            return null
+        }
+        // A malformed/missing manifestHash is a damaged record, not
+        // a version with the integrity check waived: coercing it to
+        // "" let restore skip the content-hash comparison entirely,
+        // so tampered/corrupt meta restored unverified files.
+        val manifestHash = (map["manifestHash"] as? String)
+            ?.takeIf { it.matches(MANIFEST_HASH_REGEX) } ?: return null
         return ProjectVersion(
             id = id,
             label = (map["label"] as? String)?.take(MAX_LABEL_CHARS) ?: "",
-            createdAtMs = (map["createdAtMs"] as? Number)?.toLong() ?: 0L,
-            fileCount = (map["fileCount"] as? Number)?.toInt() ?: 0,
-            totalBytes = (map["totalBytes"] as? Number)?.toLong() ?: 0L,
-            manifestHash = map["manifestHash"] as? String ?: "",
+            createdAtMs = createdAtMs,
+            fileCount = fileCount.toInt(),
+            totalBytes = totalBytes,
+            manifestHash = manifestHash,
             includesSecrets = map["includesSecrets"] as? Boolean ?: false,
         )
+    }
+
+    /**
+     * Remove snapshot/restore staging dirs orphaned by a killed
+     * process. They can hold secret-path copies (.env), so they must
+     * not linger forever; age-gated so another process's in-flight
+     * snapshot (same-process work holds [lock]) is never swept.
+     */
+    private fun sweepStaleStagingLocked() {
+        if (!versionsRoot.isDirectory) return
+        val cutoff = System.currentTimeMillis() - STALE_STAGING_MS
+        versionsRoot.listFiles()?.forEach { child ->
+            if ((child.name.startsWith(".tmp-") ||
+                    child.name.startsWith(".restore-")) &&
+                child.lastModified() in 1 until cutoff
+            ) {
+                deleteTreeNoFollow(child)
+            }
+        }
     }
 
     private fun createSnapshotLocked(
@@ -506,10 +567,19 @@ class ProjectVersions(
         if (!versionsRoot.exists() && !versionsRoot.mkdirs()) {
             throw ProjectTreeException("Could not create the versions folder.")
         }
-        val createdAt = clock()
+        // Monotonic stamp: a clock set backwards (or two snapshots
+        // in one millisecond) must not make the newest snapshot sort
+        // as older than its predecessor — dedupe and retention both
+        // key off that order and would prune the fresh snapshot.
+        val createdAt = maxOf(
+            clock(),
+            (newest?.createdAtMs ?: 0L) + if (newest == null) 0L else 1L,
+        )
         var id = "v$createdAt-${hash.take(8)}"
         var suffix = 2
-        while (File(versionsRoot, id).exists()) {
+        while (File(versionsRoot, id).exists() ||
+            Files.isSymbolicLink(File(versionsRoot, id).toPath())
+        ) {
             id = "v$createdAt-${hash.take(8)}-${suffix++}"
         }
         val version = ProjectVersion(
@@ -614,8 +684,8 @@ class ProjectVersions(
             maxFiles = MAX_SNAPSHOT_FILES,
             maxTotalBytes = MAX_SNAPSHOT_BYTES,
         )
-        if (version.manifestHash.isNotEmpty() &&
-            manifestHashOf(scan) != version.manifestHash
+        if (manifestHashOf(scan) != version.manifestHash &&
+            legacyManifestHashOf(scan) != version.manifestHash
         ) {
             throw ProjectTreeException(
                 "Version ${version.label} is damaged (content does not " +
@@ -623,9 +693,14 @@ class ProjectVersions(
             )
         }
         for (entry in scan.entries) {
-            val top = entry.relPath.substringBefore('/')
-            if (top in ProjectFiles.SKIPPED_DIRS ||
-                entry.relPath == ChatWorkspaceStore.PROJECT_MARKER_FILE
+            // Any segment, not just the top: snapshots exclude
+            // skipped dirs and the marker at every depth, so a
+            // crafted snapshot naming src/node_modules/… or a nested
+            // marker would otherwise write into the preserved tree
+            // (possibly through a symlink inside it) on restore.
+            val segments = entry.relPath.split('/')
+            if (segments.any { it in ProjectFiles.SKIPPED_DIRS } ||
+                segments.last() == ChatWorkspaceStore.PROJECT_MARKER_FILE
             ) {
                 throw ProjectTreeException(
                     "Version ${version.label} contains a path that must " +
@@ -726,9 +801,14 @@ class ProjectVersions(
                 continue // preserved subtree
             }
             if (Files.isSymbolicLink(current.toPath()) || !current.isDirectory) {
-                if (!isRoot &&
-                    current.name != ChatWorkspaceStore.PROJECT_MARKER_FILE
-                ) {
+                // Only the ROOT marker is preserved; a nested file
+                // with the marker name is ordinary project content
+                // the snapshot does not contain, so restore must
+                // remove it or the tree never matches the snapshot.
+                val isRootMarker = current.parentFile?.path ==
+                    projectRoot.path &&
+                    current.name == ChatWorkspaceStore.PROJECT_MARKER_FILE
+                if (!isRoot && !isRootMarker) {
                     if (!current.delete() &&
                         Files.exists(current.toPath(), LinkOption.NOFOLLOW_LINKS)
                     ) {
@@ -792,6 +872,7 @@ class ProjectVersions(
                     StandardCopyOption.REPLACE_EXISTING,
                 )
             }
+            file.parentFile?.let { fsyncDir(it) }
         } catch (e: IOException) {
             tmp.delete()
             throw ProjectTreeException("Could not write snapshot record: ${e.message}")
@@ -807,7 +888,9 @@ class ProjectVersions(
         private const val META_FILE = "meta.json"
         private const val FILES_DIR = "files"
         private const val MAX_META_BYTES = 64L * 1024
+        private const val STALE_STAGING_MS = 24L * 60 * 60 * 1000
         private val ID_REGEX = Regex("^v[0-9]{10,}-[0-9a-f]{8}(-[0-9]+)?$")
+        private val MANIFEST_HASH_REGEX = Regex("[0-9a-f]{64}")
 
         /** Striped process-wide locks, keyed by versions-root path. */
         private val LOCKS: Array<Any> = Array(64) { Any() }

@@ -261,6 +261,18 @@ class ChatAdapter(
         }
     }
 
+    /**
+     * Hidden activity changed: the only in-chat trace is the
+     * working chip on the latest bubble, so rebind that one row.
+     * Without this the chip never appeared/disappeared until the
+     * next message landed (tool rows themselves do not render).
+     */
+    private fun notifyWorkingChipRow() {
+        if (showToolActivityInChat) return
+        val index = lastMessageIndex
+        if (index >= 0) notifyItemChanged(index)
+    }
+
     /** Bumped by [refreshAvatars] so holders reload the photo. */
     private var avatarGeneration: Int = 0
 
@@ -532,7 +544,11 @@ class ChatAdapter(
         // Hidden activity rows insert into the store only; the
         // transcript (and its scroll position) does not move.
         val visibleIndex = visibleIndexOfStore(items.lastIndex)
-        if (visibleIndex >= 0) notifyItemInserted(visibleIndex)
+        if (visibleIndex >= 0) {
+            notifyItemInserted(visibleIndex)
+        } else {
+            notifyWorkingChipRow()
+        }
         if (item is ChatItem.Message && previousLastMessage >= 0) {
             notifyItemChanged(previousLastMessage)
         }
@@ -590,8 +606,12 @@ class ChatAdapter(
                 expandedIds.add("t:" + merged.id)
             }
             synchronized(items) { items[index] = merged }
-            visibleIndexOfStore(index).takeIf { it >= 0 }
-                ?.let { notifyItemChanged(it) }
+            val visible = visibleIndexOfStore(index)
+            if (visible >= 0) {
+                notifyItemChanged(visible)
+            } else {
+                notifyWorkingChipRow()
+            }
         } else {
             if (step.status == ChatItem.ToolStatus.FAILED &&
                 step.hasExpandable
@@ -614,7 +634,7 @@ class ChatAdapter(
         },
         resultSummary = new.resultSummary.ifBlank { old.resultSummary },
         errorSummary = new.errorSummary.ifBlank { old.errorSummary },
-        startedAtMs = new.startedAtMs ?: old.startedAtMs,
+        startedAtMs = old.startedAtMs ?: new.startedAtMs,
         finishedAtMs = new.finishedAtMs
             ?: if (new.status == ChatItem.ToolStatus.RUNNING) {
                 null
@@ -665,8 +685,12 @@ class ChatAdapter(
                 expandedIds.add("k:" + merged.id)
             }
             synchronized(items) { items[index] = merged }
-            visibleIndexOfStore(index).takeIf { it >= 0 }
-                ?.let { notifyItemChanged(it) }
+            val visible = visibleIndexOfStore(index)
+            if (visible >= 0) {
+                notifyItemChanged(visible)
+            } else {
+                notifyWorkingChipRow()
+            }
         } else {
             add(thinking, sessionId)
         }
@@ -727,6 +751,10 @@ class ChatAdapter(
             items.filterIsInstance<ChatItem.Thinking>()
                 .firstOrNull { it.id == id }
         } ?: return
+        // First finish wins: a host state-sync may call this on
+        // every refresh while idle; re-finishing would keep
+        // moving finishedAtMs so "Thought for …" grows forever.
+        if (!existing.isRunning) return
         upsertThinking(
             existing.copy(
                 summary = summary.ifBlank { existing.summary },
@@ -758,7 +786,11 @@ class ChatAdapter(
             }
             visible
         }
-        if (index >= 0) notifyItemRemoved(index)
+        if (index >= 0) {
+            notifyItemRemoved(index)
+        } else {
+            notifyWorkingChipRow()
+        }
     }
 
     /**
@@ -775,12 +807,26 @@ class ChatAdapter(
         modelLabel: String = "",
         phase: ChatItem.ThinkingPhase = ChatItem.ThinkingPhase.THINKING,
         trainsOnPrompts: Boolean = false,
+        startedAtMs: Long? = null,
     ) {
         assertMainThread()
         val id = workingRowId(sessionId)
         val existing = synchronized(items) {
             items.filterIsInstance<ChatItem.Thinking>()
                 .firstOrNull { it.id == id }
+        }
+        if (existing != null && existing.isRunning &&
+            label.ifBlank { existing.label } == existing.label &&
+            existing.phase == phase &&
+            summary.ifBlank { existing.summary } == existing.summary &&
+            modelLabel.ifBlank { existing.modelLabel } ==
+                existing.modelLabel &&
+            (!trainsOnPrompts || existing.trainsOnPrompts)
+        ) {
+            // Identical update (host state-sync on every refresh):
+            // no re-upsert, no chip-row rebind churn.
+            setAssistantState(assistantName, working = true, label = label)
+            return
         }
         if (existing != null && !existing.isRunning) {
             removeThinking(id)
@@ -792,8 +838,12 @@ class ChatAdapter(
                 summary = summary,
                 modelLabel = modelLabel,
                 phase = phase,
+                // Running row keeps its start; a fresh row may
+                // restore the turn's real start (chat switch /
+                // recreate) instead of restarting the timer.
                 startedAtMs = existing?.takeIf { it.isRunning }
-                    ?.startedAtMs ?: System.currentTimeMillis(),
+                    ?.startedAtMs ?: startedAtMs
+                    ?: System.currentTimeMillis(),
                 trainsOnPrompts = trainsOnPrompts,
             ),
             sessionId,
@@ -809,9 +859,22 @@ class ChatAdapter(
         modelLabel: String = "",
         phase: ChatItem.ThinkingPhase = ChatItem.ThinkingPhase.THINKING,
         trainsOnPrompts: Boolean = false,
+        startedAtMs: Long? = null,
     ) = showWorking(
         sessionId, label, summary, modelLabel, phase, trainsOnPrompts,
+        startedAtMs,
     )
+
+    /** The single per-chat working/thinking row, if present. */
+    fun workingRow(
+        sessionId: String = boundSessionId,
+    ): ChatItem.Thinking? {
+        val id = workingRowId(sessionId)
+        return synchronized(items) {
+            items.filterIsInstance<ChatItem.Thinking>()
+                .firstOrNull { it.id == id }
+        }
+    }
 
     /**
      * End the working row. [keepRow] leaves a finished
@@ -830,11 +893,16 @@ class ChatAdapter(
     ) {
         assertMainThread()
         val id = workingRowId(sessionId)
+        val existing = workingRow(sessionId)
+        if (existing == null && !isWorking) return
         if (keepRow) {
-            finishThinking(
-                id, summary, failed, cancelled, errorSummary, sessionId,
-            )
-        } else {
+            if (existing?.isRunning == true) {
+                finishThinking(
+                    id, summary, failed, cancelled, errorSummary,
+                    sessionId,
+                )
+            }
+        } else if (existing != null) {
             removeThinking(id)
         }
         setAssistantState(assistantName, working = false)
@@ -1395,6 +1463,7 @@ class ChatAdapter(
         RecyclerView.ViewHolder(view) {
         private val root = view as LinearLayout
         private val avatarView: AvatarView
+        private val nameRow: LinearLayout
         private val nameView: TextView
         private val workingChip: TextView
         private val labelView: TextView
@@ -1427,9 +1496,17 @@ class ChatAdapter(
                     0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
                 )
             }
-            val nameRow = LinearLayout(ctx).apply {
+            nameRow = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                // Avatar + name + working chip header opens the
+                // is-working panel, like an assistant bubble
+                // header; the rest of the row expands the summary.
+                isClickable = true
+                isFocusable = true
+                contentDescription =
+                    "Assistant — tap to see what it is doing"
+                setOnClickListener { onAvatarClick?.invoke() }
             }
             nameView = TextView(ctx).apply {
                 textSize = 13f

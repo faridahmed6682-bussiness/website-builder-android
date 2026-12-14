@@ -5,6 +5,7 @@ import com.farid.websitebuilder.connectors.normalizeWhatsAppPhone
 import com.farid.websitebuilder.connectors.parseWhatsAppPairingResponse
 import com.farid.websitebuilder.connectors.whatsAppPairingStatusLine
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -156,6 +157,41 @@ class WhatsAppPairingTest {
         assertTrue(
             whatsAppPairingStatusLine(WhatsAppPairingState.NotConnected)
                 .contains("Connect WhatsApp"),
+        )
+    }
+
+    @Test
+    fun `plus sign only as international prefix`() {
+        assertNull(normalizeWhatsAppPhone("880+1000000000"))
+        assertNull(normalizeWhatsAppPhone("++8801000000000"))
+        assertEquals("8801000000000", normalizeWhatsAppPhone("+8801000000000"))
+    }
+
+    @Test
+    fun `connected label plus is not doubled`() {
+        val state = parseWhatsAppPairingResponse(
+            200,
+            mapOf("state" to "connected", "phone" to "+8801000000000"),
+        )
+        assertEquals(WhatsAppPairingState.Connected("8801000000000"), state)
+        assertTrue(
+            whatsAppPairingStatusLine(state).contains("(+8801000000000)"),
+        )
+        assertFalse(whatsAppPairingStatusLine(state).contains("++"))
+    }
+
+    @Test
+    fun `bidi controls are stripped from server text`() {
+        val state = parseWhatsAppPairingResponse(
+            200,
+            mapOf(
+                "state" to "awaiting_code",
+                "pairingCode" to "ABCD\u202E-1234",
+            ),
+        )
+        assertEquals(
+            WhatsAppPairingState.AwaitingCode("ABCD-1234", qrOnly = false),
+            state,
         )
     }
 }

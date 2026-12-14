@@ -264,7 +264,7 @@ class VoiceCallPass5Test {
     }
 
     private fun waitUntil(what: String, cond: () -> Boolean) {
-        val deadline = System.currentTimeMillis() + 5_000
+        val deadline = System.currentTimeMillis() + 30_000
         while (!cond()) {
             if (System.currentTimeMillis() > deadline) {
                 throw AssertionError("timeout waiting for $what")
@@ -418,9 +418,11 @@ class VoiceCallPass5Test {
             )
             // Let the queue-full announcement reach the speech mutex,
             // then a status request arrives while it waits (M4).
-            Thread.sleep(300)
+            // Pending state is bridge-private (no latch to await), so
+            // give the dispatcher a wide margin instead of 300ms.
+            Thread.sleep(2_000)
             bridge.onFinalTranscript("কী হচ্ছে")
-            Thread.sleep(300)
+            Thread.sleep(2_000)
             speaker.gateNonCancellable = false
             speaker.gate?.complete(Unit)
             speaker.gate = null

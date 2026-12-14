@@ -101,44 +101,64 @@ class CursorOverlayView(context: Context) : View(context), CursorSink {
 
     override suspend fun pointAt(xPx: Float, yPx: Float, tap: Boolean) {
         if (width <= 0 || height <= 0) return
+        // Detached/hidden overlay cannot be seen: return at once
+        // instead of queueing a post{} that only runs on re-attach
+        // (the action then waited out the controller's full cursor
+        // timeout) or gliding invisibly and delaying the click.
+        if (!isAttachedToWindow || !isShown ||
+            windowVisibility != VISIBLE
+        ) return
         val targetX = xPx.coerceIn(0f, width.toFloat())
         val targetY = yPx.coerceIn(0f, height.toFloat())
-        suspendCancellableCoroutine { cont ->
-            post {
-                if (!isAttachedToWindow) {
-                    if (cont.isActive) cont.resume(Unit)
-                    return@post
-                }
-                startGlide(targetX, targetY) {
-                    if (tap) startRipple(targetX, targetY)
-                    if (cont.isActive) cont.resume(Unit)
-                }
-                cont.invokeOnCancellation {
-                    // A cancelled action must not leave a stale arrival
-                    // resuming a later glide.
-                    if (arrival != null) arrival = null
-                }
-            }
+        glideTo(targetX, targetY, durationMs = null) {
+            if (tap) startRipple(targetX, targetY)
         }
     }
 
     override suspend fun scrollGesture(down: Boolean) {
         if (width <= 0 || height <= 0) return
+        if (!isAttachedToWindow || !isShown ||
+            windowVisibility != VISIBLE
+        ) return
         val cx = width * 0.5f
         val startY = height * if (down) 0.68f else 0.32f
         val endY = height * if (down) 0.32f else 0.68f
         // Land at the swipe start first (ripple = finger down), then
         // drag: the page scroll that follows reads as caused by it.
         pointAt(cx, startY, tap = true)
+        glideTo(cx, endY, durationMs = SCROLL_GLIDE_MS) {}
+    }
+
+    /**
+     * One glide, resumed on arrival/supersede/hide/detach.
+     * Cancellation clears [arrival] only if it is still THIS
+     * glide's callback (identity check): the controller time-boxes
+     * every cursor call, and a late cancellation of a superseded
+     * glide must not wipe the newer glide's arrival — that froze
+     * the cursor mid-glide and hung the newer waiter to timeout.
+     */
+    private suspend fun glideTo(
+        targetX: Float,
+        targetY: Float,
+        durationMs: Long?,
+        onArrive: () -> Unit,
+    ) {
         suspendCancellableCoroutine { cont ->
+            val arrivalCallback: () -> Unit = {
+                onArrive()
+                if (cont.isActive) cont.resume(Unit)
+            }
+            cont.invokeOnCancellation {
+                post {
+                    if (arrival === arrivalCallback) arrival = null
+                }
+            }
             post {
-                if (!isAttachedToWindow) {
+                if (!isAttachedToWindow || !cont.isActive) {
                     if (cont.isActive) cont.resume(Unit)
                     return@post
                 }
-                startGlide(cx, endY, durationMs = SCROLL_GLIDE_MS) {
-                    if (cont.isActive) cont.resume(Unit)
-                }
+                startGlide(targetX, targetY, durationMs, arrivalCallback)
             }
         }
     }
@@ -270,7 +290,17 @@ class CursorOverlayView(context: Context) : View(context), CursorSink {
         }
 
         drawArrow(canvas, tipX, tipY, alpha)
-        if (animating) postInvalidateOnAnimation()
+        if (animating) {
+            postInvalidateOnAnimation()
+        } else if (visible) {
+            // Nothing is animating (ripple done, still inside the
+            // full-opacity window): without a scheduled redraw the
+            // idle fade below never runs and a parked cursor sits
+            // over the page forever. Wake once when the fade starts;
+            // from there `animating` drives every frame.
+            val untilFadeMs = (IDLE_FULL_MS - idleMs).coerceAtLeast(16L)
+            postInvalidateDelayed(untilFadeMs)
+        }
     }
 
     /** Classic pointer arrow, tip at ([x], [y]), ~22dp tall. */

@@ -589,6 +589,110 @@ class Router(
             transportFailedProviders.size >= MAX_TRANSPORT_PROVIDERS
         val healthSkippedIndices = mutableListOf<Int>()
         val trainsDeferredIndices = mutableListOf<Int>()
+        // Providers actually sent to (or discovery-fetched) this
+        // turn: the attempt-budget reserve below only protects
+        // providers that have not had a chance yet. Counting an
+        // already-tried provider starved the next one in
+        // interleaved chains (coding: …OpenRouter, Groq,
+        // OpenRouter-free — Groq's reserve counted OpenRouter
+        // again and Groq never ran).
+        val attemptedProviders = mutableSetOf<String>()
+        // Candidates stopped by the per-candidate attempt cap
+        // (not by failure): retried in leftover passes once every
+        // reserved provider has had its chance, so a reserve held
+        // for a provider that turns out unusable (parked, pacing
+        // full, all keys parked) is not simply wasted while
+        // usable keys remain on an earlier provider.
+        val capSkippedIndices = mutableListOf<Int>()
+        fun recordCapSkip(index: Int) {
+            if (index !in capSkippedIndices) capSkippedIndices.add(index)
+        }
+        // Distinct Gmail groups that got a generic Gemini 403 on
+        // each model this turn (see the 403 handling in the catch
+        // below): repeated across groups it is model-shaped.
+        val gemini403GroupsByModel =
+            mutableMapOf<String, MutableSet<String>>()
+        /**
+         * Could [candidate] plausibly send right now? The reserve
+         * only holds attempts for providers that could actually
+         * serve: tool-capable on a tool turn, not transport/lane
+         * faulted, not provider/model parked, and (once its keys
+         * are snapshotted) with at least one unparked,
+         * reserve-feasible key — or, keyless, not pacing-full.
+         * Keys are NOT snapshotted here: decrypting every
+         * provider's pool to compute a reserve would undo the
+         * per-turn snapshot cache (M7); an unsnapshotted provider
+         * is assumed usable and the leftover pass reclaims the
+         * reserve if it proves unusable at its own turn.
+         */
+        fun candidatePlausiblyUsable(candidate: ModelRef): Boolean {
+            val provider = Providers.byId(candidate.providerId)
+                ?: return false
+            if (tools.isNotEmpty() &&
+                (!provider.supportsTools || !candidate.supportsTools)
+            ) {
+                return false
+            }
+            if (provider.id in transportFailedProviders) return false
+            if (provider.id in laneFaultProviders) return false
+            val now = clock()
+            if (cooldowns.isParked(providerParkId(provider.id), now)) {
+                return false
+            }
+            if (candidate.model.isNotBlank() &&
+                cooldowns.isParked(
+                    modelParkId(provider.id, candidate.model), now,
+                )
+            ) {
+                return false
+            }
+            if (provider.keyless) {
+                if (candidate.model.isBlank()) {
+                    if (cooldowns.isParked(laneId(provider.id), now)) {
+                        return false
+                    }
+                    val cached = discoveryCache[provider.id]
+                    if (cached != null && cached.first > now &&
+                        pickDiscovered(
+                            provider, cached.second,
+                            listOf(laneId(provider.id)),
+                        ) == null
+                    ) {
+                        return false
+                    }
+                }
+                if ((laneInFlight[provider.id]?.get() ?: 0) >=
+                    provider.maxConcurrent
+                ) {
+                    return false
+                }
+                return cooldowns.withEntry(laneId(provider.id)) { e ->
+                    val intervalOk = provider.minIntervalMs <= 0 ||
+                        e.lastUsedMs <= 0 ||
+                        now - e.lastUsedMs >= provider.minIntervalMs
+                    val hourlyOk = provider.maxPerHour?.let { cap ->
+                        e.recentUsesMs.count {
+                            it > now - 60 * 60_000L
+                        } < cap
+                    } ?: true
+                    intervalOk && hourlyOk
+                }
+            }
+            val keys = keysCache[provider.id]
+                ?: return hasKeys(provider.id)
+            return keys.any { key ->
+                key.secret.isNotBlank() &&
+                    !cooldowns.isParked(key.id, now) &&
+                    (candidate.model.isBlank() ||
+                        !cooldowns.isParked(
+                            quotaParkId(
+                                key.id, provider.id, candidate.model,
+                            ),
+                            now,
+                        )) &&
+                    keyCanReserve(provider, key, now)
+            }
+        }
         // The user's explicit pin, normalised like buildCandidates
         // normalises it: a pinned trains lane is the owner's own
         // choice and is never deferred behind other candidates.
@@ -599,22 +703,44 @@ class Router(
         // Pass 0 skips health-flagged lanes and defers trains-on-
         // prompts lanes on private-tool turns; pass 1 retries the
         // health-flagged (fail-open), pass 2 the trains-deferred —
-        // each only when nothing earlier served the turn.
-        for (pass in 0..2) {
+        // each only when nothing earlier served the turn. Passes
+        // 3+ are attempt-budget leftover passes: candidates the
+        // per-candidate cap stopped (recordCapSkip) retry with
+        // whatever budget the reserved providers did not use.
+        // A leftover pass that makes no attempt ends the loop, so
+        // a reserve held for a still-unusable provider cannot
+        // spin; the round bound is a second guard.
+        var pass = 0
+        var leftoverRounds = 0
+        var attemptsAtLeftoverStart = -1
+        while (true) {
             val indices = when (pass) {
                 0 -> candidates.indices.toList()
-                1 -> {
-                    if (healthSkippedIndices.isEmpty()) {
-                        // Still owe the trains-deferred pass.
-                        if (trainsDeferredIndices.isEmpty()) break
-                        continue
-                    }
-                    healthSkippedIndices.toList()
+                1 -> healthSkippedIndices.toList()
+                2 -> trainsDeferredIndices.toList()
+                else -> capSkippedIndices.distinct()
+            }
+            if (indices.isEmpty()) {
+                // Passes 1/2 may be empty while a leftover pass
+                // is still owed; only an empty leftover ends it.
+                if (pass < 3) {
+                    pass++
+                    continue
                 }
-                else -> {
-                    if (trainsDeferredIndices.isEmpty()) break
-                    trainsDeferredIndices.toList()
+                break
+            }
+            if (pass >= 3) {
+                if (attempts >= boundedMaxAttempts ||
+                    clock() >= deadline ||
+                    transportAborted() ||
+                    attempts == attemptsAtLeftoverStart
+                ) {
+                    break
                 }
+                attemptsAtLeftoverStart = attempts
+                leftoverRounds++
+                if (leftoverRounds > candidates.size + 2) break
+                capSkippedIndices.clear()
             }
             for (index in indices) {
                 if (attempts >= boundedMaxAttempts ||
@@ -667,10 +793,67 @@ class Router(
                 }
                 // Health auto-skip (pass 0 only): a lane the checker
                 // recently found dead is deferred, never hard-blocked.
-                if (pass == 0 && HealthGate.isLaneSkipped(provider.id, clock())) {
+                // The user's explicit pin is exempt (HealthGate
+                // contract): deferring it let an unpinned fallback
+                // serve the turn and silently ignored the pin.
+                val isExplicitPin =
+                    candidate.providerId == explicitRef?.providerId &&
+                        candidate.model == explicitRef.model
+                if (pass == 0 && !isExplicitPin &&
+                    HealthGate.isLaneSkipped(provider.id, clock())
+                ) {
                     healthSkippedIndices.add(index)
                     continue
                 }
+                // Attempt-budget reserve (per-candidate cap): a
+                // long Gmail key walk on this provider (429 ->
+                // next key, model after model) must not consume
+                // the whole budget before another provider / free
+                // lane is ever tried — with 25+ keys x 5 Gemini
+                // models the 120 cap died inside Gemini and
+                // Kilo/Groq/OpenRouter never ran. Keep one attempt
+                // for each distinct provider that has not been
+                // attempted yet this turn (including health- /
+                // trains-deferred ones owed a later pass, which a
+                // this-pass-only count let pass 1 starve) and
+                // could plausibly serve. An already-attempted
+                // provider earns no reserve: in interleaved chains
+                // (…OpenRouter, Groq, OpenRouter-free) counting it
+                // again starved Groq entirely. A provider's first
+                // candidate is guaranteed its first attempt even
+                // when the reserve would leave it none (budget 2,
+                // three providers: chain order decides, the last
+                // provider does not jump the middle one); a
+                // discovery candidate is guaranteed discovery +
+                // send. Candidates the cap stops are retried in
+                // leftover passes (recordCapSkip).
+                val reserveProviders = candidates
+                    .filter { other ->
+                        other.providerId != provider.id &&
+                            other.providerId !in attemptedProviders &&
+                            candidatePlausiblyUsable(other)
+                    }
+                    .map { it.providerId }
+                    .distinct()
+                    .size
+                val firstChanceAttempts = if (
+                    provider.id in attemptedProviders
+                ) {
+                    0
+                } else if (candidate.model.isBlank() &&
+                    discoveryCache[provider.id]?.let {
+                        it.first > clock()
+                    } != true
+                ) {
+                    attempts + 2
+                } else {
+                    attempts + 1
+                }
+                val candidateAttemptCap = maxOf(
+                    boundedMaxAttempts - reserveProviders,
+                    firstChanceAttempts,
+                    minOf(boundedMaxAttempts, 1),
+                ).coerceAtMost(boundedMaxAttempts)
                 if (provider.id in transportFailedProviders) continue
                 if (provider.id in laneFaultProviders) continue
                 // Account-wide park (402 / Groq-OpenRouter daily quota).
@@ -716,12 +899,24 @@ class Router(
                         continue
                     }
                     if (!provider.keyless && usableKeys.isEmpty()) continue
+                }
+                // Per-candidate cap, checked only once the
+                // candidate is known usable (an unusable candidate
+                // owes no leftover pass).
+                if (attempts >= candidateAttemptCap) {
+                    recordCapSkip(index)
+                    continue
+                }
+                if (candidate.model.isBlank()) {
                     // Pass-4 L8: a discovery fetch that would consume
                     // the last attempt leaves nothing to send with.
                     val cached = discoveryCache[provider.id]
                     val cacheLive = cached != null &&
                         cached.first > discoveryNow
-                    if (!cacheLive && attempts + 2 > boundedMaxAttempts) continue
+                    if (!cacheLive && attempts + 2 > candidateAttemptCap) {
+                        recordCapSkip(index)
+                        continue
+                    }
                 }
                 val discoveryKey = usableKeys.firstOrNull()
                     ?: keys.firstOrNull()
@@ -741,7 +936,16 @@ class Router(
                     },
                 ) {
                     attempts++ // discovery is a real provider call (L12)
-                } ?: continue
+                    attemptedProviders.add(provider.id)
+                }
+                if (model == null) {
+                    if (attempts >= candidateAttemptCap &&
+                        candidateAttemptCap < boundedMaxAttempts
+                    ) {
+                        recordCapSkip(index)
+                    }
+                    continue
+                }
                 if (cooldowns.isParked(modelParkId(provider.id, model), clock())) continue
                 // Free-only re-check on the resolved id (M8): a
                 // discovery catalog must not rotate in a paid model,
@@ -750,7 +954,7 @@ class Router(
                 if (ModelCatalog.isLiveModelId(model)) continue
 
                 for (key in keys) {
-                    if (attempts >= boundedMaxAttempts ||
+                    if (attempts >= candidateAttemptCap ||
                         clock() >= deadline ||
                         (attempts > 0 &&
                             deadline - clock() < MIN_RETRY_REMAINING_MS)
@@ -798,6 +1002,7 @@ class Router(
                         var toolRetryUsed = false
                         while (true) {
                             attempts++
+                            attemptedProviders.add(provider.id)
                             try {
                                 onAttempt(
                                     provider.id,
@@ -960,7 +1165,7 @@ class Router(
                                 }
                                 if (e.mentionsTools && sendTools.isNotEmpty() &&
                                     !toolRetryUsed && !emitted &&
-                                    attempts < boundedMaxAttempts &&
+                                    attempts < candidateAttemptCap &&
                                     deadline - clock() >=
                                     MIN_RETRY_REMAINING_MS
                                 ) {
@@ -1013,9 +1218,62 @@ class Router(
                                     notifyCooldownsChanged()
                                     throw e
                                 }
+                                // Gemini 403 model park: a 403 that
+                                // names the model (permission/access
+                                // for this model) is model-shaped —
+                                // parking each key for an hour and
+                                // walking all 25+ Gmails poisoned
+                                // every key for the NEXT model too.
+                                // A generic 403 repeated across
+                                // distinct Gmail groups on the same
+                                // model is model-shaped by evidence
+                                // (3 groups, or 2 when no unparked
+                                // group remains to try); a
+                                // key/project-shaped body (leaked
+                                // key, API not enabled in the
+                                // project) always walks keys.
+                                val gemini403ModelPark =
+                                    provider.id == Providers.GEMINI.id &&
+                                        e.httpStatus == 403 &&
+                                        !e.isInvalidKey &&
+                                        (isGeminiModel403Body(e, model) ||
+                                            (!isGeminiKey403Body(e) &&
+                                                run {
+                                                    val groups =
+                                                        gemini403GroupsByModel
+                                                            .getOrPut(model) {
+                                                                mutableSetOf()
+                                                            }
+                                                    groups.add(
+                                                        key?.group
+                                                            ?: stateId,
+                                                    )
+                                                    val remainingGroups =
+                                                        keys.filterNotNull()
+                                                            .filter {
+                                                                !cooldowns
+                                                                    .isParked(
+                                                                        it.id,
+                                                                        clock(),
+                                                                    )
+                                                            }
+                                                            .map {
+                                                                it.group
+                                                                    ?: it.id
+                                                            }
+                                                            .distinct()
+                                                            .filter {
+                                                                it !in groups
+                                                            }
+                                                    groups.size >= 3 ||
+                                                        (groups.size >= 2 &&
+                                                            remainingGroups
+                                                                .isEmpty())
+                                                }))
                                 recordFailure(
                                     provider, candidate, model, stateId, e,
                                     park = !reasoningOnly,
+                                    geminiModel403 = gemini403ModelPark,
                                 )
                                 val isTransport = e.httpStatus == null &&
                                     !e.isLocalDeadline &&
@@ -1093,12 +1351,16 @@ class Router(
                                     // skipped local deadlines).
                                     (e.isLocalDeadline &&
                                         clock() < deadline) ||
+                                    // Model-parked Gemini 403: the
+                                    // model is parked, do not walk
+                                    // its remaining keys.
+                                    gemini403ModelPark ||
                                     e.isModelFault ||
                                     e.httpStatus == 402 ||
                                     e.httpStatus == 408 ||
                                     ((e.httpStatus ?: 0) >= 500) ||
                                     (e.httpStatus == 400 && !e.isInvalidKey) ||
-                                    (e.httpStatus == 403 &&
+                                    (e.httpStatus == 403 && !e.isInvalidKey &&
                                         provider.id != Providers.GEMINI.id &&
                                         !provider.keyless) ||
                                     (e.isRateLimited &&
@@ -1122,7 +1384,16 @@ class Router(
                         if (laneReserved) releaseLane(provider.id)
                     }
                 }
+                // Stopped by the cap, not by failure: owe this
+                // candidate a leftover pass once the providers
+                // the reserve protected have had their chance.
+                if (attempts >= candidateAttemptCap &&
+                    candidateAttemptCap < boundedMaxAttempts
+                ) {
+                    recordCapSkip(index)
+                }
             }
+            pass++
         }
         throw NoProviderAvailableException(attempts, lastError, trainsAttempted)
     }
@@ -1274,13 +1545,27 @@ class Router(
         }
         // Pass-4 L4: normalize Gemini ids so google/gemini-x and
         // gemini-x are ONE candidate with one park identity.
-        return withExplicit
-            .map { ref ->
-                ref.copy(
-                    model = Providers.bareModelId(ref.providerId, ref.model),
+        // Dedupe by provider+model, merging supportsTools: tool
+        // support is a property of the model, so a pin recorded
+        // with supportsTools=false must not shadow the chain's
+        // tool-capable entry for the same model on a tool turn.
+        val merged = linkedMapOf<Pair<String, String>, ModelRef>()
+        for (ref in withExplicit) {
+            val normalized = ref.copy(
+                model = Providers.bareModelId(ref.providerId, ref.model),
+            )
+            val key = normalized.providerId to normalized.model
+            val existing = merged[key]
+            merged[key] = if (existing == null) {
+                normalized
+            } else {
+                existing.copy(
+                    supportsTools = existing.supportsTools ||
+                        normalized.supportsTools,
                 )
             }
-            .distinctBy { it.providerId to it.model }
+        }
+        return merged.values.toList()
     }
 
     /**
@@ -1400,6 +1685,7 @@ class Router(
         // not a 1 h success — the lane may recover in seconds.
         val hasUsable = ordered.any { model ->
             !model.contains("embed", ignoreCase = true) &&
+                !ModelCatalog.isLiveModelId(model) &&
                 Providers.isFreeModel(provider.id, model)
         }
         discoveryCache[provider.id] = if (hasUsable) {
@@ -1424,6 +1710,7 @@ class Router(
             // providers (lane id only keyless); a model is usable
             // when at least one candidate state is not quota-parked.
             !model.contains("embed", ignoreCase = true) &&
+                !ModelCatalog.isLiveModelId(model) &&
                 Providers.isFreeModel(provider.id, model) &&
                 !cooldowns.isParked(modelParkId(provider.id, model), now) &&
                 (quotaStateIds.isEmpty() || quotaStateIds.any { stateId ->
@@ -1440,17 +1727,24 @@ class Router(
      * quota is not drained first: G1-K1, G2-K1, G1-K2, G2-K2, …
      */
     private fun orderedKeys(keys: List<KeyEntry>, nowMs: Long): List<KeyEntry> {
+        // A blank secret can only 401 (and then disable its
+        // fingerprint), and the same key listed twice (same id,
+        // e.g. under two Gmail labels) is one credential, not two
+        // rotation slots: drop both before ordering.
+        val usable = keys
+            .filter { it.secret.isNotBlank() }
+            .distinctBy { it.id }
         // Snapshot counters under each entry's lock (concurrent turns
         // mutate them in tryReserve); sorting on live fields races.
         // Roll the Pacific day first (L12) or ordering is stale after
         // midnight until each key is next reserved.
-        val stats = keys.associate { key ->
+        val stats = usable.associate { key ->
             key.id to cooldowns.withEntry(key.id) { e ->
                 rollDay(e, nowMs)
                 e.usesToday to e.lastUsedMs
             }
         }
-        val byGroup = keys.groupBy { it.group ?: it.id }
+        val byGroup = usable.groupBy { it.group ?: it.id }
             .values
             .map { group ->
                 group.sortedWith(
@@ -1460,11 +1754,23 @@ class Router(
                     ),
                 )
             }
-            .sortedBy { group -> group.minOf { stats.getValue(it.id).first } }
         val out = mutableListOf<KeyEntry>()
         var round = 0
-        while (out.size < keys.size) {
-            for (group in byGroup) group.getOrNull(round)?.let(out::add)
+        while (out.size < usable.size) {
+            // Order groups within EACH round by that round's key:
+            // fixing group order by round 1 sent a heavily-used
+            // second key (gmail-1: 100 uses) before a lightly-used
+            // one (gmail-2: 1 use) in round 2, defeating
+            // least-used-first Gmail rotation.
+            val roundKeys = byGroup
+                .mapNotNull { it.getOrNull(round) }
+                .sortedWith(
+                    compareBy(
+                        { stats.getValue(it.id).first },
+                        { stats.getValue(it.id).second },
+                    ),
+                )
+            out.addAll(roundKeys)
             round++
         }
         return out
@@ -1702,6 +2008,36 @@ class Router(
         notifyCooldownsChanged()
     }
 
+    /**
+     * Gemini 403 body naming the model as the denied resource
+     * ("permission denied for model …", "does not have access to
+     * model …", the model id itself with a denial). Model-shaped:
+     * park the model, not the key.
+     */
+    private fun isGeminiModel403Body(
+        error: ApiException,
+        model: String,
+    ): Boolean {
+        val body = error.body.lowercase()
+        if (GEMINI_MODEL_403_MARKERS.any { body.contains(it) }) {
+            return true
+        }
+        return model.isNotBlank() &&
+            body.contains(model.lowercase()) &&
+            GEMINI_DENIAL_MARKERS.any { body.contains(it) }
+    }
+
+    /**
+     * Gemini 403 body naming the key/project as the denied
+     * resource (leaked key, API not enabled in the project,
+     * billing): key-shaped, always walk to the next Gmail/key —
+     * never infer a model park from repeats of these.
+     */
+    private fun isGeminiKey403Body(error: ApiException): Boolean {
+        val body = error.body.lowercase()
+        return GEMINI_KEY_403_MARKERS.any { body.contains(it) }
+    }
+
     private fun recordFailure(
         provider: ProviderConfig,
         candidate: ModelRef,
@@ -1709,6 +2045,7 @@ class Router(
         stateId: String,
         error: ApiException,
         park: Boolean = true,
+        geminiModel403: Boolean = false,
     ) {
         val now = clock()
         cooldowns.withEntry(stateId) { it.lastUsedMs = now }
@@ -1723,7 +2060,10 @@ class Router(
             return
         }
         try {
-            recordFailurePark(provider, candidate, resolvedModel, stateId, error, now)
+            recordFailurePark(
+                provider, candidate, resolvedModel, stateId, error, now,
+                geminiModel403,
+            )
         } finally {
             notifyCooldownsChanged()
         }
@@ -1736,6 +2076,7 @@ class Router(
         stateId: String,
         error: ApiException,
         now: Long,
+        geminiModel403: Boolean = false,
     ) {
 
         when {
@@ -1754,6 +2095,15 @@ class Router(
                     // instead of parking every key for an hour.
                     provider.id != Providers.GEMINI.id ->
                         park(providerParkId(provider.id), now + 60 * 60_000L)
+                    // Model-shaped Gemini 403 (body names the
+                    // model, or generic 403 repeated across
+                    // Gmail groups): park the MODEL for the
+                    // model-fault window; the key stays usable
+                    // for every other model.
+                    geminiModel403 -> park(
+                        modelParkId(provider.id, resolvedModel),
+                        now + MODEL_FAULT_PARK_MS,
+                    )
                     else -> park(stateId, now + 60 * 60_000L)
                 }
             }
@@ -1889,6 +2239,30 @@ class Router(
         private const val MAX_COOLDOWN_JSON_CHARS = 1_048_576
         // Statuses that may be key-shaped: try the next key.
         private val KEY_SHAPED_STATUSES = setOf(401, 403)
+        // Gemini 403 body markers (lowercase substring match).
+        private val GEMINI_MODEL_403_MARKERS = listOf(
+            "permission denied for model",
+            "does not have access to model",
+            "access to model",
+            "model is not available",
+            "model not available",
+            "not available for your project",
+            "not available for your account",
+            "not available in your region",
+            "unsupported model",
+            "model not supported",
+            "not supported for this model",
+            "denied access to model",
+        )
+        private val GEMINI_DENIAL_MARKERS = listOf(
+            "permission denied", "denied", "not available",
+            "unsupported", "does not have access", "no access",
+        )
+        private val GEMINI_KEY_403_MARKERS = listOf(
+            "api key", "leaked", "project",
+            "generative language api", "has not been used",
+            "billing", "service disabled", "api has not been",
+        )
 
         private val PACIFIC: ZoneId = ZoneId.of("America/Los_Angeles")
         private val UTC: ZoneId = ZoneId.of("UTC")

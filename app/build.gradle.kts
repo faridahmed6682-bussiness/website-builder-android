@@ -23,9 +23,9 @@ if (hasGoogleServices) {
 // fails at signing time, on purpose: silently shipping an APK signed with
 // a different key would break updates and Google sign-in.
 val pinnedEnv = linkedMapOf(
-    "ANDROID_KEYSTORE_PATH" to System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() },
+    "ANDROID_KEYSTORE_PATH" to System.getenv("ANDROID_KEYSTORE_PATH")?.trim()?.takeIf { it.isNotEmpty() },
     "ANDROID_KEYSTORE_PASSWORD" to System.getenv("ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() },
-    "ANDROID_KEY_ALIAS" to System.getenv("ANDROID_KEY_ALIAS")?.takeIf { it.isNotBlank() },
+    "ANDROID_KEY_ALIAS" to System.getenv("ANDROID_KEY_ALIAS")?.trim()?.takeIf { it.isNotEmpty() },
     "ANDROID_KEY_PASSWORD" to System.getenv("ANDROID_KEY_PASSWORD")?.takeIf { it.isNotBlank() },
 )
 val pinnedKeystorePath = pinnedEnv["ANDROID_KEYSTORE_PATH"]
@@ -38,8 +38,17 @@ val hasPinnedSigning = missingPinnedVars.isEmpty() && pinnedKeystoreFile?.isFile
 // or unusable pinned env must fail the build, never silently ship
 // an ephemeral-signed APK as the production release. Local builds
 // and ephemeral CI runs leave it unset/false and keep the fallback.
-val requirePinnedSigning =
-    System.getenv("ANDROID_REQUIRE_PINNED_SIGNING")?.trim()?.lowercase() == "true"
+val requirePinnedSigning = when (
+    System.getenv("ANDROID_REQUIRE_PINNED_SIGNING")?.trim()?.lowercase()
+) {
+    null, "", "false" -> false
+    "true" -> true
+    else -> error(
+        "ANDROID_REQUIRE_PINNED_SIGNING must be 'true' or 'false' " +
+            "when set; refusing to guess whether pinned signing " +
+            "is required for this build."
+    )
+}
 if (requirePinnedSigning && !hasPinnedSigning) {
     val reason = when {
         missingPinnedVars.isNotEmpty() ->
@@ -68,17 +77,30 @@ if (!hasPinnedSigning) {
 // exports ANDROID_KEYSTORE_TYPE; PKCS12 is the keytool default since JDK 9.
 // Note: for PKCS12 the key password must equal the store password or
 // signing fails with UnrecoverableKeyException (verified on JDK 21).
-val pinnedStoreType = System.getenv("ANDROID_KEYSTORE_TYPE")
-    ?.trim()?.uppercase()?.takeIf { it == "PKCS12" || it == "JKS" }
-    ?: "PKCS12"
+val pinnedStoreType = when (
+    val raw = System.getenv("ANDROID_KEYSTORE_TYPE")?.trim()?.uppercase()
+) {
+    null, "" -> "PKCS12"
+    "PKCS12", "JKS" -> raw
+    else -> error(
+        "ANDROID_KEYSTORE_TYPE must be PKCS12 or JKS when set; " +
+            "refusing to guess the pinned keystore format."
+    )
+}
 // Release only: debug builds always use the debug key (below), so a
 // pinned release certificate can never leak into a debuggable APK.
 val chosenSigningConfig = if (hasPinnedSigning) "pinned" else "debug"
 
 // CI passes the run number so every release has a strictly increasing
 // versionCode matching its v1.0.<run> tag; local builds stay 1 / 1.0.0.
-val ciVersionCode = System.getenv("ANDROID_VERSION_CODE")?.trim()?.toIntOrNull()
-    ?.takeIf { it > 0 } ?: 1
+val ciVersionCode = System.getenv("ANDROID_VERSION_CODE")?.trim()
+    ?.takeIf { it.isNotEmpty() }
+    ?.let { raw ->
+        raw.toIntOrNull()?.takeIf { it > 0 } ?: error(
+            "ANDROID_VERSION_CODE is set but is not a positive " +
+                "integer; refusing to fall back to versionCode 1."
+        )
+    } ?: 1
 val ciVersionName = System.getenv("ANDROID_VERSION_NAME")?.trim()
     ?.takeIf { it.isNotBlank() } ?: "1.0.0"
 

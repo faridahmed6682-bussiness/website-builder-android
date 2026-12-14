@@ -368,7 +368,9 @@ data class ChatWorkspaceSnapshot(
                     .takeLast(ChatWorkspaceStore.MAX_ACTIVITY_ENTRIES)
                     .map { e ->
                     WorkspaceActivityEntry(
-                        id = e.str("id"), sessionId = e.str("sessionId")
+                        id = e.str("id").take(500)
+                            .ifBlank { UUID.randomUUID().toString() },
+                        sessionId = e.str("sessionId")
                             .ifBlank { sessionId },
                         title = e.str("title").take(500),
                         agentLabel = e.str("agentLabel").take(200),
@@ -385,7 +387,9 @@ data class ChatWorkspaceSnapshot(
                     .takeLast(ChatWorkspaceStore.MAX_SUBAGENT_ENTRIES)
                     .map { s ->
                     WorkspaceSubagent(
-                        id = s.str("id"), sessionId = s.str("sessionId")
+                        id = s.str("id").take(500)
+                            .ifBlank { UUID.randomUUID().toString() },
+                        sessionId = s.str("sessionId")
                             .ifBlank { sessionId },
                         role = s.str("role").take(200),
                         title = s.str("title").take(500),
@@ -406,11 +410,15 @@ data class ChatWorkspaceSnapshot(
                         trainsOnPrompts = s["trainsOnPrompts"] as? Boolean ?: false,
                     )
                 },
-                memoryNotes = m.mapList("memoryNotes")
-                    .takeLast(ChatWorkspaceStore.MAX_MEMORY_NOTES)
+                memoryNotes = capPinnedNotes(
+                    m.mapList("memoryNotes"),
+                    ChatWorkspaceStore.MAX_MEMORY_NOTES,
+                ) { it["pinned"] as? Boolean ?: false }
                     .map { n ->
                     WorkspaceMemoryNote(
-                        id = n.str("id"), sessionId = n.str("sessionId")
+                        id = n.str("id").take(500)
+                            .ifBlank { "note-" + UUID.randomUUID().toString() },
+                        sessionId = n.str("sessionId")
                             .ifBlank { sessionId },
                         text = n.str("text")
                             .take(ChatWorkspaceStore.MAX_NOTE_CHARS),
@@ -439,6 +447,30 @@ data class ChatWorkspaceSnapshot(
 
 // Plain-map readers local to this file (values may arrive from
 // Json.parsePlain — Double numbers — or from Firestore — Longs).
+/**
+ * Count-cap notes pinned-first, original order restored: keep the
+ * newest [cap] pinned notes, fill remaining room with the newest
+ * unpinned. A plain takeLast(cap) silently evicted an old pinned
+ * note once newer unpinned notes pushed the count past the cap
+ * (the byte cap already protected pinned; the count cap did not).
+ * Index-based so duplicate-equal notes keep/drop the right copy.
+ */
+internal fun <T> capPinnedNotes(
+    notes: List<T>,
+    cap: Int,
+    pinned: (T) -> Boolean,
+): List<T> {
+    if (notes.size <= cap) return notes
+    val keptPinned = notes.indices.filter { pinned(notes[it]) }
+        .takeLast(cap).toSet()
+    val unpinnedRoom = (cap - keptPinned.size).coerceAtLeast(0)
+    val keptUnpinned = notes.indices.filter { !pinned(notes[it]) }
+        .takeLast(unpinnedRoom).toSet()
+    return notes.filterIndexed { index, _ ->
+        index in keptPinned || index in keptUnpinned
+    }
+}
+
 private fun Map<String, Any?>.str(key: String): String = this[key] as? String ?: ""
 private fun Map<String, Any?>.long(key: String): Long =
     (this[key] as? Number)?.toLong() ?: 0L
@@ -857,7 +889,11 @@ class ChatWorkspaceStore(
 
     /** Stamp the owning account (ChatSync push/pull). Hash only. */
     fun stampOwner(sessionId: String, ownerUidHash: String) {
-        if (sessionId.isBlank() || ownerUidHash.isBlank()) return
+        if (sessionId.isBlank() || ownerUidHash.isBlank() ||
+            ownerUidHash.length > 128
+        ) {
+            return
+        }
         synchronized(LOCK) {
             if (isDeletedLocked(sessionId)) return
             // Refuse absent/foreign (pass 4 H8): stamping must not
@@ -934,9 +970,16 @@ class ChatWorkspaceStore(
         // the original stamp (H8 delete-during-revive detection).
         deleteGenerations[sessionId] =
             (deleteGenerations[sessionId] ?: 0L) + 1L
-        val stamp = if (deletedAtMs > 0L) deletedAtMs else System.currentTimeMillis()
+        // Clamp future stamps (see SessionStore.recordTombstone):
+        // a far-future tombstone never prunes and blocks revive.
+        val now = System.currentTimeMillis()
+        val stamp = if (deletedAtMs > 0L) {
+            minOf(deletedAtMs, now)
+        } else {
+            now
+        }
         val deleted = readDeletedLocked().toMutableMap()
-        val kept = maxOf(deleted[sessionId] ?: 0L, stamp)
+        val kept = minOf(maxOf(deleted[sessionId] ?: 0L, stamp), now)
         if (deleted[sessionId] != kept) {
             deleted[sessionId] = kept
             writeJsonAtomic(deletedFile(), deleted, backup = true)
@@ -1015,7 +1058,31 @@ class ChatWorkspaceStore(
         val trash = File(
             root, ".trash-${System.nanoTime()}-${UUID.randomUUID()}",
         )
-        return if (dir.renameTo(trash)) trash else null
+        if (!dir.renameTo(trash)) return null
+        // Rename preserves the folder's old mtime; touch it so the
+        // stale-trash sweep can tell a just-trashed tree (delete in
+        // flight outside the lock) from a crash orphan.
+        trash.setLastModified(System.currentTimeMillis())
+        return trash
+    }
+
+    /**
+     * Delete `.trash-*` trees orphaned by a kill during the
+     * outside-the-lock recursive delete. They hold a deleted chat's
+     * project/state (secrets included) and nothing else ever
+     * removes them. Age-gated against in-flight deletes.
+     */
+    private fun sweepStaleTrashLocked() {
+        val cutoff = System.currentTimeMillis() - STALE_TRASH_MS
+        for (root in listOf(workspacesRoot, projectsRoot)) {
+            root.listFiles()?.forEach { child ->
+                if (child.name.startsWith(".trash-") &&
+                    child.lastModified() in 1 until cutoff
+                ) {
+                    deleteTreeNoFollow(child)
+                }
+            }
+        }
     }
 
     /**
@@ -1062,6 +1129,9 @@ class ChatWorkspaceStore(
         val dirs = workspacesRoot.listFiles()
             ?.filter { it.isDirectory && !Files.isSymbolicLink(it.toPath()) }
             ?: return emptyList()
+        // distinct: a legacy + current folder pair for one chat
+        // (migration incomplete) must not process the chat twice
+        // in restoreOnLaunch / clearDraftsForOwner.
         dirs.mapNotNull { dir ->
             readJsonMapNoQuarantine(File(dir, MARKER_FILE))?.str("sessionId")
                 ?.takeIf {
@@ -1070,7 +1140,7 @@ class ChatWorkspaceStore(
                             legacyStemFor(it) == dir.name) &&
                         it !in deleted
                 }
-        }
+        }.distinct()
     }
 
     /**
@@ -1087,6 +1157,7 @@ class ChatWorkspaceStore(
         val trash = ArrayList<File>()
         var ok = true
         synchronized(LOCK) {
+            sweepStaleTrashLocked()
             // Marker ownership first (H5/H6, pass 5 H1): the CURRENT
             // stem folder naming another chat refuses the delete;
             // a LEGACY folder proven another chat's is SKIPPED (it
@@ -1278,8 +1349,8 @@ class ChatWorkspaceStore(
         draftTruncated = ui.draft.length > MAX_DRAFT_CHARS ||
             ui.draft.toByteArray(Charsets.UTF_8).size > MAX_DRAFT_BYTES ||
             (ui.draftTruncated && ui.draft.length >= MAX_DRAFT_CHARS),
-        scrollIndex = ui.scrollIndex.coerceAtLeast(-1),
-        scrollOffsetPx = ui.scrollOffsetPx.coerceAtLeast(0),
+        scrollIndex = ui.scrollIndex.coerceIn(-1, 1_000_000),
+        scrollOffsetPx = ui.scrollOffsetPx.coerceIn(0, 10_000_000),
         previewFile = cleanPreviewFile(ui.previewFile),
         selectedTab = ui.selectedTab.trim().take(32).ifBlank { "chat" },
         previewDevice = if (ui.previewDevice == "desktop") "desktop" else "mobile",
@@ -1320,7 +1391,7 @@ class ChatWorkspaceStore(
         ) {
             return "index.html"
         }
-        return segments.joinToString("/")
+        return segments.joinToString("/").take(500)
     }
 
     /**
@@ -1385,14 +1456,27 @@ class ChatWorkspaceStore(
             checkpoint.sessionId,
             current.copy(
                 turnState = WorkspaceTurnState.fromWire(checkpoint.state),
-                checkpoint = checkpoint.copy(
-                    partialTextTail = checkpoint.partialTextTail
-                        .takeLast(MAX_PARTIAL_TAIL_CHARS),
-                ),
+                checkpoint = cleanCheckpoint(checkpoint),
             ),
             stampMs = current.updatedAtMs,
         )
     }
+
+    /**
+     * Checkpoint fields capped/clamped like the sync codec does: an
+     * unbounded turnId/state or a future updatedAtMs persisted here
+     * blocks every later import/apply comparison forever.
+     */
+    private fun cleanCheckpoint(checkpoint: TurnCheckpoint): TurnCheckpoint =
+        checkpoint.copy(
+            turnId = checkpoint.turnId.take(500),
+            round = checkpoint.round.coerceIn(0, 10_000),
+            state = checkpoint.state.take(64)
+                .ifBlank { WorkspaceTurnState.INTERRUPTED.wire },
+            updatedAtMs = clampFutureStamp(checkpoint.updatedAtMs),
+            partialTextTail = checkpoint.partialTextTail
+                .takeLast(MAX_PARTIAL_TAIL_CHARS),
+        )
 
     fun markTurnRunning(sessionId: String, turnId: String) =
         saveCheckpoint(
@@ -1441,7 +1525,9 @@ class ChatWorkspaceStore(
             legacy.sessionId,
             current.copy(
                 turnState = state,
-                checkpoint = legacy.copy(state = state.wire),
+                checkpoint = cleanCheckpoint(
+                    legacy.copy(state = state.wire),
+                ),
             ),
             stampMs = current.updatedAtMs,
         )
@@ -1482,21 +1568,69 @@ class ChatWorkspaceStore(
         }
     }
 
+    private fun cleanActivity(
+        entry: WorkspaceActivityEntry,
+        sessionId: String,
+    ): WorkspaceActivityEntry = entry.copy(
+        // Assign, don't just key by, a generated id: a blank id
+        // persisted as-is collides every blank row on upsert/read.
+        id = entry.id.take(500).ifBlank { UUID.randomUUID().toString() },
+        sessionId = sessionId,
+        title = entry.title.take(500),
+        agentLabel = entry.agentLabel.take(200),
+        status = entry.status.take(64)
+            .ifBlank { WorkspaceActivityEntry.STATUS_QUEUED },
+        detail = entry.detail.take(MAX_DETAIL_CHARS),
+        error = entry.error?.take(2_000),
+        // Future stamps poison snapshot() freshness: the snapshot
+        // stamp is the max activity stamp, so one future row made
+        // every later applySnapshot read as stale forever.
+        startedAtMs = entry.startedAtMs?.let(::clampFutureStamp),
+        finishedAtMs = entry.finishedAtMs?.let(::clampFutureStamp),
+    )
+
+    private fun cleanSubagent(
+        slice: WorkspaceSubagent,
+        sessionId: String,
+    ): WorkspaceSubagent = slice.copy(
+        id = slice.id.take(500).ifBlank { UUID.randomUUID().toString() },
+        sessionId = sessionId,
+        role = slice.role.take(200),
+        title = slice.title.take(500),
+        status = slice.status.take(64)
+            .ifBlank { WorkspaceActivityEntry.STATUS_QUEUED },
+        detail = slice.detail.take(MAX_DETAIL_CHARS),
+        currentTool = slice.currentTool?.take(200),
+        filesTotal = slice.filesTotal.coerceIn(0, 1_000_000),
+        filesDone = slice.filesDone.coerceIn(0, 1_000_000),
+        startedAtMs = slice.startedAtMs?.let(::clampFutureStamp),
+        finishedAtMs = slice.finishedAtMs?.let(::clampFutureStamp),
+        summary = slice.summary.take(MAX_DETAIL_CHARS),
+        error = slice.error?.take(2_000),
+        stagingRunId = slice.stagingRunId.take(500),
+        batchId = slice.batchId.take(500),
+    )
+
     private fun readActivityLocked(sessionId: String): List<WorkspaceActivityEntry> {
-        val root = readJsonList(File(metaDir(sessionId), ACTIVITY_FILE)) ?: return emptyList()
+        val root = readJsonList(File(metaDir(sessionId), ACTIVITY_FILE))
+            ?.takeLast(MAX_ACTIVITY_ENTRIES) ?: return emptyList()
         // Isolation belt-and-braces: a row stamped for another chat is
         // never surfaced in this one, however it got into the file.
         return root.mapNotNull { m ->
             val owner = m.str("sessionId")
             if (owner.isNotBlank() && owner != sessionId) return@mapNotNull null
-            WorkspaceActivityEntry(
-                id = m.str("id"), sessionId = sessionId, title = m.str("title"),
-                agentLabel = m.str("agentLabel"),
-                status = m.str("status")
-                    .ifBlank { WorkspaceActivityEntry.STATUS_QUEUED },
-                detail = m.str("detail"), error = m["error"] as? String,
-                startedAtMs = m.longOrNull("startedAtMs"),
-                finishedAtMs = m.longOrNull("finishedAtMs"),
+            cleanActivity(
+                WorkspaceActivityEntry(
+                    id = m.str("id"), sessionId = sessionId,
+                    title = m.str("title"),
+                    agentLabel = m.str("agentLabel"),
+                    status = m.str("status"),
+                    detail = m.str("detail"),
+                    error = m["error"] as? String,
+                    startedAtMs = m.longOrNull("startedAtMs"),
+                    finishedAtMs = m.longOrNull("finishedAtMs"),
+                ),
+                sessionId,
             )
         }
     }
@@ -1508,12 +1642,10 @@ class ChatWorkspaceStore(
         ensureWorkspace(sessionId)
         val own = evictTerminalFirst(
             entries.filter { it.sessionId == sessionId || it.sessionId.isBlank() }
-                .map {
-                    it.copy(
-                        sessionId = sessionId,
-                        detail = it.detail.take(MAX_DETAIL_CHARS),
-                    )
-                },
+                .map { cleanActivity(it, sessionId) }
+                // Duplicate ids: last copy wins (upsert-by-id reads
+                // the first match, so duplicates shadow updates).
+                .associateBy { it.id }.values.toList(),
             MAX_ACTIVITY_ENTRIES,
         ) { it.isTerminal }
         writeJsonAtomic(
@@ -1556,23 +1688,30 @@ class ChatWorkspaceStore(
 
     private fun readSubagentsLocked(sessionId: String): List<WorkspaceSubagent> {
         val root = readJsonList(File(metaDir(sessionId), SUBAGENTS_FILE))
-            ?: return emptyList()
+            ?.takeLast(MAX_SUBAGENT_ENTRIES) ?: return emptyList()
         return root.mapNotNull { m ->
             val owner = m.str("sessionId")
             if (owner.isNotBlank() && owner != sessionId) return@mapNotNull null
-            WorkspaceSubagent(
-                id = m.str("id"), sessionId = sessionId, role = m.str("role"),
-                title = m.str("title"),
-                status = m.str("status")
-                    .ifBlank { WorkspaceActivityEntry.STATUS_QUEUED },
-                detail = m.str("detail"), currentTool = m["currentTool"] as? String,
-                filesTotal = m.int("filesTotal"), filesDone = m.int("filesDone"),
-                startedAtMs = m.longOrNull("startedAtMs"),
-                finishedAtMs = m.longOrNull("finishedAtMs"),
-                summary = m.str("summary"), error = m["error"] as? String,
-                stagingRunId = m.str("stagingRunId"),
-                batchId = m.str("batchId"),
-                trainsOnPrompts = m["trainsOnPrompts"] as? Boolean ?: false,
+            cleanSubagent(
+                WorkspaceSubagent(
+                    id = m.str("id"), sessionId = sessionId,
+                    role = m.str("role"),
+                    title = m.str("title"),
+                    status = m.str("status"),
+                    detail = m.str("detail"),
+                    currentTool = m["currentTool"] as? String,
+                    filesTotal = m.int("filesTotal"),
+                    filesDone = m.int("filesDone"),
+                    startedAtMs = m.longOrNull("startedAtMs"),
+                    finishedAtMs = m.longOrNull("finishedAtMs"),
+                    summary = m.str("summary"),
+                    error = m["error"] as? String,
+                    stagingRunId = m.str("stagingRunId"),
+                    batchId = m.str("batchId"),
+                    trainsOnPrompts =
+                        m["trainsOnPrompts"] as? Boolean ?: false,
+                ),
+                sessionId,
             )
         }
     }
@@ -1581,13 +1720,8 @@ class ChatWorkspaceStore(
         ensureWorkspace(sessionId)
         val own = evictTerminalFirst(
             slices.filter { it.sessionId == sessionId || it.sessionId.isBlank() }
-                .map {
-                    it.copy(
-                        sessionId = sessionId,
-                        detail = it.detail.take(MAX_DETAIL_CHARS),
-                        summary = it.summary.take(MAX_DETAIL_CHARS),
-                    )
-                },
+                .map { cleanSubagent(it, sessionId) }
+                .associateBy { it.id }.values.toList(),
             MAX_SUBAGENT_ENTRIES,
         ) { it.isTerminal }
         writeJsonAtomic(
@@ -1691,23 +1825,32 @@ class ChatWorkspaceStore(
             if (sb.length + line.length > maxChars) break
             sb.append(line)
         }
-        return sb.toString().trimEnd()
+        return sb.toString().trimEnd().take(maxChars.coerceAtLeast(0))
     }
 
     private fun readNotesLocked(sessionId: String): List<WorkspaceMemoryNote> {
-        val root = readJsonList(File(metaDir(sessionId), MEMORY_FILE)) ?: return emptyList()
-        return root.mapNotNull { m ->
-            val owner = m.str("sessionId")
-            if (owner.isNotBlank() && owner != sessionId) return@mapNotNull null
+        val root = readJsonList(File(metaDir(sessionId), MEMORY_FILE))
+            ?: return emptyList()
+        // Count cap is pinned-aware like the write cap: a plain
+        // takeLast evicted an old pinned note once >MAX rows existed.
+        val own = capPinnedNotes(
+            root.filter { m ->
+                val owner = m.str("sessionId")
+                (owner.isBlank() || owner == sessionId) &&
+                    m.str("text").isNotBlank()
+            },
+            MAX_MEMORY_NOTES,
+        ) { it["pinned"] as? Boolean ?: false }
+        return own.map { m ->
             val text = m.str("text")
-            if (text.isBlank()) return@mapNotNull null
             WorkspaceMemoryNote(
-                id = m.str("id").ifBlank { "note-" + UUID.randomUUID().toString() },
-                sessionId = sessionId, text = text,
-                source = m.str("source").ifBlank { "user" },
+                id = m.str("id").take(500)
+                    .ifBlank { "note-" + UUID.randomUUID().toString() },
+                sessionId = sessionId, text = text.take(MAX_NOTE_CHARS),
+                source = m.str("source").take(32).ifBlank { "user" },
                 pinned = m["pinned"] as? Boolean ?: false,
-                createdAtMs = m.long("createdAtMs"),
-                updatedAtMs = m.long("updatedAtMs"),
+                createdAtMs = clampFutureStamp(m.long("createdAtMs")),
+                updatedAtMs = clampFutureStamp(m.long("updatedAtMs")),
             )
         }
     }
@@ -1720,27 +1863,20 @@ class ChatWorkspaceStore(
         ensureWorkspace(sessionId)
         val mapped = notes
             .filter { it.sessionId == sessionId || it.sessionId.isBlank() }
-            .map { it.copy(sessionId = sessionId, text = it.text.take(MAX_NOTE_CHARS)) }
-        // Pinned notes are evicted last: keep every pinned note plus
-        // the newest unpinned ones that fit, in original order.
-        val own = if (mapped.size <= MAX_MEMORY_NOTES) {
-            mapped
-        } else {
-            // Index-based eviction (pass 3 L4): duplicate notes
-            // cannot keep/drop the wrong copy via set equality, and
-            // pinned notes keep their own newest-MAX allowance
-            // instead of being evicted by a final takeLast.
-            val pinnedIdx = mapped.indices.filter { mapped[it].pinned }
-            val keptPinned = pinnedIdx.takeLast(MAX_MEMORY_NOTES).toSet()
-            val unpinnedRoom =
-                (MAX_MEMORY_NOTES - keptPinned.size).coerceAtLeast(0)
-            val keptUnpinned = mapped.indices
-                .filter { !mapped[it].pinned }
-                .takeLast(unpinnedRoom).toSet()
-            mapped.filterIndexed { index, _ ->
-                index in keptPinned || index in keptUnpinned
+            .map {
+                it.copy(
+                    id = it.id.take(500)
+                        .ifBlank { "note-" + UUID.randomUUID().toString() },
+                    sessionId = sessionId,
+                    text = it.text.take(MAX_NOTE_CHARS),
+                    source = it.source.take(32).ifBlank { "user" },
+                    createdAtMs = clampFutureStamp(it.createdAtMs),
+                    updatedAtMs = clampFutureStamp(it.updatedAtMs),
+                )
             }
-        }
+            .filter { it.text.isNotBlank() }
+            .associateBy { it.id }.values.toList()
+        val own = capPinnedNotes(mapped, MAX_MEMORY_NOTES) { it.pinned }
         writeJsonAtomic(
             File(metaDir(sessionId), MEMORY_FILE),
             own.map { n ->
@@ -1925,7 +2061,15 @@ class ChatWorkspaceStore(
                     truncated = true
                     break
                 }
-                if (rel == PROJECT_MARKER_FILE) continue
+                if (child.name == PROJECT_MARKER_FILE) continue
+                // Atomic-write temps are partial files, never
+                // project content (ProjectVersions excludes them;
+                // the manifest must agree or sync diffs on debris).
+                if (child.name.startsWith(".") &&
+                    ".tmp-" in child.name
+                ) {
+                    continue
+                }
                 val size = child.length()
                 val hash = if (hash &&
                     hashedBytes + size <= MAX_MANIFEST_HASH_BYTES
@@ -2504,13 +2648,16 @@ class ChatWorkspaceStore(
                 if (owner.isNotBlank() && owner != sessionId) {
                     null // another chat's checkpoint never surfaces here
                 } else {
-                    TurnCheckpoint(
-                        sessionId = sessionId,
-                        turnId = it.str("turnId"),
-                        round = it.int("round"),
-                        state = it.str("state").ifBlank { "interrupted" },
-                        updatedAtMs = it.long("updatedAtMs"),
-                        partialTextTail = it.str("partialTextTail"),
+                    cleanCheckpoint(
+                        TurnCheckpoint(
+                            sessionId = sessionId,
+                            turnId = it.str("turnId"),
+                            round = it.int("round"),
+                            state = it.str("state")
+                                .ifBlank { "interrupted" },
+                            updatedAtMs = it.long("updatedAtMs"),
+                            partialTextTail = it.str("partialTextTail"),
+                        ),
                     )
                 }
             },
@@ -2928,6 +3075,7 @@ class ChatWorkspaceStore(
         private const val MAX_QUARANTINE_TOTAL = 12
         private const val QUARANTINE_MAX_AGE_MS = 30L * 24 * 60 * 60 * 1000
         private const val MAX_MANIFEST_CHILDREN = 20_000
+        private const val STALE_TRASH_MS = 10L * 60 * 1000
         const val PROJECT_MARKER_FILE = ".chat-workspace-owner.json"
 
         /** Revive refcounts; guarded by [LOCK] (pass 5 H8). */

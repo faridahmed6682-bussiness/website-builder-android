@@ -3,9 +3,11 @@ package com.farid.websitebuilder.health
 import android.content.Context
 import com.farid.websitebuilder.core.App
 import com.farid.websitebuilder.core.Json
+import com.farid.websitebuilder.keys.KeyLimitKind
 import com.farid.websitebuilder.keys.KeyPool
 import com.farid.websitebuilder.keys.KeyProvider
 import com.farid.websitebuilder.keys.KeyStore
+import com.farid.websitebuilder.keys.KeyTester
 import com.farid.websitebuilder.keys.MaskedKey
 import com.farid.websitebuilder.net.ApiException
 import com.farid.websitebuilder.net.Http
@@ -207,13 +209,26 @@ object DefaultHealthProbe : HealthProbe {
         limitRemaining: (String) -> Double?,
     ): ProbeResult = try {
         Http.discovery.newCall(request).execute().use { response ->
-            val body = response.body?.string().orEmpty()
+            // Bounded read: a provider/proxy error page can be
+            // megabytes, and only a 500-char snippet (or the small
+            // auth/key balance) is ever used. peekBody caps the
+            // bytes pulled into memory on a 512 MB phone.
+            val body = runCatching {
+                response.peekBody(64 * 1024).string()
+            }.getOrDefault("")
             if (!response.isSuccessful) {
                 // Body is never stored/shown; only marker-classified,
                 // with the sent key scrubbed out first.
                 ProbeResult(
                     httpStatus = response.code,
-                    retryAfterSec = response.header("Retry-After")?.toLongOrNull(),
+                    // Delta-seconds AND HTTP-date forms (the Keys
+                    // tester already parses both): a date-form
+                    // header read as null parked a daily-quota key
+                    // for minutes instead of to Pacific midnight.
+                    retryAfterSec = KeyTester.parseRetryAfterSec(
+                        response.header("Retry-After"),
+                        System.currentTimeMillis(),
+                    ),
                     errorSnippet = body.replace(apiKey, "***").take(500),
                 )
             } else {
@@ -353,9 +368,33 @@ class ApiHealthChecker(
                 checkedAtMs = clock(),
             )
         }
+        // Keys the POOL currently parks (a real call hit RPD/RPM/
+        // 403) are not re-probed on a normal run either: the
+        // health snapshot alone misses parks set by real calls
+        // since the last check (its last verdict may be OK), so
+        // every 6 h run burned a probe — charged to the key's
+        // daily budget — on keys rotation already withholds, and
+        // an OK models probe proved nothing about the quota that
+        // parked them. DISABLED verdicts have no park expiry and
+        // keep their daily dead-recheck below. Force overrides.
+        val poolParkedIds: Set<String> = if (force || !includeKeys) {
+            emptySet()
+        } else {
+            runCatching {
+                keyPool.statuses()
+                    .filter {
+                        it.isParked(runStartedMs) &&
+                            it.limitKind != KeyLimitKind.DISABLED
+                    }
+                    .map { it.key.id }
+                    .toSet()
+            }.getOrDefault(emptySet())
+        }
         val eligibleKeys = probeableKeys.filter { key ->
             if (force) {
                 true
+            } else if (key.id in poolParkedIds) {
+                false
             } else {
                 val prev = previous.entry(key.id)
                 // Leaked/blocked 403 disables in the pool too: same
@@ -723,18 +762,19 @@ class ApiHealthChecker(
                 // stays disabled until the user re-enables it.
                 if (shouldReviveHealthKey(key.disabled, previous)) {
                     runCatching {
-                        keyPool.recordTestSuccess(key.id)
+                        val revived = keyPool.recordTestSuccess(key.id)
                         // Pass-5 M4: health revive must not clear
                         // Router quota parks (daily park preserved
                         // by recordTestSuccess).
                         App.clearRouterKeyDisabledOnly(key.id)
+                        revived
                     }
                 } else {
-                    Result.success(Unit)
+                    Result.success(true)
                 }
             }
 
-            else -> Result.success(Unit)
+            else -> Result.success(true)
         }
         if (intendedDisabled == null) return key.disabled
         val storeDisabled = runCatching {
@@ -743,7 +783,13 @@ class ApiHealthChecker(
         }.getOrNull()
         return healthDisabledAfterVerdict(
             intendedDisabled = intendedDisabled,
-            feedbackSucceeded = feedback.isSuccess,
+            // recordFailure/recordTestSuccess report commit
+            // failure as `false`, not a throw: counting that as
+            // success asserted a disable/revive the pool never
+            // landed whenever the store re-read was unavailable
+            // (e.g. scope-blocked listMasked reads empty).
+            feedbackSucceeded = feedback.isSuccess &&
+                feedback.getOrNull() != false,
             storeDisabledAfter = storeDisabled,
             disabledBefore = key.disabled,
         )

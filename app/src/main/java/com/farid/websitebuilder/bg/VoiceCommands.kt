@@ -682,6 +682,18 @@ object VoiceCommands {
         routeHeld: Boolean,
     ): Boolean = runningTurn || (speaking && !routeHeld)
 
+    /**
+     * A running realtime transport counts as watchdog activity only
+     * while it can actually hear/be heard: muted or focus-suspended
+     * Live audio used to touch the idle clock every tick, defeating
+     * the muted-idle and focus-suspension bounds indefinitely.
+     */
+    fun transportCountsAsWatchdogActivity(
+        transportRunning: Boolean,
+        muted: Boolean,
+        focusSuspended: Boolean,
+    ): Boolean = transportRunning && !muted && !focusSuspended
+
     enum class TapAction { UNMUTE_ONLY, FORWARD_TO_SERVICE }
 
     /**

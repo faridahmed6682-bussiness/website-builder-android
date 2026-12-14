@@ -3,14 +3,35 @@
 বাংলা-প্রথম Android অ্যাপ: ওয়েবসাইট বিল্ডার এজেন্টের মোবাইল সংস্করণ।
 [English below](#english).
 
+## বর্তমান অবস্থা (সৎভাবে, 2026-12-14)
+
+- নিচের ফিচারগুলো কোডে তৈরি করা আছে — তার মানে এই নয় যে সবগুলো
+  আসল ফোনে যাচাই হয়ে গেছে। নতুন বিল্ডের আসল প্রমাণ হলো: GitHub
+  Actions সবুজ হওয়া, তারপর ফোনে ইনস্টল করে একবারে সব টেস্ট করা।
+  কোনো ফিচার ফোনে না চললে সেটাই সত্যি অবস্থা, এই README নয়।
+- Google সাইন-ইন স্থায়ী (pinned) সাইনিং কী, Firebase-এ সেই কী-র
+  SHA-1/SHA-256 ফিঙ্গারপ্রিন্ট, আর repo variable
+  `GOOGLE_OAUTH_CLIENT_ID`-এর ওপর নির্ভর করে (নিচে দেখুন)। সিক্রেট
+  ছাড়া বিল্ড হলে তা অস্থায়ী কী দিয়ে সাইন করা **prerelease** — তাতে
+  সাইন-ইন ভাঙতে পারে এবং আগের APK-র ওপরে আপডেট বসবে না।
+- WhatsApp পেয়ারিংয়ের বোতাম/কোড অ্যাপে আছে, কিন্তু সার্ভারে
+  পেয়ারিং endpoint এখনো নেই; তাই এখন WhatsApp মানে শুধু wa.me
+  শর্টকাট — বার্তা আসে না, অটো-রিপ্লাইও হয় না।
+- ফ্রি মডেল, ভারী যাচাই/MCP আর পুশ পাঠানো Render সার্ভার ও বাইরের
+  provider-দের ওপর নির্ভর করে; সার্ভার ঘুমিয়ে থাকলে বা provider
+  বন্ধ থাকলে সেই অংশ চলবে না, অ্যাপে কারণ দেখানোর চেষ্টা করা হয়।
+
 ## কী কী আছে
 
 - **চ্যাট + টুল কলিং** — বাংলায় বলুন বা লিখুন; মোড: ওয়েব বিল্ডার, সাধারণ
   সহকারী, ছবি বানানো, ওয়েব সার্চ। `＋` বোতামে ছবি/ফাইল যোগ, মাইকে বলে লেখা।
 - **ওয়েবসাইট তৈরি** — প্রিভিউ (ফোন/ডেস্কটপ ভিউ) ও ফাইল ট্যাবে তৈরি
   প্রজেক্টের ফাইল দেখা ও সম্পাদনা।
-- **লাইভ কল** — উপরের বারে শুধু 📞 আইকন; ট্যাপে কল স্ক্রিন খোলে, কল
-  ব্যাকগ্রাউন্ডেও চলে (নোটিফিকেশনসহ), কথায় কাজও করানো যায়।
+- **লাইভ কল** — উপরের বারে শুধু 📞 আইকন; ট্যাপে চ্যাটের ওপরেই ছোট
+  কল প্যানেল খোলে (পুরো স্ক্রিন দখল করে না, চ্যাট দেখা যায়), কল
+  ব্যাকগ্রাউন্ডেও চলে (নোটিফিকেশনসহ), কথায় কাজও করানো যায়। নিজের
+  Gemini কী লাগে (ফ্রি লেনে কল হয় না); মডেলের ক্রম Gemini 4 Live,
+  না পেলে Gemini 3.8 Live।
 - **সাব-এজেন্ট টিম** — লাইভ অ্যাক্টিভিটি তালিকায় কে কী করছে দেখা যায়।
 - **ব্যাকগ্রাউন্ড কাজ** — অ্যাপ বন্ধ/স্ক্রিন অফ থাকলেও কাজ চলতে থাকে,
   শেষ হলে বা উত্তরের দরকার হলে নোটিফিকেশন আসে।
@@ -20,13 +41,21 @@
   Client ID বসাতে হয়) অথবা PAT বসিয়ে; Gmail/Calendar/Drive শুধু পড়ার
   জন্য, নিজের Google Cloud Android Client ID বসিয়ে যুক্ত করতে হয়।
   Facebook Page, Supabase, Railway, Stripe, Sentry, Figma এখনো আসছে —
-  কার্ডে কারণ দেখায়, এখন যুক্ত করা যায় না। WhatsApp শুধু wa.me শেয়ার
-  শর্টকাট (বার্তা আসে না)। সংযোগ সাইন-ইন অ্যাকাউন্টের সঙ্গে বাঁধা:
+  কার্ডে কারণ দেখায়, এখন যুক্ত করা যায় না। WhatsApp-এ পেয়ারিং
+  কোডের বোতাম আছে, কিন্তু সার্ভারে পেয়ারিং endpoint না থাকায় এখন
+  শুধু wa.me শেয়ার শর্টকাট চলে (বার্তা আসে না, অটো-রিপ্লাই হয় না)।
+  সংযোগ সাইন-ইন অ্যাকাউন্টের সঙ্গে বাঁধা:
   অন্য অ্যাকাউন্টে সাইন ইন করলে আগের সংযোগ মুছে না গিয়ে আলাদা করে
   রাখা হয়, ওই অ্যাকাউন্টে ফিরলেই আবার পাওয়া যায়।
 - **কী ও ফ্রি মডেল** — নিজের Gemini/Groq/OpenRouter কী (কী ট্যাব) অথবা
   কী-ছাড়া ফ্রি মডেল; হালকা কাজ ফোন থেকেই সরাসরি চলে, ভারী যাচাই/MCP
-  কাজ যায় Render সার্ভারে (অ্যাপ খুললেই সার্ভার জাগানো হয়)।
+  কাজ যায় Render সার্ভারে (অ্যাপ খুললেই সার্ভার জাগানো হয়)। উপরের
+  বারের মডেল নামে ট্যাপ করলে মডেল বাছাই করা যায় (Auto-সহ সব মডেল);
+  হ্যামবার্গার মেনুর **Usage**-এ প্রতি-কী ও মোট টোকেন খরচ/বাকি দেখায়
+  — যেখানে provider হিসাব দেয় না, সেখানে "Unknown" লেখে, অনুমান করে
+  না। অ্যাপে 671টি skill ফাইল বান্ডল করা আছে। ওয়েব সার্চ নিজের
+  Gemini কী থাকলে Google Search grounding, না থাকলে ফ্রি DuckDuckGo
+  সার্চ (grounding নয় বলে লেবেল দেওয়া থাকে)।
 - **সাইন ইন** — Firebase Auth (Google), ওয়েবসাইটের একই প্রজেক্ট;
   সাইন ইন থাকলে চ্যাট Firestore-এ সিঙ্ক হয়। অ্যাপের সেটিংস/পছন্দ
   সিঙ্ক হয় না — সেগুলো শুধু এই ফোনেই থাকে। প্রতি-চ্যাট অবস্থা অ্যাপ
@@ -47,12 +76,18 @@
 
 ## GitHub Actions রিলিজ
 
-- `main`-এ প্রতিটি পুশে (বা Actions ট্যাব থেকে হাতে চালালে)
-  `.github/workflows/android-release.yml` চলে: ইউনিট টেস্ট →
-  release APK বিল্ড → সাইনিং ফিঙ্গারপ্রিন্ট যাচাই →
-  `v1.0.<run নম্বর>` ট্যাগে GitHub Release, সঙ্গে release APK,
-  `SHA256SUMS.txt` ও `APK_SIZES.txt`।
-- টেস্ট বা বিল্ড ফেল করলে রিলিজ প্রকাশ হয় না।
+- `main`-এ প্রতিটি পুশে `.github/workflows/android-release.yml`
+  চলে: debug+release ইউনিট টেস্ট ও lint (lint এখনো non-blocking —
+  রিপোর্ট আসে, কিন্তু lint ফেল করলে রিলিজ আটকায় না) → release APK
+  বিল্ড → সাইনিং ফিঙ্গারপ্রিন্ট যাচাই → `v1.0.<run নম্বর>` ট্যাগে
+  GitHub Release, সঙ্গে শুধু release APK, `SHA256SUMS.txt` ও
+  `APK_SIZES.txt` (debug APK রিলিজে দেওয়া হয় না)। স্থায়ী সাইনিং
+  সিক্রেট না থাকলে রিলিজটি prerelease হিসেবে প্রকাশ হয়।
+- Pull request বা `main` ছাড়া অন্য ব্রাঞ্চ থেকে হাতে চালালে শুধু
+  টেস্ট/বিল্ড/যাচাই হয়, রিলিজ প্রকাশ হয় না।
+- টেস্ট বা বিল্ড ফেল করলে রিলিজ প্রকাশ হয় না। ব্যর্থ হলে Actions
+  run-এর Summary-তে ঠিক কোন ধাপে কোন error লাইনে ফেল করেছে তা
+  দেখানো হয়।
 
 ## সাইনিং সিক্রেট (স্থায়ী কী)
 
@@ -72,6 +107,13 @@ SHA-1 প্রতিবার বদলায়, ফলে Google সাইন
 keystore ফাইল ও পাসওয়ার্ড কখনো রিপোতে কমিট করবেন না (`.gitignore`-এ
 `*.jks`/`*.keystore` বন্ধ করা আছে) এবং keystore-এর ব্যাকআপ নিজের কাছে
 নিরাপদে রাখুন — হারালে একই সাইনিংয়ে আর আপডেট দেওয়া যাবে না।
+
+স্থায়ী সাইনিং রিলিজের জন্য আরও দুটি repo **variable** লাগে
+(Settings → Secrets and variables → Actions → Variables):
+`GOOGLE_OAUTH_CLIENT_ID` (না থাকলে pinned রিলিজ ফেল করবে) এবং
+`ANDROID_SIGNING_CERT_SHA256` (সাইনিং সার্টিফিকেটের SHA-256; না
+থাকলে প্রথম pinned রান Summary-তে SHA-256 ছাপিয়ে যাচাই ধাপে
+ইচ্ছে করেই ফেল করবে — সেটি বসিয়ে আবার চালাতে হবে)।
 
 ## Firebase SHA-1 (Google সাইন-ইন)
 
@@ -115,6 +157,26 @@ gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
 
 Bengali-first Android app: the mobile version of the website-builder agent.
 
+## Current status (honestly, 2026-12-14)
+
+- The features below are implemented in code — that is not the same as
+  verified on a real phone. A new build is only proven when GitHub
+  Actions is green and the APK is then installed and batch-tested on
+  the phone. If a feature does not work on the phone, that is the true
+  status, not this README.
+- Google sign-in depends on the pinned signing key, that key's
+  SHA-1/SHA-256 fingerprints in Firebase, and the repo variable
+  `GOOGLE_OAUTH_CLIENT_ID` (see below). A build with no signing
+  secrets is an ephemeral-key **prerelease**: sign-in may break and it
+  will not install over the previous APK.
+- The WhatsApp pairing button/code exists in the app, but the server
+  has no pairing endpoint yet, so WhatsApp today is only a wa.me
+  shortcut — no receiving, no auto-reply.
+- Free models, heavy verify/MCP and sending push notifications depend
+  on the Render server and outside providers; if the server is asleep
+  or a provider is down, that part will not work (the app tries to say
+  why).
+
 ## Features
 
 - **Chat + tool calling** — type or speak in Bengali; modes: web builder,
@@ -122,9 +184,12 @@ Bengali-first Android app: the mobile version of the website-builder agent.
   the mic dictates.
 - **Website building** — preview (phone/desktop view) and a Files tab to
   browse and edit the generated project.
-- **Live call** — a single 📞 icon in the top bar opens the call screen;
-  the call keeps running in the background (with a notification) and spoken
-  commands execute tools.
+- **Live call** — a single 📞 icon in the top bar opens a compact call
+  panel over the chat (never a full-screen takeover; the chat stays
+  visible); the call keeps running in the background (with a
+  notification) and spoken commands execute tools. It needs your own
+  Gemini key (no free-lane calling); model order is Gemini 4 Live,
+  falling back to Gemini 3.8 Live.
 - **Subagent team** — live activity list showing who is doing what.
 - **Background work** — turns keep running with the app closed or screen
   off; a notification arrives when done or when input is needed.
@@ -135,7 +200,9 @@ Bengali-first Android app: the mobile version of the website-builder agent.
   read-only and need your own Google Cloud Android Client ID.
   Facebook Page, Supabase, Railway, Stripe, Sentry and Figma are
   coming soon — their cards say why and cannot be connected yet.
-  WhatsApp is only a wa.me share shortcut (no receiving). Connections
+  WhatsApp has a pairing-code button, but with no server pairing
+  endpoint yet it is only a wa.me share shortcut today (no receiving,
+  no auto-reply). Connections
   are bound to the signed-in account: signing in with a different
   account quarantines (never deletes) the previous account's
   connections, and they return when that account signs in again.
@@ -146,6 +213,11 @@ Bengali-first Android app: the mobile version of the website-builder agent.
   optional Jina AI key (Keys tab) only raises its rate limit. Web search
   uses Google Search grounding on your own Gemini key; without one (or on
   free lanes) it is a free DuckDuckGo search, labelled not grounding.
+  Tapping the model name in the top bar opens the model selector (Auto
+  plus every available model); hamburger menu → **Usage** shows per-key
+  and total token spend/remaining, saying "Unknown" where a provider
+  reports no quota instead of guessing. 671 skill files are bundled in
+  the app.
 - **Sign-in** — Firebase Auth (Google), same project as the website;
   chats sync to Firestore while signed in. App settings/preferences
   do not sync — they stay on this phone only. Per-chat state survives
@@ -154,8 +226,9 @@ Bengali-first Android app: the mobile version of the website-builder agent.
 ## Install
 
 1. Download `website-builder-release.apk` from the latest **Release** on
-   GitHub (that's the one for normal phones; `website-builder-debug.apk`
-   is for testing and runs on every CPU type).
+   GitHub. That is the only APK published (no debug APK is attached to
+   releases). A release marked **prerelease** was signed with an
+   ephemeral key — see the status section above before installing it.
 2. Open the file and install. Android may ask for "install from unknown
    sources" permission for your browser/file app the first time.
 3. Requires Android 8.0 (API 26) or newer. The release APK is built for
@@ -167,12 +240,18 @@ Bengali-first Android app: the mobile version of the website-builder agent.
 
 ## GitHub Actions release
 
-- Every push to `main` (or a manual run from the Actions tab) runs
-  `.github/workflows/android-release.yml`: unit tests → debug + release
-  APKs → signing-fingerprint verification → a GitHub Release tagged
-  `v1.0.<run number>` with both APKs, `SHA256SUMS.txt` and
+- Every push to `main` runs `.github/workflows/android-release.yml`:
+  debug + release unit tests and lint (lint is still non-blocking — it
+  reports but does not stop a release) → release APK build →
+  signing-fingerprint verification → a GitHub Release tagged
+  `v1.0.<run number>` with only the release APK, `SHA256SUMS.txt` and
   `APK_SIZES.txt` (exact byte/MiB sizes, also in the run Summary).
-- If tests or the build fail, no release is published.
+  With no pinned signing secrets the release is published as a
+  prerelease.
+- Pull requests and manual runs from branches other than `main` only
+  test/build/verify; they never publish a release.
+- If tests or the build fail, no release is published. The run
+  **Summary** shows the exact failing step and error lines.
 
 ## Signing secrets (pinned key)
 
@@ -180,7 +259,7 @@ With no secrets, each CI run signs with an ephemeral debug key — the
 SHA-1 changes every run, which breaks Google sign-in and prevents
 installing updates over the previous APK. For pinned signing, add these
 four secrets under **Settings → Secrets and variables → Actions**
-(all four together enable pinned signing; a partial or empty set does not fail the build — it warns and falls back to ephemeral debug signing. A complete set with a wrong password/alias does fail, so a wrongly-signed APK is never published silently):
+(all four together enable pinned signing; none of the four warns and falls back to ephemeral debug signing as a prerelease; a partial set of 1–3 **fails the build**, as does a complete set with a wrong password/alias, so a wrongly-signed APK is never published silently):
 
 | Secret | Value |
 |---|---|
@@ -192,6 +271,13 @@ four secrets under **Settings → Secrets and variables → Actions**
 Never commit the keystore or its passwords (`.gitignore` blocks
 `*.jks`/`*.keystore`), and keep a safe backup of the keystore — if it is
 lost, updates can never be signed with the same key again.
+
+A pinned release also needs two repo **variables** (Settings → Secrets
+and variables → Actions → Variables): `GOOGLE_OAUTH_CLIENT_ID`
+(without it a pinned release fails) and `ANDROID_SIGNING_CERT_SHA256`
+(the signing certificate's SHA-256; without it the first pinned run
+prints the SHA-256 in its Summary and then fails at verification by
+design — set the variable and re-run).
 
 ## Firebase SHA-1 (Google sign-in)
 

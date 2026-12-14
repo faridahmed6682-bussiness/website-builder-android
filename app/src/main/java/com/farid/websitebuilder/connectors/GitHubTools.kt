@@ -87,6 +87,13 @@ class GitHubToolExecutor(
     // exists for arrived (pass-3 M7).
 
     override suspend fun execute(toolName: String, args: JsonValue.Obj): String {
+        // Unknown tool: refuse before any refresh/pacing/dedupe
+        // side effect (dispatch would only throw at the end).
+        if (toolName !in ToolDefs.GITHUB_TOOLS) {
+            throw IllegalArgumentException(
+                "Unknown GitHub tool: " + oneLineGitHubText(toolName, 100),
+            )
+        }
         if (!isAvailable) {
             val current = store.status(Connectors.GITHUB.id)
             throw IllegalStateException(
@@ -167,34 +174,36 @@ class GitHubToolExecutor(
         }
 
         // Pin BEFORE pacing (pass-5 M2): the pacing wait is the
-        // widest credential-swap window.
+        // widest credential-swap window. ANY failure/cancellation
+        // before dispatch abandons the dedupe claim: the old code
+        // only abandoned on two named paths, so cancelling during
+        // the pacing delay leaked the in-flight entry and every
+        // identical create was refused as "already in progress"
+        // until process death.
         val pin = try {
-            captureCredentialPin()
-        } catch (e: IllegalStateException) {
+            val captured = captureCredentialPin()
+            // Pacing AFTER dedupe/validation (pass-4 L5): a cached
+            // or invalid mutation must not consume a slot and
+            // delay real ones, and the reserved wait is capped.
+            if (toolName in MUTATING_TOOLS && !paceMutations()) {
+                throw IllegalStateException(
+                    "Too many GitHub mutations in parallel. Wait a few " +
+                        "seconds and retry; do not run them all at once.",
+                )
+            }
+            // Re-check immediately before dispatch (pass-5 M2);
+            // clients keep re-checking before every request.
+            // Nothing was sent, so the claim is abandoned.
+            if (!captured.isCurrent()) {
+                throw IllegalStateException(
+                    "GitHub credential changed before the tool ran; " +
+                        "nothing was sent. Retry the tool call.",
+                )
+            }
+            captured
+        } catch (e: Throwable) {
             dedupeKey?.let { GitHubCreateDedupe.abandon(it) }
             throw e
-        }
-
-        // Pacing AFTER dedupe/validation (pass-4 L5): a cached or
-        // invalid mutation must not consume a slot and delay real
-        // ones, and the reserved wait is capped.
-        if (toolName in MUTATING_TOOLS && !paceMutations()) {
-            dedupeKey?.let { GitHubCreateDedupe.abandon(it) }
-            throw IllegalStateException(
-                "Too many GitHub mutations in parallel. Wait a few " +
-                    "seconds and retry; do not run them all at once.",
-            )
-        }
-
-        // Re-check immediately before dispatch (pass-5 M2);
-        // clients keep re-checking before every request. Nothing
-        // was sent, so the dedupe claim is abandoned, not cached.
-        if (!pin.isCurrent()) {
-            dedupeKey?.let { GitHubCreateDedupe.abandon(it) }
-            throw IllegalStateException(
-                "GitHub credential changed before the tool ran; " +
-                    "nothing was sent. Retry the tool call.",
-            )
         }
         val result = try {
             dispatchWithRefreshRetry(toolName, args, pin)
@@ -398,11 +407,22 @@ class GitHubToolExecutor(
         return base
     }
 
-    private fun collectStrings(value: JsonValue): List<String> = when (value) {
-        is JsonValue.Str -> listOf(value.value)
-        is JsonValue.Arr -> value.items.flatMap { collectStrings(it) }
-        is JsonValue.Obj -> value.entries.values.flatMap { collectStrings(it) }
-        else -> emptyList()
+    private fun collectStrings(
+        value: JsonValue,
+        depth: Int = 0,
+    ): List<String> {
+        // Same depth cap as canonicalGitHubArgs: a deeply nested
+        // arg tree must fail as an argument error, not overflow
+        // the stack in the secret scan that runs before it.
+        require(depth <= 64) { "Tool arguments nested too deeply" }
+        return when (value) {
+            is JsonValue.Str -> listOf(value.value)
+            is JsonValue.Arr ->
+                value.items.flatMap { collectStrings(it, depth + 1) }
+            is JsonValue.Obj ->
+                value.entries.values.flatMap { collectStrings(it, depth + 1) }
+            else -> emptyList()
+        }
     }
 
     /**
@@ -430,7 +450,15 @@ class GitHubToolExecutor(
         // otherwise ask GitHub (pass-4 M3).
         val login = cached
             ?: status.accountLabel?.takeIf { status.verified }
-            ?: runCatching { client.me().login }.getOrNull()
+            ?: try {
+                client.me().login
+            } catch (e: CancellationException) {
+                // runCatching swallowed cancellation and turned a
+                // stopped turn into a bogus "not owned" refusal.
+                throw e
+            } catch (e: Exception) {
+                null
+            }
         if (login != null && !identity.startsWith("unidentified:")) {
             synchronized(loginCacheLock) {
                 cachedLogin = login
@@ -682,7 +710,14 @@ class GitHubToolExecutor(
                                 append(" comments=").append(issue.commentsCount)
                                 safeGitHubUrl(issue.htmlUrl)?.let { append(' ').append(it) }
                                 issue.body?.takeIf { it.isNotBlank() }?.let {
-                                    append("\n  ").append(it.take(500).replace("\n", "\n  "))
+                                    // Redact BEFORE truncating: cutting
+                                    // first can slice a quoted secret
+                                    // assignment so neither pattern
+                                    // matches and the value leaks.
+                                    append("\n  ").append(
+                                        redactSecrets(it).take(500)
+                                            .replace("\n", "\n  "),
+                                    )
                                 }
                             }
                         },
@@ -699,8 +734,18 @@ class GitHubToolExecutor(
                 require((body?.length ?: 0) <= MAX_BODY_CHARS) {
                     "Issue body is too long (max $MAX_BODY_CHARS chars)"
                 }
-                val labels = (args["labels"]?.asArray()?.items ?: emptyList())
-                    .mapNotNull { it.asStringOrNull()?.takeIf { s -> s.isNotBlank() } }
+                val labelItems = args["labels"]?.let { raw ->
+                    raw.asArray()?.items
+                        ?: throw IllegalArgumentException(
+                            "labels must be an array of strings.",
+                        )
+                } ?: emptyList()
+                val labels = labelItems.map { item ->
+                    item.asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: throw IllegalArgumentException(
+                            "labels must be an array of strings.",
+                        )
+                }
                 require(labels.size <= 20 && labels.all { it.length <= 50 }) {
                     "Too many labels (max 20, each max 50 chars)"
                 }
@@ -807,7 +852,12 @@ class GitHubToolExecutor(
                     confirmExecutableConfig =
                         args.optBoolean(GitHubConfirmationFlags.EXECUTABLE_CONFIG),
                 )
-                "Opened DRAFT pull request #${pr.number} in " +
+                (if (pr.draft) {
+                    "Opened DRAFT pull request #${pr.number} in "
+                } else {
+                    // Server did not confirm draft: never claim it.
+                    "Opened pull request #${pr.number} in "
+                }) +
                     oneLineGitHubText("$owner/$repo", 200) +
                     " (${oneLineGitHubText(head, 200)} → " +
                     "${oneLineGitHubText(base, 200)})" +
@@ -916,7 +966,9 @@ class GitHubToolExecutor(
                 }
             }
 
-            else -> throw IllegalArgumentException("Unknown GitHub tool: $toolName")
+            else -> throw IllegalArgumentException(
+                "Unknown GitHub tool: " + oneLineGitHubText(toolName, 100),
+            )
         }
 
     private fun JsonValue.Obj.requireString(key: String): String =

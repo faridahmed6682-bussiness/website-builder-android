@@ -122,8 +122,9 @@ private val SECRET_SEGMENTS: Set<String> = setOf(
  * (`my-secrets/prod.json`) fence unconditionally, like `secrets/`.
  */
 private val AMBIGUOUS_SECRET_SEGMENTS: Set<String> = setOf(
-    "password", "passwords", "token", "tokens", "key", "credential",
-    "auth",
+    "password", "passwords", "passphrase", "passphrases",
+    "token", "tokens", "key", "credential",
+    "auth", "authentication", "oauth",
 )
 
 /** Extensions that make a basename config/data rather than source code. */
@@ -155,7 +156,18 @@ private val SECRET_SEGMENT_PAIRS: List<Pair<String, String>> = listOf(
  * `my-secret-notes.txt`, `access_token.json` and `auth-token.txt` do not.
  */
 private val SECRET_NAME_TOKEN: Regex = Regex(
-    """(^|[-_.])(secrets?|credentials?|tokens?|passwords?|passwd|mnemonic|seed|wallet)([-_.]|$)""",
+    """(^|[-_.])(secrets?|credentials?|tokens?|passwords?|passwd|""" +
+        """pass[-_]?phrases?|mnemonic|seed|wallet)([-_.]|$)""",
+)
+
+/**
+ * Delimited `auth` name token (`auth-prod.json`, `prod-auth.txt`,
+ * `my-auth.yaml`): a credential file only when the basename is
+ * config/data-shaped, so `auth-service.kt` source stays allowed
+ * (same split as the ambiguous `auth/` segment above).
+ */
+private val AUTH_NAME_TOKEN: Regex = Regex(
+    """(^|[-_.])(auth|oauth|authentication)([-_.]|$)""",
 )
 
 private val API_KEY_NAME: Regex = Regex("""api[-_]?key""")
@@ -185,7 +197,19 @@ private val CONCATENATED_SECRET_NAME: Regex = Regex(
     """(authkey|secretkey|accesstoken|bearertoken|refreshtoken|""" +
         """sessiontoken|passwordfile|passwordstore|keystore|""" +
         """age-identity|ssh_host_[a-z0-9]+_key|""" +
-        """(^|[-_.])host[-_]?key([-_.]|$))""",
+        """(^|[-_.])host[-_]?key([-_.]|$)|""" +
+        // A stem ENDING in the secret noun with no delimiter
+        // (`mycredentials.json`, `topsecret.txt`, `mypassword.txt`,
+        // `authtoken.json`) is the same credential file as its
+        // delimited twin. The noun must end the stem, so
+        // `secretary-notes.md` / `tokenizer.py` / `passwordless.kt`
+        // stay allowed.
+        // Only at the END of the stem (before the extension):
+        // `credentials-helper.md` / `token-helper.md` are docs
+        // ABOUT the noun, already judged by the rules below, and
+        // must stay allowed.
+        """(^|[-_.])[a-z0-9]*(credentials|secret|password|passwd|""" +
+        """passphrase|auth|token)(\.|$))""",
 )
 
 /**
@@ -202,6 +226,7 @@ private val BARE_AUTH_OR_KEY_STEM: Regex = Regex("""^(auth|key)(\.|$)""")
  */
 private val SECRET_MARKDOWN_STEM: Regex = Regex(
     """^(.*[-_.])?(secrets?|credentials?|tokens?|passwords?|passwd|""" +
+        """pass[-_]?phrases?|""" +
         """api[-_]?key|private[-_]?key|deploy[-_]?key|master[-_]?key|""" +
         """auth|key)([-_.](notes?|list|file|data|backup|dump|export))?$""",
 )
@@ -288,9 +313,18 @@ fun envTemplateHasRealValues(content: String): Boolean {
             continue
         }
         val key = assignment.groupValues[1]
-        val value = assignment.groupValues[2].trim()
+        var rawValue = assignment.groupValues[2].trim()
             .removeSuffix(",").trim()
-            .trim('"', '\'').trim()
+        // `KEY="placeholder" # comment` is still a placeholder:
+        // judge the quoted value, not value+comment glued together
+        // (which read as a real value and fenced honest templates).
+        if (rawValue.length >= 2 &&
+            (rawValue.first() == '"' || rawValue.first() == '\'')
+        ) {
+            val close = rawValue.indexOf(rawValue.first(), 1)
+            if (close > 0) rawValue = rawValue.substring(1, close)
+        }
+        val value = rawValue.trim('"', '\'').trim()
         if (!isEnvPlaceholderValue(key, value)) return true
     }
     return false
@@ -304,7 +338,8 @@ private val ENV_ASSIGNMENT: Regex = Regex(
 )
 
 private val SECRET_ENV_KEY: Regex = Regex(
-    """(?i)(password|passwd|secret|token|api[-_]?key|auth|credential|""" +
+    """(?i)(password|passwd|pass[-_]?phrase|secret|token|""" +
+        """api[-_]?key|auth|credential|""" +
         """private|(^|[-_.])pin($|[-_.]))""",
 )
 
@@ -320,14 +355,16 @@ private val SECRET_ENV_KEY: Regex = Regex(
 private val PLACEHOLDER_HEAD_WORDS: Set<String> = setOf(
     "changeme", "change-me", "placeholder", "todo", "insert",
     "replace", "dummy", "sample", "test", "your", "example",
-    "password", "secret", "redacted", "none", "null", "undefined",
+    "password", "passphrase", "secret", "redacted", "none", "null",
+    "undefined",
     "n/a", "localhost", "xxx",
 )
 
 /** Words a placeholder tail may consist of (`your-api-key-here`). */
 private val PLACEHOLDER_TAIL_WORDS: Set<String> = setOf(
     "your", "my", "the", "a", "an", "api", "key", "keys", "token",
-    "tokens", "secret", "secrets", "password", "passwd", "here",
+    "tokens", "secret", "secrets", "password", "passwd",
+    "passphrase", "here",
     "value", "values", "insert", "replace", "example", "test",
     "dummy", "sample", "placeholder", "changeme", "xxx", "xxxx",
     "com", "org", "net", "localhost", "host", "db", "database",
@@ -560,7 +597,13 @@ private fun isPlaceholderUrl(value: String): Boolean {
 }
 
 private fun isPlaceholderHost(hostPort: String): Boolean {
-    val rawHost = hostPort.substringBefore(':').trim()
+    // IPv6 literal: `[::1]:5432` — substringBefore(':') would
+    // leave a bare "[" and judge loopback a real host.
+    val rawHost = if (hostPort.startsWith("[")) {
+        hostPort.substringBefore(']').removePrefix("[").trim()
+    } else {
+        hostPort.substringBefore(':').trim()
+    }
     // Template-reference host (`${DB_HOST}`, `{{ db_host }}`,
     // `<db-host>`) is a placeholder when the inside is itself
     // reference-shaped — same rule as placeholder secret values.
@@ -577,7 +620,7 @@ private fun isPlaceholderHost(hostPort: String): Boolean {
         return isPlaceholderReferenceName(templateInside)
     }
     val host = rawHost.lowercase()
-    return host == "localhost" || host == "127.0.0.1" ||
+    return host == "localhost" || host == "127.0.0.1" || host == "::1" ||
         host == "example.com" || host == "example.org" ||
         host == "example.net" || host.endsWith(".example.com") ||
         host.endsWith(".example.org") || host.endsWith(".example.net") ||
@@ -599,6 +642,8 @@ private fun isSecretishSegment(segment: String): Boolean {
         it in setOf(
             "secret", "secrets", "credential", "credentials",
             "token", "tokens", "password", "passwords",
+            "passphrase", "passphrases",
+            "auth", "authentication", "oauth",
             "vault", "keystore",
         )
     } || segment == "private-keys" || segment == "private_keys" ||
@@ -799,6 +844,13 @@ private fun isSecretBasename(basename: String): Boolean {
         if (QUALIFIED_KEY_NAME.containsMatchIn(basename)) return true
         if (KEY_OR_TOKEN_STEM.containsMatchIn(basename)) return true
         if (BARE_AUTH_OR_KEY_STEM.containsMatchIn(basename)) return true
+        // `auth-prod.json` / `prod-auth.txt` are credential files;
+        // `auth-service.kt` is source and stays allowed.
+        if (AUTH_NAME_TOKEN.containsMatchIn(basename) &&
+            isConfigShapedBasename(basename)
+        ) {
+            return true
+        }
     }
     return false
 }
@@ -1028,13 +1080,15 @@ fun requirePullRequestDiffAllowed(
         }
     }
     if (!confirmExecutableConfig) {
-        changed.firstOrNull {
-            isExecutableConfigPath(it.filename) ||
-                (it.previousFilename?.let { prev ->
-                    isExecutableConfigPath(prev)
-                } == true)
-        }?.let { file ->
+        // Judge BOTH names: checking only the new filename let a
+        // rename AWAY from executable config (package.json ->
+        // package.json.bak, workflow -> notes.md) pass with no
+        // confirmation even though the diff touches CI config.
+        for (file in changed) {
             requireExecutableConfigAllowed(file.filename, confirmed = false)
+            file.previousFilename?.let { prev ->
+                requireExecutableConfigAllowed(prev, confirmed = false)
+            }
         }
         require(!unknownDiff) {
             "Refused: this pull request diff could not be fully " +
@@ -1158,7 +1212,9 @@ fun gitHubScopesAllowRepoWrite(scopes: List<String>?): Boolean? {
  */
 fun isValidGitHubLogin(login: String?): Boolean =
     login != null &&
-        Regex("""^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$""")
+        // GitHub logins: alphanumerics + SINGLE hyphens, max 39,
+        // never leading/trailing/consecutive hyphens.
+        Regex("""^(?=.{1,39}$)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$""")
             .matches(login)
 
 /**
@@ -1190,7 +1246,10 @@ fun sanitizeGitHubOAuthResponse(
     if (isSuccessful) return json
     if (json["error"] !is String) return null
     return json.filterKeys {
-        it !in setOf("access_token", "refresh_token", "device_code")
+        it !in setOf(
+            "access_token", "refresh_token", "device_code",
+            "user_code", "verification_uri", "verification_uri_complete",
+        )
     }
 }
 
@@ -1218,7 +1277,13 @@ fun isValidGitHubVerificationUri(uri: String?): Boolean {
     return parsed.scheme.equals("https", ignoreCase = true) &&
         parsed.host.equals("github.com", ignoreCase = true) &&
         parsed.userInfo == null &&
+        parsed.fragment == null &&
         (parsed.port == -1 || parsed.port == 443) &&
+        // Raw path must be the plain path: a percent-encoded
+        // segment (`/login/device/%2e%2e/…`) decodes in
+        // URI.getPath() and could walk the auto-opened URL
+        // elsewhere on github.com.
+        parsed.rawPath == parsed.path &&
         (parsed.path == "/login/device" ||
             parsed.path.startsWith("/login/device/"))
 }
@@ -1232,8 +1297,12 @@ fun isValidGitHubVerificationUri(uri: String?): Boolean {
  * value predicate below (`token = response.token`).
  */
 private const val SECRET_ASSIGNMENT_KEY: String =
+    // Prefixed endings include `*_auth` (`basic_auth`, `proxy_auth`)
+    // and `*_passphrase` (`key_passphrase`, `ssh_passphrase`):
+    // neither noun was in the list, so both rode through bare.
     """(?:[a-z0-9]+[_-])+(?:token|key|secret|password|passwd|""" +
-        """credentials?|cookie)|secret[_-]?access[_-]?key|api[_-]?key|""" +
+        """pass[-_]?phrase|credentials?|cookie|auth)|""" +
+        """secret[_-]?access[_-]?key|api[_-]?key|""" +
         // Bare token/cookie are too generic alone (`token = …`
         // fixtures), but with a delimited suffix they are the
         // same family as H2's camel forms (`token_value`,
@@ -1241,22 +1310,35 @@ private const val SECRET_ASSIGNMENT_KEY: String =
         // alternative above.
         """(?:token|cookie)(?:[_-](?:value|text|hash|json|pem|""" +
         """bytes|hex|id))+|""" +
-        """password(?:[_-]?hash)?|passwd|credentials?|pwd|pass|""" +
-        """secret|""" +
+        // Bare `passphrase`/`pass_phrase`/`auth`/`oauth` (plus the
+        // concatenated `authcode`/`authvalue`/`passphrasevalue`
+        // spellings) are credential keys in their own right:
+        // `auth = "…"`, `"auth": "…"`, `passphrase: …`. The
+        // lookbehind + separator requirement in the assignment
+        // patterns keep `author = "…"` clean, and code-expression
+        // values (`auth = response.auth`) stay writable via the
+        // value predicate, like every other key here.
+        """password(?:[_-]?hash)?|pass[-_]?phrase""" +
+        """(?:value|text|hash|json|pem|bytes|hex|id)?|""" +
+        """passwd|credentials?|pwd|pass|secret|""" +
+        """auth(?:code|value|header)?|oauth|""" +
         // Parity-wave H2: camelCase stems with an optional camel
         // suffix (`apiKeyValue`, `refreshTokenValue`,
         // `masterPasswordHash`, `privateKeyPem`, `accessKeyId`,
-        // `sessionCookie`), and bare stems with a camel suffix
-        // (`tokenValue`, `passwordText`, `credentialsJson`).
+        // `sessionCookie`, `basicAuth`, `masterPassphrase`,
+        // `seedPhrase`), and bare stems with a camel suffix
+        // (`tokenValue`, `passwordText`, `credentialsJson`,
+        // `authValue`, `authCode`, `passphraseHash`).
         // Case-sensitive ((?-i:…)) so `monkey`/`tokenizer`/
         // `secretary` never match: the stem/suffix capitals must
         // really be there.
         """(?-i:[a-z][a-z0-9]*(?:Token|Key|Secret|Password|""" +
-        """Passwd|Credential|Cookie)""" +
-        """(?:Value|Text|Hash|Json|Pem|Bytes|Hex|Id|Cookie)*)|""" +
-        """(?-i:(?:token|secret|password|passwd|credentials?|""" +
-        """cookie)(?:Value|Text|Hash|Json|Pem|Bytes|Hex|Id|""" +
-        """Cookie)+)"""
+        """Passphrase|Phrase|Passwd|Credential|Cookie|Auth)""" +
+        """(?:Value|Text|Hash|Json|Pem|Bytes|Hex|Id|Cookie|""" +
+        """Code|Header)*)|""" +
+        """(?-i:(?:token|secret|password|passwd|passphrase|""" +
+        """credentials?|cookie|auth)(?:Value|Text|Hash|Json|Pem|""" +
+        """Bytes|Hex|Id|Cookie|Code|Header)+)"""
 
 /** Token shapes that must never be posted to GitHub or echoed to the model. */
 private val SECRET_PATTERNS: List<Regex> = listOf(
@@ -1266,6 +1348,11 @@ private val SECRET_PATTERNS: List<Regex> = listOf(
     Regex("""AKIA[0-9A-Z]{16}"""),
     Regex("""ASIA[0-9A-Z]{16}"""),
     Regex("""AIza[0-9A-Za-z_-]{20,}"""),
+    // Google OAuth access token (`ya29.…`): this app's own Google
+    // sign-in ecosystem, and short-lived does not mean publishable.
+    // Dotted segments ride along so redaction takes the whole
+    // token, not just up to the first inner dot.
+    Regex("""\bya29\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)*"""),
     Regex("""sk-(?:or-v1-)?[A-Za-z0-9_-]{20,}"""),
     Regex("""[sr]k_live_[A-Za-z0-9]{16,}"""),
     Regex("""whsec_[A-Za-z0-9]{16,}"""),
@@ -1291,6 +1378,15 @@ private val SECRET_PATTERNS: List<Regex> = listOf(
     Regex("""(?i)Authorization\s*:\s*Basic\s+[A-Za-z0-9+/=]{8,}"""),
     // Pass-5 H1: `Authorization: Token …` and session cookies.
     Regex("""(?i)Authorization\s*:\s*Token\s+[A-Za-z0-9._~+/=-]{8,}"""),
+    // Other auth schemes, and a bare token with no scheme at all
+    // (`Authorization: RealSecret123456`): the header name alone
+    // marks the value as a credential.
+    Regex(
+        """(?i)Authorization\s*:\s*(?:Digest|OAuth|ApiKey|""" +
+            """API-Key|Hawk|Signature|Negotiate|NTLM)\s+""" +
+            """[A-Za-z0-9._~+/=-]{8,}""",
+    ),
+    Regex("""(?i)Authorization\s*:\s*[A-Za-z0-9._~+/=-]{16,}"""),
     Regex(
         """(?i)\bCookie\s*:[^\n]*\b(?:session|auth|token|sid)""" +
             """[A-Za-z0-9_-]*\s*=\s*[A-Za-z0-9._~+/=-]{6,}""",
@@ -1405,13 +1501,23 @@ private val BLOCK_SCALAR_ASSIGNMENT_PATTERN: Regex = Regex(
         """[ \t]+(\S[^\r\n]*)""",
 )
 private val DEFINE_ASSIGNMENT_PATTERN: Regex = Regex(
-    """(?i)define\s*\(\s*['"]([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|""" +
-        """TOKEN|API[_-]?KEY)[A-Z0-9_]*)['"]\s*,\s*['"]([^'"]+)['"]""",
+    // `AUTH` only as a delimited token (`AUTH`, `AUTH_CODE`,
+    // `DB_AUTH`), never inside `AUTHOR_NAME`.
+    """(?i)define\s*\(\s*['"]((?:[A-Z0-9_]*(?:PASSWORD|PASSWD|""" +
+        """PASSPHRASE|SECRET|TOKEN|API[_-]?KEY)[A-Z0-9_]*)|""" +
+        """(?:[A-Z0-9]+_)*AUTH(?:_[A-Z0-9]+)*)['"]\s*,\s*""" +
+        """['"]([^'"]+)['"]""",
 )
 
 private fun isPasswordKey(key: String): Boolean {
     val lower = key.lowercase()
+    // A passphrase is a password: short quoted values and bare
+    // lowercase words assigned to it are real (`passphrase =
+    // "hunter2"`, `passphrase: sunshine`), in every spelling
+    // (`pass_phrase`, `passPhrase`, `key_passphrase`).
+    val squashed = lower.replace("_", "").replace("-", "")
     return "password" in lower || "passwd" in lower ||
+        "passphrase" in squashed ||
         lower == "pwd" || lower == "pass" ||
         lower.endsWith("_pwd") || lower.endsWith("-pwd") ||
         lower.endsWith("_pass") || lower.endsWith("-pass") ||
@@ -1618,6 +1724,7 @@ private val FENCE_MARKER: Regex = Regex(
  * fence header either.
  */
 fun fenceUntrusted(label: String, text: String, maxChars: Int = 20_000): String {
+    val cap = maxChars.coerceAtLeast(0)
     // The label carries model/server-supplied paths: redact token
     // shapes in it too, not just brackets/newlines (pass-4 H3).
     val safeLabel = redactSecrets(label)
@@ -1630,8 +1737,8 @@ fun fenceUntrusted(label: String, text: String, maxChars: Int = 20_000): String 
     // because the truncated shape no longer matches. A bounded
     // look-ahead window keeps this cheap on huge inputs; any
     // token-shaped tail still straddling after that is dropped.
-    val window = if (text.length > maxChars) {
-        text.take(maxChars + FENCE_LOOKAHEAD_CHARS)
+    val window = if (text.length > cap) {
+        text.take(cap + FENCE_LOOKAHEAD_CHARS)
     } else {
         text
     }
@@ -1639,10 +1746,10 @@ fun fenceUntrusted(label: String, text: String, maxChars: Int = 20_000): String 
         match.value.replace("[", "[ ")
     }
     val redacted = redactSecrets(neutralised)
-    val capped = if (text.length > maxChars) {
-        val head = redacted.take(maxChars)
+    val capped = if (text.length > cap) {
+        val head = redacted.take(cap)
             .replace(Regex("""[A-Za-z0-9_~+/=-]{12,}$"""), "[truncated]")
-        head + "\n[truncated: ${text.length - maxChars} more chars]"
+        head + "\n[truncated: ${text.length - cap} more chars]"
     } else {
         redacted
     }
@@ -1664,7 +1771,7 @@ fun oneLineGitHubText(text: String, maxChars: Int = 200): String {
     val neutralised = FENCE_MARKER.replace(oneLine) { match ->
         match.value.replace("[", "[ ")
     }
-    return redactSecrets(neutralised).take(maxChars)
+    return redactSecrets(neutralised).take(maxChars.coerceAtLeast(0))
 }
 
 /**

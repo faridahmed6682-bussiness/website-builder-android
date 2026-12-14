@@ -1,7 +1,6 @@
 package com.farid.websitebuilder.connectors
 
 import android.app.Activity
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.graphics.Typeface
@@ -90,6 +89,14 @@ sealed interface WhatsAppPairingState {
 internal fun normalizeWhatsAppPhone(raw: String?): String? {
     val trimmed = raw.orEmpty().trim()
     if (trimmed.any { it !in '0'..'9' && it !in "+ -()." }) return null
+    // A '+' is only the international prefix: "880+123…" or "++880…"
+    // is a typo, not a number — silently extracting its digits
+    // would pair/message a different number than the user typed.
+    if (trimmed.count { it == '+' } > 1 ||
+        ('+' in trimmed && !trimmed.startsWith("+"))
+    ) {
+        return null
+    }
     var digits = trimmed.filter { it in '0'..'9' }
     if (digits.startsWith("00")) digits = digits.removePrefix("00")
     if (digits.startsWith("0")) return null
@@ -98,7 +105,13 @@ internal fun normalizeWhatsAppPhone(raw: String?): String? {
 }
 
 private fun cleanServerText(raw: String?, maxLen: Int): String? =
-    raw?.filter { it >= ' ' && it != '\u007F' }
+    raw?.filter {
+        it >= ' ' && it != '\u007F' &&
+            // Bidi overrides/isolates + BOM in a server-supplied
+            // code/label/error can visually reorder the dialog text.
+            it !in '\u202A'..'\u202E' && it !in '\u2066'..'\u2069' &&
+            it != '\u200E' && it != '\u200F' && it != '\uFEFF'
+    }
         ?.replace(Regex("\\s+"), " ")
         ?.trim()
         ?.take(maxLen)
@@ -146,7 +159,10 @@ internal fun parseWhatsAppPairingResponse(
     val qr = str("qr", "qrCode", "qr_code")
     val label = cleanServerText(
         str("phone", "accountLabel", "account", "jid"), 64,
-    )?.substringBefore('@')
+    )?.substringBefore('@')?.trim()
+        // The status line renders "+<label>"; a server label that
+        // already carries the '+' must not render as "++880…".
+        ?.let { if (it.startsWith("+") && it.drop(1).all { c -> c.isDigit() }) it.drop(1) else it }
     return when (state) {
         "connected", "open", "ready", "linked" ->
             WhatsAppPairingState.Connected(label)
@@ -198,8 +214,21 @@ class WhatsAppPairingStore(context: Context) {
     private val prefs = context.applicationContext
         .getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
 
-    fun load(): WhatsAppPairingState =
-        when (prefs.getString(KEY_STATE, null)) {
+    private fun currentUid(): String? = runCatching {
+        FirebaseAuth.getInstance().currentUser?.uid
+    }.getOrNull()?.takeIf { it.isNotBlank() }
+
+    fun load(): WhatsAppPairingState {
+        // The pairing belongs to the account that confirmed it:
+        // after a sign-out / account switch the previous account's
+        // "Connected (+phone)" must not show for the new account
+        // (same quarantine rule as ConnectorStore). The record is
+        // kept, so signing back in restores it; opening the dialog
+        // re-checks the server and re-stamps it either way.
+        if (prefs.getString(KEY_UID, null) != currentUid()) {
+            return WhatsAppPairingState.NotConnected
+        }
+        return when (prefs.getString(KEY_STATE, null)) {
             "connected" -> WhatsAppPairingState.Connected(
                 prefs.getString(KEY_LABEL, null)?.takeIf { it.isNotBlank() },
             )
@@ -208,6 +237,7 @@ class WhatsAppPairingStore(context: Context) {
             )
             else -> WhatsAppPairingState.NotConnected
         }
+    }
 
     fun save(state: WhatsAppPairingState) {
         val editor = prefs.edit()
@@ -225,6 +255,8 @@ class WhatsAppPairingStore(context: Context) {
             is WhatsAppPairingState.AwaitingCode,
             is WhatsAppPairingState.Failed -> return
         }
+        val uid = currentUid()
+        if (uid == null) editor.remove(KEY_UID) else editor.putString(KEY_UID, uid)
         editor.putLong(KEY_CHECKED_AT, System.currentTimeMillis()).apply()
     }
 
@@ -233,6 +265,7 @@ class WhatsAppPairingStore(context: Context) {
         const val KEY_STATE = "state"
         const val KEY_LABEL = "label"
         const val KEY_CHECKED_AT = "checked_at"
+        const val KEY_UID = "uid"
     }
 }
 
@@ -257,12 +290,24 @@ class WhatsAppPairingClient(
     suspend fun status(): WhatsAppPairingState =
         call("GET", "/api/whatsapp/pairing/status", null)
 
-    suspend fun start(phoneDigits: String): WhatsAppPairingState =
-        call(
+    suspend fun start(phoneDigits: String): WhatsAppPairingState {
+        // Direct callers get the same validation as the dialog: an
+        // unnormalised/oversized string must never reach the server
+        // as a "phone".
+        if (phoneDigits.isEmpty() ||
+            normalizeWhatsAppPhone(phoneDigits) != phoneDigits
+        ) {
+            return WhatsAppPairingState.Failed(
+                "Enter your WhatsApp number with country code " +
+                    "(not starting with 01).",
+            )
+        }
+        return call(
             "POST",
             "/api/whatsapp/pairing/start",
             Json.stringify(mapOf("phone" to phoneDigits)),
         )
+    }
 
     suspend fun disconnect(): WhatsAppPairingState =
         call("POST", "/api/whatsapp/pairing/disconnect", "{}")
@@ -305,6 +350,12 @@ class WhatsAppPairingClient(
             WhatsAppPairingState.Failed(
                 "Could not reach the server — check the internet and try again.",
             )
+        } catch (e: Exception) {
+            // A malformed reply/URL must surface as a plain failure,
+            // never crash the dialog's coroutine.
+            WhatsAppPairingState.Failed(
+                "Could not check WhatsApp pairing — please try again.",
+            )
         }
     }
 
@@ -320,7 +371,9 @@ private fun waDp(context: Context, value: Int): Int =
 private fun openWhatsAppUrl(context: Context, url: String) {
     try {
         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-    } catch (e: ActivityNotFoundException) {
+    } catch (e: RuntimeException) {
+        // ActivityNotFoundException, plus AndroidRuntimeException
+        // when called from a non-Activity context.
         Toast.makeText(
             context,
             "WhatsApp is not installed on this phone.",
@@ -443,8 +496,11 @@ fun showWhatsAppPairingDialog(
         }
         disconnectButton.visibility = if (connected) View.VISIBLE else View.GONE
         disconnectButton.isEnabled = !busy
-        openButton.isEnabled = !busy
-        sendButton.isEnabled = !busy
+        // Open/send stay enabled while pairing polls: entering the
+        // code requires opening WhatsApp, which is exactly when
+        // busy=true for up to three minutes.
+        openButton.isEnabled = true
+        sendButton.isEnabled = true
     }
 
     fun applyState(next: WhatsAppPairingState) {
@@ -471,8 +527,17 @@ fun showWhatsAppPairingDialog(
                         applyState(next)
                         return@launch
                     }
-                    // Still pairing / transient failure: keep waiting,
-                    // keep the code on screen.
+                    is WhatsAppPairingState.AwaitingCode -> {
+                        // Server rotated the code: show the fresh
+                        // one, not the stale first code.
+                        if (next.code != null &&
+                            next != state
+                        ) {
+                            applyState(next)
+                        }
+                    }
+                    // Transient failure: keep waiting, keep the
+                    // code on screen.
                     else -> Unit
                 }
             }
@@ -534,19 +599,34 @@ fun showWhatsAppPairingDialog(
             val next = client.disconnect()
             if (!dialog.isShowing) return@launch
             busy = false
-            // Only a server-confirmed disconnect clears the record;
-            // a failure keeps showing Connected, honestly.
-            applyState(
-                if (next is WhatsAppPairingState.Failed ||
-                    next is WhatsAppPairingState.ServerUnavailable
-                ) {
-                    state
-                } else {
-                    WhatsAppPairingState.NotConnected
-                },
-            )
-            if (next is WhatsAppPairingState.Failed) {
-                Toast.makeText(context, next.message, Toast.LENGTH_LONG).show()
+            // Only a server-confirmed NotConnected clears the
+            // record. A disconnect reply that still says Connected
+            // (or AwaitingCode) means the session is still live —
+            // clearing it locally would lie about the pairing.
+            when (next) {
+                WhatsAppPairingState.NotConnected ->
+                    applyState(WhatsAppPairingState.NotConnected)
+                is WhatsAppPairingState.Connected,
+                is WhatsAppPairingState.AwaitingCode -> {
+                    applyState(next)
+                    Toast.makeText(
+                        context,
+                        "WhatsApp is still connected on the server — " +
+                            "disconnect did not finish.",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    if (next is WhatsAppPairingState.AwaitingCode) {
+                        busy = true
+                        render()
+                        pollUntilConnected(dialog)
+                    }
+                }
+                is WhatsAppPairingState.Failed -> {
+                    applyState(state)
+                    Toast.makeText(context, next.message, Toast.LENGTH_LONG).show()
+                }
+                is WhatsAppPairingState.ServerUnavailable ->
+                    applyState(state)
             }
         }
     }
@@ -573,7 +653,8 @@ fun showWhatsAppPairingDialog(
     }
 
     render()
-    if ((context as? Activity)?.isFinishing == true) return
+    val activity = context as? Activity
+    if (activity?.isFinishing == true || activity?.isDestroyed == true) return
     dialog.show()
 
     // Fresh server truth on open (also wakes the Render instance).
@@ -583,15 +664,26 @@ fun showWhatsAppPairingDialog(
     scope.launch {
         val next = client.status()
         if (!dialog.isShowing) return@launch
-        busy = false
         // A transient failure must not erase a confirmed connection
         // from the screen; everything else replaces it.
         if (next is WhatsAppPairingState.Failed &&
             state is WhatsAppPairingState.Connected
         ) {
+            busy = false
             render()
         } else {
             applyState(next)
+            if (next is WhatsAppPairingState.AwaitingCode) {
+                // Pairing was already in progress (started in an
+                // earlier dialog): keep polling or the code screen
+                // would never advance to Connected.
+                busy = true
+                render()
+                pollUntilConnected(dialog)
+            } else {
+                busy = false
+                render()
+            }
         }
     }
 }

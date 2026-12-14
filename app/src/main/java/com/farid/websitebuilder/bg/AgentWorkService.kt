@@ -30,9 +30,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -241,8 +244,12 @@ object AgentCheckpoint {
         return DismissResult(
             checkpointCleared, queuedRemoved, cutoff,
             dismissedChatIds, remainingChatIds,
-            sendId = checkpoint?.takeIf { it.jobId == jobId }?.sendId
-                ?: queuedEntry?.job?.sendId,
+            // Only a CLEARED entry's send id: a newer checkpoint
+            // for the same job (not cleared, P3-BG-10 guard) must
+            // not hand its send id to the receiver, which would
+            // clear that newer send's pending turn.
+            sendId = checkpoint?.takeIf { checkpointCleared }?.sendId
+                ?: queuedEntry?.takeIf { queuedRemoved }?.job?.sendId,
         )
     }
 
@@ -305,12 +312,21 @@ object AgentCheckpoint {
     @Synchronized
     fun load(context: Context): Checkpoint? {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val jobId = prefs.getString("jobId", null) ?: return null
+        val jobId = prefs.getString("jobId", null)
+            ?.takeIf { it.isNotBlank() } ?: return null
         val checkpoint = Checkpoint(
             jobId = jobId,
-            chatId = prefs.getString("chatId", null),
-            label = prefs.getString("label", "Working…") ?: "Working…",
-            state = prefs.getString("state", STATE_INTERRUPTED) ?: STATE_INTERRUPTED,
+            chatId = prefs.getString("chatId", null)
+                ?.takeIf { it.isNotBlank() },
+            label = prefs.getString("label", "Working…")
+                ?.takeIf { it.isNotBlank() } ?: "Working…",
+            // An unknown/corrupt state is an interrupted job, not
+            // a fourth state every reader must guess at.
+            state = prefs.getString("state", STATE_INTERRUPTED)
+                ?.takeIf {
+                    it == STATE_RUNNING || it == STATE_NEEDS_INPUT ||
+                        it == STATE_INTERRUPTED || it == STATE_QUEUED
+                } ?: STATE_INTERRUPTED,
             updatedAtMs = prefs.getLong("updatedAtMs", 0L),
             sendId = prefs.getString("sendId", null)?.takeIf { it.isNotBlank() }
         )
@@ -335,7 +351,13 @@ object AgentCheckpoint {
         return checkpoint
     }
 
-    /** Clears only the single checkpoint slot, never the persisted queue. */
+    /**
+     * Clears only the single checkpoint slot, never the persisted
+     * queue. Synchronized like every other writer here: an
+     * unsynchronised clear could commit AFTER a concurrent save
+     * and delete the checkpoint that save just wrote.
+     */
+    @Synchronized
     fun clear(context: Context) {
         // P3-BG-11: commit() so a kill right after a Done / dismiss /
         // user-stop cannot resurrect the cleared checkpoint as a
@@ -345,6 +367,21 @@ object AgentCheckpoint {
                 .removeCheckpoint(),
             "clear checkpoint"
         )
+    }
+
+    /**
+     * Clear the slot only if it still holds [jobId], atomically
+     * under this object's monitor. A load-check-then-[clear]
+     * sequence raced a concurrent save/promote/dismiss: the slot
+     * could be handed to a newer job between the check and the
+     * clear, and the unconditional clear then deleted that newer
+     * job's checkpoint. Returns whether the slot was cleared.
+     */
+    @Synchronized
+    fun clearIfJob(context: Context, jobId: String): Boolean {
+        if (load(context)?.jobId != jobId) return false
+        clear(context)
+        return true
     }
 
     /** P4-BG-06: checkpoint slot + persisted queue in ONE commit. */
@@ -436,6 +473,13 @@ object AgentCheckpoint {
      * P4-BG-06: dismiss path — clear the checkpoint slot and/or one
      * queued entry in ONE commit instead of clear() + removeQueued()
      * stacking two fsyncs in the broadcast receiver.
+     *
+     * When [removeJobId] is given, the slot is cleared only if it
+     * still holds that job, checked here under the monitor:
+     * callers used to load-check the slot jobId themselves and pass
+     * the verdict in as [clearCheckpoint], and a save/promote
+     * landing between that check and this clear handed the slot to
+     * a newer job whose checkpoint the clear then deleted.
      */
     @Synchronized
     fun clearCheckpointAndQueued(
@@ -445,7 +489,11 @@ object AgentCheckpoint {
     ) {
         if (!clearCheckpoint && removeJobId == null) return
         val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-        if (clearCheckpoint) editor.removeCheckpoint()
+        if (clearCheckpoint &&
+            (removeJobId == null || load(context)?.jobId == removeJobId)
+        ) {
+            editor.removeCheckpoint()
+        }
         if (removeJobId != null) {
             val remaining = loadQueue(context).filter { it.job.jobId != removeJobId }
             editor.putString(KEY_QUEUE, queueJson(remaining))
@@ -459,6 +507,7 @@ object AgentCheckpoint {
      * entry that never held the slot. The resume handler must fall
      * back to this instead of treating queued prompts as dead taps.
      */
+    @Synchronized
     fun findResumable(context: Context, jobId: String): Checkpoint? {
         load(context)?.takeIf { it.jobId == jobId }?.let { return it }
         return loadQueue(context).firstOrNull { it.job.jobId == jobId }?.let {
@@ -549,7 +598,12 @@ object AgentCheckpoint {
                         }
                     ),
                     state = obj.optString("state", STATE_QUEUED)
-                        .takeIf { it.isNotBlank() } ?: STATE_QUEUED,
+                        .takeIf {
+                            it == STATE_QUEUED ||
+                                it == STATE_NEEDS_INPUT ||
+                                it == STATE_INTERRUPTED ||
+                                it == STATE_RUNNING
+                        } ?: STATE_INTERRUPTED,
                     updatedAtMs = updatedAtMs
                 )
             )
@@ -630,8 +684,23 @@ object PendingTurnStore {
 
     private fun submitTracked(task: () -> Unit): Future<*>? =
         synchronized(submitLock) {
-            runCatching { saveExecutor.submit(task) }.getOrNull()
-                .also { pendingSave = it }
+            val submitted = runCatching { saveExecutor.submit(task) }
+                .getOrNull()
+            if (submitted != null) {
+                pendingSave = submitted
+                submitted
+            } else {
+                // Executor refused (shutdown / thread creation
+                // failure): run inline instead of silently dropping
+                // the save/clear — the async callers have no
+                // fallback of their own, so a dropped clear left a
+                // dismissed/stopped turn armed for resume. Ordering
+                // is preserved: submitLock is held, so no later
+                // submit can overtake this task.
+                runCatching { task() }
+                CompletableFuture.completedFuture(Unit)
+                    .also { pendingSave = it }
+            }
         }
 
     data class StoredTurn(
@@ -739,16 +808,34 @@ object PendingTurnStore {
         }
     }
 
+    /**
+     * Await [future] bounded. True when the task is finished —
+     * including finished exceptionally: a failed save/clear is
+     * done, and keeping it tracked made every later [load] re-await
+     * the same corpse instead of reading the store. Only a genuine
+     * timeout keeps it tracked (P5-BG-10), so the next load awaits
+     * the same write instead of reading past it.
+     */
+    private fun awaitBounded(future: Future<*>): Boolean =
+        try {
+            future.get(5, TimeUnit.SECONDS)
+            true
+        } catch (_: TimeoutException) {
+            false
+        } catch (_: ExecutionException) {
+            true
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+
     /** Await [future]; keep it tracked on timeout (P5-BG-10). */
     private fun awaitFuture(future: Future<*>) {
-        val done = runCatching { future.get(5, TimeUnit.SECONDS) }.isSuccess
-        if (done) {
+        if (awaitBounded(future)) {
             synchronized(submitLock) {
                 if (pendingSave === future) pendingSave = null
             }
         }
-        // Timeout: pendingSave still references it, so the next load
-        // awaits the same write instead of reading past it.
     }
 
     private fun awaitPendingSave() {
@@ -758,12 +845,9 @@ object PendingTurnStore {
         // (single-thread executor = awaiting it covers the earlier).
         while (true) {
             val future = synchronized(submitLock) { pendingSave } ?: return
-            val done = runCatching {
-                future.get(5, TimeUnit.SECONDS)
-            }.isSuccess
             // P5-BG-10: a timed-out future stays tracked; dropping it
             // let later loads read before a still-queued save landed.
-            if (!done) return
+            if (!awaitBounded(future)) return
             synchronized(submitLock) {
                 if (pendingSave === future) {
                     pendingSave = null
@@ -990,6 +1074,28 @@ object PendingTurnStore {
                     map.remove(JOB_KEY_PREFIX + jobId)
                     changed = true
                 }
+                if (!sendId.isNullOrBlank()) {
+                    // Send-bound clear with no jobId (or a jobId
+                    // whose entry is already gone): the per-job
+                    // entry carrying this send must go too — it
+                    // used to survive and arm a later resume with
+                    // a dismissed/rejected send's text.
+                    val keys = mutableListOf<String>()
+                    val iterator = map.keys()
+                    while (iterator.hasNext()) keys.add(iterator.next())
+                    for (key in keys) {
+                        if (!key.startsWith(JOB_KEY_PREFIX)) continue
+                        val entry = map.optJSONObject(key) ?: continue
+                        if (entry.optString("send_id") != sendId) continue
+                        if (!sessionId.isNullOrBlank() &&
+                            entry.optString("session_id") != sessionId
+                        ) {
+                            continue
+                        }
+                        map.remove(key)
+                        changed = true
+                    }
+                }
                 if (!sessionId.isNullOrBlank() && !sendId.isNullOrBlank()) {
                     val legacy = map.optJSONObject(sessionId)
                     if (legacy?.optString("send_id") == sendId) {
@@ -1181,8 +1287,12 @@ object BuildProgressClassifier {
      */
     fun isStreamEndFailure(message: String): Boolean {
         val lower = message.lowercase()
+        // "eof" as a word only: as a substring it also matches
+        // "thereof" / "whereof" in ordinary model/tool errors,
+        // which then resumed as stream-EOF instead of surfacing.
+        if (Regex("\\beof\\b").containsMatchIn(lower)) return true
         return listOf(
-            "eof", "stream ended", "stream closed", "end of stream",
+            "stream ended", "stream closed", "end of stream",
             "unexpected end", "connection closed", "connection reset",
             "broken pipe", "socket closed", "stream interrupted",
             "incomplete stream", "incomplete response",
@@ -1422,8 +1532,19 @@ class AgentWorkService : Service() {
         var changed = false
         for (entry in AgentCheckpoint.loadQueue(this)) {
             if (!known.add(entry.job.jobId)) continue
-            if (entry.state == AgentCheckpoint.STATE_QUEUED) {
+            if (entry.state == AgentCheckpoint.STATE_QUEUED &&
+                synchronized(pendingJobs) { pendingJobs.size } <
+                MAX_PENDING_JOBS
+            ) {
                 synchronized(pendingJobs) { pendingJobs.addLast(entry) }
+            } else if (entry.state == AgentCheckpoint.STATE_QUEUED) {
+                // Persisted queue past the pending cap (older build
+                // / corrupt prefs): excess jobs defer with a resume
+                // prompt instead of rehydrating an unbounded
+                // pending queue the caps exist to prevent.
+                addDeferredCappedLocked(
+                    entry.copy(state = AgentCheckpoint.STATE_INTERRUPTED)
+                )
             } else {
                 addDeferredCappedLocked(entry)
             }
@@ -1432,9 +1553,13 @@ class AgentWorkService : Service() {
         val slot = AgentCheckpoint.load(this)
         if (slot != null && slot.jobId !in known) {
             val displacedState =
-                if (slot.state == AgentCheckpoint.STATE_RUNNING) {
-                    // Owner process is gone (fresh instance): the slot
-                    // job was interrupted, not still running.
+                if (slot.state == AgentCheckpoint.STATE_RUNNING ||
+                    slot.state == AgentCheckpoint.STATE_QUEUED
+                ) {
+                    // Owner process is gone (fresh instance): the
+                    // slot job was interrupted, not still running.
+                    // A queued slot is likewise meaningless — the
+                    // slot holds finished/running outcomes only.
                     AgentCheckpoint.STATE_INTERRUPTED
                 } else {
                     slot.state
@@ -1478,9 +1603,32 @@ class AgentWorkService : Service() {
             deferredJobs.removeAll {
                 it.job.jobId == jobId && it.updatedAtMs <= cutoffMs
             }
-            cancelPrompt(jobId)
+            // P3-BG-10 guard, in-memory side: an entry re-queued
+            // AFTER the dismissed prompt (newer updatedAtMs) is a
+            // new decision and survives — including its prompt and,
+            // if it already started, its turn. The old code
+            // cancelled the prompt (same notification id) and the
+            // running turn unconditionally, so dismissing a stale
+            // prompt killed the newer send it was guarding.
+            val hasNewerEntry =
+                synchronized(pendingJobs) {
+                    pendingJobs.any {
+                        it.job.jobId == jobId && it.updatedAtMs > cutoffMs
+                    }
+                } || deferredJobs.any {
+                    it.job.jobId == jobId && it.updatedAtMs > cutoffMs
+                }
             val running = currentJob
-            if (running?.jobId == jobId && turnJob?.isActive == true) {
+            val runningIsNewer = running?.jobId == jobId &&
+                AgentCheckpoint.load(this)?.let { slot ->
+                    slot.jobId == jobId && slot.updatedAtMs > cutoffMs
+                } == true
+            if (!hasNewerEntry && !runningIsNewer) {
+                cancelPrompt(jobId)
+            }
+            if (running?.jobId == jobId && turnJob?.isActive == true &&
+                !runningIsNewer
+            ) {
                 generation++
                 turnJob?.cancel()
                 turnJob = null
@@ -1501,17 +1649,21 @@ class AgentWorkService : Service() {
             }
             if (removed.isNotEmpty()) {
                 persistQueueLocked()
-                if (turnJob?.isActive == true) {
-                    refreshQueueStateLocked()
-                } else {
-                    // P5-BG-04: idle service runs nothing
-                    // automatically; queued chats are deferred.
-                    resetStateIfCurrent(
-                        emptyList(),
-                        (queuedChatIdsLocked() + deferredChatIdsLocked())
-                            .distinct(),
-                    )
-                }
+            }
+            // Refresh even when nothing was removed from the
+            // in-memory queues: the dismiss may have cleared only
+            // the checkpoint slot, and the published queued/
+            // deferred ids must not keep naming the dismissed chat.
+            if (turnJob?.isActive == true) {
+                refreshQueueStateLocked()
+            } else {
+                // P5-BG-04: idle service runs nothing
+                // automatically; queued chats are deferred.
+                resetStateIfCurrent(
+                    emptyList(),
+                    (queuedChatIdsLocked() + deferredChatIdsLocked())
+                        .distinct(),
+                )
             }
         }
     }
@@ -1573,13 +1725,24 @@ class AgentWorkService : Service() {
     ) {
         val deferred = deferredJobs.removeFirstOrNull()
         if (deferred != null) {
+            // Persist pending + remaining deferred, not deferred
+            // alone: writing only the deferred list erased any
+            // still-pending jobs from the persisted queue, and a
+            // process death before the next persist lost them.
             AgentCheckpoint.saveWithQueue(
                 this, deferred.job, deferred.state,
-                deferredJobs.toList(), deferred.updatedAtMs
+                queueEntriesLocked(), deferred.updatedAtMs
             )
             if (refillPrompts) refillDeferredPromptsLocked()
         } else if (clearSlotIfEmpty) {
-            AgentCheckpoint.clearAll(this)
+            if (synchronized(pendingJobs) { pendingJobs.isEmpty() }) {
+                AgentCheckpoint.clearAll(this)
+            } else {
+                // Pending jobs remain: clear only the slot and
+                // re-persist the queue (clearAll would erase them).
+                AgentCheckpoint.clear(this)
+                persistQueueLocked()
+            }
         }
     }
 
@@ -1983,25 +2146,34 @@ class AgentWorkService : Service() {
                 )
             }
         }
-        // Build-checkpoint progress (outside stateLock: file IO).
-        // Skill load / omo / preview / file-written notes persist
-        // mid-turn, so an app kill from here resumes with the
-        // phase, files and skills known so far. Started+finished
-        // repeats of one summary record once.
-        if (gen != generation) return
+        // Build-checkpoint progress. Skill load / omo / preview /
+        // file-written notes persist mid-turn, so an app kill from
+        // here resumes with the phase, files and skills known so
+        // far. Started+finished repeats of one summary record once.
+        // Under stateLock with the generation re-checked inside:
+        // outside it, a stop landing between the check and the
+        // note cleared the build checkpoint and the late note then
+        // recreated it for a turn the user had stopped on purpose.
         val chatId = job.chatId?.takeIf { it.isNotBlank() } ?: return
         val notes = BuildProgressClassifier.classify(status)
         if (notes.isEmpty()) return
         val key = job.jobId + "|" + status.trim()
-        if (key == lastBuildNoteKey) return
-        lastBuildNoteKey = key
-        for (note in notes) {
-            runCatching {
-                buildStore.noteBuildProgress(
-                    chatId, job.jobId, note.type, note.detail,
-                )
+        synchronized(stateLock) {
+            if (gen != generation || turnJob?.isActive != true ||
+                currentJob?.jobId != job.jobId
+            ) {
+                return
             }
-            logBuildEvent(chatId, job.jobId, note.type, note.detail)
+            if (key == lastBuildNoteKey) return
+            lastBuildNoteKey = key
+            for (note in notes) {
+                runCatching {
+                    buildStore.noteBuildProgress(
+                        chatId, job.jobId, note.type, note.detail,
+                    )
+                }
+                logBuildEvent(chatId, job.jobId, note.type, note.detail)
+            }
         }
     }
 
@@ -2117,7 +2289,11 @@ class AgentWorkService : Service() {
                 // deferred outcomes waiting, the tail drain hands the
                 // slot to the oldest deferred instead.
                 if (!hasQueued && deferredJobs.isEmpty()) {
-                    AgentCheckpoint.clear(this)
+                    // Only this job's slot: an external writer
+                    // (promote/dismiss) may have handed the slot to
+                    // another job while this turn ran, and an
+                    // unconditional clear would delete its checkpoint.
+                    AgentCheckpoint.clearIfJob(this, job.jobId)
                 }
                 Notifications.agentDoneNotification(
                     this, job.jobId, job.chatId,
@@ -2519,23 +2695,25 @@ class AgentWorkService : Service() {
         }
         val timeoutDeferredIds = deferredChatIdsLocked()
         deferredJobs.clear()
-        if (job != null || queuedJobs.isNotEmpty()) {
-            // The turn is cancelled: its owner is dead, so queued
-            // jobs get resume prompts too (P4-BG-01 live variant
-            // would skip them while a turn runs).
-            runCatching {
-                ResumeCheckWorker.postResumePrompts(this, ownerDead = true)
-            }
-        }
         currentJob = null
         // P5-BG-04: timed-out queued jobs await a resume tap; they
         // are deferred, not queued — publishing them as queued made
         // the UI watchdog wait forever ("সারিতে আছে" indefinitely).
+        // Publish idle BEFORE the resume prompts below:
+        // postResumePrompts never prompts for a job the published
+        // state still calls running, and this job just died.
         resetStateIfCurrent(
             emptyList(),
             (queuedJobs.mapNotNull { it.job.chatId } + timeoutDeferredIds)
                 .distinct(),
         )
+        if (job != null || queuedJobs.isNotEmpty()) {
+            // The turn is cancelled: its owner is dead, so queued
+            // jobs get resume prompts too.
+            runCatching {
+                ResumeCheckWorker.postResumePrompts(this, ownerDead = true)
+            }
+        }
         stopForegroundCompat()
         // BG-03: see stopTurnLocked.
         stopSelf(latestStartId)
@@ -2729,23 +2907,34 @@ class AgentWorkService : Service() {
      */
     private fun preserveSendId(job: AgentJob): AgentJob {
         if (!job.sendId.isNullOrBlank()) return job
-        val slot = AgentCheckpoint.load(this)
-        return if (slot?.jobId == job.jobId && !slot.sendId.isNullOrBlank()) {
-            job.copy(sendId = slot.sendId)
+        // Slot OR persisted queue: a resumed queued/deferred job
+        // that never held the slot lost its send binding here, and
+        // the next checkpoint save overwrote it with null.
+        val resumable = AgentCheckpoint.findResumable(this, job.jobId)
+        return if (!resumable?.sendId.isNullOrBlank()) {
+            job.copy(sendId = resumable.sendId)
         } else {
             job
         }
     }
 
     private fun jobFromIntent(intent: Intent): AgentJob? {
-        val jobId = intent.getStringExtra(EXTRA_JOB_ID) ?: return null
+        // A blank jobId would checkpoint/queue/dedupe under "" —
+        // every later blank job then collides with it and its
+        // prompt can never be dismissed (the dismiss receiver
+        // rejects blank ids).
+        val jobId = intent.getStringExtra(EXTRA_JOB_ID)
+            ?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         return AgentJob(
             jobId = jobId,
-            chatId = intent.getStringExtra(EXTRA_CHAT_ID),
-            label = intent.getStringExtra(EXTRA_LABEL) ?: "Working…",
+            chatId = intent.getStringExtra(EXTRA_CHAT_ID)
+                ?.trim()?.takeIf { it.isNotEmpty() },
+            label = intent.getStringExtra(EXTRA_LABEL)
+                ?.trim()?.takeIf { it.isNotEmpty() }?.take(200)
+                ?: "Working…",
             // P5-BG-03: bind the job to its pending-turn send.
             sendId = intent.getStringExtra(EXTRA_SEND_ID)
-                ?.takeIf { it.isNotBlank() }
+                ?.trim()?.takeIf { it.isNotEmpty() }
         )
     }
 
@@ -2833,31 +3022,80 @@ class AgentWorkService : Service() {
                         }
                 )
             } catch (_: IllegalStateException) {
-                // Background start refused. Never stopService(): that
-                // bypassed checkpoint/queue handling entirely. Stop
-                // the live instance directly, or clear the persisted
-                // record for the chat when no instance is running.
-                val instance = activeInstance
-                if (instance != null) {
-                    instance.stopTurn(userStopped = true, chatId = chatId)
-                } else if (!chatId.isNullOrBlank()) {
-                    val slot = AgentCheckpoint.load(context)
-                    val queued = AgentCheckpoint.loadQueue(context)
+                stopWithoutService(context, chatId)
+            } catch (_: SecurityException) {
+                stopWithoutService(context, chatId)
+            }
+        }
+
+        /**
+         * Background start refused. Never stopService(): that
+         * bypassed checkpoint/queue handling entirely. Stop the
+         * live instance directly, or — with no instance running —
+         * clear the persisted record the same way the service
+         * would: prompts cancelled, pending turns and build
+         * checkpoints dropped, not just the checkpoint slot. The
+         * old global fallback only clearAll()ed, leaving every
+         * resume prompt as a dead tap and every turn text armed.
+         */
+        private fun stopWithoutService(context: Context, chatId: String?) {
+            val instance = activeInstance
+            if (instance != null) {
+                instance.stopTurn(userStopped = true, chatId = chatId)
+                return
+            }
+            val appContext = context.applicationContext
+            // Load + clear as ONE synchronized sequence on the
+            // checkpoint monitor (every AgentCheckpoint writer takes
+            // it, re-entrantly): each call was individually
+            // synchronized, but a job saved/promoted between the
+            // load and the clear was wiped by a clear aimed at the
+            // older record — clearAll especially. Prompt cancels and
+            // pending-turn clears stay outside the lock below.
+            val stoppedJobs = synchronized(AgentCheckpoint) {
+                val slot = AgentCheckpoint.load(appContext)
+                val queued = AgentCheckpoint.loadQueue(appContext)
+                val stopped = mutableListOf<AgentJob>()
+                if (!chatId.isNullOrBlank()) {
                     queued.filter { it.job.chatId == chatId }.forEach {
-                        Notifications.cancel(
-                            context, Notifications.doneId(it.job.jobId)
-                        )
-                        AgentCheckpoint.removeQueued(context, it.job.jobId)
+                        stopped += it.job
+                        AgentCheckpoint.removeQueued(appContext, it.job.jobId)
                     }
                     if (slot?.chatId == chatId) {
-                        Notifications.cancel(
-                            context, Notifications.doneId(slot.jobId)
+                        stopped += AgentJob(
+                            slot.jobId, slot.chatId, slot.label, slot.sendId,
                         )
-                        AgentCheckpoint.clear(context)
+                        AgentCheckpoint.clearIfJob(appContext, slot.jobId)
                     }
-                    PendingTurnStore.clearAsync(context, chatId)
                 } else {
-                    AgentCheckpoint.clearAll(context)
+                    queued.forEach { stopped += it.job }
+                    slot?.let {
+                        stopped += AgentJob(
+                            it.jobId, it.chatId, it.label, it.sendId,
+                        )
+                    }
+                    AgentCheckpoint.clearAll(appContext)
+                }
+                stopped
+            }
+            stoppedJobs.distinctBy { it.jobId }.forEach { job ->
+                Notifications.cancel(
+                    appContext, Notifications.doneId(job.jobId),
+                )
+                PendingTurnStore.clearForJobAsync(
+                    appContext, job.jobId, job.chatId, job.sendId,
+                )
+            }
+            val chatIds = if (!chatId.isNullOrBlank()) {
+                listOf(chatId)
+            } else {
+                stoppedJobs.mapNotNull { it.chatId }.distinct()
+            }
+            chatIds.forEach { stoppedChatId ->
+                PendingTurnStore.clearAsync(appContext, stoppedChatId)
+                runCatching {
+                    SessionStore(appContext)
+                        .clearBuildCheckpoint(stoppedChatId)
                 }
             }
         }

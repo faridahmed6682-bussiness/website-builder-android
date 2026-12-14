@@ -19,11 +19,9 @@ import com.farid.websitebuilder.net.BrowserIntentKind
  *    list_files/read_file instead of opening the browser.
  * 2. [forcedFirstTool] — the first call is forced, not suggested:
  *    browse_navigate to the named URL, or browse_snapshot for a
- *    bare open/act ask (snapshot is read-only, needs no
- *    confirmation card, and proves the surfaced tab's state).
- *    Navigate keeps its existing confirmation gate — the user
- *    asking to open a site does not waive the signed-in-browser
- *    actuation card.
+ *    bare open/act ask (snapshot is read-only and proves the
+ *    surfaced tab's state). No confirmation card blocks either
+ *    (owner order): navigate/click/type run at once.
  * 3. [directive] — the system-prompt note naming the forced tool,
  *    so the model plans around the restriction instead of
  *    apologising for missing file tools.

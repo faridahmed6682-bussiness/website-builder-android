@@ -504,10 +504,16 @@ class App : Application() {
         // promoted slot is what the retry tap finds.
         runCatching { AgentCheckpoint.promoteQueued(this, jobId) }
         broadcastAgentEvent(chatId, type = "status", text = "Restarting the previous task…")
-        val started = AgentWorkService.start(
-            this,
-            AgentJob(jobId, chatId, checkpoint.label, checkpoint.sendId),
-        )
+        // A throw from start() is a refusal, not a crash of the
+        // lifecycle callback: unguarded it left the job marked
+        // handled for the TTL and the tap flag set, so every retry
+        // was silently ignored.
+        val started = runCatching {
+            AgentWorkService.start(
+                this,
+                AgentJob(jobId, chatId, checkpoint.label, checkpoint.sendId),
+            )
+        }.getOrDefault(false)
         if (started) {
             intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
             resumeAttempts.remove(jobId)
@@ -617,17 +623,37 @@ class App : Application() {
             agentModeOf(pending.mode), pending.text,
         )
         // Keep the live-call mode in step with the typed mode even if
-        // the mode buttons have not written it yet.
-        runCatching { Prefs.get(this).agentMode = mode }
-        progress(job.label)
+        // the mode buttons have not written it yet. Mirror the mode
+        // the user PICKED, not the effective one: a GENERAL build ask
+        // upgraded to CODER for this turn must not permanently
+        // overwrite the user's GENERAL choice (a spoken build ask
+        // upgrades itself the same way in liveReplyRich).
+        runCatching {
+            Prefs.get(this).agentMode = agentModeOf(pending.mode)
+        }
+        runCatching { progress(job.label) }
         // Site build parity: deterministic scaffold + top-3 skill
         // preload + PLAN.md/tasks.md before the loop starts
         // (chat/BuildScaffold.kt). Non-build turns seed nothing.
         val scaffoldSuffix = buildScaffoldSuffix(
             sessionId, mode, pending.text,
         )
-        val engine = newEngine(sessionId, mode, userText = pending.text)
-        registerActiveEngine(sessionId, engine, EngineKind.TYPED)
+        val engine = try {
+            newEngine(sessionId, mode, userText = pending.text).also {
+                registerActiveEngine(sessionId, it, EngineKind.TYPED)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Engine construction (router/key snapshot/wiring) threw
+            // before the turn try below existed: the pending turn is
+            // already consumed, so propagating left the chat with no
+            // error and no done. Surface it like a turn failure.
+            val message = "The task did not succeed — please try again."
+            broadcastAgentEvent(sessionId, type = "error", text = message)
+            broadcastAgentEvent(sessionId, type = "done")
+            return AgentTurnOutcome.Failed(message)
+        }
         val result = try {
             engine.runTurn(
                 TurnRequest(
@@ -701,7 +727,7 @@ class App : Application() {
                     trainsOnPrompts = result.trainsOnPrompts,
                 )
                 broadcastAgentEvent(sessionId, type = "done")
-                AgentTurnOutcome.Failed(message.take(300))
+                AgentTurnOutcome.Failed(capChars(message, 300))
             }
             else -> {
                 // Done: the persisted turn has served its purpose. Failed
@@ -725,7 +751,7 @@ class App : Application() {
                 broadcastAgentEvent(sessionId, type = "done")
                 if (result.toolCalls.isNotEmpty()) broadcastPreviewRefresh()
                 AgentTurnOutcome.Done(
-                    result.text.trim().take(200)
+                    capChars(result.text.trim(), 200)
                         .ifBlank { getString(R.string.agent_done) },
                 )
             }
@@ -745,22 +771,21 @@ class App : Application() {
                 )
             AgentEvent.Type.STATUS -> {
                 if (event.text.isNotBlank()) {
-                    progress(event.text)
+                    runCatching { progress(event.text) }
                     broadcastAgentEvent(sessionId, type = "status", text = event.text)
                 }
             }
             AgentEvent.Type.TOOL_STARTED, AgentEvent.Type.TOOL_FINISHED -> {
                 val call = event.toolCall
                 val title = event.text.ifBlank { call?.name ?: "Working…" }
-                progress(title)
+                runCatching { progress(title) }
                 broadcastAgentEvent(
                     sessionId, type = "tool", text = title, title = title,
                     stepId = call?.id,
-                    status = when {
-                        event.type == AgentEvent.Type.TOOL_STARTED -> "running"
-                        call?.status == ToolCallStatus.FAILED -> "failed"
-                        else -> "done"
-                    },
+                    status = toolBroadcastStatus(
+                        event.type == AgentEvent.Type.TOOL_STARTED,
+                        call?.status,
+                    ),
                 )
             }
             AgentEvent.Type.PREVIEW_READY -> broadcastPreviewRefresh()
@@ -798,12 +823,17 @@ class App : Application() {
         val scaffoldSuffix = buildScaffoldSuffix(
             sessionId, mode, spoken,
         )
-        val engine = newEngine(
-            sessionId, mode, spoken = true, userText = spoken,
-        )
-        registerActiveEngine(sessionId, engine, EngineKind.LIVE)
+        // Engine construction inside the try: a wiring/router throw
+        // here used to escape to the bridge with no spoken error and
+        // no chat bubble, unlike every other live-turn failure.
+        var engine: AgentEngine? = null
         try {
-            val result = engine.runTurn(
+            val liveEngine = newEngine(
+                sessionId, mode, spoken = true, userText = spoken,
+            )
+            engine = liveEngine
+            registerActiveEngine(sessionId, liveEngine, EngineKind.LIVE)
+            val result = liveEngine.runTurn(
                 TurnRequest(
                     sessionId = sessionId,
                     userText = spoken,
@@ -829,7 +859,7 @@ class App : Application() {
                     (event.type == AgentEvent.Type.STATUS ||
                         event.type == AgentEvent.Type.TOOL_STARTED)
                 ) {
-                    progress(event.text)
+                    runCatching { progress(event.text) }
                 }
                 if (event.type == AgentEvent.Type.TOOL_STARTED ||
                     event.type == AgentEvent.Type.TOOL_FINISHED
@@ -840,13 +870,11 @@ class App : Application() {
                         broadcastAgentEvent(
                             sessionId, type = "tool", text = title,
                             title = title, stepId = call?.id,
-                            status = when {
+                            status = toolBroadcastStatus(
                                 event.type ==
-                                    AgentEvent.Type.TOOL_STARTED -> "running"
-                                call?.status == ToolCallStatus.FAILED ->
-                                    "failed"
-                                else -> "done"
-                            },
+                                    AgentEvent.Type.TOOL_STARTED,
+                                call?.status,
+                            ),
                         )
                     }
                 }
@@ -889,7 +917,7 @@ class App : Application() {
             ))
             return LiveCallReply(text = message)
         } finally {
-            unregisterActiveEngine(sessionId, engine)
+            engine?.let { unregisterActiveEngine(sessionId, it) }
             runCatching { chatSync.markDirty(sessionId) }
             broadcastSessionsChanged()
         }
@@ -1071,7 +1099,7 @@ class App : Application() {
                             putExtra(MainActivity.EXTRA_TEXT, capBroadcastText(it))
                         }
                         title?.let {
-                            putExtra(MainActivity.EXTRA_TITLE, it.take(500))
+                            putExtra(MainActivity.EXTRA_TITLE, capChars(it, 500))
                         }
                         status?.let { putExtra(MainActivity.EXTRA_STATUS, it) }
                         stepId?.let { putExtra(MainActivity.EXTRA_STEP_ID, it) }
@@ -1079,7 +1107,7 @@ class App : Application() {
                             putExtra(
                                 MainActivity.EXTRA_OPTIONS,
                                 options.take(8)
-                                    .map { it.take(500) }
+                                    .map { capChars(it, 500) }
                                     .toTypedArray(),
                             )
                         }
@@ -1119,7 +1147,7 @@ class App : Application() {
             val sessions = chatSync.visibleSessions().take(200).map { session ->
                 mapOf(
                     "id" to session.id,
-                    "title" to session.title.take(200),
+                    "title" to capChars(session.title, 200),
                     "updated_at" to session.updatedAtMs,
                 )
             }
@@ -1181,6 +1209,7 @@ class App : Application() {
         private var livePreAuthExpiresAtMs: Long = 0L
 
         fun armLivePreAuthorizedEdits(sessionId: String) {
+            if (sessionId.isBlank()) return
             synchronized(livePreAuthLock) {
                 livePreAuthSessionId = sessionId
                 livePreAuthExpiresAtMs =
@@ -1444,10 +1473,14 @@ internal class ActiveEngineRegistry<T>(
         val engines = bySession[sessionId] ?: return false
         var cancelled = false
         for ((engine, engineKind) in engines) {
-            if ((kind == null || kind == engineKind) &&
-                isRunning(engine)
+            if (kind != null && kind != engineKind) continue
+            // One engine's isRunning/cancel throwing must not stop
+            // the others being cancelled (Stop has to bite).
+            val running = runCatching { isRunning(engine) }
+                .getOrDefault(false)
+            if (running &&
+                runCatching { cancel(engine) }.isSuccess
             ) {
-                cancel(engine)
                 cancelled = true
             }
         }
@@ -1456,7 +1489,8 @@ internal class ActiveEngineRegistry<T>(
 
     fun isRunning(sessionId: String, kind: EngineKind? = null): Boolean =
         bySession[sessionId]?.any { (engine, engineKind) ->
-            (kind == null || kind == engineKind) && isRunning(engine)
+            (kind == null || kind == engineKind) &&
+                runCatching { isRunning(engine) }.getOrDefault(false)
         } == true
 
     internal fun size(sessionId: String): Int =
@@ -1492,7 +1526,9 @@ internal class LiveReplyMetaStash(
 
     private fun pruneLocked() {
         val now = nowMs()
-        queue.removeAll { now - it.atMs !in 0..FRESH_MS }
+        // Future atMs (clock moved backwards) is fresh, not stale:
+        // pruning it dropped the label of a reply still in flight.
+        queue.removeAll { now - it.atMs > FRESH_MS }
     }
 
     companion object {
@@ -1573,7 +1609,14 @@ internal class PendingTurnQueue(
         HashMap<String, Pair<PendingTurn, Long>>()
     private val recentSendIds =
         HashMap<String, ArrayDeque<Pair<String, Long>>>()
-    private val droppedCounts = HashMap<String, Int>()
+    // Cap-drop tombstones in drop order, tagged with the dropped
+    // turn's sendId (null when unbound). Tagging matters: a bound
+    // job polling for a surviving turn must not leave another
+    // job's tombstone to fail the NEXT unbound send, and the
+    // dropped job itself (bound poll, no match) consumes its own
+    // tombstone on its way to the persisted fallback.
+    private val droppedTombstones =
+        HashMap<String, ArrayDeque<String?>>()
 
     /** Expire dedupe records and evict idle sessions (audit L1). */
     private fun pruneLocked(now: Long) {
@@ -1605,6 +1648,8 @@ internal class PendingTurnQueue(
                 if (last != null &&
                     last.first.text == turn.text &&
                     last.first.mode == turn.mode &&
+                    last.first.preAuthorizedProjectEdits ==
+                        turn.preAuthorizedProjectEdits &&
                     now - last.second in 0..TWIN_WINDOW_MS
                 ) {
                     return@synchronized false
@@ -1614,9 +1659,12 @@ internal class PendingTurnQueue(
             val queue = queues.getOrPut(sessionId) { ArrayDeque() }
             queue.addLast(turn)
             while (queue.size > MAX_DEPTH) {
-                queue.removeFirst()
-                droppedCounts[sessionId] =
-                    (droppedCounts[sessionId] ?: 0) + 1
+                val dropped = queue.removeFirst()
+                droppedTombstones
+                    .getOrPut(sessionId) { ArrayDeque() }
+                    .addLast(
+                        dropped.sendId?.takeIf { it.isNotBlank() },
+                    )
             }
             true
         }
@@ -1636,19 +1684,26 @@ internal class PendingTurnQueue(
         // per-job entry instead of running the wrong text.
         if (!expectedSendId.isNullOrBlank()) {
             val queue = queues[sessionId]
-                ?: return@synchronized Poll.Empty
-            val index = queue.indexOfFirst {
+            val index = queue?.indexOfFirst {
                 it.sendId == expectedSendId
+            } ?: -1
+            if (queue == null || index < 0) {
+                // This job's own turn may be the cap-dropped one:
+                // consume ITS tombstone so it cannot fail a later
+                // send, then Empty -> persisted per-job fallback.
+                consumeTombstoneLocked(sessionId, expectedSendId)
+                return@synchronized Poll.Empty
             }
-            if (index < 0) return@synchronized Poll.Empty
             val turn = queue.removeAt(index)
             if (queue.isEmpty()) queues.remove(sessionId)
             return@synchronized Poll.Turn(turn)
         }
-        val dropped = droppedCounts[sessionId] ?: 0
-        if (dropped > 0) {
-            if (dropped == 1) droppedCounts.remove(sessionId)
-            else droppedCounts[sessionId] = dropped - 1
+        val tombstones = droppedTombstones[sessionId]
+        if (!tombstones.isNullOrEmpty()) {
+            tombstones.removeFirst()
+            if (tombstones.isEmpty()) {
+                droppedTombstones.remove(sessionId)
+            }
             return@synchronized Poll.Dropped
         }
         val queue = queues[sessionId] ?: return@synchronized Poll.Empty
@@ -1656,6 +1711,17 @@ internal class PendingTurnQueue(
             ?: return@synchronized Poll.Empty
         if (queue.isEmpty()) queues.remove(sessionId)
         Poll.Turn(turn)
+    }
+
+    /** Drop the tombstone tagged [sendId]; true when one existed. */
+    private fun consumeTombstoneLocked(
+        sessionId: String,
+        sendId: String,
+    ): Boolean {
+        val tombstones = droppedTombstones[sessionId] ?: return false
+        val removed = tombstones.remove(sendId)
+        if (tombstones.isEmpty()) droppedTombstones.remove(sessionId)
+        return removed
     }
 
     fun poll(sessionId: String): PendingTurn? =
@@ -1676,25 +1742,24 @@ internal class PendingTurnQueue(
     fun remove(sessionId: String, text: String, sendId: String?): Boolean =
         synchronized(lock) {
             pruneLocked(nowMs())
-            val queue = queues[sessionId] ?: return@synchronized false
-            val index = if (!sendId.isNullOrBlank()) {
-                queue.indexOfFirst { it.sendId == sendId }
-            } else {
-                queue.indexOfLast { it.text == text }
+            val queue = queues[sessionId]
+            val index = when {
+                queue == null -> -1
+                !sendId.isNullOrBlank() ->
+                    queue.indexOfFirst { it.sendId == sendId }
+                else -> queue.indexOfLast { it.text == text }
             }
-            if (index < 0) return@synchronized false
+            if (queue == null || index < 0) {
+                // Already cap-dropped: clearing its tombstone stops
+                // the failed send failing the next one instead.
+                return@synchronized !sendId.isNullOrBlank() &&
+                    consumeTombstoneLocked(sessionId, sendId)
+            }
             queue.removeAt(index)
             if (queue.isEmpty()) queues.remove(sessionId)
             true
         }
 
-    /**
-     * Drop every queued turn for a session (cancel/delete). Dedupe
-     * records stay, so a late twin cannot resurrect the chat. Drop
-     * tombstones go too (audit M8): the cancel that calls this also
-     * dequeues the jobs that would have consumed them, so a kept
-     * tombstone would fail the user's NEXT send in the chat.
-     */
     /**
      * P5-BG-15: drop the queued turn bound to [sendId] wherever it
      * sits (rejected/dismissed send). Dedupe records stay, so a
@@ -1711,7 +1776,15 @@ internal class PendingTurnQueue(
                 return@synchronized true
             }
         }
-        false
+        // Rejected after a cap-drop: its tombstone goes too, or the
+        // next send in that chat fails as cap-dropped.
+        var removed = false
+        for (sessionId in droppedTombstones.keys.toList()) {
+            if (consumeTombstoneLocked(sessionId, sendId)) {
+                removed = true
+            }
+        }
+        removed
     }
 
     /** Drop the head turn only when it carries no send binding. */
@@ -1728,9 +1801,16 @@ internal class PendingTurnQueue(
             true
         }
 
+    /**
+     * Drop every queued turn for a session (cancel/delete). Dedupe
+     * records stay, so a late twin cannot resurrect the chat. Drop
+     * tombstones go too (audit M8): the cancel that calls this also
+     * dequeues the jobs that would have consumed them, so a kept
+     * tombstone would fail the user's NEXT send in the chat.
+     */
     fun removeAll(sessionId: String): Int = synchronized(lock) {
         pruneLocked(nowMs())
-        droppedCounts.remove(sessionId)
+        droppedTombstones.remove(sessionId)
         queues.remove(sessionId)?.size ?: 0
     }
 
@@ -1776,8 +1856,41 @@ internal fun freeLanePolicy(toggleOn: Boolean, hasUsableOwnKey: Boolean): FreeLa
  * SessionStore; only the nudge is trimmed, with a visible note.
  */
 internal fun capBroadcastText(text: String, maxChars: Int = 100_000): String =
-    if (text.length <= maxChars) {
+    if (text.length <= maxChars.coerceAtLeast(0)) {
         text
     } else {
-        text.take(maxChars) + "\n\n[Full reply saved in chat]"
+        capChars(text, maxChars) + "\n\n[Full reply saved in chat]"
     }
+
+/**
+ * Cap at [maxChars] without splitting a surrogate pair: a plain
+ * take() at an emoji boundary left a lone high surrogate, which
+ * corrupts on parcel/UTF-8 encode. Negative caps read as 0
+ * (take(negative) throws).
+ */
+internal fun capChars(text: String, maxChars: Int): String {
+    val max = maxChars.coerceAtLeast(0)
+    if (text.length <= max) return text
+    val cut = if (max > 0 && text[max - 1].isHighSurrogate()) {
+        max - 1
+    } else {
+        max
+    }
+    return text.substring(0, cut)
+}
+
+/**
+ * Tool-chip status for the AGENT_EVENT broadcast. The UI vocabulary
+ * is running/done/failed (anything else renders as running), so a
+ * CANCELLED tool must map to "failed": it used to fall through to
+ * "done", showing a stopped tool as successfully finished.
+ */
+internal fun toolBroadcastStatus(
+    started: Boolean,
+    status: ToolCallStatus?,
+): String = when {
+    started -> "running"
+    status == ToolCallStatus.FAILED ||
+        status == ToolCallStatus.CANCELLED -> "failed"
+    else -> "done"
+}

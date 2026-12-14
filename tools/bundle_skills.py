@@ -42,7 +42,14 @@ triggers verbatim (cleaned/lowercased for the catalog format).
 Bodies are the original text — for inline skills, the registry
 `instructions` template literal, unescaped exactly as TypeScript
 would evaluate it — with "Nexus" wording replaced by
-"Website Builder". Companion files (references/, scripts/, ...)
+"Website Builder" and website tool names (view_file,
+replace_file_content, run_command, compile_applet, ...) rewritten
+to the Android app's real tool names (read_file, edit_file,
+verify_build, ...; run_command has no equivalent — the app has
+no shell — and becomes an explicit note saying so). SkillStore
+applies the same map at read time for assets bundled before
+this and for the hand-written core skills. Companion files
+(references/, scripts/, ...)
 are NOT bundled: read_skill serves only SKILL.md, so they would be
 dead APK weight.
 
@@ -103,6 +110,60 @@ GENERIC = {
     "writer", "builder", "generator", "patterns", "better",
     "web", "api", "apis", "proactively",
 }
+
+
+# Website tool name -> Android app tool name (ToolDefs /
+# ExtraBuildTools canonical names). The bundled playbooks were
+# written for the website's tool set; serving them verbatim
+# sends the model after tools that do not exist in the app
+# (view_file appears in ~600 bodies). run_command has no
+# equivalent — the app has no shell — so it becomes an explicit
+# statement of that plus the build-check tools, never a bare
+# rename to run_check (which takes no command). Keep in sync
+# with TOOL_PHRASES / TOOL_TOKENS in
+# app/src/main/java/com/farid/websitebuilder/skills/SkillStore.kt,
+# which applies the same map at read time.
+TOOL_PHRASES = [
+    ("Read/Glob/Grep → `view_file`",
+     "Read → `read_file`, Glob → `list_files`, "
+     "Grep → `search_files`"),
+    ("Write/Edit → `replace_file_content`",
+     "Write → `write_file`, Edit → `edit_file`"),
+    ("Bash → `run_command`",
+     "Bash → no shell tool in this app (build checks: "
+     "`verify_build` / `run_check`)"),
+]
+TOOL_NAME_REWRITES = [
+    (re.compile(r"\b" + re.escape(name) + r"\b"), replacement)
+    for name, replacement in [
+        ("view_file", "read_file"),
+        ("replace_file_content", "edit_file"),
+        ("multi_replace_file_content", "multi_replace"),
+        ("write_to_file", "write_file"),
+        ("list_dir", "list_files"),
+        ("grep_search", "search_files"),
+        ("compile_applet", "verify_build"),
+        ("lint_applet", "run_check"),
+        ("search_web", "web_search"),
+        ("generate_image_pollinations", "generate_image"),
+        ("run_command",
+         "the on-device build check (verify_build / run_check "
+         "— this app has no shell tool, so shell commands "
+         "cannot be run)"),
+    ]
+]
+
+
+def rewrite_tool_names(text: str) -> str:
+    """Rewrite website tool names to the app's real ones.
+    Word-boundary matches only, so identifiers that merely
+    contain a tool name and already-real names (read_file,
+    read_skill, generate_image) are untouched."""
+    for phrase, replacement in TOOL_PHRASES:
+        text = text.replace(phrase, replacement)
+    for pattern, replacement in TOOL_NAME_REWRITES:
+        text = pattern.sub(replacement, text)
+    return text
 
 
 def clean_text(text: str) -> str:
@@ -434,7 +495,9 @@ def generate(src_root: Path, assets_skills: Path, registry_path=None):
             raise SystemExit(
                 f"duplicate id {skill_id}: {seen[skill_id]} and {source}")
         seen[skill_id] = source
-        body = re.sub(r"\bNexus\b", "Website Builder", body).strip()
+        description = rewrite_tool_names(description)
+        body = rewrite_tool_names(
+            re.sub(r"\bNexus\b", "Website Builder", body)).strip()
         if not body:
             raise SystemExit(f"empty skill body: {source}")
         content = (

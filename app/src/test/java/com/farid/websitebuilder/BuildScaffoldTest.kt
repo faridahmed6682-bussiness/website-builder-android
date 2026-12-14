@@ -579,3 +579,103 @@ class BuildScaffoldAuditB7Test {
         )
     }
 }
+
+/** Website-build fixes: natural asks, blank placeholders, plan tail. */
+class BuildScaffoldBuildFixTest {
+
+    private fun tempProject(): ProjectFiles {
+        val dir = Files.createTempDirectory("wba-scaffold-fix")
+            .toFile()
+        dir.deleteOnExit()
+        return ProjectFiles(dir)
+    }
+
+    @Test
+    fun `natural bengali and want-need asks seed a build`() {
+        for (prompt in listOf(
+            "আমার দোকানের জন্য একটা ওয়েবসাইট বানিয়ে দাও",
+            "একটা পোর্টফোলিও ওয়েবসাইট বানাতে চাই",
+            "ওয়েবসাইট ডিজাইন করো",
+            "I want a shop website",
+            "I need an e-commerce website",
+            "give me a landing page",
+        )) {
+            assertTrue(prompt, BuildScaffold.hasExplicitBuildAsk(prompt))
+        }
+        for (prompt in listOf(
+            "I want to learn how a website works",
+            "I need help with my website code",
+        )) {
+            assertFalse(
+                prompt,
+                BuildScaffold.hasExplicitBuildAsk(prompt),
+            )
+        }
+    }
+
+    @Test
+    fun `blank scaffold placeholders are reseeded not kept`() {
+        val files = tempProject()
+        files.write("index.html", "")
+        files.write("src/App.tsx", "  \n")
+        // Blank index.html must not pin the project to HTML.
+        assertNull(BuildScaffold.diskStack(files))
+        val prepared = BuildScaffold.prepare(
+            files, "build a shop website", AgentMode.CODER,
+            null, "sess-blank",
+        )!!
+        assertEquals(
+            BuildScaffold.BuildStack.REACT, prepared.stack,
+        )
+        assertTrue("index.html" in prepared.scaffold.written)
+        assertTrue("src/App.tsx" in prepared.scaffold.written)
+        assertTrue(
+            File(files.root, "index.html").readText()
+                .contains("id=\"root\""),
+        )
+        assertTrue(
+            File(files.root, "src/App.tsx").readText()
+                .contains("export default"),
+        )
+    }
+
+    @Test
+    fun `wrong typed package fields are repaired`() {
+        val files = tempProject()
+        files.write(
+            "package.json",
+            """{"name":"shop","scripts":"vite",""" +
+                """"dependencies":[],"private":"yes"}""",
+        )
+        BuildScaffold.ensureScaffold(files, "shop")
+        val pkg = Json.parse(
+            File(files.root, "package.json").readText(),
+        ).asObject()!!
+        assertTrue(pkg["scripts"] is JsonValue.Obj)
+        assertTrue(pkg["dependencies"] is JsonValue.Obj)
+        assertTrue(
+            (pkg["dependencies"] as JsonValue.Obj)
+                .entries.containsKey("react"),
+        )
+        assertEquals(
+            true, (pkg["private"] as JsonValue.Bool).value,
+        )
+    }
+
+    @Test
+    fun `plan excerpt keeps the latest turn update`() {
+        val files = tempProject()
+        files.write(
+            "PLAN.md",
+            "# Plan\n" + "x".repeat(6_000) +
+                "\n## Turn update\nTask: LATEST-TASK-MARKER\n",
+        )
+        val excerpt = BuildScaffold.planExcerpt(files)
+        assertTrue(excerpt.contains("LATEST-TASK-MARKER"))
+        assertTrue(excerpt.startsWith("PLAN.md:"))
+        assertTrue(
+            excerpt.length <=
+                BuildScaffold.MAX_PLAN_EXCERPT_CHARS + 200,
+        )
+    }
+}

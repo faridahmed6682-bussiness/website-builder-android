@@ -120,6 +120,9 @@ data class ChatMessage(
 ) {
     /** Convenience alias; [content] is the canonical field. */
     val text: String get() = content
+
+    /** [durationMs] clamped at 0 (see Attachment.sizeBytesClamped). */
+    val durationMsClamped: Long get() = durationMs.coerceAtLeast(0L)
 }
 
 /** One chat / project session shown in the drawer. */

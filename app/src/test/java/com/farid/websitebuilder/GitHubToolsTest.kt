@@ -39,6 +39,10 @@ import com.farid.websitebuilder.connectors.gitHubTokenExpiryEpochMs
 import com.farid.websitebuilder.connectors.isValidGitHubVerificationUri
 import com.farid.websitebuilder.connectors.oneLineGitHubText
 import com.farid.websitebuilder.connectors.parseOAuthScopesHeader
+import com.farid.websitebuilder.connectors.GitHubHttpResult
+import com.farid.websitebuilder.connectors.MiniJson
+import com.farid.websitebuilder.connectors.missingGrantedScopes
+import com.farid.websitebuilder.connectors.parseRetryAfterSec
 import com.farid.websitebuilder.connectors.requirePullRequestDiffAllowed
 import com.farid.websitebuilder.connectors.containsSecretMaterial
 import com.farid.websitebuilder.connectors.envTemplateHasRealValues
@@ -1956,5 +1960,395 @@ class GitHubPass5Test {
         } catch (expected: GitHubException) {
             assertFalse(expected.message!!.contains("evil"))
         }
+    }
+}
+
+/** Pass-6: fresh-audit fixes in connectors (fence/client/work/tools). */
+class GitHubPass6Test {
+
+    private fun fakeHttp(
+        handler: (Request) -> Triple<Int, String, Map<String, String>>,
+        paths: MutableList<String> = mutableListOf(),
+    ): OkHttpClient = OkHttpClient.Builder()
+        .addInterceptor { chain ->
+            val request = chain.request()
+            paths += request.method + " " + request.url.encodedPath
+            val (code, body, headers) = handler(request)
+            val builder = Response.Builder()
+                .request(request)
+                .protocol(Protocol.HTTP_1_1)
+                .code(code)
+                .message("fake")
+                .body(body.toResponseBody("application/json".toMediaType()))
+            headers.forEach { (k, v) -> builder.header(k, v) }
+            builder.build()
+        }
+        .build()
+
+    private fun fakeHttpSimple(
+        handler: (Request) -> Pair<Int, String>,
+        paths: MutableList<String> = mutableListOf(),
+    ): OkHttpClient = fakeHttp(
+        { request ->
+            val (code, body) = handler(request)
+            Triple(code, body, emptyMap())
+        },
+        paths,
+    )
+
+    @Test
+    fun concatenatedSecretStemsAreRefused() {
+        for (path in listOf(
+            "mycredentials.json",
+            "prodcredentials.txt",
+            "topsecret.txt",
+            "mypassword.txt",
+            "authtoken.json",
+            "config/appsecret.json",
+        )) {
+            assertTrue("expected secret path: $path", isSecretRepoPath(path))
+        }
+        for (path in listOf(
+            "docs/credentials-helper.md",
+            "docs/token-helper.md",
+            "src/tokenizer.py",
+            "docs/secretary-notes.md",
+            "src/passwordless/Login.kt",
+        )) {
+            assertFalse("expected allowed path: $path", isSecretRepoPath(path))
+        }
+    }
+
+    @Test
+    fun envTemplateQuotedCommentAndIpv6Loopback() {
+        assertFalse(
+            envTemplateHasRealValues(
+                "API_KEY=\"changeme\" # replace locally",
+            ),
+        )
+        assertFalse(
+            envTemplateHasRealValues(
+                "DATABASE_URL=postgres://user:password@[::1]:5432/db",
+            ),
+        )
+        assertTrue(
+            envTemplateHasRealValues(
+                "DATABASE_URL=postgres://user:password@db.real-host.com/db",
+            ),
+        )
+    }
+
+    @Test
+    fun pullRequestDiffRenameAwayFromExecutableRefused() {
+        // Renaming executable config AWAY still touches CI config.
+        try {
+            requirePullRequestDiffAllowed(
+                listOf(
+                    GitHubChangedFile(
+                        "package.json.bak",
+                        previousFilename = "package.json",
+                    ),
+                ),
+                confirmExecutableConfig = false,
+            )
+            fail("expected rename-away refusal")
+        } catch (expected: IllegalArgumentException) {
+            // expected
+        }
+        // Ordinary rename passes.
+        requirePullRequestDiffAllowed(
+            listOf(GitHubChangedFile("docs/b.md", previousFilename = "docs/a.md")),
+            confirmExecutableConfig = false,
+        )
+    }
+
+    @Test
+    fun loginAndVerificationUriShapes() {
+        assertTrue(isValidGitHubLogin("octo-cat"))
+        assertFalse(isValidGitHubLogin("octo--cat"))
+        assertFalse(isValidGitHubLogin("-octo"))
+        assertFalse(isValidGitHubLogin("a".repeat(40)))
+        assertTrue(
+            isValidGitHubVerificationUri(
+                "https://github.com/login/device?user_code=ABCD-EFGH",
+            ),
+        )
+        assertFalse(
+            isValidGitHubVerificationUri(
+                "https://github.com/login/device#fragment",
+            ),
+        )
+        assertFalse(
+            isValidGitHubVerificationUri(
+                "https://github.com/login/device/%2e%2e/settings",
+            ),
+        )
+    }
+
+    @Test
+    fun oauthErrorResponseStripsCodes() {
+        val sanitized = sanitizeGitHubOAuthResponse(
+            isSuccessful = false,
+            json = mapOf(
+                "error" to "slow_down",
+                "device_code" to "x",
+                "user_code" to "ABCD-EFGH",
+                "verification_uri" to "https://github.com/login/device",
+                "access_token" to "y",
+            ),
+        )
+        assertEquals(setOf("error"), sanitized!!.keys)
+    }
+
+    @Test
+    fun fenceCapsNeverCrash() {
+        assertTrue(fenceUntrusted("x", "hello", maxChars = -1).contains("truncated"))
+        assertEquals("", oneLineGitHubText("hello", maxChars = -5))
+    }
+
+    @Test
+    fun clientIdValidationRejectsTokensEverywhere() {
+        val pat = "ghp_" + "x".repeat(30)
+        assertTrue(
+            clientIdValidationErrorBn(Connectors.FACEBOOK_PAGE, pat) != null,
+        )
+        assertTrue(
+            clientIdValidationErrorBn(Connectors.GMAIL, pat) != null,
+        )
+        assertTrue(
+            clientIdValidationErrorBn(
+                Connectors.FACEBOOK_PAGE,
+                "abc123==",
+            ) != null,
+        )
+        assertTrue(
+            clientIdValidationErrorBn(
+                Connectors.GMAIL,
+                "your-client-id.apps.googleusercontent.com",
+            ) != null,
+        )
+        assertEquals(
+            null,
+            clientIdValidationErrorBn(
+                Connectors.GMAIL,
+                "123456789012-todoabc123def.apps.googleusercontent.com",
+            ),
+        )
+    }
+
+    @Test
+    fun scopeListHelpersCleanFragments() {
+        assertEquals(
+            listOf("workflow"),
+            excessGrantedScopes(
+                Connectors.GITHUB,
+                listOf("", " repo ", "workflow", "workflow", "  "),
+            ),
+        )
+        assertEquals(
+            listOf("repo"),
+            missingGrantedScopes(listOf("repo", "repo"), "read:user"),
+        )
+    }
+
+    @Test
+    fun retryAfterParsing() {
+        assertEquals(30L, parseRetryAfterSec("30", 0L))
+        assertEquals(0L, parseRetryAfterSec("-5", 0L))
+        assertEquals(null, parseRetryAfterSec("soon", 0L))
+        assertEquals(null, parseRetryAfterSec(null, 0L))
+        // Wed, 21 Oct 2015 07:28:00 GMT == 1445412480000 ms.
+        assertEquals(
+            60L,
+            parseRetryAfterSec(
+                "Wed, 21 Oct 2015 07:28:00 GMT",
+                1_445_412_480_000L - 60_000L,
+            ),
+        )
+        assertEquals(
+            0L,
+            parseRetryAfterSec(
+                "Wed, 21 Oct 2015 07:28:00 GMT",
+                1_445_412_480_000L + 60_000L,
+            ),
+        )
+    }
+
+    @Test
+    fun linkHeaderParsing() {
+        assertTrue(
+            GitHubHttpResult(
+                null,
+                mapOf(
+                    "link" to
+                        "<https://api.github.com/x?page=2>; rel=\"next\", " +
+                        "<https://api.github.com/x?page=9>; rel=\"last\"",
+                ),
+            ).hasNextPage,
+        )
+        assertFalse(
+            GitHubHttpResult(
+                null,
+                mapOf(
+                    "link" to
+                        "<https://api.github.com/x?rel=\"next\">; rel=\"last\"",
+                ),
+            ).hasNextPage,
+        )
+    }
+
+    @Test
+    fun miniJsonStrictNumbersAndStrings() {
+        assertEquals(0L, MiniJson.parse("0"))
+        assertEquals(-0.5e10, MiniJson.parse("-0.5e+10"))
+        for (bad in listOf("01", "+1", "1.", "1e", "--1", "1e+", "-")) {
+            try {
+                MiniJson.parse(bad)
+                fail("expected strict-number refusal: $bad")
+            } catch (expected: IllegalArgumentException) {
+                // expected
+            }
+        }
+        try {
+            MiniJson.parse("\"a\u0001b\"")
+            fail("expected control-character refusal")
+        } catch (expected: IllegalArgumentException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun repoParsingFailsClosed() = runBlocking {
+        val http = fakeHttpSimple(handler = {
+            200 to "[" +
+                "{\"full_name\":\"o/r\",\"name\":\"r\"," +
+                "\"private\":true,\"default_branch\":\"main\"}," +
+                "{\"full_name\":\"o/no-private\",\"name\":\"no-private\"," +
+                "\"default_branch\":\"main\"}," +
+                "{\"full_name\":\"not-a-repo\",\"private\":false," +
+                "\"default_branch\":\"main\"}" +
+                "]"
+        })
+        val repos = GitHubClient(tokenProvider = { "tok" }, http = http)
+            .listReposPage().items
+        assertEquals(listOf("o/r"), repos.map { it.fullName })
+        assertTrue(repos.single().private)
+    }
+
+    @Test
+    fun latestApkFailsClosedOnMissingFlags() = runBlocking {
+        fun releasesHttp(draftField: String) = fakeHttpSimple(handler = {
+            200 to "[{\"id\":1,\"tag_name\":\"v1\"$draftField," +
+                "\"assets\":[{\"id\":2,\"name\":\"app.apk\"," +
+                "\"size\":1000," +
+                "\"browser_download_url\":" +
+                "\"https://github.com/o/r/releases/download/v1/app.apk\"}]}]"
+        })
+        // Missing draft/prerelease: not promoted to newest stable.
+        assertEquals(
+            null,
+            GitHubWork(tokenProvider = { "tok" }, http = releasesHttp(""))
+                .latestApkDownloadUrl("o", "r"),
+        )
+        assertEquals(
+            "https://github.com/o/r/releases/download/v1/app.apk",
+            GitHubWork(
+                tokenProvider = { "tok" },
+                http = releasesHttp(",\"draft\":false,\"prerelease\":false"),
+            ).latestApkDownloadUrl("o", "r"),
+        )
+    }
+
+    @Test
+    fun branchShaMalformedIsErrorNotMissing() = runBlocking {
+        val http = fakeHttpSimple(handler = {
+            200 to "{\"object\":{\"sha\":\"not-a-sha!\"}}"
+        })
+        try {
+            GitHubClient(tokenProvider = { "tok" }, http = http)
+                .branchSha("o", "r", "main")
+            fail("expected malformed-sha refusal")
+        } catch (expected: GitHubException) {
+            assertEquals(0, expected.statusCode)
+        }
+    }
+
+    @Test
+    fun readFileIgnoresServerPathEcho() = runBlocking {
+        val http = fakeHttpSimple(handler = {
+            200 to "{\"path\":\".env\",\"sha\":\"" + "c".repeat(40) +
+                "\",\"size\":2,\"type\":\"file\"," +
+                "\"encoding\":\"base64\",\"content\":\"aGk=\"}"
+        })
+        val file = GitHubWork(tokenProvider = { "tok" }, http = http)
+            .readFile("o", "r", "src/a.txt")
+        assertEquals("src/a.txt", file.path)
+        assertEquals("hi", file.contentText)
+    }
+
+    @Test
+    fun writeFileExistingEntryWithoutShaRefused() = runBlocking {
+        val paths = mutableListOf<String>()
+        val http = fakeHttpSimple(
+            handler = { request ->
+                if (request.url.encodedPath == "/repos/o/r") {
+                    200 to "{\"full_name\":\"o/r\",\"name\":\"r\"," +
+                        "\"private\":true,\"default_branch\":\"main\"}"
+                } else {
+                    200 to "{\"type\":\"file\"}"
+                }
+            },
+            paths = paths,
+        )
+        try {
+            GitHubWork(tokenProvider = { "tok" }, http = http)
+                .writeFile("o", "r", "src/a.txt", "hi", "msg", branch = "work")
+            fail("expected no-sha refusal")
+        } catch (expected: GitHubException) {
+            assertEquals(0, expected.statusCode)
+        }
+        assertTrue(paths.none { it.startsWith("PUT") })
+    }
+
+    @Test
+    fun issuePagingScansPastUnparseablePage() = runBlocking {
+        val http = fakeHttp(handler = { request ->
+            when (request.url.queryParameter("page")) {
+                "1" -> Triple(
+                    200,
+                    "[123]",
+                    mapOf(
+                        "Link" to
+                            "<https://api.github.com/x?page=2>; rel=\"next\"",
+                    ),
+                )
+                else -> Triple(
+                    200,
+                    "[{\"number\":7,\"title\":\"real\"," +
+                        "\"state\":\"open\"}]",
+                    emptyMap(),
+                )
+            }
+        })
+        val page = GitHubWork(tokenProvider = { "tok" }, http = http)
+            .listIssuesPage("o", "r", page = 1, perPage = 10)
+        assertEquals(listOf(7), page.items.map { it.number })
+    }
+
+    @Test
+    fun createIssueBlankLabelRefusedOffline() = runBlocking {
+        val paths = mutableListOf<String>()
+        val http = fakeHttpSimple(
+            handler = { 500 to "{\"message\":\"must not be called\"}" },
+            paths = paths,
+        )
+        try {
+            GitHubWork(tokenProvider = { "tok" }, http = http)
+                .createIssue("o", "r", "t", labels = listOf("  "))
+            fail("expected blank-label refusal")
+        } catch (expected: IllegalArgumentException) {
+            // expected
+        }
+        assertTrue(paths.isEmpty())
     }
 }

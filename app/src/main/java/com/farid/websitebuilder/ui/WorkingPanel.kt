@@ -34,6 +34,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.farid.websitebuilder.R
+import com.farid.websitebuilder.agents.SliceState
 import com.farid.websitebuilder.auth.AuthManager
 import com.farid.websitebuilder.auth.AuthState
 import com.farid.websitebuilder.bg.AgentWorkService
@@ -70,8 +71,11 @@ import kotlinx.coroutines.withContext
  * Tabs: Activity • 🛡 Permissions • 🖥 Browser • History • Identity.
  *
  * Everything shown is real app state, never placeholder data:
- *  - Activity: subagent slices from [Wiring.sliceStates] (mapped through
- *    the existing [ActivityStep.fromSlice]), persisted tool calls from
+ *  - Activity: subagent slices from [Wiring.sliceStates] plus the
+ *    open chat's restored persisted slices (via
+ *    [WorkingPanelHooks.restoredSlices]; live rows win on duplicate
+ *    ids), mapped through the existing [ActivityStep.fromSlice],
+ *    persisted tool calls from
  *    the current chat session ([SessionStore]), live chat tool steps
  *    (via [WorkingPanelHooks.liveToolSteps]), live thinking rows (via
  *    [WorkingPanelHooks.liveThinking]; provider summary shown only
@@ -116,6 +120,13 @@ import kotlinx.coroutines.withContext
  *             chatAdapter.snapshot().filterIsInstance<ChatItem.ToolStep>()
  *         },
  *         liveThinking = { chatAdapter.thinkingSteps() },
+ *         restoredSlices = {
+ *             if (restoredSliceSessionId == currentSessionId) {
+ *                 restoredSliceStates
+ *             } else {
+ *                 emptyList()
+ *             }
+ *         },
  *         browserState = {
  *             browserFragment?.controller?.let { ctrl ->
  *                 WorkingBrowserState(
@@ -189,6 +200,13 @@ class WorkingPanelHooks(
     val liveToolSteps: () -> List<ChatItem.ToolStep> = { emptyList() },
     /** Live thinking rows currently in the chat list. */
     val liveThinking: () -> List<ChatItem.Thinking> = { emptyList() },
+    /**
+     * Persisted slice rows restored for the open chat (chat reopened
+     * after the live batch lingered out / process death). Merged
+     * under live slices; rows whose [SliceState.sessionId] is not
+     * the open chat are dropped here regardless of the host.
+     */
+    val restoredSlices: () -> List<SliceState> = { emptyList() },
     /** Browser tab state, or null when the tab has not been hosted yet. */
     val browserState: () -> WorkingBrowserState? = { null },
     /** "Go to browser tab" button. Null → button hidden. */
@@ -981,7 +999,27 @@ internal class WorkingPanelView(
      * specific already represents that work).
      */
     private fun rebuildTasks() {
-        val slices = Wiring.sliceStates.value
+        // Slices belong to one chat: another chat's subagents must
+        // not render as this chat's activity (live/persisted rows
+        // are already open-chat only). A blank session id (no chat
+        // open, e.g. mid-delete/merge, or an unwired host) is
+        // isolated too: sliceStatesForSession(blank) is empty, so
+        // no chat's slices leak into a blank session.
+        val panelSessionId = runCatching { hooks.currentSessionId() }
+            .getOrDefault("")
+        val slices = Wiring.sliceStatesForSession(
+            Wiring.sliceStates.value, panelSessionId,
+        )
+        // Restored rows are host-supplied: re-check ownership here
+        // so a stale restore for a chat the user already left (or
+        // any row while the session is blank) never renders.
+        val restoredSlices = if (panelSessionId.isBlank()) {
+            emptyList()
+        } else {
+            runCatching { hooks.restoredSlices() }
+                .getOrDefault(emptyList())
+                .filter { it.sessionId == panelSessionId }
+        }
         val liveStepsSnapshot = runCatching { hooks.liveToolSteps() }
             .getOrDefault(emptyList())
         val liveThinkingSnapshot = runCatching { hooks.liveThinking() }
@@ -989,8 +1027,9 @@ internal class WorkingPanelView(
         val agentSnapshot = AgentWorkService.state.value
         val callSnapshot = LiveCallService.state.value
         val fingerprint = listOf<Any?>(
-            slices, liveStepsSnapshot, liveThinkingSnapshot,
-            persistedToolTasks, agentSnapshot, callSnapshot, sessions,
+            panelSessionId, slices, restoredSlices, liveStepsSnapshot,
+            liveThinkingSnapshot, persistedToolTasks, agentSnapshot,
+            callSnapshot, sessions,
         )
         if (fingerprint == lastTasksFingerprint) return
         val merged = LinkedHashMap<String, WorkingTask>()
@@ -1003,6 +1042,14 @@ internal class WorkingPanelView(
         }
 
         for (slice in slices) {
+            val task = slice.toWorkingTask()
+            merged.putIfAbsent(task.id, task)
+        }
+
+        // Restored persisted slices under live ones: same
+        // batch-qualified id, so a still-live row wins and the
+        // restored copy only fills chats with no live batch.
+        for (slice in restoredSlices) {
             val task = slice.toWorkingTask()
             merged.putIfAbsent(task.id, task)
         }

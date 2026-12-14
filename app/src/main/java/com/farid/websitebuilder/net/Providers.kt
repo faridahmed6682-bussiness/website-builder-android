@@ -343,42 +343,127 @@ object Providers {
         "\\b(this|my|that|the)\\s+(code|file|script|function|component|repo)\\b",
         RegexOption.IGNORE_CASE,
     )
-    /** Build/change verbs: their presence keeps a turn coding work. */
+    /**
+     * Build/change verbs: their presence keeps a turn coding work.
+     * English alternatives are word-bounded (with common verb forms
+     * spelled out): unbounded substrings routed plain chat to the
+     * Hydrogen coding chain — "important" (import), "address"
+     * (add), "latest" (test), "credit" (edit), "exchange" (change).
+     * Bengali alternatives stay unbounded: Java's \b is ASCII-only.
+     */
     private val BUILD_CHANGE_RE = Regex(
-        "(build|make|create|fix|repair|debug|deploy|publish|write|edit|" +
-            "change|update|add|remove|delete|generate|design|improve|" +
-            "refactor|move|rename|copy|convert|clone|import|export|push|" +
-            "install|upload|download|run|test|implement|modify|upgrade|" +
-            "compile|বানাও|বানান|তৈরি\\s*করো|তৈরি\\s*কর|ঠিক\\s*করো|" +
-            "ঠিক\\s*কর|যোগ\\s*করো|মুছে|সরাও|পরিবর্তন|লিখো|এডিট)",
+        "\\b(build|builds|building|built|make|makes|making|create|" +
+            "creates|creating|fix|fixes|fixing|fixed|repair|repairs|" +
+            "repairing|debug|debugs|debugging|deploy|deploys|deploying|" +
+            "publish|publishes|publishing|write|writes|writing|edit|" +
+            "edits|editing|change|changes|changing|update|updates|" +
+            "updating|add|adds|adding|remove|removes|removing|delete|" +
+            "deletes|deleting|generate|generates|generating|design|" +
+            "designs|designing|improve|improves|improving|refactor|" +
+            "refactors|refactoring|move|moves|moving|rename|renames|" +
+            "renaming|copy|copies|copying|convert|converts|converting|" +
+            "clone|clones|cloning|import|imports|importing|export|" +
+            "exports|exporting|push|pushes|pushing|install|installs|" +
+            "installing|upload|uploads|uploading|download|downloads|" +
+            "downloading|run|runs|test|tests|testing|implement|" +
+            "implements|implementing|modify|modifies|modifying|upgrade|" +
+            "upgrades|upgrading|compile|compiles|compiling)\\b|" +
+            "(বানাও|বানান|বানাবো|বানাতে|তৈরি\\s*করো|তৈরি\\s*কর|" +
+            "ঠিক\\s*করো|ঠিক\\s*কর|যোগ\\s*করো|মুছে|সরাও|পরিবর্তন|" +
+            "লিখো|লিখবো|এডিট)",
         RegexOption.IGNORE_CASE,
     )
     /** Explicit plan/review ask (no build verb): planning chain. */
     private val PLAN_REVIEW_RE = Regex(
-        "(\\bplan\\b|planning|\\breview\\b|architecture|roadmap|" +
-            "পরিকল্পনা|রিভিউ|পর্যালোচনা|আর্কিটেকচার)",
+        "\\b(plan|plans|planning|review|reviews|reviewing|architecture|" +
+            "roadmap|roadmaps)\\b|" +
+            "(পরিকল্পনা|রিভিউ|পর্যালোচনা|আর্কিটেকচার)",
         RegexOption.IGNORE_CASE,
     )
     private val CODING_RE = Regex(
-        "(build|make|create|website|web\\s?site|web\\s?app|\\bapp\\b|" +
-            "\\bpage\\b|landing|shop|store|dashboard|portfolio|game|code|" +
-            "coding|fix|bug|error|debug|deploy|html|css|javascript|" +
-            "typescript|react|component|function|api|database|firebase|" +
-            "button|form|layout|design|clone|import|repo|github|preview|" +
-            "edit|change|update|add|remove|style|responsive|pwa|install|" +
-            "বানাও|বানান|তৈরি\\s*করো|তৈরি\\s*কর|ঠিক\\s*করো|ঠিক\\s*কর|" +
-            "সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড)",
+        "\\b(build|builds|building|make|makes|making|create|creates|" +
+            "creating|websites?|web\\s?sites?|web\\s?apps?|apps?|pages?|" +
+            "landing|shops?|stores?|dashboards?|portfolios?|games?|code|" +
+            "codes|coding|fix|fixes|fixing|fixed|bugs?|errors?|debug|" +
+            "debugging|deploy|deploying|html|css|javascript|typescript|" +
+            "react|components?|functions?|apis?|databases?|firebase|" +
+            "buttons?|forms?|layouts?|design|designs|designing|clone|" +
+            "cloning|import|importing|repos?|github|preview|previews|" +
+            "edit|editing|change|changing|update|updating|add|adding|" +
+            "remove|removing|styles?|responsive|pwa|install|installing)\\b|" +
+            "(বানাও|বানান|বানাবো|বানাতে|তৈরি\\s*করো|তৈরি\\s*কর|" +
+            "ঠিক\\s*করো|ঠিক\\s*কর|সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|" +
+            "গেম|ড্যাশবোর্ড)",
         RegexOption.IGNORE_CASE,
     )
     private val REASONING_RE = Regex(
-        "(why|compare|versus|vs\\.?|analyse|analyze|reason|think|decide|" +
-            "which is better|pros and cons|trade-?off|proof|calculate|" +
-            "math|research|strategy|should i|what if|evaluate|" +
-            "কেন|তুলনা|কোনটা ভালো|হিসাব করো)",
+        "\\bvs\\b\\.?|\\b(why|compare|compares|comparing|versus|analyse|" +
+            "analyze|reason|reasons|reasoning|think|thinks|thinking|" +
+            "decide|decides|deciding|which is better|pros and cons|" +
+            "trade-?offs?|proof|calculate|calculates|calculating|math|" +
+            "research|strategy|strategies|should i|what if|evaluate|" +
+            "evaluates|evaluating)\\b|" +
+            "(কেন|তুলনা|কোনটা ভালো|হিসাব করো)",
         RegexOption.IGNORE_CASE,
     )
     private val DEBUG_RE = Regex(
-        "(debug|bug|error|crash|ভুল|সমস্যা)",
+        "\\b(debug|debugging|bugs?|errors?|crash|crashes|crashing)\\b|" +
+            "(ভুল|সমস্যা|ক্র্যাশ|কাজ\\s*(করে|করছে)\\s*না|" +
+            "চলছে\\s*না|হচ্ছে\\s*না)",
+        RegexOption.IGNORE_CASE,
+    )
+    /**
+     * Bengali question words (script + romanised), token-bounded on
+     * the Bengali block so কি inside কিছু / কে inside আমাকে do not
+     * count. Bengali trivia ("ঢাকা কেন রাজধানী?", "ওয়েবসাইট কী?",
+     * "দোকান কোথায়?") used to burn Hydrogen: কেন matched
+     * REASONING_RE (-> PLANNING) and ওয়েবসাইট/অ্যাপ/দোকান/গেম
+     * matched CODING_RE, while the English equivalents ("why is
+     * Dhaka the capital", "what is a website") are cheap chat via
+     * EXPLAIN_RE. A Bengali question with no build verb, no plan /
+     * debug / coding-tech context is chat, not Hydrogen work.
+     */
+    private val BENGALI_QUESTION_RE = Regex(
+        "(?<![\\u0980-\\u09FF])" +
+            "(কীভাবে|কিভাবে|কোথায়|কোথায়|কখন|কেন|কেমন|কোনটা|কোনটি|" +
+            "কোন|কীসের|কিসের|কী|কি|কে|কার|কত)" +
+            "(?![\\u0980-\\u09FF])|" +
+            "\\b(ki|keno|kothay|kokhon|kemon|konta|koto|kivabe)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    /** Bengali script present (for bare "…?" trivia with no question word). */
+    private val BENGALI_SCRIPT_RE = Regex("[\\u0980-\\u09FF]")
+    /**
+     * Context that keeps a Bengali question on the Hydrogen tiers:
+     * an explicit plan/architecture ask, a coding-tech comparison
+     * ("কোনটা ভালো, React নাকি HTML?"), a failure report
+     * ("অ্যাপ কেন crash করে", "কোড কেন কাজ করে না"), or a
+     * review/check ask about the user's own work. A bare coding
+     * NOUN (ওয়েবসাইট/অ্যাপ/দোকান/গেম) is deliberately absent:
+     * "ওয়েবসাইট কী?" is trivia, not a build.
+     */
+    private val BENGALI_WORK_CONTEXT_RE = Regex(
+        "পরিকল্পনা|আর্কিটেকচার|রোডম্যাপ|পর্যালোচনা|" +
+            // Explicit decision/compare/math asks keep PLANNING,
+            // matching English "which is better" / "compare".
+            "কোনটা\\s*ভালো|তুলনা|হিসাব\\s*করো|" +
+            "কাজ\\s*(করে|করছে)\\s*না|চলছে\\s*না|হচ্ছে\\s*না|ধীর|" +
+            "(রিভিউ|চেক|পরীক্ষা|দেখো|দেখুন)[^।?]*" +
+            "(কোড|ওয়েবসাইট|অ্যাপ|সাইট|ড্যাশবোর্ড)|" +
+            "(কোড|ওয়েবসাইট|অ্যাপ|সাইট|ড্যাশবোর্ড)[^।?]*" +
+            "(রিভিউ|চেক|পরীক্ষা|দেখো|দেখুন|সমস্যা|ভুল)|" +
+            "\\b(architecture|roadmap|debug|bug|error|crash)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    /**
+     * Coding tech named in a comparison/reasoning question stays
+     * PLANNING ("কোনটা ভালো, React নাকি HTML?", "React কেন
+     * ভালো?"); the same tech in a plain what-question is trivia
+     * ("React কী?") and the guard below still applies.
+     */
+    private val CODING_TECH_RE = Regex(
+        "\\b(react|html|css|javascript|typescript|firebase|api|" +
+            "database|code|repo|github)\\b|কোড",
         RegexOption.IGNORE_CASE,
     )
     private val URL_OR_CODE_RE = Regex(
@@ -432,18 +517,18 @@ object Providers {
     )
     /** Well-known site names (EN + Bengali) -> home page. */
     private val KNOWN_SITES: List<Pair<Regex, String>> = listOf(
-        "youtube|ইউটিউব" to "https://www.youtube.com",
-        "facebook|ফেসবুক" to "https://www.facebook.com",
-        "instagram|ইনস্টাগ্রাম" to "https://www.instagram.com",
-        "whatsapp|হোয়াটসঅ্যাপ|হোয়াটস অ্যাপ" to "https://web.whatsapp.com",
-        "github|গিটহাব" to "https://github.com",
-        "gmail|জিমেইল" to "https://mail.google.com",
-        "chatgpt|চ্যাটজিপিটি" to "https://chatgpt.com",
-        "wikipedia|উইকিপিডিয়া" to "https://www.wikipedia.org",
-        "daraz|দারাজ" to "https://www.daraz.com.bd",
-        "amazon|অ্যামাজন" to "https://www.amazon.com",
-        "linkedin|লিংকডইন" to "https://www.linkedin.com",
-        "google|গুগল" to "https://www.google.com",
+        "\\byoutube\\b|ইউটিউব" to "https://www.youtube.com",
+        "\\bfacebook\\b|ফেসবুক" to "https://www.facebook.com",
+        "\\binstagram\\b|ইনস্টাগ্রাম" to "https://www.instagram.com",
+        "\\bwhatsapp\\b|হোয়াটসঅ্যাপ|হোয়াটস অ্যাপ" to "https://web.whatsapp.com",
+        "\\bgithub\\b|গিটহাব" to "https://github.com",
+        "\\bgmail\\b|জিমেইল" to "https://mail.google.com",
+        "\\bchatgpt\\b|চ্যাটজিপিটি" to "https://chatgpt.com",
+        "\\bwikipedia\\b|উইকিপিডিয়া" to "https://www.wikipedia.org",
+        "\\bdaraz\\b|দারাজ" to "https://www.daraz.com.bd",
+        "\\bamazon\\b|অ্যামাজন" to "https://www.amazon.com",
+        "\\blinkedin\\b|লিংকডইন" to "https://www.linkedin.com",
+        "\\bgoogle\\b|গুগল" to "https://www.google.com",
     ).map { (pattern, url) ->
         Regex(pattern, RegexOption.IGNORE_CASE) to url
     }
@@ -466,6 +551,19 @@ object Providers {
     fun detectBrowserIntent(prompt: String): BrowserIntent? {
         val text = prompt.trim()
         if (text.isEmpty()) return null
+        // Negated open ("ব্রাউজার খুলো না", "don't open the browser")
+        // is an instruction NOT to browse: the open verb alone used
+        // to surface/navigate the browser anyway. Only the negator
+        // adjacent to the verb counts — "খোলো, না হলে…" still opens.
+        if (Regex(
+                "(খোলো|খুলো|খুলুন|খুলবেন|খুলবে)\\s*না($|[\\s,।.!?])|" +
+                    "\\b(don't|do not|never|dont)\\s+" +
+                    "(open|launch|start|show|visit|navigate)\\b",
+                RegexOption.IGNORE_CASE,
+            ).containsMatchIn(text)
+        ) {
+            return null
+        }
         val hasBrowserNoun = BROWSER_NOUN_RE.containsMatchIn(text)
         val hasOpenVerb = BROWSER_OPEN_VERB_RE.containsMatchIn(text)
         val hasActVerb = BROWSER_ACT_VERB_RE.containsMatchIn(text)
@@ -585,6 +683,26 @@ object Providers {
         // the coding half keeps its tier.
         if (detectBrowserIntent(trimmed)?.restrictTools == true) {
             return TaskClass.CHEAP
+        }
+        // Bengali trivia / plain question: cheap chat, never
+        // Hydrogen. কেন alone used to route "ঢাকা কেন রাজধানী?"
+        // to PLANNING and a bare coding noun routed "ওয়েবসাইট
+        // কী?" / "দোকান কোথায়?" / "গেম কী?" to CODING. The guard
+        // yields to a build verb, the user's own code, a URL/code
+        // reference, plan/debug/review context, and a coding-tech
+        // comparison — those keep their Hydrogen tiers below.
+        val bengaliQuestion = BENGALI_QUESTION_RE.containsMatchIn(trimmed) ||
+            (BENGALI_SCRIPT_RE.containsMatchIn(trimmed) &&
+                (trimmed.contains('?') || trimmed.contains('？')))
+        if (bengaliQuestion &&
+            !BUILD_CHANGE_RE.containsMatchIn(trimmed) &&
+            !OWN_CODE_RE.containsMatchIn(trimmed) &&
+            !URL_OR_CODE_RE.containsMatchIn(trimmed) &&
+            !BENGALI_WORK_CONTEXT_RE.containsMatchIn(trimmed) &&
+            !(REASONING_RE.containsMatchIn(trimmed) &&
+                CODING_TECH_RE.containsMatchIn(trimmed))
+        ) {
+            return TaskClass.CHAT
         }
         // Pure explanation (site STEP 7): cheap direct answer, unless
         // a build/change verb or the user's own code keeps it work.
@@ -719,6 +837,10 @@ object Providers {
     private val NON_CHAT_MARKERS = listOf(
         "embed", "-image", "image-generation", "imagen", "nano-banana",
         "-tts", "text-to-speech", "whisper", "veo", "lyria",
+        // Live/native-audio ids a discovery catalog can rotate in:
+        // the chat endpoint cannot serve them, and picking one
+        // burned the lane's only discovery slot for the turn.
+        "-live", "native-audio", "realtime", "transcription",
     )
 
     private val GROQ_FREE_MARKERS = listOf(

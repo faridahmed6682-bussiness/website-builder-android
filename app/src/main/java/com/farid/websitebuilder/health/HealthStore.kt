@@ -18,10 +18,23 @@ import com.farid.websitebuilder.keys.encryptedPrefs
  */
 class HealthStore(context: Context) {
 
-    private val prefs: SharedPreferences = openPrefs(context.applicationContext)
+    private val appContext: Context = context.applicationContext
+
+    // Resolved per access, like KeyStore/KeyPool: the ESP cache
+    // may swap a memory-only/read-failed instance for a recovered
+    // one, and a captured instance would keep reading/writing the
+    // broken fallback for the life of this store.
+    private val prefs: SharedPreferences get() = openPrefs(appContext)
 
     fun load(): HealthSnapshot = synchronized(LOCK) {
-        val snapshot = HealthCodec.decode(prefs.getString(KEY_SNAPSHOT, null))
+        // Guarded: an ESP decrypt throw (keystore busy/corrupt
+        // row) must read as "no snapshot", never crash the worker,
+        // the status screen's init, or app-start priming. The
+        // gate is only updated on a successful read, so a failed
+        // load cannot regress skips a newer run established.
+        val raw = runCatching { prefs.getString(KEY_SNAPSHOT, null) }
+            .getOrElse { return HealthSnapshot() }
+        val snapshot = HealthCodec.decode(raw)
         // Guarded inside HealthGate: a stale load never regresses skips
         // that a newer in-memory run already established.
         HealthGate.update(snapshot)
@@ -30,7 +43,15 @@ class HealthStore(context: Context) {
 
     fun save(snapshot: HealthSnapshot) {
         synchronized(LOCK) {
-            prefs.edit().putString(KEY_SNAPSHOT, HealthCodec.encode(snapshot)).apply()
+            // Guarded for the same reason: a failed persist must
+            // not abort the run that produced these verdicts. The
+            // in-memory gate still takes them, so lane skipping
+            // works for this process even if the write was lost.
+            runCatching {
+                prefs.edit()
+                    .putString(KEY_SNAPSHOT, HealthCodec.encode(snapshot))
+                    .apply()
+            }
             HealthGate.update(snapshot)
         }
     }

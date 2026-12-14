@@ -158,6 +158,27 @@ internal object PreviewReactPolicy {
         return found.toList()
     }
 
+    /**
+     * Canonical unsupported-imports report (fragment + loader.js
+     * use this exact prefix). It is INFO, never error/warn: the
+     * packages are stubbed and the site still renders, so this
+     * is a phone-preview limitation, not a site bug — logging it
+     * as an error failed verify_build on every React site using
+     * e.g. lucide-react and sent the agent chasing a non-bug.
+     */
+    const val UNSUPPORTED_IMPORTS_PREFIX =
+        "unsupported imports in phone preview"
+
+    fun unsupportedImportsMessage(specs: List<String>): String =
+        UNSUPPORTED_IMPORTS_PREFIX +
+            " (stubbed so the site still renders): " +
+            specs.joinToString(", ")
+
+    fun isUnsupportedImportsMessage(message: String): Boolean =
+        message.trimStart().startsWith(
+            UNSUPPORTED_IMPORTS_PREFIX, ignoreCase = true,
+        )
+
     /** Loader-mirroring check: alias / bare-file spec -> project file. */
     private fun resolvesToProjectFile(
         spec: String,

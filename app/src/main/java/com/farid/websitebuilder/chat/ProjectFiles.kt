@@ -227,6 +227,29 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
         }
     }
 
+    /**
+     * Refuse a write through any symlinked component. The
+     * canonical target is what [write] renames over, so writing
+     * `PLAN.md` when PLAN.md -> src/App.tsx silently destroyed
+     * App.tsx with plan text (same for an innocent link to any
+     * in-project file). ExtraBuildTools already refused this;
+     * the base file tools did not. Delete the link first, then
+     * write a real file.
+     */
+    private fun throwIfSymlinkComponent(rawPath: String) {
+        var lexical = root
+        for (segment in segmentsOf(rawPath)) {
+            lexical = File(lexical, segment)
+            if (Files.isSymbolicLink(lexical.toPath())) {
+                throw ProjectFileException(
+                    "Path goes through a symlink, which is not " +
+                        "allowed for writing: $rawPath " +
+                        "(delete the link first, then write).",
+                )
+            }
+        }
+    }
+
     private fun throwIfGitPath(rawPath: String, file: File) {
         val rawSegments = rawPath.trim().replace('\\', '/')
             .split('/').filter { it.isNotEmpty() && it != "." }
@@ -355,6 +378,7 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
         val file = resolve(path)
         throwIfGitPath(path, file)
         throwIfSymlinkToSecret(path)
+        throwIfSymlinkComponent(path)
         // Existing secret: refused. Canonical target differing from
         // the supplied path means a symlink is involved — a dangling
         // link to a secret name must not create the secret target
@@ -381,6 +405,7 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
         val checked = resolve(path)
         throwIfGitPath(path, checked)
         throwIfSymlinkToSecret(path)
+        throwIfSymlinkComponent(path)
         if (checked.exists() ||
             relative(checked) != segmentsOf(path).joinToString("/") ||
             !isAllowedNewEnvFile(path)
@@ -454,25 +479,26 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
         if (file.length() > MAX_READ_BYTES) {
             throw ProjectFileException("$path is too large to edit (${file.length()} bytes).")
         }
-        val original = try {
-            Charsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(
-                    ByteBuffer.wrap(
-                        readBytesCapped(file) ?: throw ProjectFileException(
-                            "$path is too large to edit.",
-                        ),
-                    ),
-                ).toString()
-        } catch (e: Exception) {
-            // Lossy decoding would silently mangle a non-UTF-8 file
-            // on rewrite; refuse instead.
-            throw ProjectFileException(
-                "$path is not valid UTF-8 text; refusing to edit it.",
-            )
+        // Size failure must not be masked as a UTF-8 failure
+        // (it was: the throw sat inside the decode try).
+        val bytes = readBytesCapped(file)
+            ?: throw ProjectFileException("$path is too large to edit.")
+        val original = decodeUtf8Strict(bytes, path)
+        // CRLF file + LF old_text (what read_file shows and the
+        // model copies back) never matched, so every edit of an
+        // imported/Windows-authored file failed "not found".
+        // Retry with the snippet converted to the file's line
+        // endings, preserving CRLF in the result.
+        var effectiveOld = oldText
+        var effectiveNew = newText
+        if (oldText !in original && "\r\n" in original &&
+            '\n' in oldText && "\r\n" !in oldText
+        ) {
+            effectiveOld = oldText.replace("\n", "\r\n")
+            effectiveNew = newText.replace("\r\n", "\n")
+                .replace("\n", "\r\n")
         }
-        val occurrences = countOccurrences(original, oldText)
+        val occurrences = countOccurrences(original, effectiveOld)
         if (occurrences == 0) {
             throw ProjectFileException(
                 "old_text not found in $path; read the file and copy the exact text.",
@@ -485,9 +511,9 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
             )
         }
         val updated = if (replaceAll) {
-            original.replace(oldText, newText)
+            original.replace(effectiveOld, effectiveNew)
         } else {
-            original.replaceFirst(oldText, newText)
+            original.replaceFirst(effectiveOld, effectiveNew)
         }
         // write() re-enters the same lock (synchronized is reentrant).
         write(path, updated)
@@ -590,8 +616,11 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
                 out.add(infoOf(child))
             }
         }
-        if (stack.isNotEmpty() || childrenScanned >= MAX_LIST_CHILDREN ||
-            visitedDirs.size >= MAX_LIST_DIRS
+        // Exactly-at-cap with nothing left is complete, not
+        // truncated (childrenScanned only exceeds the cap when
+        // a further child was actually seen and dropped).
+        if (stack.isNotEmpty() ||
+            childrenScanned > MAX_LIST_CHILDREN
         ) {
             truncated = true
         }
@@ -648,6 +677,7 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
         // BEFORE secret/containment filtering, so a tree of outside
         // or secret files cannot keep the walk alive forever either.
         val candidates = ArrayList<File>()
+        var walkTruncated = false
         if (start.isFile) {
             candidates.add(start)
         } else {
@@ -679,7 +709,10 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
                                 break
                             }
                             children.add(path.toFile())
-                            if (children.size >= MAX_SEARCH_FILES * 2) break
+                            if (children.size >= MAX_SEARCH_FILES * 2) {
+                                walkTruncated = true
+                                break
+                            }
                         }
                     }
                 }
@@ -704,16 +737,23 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
                         }
                     }
                 }
-                for (child in children) {
+                for ((childIndex, child) in children.withIndex()) {
                     if (child.isFile &&
                         child.name != ChatWorkspaceStore.PROJECT_MARKER_FILE
                     ) {
                         candidates.add(child)
                     }
-                    if (candidates.size >= MAX_SEARCH_FILES) break
+                    if (candidates.size >= MAX_SEARCH_FILES) {
+                        if (childIndex < children.lastIndex) {
+                            walkTruncated = true
+                        }
+                        break
+                    }
                 }
             }
+            if (stack.isNotEmpty()) walkTruncated = true
         }
+        var moreMatchesPossible = false
         for (file in candidates) {
             if (matches.size >= cap || filesScanned >= MAX_SEARCH_FILES) break
             filesScanned++
@@ -776,15 +816,23 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
                             text = line.trim().take(MAX_MATCH_LINE_CHARS),
                         ),
                     )
-                    if (matches.size >= cap) break
+                    if (matches.size >= cap) {
+                        if (index < lines.lastIndex) {
+                            moreMatchesPossible = true
+                        }
+                        break
+                    }
                 }
             }
         }
+        // Exactly-at-cap with everything scanned is complete,
+        // not truncated: only unscanned candidates / lines or
+        // an unfinished walk count.
         ProjectSearchResult(
             matches,
-            truncated = matches.size >= cap ||
-                candidates.size >= MAX_SEARCH_FILES ||
-                filesScanned >= MAX_SEARCH_FILES,
+            truncated = walkTruncated ||
+                filesScanned < candidates.size ||
+                moreMatchesPossible,
         )
     }
 

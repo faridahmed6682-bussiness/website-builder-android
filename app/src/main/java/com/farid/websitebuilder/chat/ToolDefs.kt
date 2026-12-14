@@ -190,7 +190,9 @@ object ToolDefs {
      * Browser tools that only look at the current page. Navigate /
      * back / reload issue GETs in the signed-in browser (logout /
      * confirm / exfiltration links), so they are actuation, not
-     * read, and stay behind confirmation (H2). Scroll is also
+     * read (owner rule: no card, but the exfiltration gate in
+     * [requiresConfirmation] still applies after a private
+     * read). Scroll is also
      * actuation-adjacent (it can trigger lazy-load GETs), so it is
      * not a read tool either — IMAGE/SEARCH never get it — but it
      * needs no confirmation: it only moves the viewport of a page
@@ -224,7 +226,15 @@ object ToolDefs {
         READ_ONLY_FILE_TOOLS + GITHUB_READ_TOOLS + GOOGLE_TOOLS +
             VERIFY_TOOLS + ExtraBuildTools.PRIVATE_READ_TOOLS +
             MemoryTools.READ_ONLY_NAMES + setOf(LIST_VERSIONS) +
-            setOf(BROWSE_SNAPSHOT, BROWSE_READ_TEXT)
+            // Delegate summaries carry subagent reads of project
+            // files back into this context, so a delegate return
+            // arms the gate exactly like a direct read.
+            setOf(BROWSE_SNAPSHOT, BROWSE_READ_TEXT, DELEGATE_SLICES)
+
+    /** Directory segments whose contents are credential material. */
+    private val SECRET_DIR_SEGMENTS: Set<String> = setOf(
+        ".ssh", ".aws", ".gnupg", ".kube", ".docker", "credentials",
+    )
 
     /**
      * The advertised/dispatchable tool names for one turn: mode gates
@@ -341,6 +351,12 @@ object ToolDefs {
             return true
         }
         if (segments.any { it == ".git" }) return true
+        // Secret-store directories: anything under one is
+        // credential material whatever the file is called
+        // (credentials/token.txt, .ssh/config, .aws/session).
+        if (segments.dropLast(1).any { it in SECRET_DIR_SEGMENTS }) {
+            return true
+        }
         // .github workflows/actions at any depth, plus any other
         // YAML directly under a .github folder (dependabot etc.).
         for (i in 0 until segments.size - 1) {
@@ -394,11 +410,17 @@ object ToolDefs {
     /** Length of the URL's host part (subdomain-label exfiltration). */
     fun urlHostLength(url: String): Int {
         val afterScheme = url.substringAfter("://", url)
-            .substringAfter('@')
-        val hostEnd = afterScheme.indexOfFirst {
-            it == '/' || it == '?' || it == '#' || it == ':'
-        }
-        return if (hostEnd < 0) afterScheme.length else hostEnd
+        // Userinfo ends at the last '@' INSIDE the authority
+        // (before the first path/query/fragment delimiter). An
+        // '@' in the path (example.com/@user) must not discard
+        // the host, or a long subdomain label hides behind it.
+        val authorityEnd = afterScheme.indexOfFirst {
+            it == '/' || it == '?' || it == '#'
+        }.takeIf { it >= 0 } ?: afterScheme.length
+        val authority = afterScheme.substring(0, authorityEnd)
+            .substringAfterLast('@')
+        val hostEnd = authority.indexOfFirst { it == ':' }
+        return if (hostEnd < 0) authority.length else hostEnd
     }
 
     /**
@@ -451,6 +473,12 @@ object ToolDefs {
                     (urlHostLength(url) - 24).coerceAtLeast(0)
             }
             WEB_SEARCH -> args.optString("query").length
+            // Typed text leaves the device into the signed-in
+            // page (form fields, search boxes, chat inputs):
+            // after a private read it is an exfiltration channel
+            // exactly like a search query, submit or not — page
+            // script can read the field before any submit.
+            BROWSE_TYPE -> args.optString("text").length
             // The image prompt leaves the device (Pollinations).
             else -> ExtraBuildTools.outboundChars(name, args)
         }
@@ -475,6 +503,7 @@ object ToolDefs {
                     url.length > 160
             }
             WEB_SEARCH -> args.optString("query").length > 80
+            BROWSE_TYPE -> args.optString("text").length > 80
             else -> ExtraBuildTools.isExfilRisk(
                 name, args, outboundCharsBefore,
             )
@@ -493,6 +522,9 @@ object ToolDefs {
         val segments = normalized.split('/').filter { it.isNotEmpty() }
         val base = segments.lastOrNull() ?: return true
         if (segments.any { it == ".git" }) return true
+        if (segments.dropLast(1).any { it in SECRET_DIR_SEGMENTS }) {
+            return true
+        }
         return base == ".env" || base.startsWith(".env.") ||
             base == ".envrc" ||
             base in setOf(
@@ -557,7 +589,6 @@ object ToolDefs {
      * the work is visible in the working panel. Cards stay for
      * the destructive/secret/external cases: delete, secret or
      * executable-config paths ([requiresPathConfirmation]),
-     * browser navigation/actuation in the signed-in browser,
      * GitHub writes, and outbound calls that look like
      * exfiltration after a private read (pass-4 H2 / pass-5 H3).
      * [writeTargetExists] is kept for call-site compatibility;

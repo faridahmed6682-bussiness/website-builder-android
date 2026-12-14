@@ -192,6 +192,25 @@ class AuthManager(context: Context) {
     @Volatile
     private var lastKnownUid: String? = null
 
+    /**
+     * Restoring-session guard: while a persisted/new session is
+     * being scoped on IO, [state] still reads SignedOut (SignedIn
+     * publishes only after scoping, audit M2), so without this a
+     * duplicate listener fire / panel refresh re-marked scope
+     * pending (blocking key use again) and launched a second
+     * scoping, and the sign-in button visible in that window
+     * could launch the account picker against a session that is
+     * already restoring. No new AuthState subtype: WorkingPanel's
+     * exhaustive `when` over AuthState lives outside auth/, so a
+     * Restoring state would break its compile; [isRestoringSession]
+     * exposes the window instead.
+     */
+    private val restoreTracker = AuthRestoreTracker()
+
+    /** True while a session restore/scope is in flight. */
+    val isRestoringSession: Boolean
+        get() = restoreTracker.restoringUid() != null
+
     // Scoping decrypts every key row + commits: never on the main
     // thread (audit M6). Generation guard drops stale completions.
     private val scopeJob = SupervisorJob()
@@ -215,29 +234,54 @@ class AuthManager(context: Context) {
             val user = auth.currentUser
             if (user != null) {
                 lastKnownUid = user.uid
-                // Account scoping (audit M2/H2) on sign-in AND on app
-                // start with a persisted session, on IO (M6): a
-                // different account never inherits the previous
-                // account's pairing/keys, and nothing is deleted —
-                // keys quarantine and restore on the owner's return.
-                // State publishes after scoping so UI never renders
-                // SignedIn over an unscoped pool.
-                markKeyScopePending(user.uid)
-                // Parity-wave H1: connectors fail closed in the
-                // same instant — no window where the previous
-                // account's tokens are usable/stampable.
-                ConnectorStore.markScopePending(user.uid)
-                val generation = scopeGeneration.incrementAndGet()
-                val authUser = user.toAuthUser()
-                scopeExecutor.launch {
-                    scopeAccountNow(user.uid)
-                    if (scopeGeneration.get() == generation &&
-                        currentUser()?.uid == user.uid
-                    ) {
-                        _state.value = AuthState.SignedIn(authUser)
+                if (user.uid == lastScopedUid && lastScopeBound &&
+                    keyScopeBlockedHash() == null &&
+                    ConnectorStore.connectorScopeBlockedHash() == null
+                ) {
+                    // Duplicate listener fire for the already-bound
+                    // account (mirror refreshState pass-5 M2):
+                    // re-marking scope pending would block key use
+                    // process-wide for a no-op re-scope.
+                    _state.value = AuthState.SignedIn(user.toAuthUser())
+                } else if (!restoreTracker.begin(user.uid)) {
+                    // Same session already restoring: the in-flight
+                    // job publishes SignedIn; a second mark/scope
+                    // here only extends the blocked window.
+                } else {
+                    // Account scoping (audit M2/H2) on sign-in AND on
+                    // app start with a persisted session, on IO
+                    // (M6): a different account never inherits the
+                    // previous account's pairing/keys, and nothing
+                    // is deleted — keys quarantine and restore on
+                    // the owner's return. State publishes after
+                    // scoping so UI never renders SignedIn over an
+                    // unscoped pool.
+                    markKeyScopePending(user.uid)
+                    // Parity-wave H1: connectors fail closed in the
+                    // same instant — no window where the previous
+                    // account's tokens are usable/stampable.
+                    ConnectorStore.markScopePending(user.uid)
+                    val generation = scopeGeneration.incrementAndGet()
+                    val authUser = user.toAuthUser()
+                    scopeExecutor.launch {
+                        try {
+                            scopeAccountNow(user.uid)
+                            if (scopeGeneration.get() == generation &&
+                                currentUser()?.uid == user.uid
+                            ) {
+                                _state.value =
+                                    AuthState.SignedIn(authUser)
+                            }
+                        } finally {
+                            // Release even if scoping threw, or the
+                            // guard would block sign-in/refresh for
+                            // the life of this instance.
+                            restoreTracker.finish(user.uid)
+                        }
                     }
                 }
             } else {
+                restoreTracker.clear()
                 scopeGeneration.incrementAndGet()
                 _state.value = AuthState.SignedOut
                 // External revocation (not explicit signOut): forget
@@ -300,6 +344,17 @@ class AuthManager(context: Context) {
      */
     fun signInIntent(): Intent? {
         ensureAuthListener()
+        // Restoring guard: state still reads SignedOut while a
+        // persisted session scopes, so the sign-in button is
+        // visible in that window — launching the picker then
+        // races the restore of the very session it would pick.
+        // Null (same as unconfigured) until restore publishes;
+        // a stale restore for a no-longer-current uid is dropped.
+        val restoringUid = restoreTracker.restoringUid()
+        if (restoringUid != null) {
+            if (currentUser()?.uid == restoringUid) return null
+            restoreTracker.finish(restoringUid)
+        }
         val client = googleSignInClient() ?: return null
         return client.signInIntent
     }
@@ -359,6 +414,10 @@ class AuthManager(context: Context) {
             // Firebase sign-in stands, but the caller is told keys
             // could not be scoped (key use stays blocked meanwhile).
             withContext(Dispatchers.IO) { scopeAccountNow(user.uid) }
+            // This synchronous scope completes any restore the
+            // listener started for the same uid (its queued job
+            // then early-returns BOUND and re-publishes harmlessly).
+            restoreTracker.finish(user.uid)
             if (currentUser()?.uid != user.uid) {
                 return Result.failure(
                     IllegalStateException(
@@ -555,6 +614,7 @@ class AuthManager(context: Context) {
      */
     fun close() {
         scopeGeneration.incrementAndGet()
+        restoreTracker.clear()
         noticeTracker.clear()
         lastScopedUid = null
         lastScopeBound = false
@@ -662,6 +722,9 @@ class AuthManager(context: Context) {
                 }
             }
         } finally {
+            // Sign-out supersedes a restore of the outgoing uid
+            // (a different account's restore is left alone).
+            signingOutUid?.let { restoreTracker.finish(it) }
             // State always reflects reality, even on cancellation
             // (audit L1): pairing cleared + Firebase out must not
             // leave the UI SignedIn.
@@ -683,6 +746,7 @@ class AuthManager(context: Context) {
         ensureAuthListener()
         val user = currentUser()
         if (user == null) {
+            restoreTracker.clear()
             _state.value = initialState()
             if (isConfigured) {
                 // Mirror the listener's signed-out cleanup (audit
@@ -723,16 +787,26 @@ class AuthManager(context: Context) {
             _state.value = AuthState.SignedIn(user)
             return
         }
+        // Restoring guard: a restore/scope for this uid is
+        // already in flight (listener or an earlier refresh) and
+        // will publish SignedIn. Re-marking pending + bumping the
+        // generation here would extend the key-blocked window
+        // and orphan the in-flight publisher.
+        if (!restoreTracker.begin(user.uid)) return
         lastKnownUid = user.uid
         markKeyScopePending(user.uid)
         ConnectorStore.markScopePending(user.uid)
         val generation = scopeGeneration.incrementAndGet()
         scopeExecutor.launch {
-            scopeAccountNow(user.uid)
-            if (scopeGeneration.get() == generation &&
-                currentUser()?.uid == user.uid
-            ) {
-                _state.value = AuthState.SignedIn(user)
+            try {
+                scopeAccountNow(user.uid)
+                if (scopeGeneration.get() == generation &&
+                    currentUser()?.uid == user.uid
+                ) {
+                    _state.value = AuthState.SignedIn(user)
+                }
+            } finally {
+                restoreTracker.finish(user.uid)
             }
         }
     }
@@ -859,5 +933,37 @@ internal class ScopeNoticeTracker {
     fun clear() {
         last = null
         pendingNotice = null
+    }
+}
+
+/**
+ * One in-flight session restore/scope at a time, extracted pure
+ * so it is unit-testable without Android. [begin] returns false
+ * only for a duplicate restore of the SAME uid (the in-flight
+ * job publishes); a different uid supersedes, and [finish] for a
+ * superseded uid is a no-op so a stale job cannot release the
+ * newer account's guard.
+ */
+internal class AuthRestoreTracker {
+    private var restoringUid: String? = null
+
+    @Synchronized
+    fun begin(uid: String): Boolean {
+        if (restoringUid == uid) return false
+        restoringUid = uid
+        return true
+    }
+
+    @Synchronized
+    fun finish(uid: String) {
+        if (restoringUid == uid) restoringUid = null
+    }
+
+    @Synchronized
+    fun restoringUid(): String? = restoringUid
+
+    @Synchronized
+    fun clear() {
+        restoringUid = null
     }
 }

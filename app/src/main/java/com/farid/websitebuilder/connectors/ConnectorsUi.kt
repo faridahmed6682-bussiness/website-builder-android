@@ -16,6 +16,7 @@ import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -33,6 +34,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
@@ -79,6 +81,18 @@ class ConnectorsFragment : Fragment() {
         store = ConnectorStore(requireContext())
         config = ConnectorConfig(requireContext())
         return createConnectorsView(requireContext(), store, config, lifecycleScope)
+    }
+
+    override fun onDestroyView() {
+        // Rotation / host recreation destroys the activity window a
+        // connector dialog is attached to, but AlertDialog does not
+        // dismiss itself: without this the dialog (and, for the
+        // GitHub device flow, its poll) is orphaned on the dead
+        // window while the in-flight guard blocks every retry.
+        // Dismissing here cancels the device-flow poll via its
+        // on-dismiss handler and releases the dialog slot.
+        dismissActiveConnectorDialog(context)
+        super.onDestroyView()
     }
 
     /**
@@ -178,6 +192,12 @@ fun createConnectorsView(
         override fun onViewDetachedFromWindow(v: View) {
             collectJob?.cancel()
             collectJob = null
+            // Same orphan guard as onDestroyView for hosts that
+            // detach the view without destroying the fragment:
+            // a modal dialog must not outlive its host view.
+            // Context-checked so a stale detach cannot kill a
+            // dialog opened by the recreated host.
+            dismissActiveConnectorDialog(context)
         }
     })
     return scroll
@@ -214,6 +234,101 @@ internal fun connectorDialogMayOpen(
     if (previous != null && nowMs - previous < windowMs) return false
     lastOpenedAt[key] = nowMs
     return true
+}
+
+/**
+ * Single active-dialog slot for every dialog this file shows.
+ *
+ * The 1.5s [connectorDialogMayOpen] window only deduplicates rapid
+ * taps on the SAME entry point: different keys (Connect vs Use
+ * token vs Change Client ID vs Disconnect), queued clicks
+ * dispatched after the first dialog opens, and a recreated host
+ * could each stack another modal on top. This slot is the real
+ * stack guard — one connector dialog at a time, released on
+ * dismiss. A dialog opened from another dialog's button passes
+ * [replacingKey] (the parent's key): AlertDialog auto-dismisses
+ * the parent only AFTER the click listener returns, so the child
+ * must be allowed to take the slot over, and the parent's late
+ * dismiss must not clear the child's entry (identity-checked).
+ *
+ * Main-thread only: every show/dismiss/lifecycle call site here
+ * runs on the main thread (lifecycleScope is Main-bound).
+ * The WhatsApp pairing dialog lives in WhatsAppPairing.kt and
+ * exposes no close callback, so it cannot hold the slot; its
+ * entry point still checks the slot before opening.
+ */
+private class ActiveConnectorDialog(
+    val key: String,
+    val context: Context,
+    val dialog: AlertDialog,
+)
+
+private var activeConnectorDialog: ActiveConnectorDialog? = null
+
+/** Slot decision: free, or held by the parent being replaced. Pure. */
+internal fun connectorDialogSlotMayShow(
+    activeKey: String?,
+    replacingKey: String?,
+): Boolean = activeKey == null || activeKey == replacingKey
+
+/** True when a dialog may show now; clears a stale (dismissed) entry. */
+private fun connectorDialogSlotFree(replacingKey: String? = null): Boolean {
+    val active = activeConnectorDialog ?: return true
+    if (!active.dialog.isShowing) {
+        activeConnectorDialog = null
+        return true
+    }
+    return connectorDialogSlotMayShow(active.key, replacingKey)
+}
+
+private fun connectorHostAlive(context: Context): Boolean {
+    val activity = context as? Activity ?: return true
+    return !activity.isFinishing && !activity.isDestroyed
+}
+
+/**
+ * Show [dialog] under the single-dialog slot. Returns false —
+ * showing nothing — when another connector dialog is already up
+ * (and is not the [replacingKey] parent), the host activity is
+ * finishing/destroyed, or the window token is already gone
+ * (rotation raced the tap); callers with acquired state must
+ * release it on false.
+ */
+private fun showConnectorDialog(
+    context: Context,
+    dialog: AlertDialog,
+    key: String,
+    replacingKey: String? = null,
+    onDismiss: () -> Unit = {},
+): Boolean {
+    if (!connectorHostAlive(context)) return false
+    if (!connectorDialogSlotFree(replacingKey)) return false
+    val entry = ActiveConnectorDialog(key, context, dialog)
+    activeConnectorDialog = entry
+    dialog.setOnDismissListener {
+        if (activeConnectorDialog === entry) activeConnectorDialog = null
+        onDismiss()
+    }
+    return try {
+        dialog.show()
+        true
+    } catch (_: WindowManager.BadTokenException) {
+        if (activeConnectorDialog === entry) activeConnectorDialog = null
+        false
+    }
+}
+
+/**
+ * Dismiss the active dialog if it belongs to [hostContext]
+ * (null = any host). The dismiss listener releases the slot and
+ * runs the dialog's own cleanup — for the device flow that
+ * cancels the poll, so rotation cannot orphan it.
+ */
+private fun dismissActiveConnectorDialog(hostContext: Context?) {
+    val active = activeConnectorDialog ?: return
+    if (hostContext != null && active.context !== hostContext) return
+    activeConnectorDialog = null
+    if (active.dialog.isShowing) active.dialog.dismiss()
 }
 
 private fun connectorCard(
@@ -269,14 +384,17 @@ private fun connectorCard(
                 !other.accountLabel.isNullOrBlank() &&
                 other.accountLabel != status.accountLabel
         }
+    // Read once so the status line and the button label below can
+    // never disagree about the pairing state.
+    val whatsAppState = if (def.isShareOnly) {
+        WhatsAppPairingStore(context).load()
+    } else {
+        WhatsAppPairingState.NotConnected
+    }
     card.addView(TextView(context).apply {
         text = statusLineBn(
             def, status, needsConfig, gitHubClientIdSet, googleAccountMismatch,
-            whatsAppState = if (def.isShareOnly) {
-                WhatsAppPairingStore(context).load()
-            } else {
-                WhatsAppPairingState.NotConnected
-            },
+            whatsAppState = whatsAppState,
         )
         textSize = 13f
         setPadding(0, dp(context, 6), 0, dp(context, 8))
@@ -360,6 +478,11 @@ private fun connectorCard(
     // An expired connection must offer reconnect (the status line says
     // "Reconnect"), not only disconnect.
     fun connect() {
+        // A queued second click must not open a dialog (or the
+        // external WhatsApp pairing dialog) over the one already
+        // showing; check before the time guard so a blocked tap
+        // does not consume the rapid-tap window either.
+        if (!connectorDialogSlotFree()) return
         if (!connectorDialogMayOpen(
                 connectorDialogLastOpenedAt, "connect:" + def.id,
                 System.currentTimeMillis(),
@@ -400,7 +523,11 @@ private fun connectorCard(
             // still be disconnected; it just cannot be (re)connected.
             status.connected && !needsReconnect -> "Disconnect"
             !def.available -> "Coming soon"
-            def.isShareOnly -> "Connect WhatsApp"
+            // WhatsApp has no stored credential, so status.connected
+            // is always false: the label must follow the pairing
+            // state, or a connected WhatsApp still offered
+            // "Connect WhatsApp" under a "✓ Connected" status line.
+            def.isShareOnly -> whatsAppConnectButtonLabel(whatsAppState)
             needsReconnect -> "Reconnect"
             isGitHub -> "One-click connect"
             needsConfig -> "Configure"
@@ -552,6 +679,7 @@ private fun connectorCard(
             // Shorter label: the long one ellipsised at 360dp (L4).
             text = "Add workflow"
             setOnClickListener {
+                if (!connectorDialogSlotFree()) return@setOnClickListener
                 if (!connectorDialogMayOpen(
                         connectorDialogLastOpenedAt, "workflow:" + def.id,
                         System.currentTimeMillis(),
@@ -559,7 +687,7 @@ private fun connectorCard(
                 ) {
                     return@setOnClickListener
                 }
-                AlertDialog.Builder(context)
+                val workflowDialog = AlertDialog.Builder(context)
                     .setTitle("Add workflow permission?")
                     .setMessage(
                         "With this permission (workflow scope), the token can " +
@@ -587,10 +715,14 @@ private fun connectorCard(
                         showGitHubDeviceFlow(
                             context, store, config, scope,
                             scopes = GitHubOAuth.WORKFLOW_SCOPES,
+                            replacingDialogKey = "workflow:" + def.id,
                         )
                     }
                     .setNegativeButton("Cancel", null)
-                    .show()
+                    .create()
+                showConnectorDialog(
+                    context, workflowDialog, "workflow:" + def.id,
+                )
             }
         })
     }
@@ -667,6 +799,23 @@ internal fun workflowOptInVisible(
     grantedScopes: List<String>,
 ): Boolean = isGitHub && clientIdSet && "workflow" !in grantedScopes
 
+/**
+ * WhatsApp card button label for the server-confirmed pairing
+ * state. Every label opens the same pairing dialog (connect /
+ * finish pairing / disconnect / send live there), so "Manage"
+ * is the honest connected-state action — never "Connect" under
+ * a connected status line. Pure; unit-testable.
+ */
+internal fun whatsAppConnectButtonLabel(
+    state: WhatsAppPairingState,
+): String = when (state) {
+    is WhatsAppPairingState.Connected -> "Manage WhatsApp"
+    is WhatsAppPairingState.AwaitingCode -> "Finish pairing"
+    is WhatsAppPairingState.ServerUnavailable,
+    is WhatsAppPairingState.Failed -> "Try connect again"
+    WhatsAppPairingState.NotConnected -> "Connect WhatsApp"
+}
+
 internal fun statusLineBn(
     def: ConnectorDef,
     status: ConnectorStatus,
@@ -739,11 +888,12 @@ internal fun statusLineBn(
 
 /** Honest unavailable state: reason + what is needed, no dead flow. */
 private fun showUnavailableDialog(context: Context, def: ConnectorDef) {
-    AlertDialog.Builder(context)
+    val dialog = AlertDialog.Builder(context)
         .setTitle(def.name + " — coming soon")
         .setMessage(def.unavailableReasonBn + "\n\n" + def.tokenHelpBn)
         .setPositiveButton("Got it", null)
-        .show()
+        .create()
+    showConnectorDialog(context, dialog, "unavailable:" + def.id)
 }
 
 /**
@@ -774,7 +924,7 @@ private fun showWhatsAppShareDialog(context: Context, def: ConnectorDef) {
         addView(phoneInput)
         addView(messageInput)
     }
-    AlertDialog.Builder(context)
+    val dialog = AlertDialog.Builder(context)
         .setTitle("Send via WhatsApp")
         .setView(container)
         .setPositiveButton("Open WhatsApp") { _, _ ->
@@ -789,7 +939,8 @@ private fun showWhatsAppShareDialog(context: Context, def: ConnectorDef) {
             }
         }
         .setNegativeButton("Cancel", null)
-        .show()
+        .create()
+    showConnectorDialog(context, dialog, "whatsapp-share:" + def.id)
 }
 
 
@@ -802,7 +953,7 @@ private fun showGitHubConnectOptions(
     scope: LifecycleCoroutineScope,
     rerender: () -> Unit,
 ) {
-    AlertDialog.Builder(context)
+    val dialog = AlertDialog.Builder(context)
         .setTitle("Connect GitHub")
         .setMessage(
             "To connect with one-click sign-in, you need to enter a GitHub OAuth App " +
@@ -811,13 +962,20 @@ private fun showGitHubConnectOptions(
                 "Or connect now with a Personal Access Token.",
         )
         .setPositiveButton("Set Client ID") { _, _ ->
-            showClientIdDialog(context, def, store, config, scope, rerender)
+            showClientIdDialog(
+                context, def, store, config, scope, rerender,
+                replacingDialogKey = "github-options:" + def.id,
+            )
         }
         .setNeutralButton("Connect with token") { _, _ ->
-            showPatDialog(context, def, store, config, scope)
+            showPatDialog(
+                context, def, store, config, scope,
+                replacingDialogKey = "github-options:" + def.id,
+            )
         }
         .setNegativeButton("Cancel", null)
-        .show()
+        .create()
+    showConnectorDialog(context, dialog, "github-options:" + def.id)
 }
 
 /**
@@ -832,7 +990,16 @@ private fun showGitHubDeviceFlow(
     config: ConnectorConfig,
     scope: LifecycleCoroutineScope,
     scopes: List<String> = GitHubOAuth.DEFAULT_SCOPES,
+    replacingDialogKey: String? = null,
 ) {
+    // Rotation/host-gone races: never start a poll whose dialog
+    // cannot show (dead activity, another dialog holding the
+    // slot, or a scope already cancelled by recreation — a job
+    // launched into a cancelled scope never runs its body, so
+    // its finally would never release the in-flight guard and
+    // the button would stay disabled for the process lifetime).
+    if (!connectorHostAlive(context) || !scope.isActive) return
+    if (!connectorDialogSlotFree(replacingDialogKey)) return
     // Pass-5 L5: one device-flow dialog/poll at a time, guarded
     // outside the view tree (rerender twins cannot stack polls
     // that supersede each other with error toasts).
@@ -876,15 +1043,52 @@ private fun showGitHubDeviceFlow(
         .setPositiveButton("Open GitHub page", null)
         .setNegativeButton("Cancel", null)
         .create()
-    val job = scope.launch {
+    // Show FIRST, poll second: previously the job launched before
+    // show(), so a show() failure (BadToken on a rotating host)
+    // left an orphan poll running with no dialog to cancel it,
+    // and a fast code reply could open the browser before the
+    // dialog existed. Any dismiss that is not the flow's own
+    // success/error settle — Cancel, back, host-gone dismissal
+    // from onDestroyView/detach — cancels the poll.
+    var job: Job? = null
+    var flowSettled = false
+    dialog.setOnShowListener {
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            verificationUrl?.let { openUrl(context, it) }
+                ?: toast(context, "The code has not arrived yet; please wait a moment")
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+            job?.cancel()
+            dialog.dismiss()
+        }
+    }
+    dialog.setOnCancelListener { job?.cancel() }
+    val shown = showConnectorDialog(
+        context, dialog, "device-flow",
+        replacingKey = replacingDialogKey,
+        onDismiss = { if (!flowSettled) job?.cancel() },
+    )
+    if (!shown) {
+        connectorUiInFlight.remove("device-flow")
+        return
+    }
+    val pollJob = scope.launch {
         try {
             val device = oauth.startDeviceFlow(scopes)
+            // Cancelled/rotated while the code was in flight:
+            // never open the browser for a dialog that is gone.
+            ensureActive()
+            if (!dialog.isShowing) {
+                oauth.markCancelled()
+                return@launch
+            }
             userCode = device.userCode
             verificationUrl = device.verificationUriComplete ?: device.verificationUri
             codeText.text = device.userCode
             // Open GitHub right away; the button re-opens it if needed.
             openUrl(context, verificationUrl!!)
             val status = oauth.pollForToken(device)
+            flowSettled = true
             dialog.dismiss()
             toast(
                 context,
@@ -895,6 +1099,7 @@ private fun showGitHubDeviceFlow(
             oauth.markCancelled()
             throw e
         } catch (e: Exception) {
+            flowSettled = true
             dialog.dismiss()
             toast(
                 context,
@@ -906,18 +1111,13 @@ private fun showGitHubDeviceFlow(
             connectorUiInFlight.remove("device-flow")
         }
     }
-    dialog.setOnShowListener {
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            verificationUrl?.let { openUrl(context, it) }
-                ?: toast(context, "The code has not arrived yet; please wait a moment")
-        }
-        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
-            job.cancel()
-            dialog.dismiss()
-        }
+    job = pollJob
+    // Release even if the job is cancelled before its body ever
+    // starts (scope dying between the isActive check and launch):
+    // finally inside the body does not run in that case.
+    pollJob.invokeOnCompletion {
+        connectorUiInFlight.remove("device-flow")
     }
-    dialog.setOnCancelListener { job.cancel() }
-    dialog.show()
 }
 
 private fun confirmDisconnect(
@@ -936,6 +1136,7 @@ private fun confirmDisconnect(
     // across the dialog: rotation destroying the dialog without
     // a dismiss callback would strand it and disable the button
     // for the process lifetime.
+    if (!connectorDialogSlotFree()) return
     if (!connectorDialogMayOpen(
             connectorDialogLastOpenedAt, "disconnect-dialog:" + def.id,
             System.currentTimeMillis(),
@@ -948,7 +1149,7 @@ private fun confirmDisconnect(
     val otherGoogleConnected = def.isGoogle && ConnectorDef.GOOGLE_IDS.any { otherId ->
         otherId != def.id && store.status(otherId).connected
     }
-    AlertDialog.Builder(context)
+    val dialog = AlertDialog.Builder(context)
         .setTitle(def.name + " — disconnect?")
         .setMessage(
             buildString {
@@ -1079,12 +1280,15 @@ private fun confirmDisconnect(
         }
         .setNegativeButton("Cancel", null)
         .create()
-        .apply {
-            setOnDismissListener {
-                if (!confirmed) rerender()
-            }
-            show()
-        }
+    // onDismiss also runs on host-gone dismissal, re-enabling the
+    // trigger via rerender instead of stranding it disabled.
+    if (!showConnectorDialog(
+            context, dialog, "disconnect-dialog:" + def.id,
+            onDismiss = { if (!confirmed) rerender() },
+        )
+    ) {
+        rerender()
+    }
 }
 
 private fun showPatDialog(
@@ -1093,6 +1297,7 @@ private fun showPatDialog(
     store: ConnectorStore,
     config: ConnectorConfig,
     scope: LifecycleCoroutineScope,
+    replacingDialogKey: String? = null,
 ) {
     // No consumer yet: never collect/store a token that cannot be used
     // or verified (pass-2 H3). GitHub is the only available PAT path.
@@ -1100,6 +1305,7 @@ private fun showPatDialog(
         showUnavailableDialog(context, def)
         return
     }
+    if (!connectorDialogSlotFree(replacingDialogKey)) return
     if (!connectorDialogMayOpen(
             connectorDialogLastOpenedAt, "pat:" + def.id,
             System.currentTimeMillis(),
@@ -1141,7 +1347,7 @@ private fun showPatDialog(
         }
     }
 
-    AlertDialog.Builder(context)
+    val dialog = AlertDialog.Builder(context)
         .setTitle("Connect ${def.name}")
         .setView(container)
         .setPositiveButton("Connect") { _, _ ->
@@ -1187,7 +1393,11 @@ private fun showPatDialog(
             }
         }
         .setNegativeButton("Cancel", null)
-        .show()
+        .create()
+    showConnectorDialog(
+        context, dialog, "pat:" + def.id,
+        replacingKey = replacingDialogKey,
+    )
 }
 
 private fun showClientIdDialog(
@@ -1197,7 +1407,9 @@ private fun showClientIdDialog(
     config: ConnectorConfig,
     scope: LifecycleCoroutineScope,
     rerender: () -> Unit,
+    replacingDialogKey: String? = null,
 ) {
+    if (!connectorDialogSlotFree(replacingDialogKey)) return
     if (!connectorDialogMayOpen(
             connectorDialogLastOpenedAt, "client-id:" + def.id,
             System.currentTimeMillis(),
@@ -1310,7 +1522,7 @@ private fun showClientIdDialog(
         return true
     }
 
-    AlertDialog.Builder(context)
+    val dialog = AlertDialog.Builder(context)
         .setTitle(def.name + " — configuration")
         .setView(container)
         .setPositiveButton("Save") { _, _ ->
@@ -1343,7 +1555,7 @@ private fun showClientIdDialog(
             if (affected.isEmpty()) {
                 save(rawValue)
             } else {
-                AlertDialog.Builder(context)
+                val confirmDialog = AlertDialog.Builder(context)
                     .setTitle("Changing the Client ID will disconnect connections")
                     .setMessage(
                         "Stored tokens are tied to the old Client ID. When the new ID " +
@@ -1586,11 +1798,27 @@ private fun showClientIdDialog(
                         }
                     }
                     .setNegativeButton("Cancel", null)
-                    .show()
+                    .create()
+                // Takes the slot over from the Client ID dialog
+                // being auto-dismissed; if it somehow cannot
+                // show, say so instead of silently dropping the
+                // save the user just confirmed.
+                if (!showConnectorDialog(
+                        context, confirmDialog,
+                        "client-id-confirm:" + def.id,
+                        replacingKey = "client-id:" + def.id,
+                    )
+                ) {
+                    toast(context, "Client ID was not saved — try again")
+                }
             }
         }
         .setNegativeButton("Cancel", null)
-        .show()
+        .create()
+    showConnectorDialog(
+        context, dialog, "client-id:" + def.id,
+        replacingKey = replacingDialogKey,
+    )
 }
 
 // ---- Pending-disconnect marker (pass-4 M7, ui-rest) ---------------------

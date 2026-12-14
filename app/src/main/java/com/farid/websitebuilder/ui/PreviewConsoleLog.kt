@@ -57,10 +57,22 @@ internal object PreviewConsoleLog {
     ): Entry {
         val raw = message.orEmpty()
         val structured = parseStructured(raw)
+        val text = (structured?.second ?: raw)
+            .take(MAX_MESSAGE_CHARS)
         val entry = Entry(
-            level = normalizeLevel(structured?.first ?: level),
-            message = (structured?.second ?: raw)
-                .take(MAX_MESSAGE_CHARS),
+            // Unsupported imports are stubbed and the site still
+            // renders: a preview limitation, not a site error.
+            // Downgrade centrally so every reporter (fragment,
+            // loader.js structured report, in-page hook) is info
+            // and verify_build never fails on it.
+            level = if (
+                PreviewReactPolicy.isUnsupportedImportsMessage(text)
+            ) {
+                "info"
+            } else {
+                normalizeLevel(structured?.first ?: level)
+            },
+            message = text,
             source = source?.take(300),
             line = line,
             atMs = atMs,
@@ -106,6 +118,13 @@ internal object PreviewConsoleLog {
         entries.asSequence()
             .filter { it.projectKey == projectKey }
             .filter { it.level == "error" || it.level == "warn" }
+            // Belt-and-braces: add() already downgrades these
+            // to info; never let one fail a build check.
+            .filter {
+                !PreviewReactPolicy.isUnsupportedImportsMessage(
+                    it.message,
+                )
+            }
             .map { entry ->
                 val where = if (entry.source.isNullOrBlank()) {
                     ""
@@ -141,16 +160,30 @@ internal object PreviewConsoleLog {
                 text.startsWith("warn:", ignoreCase = true) -> "warn"
                 else -> continue
             }
-            val message = text.substringAfter(':').trim()
+            val rawMessage = text.substringAfter(':').trim()
                 .take(MAX_MESSAGE_CHARS)
-            if (message.isBlank()) continue
+            if (rawMessage.isBlank()) continue
+            // The hook may carry the loader's structured line
+            // verbatim; unwrap it so de-duplication matches the
+            // onConsoleMessage entry (which stores it unwrapped)
+            // and the unsupported-imports downgrade applies.
+            val message = parseStructured(rawMessage)?.second
+                ?: rawMessage
+            val effectiveLevel = if (
+                PreviewReactPolicy.isUnsupportedImportsMessage(message)
+            ) {
+                "info"
+            } else {
+                level
+            }
             val duplicate = entries.any {
-                it.projectKey == projectKey && it.level == level &&
+                it.projectKey == projectKey &&
+                    it.level == effectiveLevel &&
                     it.message == message
             }
             if (duplicate) continue
             // add() re-acquires the same monitor (reentrant).
-            add(level, message, projectKey = projectKey)
+            add(effectiveLevel, message, projectKey = projectKey)
             added++
         }
         return added

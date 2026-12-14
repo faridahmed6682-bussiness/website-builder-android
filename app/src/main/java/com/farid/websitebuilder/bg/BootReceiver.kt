@@ -166,8 +166,20 @@ class ResumeCheckWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
-        postResumePrompts(applicationContext)
-        return Result.success()
+        // A throw here (prefs/DB hiccup right after boot) used to
+        // fail the work outright: the resume prompt then waited for
+        // the next boot/update/process-start, and the 48h expiry
+        // could win. Retry a bounded number of times with
+        // WorkManager's backoff instead; re-posts are
+        // onlyAlertOnce, so a partial first attempt cannot spam.
+        return runCatching { postResumePrompts(applicationContext) }
+            .fold(
+                onSuccess = { Result.success() },
+                onFailure = {
+                    if (runAttemptCount < MAX_ATTEMPTS) Result.retry()
+                    else Result.failure()
+                },
+            )
     }
 
     /**
@@ -193,6 +205,8 @@ class ResumeCheckWorker(
     }
 
     companion object {
+        private const val MAX_ATTEMPTS = 3
+
         /**
          * Post resume / needs-input prompts for the checkpoint plus
          * any persisted queued or deferred jobs (BG-05).
@@ -216,6 +230,13 @@ class ResumeCheckWorker(
             ownerDead: Boolean = false,
             /** Jobs whose prompt the caller just posted (finish tail). */
             excludeJobIds: Set<String> = emptySet(),
+        ) = postResumePromptsInternal(context, ownerDead, excludeJobIds, depth = 0)
+
+        private fun postResumePromptsInternal(
+            context: Context,
+            ownerDead: Boolean,
+            excludeJobIds: Set<String>,
+            depth: Int,
         ) {
             var checkpoint = AgentCheckpoint.load(context)
             val queued = AgentCheckpoint.loadQueue(context)
@@ -226,12 +247,32 @@ class ResumeCheckWorker(
             if (checkpoint != null &&
                 checkpoint.state == AgentCheckpoint.STATE_RUNNING
             ) {
-                if (turnRunning && !ownerDead &&
+                if (turnRunning &&
                     checkpoint.jobId == serviceState.jobId
                 ) {
                     // Live turn owns this checkpoint: leave it (and
-                    // its state) entirely alone.
+                    // its state) entirely alone. This holds even for
+                    // ownerDead callers: boot/update delivery can
+                    // race the user opening the app and starting a
+                    // turn, and converting THAT turn's checkpoint to
+                    // interrupted + prompting it was the same bug
+                    // P4-BG-01 fixed for the live variant. (The FGS
+                    // timeout path publishes idle before calling, so
+                    // its dead job is not "running" here.)
                     checkpoint = null
+                } else if (depth < 2 && checkpointChangedSince(
+                        context, checkpoint,
+                    )
+                ) {
+                    // The slot moved between our snapshot and the
+                    // conversion save below (a turn just started /
+                    // finished): saving the stale job as interrupted
+                    // would overwrite the newer checkpoint. Re-read
+                    // everything and decide again, bounded.
+                    postResumePromptsInternal(
+                        context, ownerDead, excludeJobIds, depth + 1,
+                    )
+                    return
                 } else {
                     // Owner is gone (boot/update/timeout, or a worker
                     // after process death): surface as interrupted,
@@ -279,18 +320,26 @@ class ResumeCheckWorker(
             // post only 2 real prompts while a turn ran).
             val skipped = mutableSetOf<String>()
             skipped.addAll(excludeJobIds)
-            if (turnRunning && !ownerDead) {
-                // Never prompt for the job that is running right now.
+            if (turnRunning) {
+                // Never prompt for the job that is running right
+                // now, whichever variant the caller asked for.
                 serviceState.jobId?.let { skipped.add(it) }
             }
             var promptedCount = 0
             if (checkpoint != null && checkpoint.jobId !in skipped) {
-                promptedCount++
                 skipped.add(checkpoint.jobId)
-                postPrompt(
-                    context, checkpoint.jobId, checkpoint.chatId,
-                    checkpoint.state, checkpoint.updatedAtMs
-                )
+                // Only a prompt that actually posted counts against
+                // the cap: a checkpoint prompt dropped because its
+                // channel was deleted / permission denied must not
+                // starve queued needs-input prompts on a channel
+                // that can still post.
+                if (postPrompt(
+                        context, checkpoint.jobId, checkpoint.chatId,
+                        checkpoint.state, checkpoint.updatedAtMs
+                    )
+                ) {
+                    promptedCount++
+                }
             }
             // Queued/deferred jobs that never held the checkpoint
             // slot: offer each one too (capped so a long queue cannot
@@ -302,15 +351,21 @@ class ResumeCheckWorker(
             // skips them until the turn ends.
             for (entry in queued) {
                 if (promptedCount >= MAX_PROMPTS) break
+                // Still-queued jobs behind a live turn run
+                // automatically (the service rehydrated them into
+                // its pending queue); prompting them is a dead tap
+                // in every variant.
                 if (entry.state == AgentCheckpoint.STATE_QUEUED &&
-                    turnRunning && !ownerDead
+                    turnRunning
                 ) continue
                 if (!skipped.add(entry.job.jobId)) continue
-                promptedCount++
-                postPrompt(
-                    context, entry.job.jobId, entry.job.chatId,
-                    entry.state, entry.updatedAtMs
-                )
+                if (postPrompt(
+                        context, entry.job.jobId, entry.job.chatId,
+                        entry.state, entry.updatedAtMs
+                    )
+                ) {
+                    promptedCount++
+                }
             }
         }
 
@@ -328,6 +383,17 @@ class ResumeCheckWorker(
             postResumePrompts(context, ownerDead = false)
         }
 
+        /** True when the checkpoint slot no longer holds [snapshot]. */
+        private fun checkpointChangedSince(
+            context: Context,
+            snapshot: AgentCheckpoint.Checkpoint,
+        ): Boolean {
+            val fresh = AgentCheckpoint.load(context) ?: return true
+            return fresh.jobId != snapshot.jobId ||
+                fresh.updatedAtMs != snapshot.updatedAtMs ||
+                fresh.state != snapshot.state
+        }
+
         private const val MAX_PROMPTS = 3
 
         /**
@@ -337,13 +403,26 @@ class ResumeCheckWorker(
          * re-offering a deferred prompt after a resume tap that
          * arrived while another turn was running, P5-BG-06).
          */
+        /**
+         * Returns whether the prompt actually posted (false =
+         * permission/channel would have dropped it, or the job was
+         * dismissed after the caller's snapshot was taken).
+         */
         fun postPrompt(
             context: Context,
             jobId: String,
             chatId: String?,
             state: String,
             updatedAtMs: Long = 0L
-        ) {
+        ): Boolean {
+            // A dismiss landing after the caller's queue/checkpoint
+            // snapshot must not be resurrected by this re-post
+            // (P5-BG-02 tombstone, checked at post time).
+            if (updatedAtMs > 0L &&
+                AgentCheckpoint.isDismissed(context, jobId, updatedAtMs)
+            ) {
+                return false
+            }
             val notification: Notification = when (state) {
                 AgentCheckpoint.STATE_NEEDS_INPUT ->
                     Notifications.agentDoneNotification(
@@ -362,7 +441,9 @@ class ResumeCheckWorker(
                         checkpointUpdatedAtMs = updatedAtMs
                     )
             }
-            Notifications.notifySafe(context, Notifications.doneId(jobId), notification)
+            return Notifications.notifySafe(
+                context, Notifications.doneId(jobId), notification
+            )
         }
     }
 }

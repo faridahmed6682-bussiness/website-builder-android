@@ -23,6 +23,8 @@ import com.farid.websitebuilder.core.JsonValue
 import com.farid.websitebuilder.net.ToolDef
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -124,6 +126,17 @@ class MemoryToolStore(
         File(context.applicationContext.filesDir, DIR_NAME),
     )
 
+    init {
+        // A zero/negative cap made eviction remove the just-saved
+        // row while save still reported success.
+        require(maxMemories >= 1) { "maxMemories must be at least 1" }
+        require(maxLessons >= 1) { "maxLessons must be at least 1" }
+        require(maxGoals >= 1) { "maxGoals must be at least 1" }
+        require(maxPendingReminders >= 1) {
+            "maxPendingReminders must be at least 1"
+        }
+    }
+
     private val file: File get() = File(dir, FILE_NAME)
 
     /** Name of the quarantined corrupt file, if recovery happened. */
@@ -147,6 +160,8 @@ class MemoryToolStore(
     ): SaveOutcome<MemoryEntry> {
         val clean = requireCleanText(text, MAX_MEMORY_CHARS, "memory")
         val cleanCategory = category.trim().take(MAX_CATEGORY_CHARS)
+        // Category is replayed into the prompt context block too.
+        if (cleanCategory.isNotBlank()) refuseSecrets(cleanCategory, "memory")
         return synchronized(LOCK) {
             val doc = loadLocked()
             val key = normalize(clean)
@@ -165,12 +180,12 @@ class MemoryToolStore(
             }
             val now = clock()
             val entry = MemoryEntry(
-                id = idGen("mem"), text = clean,
+                id = uniqueIdLocked("mem", doc.memories.map { it.id }.toSet()), text = clean,
                 category = cleanCategory, pinned = pinned,
                 createdAtMs = now, updatedAtMs = now,
             )
             doc.memories += entry
-            evictMemoriesLocked(doc)
+            evictMemoriesLocked(doc, protectId = entry.id)
             writeLocked(doc)
             SaveOutcome(entry, deduped = false)
         }
@@ -216,6 +231,7 @@ class MemoryToolStore(
     ): SaveOutcome<LessonEntry> {
         val clean = requireCleanText(text, MAX_LESSON_CHARS, "lesson")
         val cleanContext = context.trim().take(MAX_CONTEXT_CHARS)
+        if (cleanContext.isNotBlank()) refuseSecrets(cleanContext, "lesson")
         return synchronized(LOCK) {
             val doc = loadLocked()
             val key = normalize(clean)
@@ -233,16 +249,18 @@ class MemoryToolStore(
             }
             val now = clock()
             val entry = LessonEntry(
-                id = idGen("les"), text = clean, context = cleanContext,
+                id = uniqueIdLocked("les", doc.lessons.map { it.id }.toSet()), text = clean, context = cleanContext,
                 createdAtMs = now, updatedAtMs = now,
             )
             doc.lessons += entry
             while (doc.lessons.size > maxLessons) {
-                doc.lessons.removeAt(
-                    doc.lessons.indices.minByOrNull {
-                        doc.lessons[it].updatedAtMs
-                    } ?: 0,
-                )
+                // Never evict the just-saved lesson (clock-backwards
+                // makes it the oldest; see evictMemoriesLocked).
+                val victim = doc.lessons.indices
+                    .filter { doc.lessons[it].id != entry.id }
+                    .minByOrNull { doc.lessons[it].updatedAtMs }
+                    ?: break
+                doc.lessons.removeAt(victim)
             }
             writeLocked(doc)
             SaveOutcome(entry, deduped = false)
@@ -301,9 +319,10 @@ class MemoryToolStore(
                 writeLocked(doc)
                 return@synchronized SaveOutcome(updated, deduped = true)
             }
-            if (doc.goals.size >= maxGoals) {
+            while (doc.goals.size >= maxGoals) {
                 // Make room from finished goals only; never drop an
-                // active goal silently.
+                // active goal silently. Loop: a loaded over-cap doc
+                // must come back within the cap, not stay over it.
                 val finished = doc.goals
                     .filter { it.status != GoalStatus.ACTIVE }
                     .minByOrNull { it.updatedAtMs }
@@ -315,7 +334,7 @@ class MemoryToolStore(
             }
             val now = clock()
             val entry = GoalEntry(
-                id = idGen("goal"), title = cleanTitle,
+                id = uniqueIdLocked("goal", doc.goals.map { it.id }.toSet()), title = cleanTitle,
                 detail = cleanDetail, status = status,
                 createdAtMs = now, updatedAtMs = now,
             )
@@ -345,6 +364,7 @@ class MemoryToolStore(
     ): ReminderEntry {
         val clean = requireCleanText(text, MAX_REMINDER_CHARS, "reminder")
         val cleanTitle = title.trim().take(MAX_REMINDER_TITLE_CHARS)
+        if (cleanTitle.isNotBlank()) refuseSecrets(cleanTitle, "reminder")
         return synchronized(LOCK) {
             val doc = loadLocked()
             val pending = doc.reminders.count {
@@ -357,7 +377,7 @@ class MemoryToolStore(
                 )
             }
             val entry = ReminderEntry(
-                id = idGen("rem"), text = clean, title = cleanTitle,
+                id = uniqueIdLocked("rem", doc.reminders.map { it.id }.toSet()), text = clean, title = cleanTitle,
                 dueAtMs = dueAtMs, createdAtMs = clock(),
             )
             doc.reminders += entry
@@ -471,18 +491,37 @@ class MemoryToolStore(
                     }
                 }
             }
-            sb.toString().trimEnd()
+            // Header alone can exceed a small cap; the cap is a cap.
+            sb.toString().trimEnd().take(maxChars.coerceAtLeast(0))
         }
+
+    /**
+     * Ids are 8 hex chars of a UUID; at hundreds of rows a collision
+     * is plausible and a duplicate id breaks cancel/update-by-id
+     * (first match wins). Regenerate until unique within the list.
+     */
+    private fun uniqueIdLocked(prefix: String, taken: Set<String>): String {
+        repeat(100) {
+            val id = idGen(prefix)
+            if (id.isNotBlank() && id !in taken) return id
+        }
+        return prefix + "-" + UUID.randomUUID().toString()
+    }
 
     // ------------------------------------------------------------- storage
 
-    private fun evictMemoriesLocked(doc: Doc) {
+    private fun evictMemoriesLocked(doc: Doc, protectId: String = "") {
         while (doc.memories.size > maxMemories) {
             // Oldest non-pinned goes first; pinned only when all are.
-            val victim = doc.memories.indices
+            // The just-saved row is never the victim: with the clock
+            // set backwards it is the "oldest" and save would report
+            // success for a row that was never persisted.
+            val candidates = doc.memories.indices
+                .filter { doc.memories[it].id != protectId }
+            val victim = candidates
                 .filter { !doc.memories[it].pinned }
                 .minByOrNull { doc.memories[it].updatedAtMs }
-                ?: doc.memories.indices.minByOrNull {
+                ?: candidates.minByOrNull {
                     doc.memories[it].updatedAtMs
                 }
                 ?: return
@@ -496,89 +535,200 @@ class MemoryToolStore(
             .filter { it.status != ReminderStatus.PENDING }
             .sortedByDescending { maxOf(it.firedAtMs, it.createdAtMs) }
         if (finished.size > MAX_REMINDER_HISTORY) {
-            doc.reminders.removeAll(
-                finished.drop(MAX_REMINDER_HISTORY).toSet(),
-            )
+            // Index-based: removeAll(set) also drops equal-valued
+            // duplicates that were meant to be kept.
+            val dropIds = finished.drop(MAX_REMINDER_HISTORY)
+                .map { it.id }.toSet()
+            var dropped = 0
+            val excess = finished.size - MAX_REMINDER_HISTORY
+            doc.reminders.removeAll {
+                it.status != ReminderStatus.PENDING && it.id in dropIds &&
+                    dropped++ < excess
+            }
         }
     }
 
     private fun loadLocked(): Doc {
         val f = file
-        if (!f.isFile) return Doc()
-        val text = runCatching { f.readText(Charsets.UTF_8) }
-            .getOrNull()
-        val root = text?.let { Json.parseOrNull(it)?.asObject() }
-        if (root == null) {
+        if (f.isFile && f.length() <= MAX_STORE_BYTES) {
+            val text = runCatching { f.readText(Charsets.UTF_8) }
+                .getOrNull()
+            val doc = text?.let { parseDoc(it) }
+            if (doc != null) {
+                // Sweep tmp writes older than the landed main file:
+                // recovering one after a later corruption would
+                // resurrect rows (e.g. a cancelled reminder) that
+                // the landed writes already superseded.
+                dir.listFiles()?.forEach { child ->
+                    if (child.name.startsWith("$FILE_NAME.tmp-") &&
+                        child.lastModified() <= f.lastModified()
+                    ) {
+                        runCatching { child.delete() }
+                    }
+                }
+                return doc
+            }
+            // Unreadable/corrupt primary: a complete fsynced tmp
+            // from a killed write is newer truth than quarantining
+            // everything and starting empty.
+            recoverTmpLocked()?.let { return it }
             quarantineLocked(f)
             return Doc()
         }
+        if (f.exists()) {
+            // Oversized (or a directory/symlink target that is not a
+            // regular file): never read unbounded into memory, and
+            // never silently start empty over it.
+            recoverTmpLocked()?.let { return it }
+            if (f.isFile) quarantineLocked(f)
+            return Doc()
+        }
+        // Main file absent: crash between tmp fsync and rename (or
+        // a rename that never landed) leaves a complete tmp.
+        return recoverTmpLocked() ?: Doc()
+    }
+
+    /** Newest complete tmp write, promoted to the main file. */
+    private fun recoverTmpLocked(): Doc? {
+        val mainStamp = if (file.exists()) file.lastModified() else 0L
+        val tmps = dir.listFiles()
+            ?.filter {
+                it.isFile && it.name.startsWith("$FILE_NAME.tmp-") &&
+                    it.length() in 1..MAX_STORE_BYTES &&
+                    it.lastModified() >= mainStamp
+            }
+            ?.sortedByDescending { it.lastModified() }
+            ?: return null
+        for (tmp in tmps) {
+            val text = runCatching { tmp.readText(Charsets.UTF_8) }
+                .getOrNull() ?: continue
+            val doc = parseDoc(text) ?: continue
+            runCatching {
+                Files.move(
+                    tmp.toPath(), file.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+            return doc
+        }
+        return null
+    }
+
+    private fun parseDoc(text: String): Doc? {
+        val root = Json.parseOrNull(text)?.asObject() ?: return null
         fun arr(key: String): List<JsonValue.Obj> =
             (root[key]?.asArray()?.items ?: emptyList())
                 .mapNotNull { it.asObject() }
+        // Loaded state is normalised to the same caps writes enforce:
+        // a hand-edited/corrupt-but-parseable doc must not persist
+        // unbounded lists, duplicate ids (cancel/update hit the
+        // first match only) or future stamps that win every
+        // eviction/ordering comparison forever.
+        val now = clock()
+        fun stamp(o: JsonValue.Obj, key: String): Long =
+            o.optLong(key).coerceIn(0L, now)
+        val memories = arr("memories").mapNotNull { o ->
+            val id = o.optString("id").take(MAX_ID_CHARS)
+            val t = o.optString("text").take(MAX_MEMORY_CHARS)
+            if (id.isBlank() || t.isBlank()) null else MemoryEntry(
+                id = id, text = t,
+                category = o.optString("category")
+                    .take(MAX_CATEGORY_CHARS),
+                pinned = o.optBoolean("pinned"),
+                createdAtMs = stamp(o, "createdAtMs"),
+                updatedAtMs = stamp(o, "updatedAtMs"),
+            )
+        }.distinctBy { it.id }
+            .sortedWith(
+                compareByDescending<MemoryEntry> { it.pinned }
+                    .thenByDescending { it.updatedAtMs },
+            )
+            .take(maxMemories)
+            .sortedBy { it.createdAtMs }
+        val lessons = arr("lessons").mapNotNull { o ->
+            val id = o.optString("id").take(MAX_ID_CHARS)
+            val t = o.optString("text").take(MAX_LESSON_CHARS)
+            if (id.isBlank() || t.isBlank()) null else LessonEntry(
+                id = id, text = t,
+                context = o.optString("context").take(MAX_CONTEXT_CHARS),
+                createdAtMs = stamp(o, "createdAtMs"),
+                updatedAtMs = stamp(o, "updatedAtMs"),
+            )
+        }.distinctBy { it.id }
+            .sortedByDescending { it.updatedAtMs }
+            .take(maxLessons)
+            .sortedBy { it.createdAtMs }
+        val goals = arr("goals").mapNotNull { o ->
+            val id = o.optString("id").take(MAX_ID_CHARS)
+            val t = o.optString("title").take(MAX_GOAL_TITLE_CHARS)
+            if (id.isBlank() || t.isBlank()) null else GoalEntry(
+                id = id, title = t,
+                detail = o.optString("detail")
+                    .take(MAX_GOAL_DETAIL_CHARS),
+                status = runCatching {
+                    GoalStatus.valueOf(
+                        o.optString("status").uppercase(),
+                    )
+                }.getOrDefault(GoalStatus.ACTIVE),
+                createdAtMs = stamp(o, "createdAtMs"),
+                updatedAtMs = stamp(o, "updatedAtMs"),
+            )
+        }.distinctBy { it.id }
+            .sortedWith(
+                compareBy<GoalEntry> { it.status.ordinal }
+                    .thenByDescending { it.updatedAtMs },
+            )
+            .take(maxGoals)
+        val reminders = arr("reminders").mapNotNull { o ->
+            val id = o.optString("id").take(MAX_ID_CHARS)
+            val t = o.optString("text").take(MAX_REMINDER_CHARS)
+            if (id.isBlank() || t.isBlank()) null else ReminderEntry(
+                id = id, text = t,
+                title = o.optString("title")
+                    .take(MAX_REMINDER_TITLE_CHARS),
+                dueAtMs = o.optLong("dueAtMs").coerceAtLeast(0L),
+                status = runCatching {
+                    ReminderStatus.valueOf(
+                        o.optString("status").uppercase(),
+                    )
+                }.getOrDefault(ReminderStatus.PENDING),
+                createdAtMs = stamp(o, "createdAtMs"),
+                firedAtMs = stamp(o, "firedAtMs"),
+                delivered = o.optBoolean("delivered"),
+            )
+        }.distinctBy { it.id }
+        // Pending reminders are never dropped by the load cap (they
+        // are future user commitments); finished history is capped.
+        val pending = reminders
+            .filter { it.status == ReminderStatus.PENDING }
+        val finished = reminders
+            .filter { it.status != ReminderStatus.PENDING }
+            .sortedByDescending { maxOf(it.firedAtMs, it.createdAtMs) }
+            .take(MAX_REMINDER_HISTORY)
         return Doc(
-            memories = arr("memories").mapNotNull { o ->
-                val id = o.optString("id")
-                val t = o.optString("text")
-                if (id.isBlank() || t.isBlank()) null else MemoryEntry(
-                    id = id, text = t,
-                    category = o.optString("category"),
-                    pinned = o.optBoolean("pinned"),
-                    createdAtMs = o.optLong("createdAtMs"),
-                    updatedAtMs = o.optLong("updatedAtMs"),
-                )
-            }.toMutableList(),
-            lessons = arr("lessons").mapNotNull { o ->
-                val id = o.optString("id")
-                val t = o.optString("text")
-                if (id.isBlank() || t.isBlank()) null else LessonEntry(
-                    id = id, text = t,
-                    context = o.optString("context"),
-                    createdAtMs = o.optLong("createdAtMs"),
-                    updatedAtMs = o.optLong("updatedAtMs"),
-                )
-            }.toMutableList(),
-            goals = arr("goals").mapNotNull { o ->
-                val id = o.optString("id")
-                val t = o.optString("title")
-                if (id.isBlank() || t.isBlank()) null else GoalEntry(
-                    id = id, title = t,
-                    detail = o.optString("detail"),
-                    status = runCatching {
-                        GoalStatus.valueOf(
-                            o.optString("status").uppercase(),
-                        )
-                    }.getOrDefault(GoalStatus.ACTIVE),
-                    createdAtMs = o.optLong("createdAtMs"),
-                    updatedAtMs = o.optLong("updatedAtMs"),
-                )
-            }.toMutableList(),
-            reminders = arr("reminders").mapNotNull { o ->
-                val id = o.optString("id")
-                val t = o.optString("text")
-                if (id.isBlank() || t.isBlank()) null else ReminderEntry(
-                    id = id, text = t,
-                    title = o.optString("title"),
-                    dueAtMs = o.optLong("dueAtMs"),
-                    status = runCatching {
-                        ReminderStatus.valueOf(
-                            o.optString("status").uppercase(),
-                        )
-                    }.getOrDefault(ReminderStatus.PENDING),
-                    createdAtMs = o.optLong("createdAtMs"),
-                    firedAtMs = o.optLong("firedAtMs"),
-                    delivered = o.optBoolean("delivered"),
-                )
-            }.toMutableList(),
+            memories = memories.toMutableList(),
+            lessons = lessons.toMutableList(),
+            goals = goals.toMutableList(),
+            reminders = (pending + finished).toMutableList(),
         )
     }
 
     private fun quarantineLocked(f: File) {
+        // Unique name: a same-millisecond second corruption must not
+        // rename over (destroy) the first quarantined copy.
         val aside = File(
-            dir, "$FILE_NAME.corrupt-${clock()}",
+            dir,
+            "$FILE_NAME.corrupt-${clock()}-${System.nanoTime()}",
         )
         if (runCatching { f.renameTo(aside) }.getOrDefault(false)) {
             recoveredCorruptFile = aside.name
         }
+        // Bounded: quarantined docs hold private memory text.
+        dir.listFiles()
+            ?.filter { it.name.startsWith("$FILE_NAME.corrupt-") }
+            ?.sortedBy { it.lastModified() }
+            ?.dropLast(MAX_QUARANTINE_FILES)
+            ?.forEach { runCatching { it.delete() } }
     }
 
     private fun writeLocked(doc: Doc) {
@@ -623,18 +773,35 @@ class MemoryToolStore(
                 },
             ),
         )
-        val tmp = File(dir, "$FILE_NAME.tmp")
-        FileOutputStream(tmp).use { out ->
-            out.write(payload.toByteArray(Charsets.UTF_8))
-            out.channel.force(true)
-        }
-        if (!tmp.renameTo(file)) {
-            // Rename-over can fail on some filesystems; the tmp is
-            // complete and fsynced, so replace then rename.
-            file.delete()
-            check(tmp.renameTo(file)) {
-                "Could not persist memory store."
+        // Unique tmp (a fixed name let a second process truncate
+        // this write mid-flight) and move-replace WITHOUT deleting
+        // the original first: delete-then-rename left NO store at
+        // all when the second rename failed, and the orphaned tmp
+        // was ignored on load — total memory loss.
+        val tmp = File(
+            dir, "$FILE_NAME.tmp-${System.nanoTime()}",
+        )
+        try {
+            FileOutputStream(tmp).use { out ->
+                out.write(payload.toByteArray(Charsets.UTF_8))
+                out.flush()
+                out.channel.force(true)
             }
+            if (!tmp.renameTo(file)) {
+                Files.move(
+                    tmp.toPath(), file.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+            runCatching {
+                java.nio.channels.FileChannel.open(
+                    dir.toPath(),
+                    java.nio.file.StandardOpenOption.READ,
+                ).use { it.force(true) }
+            }
+        } catch (e: Exception) {
+            tmp.delete()
+            throw e
         }
     }
 
@@ -657,6 +824,11 @@ class MemoryToolStore(
         const val DEFAULT_READ_LIMIT = 20
         const val MAX_READ_LIMIT = 50
         const val MAX_CONTEXT_BLOCK_CHARS = 4_000
+        private const val MAX_ID_CHARS = 500
+        private const val MAX_QUARANTINE_FILES = 3
+
+        /** Hard read cap; capped lists keep a legit doc far below. */
+        private const val MAX_STORE_BYTES = 8L * 1024 * 1024
 
         private val LOCK = Any()
 
@@ -1012,13 +1184,14 @@ class MemoryToolExecutor(
                 "(${Instant.ofEpochMilli(now)})."
         }
         val dueAtMs = atMs ?: (now + (delayMinutes!! * 60_000.0).toLong())
-        require(dueAtMs > now) {
-            "Reminder time is in the past. Current time is $now " +
-                "epoch ms (${Instant.ofEpochMilli(now)}); " +
-                "requested ${Instant.ofEpochMilli(dueAtMs)}."
-        }
-        require(dueAtMs - now <= MAX_REMINDER_HORIZON_MS) {
-            "Reminders can be at most 366 days ahead."
+        // Range-check BEFORE formatting an Instant: an extreme
+        // at_epoch_ms (Long.MAX_VALUE) overflowed dueAtMs - now,
+        // passed the horizon check, was persisted + scheduled, and
+        // only then threw formatting the result.
+        require(dueAtMs > now && dueAtMs - now <= MAX_REMINDER_HORIZON_MS) {
+            "Reminder time must be in the future and at most 366 " +
+                "days ahead. Current time is $now epoch ms " +
+                "(${Instant.ofEpochMilli(now)})."
         }
         val entry = store.addReminder(
             text = args.requireString("text"),
@@ -1128,6 +1301,10 @@ class MemoryToolExecutor(
 
     // ------------------------------------------------------------ helpers
 
+    private fun safeInstant(ms: Long): String =
+        runCatching { Instant.ofEpochMilli(ms).toString() }
+            .getOrDefault("")
+
     private fun result(vararg pairs: Pair<String, Any?>): String =
         Json.stringify(linkedMapOf(*pairs))
 
@@ -1135,27 +1312,30 @@ class MemoryToolExecutor(
         linkedMapOf(
             "id" to m.id, "text" to m.text, "category" to m.category,
             "pinned" to m.pinned,
-            "updated_at" to Instant.ofEpochMilli(m.updatedAtMs).toString(),
+            "updated_at" to safeInstant(m.updatedAtMs),
         )
 
     private fun lessonJson(l: LessonEntry): Map<String, Any?> =
         linkedMapOf(
             "id" to l.id, "text" to l.text, "context" to l.context,
-            "updated_at" to Instant.ofEpochMilli(l.updatedAtMs).toString(),
+            "updated_at" to safeInstant(l.updatedAtMs),
         )
 
     private fun goalJson(g: GoalEntry): Map<String, Any?> =
         linkedMapOf(
             "id" to g.id, "title" to g.title, "detail" to g.detail,
             "status" to g.status.name.lowercase(),
-            "updated_at" to Instant.ofEpochMilli(g.updatedAtMs).toString(),
+            "updated_at" to safeInstant(g.updatedAtMs),
         )
 
     private fun reminderJson(r: ReminderEntry): Map<String, Any?> =
         linkedMapOf(
             "id" to r.id, "text" to r.text, "title" to r.title,
             "due_at_epoch_ms" to r.dueAtMs,
-            "due_at" to Instant.ofEpochMilli(r.dueAtMs).toString(),
+            // A loaded extreme due stamp must not throw listing.
+            "due_at" to runCatching {
+                Instant.ofEpochMilli(r.dueAtMs).toString()
+            }.getOrDefault(""),
             "status" to r.status.name.lowercase(),
             "delivered" to r.delivered,
         )

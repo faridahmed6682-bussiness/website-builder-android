@@ -808,3 +808,93 @@ class ExtraBuildToolsTest {
         assertTrue(result.contains("only step"))
     }
 }
+
+/** Website-build fixes: CRLF replace, analyze honesty, image URL. */
+class ExtraBuildToolsBuildFixTest {
+
+    @get:Rule
+    val tmp = TemporaryFolder()
+
+    private fun project(): ProjectFiles =
+        ProjectFiles(File(tmp.root, "project"))
+
+    private fun exec(
+        files: ProjectFiles,
+        name: String,
+        json: String,
+        fetcher: ExtraImageFetcher = ExtraImageFetcher {
+            throw ProjectFileException("no network in tests")
+        },
+    ): String = runBlocking {
+        ExtraBuildTools.execute(
+            files, name, Json.parse(json).asObject()!!,
+            imageFetcher = fetcher, nowMs = 1_700_000_000_000L,
+        )
+    }
+
+    @Test
+    fun `multi replace matches lf snippet in crlf file`() {
+        val files = project()
+        File(files.root, "src").mkdirs()
+        File(files.root, "src/App.tsx").writeText(
+            "line one\r\nline two\r\n",
+        )
+        val result = exec(
+            files,
+            ExtraBuildTools.MULTI_REPLACE,
+            """{"path":"src/App.tsx","replacements":[
+                {"old_text":"line one\nline two",
+                 "new_text":"line one\nline 2"}]}""",
+        )
+        assertTrue(result.contains("applied 1"))
+        assertEquals(
+            "line one\r\nline 2\r\n",
+            File(files.root, "src/App.tsx").readText(),
+        )
+    }
+
+    @Test
+    fun `analyze sees tailwind cdn and invalid manifest`() {
+        val files = project()
+        files.write(
+            "index.html",
+            "<html><head><title>Shop</title>" +
+                "<script src=\"https://cdn.tailwindcss.com\">" +
+                "</script></head><body></body></html>",
+        )
+        files.write("package.json", "{not json")
+        val result = exec(
+            files, ExtraBuildTools.ANALYZE_PROJECT, "{}",
+        )
+        assertTrue(result, result.contains("Tailwind CSS"))
+        assertTrue(result, result.contains("invalid/unreadable"))
+        assertFalse(result.contains("package.json: none"))
+    }
+
+    @Test
+    fun `plan schema advertises step statuses`() {
+        val plan = ExtraBuildTools.toolDefs()
+            .first { it.name == ExtraBuildTools.PLAN }
+        assertTrue(plan.parametersJson.contains("in_progress"))
+        assertTrue(plan.parametersJson.contains("completed"))
+    }
+
+    @Test
+    fun `generated public image reference drops public prefix`() {
+        val files = project()
+        val png = ByteArray(2_048)
+        byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        ).copyInto(png)
+        val result = exec(
+            files,
+            ExtraBuildTools.GENERATE_IMAGE,
+            """{"prompt":"hero","path":"public/generated/hero.png"}""",
+            fetcher = ExtraImageFetcher { png },
+        )
+        assertTrue(result, result.contains("\"/generated/hero.png\""))
+        assertFalse(
+            result.contains("![generated image](public/"),
+        )
+    }
+}

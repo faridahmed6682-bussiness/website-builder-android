@@ -50,15 +50,21 @@ interface LiveCallListener {
      * WHY the call is idle instead of "কথা বলতে ট্যাপ করুন".
      */
     fun onFocusSuspendedChanged(suspended: Boolean) {}
+    /**
+     * Realtime Gemini Live transport actually running (true) vs
+     * tap-to-talk (false, incl. after a transport failure fallback):
+     * the panel labels its tap button from this — in Live mode a tap
+     * interrupts playback, it does not stop-and-send an utterance.
+     */
+    fun onLiveTransportChanged(active: Boolean) {}
 }
 
 /**
  * Gemini Live (bidirectional WebSocket audio) transport port.
  *
- * Not implemented in this slice: it needs a live-audio model + key from the
- * owner's pool and PCM capture/playback plumbing. The stub below says so
- * plainly and [LiveCall] falls back to tap-to-talk instead of pretending a
- * realtime call is running.
+ * Implemented by GeminiLiveClient when an own Gemini key is available;
+ * the stub below says so plainly when it is not, and [LiveCall] falls
+ * back to tap-to-talk instead of pretending a realtime call is running.
  */
 interface GeminiLiveTransport {
     val isAvailable: Boolean
@@ -67,6 +73,7 @@ interface GeminiLiveTransport {
     suspend fun stop()
     fun setMuted(value: Boolean) {}
     fun setSuspended(value: Boolean) {}
+    fun setDucked(value: Boolean) {}
     fun interrupt() {}
 }
 
@@ -74,8 +81,8 @@ interface GeminiLiveTransport {
  * Realtime Live transport seam, ordered by [models] (owner order:
  * gemini-4-live first, gemini-3.8-live fallback — see
  * Providers.liveCallChain for the site-catalog verification).
- * The PCM/WebSocket client is not built yet, so this transport is
- * honestly unavailable: [LiveCall.startWithTransport] names the
+ * Used only when no own-key lease provider is wired, so this
+ * transport is honestly unavailable: [LiveCall.startWithTransport] names the
  * models it could not connect and falls back to tap-to-talk, which
  * runs the full agent/tool path. It never pretends a realtime
  * Gemini Live session is running.
@@ -222,7 +229,15 @@ class LiveCall(
     private val bengali: Locale = Locale.forLanguageTag("bn-BD")
 
     /** Begin the loop: greet-free, straight to listening (user tapped call). */
-    fun start() {
+    fun start() = startInternal(preserveCallState = false)
+
+    /**
+     * [preserveCallState] is the transport-failure fallback: the user
+     * may have muted, or a GSM call may hold focus, while Gemini Live
+     * was connecting — resetting those here reopened the mic against
+     * the mute / over the other call.
+     */
+    private fun startInternal(preserveCallState: Boolean) {
         post {
             if (released) return@post
             // Idempotent: a second start while the loop is mid-turn would
@@ -233,18 +248,20 @@ class LiveCall(
             callActive = true
             // Fresh per-call state (pass-2 L3): reuse after a muted /
             // errored call must not start silent or instantly erroring.
-            muted = false
+            if (!preserveCallState) {
+                muted = false
+                ducked = false
+                routeHeld = false
+                routeHeldSinceMs = 0L
+                routeHoldWarned = false
+                focusSuspended = false
+                focusTimeoutNotified = false
+            }
             consecutiveErrors = 0
             fatalReported = false
             recognitionLanguageIndex = 0
-            ducked = false
             speechInterrupted = false
-            routeHeld = false
-            routeHeldSinceMs = 0L
-            routeHoldWarned = false
             idleWarned = false
-            focusSuspended = false
-            focusTimeoutNotified = false
             ttsErrorReported.clear()
             touchActivity()
             ensureBridge()
@@ -259,6 +276,7 @@ class LiveCall(
                 return@post
             }
             startListening()
+            if (muted || focusSuspended) setPhase(LiveCallPhase.IDLE)
         }
     }
 
@@ -297,8 +315,17 @@ class LiveCall(
                 idleWarned = false
             }
             // Realtime transport activity is invisible here (pass-4
-            // L10); a running transport counts as activity.
-            if (transport != null) touchActivity()
+            // L10); a running transport counts as activity — but a
+            // muted/suspended one must not defeat the muted idle /
+            // focus bounds forever.
+            if (VoiceCommands.transportCountsAsWatchdogActivity(
+                    transportRunning = transport != null,
+                    muted = muted,
+                    focusSuspended = focusSuspended,
+                )
+            ) {
+                touchActivity()
+            }
             // Pass-4 L11: a deliberately muted call gets a longer
             // idle budget than a silent open mic.
             val idleTimeout = if (muted) MUTED_IDLE_TIMEOUT_MS
@@ -320,11 +347,19 @@ class LiveCall(
                     // The muted idle timeout then ends a forgotten call.
                     routeHeldSinceMs = 0L
                     routeHoldWarned = false
-                    listener.onError(
-                        "The previous reply was not spoken because the headset was removed — " +
-                            "unmute and say it again."
-                    )
-                    completeSpeech(dropHeld = true)
+                    if (transport != null && currentSpeech == null) {
+                        // Live mode: nothing held to drop; the route
+                        // stays held (muted) until unmute resumes it.
+                        listener.onError(
+                            "Still muted after the headset was removed — unmute to continue the call."
+                        )
+                    } else {
+                        listener.onError(
+                            "The previous reply was not spoken because the headset was removed — " +
+                                "unmute and say it again."
+                        )
+                        completeSpeech(dropHeld = true)
+                    }
                     mainHandler.postDelayed(this, IDLE_CHECK_MS)
                 }
                 routeAction == VoiceCommands.RouteHoldAction.WARN -> {
@@ -410,33 +445,64 @@ class LiveCall(
             (transport as? UnavailableGeminiLiveTransport)?.let {
                 listener.onError(it.fallbackNotice())
             }
+            listener.onLiveTransportChanged(false)
             start()
             return
         }
-        // Keep the reference and mark active BEFORE start (pass-2 M2),
-        // so stop()/release() can always stop a streaming transport.
-        this.transport = transport
-        callActive = true
-        touchActivity()
-        startIdleWatchdog()
-        setPhase(LiveCallPhase.LISTENING)
-        scope.launch {
-            try {
-                transport.start(listener)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // Pass-4 L10: a hung-up/released call must not be
-                // resurrected by a late transport failure.
-                if (released || !callActive ||
-                    this@LiveCall.transport !== transport
-                ) {
-                    return@launch
+        post {
+            if (released) return@post
+            // Idempotent like start(): a second transport start over a
+            // running call would double-stream the microphone.
+            if (callActive && phase != LiveCallPhase.IDLE &&
+                phase != LiveCallPhase.ERROR
+            ) {
+                return@post
+            }
+            // Keep the reference and mark active BEFORE start (pass-2
+            // M2), so stop()/release() can always stop it. Fresh
+            // per-call state too: a reused instance must not inherit
+            // the previous call's mute/focus/route state (the service
+            // replays any real setup-window focus/noisy event after).
+            this.transport = transport
+            callActive = true
+            muted = false
+            consecutiveErrors = 0
+            fatalReported = false
+            recognitionLanguageIndex = 0
+            ducked = false
+            speechInterrupted = false
+            routeHeld = false
+            routeHeldSinceMs = 0L
+            routeHoldWarned = false
+            idleWarned = false
+            focusSuspended = false
+            focusTimeoutNotified = false
+            ttsErrorReported.clear()
+            touchActivity()
+            startIdleWatchdog()
+            setPhase(LiveCallPhase.LISTENING)
+            listener.onLiveTransportChanged(true)
+            scope.launch {
+                try {
+                    transport.start(listener)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Pass-4 L10: a hung-up/released call must not be
+                    // resurrected by a late transport failure.
+                    if (released || !callActive ||
+                        this@LiveCall.transport !== transport
+                    ) {
+                        return@launch
+                    }
+                    this@LiveCall.transport = null
+                    listener.onLiveTransportChanged(false)
+                    listener.onError("Live connection failed — the conversation will continue in tap-to-talk mode.")
+                    callActive = false
+                    // Preserve mute/focus/route state the user/system
+                    // set while Live was running (see startInternal).
+                    startInternal(preserveCallState = true)
                 }
-                this@LiveCall.transport = null
-                listener.onError("Live connection failed — the conversation will continue in tap-to-talk mode.")
-                callActive = false
-                start()
             }
         }
     }
@@ -480,13 +546,21 @@ class LiveCall(
                 return@post
             }
             callActive = true
+            if (transport != null) {
+                // Live mode: the mic streams continuously; a tap only
+                // cuts playback. Falling through to the recognizer
+                // branches opened a second microphone path competing
+                // with the Live capture.
+                transport?.interrupt()
+                if (phase == LiveCallPhase.SPEAKING) {
+                    setPhase(LiveCallPhase.LISTENING)
+                }
+                return@post
+            }
             ensureBridge()
             when (phase) {
                 LiveCallPhase.LISTENING -> {
-                    if (transport != null) {
-                        transport?.interrupt()
-                        setPhase(LiveCallPhase.LISTENING)
-                    } else if (recognizerActive) {
+                    if (recognizerActive) {
                         finalizing = true
                         recognizer?.stopListening()
                     } else if (lastPartialText.isNotBlank()) {
@@ -555,7 +629,18 @@ class LiveCall(
                 ) {
                     speakHeld(held.first, held.second)
                 }
+                // Noisy-route hold on the Live transport ends at
+                // unmute too (unless focus still suspends the call).
+                if (transport != null && !focusSuspended) {
+                    transport?.setSuspended(false)
+                    // Mute/noisy demoted LISTENING to IDLE; Live mode
+                    // has no recognizer reopen to restore the phase.
+                    if (phase == LiveCallPhase.IDLE) {
+                        setPhase(LiveCallPhase.LISTENING)
+                    }
+                }
                 // Reopen the command channel even mid-think/mid-speech.
+                // (No-op in Live mode: startListening is transport-guarded.)
                 startListening()
             }
         }
@@ -585,6 +670,7 @@ class LiveCall(
             // or leave later utterances quiet forever.
             ducked = false
             duckSeq++
+            transport?.setDucked(false)
             // Pass-4 H1: only speech actually cut/held here may be
             // re-spoken on GAIN.
             if (currentSpeech != null && speechWaiter != null) {
@@ -622,6 +708,7 @@ class LiveCall(
      * AUDIOFOCUS_GAIN to setDucked(false) + [resumeAfterAudioFocus].
      */
     fun setDucked(ducked: Boolean) {
+        transport?.setDucked(ducked)
         post {
             if (released) return@post
             this.ducked = ducked
@@ -632,7 +719,12 @@ class LiveCall(
             val seq = ++duckSeq
             if (ducked) {
                 mainHandler.postDelayed(
-                    { if (seq == duckSeq) this.ducked = false },
+                    {
+                        if (seq == duckSeq) {
+                            this.ducked = false
+                            transport?.setDucked(false)
+                        }
+                    },
                     DUCK_TIMEOUT_MS,
                 )
             }
@@ -660,6 +752,18 @@ class LiveCall(
             // blast the speaker); with nothing speaking or queued there
             // is nothing to hold and no stale re-speak later. The
             // staleness clock starts when speech is actually held.
+            // Live transport: model audio must stop blasting the
+            // builtin speaker too, and stay held until unmute (mute
+            // alone only stopped the mic stream).
+            if (transport != null) {
+                transport?.interrupt()
+                transport?.setSuspended(true)
+                if (routeHeldSinceMs == 0L) {
+                    routeHeldSinceMs = SystemClock.elapsedRealtime()
+                    routeHoldWarned = false
+                }
+                routeHeld = true
+            }
             val hasCurrent = currentSpeech != null && speechWaiter != null
             if (VoiceCommands.shouldSetRouteHold(
                     hasCurrentSpeech = hasCurrent,
@@ -709,11 +813,15 @@ class LiveCall(
             if (!focusSuspended) {
                 ducked = false
                 duckSeq++
+                transport?.setDucked(false)
                 return@post
             }
             focusSuspended = false
             focusTimeoutNotified = false
-            transport?.setSuspended(false)
+            // A noisy-route hold still owns the transport suspension
+            // until unmute; focus GAIN alone must not blast the speaker.
+            if (!routeHeld) transport?.setSuspended(false)
+            transport?.setDucked(false)
             listener.onFocusSuspendedChanged(false)
             ducked = false
             duckSeq++
@@ -731,6 +839,8 @@ class LiveCall(
                         muted = muted,
                         routeHeld = routeHeld,
                     ) -> speakHeld(held.first, held.second)
+                transport != null && callActive && !muted && !routeHeld ->
+                    setPhase(LiveCallPhase.LISTENING)
                 resumeListening && callActive && !muted -> startListening()
             }
         }
@@ -751,6 +861,7 @@ class LiveCall(
             mainHandler.removeCallbacks(idleWatchdog)
             restartSeq++
             stopTransport()
+            listener.onLiveTransportChanged(false)
             bridge?.close()
             bridge = null
             recognizer?.cancel()
@@ -785,6 +896,7 @@ class LiveCall(
             mainHandler.removeCallbacks(idleWatchdog)
             restartSeq++
             stopTransport()
+            listener.onLiveTransportChanged(false)
             bridge?.close()
             bridge = null
             recognizer?.destroy()
@@ -954,6 +1066,10 @@ class LiveCall(
     }
 
     private fun startListening() {
+        // Live transport owns the microphone (continuous PCM capture);
+        // the recognizer must never open alongside it. Every reopen
+        // path (unmute, resume, speech end, tap) funnels through here.
+        if (transport != null) return
         if (released || muted || !callActive || focusSuspended || recognizerActive) return
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
