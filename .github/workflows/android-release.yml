@@ -647,14 +647,18 @@ jobs:
               return int(raw) if raw.isdigit() else 0
           by_name = {name(el): el for el in components}
           errors = []
-          # FGS type bits: dataSync=1, microphone=64, shortService=2048, specialUse=4096.
+          # FGS type bits (ServiceInfo): dataSync=1, camera=64,
+          # microphone=128, shortService=2048, specialUse=1<<30.
+          # Manifest declares dataSync|specialUse|shortService and
+          # microphone|dataSync|shortService — verifier constants
+          # were wrong in run 31, manifest was right.
           expected = {
               "com.farid.websitebuilder.ui.MainActivity": ("true", 0),
               "com.farid.websitebuilder.bg.BootReceiver": ("false", 0),
-              "com.farid.websitebuilder.bg.AgentWorkService": ("false", 1 | 2048 | 4096),
+              "com.farid.websitebuilder.bg.AgentWorkService": ("false", 1 | 2048 | (1 << 30)),
               "com.farid.websitebuilder.bg.CheckpointDismissReceiver": ("false", 0),
               "com.farid.websitebuilder.bg.PushService": ("false", 0),
-              "com.farid.websitebuilder.bg.LiveCallService": ("false", 64 | 1 | 2048),
+              "com.farid.websitebuilder.bg.LiveCallService": ("false", 128 | 1 | 2048),
           }
           for comp, (exp_exported, exp_bits) in expected.items():
               el = by_name.get(comp)
