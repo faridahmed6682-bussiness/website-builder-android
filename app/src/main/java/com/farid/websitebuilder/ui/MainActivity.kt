@@ -2546,9 +2546,9 @@ class MainActivity : AppCompatActivity() {
     /**
      * Approve-edits action: pre-authorise project file edits/writes
      * for the NEXT send in the open chat only, so a background build
-     * does not stall on a confirmation card nobody sees. Delete,
-     * GitHub writes, browser actuation, delegate slices and
-     * sensitive paths still ask (engine policy).
+     * does not stall on a confirmation card nobody sees. Delete
+     * and sensitive paths still ask (engine policy); GitHub
+     * writes, browser actuation and delegate slices never card.
      */
     private fun toggleApproveEdits() {
         val sessionId = currentSessionId
@@ -2565,8 +2565,8 @@ class MainActivity : AppCompatActivity() {
             App.armLivePreAuthorizedEdits(sessionId)
             toast(
                 "File edits pre-approved for the next message — " +
-                    "deletes, GitHub, browser and sensitive files " +
-                    "will still ask for permission as before.",
+                    "deletes and sensitive files will still ask " +
+                    "for permission as before.",
             )
         }
     }

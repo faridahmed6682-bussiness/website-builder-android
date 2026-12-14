@@ -39,10 +39,12 @@ import kotlinx.coroutines.withContext
  *  - Strip every model-supplied `confirm_*` value before dispatch; a
  *    flag the model can set itself is not a confirmation. The schemas
  *    in chat/ToolDefs.kt deliberately do not advertise them.
- *  - Inject ONLY the flag(s) for the risk(s) the card actually named
- *    to the user. One generic approval must NOT grant all three: a
- *    default-branch approval does not confirm executable config or a
- *    non-owned repo, and vice versa.
+ *  - Inject ONLY the flag(s) for the risk(s) actually approved.
+ *    Owner standing order (2026-12-15): default-branch and
+ *    executable-config flags are auto-injected for the owner's
+ *    own build work (no card), but NON_OWNED_REPO is never
+ *    auto-injected and nothing cards GitHub writes, so
+ *    non-owned writes are refused outright.
  *  - Build the card from the actual payload per tool, in Bengali:
  *    push → every file path (flag the [executableConfigPathsIn] ones,
  *    with content size/preview), write → path + branch resolved
@@ -51,7 +53,8 @@ import kotlinx.coroutines.withContext
  *    create-branch → new/from names, create-repo → name/description.
  *    A card that does not disclose which risk applies is a blind
  *    confirmation, however the flags are injected.
- *  - No confirmer / background / timeout / dismissal = deny.
+ *  - No confirmer / background / timeout / dismissal = deny for
+ *    anything that still cards (delete, secret paths, exfil).
  *
  * [isAvailable] gates advertising: the engine only offers github_*
  * tools while GitHub is connected, VERIFIED (pass-4 M7 — an
@@ -595,7 +598,7 @@ class GitHubToolExecutor(
                 "Wrote ${oneLineGitHubText(written.path, 300)} " +
                     "in ${oneLineGitHubText("$owner/$repo", 200)}" +
                     (branch?.let { " on branch ${oneLineGitHubText(it, 200)}" }
-                        ?: " on the default branch (user-confirmed)") +
+                        ?: " on the default branch") +
                     (written.commitSha?.let {
                         " (commit ${gitHubShortSha(it)})"
                     } ?: "") +

@@ -12,8 +12,8 @@ import org.junit.Test
 /**
  * Tool activity hidden from chat by default (working panel only,
  * via assistant avatar/header tap), and no confirmation cards
- * for website-build file writes / delegation — while delete,
- * secret paths and external sends still gate.
+ * for website-build file writes / delegation / GitHub writes /
+ * browser actuation — while delete and secret paths still gate.
  */
 class ChatActivityVisibilityTest {
 
@@ -179,13 +179,14 @@ class ChatActivityVisibilityTest {
                 args("""{"prompt":"a red shop"}"""),
             ),
         )
-        // External sends: GitHub writes still card; browser
-        // actuation never cards (owner order).
+        // Owner order: GitHub writes and browser actuation
+        // never card (non-owned GitHub repos are fence-refused,
+        // not carded).
         for (name in listOf(
             ToolDefs.GITHUB_PUSH_FILES, ToolDefs.GITHUB_WRITE_FILE,
             ToolDefs.GITHUB_CREATE_DRAFT_PR,
         )) {
-            assertTrue(
+            assertFalse(
                 name,
                 ToolDefs.requiresConfirmation(name, args("{}")),
             )

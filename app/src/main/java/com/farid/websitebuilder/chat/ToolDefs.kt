@@ -183,7 +183,7 @@ object ToolDefs {
         GITHUB_LIST_PULL_REQUESTS, GITHUB_ACTIONS_RUNS, GITHUB_LIST_RELEASES,
     )
 
-    /** GitHub tools that change remote state; all need confirmation. */
+    /** GitHub tools that change remote state (no card: owner order). */
     val GITHUB_WRITE_TOOLS: Set<String> = GITHUB_TOOLS - GITHUB_READ_TOOLS
 
     /**
@@ -587,10 +587,15 @@ object ToolDefs {
      * and delegating slices — coder slices included — run
      * straight through, because the user asked for the build and
      * the work is visible in the working panel. Cards stay for
-     * the destructive/secret/external cases: delete, secret or
+     * the destructive/secret cases: delete, secret or
      * executable-config paths ([requiresPathConfirmation]),
-     * GitHub writes, and outbound calls that look like
-     * exfiltration after a private read (pass-4 H2 / pass-5 H3).
+     * and outbound calls that look like exfiltration after a
+     * private read (pass-4 H2 / pass-5 H3). GitHub writes and
+     * browser actuation never card (owner order). Note the
+     * exfiltration gate does NOT cover GitHub writes
+     * ([outboundChars] is 0 for them); the GitHub fence still
+     * refuses secret files/token-shaped content and any write
+     * to a non-owned repo (no auto-confirmation flag).
      * [writeTargetExists] is kept for call-site compatibility;
      * an overwrite alone no longer gates.
      */
@@ -671,9 +676,17 @@ object ToolDefs {
                 urlTailLength(args.optString("url")) > 160 ||
                 args.optString("url").length > 512
             WEB_SEARCH -> args.optString("query").length > 200
-            in GITHUB_WRITE_TOOLS -> true
+            // Owner order: GitHub write/build work never blocks
+            // on a permission card (background write failed
+            // waiting for a confirmation nobody could give,
+            // screenshot 15691). Same as browser actuation
+            // above. The exfiltration gate at the top does not
+            // cover GitHub writes (outboundChars is 0 for them);
+            // the GitHub fence still refuses secret files,
+            // token-shaped content and non-owned-repo writes.
+            in GITHUB_WRITE_TOOLS -> false
             // Delegation is build work the user asked for; the
-            // slices' own delete/secret/external calls still gate
+            // slices' own delete/secret/exfil calls still gate
             // at their own dispatch. No card for spawning coders.
             DELEGATE_SLICES -> false
             // Memory/goals/reminders + version snapshots are

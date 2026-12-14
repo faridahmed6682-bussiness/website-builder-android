@@ -79,7 +79,7 @@ class AgentEnginePolicyTest {
     @Test
     fun generalModeBrowsesButImageModeIsReadOnly() {
         // GENERAL: files/GitHub stay read-only, but the full browser
-        // set is advertised (confirmation still gates actuation —
+        // set is advertised (actuation never cards, owner order —
         // see confirmationPolicyCoversDestructiveOnly).
         val generalNames = ToolDefs.allowedNames(
             AgentMode.GENERAL,
@@ -268,7 +268,9 @@ class AgentEnginePolicyTest {
                 ),
             ),
         )
-        assertTrue(
+        // Owner order: GitHub writes never card (background
+        // confirmation stall, screenshot 15691).
+        assertFalse(
             ToolDefs.requiresConfirmation(
                 ToolDefs.GITHUB_PUSH_FILES, args("""{"branch":"main"}"""),
             ),
@@ -675,6 +677,28 @@ class AgentEnginePolicyTest {
         assertEquals(
             setOf(GitHubConfirmationFlags.NON_OWNED_REPO),
             branch.flags,
+        )
+        // Narrowed auto-injection: NON_OWNED_REPO is never
+        // auto-granted; only an actual card approval injects it.
+        // Default-branch/executable-config still auto-inject.
+        val auto = AgentToolPolicy.autoInjectedGitHubFlags(
+            develop, confirmationGranted = false,
+        )
+        assertFalse(GitHubConfirmationFlags.NON_OWNED_REPO in auto)
+        assertTrue(GitHubConfirmationFlags.DEFAULT_BRANCH in auto)
+        assertTrue(
+            GitHubConfirmationFlags.EXECUTABLE_CONFIG in auto,
+        )
+        assertTrue(
+            GitHubConfirmationFlags.NON_OWNED_REPO in
+                AgentToolPolicy.autoInjectedGitHubFlags(
+                    develop, confirmationGranted = true,
+                ),
+        )
+        assertTrue(
+            AgentToolPolicy.autoInjectedGitHubFlags(
+                branch, confirmationGranted = false,
+            ).isEmpty(),
         )
     }
 

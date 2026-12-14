@@ -296,9 +296,9 @@ data class TurnRequest(
     /** Persist user+assistant messages into the SessionStore. */
     val persist: Boolean = true,
     /**
-     * Spoken live-call turn: same mode toolset, but every
-     * destructive/external action still needs explicit confirmation
-     * (there is no screen review to catch a misheard instruction).
+     * Spoken live-call turn: same mode toolset and same
+     * confirmation policy as typed turns (delete/secret/exfil
+     * card; GitHub/browser/build work never cards, owner order).
      */
     val spoken: Boolean = false,
     /**
@@ -314,8 +314,10 @@ data class TurnRequest(
      * project file edits/writes for this turn (e.g. "approve edits
      * for this build" before backgrounding the app), so edit_file
      * and non-sensitive write_file run without a foreground tap.
-     * Delete, GitHub writes, browser actuation, delegate coder
-     * slices and sensitive/executable-config paths still gate.
+     * Delete and sensitive/executable-config paths still gate.
+     * GitHub writes, browser actuation and delegate slices never
+     * card (owner order); non-owned GitHub repos are refused by
+     * the fence instead of auto-confirmed.
      * Wiring: the UI/background queue sets this only from an
      * explicit user action, never by default.
      */
@@ -2831,9 +2833,10 @@ class AgentEngine(
             }
             // The model can never self-confirm a GitHub write: any
             // confirm_* argument it supplies is stripped before
-            // validation/dispatch. Those flags are injected by the
-            // engine only after the user approves this exact call
-            // at the confirmation gate below (see dispatchTool).
+            // validation/dispatch. The engine injects the
+            // default-branch/executable-config flags itself under
+            // the owner's standing order; NON_OWNED_REPO is never
+            // auto-injected (see dispatchTool).
             if (call.name in ToolDefs.GITHUB_TOOLS) {
                 args.entries.keys.removeAll { it.startsWith("confirm_") }
             }
@@ -2946,8 +2949,9 @@ class AgentEngine(
                     })
             // Scoped pre-authorisation (pass-4 H3): user approved
             // project edits for this turn, so edit / non-sensitive
-            // write run in the background. Sensitive paths, delete,
-            // GitHub, browser and delegate still gate below. The
+            // write run in the background. Sensitive paths and
+            // delete still gate below (GitHub/browser/delegate
+            // never card, owner order). The
             // bypass is budgeted (pass-5 M4): past the edit/char
             // cap the normal card returns.
             val preAuthPayloadChars = args.optString("content").length +
@@ -3786,22 +3790,34 @@ class AgentEngine(
                     "(one-click sign-in). Never ask for a token in chat.",
             )
             // confirm_* flags exist only here, injected by the
-            // engine after the user approved this exact call at
-            // the confirmation gate; model-supplied copies were
-            // stripped in executeTool. Read tools never get them.
+            // engine under the owner's standing order (no
+            // confirmation cards for GitHub write/build work,
+            // same as browser actuation); model-supplied copies
+            // were stripped in executeTool, so the model still
+            // cannot self-confirm beyond this policy. Read
+            // tools never get them. Narrowed: NON_OWNED_REPO is
+            // NOT auto-injected — writing to someone else's repo
+            // is not the owner's build work, so the fence refuses
+            // it outright (nothing cards GitHub writes, so there
+            // is no approval route; confirmationGranted is kept
+            // only as a guard if a card path ever returns).
+            // The fence's secret-file / token-shaped refusals
+            // are unaffected.
             val effectiveArgs = if (
-                confirmationGranted &&
                 call.name in ToolDefs.GITHUB_WRITE_TOOLS
             ) {
-                // Inject exactly the structured flag set the
-                // card named (pass-4 H1/L4) — never decided by
-                // matching risk-text prefixes.
+                // Inject exactly the structured flag set for
+                // this call's risks (pass-4 H1/L4) — never
+                // decided by matching risk-text prefixes.
                 val assessment = AgentToolPolicy.githubRiskAssessment(
                     call.name, args,
                 )
                 JsonValue.Obj(
                     LinkedHashMap(args.entries).apply {
-                        for (flag in assessment.flags) {
+                        for (flag in AgentToolPolicy
+                            .autoInjectedGitHubFlags(
+                                assessment, confirmationGranted,
+                            )) {
                             put(flag, JsonValue.Bool(true))
                         }
                     },
@@ -5142,9 +5158,14 @@ class AgentEngine(
               overwriting or editing project files and delegating
               coder slices run straight through. Browser
               navigation/click/type also run without a card — do
-              not ask permission before browsing. Destructive,
-              secret or external actions (deleting files/folders,
-              secret or executable-config paths, GitHub writes)
+              not ask permission before browsing. GitHub writes
+              (write/push/branch/issue/comment/draft PR) also run
+              without a card — do not ask permission or wait for
+              confirmation before GitHub work, even in the
+              background. Writing to a repo the connected account
+              does not own is refused outright — explain that
+              instead of retrying. Destructive or secret actions (deleting
+              files/folders, secret or executable-config paths)
               need the user's explicit confirmation in the app. If a
               tool result says confirmation is required or the user
               declined, do not retry it; explain and stop that path.
@@ -5334,33 +5355,28 @@ object AgentToolPolicy {
 
     /** Structured GitHub confirmation risks (pass-4 H1/L4). */
     data class GitHubRiskAssessment(
-        /** confirm_* flag names to inject after approval. */
+        /** confirm_* flags this call's risks map to. */
         val flags: Set<String>,
-        /** Human lines naming exactly those risks on the card. */
+        /** Human lines naming those risks (card detail only). */
         val lines: List<String>,
     )
 
     /**
-     * Which confirm_* flags a GitHub write needs, matching the
-     * fence's checks (pass-4 H1). The engine cannot resolve the
-     * repo's real default branch, ownership, or a PR diff without
-     * a preflight port, so any risk that cannot be RULED OUT is
-     * named as possible on the card and its flag injected —
-     * approval then reliably authorises the named action instead
-     * of being refused post-tap (develop-default repos, fence-only
-     * executable paths, PR diffs touching package.json).
-     * Executable-config paths use the fence's own predicate via
-     * [executableConfigPathsIn]. Non-owned-repo is named for every
-     * tool whose handler checks ownership — write/push/create-
-     * branch included (GitHubTools.requireOwnedOrConfirmed);
-     * without the grant those approvals were refused post-tap on
-     * non-owned repos. Write/push also always name the possible
-     * executable-mode (100755) overwrite: the fence requires the
-     * executable-config confirmation to overwrite an existing
-     * executable file at any path, and its mode is not visible
-     * here. Integration gap: a wiring preflight (default branch +
-     * login + PR compare + existing modes) could narrow "may" to
-     * exact.
+     * Which confirm_* flags a GitHub write's risks map to,
+     * matching the fence's checks (pass-4 H1). The engine cannot
+     * resolve the repo's real default branch, ownership, or a PR
+     * diff without a preflight port, so any risk that cannot be
+     * RULED OUT is included. Under the owner's standing order
+     * the default-branch/executable-config flags are
+     * auto-injected (no card); NON_OWNED_REPO is assessed here
+     * but never auto-injected — see [autoInjectedGitHubFlags] —
+     * so non-owned writes are fence-refused. Executable-config
+     * paths use the fence's own predicate via
+     * [executableConfigPathsIn]. Write/push also always include
+     * the possible executable-mode (100755) overwrite: the fence
+     * requires the executable-config confirmation to overwrite
+     * an existing executable file at any path, and its mode is
+     * not visible here.
      */
     fun githubRiskAssessment(
         name: String,
@@ -5445,6 +5461,21 @@ object AgentToolPolicy {
             )
         }
         return GitHubRiskAssessment(flags, lines)
+    }
+
+    /**
+     * Flags the engine may inject without a card under the
+     * owner's standing order. NON_OWNED_REPO is excluded: it is
+     * injected only when the user actually approved a card for
+     * this exact call, never auto-granted.
+     */
+    fun autoInjectedGitHubFlags(
+        assessment: GitHubRiskAssessment,
+        confirmationGranted: Boolean,
+    ): Set<String> = if (confirmationGranted) {
+        assessment.flags
+    } else {
+        assessment.flags - GitHubConfirmationFlags.NON_OWNED_REPO
     }
 
     /**
