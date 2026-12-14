@@ -2008,9 +2008,10 @@ object Wiring {
     /**
      * DNS for [fetchClient] that refuses non-public answers (core
      * H1): every address [delegate] returns for a host must be a
-     * global address, judged by the same hardened
-     * [BrowserController.isPrivateHost] ranges as the hostname
-     * guard (private/loopback/link-local/CGNAT/ULA/mapped forms).
+     * global address, judged on the address itself by
+     * [BrowserController.isGlobalAddress] (the same hardened
+     * private/loopback/link-local/CGNAT/ULA/mapped ranges as the
+     * hostname guard, with no hostAddress string round-trip).
      * ANY non-global address refuses the whole lookup — returning
      * the public subset would still let a rebinding answer steer a
      * retry, and a mixed answer is an attack shape, not a CDN one.
@@ -2022,7 +2023,7 @@ object Wiring {
             override fun lookup(hostname: String): List<InetAddress> {
             val addresses: List<InetAddress> = delegate.lookup(hostname)
             if (addresses.isEmpty() || addresses.any { address ->
-                    BrowserController.isPrivateHost(address.hostAddress)
+                    !BrowserController.isGlobalAddress(address)
                 }
             ) {
                 throw UnknownHostException(

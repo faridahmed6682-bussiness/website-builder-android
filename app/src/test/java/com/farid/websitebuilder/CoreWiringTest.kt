@@ -296,11 +296,17 @@ class CoreWiringTest {
         fake.values["agent_mode"] = "NOPE"
         fake.values["unsent_draft"] = true
         val prefs = Prefs(fake)
-        assertFalse(prefs.freeLanesEnabled)
+        // Free lanes are default-ON (free-first routing; settings is
+        // the kill switch), so a type-mismatched stored value falls
+        // back to true, not false.
+        assertTrue(prefs.freeLanesEnabled)
         assertEquals("", prefs.accountEmail)
         assertEquals(AgentMode.CODER, prefs.agentMode)
         assertEquals("", prefs.unsentDraft)
         assertEquals(Prefs.TAB_CHAT, prefs.lastTab)
+        // The kill switch still writes over the corrupt value.
+        prefs.freeLanesEnabled = false
+        assertFalse(prefs.freeLanesEnabled)
     }
 
     @Test

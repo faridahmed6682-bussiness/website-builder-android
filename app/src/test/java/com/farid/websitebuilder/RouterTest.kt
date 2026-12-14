@@ -522,7 +522,10 @@ class RouterGatingTest {
 
     @Test
     fun `tool turns never land on chat-only lanes or models`() {
-        val tools = listOf(ToolDef("write_file", "write a file"))
+        // Browsing tool: Kilo (native tools, trains on prompts) may
+        // serve it. A private tool (write_file) must never reach Kilo
+        // at all — asserted at the end of this test.
+        val tools = listOf(ToolDef("browse_navigate", "browse"))
         // Explicit pick is a chat-only lane: skipped, Kilo (native tools)
         // serves instead; the other chat-only lanes are never called.
         val harness = Harness()
@@ -546,6 +549,20 @@ class RouterGatingTest {
         )
         assertEquals("openrouter/free", result2.model)
         assertEquals(1, modelFlagged.transport.requests.size)
+
+        // Private tool turn with no own keys: Kilo trains on prompts,
+        // so it is gated out and the chat-only lanes stay gated too —
+        // nothing is called, rather than leaking private tool context
+        // to the trains lane.
+        val privateTool = Harness()
+        val e = assertThrows(NoProviderAvailableException::class.java) {
+            privateTool.chat(
+                tools = listOf(ToolDef("write_file", "write a file")),
+                allowKeyless = true,
+            )
+        }
+        assertEquals(0, e.attempts)
+        assertTrue(privateTool.transport.requests.isEmpty())
     }
 
     @Test
@@ -2165,7 +2182,10 @@ class RouterPass3Test {
         repeat(200) { lane.recentUsesMs.addLast(NOW - it * 1_000L) }
         val e = assertThrows(NoProviderAvailableException::class.java) {
             harness.chat(
-                tools = listOf(ToolDef("write_file", "write")),
+                // Browsing tool keeps Kilo eligible, so the hourly
+                // pacing cap — not the private-tool trains gate —
+                // is what blocks the lane here.
+                tools = listOf(ToolDef("browse_navigate", "browse")),
                 allowKeyless = true,
             )
         }
@@ -2179,7 +2199,9 @@ class RouterPass3Test {
         harness.transport.enqueue(400, errorJson("tools are not supported here"))
         harness.transport.enqueue(200, sseReply("bare kilo"))
         val result = harness.chat(
-            tools = listOf(ToolDef("write_file", "write")),
+            // Browsing tool: a private tool would gate Kilo out
+            // before the bare retry this test exercises.
+            tools = listOf(ToolDef("browse_navigate", "browse")),
             allowKeyless = true,
         )
         assertTrue(result.toolsDropped)
@@ -2532,7 +2554,9 @@ class RouterPass4Test {
         harness.transport.enqueue(429, errorJson("slow down"))
         val e = assertThrows(NoProviderAvailableException::class.java) {
             harness.chat(
-                tools = listOf(ToolDef("write_file", "write")),
+                // Browsing tool keeps Kilo eligible so its 429 lane
+                // park is what stops the second Kilo model.
+                tools = listOf(ToolDef("browse_navigate", "browse")),
                 allowKeyless = true,
             )
         }
@@ -3008,7 +3032,10 @@ class RouterPass5Test {
         val e = assertThrows(ApiException::class.java) {
             harness.chat(
                 tools = listOf(
-                    ToolDef("write_file", "write", parametersJson = "{bad"),
+                    // Browsing tool: a private tool would gate the
+                    // explicit Kilo candidate out before the local
+                    // request build this test exercises.
+                    ToolDef("browse_navigate", "browse", parametersJson = "{bad"),
                 ),
                 explicit = ModelRef(Providers.KILO.id, "kilo-auto/free"),
                 allowKeyless = true,

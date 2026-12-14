@@ -4245,6 +4245,13 @@ class BrowserController(initialWebView: WebView) {
 
         private fun isNonGlobalIpv6Groups(groups: IntArray): Boolean {
             if (groups.all { it == 0 }) return true
+            // Loopback ::1, including the expanded 0:0:...:1 form
+            // InetAddress.hostAddress renders: the IPv4-compatible
+            // carve-out below excluded it, and it then fell through
+            // every range check as if global (DNS-rebinding hole).
+            if (groups.dropLast(1).all { it == 0 } && groups[7] == 1) {
+                return true
+            }
             if (groups[0] == 0 && groups[1] == 0 && groups[2] == 0 && groups[3] == 0 &&
                 groups[4] == 0 && groups[5] == 0xFFFF
             ) {
