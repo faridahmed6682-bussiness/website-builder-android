@@ -165,7 +165,7 @@ class GoogleScopeAndConfigTest {
     @Test
     fun `connectors without a consumer are honestly unavailable`() {
         assertFalse(Connectors.FACEBOOK_PAGE.available)
-        assertFalse(Connectors.SUPABASE.available)
+        assertTrue(Connectors.SUPABASE.available)
         assertFalse(Connectors.RAILWAY.available)
         assertFalse(Connectors.STRIPE.available)
         assertFalse(Connectors.SENTRY.available)
@@ -322,7 +322,7 @@ class GoogleScopeAndConfigTest {
         assertEquals(
             GoogleTools.TOOL_NAMES,
             GoogleTools.toolDefs(
-                setOf("gmail", "google_calendar", "google_drive"),
+                setOf("gmail", "google_calendar", "google_drive", "firebase"),
             ).map { it.name }.toSet(),
         )
     }

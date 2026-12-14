@@ -765,7 +765,23 @@ class GoogleApiClient(
             driveFiles(maxResults = 1)
             null
         }
+        Connectors.FIREBASE.id -> {
+            firebaseProjects()
+            null
+        }
         else -> throw IllegalArgumentException(def.id + " is not a Google connector")
+    }
+
+    /** Firebase project ids/names (read-only). */
+    suspend fun firebaseProjects(): List<String> {
+        val json = getJson(
+            Connectors.FIREBASE,
+            "https://firebase.googleapis.com/v1beta1/projects?pageSize=20",
+        )
+        return (json["results"] as? List<*>)?.mapNotNull { entry ->
+            val obj = entry.asObjectOrNull() ?: return@mapNotNull null
+            obj.str("displayName") ?: obj.str("projectId")
+        } ?: emptyList()
     }
 
     /** Recent inbox messages (metadata only), newest first. */
@@ -1155,12 +1171,14 @@ object GoogleTools {
     const val GMAIL_READ_MESSAGE = "gmail_read_message"
     const val GOOGLE_CALENDAR_LIST_UPCOMING = "google_calendar_list_upcoming"
     const val GOOGLE_DRIVE_LIST_FILES = "google_drive_list_files"
+    const val FIREBASE_LIST_PROJECTS = "firebase_list_projects"
 
     val TOOL_NAMES: Set<String> = setOf(
         GMAIL_LIST_RECENT,
         GMAIL_READ_MESSAGE,
         GOOGLE_CALENDAR_LIST_UPCOMING,
         GOOGLE_DRIVE_LIST_FILES,
+        FIREBASE_LIST_PROJECTS,
     )
 
     /** Connector id each tool needs connected before it is advertised. */
@@ -1168,6 +1186,7 @@ object GoogleTools {
         GMAIL_LIST_RECENT, GMAIL_READ_MESSAGE -> Connectors.GMAIL.id
         GOOGLE_CALENDAR_LIST_UPCOMING -> Connectors.GOOGLE_CALENDAR.id
         GOOGLE_DRIVE_LIST_FILES -> Connectors.GOOGLE_DRIVE.id
+        FIREBASE_LIST_PROJECTS -> Connectors.FIREBASE.id
         else -> null
     }
 
@@ -1202,6 +1221,15 @@ object GoogleTools {
                         "calendar, soonest first. Read-only; cannot create events.",
                     parametersJson = """{"type":"object","properties":{""" +
                         """"max_results":{"type":"integer","description":"1-25, default 10"}}}""",
+                ),
+            )
+        }
+        if (Connectors.FIREBASE.id in connectedConnectorIds) {
+            add(
+                ToolDef(
+                    name = FIREBASE_LIST_PROJECTS,
+                    description = "List Firebase projects (read-only).",
+                    parametersJson = "{\"type\":\"object\",\"properties\":{}}",
                 ),
             )
         }
@@ -1454,6 +1482,14 @@ class GoogleToolExecutor(
                         },
                     )
                 }
+            }
+            GoogleTools.FIREBASE_LIST_PROJECTS -> {
+                val projects = client.firebaseProjects()
+                if (projects.isEmpty()) "No Firebase projects found."
+                else fenceGoogleUntrusted(
+                    "firebase projects",
+                    projects.joinToString("\n") { "- " + oneLine(it) },
+                )
             }
             else -> throw IllegalArgumentException("Unknown Google tool: $toolName")
         }

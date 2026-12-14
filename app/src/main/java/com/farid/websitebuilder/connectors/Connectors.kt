@@ -101,7 +101,7 @@ data class ConnectorDef(
         if (isGoogle) googleRedirectUri(clientId, id) else redirectUri
 
     companion object {
-        val GOOGLE_IDS: Set<String> = setOf("gmail", "google_calendar", "google_drive")
+        val GOOGLE_IDS: Set<String> = setOf("gmail", "google_calendar", "google_drive", "firebase")
     }
 }
 
@@ -488,15 +488,16 @@ object Connectors {
     val SUPABASE = ConnectorDef(
         id = "supabase",
         name = "Supabase",
-        descriptionBn = "Manage Supabase projects and databases",
+        descriptionBn = "List Supabase projects (read-only tool)",
         authType = ConnectorAuthType.PAT,
         // Guidance, not a provider scope name.
         scopes = listOf("Management API personal access token (no separate scopes)"),
         configNeededByDefault = false,
         tokenHelpUrl = "https://supabase.com/dashboard/account/tokens",
-        tokenHelpBn = "Create a token at Supabase Dashboard → Account → Access Tokens.",
-        available = false,
-        unavailableReasonBn = "Coming soon — you will be able to connect once the agent's Supabase tools are ready.",
+        tokenHelpBn = "One tap opens the token page. Create a read-scoped " +
+            "Management API token, paste it here — it is verified immediately " +
+            "and stored encrypted. Supabase OAuth needs a client secret, " +
+            "which must never ship in the APK, so this is the safe path.",
     )
 
     val RAILWAY = ConnectorDef(
@@ -553,6 +554,51 @@ object Connectors {
         unavailableReasonBn = "Coming soon — you will be able to connect once the agent's Figma tools are ready.",
     )
 
+
+    val RENDER = ConnectorDef(
+        id = "render", name = "Render",
+        descriptionBn = "List Render services (read-only tool)",
+        authType = ConnectorAuthType.PAT,
+        scopes = listOf("API key (full workspace)"),
+        configNeededByDefault = false,
+        tokenHelpUrl = "https://dashboard.render.com/u/settings#api-keys",
+        tokenHelpBn = "One tap opens Render API Keys. Create a key, paste it " +
+            "here — verified immediately, stored encrypted. Render has no " +
+            "OAuth install for third-party apps; the key is full-workspace.",
+    )
+    val VERCEL = ConnectorDef(
+        id = "vercel", name = "Vercel",
+        descriptionBn = "List Vercel projects (read-only tool)",
+        authType = ConnectorAuthType.PAT,
+        scopes = listOf("Token (full account/team scope)"),
+        configNeededByDefault = false,
+        tokenHelpUrl = "https://vercel.com/account/settings/tokens",
+        tokenHelpBn = "One tap opens Vercel Tokens. Create a token (it can change/delete " +
+            "projects if leaked — keep it safe), paste it here — verified, " +
+            "stored encrypted.",
+    )
+    val NETLIFY = ConnectorDef(
+        id = "netlify", name = "Netlify",
+        descriptionBn = "List Netlify sites (read-only tool)",
+        authType = ConnectorAuthType.PAT,
+        scopes = listOf("Personal access token (full user)"),
+        configNeededByDefault = false,
+        tokenHelpUrl = "https://app.netlify.com/user/applications#personal-access-tokens",
+        tokenHelpBn = "One tap opens Netlify applications. Create a personal " +
+            "access token, paste it here — verified immediately, stored encrypted.",
+    )
+    val FIREBASE = ConnectorDef(
+        id = "firebase", name = "Firebase",
+        descriptionBn = "Firebase projects (Google sign-in, read-only)",
+        authType = ConnectorAuthType.OAUTH,
+        scopes = listOf("https://www.googleapis.com/auth/firebase.readonly"),
+        configNeededByDefault = true,
+        authorizationEndpoint = "https://accounts.google.com/o/oauth2/v2/auth",
+        tokenEndpoint = "https://oauth2.googleapis.com/token",
+        tokenHelpUrl = "https://console.cloud.google.com/apis/credentials",
+        tokenHelpBn = googleHelpBn("Firebase Management API"),
+    )
+
     /** All connectors, in display order. */
     val ALL: List<ConnectorDef> = listOf(
         GITHUB,
@@ -562,6 +608,10 @@ object Connectors {
         FACEBOOK_PAGE,
         WHATSAPP,
         SUPABASE,
+        RENDER,
+        VERCEL,
+        NETLIFY,
+        FIREBASE,
         RAILWAY,
         STRIPE,
         SENTRY,

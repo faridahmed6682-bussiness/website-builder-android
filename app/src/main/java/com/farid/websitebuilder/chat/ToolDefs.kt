@@ -85,6 +85,11 @@ object ToolDefs {
     const val GOOGLE_CALENDAR_LIST_UPCOMING =
         "google_calendar_list_upcoming"
     const val GOOGLE_DRIVE_LIST_FILES = "google_drive_list_files"
+    const val FIREBASE_LIST_PROJECTS = "firebase_list_projects"
+    const val RENDER_LIST_SERVICES = "render_list_services"
+    const val VERCEL_LIST_PROJECTS = "vercel_list_projects"
+    const val NETLIFY_LIST_SITES = "netlify_list_sites"
+    const val SUPABASE_LIST_PROJECTS = "supabase_list_projects"
 
     const val DELEGATE_SLICES = "delegate_slices"
     const val ASK_QUESTION = "ask_question"
@@ -119,6 +124,9 @@ object ToolDefs {
     val GOOGLE_TOOLS: Set<String> = setOf(
         GMAIL_LIST_RECENT, GMAIL_READ_MESSAGE,
         GOOGLE_CALENDAR_LIST_UPCOMING, GOOGLE_DRIVE_LIST_FILES,
+        FIREBASE_LIST_PROJECTS, RENDER_LIST_SERVICES,
+        VERCEL_LIST_PROJECTS, NETLIFY_LIST_SITES,
+        SUPABASE_LIST_PROJECTS,
     )
 
     val BROWSER_TOOLS: Set<String> = setOf(
@@ -737,6 +745,11 @@ object ToolDefs {
         GMAIL_READ_MESSAGE to setOf("message_id"),
         GOOGLE_CALENDAR_LIST_UPCOMING to setOf("max_results"),
         GOOGLE_DRIVE_LIST_FILES to setOf("max_results", "name_query"),
+        FIREBASE_LIST_PROJECTS to emptySet(),
+        RENDER_LIST_SERVICES to emptySet(),
+        VERCEL_LIST_PROJECTS to emptySet(),
+        NETLIFY_LIST_SITES to emptySet(),
+        SUPABASE_LIST_PROJECTS to emptySet(),
         DELEGATE_SLICES to setOf("goal", "architecture", "slices"),
         ASK_QUESTION to setOf("question", "options"),
         WEB_SEARCH to setOf("query", "max_results"),

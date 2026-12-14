@@ -1391,6 +1391,9 @@ private fun showPatDialog(
                             "GitHub connected ✓" +
                                 (status.accountLabel?.let { " (" + oneLineGitHubText(it, 100) + ")" } ?: ""),
                         )
+                    } else if (ServiceConnectors.isService(def.id)) {
+                        ServiceConnectorClient(context).verifyAndSave(def, token)
+                        toast(context, "${def.name} connected \u2713")
                     } else {
                         store.saveToken(def.id, token, verified = false)
                         toast(context, "${def.name} connected (token not verified)")

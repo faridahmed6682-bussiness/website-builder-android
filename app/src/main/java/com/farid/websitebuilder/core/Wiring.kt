@@ -60,6 +60,8 @@ import com.farid.websitebuilder.connectors.GoogleToolExecutor
 import com.farid.websitebuilder.auth.AuthManager
 import com.farid.websitebuilder.auth.SiteClient
 import com.farid.websitebuilder.connectors.GoogleTools
+import com.farid.websitebuilder.connectors.ServiceConnectors
+import com.farid.websitebuilder.connectors.ServiceTools
 import com.farid.websitebuilder.keys.KeyCodec
 import com.farid.websitebuilder.keys.KeyPool
 import com.farid.websitebuilder.keys.KeyPoolRules
@@ -1570,12 +1572,18 @@ object Wiring {
                 get() = executor.connectedConnectorIds
 
             override fun toolDefs() =
-                GoogleTools.toolDefs(executor.connectedConnectorIds)
+                GoogleTools.toolDefs(executor.connectedConnectorIds) +
+                    ServiceConnectors.toolDefs(ServiceTools.connectedIds(context))
 
             override suspend fun execute(
                 toolName: String,
                 args: JsonValue.Obj,
-            ): String = executor.execute(toolName, args)
+            ): String =
+                if (ServiceConnectors.connectorIdForTool(toolName) != null) {
+                    ServiceTools.execute(context, toolName, args)
+                } else {
+                    executor.execute(toolName, args)
+                }
         }
     }
 

@@ -17,6 +17,7 @@ import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.chat.TurnRequest
 import com.farid.websitebuilder.connectors.ConnectorDef
 import com.farid.websitebuilder.connectors.GoogleTools
+import com.farid.websitebuilder.connectors.ServiceConnectors
 import com.farid.websitebuilder.core.AgentMode
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.core.ToolCallStatus
@@ -121,7 +122,8 @@ class ExtraMemoryVersionWiringTest {
         // engine does (googleToolNames derived from the defs);
         // without them CODER/GENERAL advertised gmail/calendar/
         // drive names with no schema on the wire.
-        val googleDefs = GoogleTools.toolDefs(ConnectorDef.GOOGLE_IDS)
+        val googleDefs = GoogleTools.toolDefs(ConnectorDef.GOOGLE_IDS) +
+            ServiceConnectors.toolDefs(ServiceConnectors.IDS)
         assertEquals(
             ToolDefs.GOOGLE_TOOLS,
             googleDefs.map { it.name }.toSet(),
