@@ -209,7 +209,10 @@ fun createConnectorsView(
             scope.launch {
                 runCatching {
                     withContext(Dispatchers.IO) {
-                        Wiring.mcpToolHandler(context).refresh()
+                        // Empty message = no relevance narrowing:
+                        // the status read counts every enabled
+                        // server's tools (site S3 list contract).
+                        Wiring.mcpToolHandler(context).refresh("")
                     }
                 }
                 render()

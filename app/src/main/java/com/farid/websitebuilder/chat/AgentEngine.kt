@@ -386,6 +386,19 @@ data class TurnRequest(
     val browserIntentText: String? = null,
 )
 
+/**
+ * The user's ORIGINAL words for this turn, verbatim: the final
+ * user transcript on the Gemini Live path (where [TurnRequest
+ * .userText] is the model's paraphrase — possibly blank, and
+ * blank stays blank), else [TurnRequest.userText] itself (typed /
+ * tap-to-talk, already the user's own words). Anything that
+ * judges the user's own ask — browser intent, the site MCP
+ * relevance + explicit-ask gates — reads ONLY this, never the
+ * paraphrase.
+ */
+val TurnRequest.originalUserText: String
+    get() = browserIntentText ?: userText
+
 data class TurnResult(
     val turnId: String,
     /** Final assistant text (all rounds' visible text concatenated). */
@@ -1145,30 +1158,36 @@ class AgentEngine(
             // model never plans around a dead connector. Same for
             // Google: schemas exist only for connected connectors,
             // and only those exact names are dispatchable.
-            // MCP bridge (S7): refresh declarations once, before
-            // advertising, CODER/GENERAL only (never IMAGE/SEARCH,
-            // never casual-direct). Refresh never throws for a site
-            // failure; an empty snapshot simply advertises nothing.
-            // The snapshot is fixed for the turn, so advertised ==
-            // dispatchable even if the cache refreshes mid-turn.
-            val mcpTools: List<McpAdvertisedTool> =
+            // MCP bridge (S7/S3): snapshot declarations once,
+            // before advertising, CODER/GENERAL only (never
+            // IMAGE/SEARCH, never casual-direct), keyed to the
+            // user's ORIGINAL words (never the Live paraphrase) —
+            // the site relevance-narrows by them and its
+            // explicit-ask gates judge them at call time. Refresh
+            // never throws for a site failure; an empty snapshot
+            // simply advertises nothing. The snapshot is fixed
+            // for the turn, so advertised == dispatchable even if
+            // the handler cache refreshes mid-turn.
+            val mcpSnapshot: McpSnapshot? =
                 if (casualDirect || mcp == null ||
                     (request.mode != AgentMode.CODER &&
                         request.mode != AgentMode.GENERAL)
                 ) {
-                    emptyList()
+                    null
                 } else {
                     try {
-                        mcp.refresh()
+                        mcp.refresh(request.originalUserText)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
                         // Refresh already reports honestly via
-                        // McpBridgeStatus; advertise what is cached.
+                        // McpBridgeStatus; advertise nothing rather
+                        // than another message's cached set.
+                        null
                     }
-                    runCatching { mcp.advertised() }
-                        .getOrDefault(emptyList())
                 }
+            val mcpTools: List<McpAdvertisedTool> =
+                mcpSnapshot?.tools.orEmpty()
             val googleToolDefs = runCatching {
                 google?.toolDefs().orEmpty()
             }.getOrDefault(emptyList())
@@ -2431,6 +2450,7 @@ class AgentEngine(
                             frontendGate = frontendGate,
                             verifyRound = failingVerifyRounds + 1,
                             mcpTools = mcpTools,
+                            mcpSnapshot = mcpSnapshot,
                         )
                         executed.add(record.toolCall)
                         executedCallCount++
@@ -3150,6 +3170,8 @@ class AgentEngine(
         verifyRound: Int = 1,
         /** MCP tools advertised this turn (S7 snapshot). */
         mcpTools: List<McpAdvertisedTool> = emptyList(),
+        /** The turn's MCP snapshot (uid + original words + tools). */
+        mcpSnapshot: McpSnapshot? = null,
     ): ToolOutcome {
         // Site-name aliases (ExtraBuildTools.ALIASES) canonicalise
         // BEFORE the allowlist gate below: the advertised set only
@@ -3563,6 +3585,7 @@ class AgentEngine(
                 dispatchTool(
                     request, turnId, call, args, questionsAsked, emit,
                     confirmationGranted, verifyRound, mcpTools,
+                    mcpSnapshot,
                 ) { question, options ->
                     pendingQuestion = question
                     pendingOptions = options
@@ -3685,9 +3708,13 @@ class AgentEngine(
             },
             resultJson = Json.stringify(
                 mapOf(
-                    "result" to truncateToolResult(
-                        resultText, MAX_STORED_RESULT_CHARS,
-                        originalLength = rawResultText.length,
+                    // Stored copy is fenced INSIDE the stored cap:
+                    // truncating the already-fenced wire text to
+                    // MAX_STORED_RESULT_CHARS cut the closing
+                    // fence marker off, so history replay carried
+                    // an unclosed UNTRUSTED block.
+                    "result" to storedToolResultText(
+                        call.name, rawResultText,
                     ),
                 ),
             ),
@@ -4161,30 +4188,12 @@ class AgentEngine(
                 if (mcpTool == null) {
                     name
                 } else {
-                    // Destructive MCP card, Bengali like every
-                    // delete card. Argument values are previewed
-                    // capped + control-stripped; the whole detail
-                    // is secret-redacted below.
-                    val argPreview = args.entries.entries
-                        .take(12)
-                        .joinToString(", ") { (key, value) ->
-                            val text = value.asStringOrNull()
-                                ?: Json.stringify(value)
-                            AgentToolPolicy.cardField(key, 64) +
-                                "=" + AgentToolPolicy.cardField(
-                                    text, 120,
-                                )
-                        }
-                    "এই ধ্বংসাত্মক MCP কাজটি করা হবে: " +
-                        mcpTool.serverId + " সার্ভারের " +
-                        mcpTool.toolName + " টুল" +
-                        if (argPreview.isBlank()) {
-                            "।"
-                        } else {
-                            " (" + argPreview + ")।"
-                        } +
-                        " এটি ফেরানো নাও যেতে পারে — নিশ্চিত " +
-                        "হলেই অনুমতি দিন।"
+                    // Destructive MCP card (McpCardDetail): capped
+                    // argument preview, with an explicit truncation
+                    // note + full size/hash when the preview does
+                    // not show everything. The whole detail is
+                    // secret-redacted below.
+                    McpCardDetail.detail(mcpTool, args)
                 }
             }
         }
@@ -4202,6 +4211,7 @@ class AgentEngine(
         confirmationGranted: Boolean = false,
         verifyRound: Int = 1,
         mcpTools: List<McpAdvertisedTool> = emptyList(),
+        mcpSnapshot: McpSnapshot? = null,
         onPendingQuestion: (String, List<String>) -> Unit,
     ): String = when (call.name) {
         in ToolDefs.VERIFY_TOOLS -> withContext(Dispatchers.IO) {
@@ -4452,14 +4462,20 @@ class AgentEngine(
                     "browse_navigate can open a known URL.",
             )
         else -> {
-            // MCP dispatch (S7): only names advertised this turn
-            // (the executeTool allowlist already enforced that;
-            // re-checked here so dispatch alone can never run an
-            // unadvertised mcp_* name). Handler re-checks too.
+            // MCP dispatch (S7/S3): only names advertised this
+            // turn (the executeTool allowlist already enforced
+            // that; re-checked here so dispatch alone can never
+            // run an unadvertised mcp_* name), dispatched against
+            // the turn snapshot with the user's ORIGINAL words —
+            // never a paraphrase. Handler re-checks all three.
             if (McpDeclarations.isMcpName(call.name) &&
-                mcpTools.any { it.name == call.name }
+                mcpTools.any { it.name == call.name } &&
+                mcpSnapshot != null
             ) {
-                mcp?.execute(call.name, args)
+                mcp?.execute(
+                    call.name, args,
+                    request.originalUserText, mcpSnapshot,
+                )
                     ?: throw ProjectFileException(
                         "MCP tools are not available right now. " +
                             "Tell the user to sign in and enable " +
@@ -5518,6 +5534,31 @@ class AgentEngine(
          * already sliced for redaction, so the omitted count stays
          * honest.
          */
+        /**
+         * Stored copy of one tool result: secret-redacted,
+         * truncated with an honest omitted-count note, and — for
+         * fenced tools (browse / web / mcp) — fenced INSIDE
+         * [cap] so the closing UNTRUSTED marker survives storage
+         * and history replay. Fencing first and truncating after
+         * (the old order) cut the closing marker off whenever the
+         * wire cap exceeded the stored cap.
+         */
+        internal fun storedToolResultText(
+            toolName: String,
+            rawResultText: String,
+            cap: Int = MAX_STORED_RESULT_CHARS,
+        ): String = UntrustedWebFence.fenceToolResult(
+            toolName,
+            truncateToolResult(
+                AgentToolPolicy.redactSecrets(
+                    rawResultText.take(cap),
+                ),
+                cap,
+                originalLength = rawResultText.length,
+            ),
+            cap,
+        )
+
         internal fun truncateToolResult(
             text: String,
             cap: Int,

@@ -186,10 +186,17 @@ class SiteClient internal constructor(
     private val httpClient: okhttp3.OkHttpClient = Http.standard,
 ) {
 
-    /** One MCP tool declaration as the site lists it (raw, untrusted). */
+    /**
+     * One MCP tool declaration in the site S3 shape (raw,
+     * untrusted): a Gemini FunctionDeclaration — namespaced [name]
+     * (`mcp_<server>_<tool>`, server/tool parts sanitised by the
+     * site), optional [description], and [schemaJson] from
+     * `parametersJsonSchema`. There are NO server/tool fields on
+     * the wire; chat/McpBridge reverse-maps [name] through its
+     * local classification allowlist, fail-closed.
+     */
     data class McpDeclaration(
-        val serverId: String,
-        val toolName: String,
+        val name: String,
         val description: String?,
         /** JSON Schema object text, or null when the site sent none. */
         val schemaJson: String?,
@@ -780,54 +787,89 @@ class SiteClient internal constructor(
     }
 
 
-    // -- MCP bridge (slice S7) --------------------------------------
+    // -- MCP bridge (slice S7, site S3 contract) --------------------
     //
-    // Contract with the site bridge endpoints:
-    //   GET  /api/mcp/tools  -> { tools: [{ server, tool,
-    //          description, inputSchema }] } (declarations /
-    //          serverId / toolName / parametersJsonSchema spellings
-    //          also accepted)
-    //   POST /api/mcp/call   { server, tool, arguments } ->
-    //          { result } or MCP content blocks { content: [...] }
-    // Both carry the account-scoped pairing header AND the Firebase
-    // ID token as Authorization: Bearer — pairing alone selects the
-    // slot, the Bearer proves the account; either missing fails
-    // closed locally, before any request leaves. The site re-checks
-    // owner/enabled/write gates at call time; nothing here trusts a
-    // declaration (chat/McpBridge classifies locally, fail-closed).
-    // A call is exactly ONE attempt: never auto-retried, because a
-    // write may already have landed when a failure surfaces.
-
-    /** Declarations for this account's enabled MCP servers. */
-    suspend fun mcpListTools(): List<McpDeclaration> =
-        withContext(Dispatchers.IO) {
-            val request = mcpRequestBuilder("/api/mcp/tools")
-                .get().build()
-            try {
-                executeJson(request) { _, json ->
-                    val raw = (json["tools"] as? List<*>)
-                        ?: (json["declarations"] as? List<*>)
-                        ?: emptyList<Any?>()
-                    raw.mapNotNull { parseMcpDeclaration(it) }
-                }
-            } catch (e: SiteException) {
-                throw SiteMcpException(
-                    e.message ?: "MCP list failed.", e,
-                )
-            }
-        }
+    // Contract with the site bridge endpoints (server/mcp/
+    // bridgeRoutes.ts):
+    //   POST /api/mcp/tools/list  { userMessage }
+    //     -> 200 { tools: FunctionDeclaration[] }
+    //        ({ name, description?, parametersJsonSchema,
+    //           responseJsonSchema? })
+    //   POST /api/mcp/tools/call  { name, args, userMessage }
+    //     -> 200 { content, structuredContent? } | { error }
+    // [userMessage] is the user's ORIGINAL words for the turn,
+    // verbatim — never a model paraphrase, never truncated here
+    // (the site 413s over MAX_MCP_USER_MESSAGE_CHARS rather than
+    // truncating, because a cut could change an explicit-ask gate
+    // verdict; this client mirrors that refusal locally). The
+    // site's relevance + explicit-ask write gates judge those
+    // words, so both calls must carry exactly the same text.
+    // Both calls carry the account-scoped pairing header AND the
+    // Firebase ID token as Authorization: Bearer — pairing alone
+    // selects the slot and the token proves the account; either
+    // missing fails closed locally, before any request leaves.
+    // The site re-checks owner/enabled/write gates at call time;
+    // nothing here trusts a declaration (chat/McpBridge classifies
+    // locally, fail-closed). A call is exactly ONE attempt: never
+    // auto-retried, because a write may already have landed when
+    // a failure surfaces.
 
     /**
-     * Run one MCP tool via the site. [argumentsJson] is a JSON
-     * object text (validated by the engine against the declaration
-     * before dispatch). Returns result text (capped); throws
-     * [SiteMcpException] on any failure. Single attempt, no retry.
+     * Declarations for this account's enabled MCP servers,
+     * relevance-narrowed by the site to [userMessage] (empty =
+     * no narrowing, the Connectors status read).
+     */
+    suspend fun mcpListTools(
+        userMessage: String,
+    ): List<McpDeclaration> = withContext(Dispatchers.IO) {
+        requireMcpUserMessage(userMessage)
+        val body = SiteJson.stringify(
+            mapOf("userMessage" to userMessage),
+        )
+        val request = mcpRequestBuilder("/api/mcp/tools/list")
+            .post(body.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        try {
+            executeJson(request) { _, json ->
+                val raw = json["tools"] as? List<*>
+                    ?: throw SiteMcpException(
+                        "The site sent an unreadable MCP tool list.",
+                    )
+                // Site caps declarations at 120/turn; a longer
+                // list is not a shape this server issues.
+                raw.take(MAX_MCP_DECLARATIONS)
+                    .mapNotNull { parseMcpDeclaration(it) }
+            }
+        } catch (e: SiteMcpException) {
+            throw e
+        } catch (e: SiteException) {
+            throw SiteMcpException(
+                e.message ?: "MCP list failed.", e,
+            )
+        }
+    }
+
+    /**
+     * Run one MCP tool via the site. [name] is the namespaced
+     * declaration name (`mcp_<server>_<tool>`), [argumentsJson] a
+     * JSON object text (validated by the engine against the
+     * declaration before dispatch), [userMessage] the user's
+     * original words verbatim. Returns result text (capped, with
+     * an explicit note when capped); throws [SiteMcpException] on
+     * any failure. Single attempt, no retry.
      */
     suspend fun mcpCallTool(
-        serverId: String,
-        toolName: String,
+        name: String,
         argumentsJson: String,
+        userMessage: String,
     ): String = withContext(Dispatchers.IO) {
+        requireMcpUserMessage(userMessage)
+        if (name.isBlank() || name.length > MAX_MCP_TOOL_NAME_CHARS) {
+            throw SiteMcpException(
+                "MCP tool name is not one the site issued; " +
+                    "the call was NOT run.",
+            )
+        }
         val args = runCatching { SiteJson.parseObject(argumentsJson) }
             .getOrElse {
                 throw SiteMcpException(
@@ -837,12 +879,12 @@ class SiteClient internal constructor(
             }
         val body = SiteJson.stringify(
             mapOf(
-                "server" to serverId,
-                "tool" to toolName,
-                "arguments" to args,
+                "name" to name,
+                "args" to args,
+                "userMessage" to userMessage,
             ),
         )
-        val request = mcpRequestBuilder("/api/mcp/call")
+        val request = mcpRequestBuilder("/api/mcp/tools/call")
             .post(body.toRequestBody(JSON_MEDIA_TYPE))
             .build()
         try {
@@ -854,19 +896,7 @@ class SiteClient internal constructor(
                         java.util.concurrent.TimeUnit.SECONDS,
                     )
                     .build(),
-            ) { _, json ->
-                if (json["isError"] == true) {
-                    throw SiteMcpException(
-                        sanitizeServerError(
-                            mcpResultText(json),
-                        ) ?: "The MCP tool reported an error.",
-                    )
-                }
-                mcpResultText(json)?.take(MAX_MCP_RESULT_CHARS)
-                    ?: throw SiteMcpException(
-                        "The site sent an empty MCP result.",
-                    )
-            }
+            ) { _, json -> mcpCallResultText(json) }
         } catch (e: SiteMcpException) {
             throw e
         } catch (e: SiteException) {
@@ -878,6 +908,18 @@ class SiteClient internal constructor(
                     "server; verify before retrying. It was not " +
                     "retried automatically.",
                 e,
+            )
+        }
+    }
+
+    /** Site parity: over-cap is a refusal, never a truncation. */
+    private fun requireMcpUserMessage(userMessage: String) {
+        if (userMessage.length > MAX_MCP_USER_MESSAGE_CHARS) {
+            throw SiteMcpException(
+                "Your message is too long for MCP tools " +
+                    "(${userMessage.length} chars, max " +
+                    "$MAX_MCP_USER_MESSAGE_CHARS); it was NOT " +
+                    "shortened or sent.",
             )
         }
     }
@@ -909,56 +951,72 @@ class SiteClient internal constructor(
             .header("Authorization", "Bearer $token")
     }
 
+    /**
+     * One S3 FunctionDeclaration. Only the exact site shape is
+     * accepted: string `name`, optional string `description`,
+     * optional object `parametersJsonSchema` (`responseJsonSchema`
+     * is ignored — the app never advertises it). Anything else
+     * drops the declaration; chat/McpBridge then reverse-maps the
+     * name through its allowlist and drops unclassified names.
+     */
     private fun parseMcpDeclaration(raw: Any?): McpDeclaration? {
         @Suppress("UNCHECKED_CAST")
         val obj = raw as? Map<String, Any?> ?: return null
-        var server = (obj["server"] as? String)
-            ?: (obj["serverId"] as? String)
-        var tool = (obj["tool"] as? String)
-            ?: (obj["toolName"] as? String)
-        if (server.isNullOrBlank() || tool.isNullOrBlank()) {
-            // Fallback: namespaced name mcp_<server>_<tool>. Server
-            // ids with '-' arrive sanitised ('sequential_thinking');
-            // chat/McpBridge's allowlist then simply will not match
-            // unless the site sends the explicit fields — fail
-            // closed rather than guessing the split.
-            val name = obj["name"] as? String ?: return null
-            if (!name.startsWith("mcp_")) return null
-            val rest = name.removePrefix("mcp_")
-            val split = rest.indexOf('_')
-            if (split <= 0 || split == rest.length - 1) return null
-            server = rest.substring(0, split)
-            tool = rest.substring(split + 1)
-        }
-        val schemaRaw = obj["inputSchema"]
-            ?: obj["parametersJsonSchema"] ?: obj["schema"]
-        val schemaJson = when (schemaRaw) {
+        val name = (obj["name"] as? String)
+            ?.takeIf { it.isNotBlank() && it.length <= MAX_MCP_TOOL_NAME_CHARS }
+            ?: return null
+        val description = when (val rawDescription = obj["description"]) {
             null -> null
-            is String -> schemaRaw
+            is String -> rawDescription
+            else -> return null
+        }
+        val schemaJson = when (val schemaRaw = obj["parametersJsonSchema"]) {
+            null -> null
             is Map<*, *> -> SiteJson.stringify(schemaRaw)
             else -> return null
         }
         return McpDeclaration(
-            serverId = server,
-            toolName = tool,
-            description = obj["description"] as? String,
+            name = name,
+            description = description,
             schemaJson = schemaJson,
         )
     }
 
-    /** Result text from {result} or MCP {content:[{type,text}]}. */
-    private fun mcpResultText(json: Map<String, Any?>): String? {
-        (json["result"] as? String)?.let {
-            return it.takeIf { text -> text.isNotBlank() }
+    /**
+     * S3 call result: 200 `{ content, structuredContent? }` or a
+     * tool-level refusal 200 `{ error }` (the site's gates speak
+     * this shape — the call definitely did not run, so no
+     * may-or-may-not wording). Any other shape is unreadable,
+     * never guessed at. Empty content with no structured part is
+     * a real (empty) result, reported as such instead of an
+     * error the model would retry.
+     */
+    private fun mcpCallResultText(json: Map<String, Any?>): String {
+        (json["error"] as? String)?.let { error ->
+            throw SiteMcpException(
+                sanitizeServerError(error)
+                    ?: "The MCP tool reported an error.",
+            )
         }
-        json["result"]?.let { return SiteJson.stringify(it) }
-        val content = json["content"] as? List<*> ?: return null
-        val texts = content.mapNotNull { block ->
-            @Suppress("UNCHECKED_CAST")
-            val obj = block as? Map<String, Any?> ?: return@mapNotNull null
-            (obj["text"] as? String)?.takeIf { it.isNotBlank() }
+        if (json.containsKey("error")) {
+            throw SiteMcpException("The MCP tool reported an error.")
         }
-        return texts.joinToString("\n").takeIf { it.isNotBlank() }
+        val content = json["content"] as? String
+            ?: throw SiteMcpException(
+                "The site sent an unreadable MCP result.",
+            )
+        val structured = json["structuredContent"]
+        val text = when {
+            structured == null -> content
+            content.isBlank() -> SiteJson.stringify(structured)
+            else -> content + "\n[structuredContent]\n" +
+                SiteJson.stringify(structured)
+        }
+        if (text.isBlank()) return "(MCP tool returned no text.)"
+        if (text.length <= MAX_MCP_RESULT_CHARS) return text
+        val note = "\n[MCP result truncated at " +
+            "$MAX_MCP_RESULT_CHARS chars]"
+        return text.take(MAX_MCP_RESULT_CHARS - note.length) + note
     }
 
     // -- internals ---------------------------------------------------------
@@ -1161,6 +1219,15 @@ class SiteClient internal constructor(
 
         private const val MAX_JSON_BYTES = 2L * 1024 * 1024
         private const val MAX_MCP_RESULT_CHARS = 64 * 1024
+
+        /** Site parity: MCP_BRIDGE_MAX_USER_MESSAGE_CHARS. */
+        const val MAX_MCP_USER_MESSAGE_CHARS = 32_768
+
+        /** Site parity: MCP_BRIDGE_MAX_TOOL_NAME_CHARS. */
+        private const val MAX_MCP_TOOL_NAME_CHARS = 256
+
+        /** Raw declarations read per list (site caps at 120). */
+        private const val MAX_MCP_DECLARATIONS = 256
 
         /**
          * MCP call client: bounded well under the engine's 90 s

@@ -18,11 +18,20 @@ import kotlinx.coroutines.withTimeoutOrNull
  *
  * Safety contract, fail-closed at every layer:
  *  - Classification is a LOCAL allowlist ported from the site's
- *    server/mcp/knownTools.ts. A declaration the site returns that is
- *    not in [McpClassification.KNOWN_TOOLS] is UNCLASSIFIED and is
- *    never advertised — whatever classification/description the
- *    server claims for it. A new upstream tool stays invisible in
- *    the app until this list is updated deliberately.
+ *    server/mcp/knownTools.ts. Site S3 declarations carry only a
+ *    namespaced name (no server/tool fields), so the name is
+ *    REVERSE-mapped through the allowlist's sanitised names
+ *    ([McpClassification.resolveDeclarationName]): a declaration
+ *    whose name does not reverse to a known (server, tool) is
+ *    UNCLASSIFIED and is never advertised — whatever description
+ *    the server claims for it. A new upstream tool stays invisible
+ *    in the app until this list is updated deliberately.
+ *  - The user's ORIGINAL words for the turn travel verbatim as
+ *    `userMessage` on both the list and the call (the site's
+ *    relevance + explicit-ask gates judge them): never a model
+ *    paraphrase, never truncated. A snapshot binds (uid,
+ *    userMessage, tools) so dispatch can only run what this turn
+ *    advertised, under the same account, with the same words.
  *  - Only DESTRUCTIVE tools raise the Bengali confirmation card
  *    (owner order: no card for anything else). Reads and ordinary
  *    writes run card-free; the site's own gates (repo allow-list,
@@ -189,29 +198,42 @@ object McpClassification {
     )
 
     /**
-     * Known but never advertised: the site always refuses
-     * `create_repository` (it names no existing repo, so it can
-     * never be allow-listed) — advertising it would break
-     * advertised == dispatchable.
+     * Known but never advertised, because the site ALWAYS refuses
+     * them at call time — advertising one would break
+     * advertised == dispatchable:
+     *  - github `create_repository` / `fork_repository`: neither
+     *    names an allow-listed destination repo, so neither can
+     *    ever pass the site's repo allow-list gate.
+     *  - EVERY sentry write tool: Sentry has no write opt-in on
+     *    the site (read-only by construction); the two mutating
+     *    inspect tools and the excluded-by-skill writes are all
+     *    refused there.
      */
     val NEVER_ADVERTISED: Set<Pair<String, String>> = setOf(
         "github" to "create_repository",
-    )
+        "github" to "fork_repository",
+    ) + WRITE_TOOLS.getValue("sentry").map { "sentry" to it }
 
     /**
      * Destructive beyond the delete/remove name shape: Railway's
-     * destructive list verbatim, plus calls that destroy/merge/move
-     * money or run arbitrary SQL/migrations. Only these (and
-     * delete-/remove- prefixed known tools) raise the Bengali card.
+     * destructive list verbatim, the site's explicit-ask
+     * money/destructive set (Stripe money movement incl.
+     * setup_recipient / convert_currency / atlas formation,
+     * Supabase branch merge/reset/pause + SQL/migration), plus
+     * calls that destroy/merge or run arbitrary SQL. Only these
+     * (and delete-/remove- prefixed known tools) raise the card.
      */
     val DESTRUCTIVE_TOOLS: Map<String, Set<String>> = mapOf(
         "github" to setOf("merge_pull_request"),
         "supabase" to setOf(
-            "apply_migration", "execute_sql", "pause_project",
-            "reset_branch", "restore_project", "run_notebook",
+            "apply_migration", "execute_sql", "merge_branch",
+            "pause_project", "rebase_branch", "reset_branch",
+            "restore_project", "run_notebook",
         ),
         "stripe" to setOf(
-            "send_money", "transfer_money", "stripe_api_write",
+            "atlas_company_formation", "convert_currency",
+            "send_money", "setup_recipient", "stripe_api_write",
+            "transfer_money",
         ),
         "railway" to setOf(
             "delete_domain", "deploy", "deploy_template",
@@ -242,6 +264,39 @@ object McpClassification {
     fun isAdvertisable(serverId: String, toolName: String): Boolean =
         classify(serverId, toolName) != McpToolClass.UNCLASSIFIED &&
             (serverId to toolName) !in NEVER_ADVERTISED
+
+    /**
+     * Canonical declaration name -> (server, tool), built from the
+     * allowlist with the site's sanitisation (every non
+     * [A-Za-z0-9_] folded to `_`: `sequential-thinking` ->
+     * `mcp_sequential_thinking_sequentialthinking`,
+     * `context7/resolve-library-id` ->
+     * `mcp_context7_resolve_library_id`). This reverse map is the
+     * ONLY way a declaration name acquires a server/tool identity
+     * in the app — the wire name is never split by guessing where
+     * the server part ends (tool names contain underscores too).
+     */
+    val BY_DECLARATION_NAME: Map<String, Pair<String, String>> =
+        KNOWN_TOOLS.entries.flatMap { (serverId, tools) ->
+            tools.map { toolName ->
+                McpDeclarations.modelName(serverId, toolName) to
+                    (serverId to toolName)
+            }
+        }.toMap()
+
+    /**
+     * Reverse-map one site declaration name to its allowlisted
+     * (server, tool), or null when unclassified. The incoming
+     * name is folded with the same sanitisation before lookup, so
+     * a hyphenated spelling (`mcp_context7_resolve-library-id`)
+     * resolves to the same tool and is advertised/dispatched
+     * under the canonical sanitised name the site issued.
+     */
+    fun resolveDeclarationName(
+        declarationName: String,
+    ): Pair<String, String>? = BY_DECLARATION_NAME[
+        declarationName.replace(Regex("[^A-Za-z0-9_]"), "_")
+    ]
 }
 
 /**
@@ -252,8 +307,11 @@ object McpClassification {
  */
 object McpDeclarations {
 
-    /** Prompt budget: at most this many MCP tools per turn. */
-    const val MAX_ADVERTISED = 64
+    /**
+     * Prompt budget: at most this many MCP tools per turn.
+     * Site parity: MCP_MAX_DECLARATIONS_PER_TURN.
+     */
+    const val MAX_ADVERTISED = 120
     const val MAX_DESCRIPTION_CHARS = 500
     const val MAX_SCHEMA_CHARS = 8_192
     const val MAX_ARG_KEYS = 64
@@ -268,9 +326,13 @@ object McpDeclarations {
     fun isMcpName(name: String): Boolean = name.startsWith("mcp_")
 
     /**
-     * Convert raw site declarations. Unclassified, never-advertised,
-     * malformed-schema and name-colliding entries are dropped;
-     * order is the site's order, capped at [MAX_ADVERTISED].
+     * Convert raw S3 site declarations. Each name is
+     * reverse-mapped through the local allowlist
+     * ([McpClassification.resolveDeclarationName]); unclassified,
+     * never-advertised, malformed-schema and name-colliding
+     * entries are dropped. Order is the site's order (it already
+     * relevance-narrowed and cap-prioritised), capped at
+     * [MAX_ADVERTISED].
      */
     fun convert(
         declarations: List<SiteClient.McpDeclaration>,
@@ -279,8 +341,9 @@ object McpDeclarations {
         val seen = HashSet<String>()
         for (decl in declarations) {
             if (out.size >= MAX_ADVERTISED) break
-            val serverId = decl.serverId.trim()
-            val toolName = decl.toolName.trim()
+            val (serverId, toolName) = McpClassification
+                .resolveDeclarationName(decl.name.trim())
+                ?: continue
             if (!McpClassification.isAdvertisable(serverId, toolName)) {
                 continue
             }
@@ -365,26 +428,55 @@ object McpDeclarations {
 }
 
 /**
+ * One turn's MCP snapshot: the tools advertised for exactly this
+ * (account, original user message) pair. Immutable — a later
+ * refresh for another turn/message/account can never mutate what
+ * this turn advertised, and dispatch validates against this
+ * snapshot, never against the handler's live cache.
+ */
+data class McpSnapshot(
+    val uid: String?,
+    /** The user's original words, verbatim (never paraphrased). */
+    val userMessage: String,
+    val tools: List<McpAdvertisedTool>,
+)
+
+/**
  * Engine port for MCP tools (mirrors GoogleToolHandler's shape plus
  * an async refresh: declarations come from the site, so they cannot
  * be read synchronously per turn like connected-connector schemas).
  * The engine calls [refresh] once before advertising (CODER/GENERAL
- * only), then advertises exactly [advertised]; dispatch goes through
- * [execute], which must refuse any name not currently advertised.
+ * only) with the user's original words, advertises exactly the
+ * returned snapshot's tools, and dispatch goes through [execute]
+ * with that same snapshot + words.
  */
 interface McpToolHandler {
-    /** Tools advertised right now (last successful refresh). */
+    /** Tools from the last snapshot, if still this account's. */
     fun advertised(): List<McpAdvertisedTool>
 
     /**
-     * Refresh declarations if stale. Never throws for a site/network
-     * failure: it keeps (or clears, on account change) the cached set
-     * and reports status honestly via [McpBridgeStatus].
+     * Snapshot declarations for [userMessage] (the user's original
+     * words verbatim; "" = no relevance narrowing, the Connectors
+     * status read). Never throws for a site/network failure: a
+     * same-(account, message) cached snapshot may be returned
+     * stale (labelled via [McpBridgeStatus]), anything else
+     * snapshots zero tools rather than advertising another
+     * message's relevance set.
      */
-    suspend fun refresh()
+    suspend fun refresh(userMessage: String): McpSnapshot
 
-    /** Run one advertised tool. Single attempt, never auto-retried. */
-    suspend fun execute(toolName: String, args: JsonValue.Obj): String
+    /**
+     * Run one tool from [snapshot]. Refuses (NOT run) when the
+     * name is outside the snapshot, the account changed since the
+     * snapshot, or [userMessage] is not the snapshot's original
+     * words. Single attempt, never auto-retried.
+     */
+    suspend fun execute(
+        toolName: String,
+        args: JsonValue.Obj,
+        userMessage: String,
+        snapshot: McpSnapshot,
+    ): String
 }
 
 /**
@@ -438,10 +530,14 @@ object McpBridgeStatus {
 
 /**
  * [McpToolHandler] over [SiteClient]. One shared instance per
- * process (Wiring) so the declaration cache survives across turns;
- * the cache is keyed to the signed-in uid and dropped the moment
- * the account changes, so one account's MCP tools never advertise
- * (or dispatch) under another.
+ * process (Wiring) so the declaration cache survives across turns.
+ * The cache holds ONE snapshot keyed by (uid, userMessage) exact:
+ * the site relevance-narrows declarations by the user's words, so
+ * a snapshot fetched for one message must never advertise for a
+ * different message, and one account's tools must never advertise
+ * (or dispatch) under another. Turns still dispatch against their
+ * own immutable [McpSnapshot], so a cache overwrite mid-turn
+ * changes nothing for a turn already running.
  */
 class SiteMcpToolHandler(
     private val site: SiteClient,
@@ -450,88 +546,132 @@ class SiteMcpToolHandler(
 ) : McpToolHandler {
 
     @Volatile
-    private var cache: List<McpAdvertisedTool> = emptyList()
-
-    @Volatile
-    private var cacheUid: String? = null
+    private var cache: McpSnapshot? = null
 
     @Volatile
     private var cacheAtMs: Long = 0L
 
     private val refreshMutex = Mutex()
 
-    override fun advertised(): List<McpAdvertisedTool> =
-        if (cacheUid != null && cacheUid == currentUid()) {
-            cache
+    override fun advertised(): List<McpAdvertisedTool> {
+        val snapshot = cache
+        return if (snapshot != null && snapshot.uid != null &&
+            snapshot.uid == currentUid()
+        ) {
+            snapshot.tools
         } else {
             emptyList()
         }
+    }
 
-    override suspend fun refresh() {
+    private fun cachedFor(
+        uid: String,
+        userMessage: String,
+    ): McpSnapshot? = cache?.takeIf {
+        it.uid == uid && it.userMessage == userMessage
+    }
+
+    override suspend fun refresh(
+        userMessage: String,
+    ): McpSnapshot {
         val uid = currentUid()
         if (uid == null) {
-            cache = emptyList()
-            cacheUid = null
+            cache = null
             cacheAtMs = 0L
             McpBridgeStatus.update(
                 McpBridgeStatus.Snapshot(signedIn = false),
             )
-            return
+            return McpSnapshot(null, userMessage, emptyList())
         }
-        if (cacheUid == uid && nowMs() - cacheAtMs < CACHE_TTL_MS) {
-            return
+        if (userMessage.length >
+            SiteClient.MAX_MCP_USER_MESSAGE_CHARS
+        ) {
+            // Never truncate the user's words to fit: a cut could
+            // change the site's explicit-ask verdict. No MCP this
+            // turn, said plainly in the status line.
+            McpBridgeStatus.update(
+                McpBridgeStatus.Snapshot(
+                    lastRefreshMs = cacheAtMs,
+                    lastError = "message too long for MCP " +
+                        "(${userMessage.length} chars)",
+                    signedIn = true,
+                ),
+            )
+            return McpSnapshot(uid, userMessage, emptyList())
         }
-        refreshMutex.withLock {
+        cachedFor(uid, userMessage)?.let { snapshot ->
+            if (nowMs() - cacheAtMs < CACHE_TTL_MS) return snapshot
+        }
+        return refreshMutex.withLock {
             // Re-check inside the lock: a concurrent turn may have
-            // refreshed (or the account may have changed) meanwhile.
-            val uidNow = currentUid() ?: return
-            if (cacheUid == uidNow &&
-                nowMs() - cacheAtMs < CACHE_TTL_MS
-            ) {
-                return
+            // refreshed the same key (or the account may have
+            // changed) meanwhile.
+            val uidNow = currentUid()
+                ?: return@withLock McpSnapshot(
+                    null, userMessage, emptyList(),
+                )
+            if (uidNow != uid) {
+                return@withLock McpSnapshot(
+                    uidNow, userMessage, emptyList(),
+                )
+            }
+            cachedFor(uidNow, userMessage)?.let { snapshot ->
+                if (nowMs() - cacheAtMs < CACHE_TTL_MS) {
+                    return@withLock snapshot
+                }
             }
             try {
                 val declarations = withTimeoutOrNull(LIST_TIMEOUT_MS) {
-                    site.mcpListTools()
+                    site.mcpListTools(userMessage)
                 } ?: throw SiteClient.SiteMcpException(
                     "timed out after ${LIST_TIMEOUT_MS / 1_000}s",
                 )
-                if (currentUid() != uidNow) return // account switched
-                val converted = McpDeclarations.convert(declarations)
-                cache = converted
-                cacheUid = uidNow
+                if (currentUid() != uidNow) {
+                    // Account switched mid-fetch: snapshot nothing
+                    // for either account from this response.
+                    return@withLock McpSnapshot(
+                        uidNow, userMessage, emptyList(),
+                    )
+                }
+                val snapshot = McpSnapshot(
+                    uid = uidNow,
+                    userMessage = userMessage,
+                    tools = McpDeclarations.convert(declarations)
+                        .toList(),
+                )
+                cache = snapshot
                 cacheAtMs = nowMs()
                 McpBridgeStatus.update(
                     McpBridgeStatus.Snapshot(
-                        toolCount = converted.size,
-                        serverIds = converted.map { it.serverId }
-                            .distinct().sorted(),
+                        toolCount = snapshot.tools.size,
+                        serverIds = snapshot.tools
+                            .map { it.serverId }.distinct().sorted(),
                         lastRefreshMs = cacheAtMs,
                         signedIn = true,
                     ),
                 )
+                snapshot
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                // Honest failure: keep a same-account cache if we
-                // have one (labelled stale in the status line),
-                // otherwise advertise nothing this turn.
-                if (cacheUid != uidNow) {
-                    cache = emptyList()
-                    cacheUid = null
-                    cacheAtMs = 0L
-                }
+                // Honest failure: a stale snapshot for the SAME
+                // (account, message) may still advertise (labelled
+                // stale in the status line); a different message's
+                // relevance set never carries over.
+                val stale = cachedFor(uidNow, userMessage)
                 McpBridgeStatus.update(
                     McpBridgeStatus.Snapshot(
-                        toolCount = advertised().size,
-                        serverIds = advertised().map { it.serverId }
-                            .distinct().sorted(),
+                        toolCount = stale?.tools?.size ?: 0,
+                        serverIds = stale?.tools
+                            ?.map { it.serverId }
+                            ?.distinct()?.sorted().orEmpty(),
                         lastRefreshMs = cacheAtMs,
                         lastError = e.message?.take(120)
                             ?: e.javaClass.simpleName,
                         signedIn = true,
                     ),
                 )
+                stale ?: McpSnapshot(uidNow, userMessage, emptyList())
             }
         }
     }
@@ -539,13 +679,32 @@ class SiteMcpToolHandler(
     override suspend fun execute(
         toolName: String,
         args: JsonValue.Obj,
+        userMessage: String,
+        snapshot: McpSnapshot,
     ): String {
-        val tool = advertised().firstOrNull { it.name == toolName }
+        val tool = snapshot.tools.firstOrNull { it.name == toolName }
             ?: throw IllegalStateException(
                 "MCP tool $toolName is not available right now " +
-                    "(not in the site's current MCP list for this " +
+                    "(not in this turn's MCP list for this " +
                     "account). It was NOT run.",
             )
+        if (snapshot.uid == null || snapshot.uid != currentUid()) {
+            throw IllegalStateException(
+                "The signed-in account changed since this turn's " +
+                    "MCP list was fetched. MCP tool $toolName was " +
+                    "NOT run.",
+            )
+        }
+        if (userMessage != snapshot.userMessage) {
+            // The site's explicit-ask gates judge the user's own
+            // words: anything but the exact snapshot text (a model
+            // paraphrase included) must not reach the call.
+            throw IllegalStateException(
+                "MCP tool $toolName was NOT run: the call must " +
+                    "carry the user's original words for this " +
+                    "turn, unchanged.",
+            )
+        }
         // Args JSON cap mirrors the site's 64 KB refusal, checked
         // before the call so an oversize call never leaves.
         val argsJson = Json.stringify(args)
@@ -553,13 +712,14 @@ class SiteMcpToolHandler(
             "MCP arguments too large (${argsJson.length} chars, " +
                 "max $MAX_ARGS_JSON_CHARS); the call was NOT run."
         }
-        // Exactly one attempt. No retry here, no retry in
-        // SiteClient: a write may already have landed server-side.
-        return site.mcpCallTool(tool.serverId, tool.toolName, argsJson)
+        // Exactly one attempt, namespaced name + original words.
+        // No retry here, no retry in SiteClient: a write may
+        // already have landed server-side.
+        return site.mcpCallTool(tool.name, argsJson, userMessage)
     }
 
     companion object {
-        /** Declaration cache lifetime; refresh is one site call. */
+        /** Snapshot cache lifetime for one (account, message). */
         const val CACHE_TTL_MS = 5L * 60L * 1_000L
 
         /** List deadline (Render wake + server spawn headroom). */
@@ -567,5 +727,75 @@ class SiteMcpToolHandler(
 
         /** Site parity: MCP_MAX_ARGS_JSON_CHARS. */
         const val MAX_ARGS_JSON_CHARS = 65_536
+    }
+}
+
+/**
+ * Destructive-MCP confirmation-card detail (Bengali, like every
+ * delete card). Argument values are previewed capped +
+ * control-stripped, and when the preview does NOT show everything
+ * (more than [MAX_PREVIEW_ARGS] arguments, or a key/value longer
+ * than its preview cap) the card says so explicitly, with the
+ * full argument count, total size and hash — approving a
+ * destructive call must never rest on a silently truncated
+ * preview. The caller secret-redacts the whole detail.
+ */
+object McpCardDetail {
+
+    const val MAX_PREVIEW_ARGS = 12
+    const val MAX_PREVIEW_KEY_CHARS = 64
+    const val MAX_PREVIEW_VALUE_CHARS = 120
+
+    fun detail(tool: McpAdvertisedTool, args: JsonValue.Obj): String {
+        val entries = args.entries.entries.toList()
+        var truncated = entries.size > MAX_PREVIEW_ARGS
+        val argPreview = entries.take(MAX_PREVIEW_ARGS)
+            .joinToString(", ") { (key, value) ->
+                val text = value.asStringOrNull()
+                    ?: Json.stringify(value)
+                if (key.length > MAX_PREVIEW_KEY_CHARS ||
+                    text.length > MAX_PREVIEW_VALUE_CHARS
+                ) {
+                    truncated = true
+                }
+                AgentToolPolicy.cardField(
+                    key, MAX_PREVIEW_KEY_CHARS,
+                ) + "=" + AgentToolPolicy.cardField(
+                    text, MAX_PREVIEW_VALUE_CHARS,
+                )
+            }
+        val argsJson = Json.stringify(args)
+        return buildString {
+            append("এই ধ্বংসাত্মক MCP কাজটি করা হবে: ")
+            append(tool.serverId)
+            append(" সার্ভারের ")
+            append(tool.toolName)
+            append(" টুল")
+            if (argPreview.isBlank()) {
+                append("।")
+            } else {
+                append(" (")
+                append(argPreview)
+                append(")।")
+            }
+            if (truncated) {
+                append(
+                    " সতর্কতা: আর্গুমেন্টের প্রিভিউ ছোট করে " +
+                        "দেখানো হয়েছে — মোট ${entries.size}টি " +
+                        "আর্গুমেন্ট, প্রথম ${MAX_PREVIEW_ARGS}টি ও " +
+                        "প্রতিটির প্রথম " +
+                        "$MAX_PREVIEW_VALUE_CHARS অক্ষর পর্যন্ত; " +
+                        "পুরো আর্গুমেন্ট (${argsJson.length} " +
+                        "অক্ষর, sha256 " +
+                        AgentToolPolicy.hashText(argsJson)
+                            .take(12) +
+                        ") এই কার্ডে দেখা যাচ্ছে না।",
+                )
+            }
+            append(
+                " এটি ফেরানো নাও যেতে পারে — নিশ্চিত হলেই " +
+                    "অনুমতি দিন।",
+            )
+        }
     }
 }
