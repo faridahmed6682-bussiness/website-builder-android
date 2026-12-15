@@ -102,11 +102,12 @@ class RoutingSliceGTest {
             serverLanes, Providers.serverFreeLanes.map { it.first },
         )
         // Chat-only server lanes: no native tool calling.
-        // BazaarLink is chat-only on the site; the discovery
-        // lanes nara/longcat/nscale/publicai are fenced
-        // chat-only there (tools unverified).
+        // The discovery lanes nara/longcat/nscale/publicai are
+        // fenced chat-only on the site (tools unverified).
+        // BazaarLink is NOT fenced: the site serves it in the
+        // coding chain conditionally (discovery-gated).
         val chatOnly = setOf(
-            "bazaarlink", "uncloseai", "pollinations", "aihorde",
+            "uncloseai", "pollinations", "aihorde",
             "nara", "sealion", "longcat", "nscale", "publicai",
             "bytez",
         )

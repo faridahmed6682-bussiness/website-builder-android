@@ -64,7 +64,11 @@ object ModelCatalog {
             "the keyless fallback. Server free lanes run " +
             "through the site's live /api/free proxy and need " +
             "sign-in; signed out, Auto skips them and direct " +
-            "lanes still run. Live models are for calls only."
+            "lanes still run. A pinned caution lane (Agnes, " +
+            "Kilo, TokenHarbor, xKiro, Nara) may be served by " +
+            "a clean lane instead for owner/admin accounts, " +
+            "so that pin does not guarantee the caution lane " +
+            "itself runs. Live models are for calls only."
 
     fun choices(): List<ModelChoice> =
         listOf(autoChoice()) + freeChoices() + ownChoices() + liveChoices()
@@ -103,7 +107,21 @@ object ModelCatalog {
             ) {
                 // Agnes/Kilo/TokenHarbor/xKiro/Nara: caution lanes,
                 // chat-ranked last where the site demotes them.
+                // Honesty: for owner/admin accounts the site may
+                // serve a pinned caution lane from a clean lane
+                // instead — the pin is a preference, not a
+                // guarantee that lane runs (see SELECTOR_NOTE).
                 notes += "caution lane, may train on prompts"
+                notes += "a pin here may be served by a clean " +
+                    "lane instead for owner/admin accounts"
+            }
+            if (ref.providerId == Providers.SITE_FREE.id &&
+                lane == "longcat"
+            ) {
+                // LongCat has no confirmed server-side key: the
+                // row stays listed (never hidden), but it may be
+                // unconfigured on the site and fail over.
+                notes += "may be unconfigured server-side"
             } else if (provider?.trainsOnPrompts == true &&
                 ref.providerId != Providers.SITE_FREE.id
             ) {

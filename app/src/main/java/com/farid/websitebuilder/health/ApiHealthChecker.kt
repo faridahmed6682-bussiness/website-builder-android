@@ -1,6 +1,7 @@
 package com.farid.websitebuilder.health
 
 import android.content.Context
+import com.farid.websitebuilder.auth.siteFreeAwareClient
 import com.farid.websitebuilder.core.App
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.keys.KeyLimitKind
@@ -131,9 +132,18 @@ fun interface HealthProbe {
  *    comes back 400 API_KEY_INVALID, classified DEAD.
  * Keyless lanes always use the models list (AI Horde's public anon key
  * is added by the client). A lane whose models path 404s classifies
- * UNKNOWN and is never skipped on that alone.
+ * UNKNOWN and is never skipped on that alone. The site-free lane's
+ * client comes from [siteFreeAwareClient] (pairing header preferred,
+ * Firebase Bearer fallback): probing `GET /api/free/models`
+ * unauthenticated read the proxy's auth 401 as DEAD and
+ * health-skipped all 23 server lanes for an hour behind direct
+ * Kilo. Even authenticated, a site-free 401 is an auth verdict,
+ * never a dead lane — see [healthLaneStatus].
  */
-object DefaultHealthProbe : HealthProbe {
+class DefaultHealthProbe(
+    private val clientFor: (ProviderConfig) -> OpenAiCompatClient =
+        { OpenAiCompatClient(it) },
+) : HealthProbe {
     override fun probe(provider: ProviderConfig, apiKey: String?): ProbeResult {
         if (!apiKey.isNullOrBlank()) {
             try {
@@ -152,7 +162,7 @@ object DefaultHealthProbe : HealthProbe {
             }
         }
         return try {
-            val models = OpenAiCompatClient(provider).listModels(apiKey)
+            val models = clientFor(provider).listModels(apiKey)
             ProbeResult(httpStatus = 200, modelCount = models.size)
         } catch (e: ApiException) {
             ProbeResult(
@@ -286,7 +296,14 @@ class ApiHealthChecker(
     private val keyStore: KeyStore = KeyStore(context.applicationContext),
     private val keyPool: KeyPool = KeyPool(context.applicationContext, keyStore),
     private val healthStore: HealthStore = HealthStore(context.applicationContext),
-    private val probe: HealthProbe = DefaultHealthProbe,
+    private val probe: HealthProbe = DefaultHealthProbe { provider ->
+        // Same auth as Router sends (pairing, else Bearer
+        // fallback), on the short discovery stack both ways:
+        // listModels runs on discoveryHttp.
+        siteFreeAwareClient(
+            context, provider, Http.discovery, Http.discovery,
+        )
+    },
     private val clock: () -> Long = System::currentTimeMillis,
     private val staggerMs: Long = DEFAULT_STAGGER_MS,
     private val laneStaggerMs: Long = DEFAULT_LANE_STAGGER_MS,
@@ -826,11 +843,14 @@ class ApiHealthChecker(
         val startedMs = clock()
         val result = withContext(Dispatchers.IO) { probe.probe(provider, null) }
         val now = clock()
-        val status = HealthClassifier.classify(
-            httpStatus = result.httpStatus,
-            errorSnippet = result.errorSnippet,
-            timedOut = result.timedOut,
-            modelCount = result.modelCount,
+        val status = healthLaneStatus(
+            isSiteFree = provider.id == Providers.SITE_FREE.id,
+            classified = HealthClassifier.classify(
+                httpStatus = result.httpStatus,
+                errorSnippet = result.errorSnippet,
+                timedOut = result.timedOut,
+                modelCount = result.modelCount,
+            ),
         )
         val daily = HealthClassifier.isDailyQuota(
             result.httpStatus, result.retryAfterSec, result.errorSnippet,
@@ -1066,3 +1086,26 @@ internal fun healthRunEarnsLastRunStamp(
     includeKeys -> false
     else -> successfulLanes > 0 && !previousHasKeys
 }
+
+/**
+ * Lane verdict after the site-free auth correction (pure,
+ * unit-tested): a 401 from the site `/api/free` proxy means
+ * "no/invalid pairing or token" — an AUTH state, not a dead
+ * lane. It must never classify DEAD_401: that carried a 1 h
+ * health-skip which deferred all 23 server lanes behind direct
+ * Kilo even though the lanes themselves were healthy (the
+ * original bug: the probe was unauthenticated, so it 401'd on
+ * every run). UNKNOWN carries no skip window; the Router's own
+ * short provider-scoped auth park on real calls remains the
+ * authority for a genuinely revoked credential. Other lanes
+ * and other statuses pass through unchanged.
+ */
+internal fun healthLaneStatus(
+    isSiteFree: Boolean,
+    classified: HealthStatus,
+): HealthStatus =
+    if (isSiteFree && classified == HealthStatus.DEAD_401) {
+        HealthStatus.UNKNOWN
+    } else {
+        classified
+    }

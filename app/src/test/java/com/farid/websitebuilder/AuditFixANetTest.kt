@@ -32,7 +32,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Audit slice A (net): BazaarLink chat-only, site-free parks
+ * Audit slice A (net): BazaarLink tool-capable, site-free parks
  * lane-scoped with a short provider park only for a
  * proxy-shaped-body 404/400 (model/invalid/context lane faults
  * fall through), thought_signature 400 repair retry + google
@@ -143,21 +143,23 @@ private class FixAHarness(
 class AuditFixANetTest {
 
     @Test
-    fun bazaarlinkIsChatOnlyEverywhere() {
-        assertTrue("bazaarlink" in Providers.chatOnlyServerLanes)
+    fun bazaarlinkIsToolCapableEverywhere() {
+        // The site serves BazaarLink in the coding chain
+        // conditionally (discovery-gated); the old chat-only
+        // fence here hid a coding lane the site offers.
+        assertFalse("bazaarlink" in Providers.chatOnlyServerLanes)
         for (task in listOf(TaskClass.CODING, TaskClass.PLANNING)) {
-            assertFalse(
-                Providers.freeChain(task)
-                    .any { it.model == "free:bazaarlink" },
-            )
+            val ref = Providers.freeChain(task)
+                .first { it.model == "free:bazaarlink" }
+            assertTrue(ref.supportsTools)
         }
         val chat = Providers.freeChain(TaskClass.CHAT)
             .first { it.model == "free:bazaarlink" }
-        assertFalse(chat.supportsTools)
+        assertTrue(chat.supportsTools)
         val row = ModelCatalog.choices()
             .first { it.ref?.model == "free:bazaarlink" }
-        assertFalse(row.ref!!.supportsTools)
-        assertTrue(row.detail.contains("chat only, no tools"))
+        assertTrue(row.ref!!.supportsTools)
+        assertFalse(row.detail.contains("chat only, no tools"))
     }
 
     @Test

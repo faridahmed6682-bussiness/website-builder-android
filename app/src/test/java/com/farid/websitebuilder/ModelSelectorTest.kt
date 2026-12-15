@@ -85,7 +85,7 @@ class ModelSelectorTest {
         val agnes = free.first { it.ref?.model == "free:agnes" }
         assertTrue(agnes.detail.contains("caution lane"))
         for (lane in listOf(
-            "bazaarlink", "nara", "longcat", "nscale", "publicai",
+            "nara", "longcat", "nscale", "publicai",
         )) {
             val row = free.first { it.ref?.model == "free:$lane" }
             assertEquals(lane, false, row.ref?.supportsTools)

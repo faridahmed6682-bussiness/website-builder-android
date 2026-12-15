@@ -211,8 +211,14 @@ object Providers {
         displayName = "Server free lanes",
         baseUrl = "https://website-builder-agent-1vp3.onrender.com/api/free",
         keyless = true,
-        // Server walk may land on a caution lane (Agnes/Kilo/
-        // TokenHarbor/xKiro/Nara): label every such turn.
+        // Provider-level default only: an unqualified site-free
+        // call (free:auto / unknown lane) may land on a caution
+        // lane, so it labels/defer as trains. A concrete
+        // free:<lane> candidate is judged per lane instead —
+        // clean server lanes are NOT trains lanes and are not
+        // deferred behind own keys on private-tool turns; only
+        // the caution lanes (agnes/kilo/tokenharbor/xkiro/nara)
+        // defer. See [trainsOnPromptsFor].
         trainsOnPrompts = true,
         // Site clamps max_tokens at 128000 for free lanes; send
         // no more than the proxy accepts (client default ceiling
@@ -292,14 +298,18 @@ object Providers {
     /**
      * Chat-only server lanes (site fence = chat): no native tool
      * calling, so they never enter a tool/coding/planning chain
-     * and Router skips them on tool turns. BazaarLink is chat-only
-     * on the site (no tool calling) despite its mid-registry
-     * priority; nara/longcat/nscale/publicai are discovery
-     * lanes whose tools are unverified on the site — fenced
-     * chat-only there, so here.
+     * and Router skips them on tool turns.
+     * nara/longcat/nscale/publicai are discovery lanes whose
+     * tools are unverified on the site — fenced chat-only there,
+     * so here. BazaarLink is NOT in this set: the site serves
+     * it in the coding chain conditionally (discovery-gated —
+     * it joins coding when its discovered models support it),
+     * so fencing it chat-only here hid a coding lane the site
+     * itself offers; it is tool-capable here and enters
+     * coding/planning like the other clean registry lanes.
      */
     val chatOnlyServerLanes: Set<String> = setOf(
-        "bazaarlink", "uncloseai", "pollinations", "aihorde",
+        "uncloseai", "pollinations", "aihorde",
         "nara", "sealion", "longcat", "nscale", "publicai",
         "bytez",
     )
@@ -313,6 +323,34 @@ object Providers {
     val cautionServerLanes: Set<String> = setOf(
         "agnes", "kilo", "tokenharbor", "xkiro", "nara",
     )
+
+    /**
+     * Per-candidate trains-on-prompts verdict. The site-free
+     * provider flag is a blanket `true` (an unqualified proxy
+     * walk may land on a caution lane), but a concrete
+     * `free:<lane>` candidate names its lane: only the caution
+     * lanes train/caution, the clean server lanes do not — so
+     * on a private-tool turn with preferFree off, clean server
+     * lanes are not deferred behind own keys as if they were
+     * Kilo, while caution lanes still defer to last resort.
+     * An unknown/`free:auto` site-free model keeps the blanket
+     * `true` (the walk's landing lane is unknown at send time;
+     * the served-lane header re-judges the label after). Every
+     * other provider uses its own flag (direct Kilo trains).
+     */
+    fun trainsOnPromptsFor(providerId: String, model: String): Boolean {
+        if (providerId != SITE_FREE.id) {
+            return byId(providerId)?.trainsOnPrompts == true
+        }
+        val lane = model.removePrefix("free:")
+        return if (model.startsWith("free:") &&
+            serverFreeLanes.any { it.first == lane }
+        ) {
+            lane in cautionServerLanes
+        } else {
+            true
+        }
+    }
 
     val ownKey: List<ProviderConfig> = listOf(GEMINI, GROQ, OPENROUTER)
     val keylessLanes: List<ProviderConfig> =

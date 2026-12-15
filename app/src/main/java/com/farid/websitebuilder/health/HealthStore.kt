@@ -3,6 +3,7 @@ package com.farid.websitebuilder.health
 import android.content.Context
 import android.content.SharedPreferences
 import com.farid.websitebuilder.keys.encryptedPrefs
+import com.farid.websitebuilder.net.Providers
 
 /**
  * Last health-check results, persisted across process death so the
@@ -185,10 +186,24 @@ object HealthGate {
         snapshot = HealthSnapshot()
     }
 
-    /** True while [providerId]'s keyless lane is health-skipped. */
+    /**
+     * True while [providerId]'s keyless lane is health-skipped.
+     * The site-free proxy lane is EXEMPT, always: one probe
+     * verdict on `GET /api/free/models` must never defer all 23
+     * server lanes (an unauthenticated probe once read the
+     * proxy's auth 401 as DEAD and skipped them for 1 h behind
+     * direct Kilo; the probe is authenticated now and a
+     * site-free 401 classifies UNKNOWN with no window — this
+     * exemption is the second line of defence, and it also
+     * neutralises a skip window already stored by the old bug
+     * without waiting for the next check). Real-call parks in
+     * the Router (per-lane, plus the short provider-scoped
+     * auth/busy park) remain the authority for site-free.
+     */
     fun isLaneSkipped(
         providerId: String,
         nowMs: Long = System.currentTimeMillis(),
-    ): Boolean = snapshot.entry(HealthEntry.laneId(providerId))
-        ?.isSkipped(nowMs) == true
+    ): Boolean = providerId != Providers.SITE_FREE.id &&
+        snapshot.entry(HealthEntry.laneId(providerId))
+            ?.isSkipped(nowMs) == true
 }

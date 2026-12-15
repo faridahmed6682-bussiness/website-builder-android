@@ -498,13 +498,35 @@ class AuthManager(context: Context) {
         val user = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
             ?: return null
         return try {
-            user.getIdToken(forceRefresh).awaitTask().token
+            val token = user.getIdToken(forceRefresh).awaitTask().token
                 ?.takeIf { it.isNotBlank() }
+            // Account-switch guard: the fetch is async — if the
+            // signed-in account changed while it ran, this token
+            // belongs to the previous account and must not be
+            // handed out as the current account's credential.
+            if (currentUser()?.uid != user.uid) null else token
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             null
         }
+    }
+
+    /**
+     * Fresh Firebase ID token ONLY if [expectedUid] is still the
+     * signed-in account, before and after the async fetch — the
+     * site-free Bearer fallback's credential source
+     * (SiteFreeAuthInterceptor captures the uid at request start
+     * and passes it here). Null when signed out, unconfigured,
+     * the account switched, or the refresh fails. Never log the
+     * returned value; callers must not store it.
+     */
+    suspend fun idTokenForUid(expectedUid: String): String? {
+        if (expectedUid.isBlank() || currentUser()?.uid != expectedUid) {
+            return null
+        }
+        val token = idToken() ?: return null
+        return if (currentUser()?.uid == expectedUid) token else null
     }
 
     /**

@@ -1348,42 +1348,23 @@ object Wiring {
         }.getOrDefault(false)
 
     /**
-     * Site-free client with account-scoped pairing header.
-     * Residual (documented, not implemented): no Firebase Bearer
-     * fallback when no pairing is registered for the account —
-     * the site accepts either credential, but AuthManager.idToken
-     * is suspending/expiring, so a fallback needs an async
-     * per-request token fetch (interceptor) scoped to the site
-     * host, not a header baked into this synchronous client
-     * build. Until then a signed-in account without a pairing
-     * 401s on site-free (provider-parked) and direct lanes serve.
+     * Site-free client: account-scoped pairing header preferred,
+     * Firebase Bearer fallback (async per-request token fetch,
+     * scoped to the site host under /api/free, expectedUid
+     * account-switch guard) when the signed-in account has no
+     * pairing. Shared with the health probe — see
+     * auth/SiteFreeAuth.kt. The auth interceptor is appended
+     * after [http]'s recording interceptor so the Bearer token
+     * is never leased/recorded as an own key.
      */
     private fun siteFreeAwareClient(
         context: Context,
         provider: com.farid.websitebuilder.net.ProviderConfig,
         http: okhttp3.OkHttpClient,
-    ): OpenAiCompatClient {
-        val effective = if (provider.id == Providers.SITE_FREE.id) {
-            val pairing = runCatching {
-                // Shared instance only: constructing an AuthManager
-                // here leaked a Firebase listener + IO executor on
-                // every site-free client build (never closed).
-                val uid = AuthManager.shared(context).currentUser()?.uid
-                if (uid == null) null else SiteClient(context).pairingIdFor(uid)
-            }.getOrNull()
-            if (pairing != null) {
-                provider.copy(
-                    extraHeaders = provider.extraHeaders +
-                        (SiteClient.PAIRING_HEADER to pairing),
-                )
-            } else {
-                provider
-            }
-        } else {
-            provider
-        }
-        return OpenAiCompatClient(effective, http = http)
-    }
+    ): OpenAiCompatClient =
+        com.farid.websitebuilder.auth.siteFreeAwareClient(
+            context, provider, http,
+        )
 
     fun router(context: Context, store: KeyStore, pool: KeyPool): Router {
         val cache = sharedKeyCache

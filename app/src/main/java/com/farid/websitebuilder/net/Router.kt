@@ -865,9 +865,18 @@ class Router(
                 // lifts when the owner turned free lanes first on
                 // (preferFree, the default toggle) or pinned this
                 // exact lane. Browsing/search/skill tools are not
-                // private and never defer.
+                // private and never defer. The verdict is PER
+                // LANE (Providers.trainsOnPromptsFor): clean
+                // server lanes behind the site-free proxy are
+                // not trains lanes and run in pass 0 even with
+                // preferFree off; only the caution server lanes
+                // (agnes/kilo/tokenharbor/xkiro/nara) and direct
+                // Kilo defer. The provider blanket flag deferred
+                // all 23 server lanes behind own keys.
                 if (pass < 2 && !preferFree &&
-                    provider.trainsOnPrompts &&
+                    Providers.trainsOnPromptsFor(
+                        candidate.providerId, candidate.model,
+                    ) &&
                     !(candidate.providerId == explicitRef?.providerId &&
                         candidate.model == explicitRef.model) &&
                     tools.any { tool ->
@@ -1114,7 +1123,9 @@ class Router(
                                 onAttempt(
                                     provider.id,
                                     model,
-                                    provider.trainsOnPrompts,
+                                    Providers.trainsOnPromptsFor(
+                                        provider.id, model,
+                                    ),
                                 )
                             } catch (e: Exception) {
                                 // Pass-4 L8: a throwing caller
@@ -1132,7 +1143,9 @@ class Router(
                             // sent) does not over-label this lane.
                             val trainsBeforeSend = trainsAttempted
                             trainsAttempted = trainsAttempted ||
-                                provider.trainsOnPrompts
+                                Providers.trainsOnPromptsFor(
+                                    provider.id, model,
+                                )
                             val lastActivityMs = AtomicLong(clock())
                             val sawDelta = AtomicBoolean(false)
                             // Pass-5 L1: per-attempt generation guard.
@@ -1233,8 +1246,12 @@ class Router(
                                 // lastUsedMs for a turn it never
                                 // served. Client already validated
                                 // the header against the registry;
-                                // trains labelling stays
-                                // conservative (provider-level).
+                                // trains labelling is per SERVED
+                                // lane below (a clean requested
+                                // lane served by a caution lane
+                                // still labels; a caution request
+                                // served clean keeps the attempted
+                                // label).
                                 val servedLane = result.servedLane
                                     ?.takeIf {
                                         provider.id ==
@@ -1278,7 +1295,9 @@ class Router(
                                     attempts = attempts,
                                     usedKeylessLane = provider.keyless,
                                     trainsOnPrompts = trainsAttempted ||
-                                        provider.trainsOnPrompts,
+                                        Providers.trainsOnPromptsFor(
+                                            provider.id, effectiveModel,
+                                        ),
                                     toolsDropped = toolsDropped,
                                 )
                             } catch (e: CancellationException) {

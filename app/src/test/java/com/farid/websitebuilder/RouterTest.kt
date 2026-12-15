@@ -575,12 +575,11 @@ class RouterGatingTest {
         assertEquals("openrouter/free", result2.model)
         assertEquals(1, modelFlagged.transport.requests.size)
 
-        // Private tool turn with no own keys: the server lanes
-        // train on prompts, so they are deferred behind own-key
-        // candidates — but with none usable the first server
-        // lane still serves as last resort (labelled), instead
-        // of the build dying outright. Chat-only lanes (local
-        // and server) stay gated.
+        // Private tool turn with no own keys: the first server
+        // lane is a CLEAN lane (free:zai) — per-lane trains
+        // verdict, so it is not deferred as a trains lane and
+        // not labelled. Chat-only lanes (local and server)
+        // stay gated.
         val privateTool = Harness()
         privateTool.transport.enqueue(200, sseReply("server builds"))
         val r3 = privateTool.chat(
@@ -589,7 +588,7 @@ class RouterGatingTest {
         )
         assertEquals(Providers.SITE_FREE.id, r3.providerId)
         assertEquals("free:zai", r3.model)
-        assertTrue(r3.trainsOnPrompts)
+        assertFalse(r3.trainsOnPrompts)
         assertEquals(1, privateTool.transport.requests.size)
     }
 
@@ -613,7 +612,8 @@ class RouterGatingTest {
         )
         assertEquals(Providers.SITE_FREE.id, result.providerId)
         assertEquals("free:zai", result.model)
-        assertTrue(result.trainsOnPrompts)
+        // Clean lane: no trains label (per-lane verdict).
+        assertFalse(result.trainsOnPrompts)
         assertEquals(1, harness.transport.requests.size)
     }
 
@@ -1531,8 +1531,10 @@ class RouterKeylessTest {
         assertEquals("free:zai", result.model)
         assertNull(result.keyId)
         assertTrue(result.usedKeylessLane)
-        // The server walk may land on a trains lane: label it.
-        assertTrue(result.trainsOnPrompts)
+        // free:zai is a clean lane: per-lane verdict, no
+        // trains label (caution lanes still label — see
+        // SiteFreeAuthFixTest / served-lane tests).
+        assertFalse(result.trainsOnPrompts)
         assertNull(harness.transport.requests.single().authorization)
     }
 
