@@ -1,6 +1,7 @@
 package com.farid.websitebuilder.connectors
 
 import android.content.Context
+import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.core.JsonValue
 import com.farid.websitebuilder.net.Http
 import com.farid.websitebuilder.net.ToolDef
@@ -112,6 +113,72 @@ internal fun readServiceBodyCapped(
     return out.toString(Charsets.UTF_8.name())
 }
 
+/**
+ * Error for a non-2xx service response. Only 401/403 mean the
+ * token itself was rejected; 429/5xx are transient (rate limit /
+ * provider outage) and must never tell the user to replace a
+ * possibly-good token. Other codes blame neither. Pure.
+ */
+internal fun serviceHttpErrorMessage(name: String, code: Int): String = when {
+    code == 401 || code == 403 ->
+        "$name token rejected (HTTP $code). " +
+            "Create a new token and paste it again."
+    code == 429 || code in 500..599 ->
+        "$name is unavailable right now (HTTP $code) — this does " +
+            "not mean your token is bad. Try again later."
+    else ->
+        "$name request failed (HTTP $code). Try again later."
+}
+
+/**
+ * Shape check for a 2xx list response, run BEFORE a token is
+ * saved as verified: a 200 with an empty/malformed body, an
+ * HTML page, or an error object proves nothing about the token
+ * and must not verify it. An empty LIST is valid (an account
+ * with no resources yet); an empty body is not.
+ *
+ * Expected shapes: Render/Netlify/Supabase return a top-level
+ * array of objects (Render wraps each in a "service" object);
+ * Vercel returns an object with a "projects" array.
+ *
+ * [truncated] is the capped read cutting a valid large list at
+ * [SERVICE_MAX_RESPONSE_BYTES]: such a body no longer parses,
+ * so accept it only when its prefix already shows the expected
+ * container. Pure; unit-tested.
+ */
+internal fun isValidServiceListResponse(
+    id: String,
+    body: String,
+    truncated: Boolean = false,
+): Boolean {
+    if (body.isBlank()) return false
+    val parsed = Json.parseOrNull(body)
+    if (parsed == null) {
+        if (!truncated) return false
+        val prefix = body.trimStart()
+        return if (id == "vercel") {
+            Regex("""^\{\s*"projects"\s*:\s*\[""").containsMatchIn(prefix)
+        } else {
+            prefix.startsWith("[")
+        }
+    }
+    fun hasId(obj: JsonValue.Obj): Boolean =
+        obj["id"]?.asStringOrNull()?.isNotBlank() == true
+    return when (id) {
+        "render" -> (parsed as? JsonValue.Arr)?.items?.all { item ->
+            (item as? JsonValue.Obj)?.get("service") is JsonValue.Obj
+        } == true
+        "netlify", "supabase" -> (parsed as? JsonValue.Arr)?.items?.all { item ->
+            (item as? JsonValue.Obj)?.let(::hasId) == true
+        } == true
+        "vercel" -> ((parsed as? JsonValue.Obj)?.get("projects")
+            as? JsonValue.Arr)?.items?.all { item ->
+            (item as? JsonValue.Obj)?.let(::hasId) == true
+        } == true
+        else -> false
+    }
+}
+
 class ServiceConnectorClient(
     private val store: ConnectorStore,
     private val http: OkHttpClient = Http.standard,
@@ -139,7 +206,7 @@ class ServiceConnectorClient(
             )
         }
         val generation = store.generation(def.id)
-        val body = get(url, token.trim(), def.name)
+        val body = get(def.id, url, token.trim(), def.name)
         // Slice I: scoping may have become blocked mid-request;
         // recheck before persisting (saveToken also refuses, this
         // keeps the reason honest instead of a generic save error).
@@ -169,7 +236,7 @@ class ServiceConnectorClient(
                     "it from Connectors. Never ask for a token in chat.",
             )
         val url = ServiceConnectors.listUrl(id) ?: throw IllegalArgumentException(id)
-        val body = get(url, token, id)
+        val body = get(id, url, token, id)
         // Slice I: generation alone is not enough — a pending
         // account scope blocks token use without bumping this
         // connector's generation, so results fetched for the
@@ -182,7 +249,12 @@ class ServiceConnectorClient(
             "\n[/UNTRUSTED $id CONTENT]"
     }
 
-    private suspend fun get(url: String, token: String, name: String): String {
+    private suspend fun get(
+        id: String,
+        url: String,
+        token: String,
+        name: String,
+    ): String {
         // Slice I: validate before the header is built — a stored
         // legacy token with controls/spaces must fail with our
         // message, not OkHttp's (which embeds the header value).
@@ -206,12 +278,31 @@ class ServiceConnectorClient(
                 // read is byte-capped while streaming.
                 withCallCancellation(cancelCall = { call.cancel() }) {
                     call.execute().use { response ->
-                        val body = response.body?.byteStream()
-                            ?.let { readServiceBodyCapped(it) }.orEmpty()
+                        // Probe one byte past the cap so a truncated
+                        // valid list is distinguishable from a
+                        // malformed body in the shape check below.
+                        var truncated = false
+                        val body = response.body?.byteStream()?.let { stream ->
+                            val text = readServiceBodyCapped(stream)
+                            truncated = stream.read() >= 0
+                            text
+                        }.orEmpty()
                         if (!response.isSuccessful) {
                             throw IllegalStateException(
-                                "$name token rejected (HTTP ${response.code}). " +
-                                    "Create a new token and paste it again.",
+                                serviceHttpErrorMessage(name, response.code),
+                            )
+                        }
+                        // A 2xx alone does not verify a token: the
+                        // body must be the provider's list shape
+                        // (empty/malformed/error-object bodies throw
+                        // here, before verifyAndSave can save
+                        // verified = true, and list() never reports
+                        // a fake "no resources").
+                        if (!isValidServiceListResponse(id, body, truncated)) {
+                            throw IllegalStateException(
+                                "$name returned an unexpected response — " +
+                                    "nothing was verified or saved. " +
+                                    "Try again later.",
                             )
                         }
                         body

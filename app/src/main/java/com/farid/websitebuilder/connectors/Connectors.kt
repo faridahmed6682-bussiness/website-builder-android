@@ -518,14 +518,24 @@ object Connectors {
         name = "Supabase",
         descriptionBn = "List Supabase projects (read-only tool)",
         authType = ConnectorAuthType.PAT,
-        // Guidance, not a provider scope name.
-        scopes = listOf("Management API personal access token (no separate scopes)"),
+        // Guidance, not a provider scope name. Supabase offers no
+        // read-scoped Management API token: the token itself is
+        // full-access, only this app's tool is read-only — the
+        // label/help must never imply otherwise.
+        scopes = listOf(
+            "Management API personal access token (full account access — " +
+                "Supabase has no read-only scope for it)",
+        ),
         configNeededByDefault = false,
         tokenHelpUrl = "https://supabase.com/dashboard/account/tokens",
-        tokenHelpBn = "One tap opens the token page. Create a read-scoped " +
-            "Management API token, paste it here — it is verified immediately " +
-            "and stored encrypted. Supabase OAuth needs a client secret, " +
-            "which must never ship in the APK, so this is the safe path.",
+        tokenHelpBn = "One tap opens the token page. Warning: a Supabase " +
+            "Management API token has full access to your Supabase account " +
+            "(Supabase offers no read-scoped version — if it leaks, it can " +
+            "create or delete projects). This app only uses it to list " +
+            "projects (read-only tool), but keep the token itself safe. " +
+            "Paste it here — it is verified immediately and stored " +
+            "encrypted. Supabase OAuth needs a client secret, which must " +
+            "never ship in the APK, so this is the safe path.",
     )
 
     val RAILWAY = ConnectorDef(
