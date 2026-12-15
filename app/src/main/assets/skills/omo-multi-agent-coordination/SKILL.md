@@ -1,14 +1,14 @@
 ---
 name: omo-multi-agent-coordination
-description: OmO (oh-my-openagent) multi-agent coordination layer with specialized Architect, Executor, and Reviewer sub-agents, automated handoffs, and verification loops.
-triggers: omo, oh-my-openagent, multi-agent, handoff, architect, executor, reviewer, consensus
+description: OmO (oh-my-openagent) names mapped onto delegate_slices only: omo_coordinate is an alias that cannot assign files, so Executor/coder/tester handoffs through it are refused as failed — use explicit delegate_slices with disjoint assigned files instead.
+triggers: omo, oh-my-openagent, omo_coordinate, multi-agent, handoff, architect, executor, reviewer
 ---
 
-# OmO (oh-my-openagent) Multi-Agent Coordination Skill
-1. Sub-Agent Specialization:
-   - Architect: Decomposes tasks, designs system architecture, defines API contracts, schemas, and file boundaries.
-   - Executor: Implements files, writes code, manages dependencies, and applies surgical refactors.
-   - Reviewer: Validates code quality, runs verification tools (tsc, lint, build), checks edge-cases, and tests in sandbox.
-2. Automated Handoffs & Consensus:
-   - Call 'omo_coordinate' to orchestrate handoffs between Architect -> Executor -> Reviewer.
-   - Resolve disagreements via consensus voting and persist verified outputs.
+# OmO (oh-my-openagent) Multi-Agent Coordination — honest limits
+1. ALIAS ONLY: `omo_coordinate` is only an alias for `delegate_slices`. There is no separate OmO orchestration engine, no automated Architect -> Executor -> Reviewer handoff service, and no verification loop beyond what `delegate_slices` itself does. The alias translates the site spellings (`task`/`context`/`subAgents`) into the canonical shape (Architect -> planner, Executor -> coder, Reviewer -> reviewer) and chains the synthesised slices with `depends_on`.
+2. IT CANNOT ASSIGN FILES: the `omo_coordinate` call names no files, so its synthesised slices carry no assigned file set, and there is no way to add one through the alias. Do not claim an OmO handoff will implement, write, or verify files.
+3. EXECUTOR/CODER/TESTER HANDOFFS ARE REFUSED AND FAIL: a synthesised Executor (coder) or tester slice has no files, so argument validation refuses the call and it is recorded as a FAILED tool call — nothing runs. The same refusal applies to a file-less coder/tester slice in a canonical `delegate_slices` call. Never retry the same `omo_coordinate` handoff expecting it to work, and never tell the user an Executor implemented anything through it.
+4. WHAT TO USE INSTEAD: for any work that writes or verifies files, call `delegate_slices` explicitly with real slices: every coder slice gets a non-empty set of assigned files, coder write sets are pairwise disjoint (no two coders share a file), and a tester slice is assigned the merged coder files (the union of the coder write sets) with `depends_on` naming the coder slices so it runs after their merge.
+5. WHAT RUNS THROUGH THE ALIAS: planner-only, reviewer-only, and research-only handoffs run as-is, because those roles need no assigned files. A mixed handoff that includes an Executor/coder or tester slice fails as a whole per point 3 — split it: run the planner/reviewer/research part through the alias if you like, and do the coding/testing through explicit `delegate_slices` per point 4.
+6. NO CONSENSUS, NO PERSISTENCE: there is no consensus voting, no disagreement resolution between sub-agents, and no persistence of "verified outputs" beyond the normal slice results returned to the coordinator. Do not claim agents voted, agreed, or stored a verified result.
+7. REVIEWER IS READ-ONLY: the reviewer role writes no files and fixes nothing itself. It cannot run tsc, lint, a build, or sandbox tests — there is no shell/build execution for it on device. It reports findings from reading its assigned files; fixes go back to a coder slice or the coordinator. Never claim the reviewer ran a compiler, linter, build, or test suite.
