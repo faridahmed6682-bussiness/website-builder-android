@@ -121,7 +121,7 @@ interface GitHubToolHandler {
  * are connected right now (GoogleTools.toolDefs(connectedIds));
  * the engine advertises exactly those names (mode-gated in
  * [ToolDefs.allowedNames]) and the executor re-checks connection
- * at call time. All Google tools are read-only.
+ * at call time. Writes are side-effecting (loop-guarded).
  */
 interface GoogleToolHandler {
     /** Connector ids connected right now (advertising gate). */
@@ -146,6 +146,32 @@ interface GoogleToolHandler {
 interface WhatsAppToolHandler {
     val isAvailable: Boolean get() = true
     suspend fun execute(toolName: String, args: JsonValue.Obj): String
+}
+
+/**
+ * deploy_site handler (ui/ProjectExport.kt via wiring): publishes
+ * this chat's project with the saved GitHub/Render settings. The
+ * engine passes the session id + project root; the handler must
+ * never take a token/hook from model args.
+ */
+/**
+ * Worker build verify (site heavy worker via wiring/SiteClient):
+ * returns the real build verdict, or null when unavailable
+ * (signed out / non-owner / worker down) so the engine reports the
+ * on-device static check honestly instead.
+ */
+interface WorkerVerifyHandler {
+    suspend fun verify(projectRoot: java.io.File): WorkerVerifyVerdict?
+}
+
+data class WorkerVerifyVerdict(val ok: Boolean, val detail: String)
+
+interface DeployToolHandler {
+    suspend fun execute(
+        args: JsonValue.Obj,
+        sessionId: String,
+        projectRoot: java.io.File,
+    ): String
 }
 
 /**
@@ -549,6 +575,10 @@ class AgentEngine(
      * before advertising; dispatch re-checks the advertised set.
      */
     private val mcp: McpToolHandler? = null,
+    /** deploy_site handler; null = not advertised. */
+    private val deploy: DeployToolHandler? = null,
+    /** Worker build verify; null = on-device static check only. */
+    private val workerVerify: WorkerVerifyHandler? = null,
 ) {
 
     /** Signed-in account's owner hash, or null signed out. */
@@ -1317,6 +1347,7 @@ class AgentEngine(
                     includeAskQuestion = questions != null,
                     googleToolNames = googleToolDefs.map { it.name }.toSet(),
                     includeWhatsApp = whatsAppAvailable,
+                    includeDeploySite = deploy != null,
                     includeSkills = skillStore != null,
                     includeMemoryTools = memoryTools != null,
                     includeVersionTools = projectVersions != null,
@@ -1350,6 +1381,7 @@ class AgentEngine(
                     allowedNames = allowedToolNames,
                     googleTools = googleToolDefs,
                     includeWhatsApp = whatsAppAvailable,
+                    includeDeploySite = deploy != null,
                     includeSkills = skillStore != null,
                     includeMemoryTools = memoryTools != null,
                     includeVersionTools = projectVersions != null,
@@ -4193,13 +4225,17 @@ class AgentEngine(
         // Snapshot copies the whole project (bounded caps).
         ToolDefs.SAVE_VERSION_SNAPSHOT -> 120_000L
         in ToolDefs.VERSION_TOOLS -> 30_000L
-        in ToolDefs.VERIFY_TOOLS -> 30_000L
+        // Static check is fast; the worker path wakes Render and
+        // runs a real install+build, which takes minutes.
+        in ToolDefs.VERIFY_TOOLS -> 600_000L
         in ToolDefs.BROWSER_TOOLS -> 90_000L
         // Zipball download + extraction of a whole repo.
         ToolDefs.GITHUB_IMPORT -> 180_000L
         in ToolDefs.GITHUB_TOOLS -> 120_000L
         in ToolDefs.GOOGLE_TOOLS -> 90_000L
         in ToolDefs.WHATSAPP_TOOLS -> 90_000L
+        // Pages deploy uploads every file as a blob.
+        ToolDefs.DEPLOY_SITE -> 300_000L
         ToolDefs.DELEGATE_SLICES -> 20L * 60L * 1_000L
         ToolDefs.ASK_QUESTION -> 10L * 60L * 1_000L
         ToolDefs.WEB_SEARCH, ToolDefs.WEB_FETCH -> 90_000L
@@ -4641,11 +4677,59 @@ class AgentEngine(
             val console = runCatching {
                 previewConsoleEntries(files.root)
             }.getOrDefault(emptyList())
-            BuildVerify.toolResult(
-                BuildVerify.verifyProject(files, console),
-                round = verifyRound,
-                toolName = call.name,
-            )
+            val report = BuildVerify.verifyProject(files, console)
+            // Worker build verify (pass 4/5 parity): only when the
+            // static check PASSes — a static FAIL is repaired first
+            // without waking the worker (Render free hours). A
+            // worker verdict is the real build; null (signed out /
+            // non-owner / worker down) keeps the static result,
+            // which already labels itself not-a-bundler-build.
+            val workerHandler = workerVerify
+            val worker = if (report.ok && workerHandler != null) {
+                runCatching { workerHandler.verify(files.root) }
+                    .getOrNull()
+            } else {
+                null
+            }
+            if (worker == null) {
+                BuildVerify.toolResult(
+                    report,
+                    round = verifyRound,
+                    toolName = call.name,
+                )
+            } else {
+                buildString {
+                    append(call.name)
+                    append(if (worker.ok) ": PASS" else ": FAIL")
+                    append(" (worker build verify — real build on ")
+                    append("the site worker) [repair round ")
+                    append(
+                        minOf(
+                            verifyRound,
+                            BuildVerify.MAX_REPAIR_ROUNDS,
+                        ),
+                    )
+                    append('/')
+                    append(BuildVerify.MAX_REPAIR_ROUNDS)
+                    append("]\n")
+                    append(
+                        worker.detail.ifBlank {
+                            if (worker.ok) {
+                                "Build succeeded on the worker."
+                            } else {
+                                "Build failed on the worker " +
+                                    "with no output."
+                            }
+                        },
+                    )
+                    if (!worker.ok) {
+                        append(
+                            "\nFix the build errors above, then " +
+                                "call verify_build again.",
+                        )
+                    }
+                }
+            }
         }
         in ToolDefs.LOCAL_FILE_TOOLS -> withContext(Dispatchers.IO) {
             executeFileTool(call.name, args)
@@ -4868,6 +4952,12 @@ class AgentEngine(
                     "\u2192 WhatsApp. Never open WhatsApp in " +
                     "the browser instead.",
             )
+        ToolDefs.DEPLOY_SITE -> deploy?.execute(
+            args, request.sessionId, files.root,
+        ) ?: throw ProjectFileException(
+            "Deploy is not available in this build. Tell the user " +
+                "to use the menu deploy dialog instead.",
+        )
         in ToolDefs.SKILL_TOOLS -> skillStore?.let {
             SkillTools.execute(it, call.name, args)
         } ?: throw ProjectFileException(
@@ -7606,6 +7696,10 @@ object AgentToolPolicy {
         ToolDefs.GITHUB_CODE_SEARCH to listOf("query"),
         ToolDefs.GITHUB_RELEASE to listOf("owner", "repo", "tag"),
         ToolDefs.GMAIL_READ_MESSAGE to listOf("message_id"),
+        ToolDefs.GMAIL_SEND to listOf("to", "subject", "body"),
+        ToolDefs.GMAIL_DRAFT to listOf("to", "subject", "body"),
+        ToolDefs.CALENDAR_CREATE to listOf("title", "start", "end"),
+        ToolDefs.DOCS_CREATE to listOf("title"),
         ToolDefs.GOOGLE_DOCS_READ to listOf("document_id_or_url"),
         ToolDefs.GOOGLE_SHEETS_READ to listOf("spreadsheet_id_or_url"),
         ToolDefs.WHATSAPP_READ_MESSAGES to listOf("chat_id"),

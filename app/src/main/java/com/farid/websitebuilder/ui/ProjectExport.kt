@@ -27,6 +27,7 @@ import com.farid.websitebuilder.connectors.isExecutableConfigPath
 import com.farid.websitebuilder.connectors.isValidGitRefName
 import com.farid.websitebuilder.connectors.redactSecrets
 import com.farid.websitebuilder.core.Json
+import com.farid.websitebuilder.core.JsonValue
 import com.farid.websitebuilder.keys.encryptedPrefs
 import com.farid.websitebuilder.net.Http
 import java.io.ByteArrayInputStream
@@ -2179,6 +2180,97 @@ class DeploySettingsStore(context: Context) {
     private companion object {
         const val PREFS_NAME = "deploy_settings_encrypted"
         const val MAX_STORED_HASHES = 500
+    }
+}
+
+/**
+ * deploy_site agent-tool executor (audit pass 4/5 parity with the
+ * site tool). Uses only this chat's saved settings + the encrypted
+ * GitHub token; model args can pick target/owner/repo/branch/subdir
+ * but never supply a token or hook URL. Creating a new PUBLIC repo,
+ * replacing a default branch, and including executable config stay
+ * dialog-only (all confirm flags false), so those cases return the
+ * deployer's honest NeedsSetup/Failed text instead of publishing.
+ */
+class DeploySiteToolExecutor(context: Context) {
+    private val appContext = context.applicationContext
+
+    suspend fun execute(
+        args: JsonValue.Obj,
+        sessionId: String,
+        projectRoot: File,
+    ): String = kotlinx.coroutines.withContext(
+        kotlinx.coroutines.Dispatchers.IO,
+    ) {
+        val target = args.optString("target").trim().lowercase()
+            .ifBlank { "github_pages" }
+        val settings = DeploySettingsStore(appContext)
+        val deployer = ProjectDeployer(appContext, projectRoot)
+        val result = when (target) {
+            "render" -> deployer.triggerRenderDeployHook(
+                settings.renderHook(sessionId),
+            )
+            "github_pages", "github-pages", "pages" -> {
+                val saved = settings.gitHubTarget(sessionId)
+                val owner = args.optString("owner").trim()
+                    .ifBlank { saved?.owner.orEmpty() }
+                val repo = args.optString("repo").trim()
+                    .ifBlank { saved?.repo.orEmpty() }
+                if (owner.isBlank() || repo.isBlank()) {
+                    return@withContext "Nothing was deployed: deploy_site " +
+                        "needs a GitHub owner and repo, and this chat has " +
+                        "no saved deploy target. Ask the user for " +
+                        "owner/repo, or tell them to set it once in the " +
+                        "menu deploy dialog."
+                }
+                val branch = args.optString("branch").trim()
+                    .ifBlank { saved?.branch ?: "gh-pages" }
+                val deployed = deployer.deployToGitHubPages(
+                    owner = owner,
+                    repo = repo,
+                    branch = branch,
+                    sourceSubdir = args.optString("source_subdir")
+                        .trim().takeIf { it.isNotBlank() },
+                    createRepoIfMissing = false,
+                    confirmPublicRepo = false,
+                    confirmReplaceDefaultBranch = false,
+                    confirmExecutableConfig = false,
+                )
+                if (deployed is DeployResult.GitHubPagesDeployed) {
+                    runCatching {
+                        settings.setGitHubTarget(
+                            sessionId,
+                            GitHubDeployTarget(owner, repo, branch),
+                        )
+                    }
+                }
+                deployed
+            }
+            else -> return@withContext "Nothing was deployed: unknown " +
+                "deploy target '$target' (use github_pages or render)."
+        }
+        when (result) {
+            is DeployResult.NeedsSetup ->
+                result.message + " " + result.setupHint
+            is DeployResult.Failed -> result.message
+            is DeployResult.GitHubPagesDeployed -> buildString {
+                append(result.message)
+                append(" URL: ").append(result.url)
+                append(" (").append(result.fileCount)
+                    .append(" file(s), commit ")
+                    .append(result.commitSha.take(12)).append(")")
+                if (result.skippedSecretPaths > 0) {
+                    append(" ").append(result.skippedSecretPaths)
+                        .append(" secret file(s) were left out.")
+                }
+                result.warnings.forEach { append(" ").append(it) }
+            }
+            is DeployResult.RenderHookAccepted -> result.message
+            // deploy_site always enables Pages, so this is
+            // unreachable today; handled for exhaustiveness.
+            is DeployResult.GitHubSynced ->
+                result.message + " " + result.repoUrl
+        }
     }
 }
 

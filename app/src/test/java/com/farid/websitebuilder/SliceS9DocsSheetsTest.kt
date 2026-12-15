@@ -42,13 +42,15 @@ class SliceS9DocsSheetsTest {
     private val sheetId = "1XyZ_abc-9876543210XyZ_abc-9876543210XyZa"
 
     @Test
-    fun `docs and sheets connectors are google readonly only`() {
+    fun `docs connector is google read-write and sheets readonly only`() {
         assertTrue(Connectors.GOOGLE_DOCS.isGoogle)
         assertTrue(Connectors.GOOGLE_SHEETS.isGoogle)
         assertTrue("google_docs" in ConnectorDef.GOOGLE_IDS)
         assertTrue("google_sheets" in ConnectorDef.GOOGLE_IDS)
+        // docs_create needs the write half; documents supersedes
+        // documents.readonly (old grants need reconnect).
         assertEquals(
-            listOf("https://www.googleapis.com/auth/documents.readonly"),
+            listOf("https://www.googleapis.com/auth/documents"),
             Connectors.GOOGLE_DOCS.scopes,
         )
         assertEquals(
@@ -72,20 +74,20 @@ class SliceS9DocsSheetsTest {
 
     @Test
     fun `excess scope fence covers docs and sheets write and drive`() {
-        val docsReadonly =
-            "https://www.googleapis.com/auth/documents.readonly"
+        val docsWrite =
+            "https://www.googleapis.com/auth/documents"
         assertTrue(
-            googleExcessGrantedScopes(Connectors.GOOGLE_DOCS, docsReadonly)
+            googleExcessGrantedScopes(Connectors.GOOGLE_DOCS, docsWrite)
                 .isEmpty(),
         )
         // Short-form echo is not excess.
         assertTrue(
             googleExcessGrantedScopes(
-                Connectors.GOOGLE_DOCS, "documents.readonly",
+                Connectors.GOOGLE_DOCS, "documents",
             ).isEmpty(),
         )
         for (excess in listOf(
-            "https://www.googleapis.com/auth/documents",
+            "https://www.googleapis.com/auth/documents.readonly",
             "https://www.googleapis.com/auth/drive.readonly",
             "https://www.googleapis.com/auth/drive.file",
             "https://www.googleapis.com/auth/spreadsheets.readonly",
@@ -93,7 +95,7 @@ class SliceS9DocsSheetsTest {
             assertEquals(
                 listOf(excess),
                 googleExcessGrantedScopes(
-                    Connectors.GOOGLE_DOCS, "$docsReadonly $excess",
+                    Connectors.GOOGLE_DOCS, "$docsWrite $excess",
                 ),
             )
         }

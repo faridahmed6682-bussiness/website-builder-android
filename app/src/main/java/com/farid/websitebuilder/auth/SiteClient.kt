@@ -202,6 +202,12 @@ class SiteClient internal constructor(
         val schemaJson: String?,
     )
 
+    /** One file shipped to the worker build verify. */
+    data class WorkerVerifyFile(val path: String, val contentB64: String)
+
+    /** Worker build verdict; [detail] is capped build output. */
+    data class WorkerVerifyOutcome(val ok: Boolean, val detail: String)
+
     /** MCP bridge failure with a showable, value-free message. */
     class SiteMcpException(message: String, cause: Throwable? = null) :
         IOException(message, cause)
@@ -937,6 +943,72 @@ class SiteClient internal constructor(
         }
     }
 
+    /**
+     * Worker build verify (audit pass 4/5 parity): ship project
+     * files to the site's owner-only POST /api/verify/build, which
+     * runs the real build on the heavy worker. Returns null when
+     * the worker path is unavailable for any honest reason (signed
+     * out, non-owner, busy, worker down, network) — the caller then
+     * reports the on-device static check, labelled as such. Single
+     * attempt, account-pinned like the MCP bridge.
+     */
+    suspend fun workerVerifyBuild(
+        files: List<WorkerVerifyFile>,
+        expectedUid: String,
+    ): WorkerVerifyOutcome? = withContext(Dispatchers.IO) {
+        if (files.isEmpty() || expectedUid.isBlank()) {
+            return@withContext null
+        }
+        val body = SiteJson.stringify(
+            mapOf(
+                "files" to files.map {
+                    mapOf(
+                        "path" to it.path,
+                        "contentB64" to it.contentB64,
+                    )
+                },
+            ),
+        )
+        val request = try {
+            mcpRequestBuilder("/api/verify/build", expectedUid)
+                .post(body.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return@withContext null
+        }
+        try {
+            executeJson(
+                request,
+                httpClient.newBuilder()
+                    .callTimeout(
+                        WORKER_VERIFY_TIMEOUT_SECONDS,
+                        java.util.concurrent.TimeUnit.SECONDS,
+                    )
+                    .build(),
+            ) { _, json ->
+                val ok = json["ok"] as? Boolean
+                    ?: throw SiteException(
+                        null, "Unreadable worker verify reply.",
+                    )
+                val stdout = (json["stdout"] as? String).orEmpty()
+                val stderr = (json["stderr"] as? String).orEmpty()
+                val detail = listOf(stderr, stdout)
+                    .filter { it.isNotBlank() }
+                    .joinToString("\n")
+                    .take(MAX_WORKER_VERIFY_DETAIL_CHARS)
+                WorkerVerifyOutcome(ok = ok, detail = detail)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // 401/403/409/503/network: honest fallback, never a
+            // fabricated worker verdict.
+            null
+        }
+    }
+
     /** Site parity: over-cap is a refusal, never a truncation. */
     private fun requireMcpUserMessage(userMessage: String) {
         if (userMessage.length > MAX_MCP_USER_MESSAGE_CHARS) {
@@ -1308,6 +1380,10 @@ class SiteClient internal constructor(
          * from Http.standard (same dispatcher/interceptors).
          */
         private const val MCP_CALL_TIMEOUT_SECONDS = 75L
+
+        /** Worker wake + install + build can take minutes. */
+        private const val WORKER_VERIFY_TIMEOUT_SECONDS = 540L
+        private const val MAX_WORKER_VERIFY_DETAIL_CHARS = 12_000
         private const val MAX_ERROR_BYTES = 64L * 1024
 
         /**

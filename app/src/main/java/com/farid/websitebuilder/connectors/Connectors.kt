@@ -445,12 +445,14 @@ object Connectors {
     val GMAIL = ConnectorDef(
         id = "gmail",
         name = "Gmail",
-        // Read-only consumer + tools exist (GoogleOAuth.kt); no send
-        // scope is requested until a send feature actually ships.
-        descriptionBn = "Read email (read-only — cannot send)",
+        // Read + send/draft tools exist (GoogleOAuth.kt).
+        // gmail.compose covers creating drafts AND sending them /
+        // messages, so no separate gmail.send scope is requested.
+        descriptionBn = "Read email, send email and save drafts",
         authType = ConnectorAuthType.OAUTH,
         scopes = listOf(
             "https://www.googleapis.com/auth/gmail.readonly",
+            "https://www.googleapis.com/auth/gmail.compose",
         ),
         configNeededByDefault = true,
         authorizationEndpoint = "https://accounts.google.com/o/oauth2/v2/auth",
@@ -462,12 +464,12 @@ object Connectors {
     val GOOGLE_CALENDAR = ConnectorDef(
         id = "google_calendar",
         name = "Google Calendar",
-        descriptionBn = "View calendar events (read-only)",
+        descriptionBn = "View calendar events and create events",
         authType = ConnectorAuthType.OAUTH,
         scopes = listOf(
-            // Read-only consumer only; calendar.events (write) is not
-            // requested until event creation ships.
             "https://www.googleapis.com/auth/calendar.readonly",
+            // calendar.events: create/edit events (calendar_create).
+            "https://www.googleapis.com/auth/calendar.events",
         ),
         configNeededByDefault = true,
         authorizationEndpoint = "https://accounts.google.com/o/oauth2/v2/auth",
@@ -497,13 +499,15 @@ object Connectors {
     val GOOGLE_DOCS = ConnectorDef(
         id = "google_docs",
         name = "Google Docs",
-        // Read-only consumer + tool exist (GoogleOAuth.kt). By
-        // ID/URL only: documents.readonly cannot list or search
-        // Docs, and no Drive scope is widened to fake that.
-        descriptionBn = "Read a Google Doc by link or ID (read-only — cannot edit or list Docs)",
+        // Read + create tools exist (GoogleOAuth.kt). By ID/URL
+        // only for reads: documents cannot list or search Docs,
+        // and no Drive scope is widened to fake that.
+        descriptionBn = "Read a Google Doc by link or ID and create Docs (cannot list Docs)",
         authType = ConnectorAuthType.OAUTH,
         scopes = listOf(
-            "https://www.googleapis.com/auth/documents.readonly",
+            // documents (read/write) supersedes documents.readonly;
+            // docs_create needs the write half.
+            "https://www.googleapis.com/auth/documents",
         ),
         configNeededByDefault = true,
         authorizationEndpoint = "https://accounts.google.com/o/oauth2/v2/auth",

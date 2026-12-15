@@ -290,13 +290,14 @@ class SliceIConnectorsTest {
         assertFalse(store.markVerified(Connectors.GMAIL.id, "a@example.com"))
         assertFalse(store.status(Connectors.GMAIL.id).verified)
 
-        // A clean read-only grant verifies normally.
+        // A clean full grant (readonly + events) verifies normally.
         assertTrue(
             store.saveToken(
                 Connectors.GOOGLE_CALENDAR.id, "tok-cal",
                 verified = false,
                 grantedScopes = listOf(
                     "https://www.googleapis.com/auth/calendar.readonly",
+                    "https://www.googleapis.com/auth/calendar.events",
                 ),
             ),
         )

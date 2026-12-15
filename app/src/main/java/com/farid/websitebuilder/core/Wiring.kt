@@ -90,6 +90,7 @@ import com.farid.websitebuilder.net.Router
 import com.farid.websitebuilder.net.TaskClass
 import com.farid.websitebuilder.skills.FrontendDesignGate
 import com.farid.websitebuilder.skills.SkillStore
+import com.farid.websitebuilder.ui.DeploySiteToolExecutor
 import com.farid.websitebuilder.ui.PreviewConsoleLog
 import com.farid.websitebuilder.usage.UsageStore
 import android.graphics.Bitmap
@@ -1628,6 +1629,12 @@ object Wiring {
         // cache survives across turns; uid-keyed inside, so an
         // account switch drops the previous account's tools.
         mcp = mcpToolHandler(context),
+        // deploy_site (site parity): saved per-chat GitHub Pages /
+        // Render settings only; no token/hook from model args.
+        deploy = deployToolHandler(context),
+        // Worker build verify: real build on the site worker for
+        // the signed-in owner; null verdict = static check stands.
+        workerVerify = workerVerifyHandler(context),
     )
 
     @Volatile
@@ -1659,6 +1666,54 @@ object Wiring {
                 context.applicationContext,
             ).also { sharedMemoryTools = it }
         }
+
+    /** Worker build verify via the site (owner-only route). */
+    fun workerVerifyHandler(
+        context: Context,
+    ): com.farid.websitebuilder.chat.WorkerVerifyHandler {
+        val appContext = context.applicationContext
+        return object : com.farid.websitebuilder.chat.WorkerVerifyHandler {
+            override suspend fun verify(
+                projectRoot: java.io.File,
+            ): com.farid.websitebuilder.chat.WorkerVerifyVerdict? {
+                val uid = runCatching {
+                    AuthManager.shared(appContext).currentUser()?.uid
+                }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
+                val files = kotlinx.coroutines.withContext(
+                    kotlinx.coroutines.Dispatchers.IO,
+                ) {
+                    com.farid.websitebuilder.chat.WorkerVerifyFiles
+                        .collect(projectRoot)
+                } ?: return null
+                val outcome = SiteClient(appContext).workerVerifyBuild(
+                    files.map {
+                        SiteClient.WorkerVerifyFile(
+                            it.path, it.contentB64,
+                        )
+                    },
+                    expectedUid = uid,
+                ) ?: return null
+                return com.farid.websitebuilder.chat.WorkerVerifyVerdict(
+                    ok = outcome.ok,
+                    detail = outcome.detail,
+                )
+            }
+        }
+    }
+
+    /** Adapt ui/DeploySiteToolExecutor to the chat port. */
+    fun deployToolHandler(
+        context: Context,
+    ): com.farid.websitebuilder.chat.DeployToolHandler {
+        val executor = DeploySiteToolExecutor(context)
+        return object : com.farid.websitebuilder.chat.DeployToolHandler {
+            override suspend fun execute(
+                args: JsonValue.Obj,
+                sessionId: String,
+                projectRoot: java.io.File,
+            ): String = executor.execute(args, sessionId, projectRoot)
+        }
+    }
 
     /** Adapt connectors/GoogleToolExecutor to the chat port. */
     fun googleHandler(context: Context): GoogleToolHandler {

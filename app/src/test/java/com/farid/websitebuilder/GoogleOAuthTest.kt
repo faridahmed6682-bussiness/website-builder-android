@@ -144,13 +144,22 @@ class GoogleRefreshDecisionTest {
 class GoogleScopeAndConfigTest {
 
     @Test
-    fun `google scopes are read-only and least privilege`() {
+    fun `google scopes are least privilege for read plus write tools`() {
+        // Audit pass 4/5 parity: gmail_send/draft need gmail.compose
+        // (covers send; no separate gmail.send), calendar_create
+        // needs calendar.events. Nothing broader.
         assertEquals(
-            listOf("https://www.googleapis.com/auth/gmail.readonly"),
+            listOf(
+                "https://www.googleapis.com/auth/gmail.readonly",
+                "https://www.googleapis.com/auth/gmail.compose",
+            ),
             Connectors.GMAIL.scopes,
         )
         assertEquals(
-            listOf("https://www.googleapis.com/auth/calendar.readonly"),
+            listOf(
+                "https://www.googleapis.com/auth/calendar.readonly",
+                "https://www.googleapis.com/auth/calendar.events",
+            ),
             Connectors.GOOGLE_CALENDAR.scopes,
         )
         // Pass-2 M1 regression: never both drive.file and drive.readonly.
@@ -160,7 +169,7 @@ class GoogleScopeAndConfigTest {
         )
         for (def in listOf(Connectors.GMAIL, Connectors.GOOGLE_CALENDAR, Connectors.GOOGLE_DRIVE)) {
             assertTrue(def.available)
-            assertFalse(def.scopes.any { it.contains("send") || it.contains("events") })
+            assertFalse(def.scopes.any { it.contains("gmail.send") || it.endsWith("/calendar") })
         }
     }
 
@@ -648,10 +657,19 @@ class GooglePass5Test {
         val requested = Connectors.GMAIL.scopes
         assertFalse(refreshScopeNarrowed(requested, null))
         assertFalse(refreshScopeNarrowed(requested, ""))
-        assertFalse(
+        // Old read-only grant is missing gmail.compose: narrowed,
+        // so it needs reconnect before gmail_send can work.
+        assertTrue(
             refreshScopeNarrowed(
                 requested,
                 "https://www.googleapis.com/auth/gmail.readonly",
+            ),
+        )
+        assertFalse(
+            refreshScopeNarrowed(
+                requested,
+                "https://www.googleapis.com/auth/gmail.readonly " +
+                    "https://www.googleapis.com/auth/gmail.compose",
             ),
         )
         assertTrue(refreshScopeNarrowed(requested, "openid email"))

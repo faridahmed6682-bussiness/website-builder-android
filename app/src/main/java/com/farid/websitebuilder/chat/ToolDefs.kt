@@ -100,16 +100,22 @@ object ToolDefs {
      */
     const val OVERWRITE_APPROVED_ARG = "overwrite_approved"
 
-    // Google connector read tools (connectors/GoogleOAuth.kt
+    // Google connector tools (connectors/GoogleOAuth.kt
     // GoogleTools owns the schemas; names duplicated here so chat/
     // never imports connectors/). Advertised only for connectors
-    // that are actually connected, never to subagents.
+    // that are actually connected, never to subagents. Write names
+    // match the site tools (gmail_send/gmail_draft/calendar_create/
+    // docs_create) for parity.
     const val GMAIL_LIST_RECENT = "gmail_list_recent"
     const val GMAIL_READ_MESSAGE = "gmail_read_message"
+    const val GMAIL_SEND = "gmail_send"
+    const val GMAIL_DRAFT = "gmail_draft"
     const val GOOGLE_CALENDAR_LIST_UPCOMING =
         "google_calendar_list_upcoming"
+    const val CALENDAR_CREATE = "calendar_create"
     const val GOOGLE_DRIVE_LIST_FILES = "google_drive_list_files"
     const val GOOGLE_DOCS_READ = "google_docs_read"
+    const val DOCS_CREATE = "docs_create"
     const val GOOGLE_SHEETS_READ = "google_sheets_read"
     const val FIREBASE_LIST_PROJECTS = "firebase_list_projects"
     const val RENDER_LIST_SERVICES = "render_list_services"
@@ -127,6 +133,15 @@ object ToolDefs {
     const val WHATSAPP_LIST_CHATS = "whatsapp_list_chats"
     const val WHATSAPP_READ_MESSAGES = "whatsapp_read_messages"
     const val WHATSAPP_SEND = "whatsapp_send"
+
+    /**
+     * Site-parity deploy tool (ui/ProjectExport.kt ProjectDeployer
+     * owns execution; wiring injects the handler). Publishes this
+     * chat's project to GitHub Pages or triggers the saved Render
+     * hook. The model never supplies a token/hook, and creating a
+     * public repo / replacing a default branch stays dialog-only.
+     */
+    const val DEPLOY_SITE = "deploy_site"
 
     const val DELEGATE_SLICES = "delegate_slices"
     const val ASK_QUESTION = "ask_question"
@@ -159,8 +174,8 @@ object ToolDefs {
         GITHUB_CODE_SEARCH, GITHUB_RELEASE, GITHUB_IMPORT,
     )
 
-    /** Google connector read tools; all read-only, no confirmation. */
-    val GOOGLE_TOOLS: Set<String> = setOf(
+    /** Google connector read tools; no confirmation. */
+    val GOOGLE_READ_TOOLS: Set<String> = setOf(
         GMAIL_LIST_RECENT, GMAIL_READ_MESSAGE,
         GOOGLE_CALENDAR_LIST_UPCOMING, GOOGLE_DRIVE_LIST_FILES,
         GOOGLE_DOCS_READ, GOOGLE_SHEETS_READ,
@@ -168,6 +183,18 @@ object ToolDefs {
         VERCEL_LIST_PROJECTS, NETLIFY_LIST_SITES,
         SUPABASE_LIST_PROJECTS,
     )
+
+    /**
+     * Google write tools (site parity). Side-effecting (loop guard
+     * stops an identical repeat); no confirmation card, matching
+     * whatsapp_send / GitHub writes under the owner rule — only
+     * delete/destructive calls card.
+     */
+    val GOOGLE_WRITE_TOOLS: Set<String> = setOf(
+        GMAIL_SEND, GMAIL_DRAFT, CALENDAR_CREATE, DOCS_CREATE,
+    )
+
+    val GOOGLE_TOOLS: Set<String> = GOOGLE_READ_TOOLS + GOOGLE_WRITE_TOOLS
 
     /** WhatsApp connector tools; connected-only (see [all]). */
     val WHATSAPP_TOOLS: Set<String> = setOf(
@@ -236,7 +263,7 @@ object ToolDefs {
         BROWSE_SCREENSHOT,
         DELEGATE_SLICES, ASK_QUESTION, WEB_SEARCH, WEB_FETCH,
     ) + GITHUB_TOOLS + GOOGLE_TOOLS + WHATSAPP_TOOLS + SKILL_TOOLS +
-        VERIFY_TOOLS +
+        VERIFY_TOOLS + setOf(DEPLOY_SITE) +
         EXTRA_BUILD_TOOLS + MEMORY_TOOLS + VERSION_TOOLS
 
     val READ_ONLY_FILE_TOOLS: Set<String> = setOf(READ_FILE, LIST_FILES, SEARCH_FILES)
@@ -283,8 +310,8 @@ object ToolDefs {
         BROWSE_HOVER, BROWSE_SCREENSHOT, WEB_FETCH,
         // Plan persists/shows via the engine sink; an identical
         // repeat is a duplicate, not progress.
-        ExtraBuildTools.PLAN, SAVE_VERSION_SNAPSHOT,
-    ) + GITHUB_WRITE_TOOLS + setOf(WHATSAPP_SEND) +
+        ExtraBuildTools.PLAN, SAVE_VERSION_SNAPSHOT, DEPLOY_SITE,
+    ) + GITHUB_WRITE_TOOLS + GOOGLE_WRITE_TOOLS + setOf(WHATSAPP_SEND) +
         ExtraBuildTools.SIDE_EFFECTING_TOOLS +
         MemoryTools.SIDE_EFFECTING_NAMES
 
@@ -294,7 +321,7 @@ object ToolDefs {
      * private read no longer cards (owner order).
      */
     val PRIVATE_READ_TOOLS: Set<String> =
-        READ_ONLY_FILE_TOOLS + GITHUB_READ_TOOLS + GOOGLE_TOOLS +
+        READ_ONLY_FILE_TOOLS + GITHUB_READ_TOOLS + GOOGLE_READ_TOOLS +
             WHATSAPP_READ_TOOLS +
             VERIFY_TOOLS + ExtraBuildTools.PRIVATE_READ_TOOLS +
             MemoryTools.READ_ONLY_NAMES + setOf(LIST_VERSIONS) +
@@ -345,6 +372,7 @@ object ToolDefs {
         includeAskQuestion: Boolean,
         googleToolNames: Set<String> = emptySet(),
         includeWhatsApp: Boolean = false,
+        includeDeploySite: Boolean = false,
         includeSkills: Boolean = false,
         includeExtraBuildTools: Boolean = true,
         includeMemoryTools: Boolean = false,
@@ -378,6 +406,7 @@ object ToolDefs {
                 // (the engine passes includeWhatsApp from the
                 // handler's isAvailable, read once per turn).
                 if (includeWhatsApp) names.addAll(WHATSAPP_TOOLS)
+                if (includeDeploySite) names.add(DEPLOY_SITE)
                 if (includeDelegate) names.add(DELEGATE_SLICES)
                 if (includeSkills) names.addAll(SKILL_TOOLS)
             }
@@ -762,9 +791,13 @@ object ToolDefs {
         ),
         GMAIL_LIST_RECENT to setOf("max_results", "query"),
         GMAIL_READ_MESSAGE to setOf("message_id"),
+        GMAIL_SEND to setOf("to", "subject", "body"),
+        GMAIL_DRAFT to setOf("to", "subject", "body"),
         GOOGLE_CALENDAR_LIST_UPCOMING to setOf("max_results"),
+        CALENDAR_CREATE to setOf("title", "start", "end", "description", "location"),
         GOOGLE_DRIVE_LIST_FILES to setOf("max_results", "name_query"),
         GOOGLE_DOCS_READ to setOf("document_id_or_url", "max_chars"),
+        DOCS_CREATE to setOf("title", "text"),
         GOOGLE_SHEETS_READ to setOf(
             "spreadsheet_id_or_url", "range", "max_rows",
         ),
@@ -776,6 +809,9 @@ object ToolDefs {
         WHATSAPP_LIST_CHATS to setOf("max_results"),
         WHATSAPP_READ_MESSAGES to setOf("chat_id", "max_results"),
         WHATSAPP_SEND to setOf("chat_id", "to", "message"),
+        DEPLOY_SITE to setOf(
+            "target", "owner", "repo", "branch", "source_subdir",
+        ),
         DELEGATE_SLICES to setOf("goal", "architecture", "slices"),
         ASK_QUESTION to setOf("question", "options"),
         WEB_SEARCH to setOf("query", "max_results"),
@@ -804,6 +840,7 @@ object ToolDefs {
         allowedNames: Set<String>? = null,
         googleTools: List<ToolDef> = emptyList(),
         includeWhatsApp: Boolean = false,
+        includeDeploySite: Boolean = false,
         includeSkills: Boolean = false,
         includeExtraBuildTools: Boolean = true,
         includeMemoryTools: Boolean = false,
@@ -826,6 +863,7 @@ object ToolDefs {
                 .distinctBy { it.name },
         )
         if (includeWhatsApp) addAll(whatsAppTools())
+        if (includeDeploySite) add(deploySiteTool())
         if (includeDelegate) add(delegateSlices())
         if (includeAskQuestion) add(askQuestion())
         if (includeWebSearch) {
@@ -1465,6 +1503,36 @@ object ToolDefs {
                 "overwrite" to bool(
                     "Replace existing project files. Default false.",
                 ),
+            ),
+        ),
+    )
+
+    /** deploy_site schema (site name; see [DEPLOY_SITE]). */
+    fun deploySiteTool(): ToolDef = tool(
+        DEPLOY_SITE,
+        "Deploy this chat's project. target=github_pages (default) " +
+            "publishes the project files to GitHub Pages (owner/repo " +
+            "default to this chat's saved deploy target; branch " +
+            "defaults to gh-pages; source_subdir e.g. dist deploys " +
+            "that folder as the site root). target=render triggers " +
+            "this chat's saved Render deploy hook (it builds the repo " +
+            "Render is connected to; it does not upload phone files). " +
+            "Never ask for a token or hook URL in chat. Creating a " +
+            "new public repo or replacing a default branch is not " +
+            "done from here — the result will say to use the deploy " +
+            "dialog. Only deploy when the user asked to deploy/publish.",
+        props(
+            "target" to str(
+                "github_pages (default) or render.", 32,
+            ),
+            "owner" to str("GitHub owner (github_pages).", 100),
+            "repo" to str("GitHub repo name (github_pages).", 100),
+            "branch" to str(
+                "Pages branch, default gh-pages.", 200,
+            ),
+            "source_subdir" to str(
+                "Optional subfolder to deploy as site root, e.g. dist.",
+                200,
             ),
         ),
     )

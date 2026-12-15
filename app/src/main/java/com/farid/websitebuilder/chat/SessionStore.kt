@@ -1617,6 +1617,7 @@ class SessionStore(private val dir: File) {
     }
 
     private fun deleteOwnMessageFiles(sessionId: String, liveIds: Set<String>) {
+        messagesCache.remove(cacheKey(sessionId))
         for (file in listOf(
             messagesFile(sessionId), previousMessagesFile(sessionId),
             legacyMessagesFile(sessionId),
@@ -1632,7 +1633,63 @@ class SessionStore(private val dir: File) {
         deleteQuarantineOf(build.name)
     }
 
+    private fun cacheKey(sessionId: String): String =
+        dir.canonicalPath + "\n" + sessionId
+
+    private fun cachedMessages(sessionId: String): List<ChatMessage>? {
+        val entry = messagesCache[cacheKey(sessionId)] ?: return null
+        val file = messagesFile(sessionId)
+        if (!file.isFile || file.length() != entry.length) return null
+        val gen = File(dir, file.name + GEN_SUFFIX)
+        val committed = runCatching {
+            if (gen.isFile && gen.length() <= 4_096L) {
+                gen.readText().trim()
+            } else {
+                null
+            }
+        }.getOrNull() ?: return null
+        if (committed != entry.genHash) return null
+        val mtime = runCatching {
+            Files.getLastModifiedTime(file.toPath()).toString()
+        }.getOrNull() ?: return null
+        if (mtime != entry.mtime) return null
+        // Copy: callers may sort/takeLast; messages are immutable.
+        return ArrayList(entry.messages)
+    }
+
+    private fun cacheMessages(
+        sessionId: String,
+        file: File,
+        bytes: ByteArray,
+        kept: List<ChatMessage>,
+    ) {
+        val mtime = runCatching {
+            Files.getLastModifiedTime(file.toPath()).toString()
+        }.getOrNull() ?: return
+        val key = cacheKey(sessionId)
+        messagesCache.remove(key)
+        messagesCache[key] = CachedMessages(
+            genHash = sha256Hex(bytes),
+            length = bytes.size.toLong(),
+            mtime = mtime,
+            messages = ArrayList(kept),
+        )
+        while (messagesCache.size > MAX_CACHED_TRANSCRIPTS) {
+            messagesCache.remove(messagesCache.keys.first())
+        }
+    }
+
     private fun readMessages(sessionId: String): List<ChatMessage> {
+        // Transcript perf (pass 4/5 M10): a write-through cache of
+        // the last committed generation, validated by the .gen
+        // commit hash + length + nanosecond mtime. Every in-process
+        // write goes through writeMessages under LOCK and refreshes
+        // the entry, so a hit is exactly the stored generation;
+        // any other writer changes length/mtime/gen and misses.
+        // This removes the whole-file parse + budget enforce from
+        // every append/read of a long chat (the rewrite itself
+        // stays atomic + backed up, unchanged).
+        cachedMessages(sessionId)?.let { return it }
         var file = messagesFile(sessionId)
         if (!file.exists() && previousMessagesFile(sessionId).exists() &&
             !isAnotherRowsCurrentFile(previousMessagesFile(sessionId), sessionId)
@@ -1689,14 +1746,9 @@ class SessionStore(private val dir: File) {
         // Lenient per-chat: backup restore first, else quarantine
         // and read empty — one chat's torn file cannot wipe others.
         // Wrong-typed entries are corrupt too (M1), not droppable.
-        val root = readJsonLenient(file) { text ->
+        val parsed = readJsonLenient(file) { text ->
             parseMessageArray(text, sessionId)
         } ?: return emptyList()
-        val parsed = root.mapNotNull { item ->
-            val map = item as? Map<*, *> ?: return@mapNotNull null
-            @Suppress("UNCHECKED_CAST")
-            messageFromMap(map as Map<String, Any?>, sessionId)
-        }
         // Duplicate ids (torn/merged file): keep the last copy at
         // its last position, like replaceMessages — duplicates
         // double-render, break the row count, and append's
@@ -1717,16 +1769,25 @@ class SessionStore(private val dir: File) {
         }.messages
     }
 
-    /** Clean message array or null (wrong-typed = corrupt, M1). */
+    /**
+     * Clean messages or null (wrong-typed = corrupt, M1).
+     * Transcript perf (pass 4/5 M10): parse each entry ONCE — the
+     * old shape validated via messageFromMap and then mapped every
+     * entry through it again on every append/read.
+     */
     private fun parseMessageArray(
         text: String,
         sessionId: String,
-    ): List<Any?>? = parseJsonArray(text)?.takeIf { items ->
-        items.all { item ->
-            val map = item as? Map<*, *> ?: return@all false
+    ): List<ChatMessage>? {
+        val items = parseJsonArray(text) ?: return null
+        val out = ArrayList<ChatMessage>(items.size)
+        for (item in items) {
+            val map = item as? Map<*, *> ?: return null
             @Suppress("UNCHECKED_CAST")
-            messageFromMap(map as Map<String, Any?>, sessionId) != null
+            out += messageFromMap(map as Map<String, Any?>, sessionId)
+                ?: return null
         }
+        return out
     }
 
     private fun isReadableMessageFile(file: File, sessionId: String): Boolean {
@@ -1877,12 +1938,7 @@ class SessionStore(private val dir: File) {
             .getOrNull() ?: return null
         val root = parseMessageArray(text, sessionId) ?: return null
         val byId = LinkedHashMap<String, ChatMessage>()
-        for (item in root) {
-            val map = item as? Map<*, *> ?: continue
-            @Suppress("UNCHECKED_CAST")
-            val message = messageFromMap(
-                map as Map<String, Any?>, sessionId,
-            ) ?: continue
+        for (message in root) {
             byId.remove(message.id)
             byId[message.id] = message
         }
@@ -1935,10 +1991,24 @@ class SessionStore(private val dir: File) {
         sessionId: String,
         messages: List<ChatMessage>,
     ): List<ChatMessage> {
+        // Serialize each kept message ONCE: the budget measure and
+        // the file bytes share the same strings (the old shape
+        // serialized every message for enforce, then the whole
+        // list again for the write).
+        val serialized = HashMap<ChatMessage, String>()
+        fun serialize(message: ChatMessage): String =
+            serialized.getOrPut(message) {
+                Json.stringify(messageToMap(message))
+            }
         val kept = TranscriptBudget.enforce(messages) {
-            exactMessageChars(it)
+            serialize(it).length
         }.messages
-        writeJsonAtomic(messagesFile(sessionId), kept.map { messageToMap(it) })
+        val bytes = kept.joinToString(
+            separator = ",", prefix = "[", postfix = "]",
+        ) { serialize(it) }.toByteArray(Charsets.UTF_8)
+        val file = messagesFile(sessionId)
+        writeJsonBytesAtomic(file, bytes)
+        cacheMessages(sessionId, file, bytes, kept)
         // Migrated: older-named copies must not shadow or linger —
         // unless that name is another live chat's current file (H1).
         for (old in listOf(
@@ -2244,7 +2314,12 @@ class SessionStore(private val dir: File) {
      * and the caller sees the failure.
      */
     private fun writeJsonAtomic(file: File, value: Any?) {
-        val bytes = Json.stringify(value).toByteArray(Charsets.UTF_8)
+        writeJsonBytesAtomic(
+            file, Json.stringify(value).toByteArray(Charsets.UTF_8),
+        )
+    }
+
+    private fun writeJsonBytesAtomic(file: File, bytes: ByteArray) {
         // Backup FIRST with the new bytes (pass 4 M2): a kill
         // between the writes leaves a valid old primary + a newer
         // backup, never a backup a generation behind (which would
@@ -2498,5 +2573,19 @@ class SessionStore(private val dir: File) {
 
         /** One lock for every instance in the process (UI/engine/service). */
         private val LOCK = Any()
+
+        /** Write-through transcript cache bound (pass 4/5 M10). */
+        private const val MAX_CACHED_TRANSCRIPTS = 3
+
+        private data class CachedMessages(
+            val genHash: String,
+            val length: Long,
+            val mtime: String,
+            val messages: List<ChatMessage>,
+        )
+
+        /** Guarded by [LOCK]; insertion-ordered for LRU eviction. */
+        private val messagesCache =
+            LinkedHashMap<String, CachedMessages>()
     }
 }
