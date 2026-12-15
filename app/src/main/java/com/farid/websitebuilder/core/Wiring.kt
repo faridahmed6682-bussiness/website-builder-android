@@ -3090,10 +3090,18 @@ object Wiring {
         // a staging directory.
         val validation = validateDelegateRequest(request)
         if (validation.errors.isNotEmpty()) {
-            return@DelegateToolHandler DelegateResult(
-                slices = emptyList(),
-                validationErrors = validation.errors,
-            ).toCoordinatorText()
+            // Throw, never return the rejection as a normal
+            // result: nothing ran, so the engine must bookkeep
+            // this call FAILED (status, failure streak, loop
+            // signature, auto-verify arming), not SUCCEEDED.
+            // The coordinator still gets the full actionable
+            // rejection text as the tool error.
+            throw IllegalArgumentException(
+                DelegateResult(
+                    slices = emptyList(),
+                    validationErrors = validation.errors,
+                ).toCoordinatorText(),
+            )
         }
         val project = ProjectFiles.forProject(context, sessionId)
         // Base hashes for the merge hold-back check, captured before

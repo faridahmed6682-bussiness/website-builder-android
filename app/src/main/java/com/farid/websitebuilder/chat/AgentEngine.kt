@@ -6791,6 +6791,35 @@ object AgentToolPolicy {
         // silently valid if dispatch order ever changes.
         val allowed = ToolDefs.ARG_KEYS[name]
             ?: return "Unknown tool: $rawName."
+        // A surviving `subAgents` key means omo_coordinate
+        // translation refused it (malformed, or over the slice
+        // cap — synthesis is capped before allocation in
+        // ExtraBuildTools.normalizeDelegateArgs). Refuse here,
+        // as a FAILED tool call, with the fix spelled out
+        // instead of a bare "unknown argument".
+        if (name == ToolDefs.DELEGATE_SLICES &&
+            args.entries.containsKey("subAgents")
+        ) {
+            val count = args["subAgents"]?.asArray()?.items?.size
+            return if (count != null && count > MAX_SLICES) {
+                "omo_coordinate subAgents has $count entries " +
+                    "(max $MAX_SLICES); nothing was run and no " +
+                    "slices were synthesised. Re-issue " +
+                    "delegate_slices with $MIN_SLICES-$MAX_SLICES " +
+                    "explicit slices (every coder/tester slice " +
+                    "needs assigned files, coder write sets " +
+                    "pairwise disjoint), or regroup the " +
+                    "sub-agents to at most $MAX_SLICES."
+            } else {
+                "omo_coordinate subAgents was not translated " +
+                    "(it must be an array of non-blank sub-agent " +
+                    "names, at most $MAX_SLICES); nothing was " +
+                    "run. Fix subAgents, or re-issue " +
+                    "delegate_slices with explicit slices " +
+                    "(every coder/tester slice needs assigned " +
+                    "files, coder write sets pairwise disjoint)."
+            }
+        }
         for (key in args.entries.keys) {
             if (key !in allowed) {
                 return "Unknown argument '$key' for $name. " +
@@ -7294,6 +7323,36 @@ object AgentToolPolicy {
                         ) {
                             return "Slice files must be strings of " +
                                 "at most $MAX_FILE_PATH_CHARS chars."
+                        }
+                    }
+                    // File-less coder/tester (the synthesised
+                    // omo_coordinate shape: the site call names
+                    // no files) is refused HERE, so the call is
+                    // bookkept FAILED and nothing runs — not
+                    // dispatched to the delegate engine, whose
+                    // returned rejection text was recorded as a
+                    // successful tool call. The message is the
+                    // fix: explicit delegate_slices with
+                    // disjoint assigned files.
+                    val role = obj.optString("role")
+                    if (role == "coder" || role == "tester") {
+                        val assigned = files?.asArray()?.items
+                            ?.count {
+                                !it.asStringOrNull().isNullOrBlank()
+                            } ?: 0
+                        if (assigned == 0) {
+                            return "Slice '${obj.optString("id")}' " +
+                                "($role) has no assigned files; " +
+                                "nothing was run. " +
+                                "omo_coordinate cannot assign " +
+                                "files: re-issue delegate_slices " +
+                                "with explicit slices — a " +
+                                "non-empty files list for every " +
+                                "coder, coder write sets pairwise " +
+                                "disjoint (no file in two coder " +
+                                "slices), and any tester slice " +
+                                "assigned the merged coder files " +
+                                "with depends_on the coders."
                         }
                     }
                     val dependsOn = obj["depends_on"]

@@ -3,12 +3,15 @@ package com.farid.websitebuilder
 import com.farid.websitebuilder.agents.AgentRole
 import com.farid.websitebuilder.agents.isToolAllowed
 import com.farid.websitebuilder.agents.validateDelegateRequest
+import com.farid.websitebuilder.bg.BuildProgressClassifier
 import com.farid.websitebuilder.chat.AgentToolPolicy
+import com.farid.websitebuilder.chat.BuildEventType
 import com.farid.websitebuilder.chat.ExtraBuildTools
 import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.core.JsonValue
 import com.farid.websitebuilder.core.Wiring
+import com.farid.websitebuilder.ui.WorkingPanelData
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -107,18 +110,26 @@ class OmoCoordinateAliasTest {
                     .contains("Build a shop site"),
             )
         }
-        // The translated call passes argument validation under
-        // both spellings.
-        assertNull(
-            AgentToolPolicy.validateArguments(
-                ExtraBuildTools.OMO_COORDINATE, normalized,
-            ),
-        )
-        assertNull(
-            AgentToolPolicy.validateArguments(
-                ToolDefs.DELEGATE_SLICES, normalized,
-            ),
-        )
+        // The synthesised coder has no assigned files (the site
+        // call names none), so argument validation refuses the
+        // call as a FAILED tool call under both spellings, with
+        // the actionable fix — it must not dispatch and then
+        // bookkeep the engine rejection as success.
+        for (spelling in listOf(
+            ExtraBuildTools.OMO_COORDINATE,
+            ToolDefs.DELEGATE_SLICES,
+        )) {
+            val refusal = AgentToolPolicy.validateArguments(
+                spelling, normalized,
+            )
+            assertNotNull(refusal)
+            assertTrue(refusal!!.contains("no assigned files"))
+            assertTrue(refusal.contains("nothing was run"))
+            assertTrue(
+                refusal.contains("re-issue delegate_slices"),
+            )
+            assertTrue(refusal.contains("disjoint"))
+        }
     }
 
     @Test
@@ -188,10 +199,12 @@ class OmoCoordinateAliasTest {
     @Test
     fun synthesisedCoderNeedsAssignedFilesAtEngine() {
         // Honest limit of the translation: the site call names no
-        // files, so the synthesised coder slice is refused by
-        // delegate validation until the coordinator re-issues
-        // delegate_slices with an assigned file set. That is the
-        // ONLY engine error for the default handoff.
+        // files, so the synthesised coder slice is refused until
+        // the coordinator re-issues delegate_slices with disjoint
+        // assigned files. That is the ONLY engine error for the
+        // default handoff, and it is actionable at both layers
+        // (argument validation refuses first, as a failed call;
+        // engine validation is the backstop).
         val normalized = ExtraBuildTools.normalizeArgs(
             ExtraBuildTools.OMO_COORDINATE,
             args("""{"task":"Build a shop site"}"""),
@@ -201,6 +214,104 @@ class OmoCoordinateAliasTest {
         ).errors
         assertEquals(1, errors.size)
         assertTrue(errors.single().contains("coder slice needs"))
+        assertTrue(
+            errors.single().contains("re-issue delegate_slices"),
+        )
+        assertTrue(errors.single().contains("disjoint"))
+    }
+
+    @Test
+    fun fileLessTesterAndCanonicalCoderRefusedActionably() {
+        // Synthesised tester: same failed, actionable refusal.
+        val tester = ExtraBuildTools.normalizeArgs(
+            ExtraBuildTools.OMO_COORDINATE,
+            args(
+                """{"task":"Verify it","subAgents":""" +
+                    """["Architect","tester"]}""",
+            ),
+        )
+        val testerRefusal = AgentToolPolicy.validateArguments(
+            ExtraBuildTools.OMO_COORDINATE, tester,
+        )
+        assertNotNull(testerRefusal)
+        assertTrue(testerRefusal!!.contains("(tester)"))
+        assertTrue(testerRefusal.contains("no assigned files"))
+        assertTrue(
+            testerRefusal.contains("re-issue delegate_slices"),
+        )
+        assertTrue(testerRefusal.contains("disjoint"))
+        assertTrue(testerRefusal.contains("depends_on"))
+        val testerErrors = validateDelegateRequest(
+            Wiring.parseDelegateRequest(tester),
+        ).errors
+        assertTrue(
+            testerErrors.single()
+                .contains("re-issue delegate_slices"),
+        )
+
+        // Canonical delegate_slices with a file-less coder (or
+        // an empty files list) is refused the same way, before
+        // dispatch — never a successful no-op.
+        for (files in listOf("", ""","files":[]""")) {
+            val canonical = args(
+                """{"goal":"g","slices":[""" +
+                    """{"id":"c1","role":"coder","title":"Code",""" +
+                    """"prompt":"Code it"$files},""" +
+                    """{"id":"r1","role":"reviewer",""" +
+                    """"title":"Review","prompt":"Review it",""" +
+                    """"depends_on":["c1"]}]}""",
+            )
+            val refusal = AgentToolPolicy.validateArguments(
+                ToolDefs.DELEGATE_SLICES, canonical,
+            )
+            assertNotNull(refusal)
+            assertTrue(refusal!!.contains("no assigned files"))
+            assertTrue(
+                refusal.contains("re-issue delegate_slices"),
+            )
+            assertTrue(refusal.contains("disjoint"))
+        }
+
+        // Assigned disjoint files pass argument validation.
+        val assigned = args(
+            """{"goal":"g","slices":[""" +
+                """{"id":"c1","role":"coder","title":"Code",""" +
+                """"prompt":"Code it","files":["index.html"]},""" +
+                """{"id":"t1","role":"tester","title":"Verify",""" +
+                """"prompt":"Verify it","files":["index.html"],""" +
+                """"depends_on":["c1"]}]}""",
+        )
+        assertNull(
+            AgentToolPolicy.validateArguments(
+                ToolDefs.DELEGATE_SLICES, assigned,
+            ),
+        )
+    }
+
+    @Test
+    fun omoLabelSitesMatchDelegateSlices() {
+        // Progress classifier: the alias spelling logs OMO,
+        // exactly like the canonical name.
+        assertEquals(
+            BuildEventType.OMO,
+            BuildProgressClassifier
+                .classify("omo_coordinate Build a shop")
+                .single().type,
+        )
+        assertEquals(
+            BuildProgressClassifier.classify("delegate_slices"),
+            BuildProgressClassifier.classify("omo_coordinate"),
+        )
+        // Working-panel label: same human label, never the raw
+        // humanised "omo coordinate".
+        assertEquals(
+            WorkingPanelData.toolLabelBn("delegate_slices"),
+            WorkingPanelData.toolLabelBn("omo_coordinate"),
+        )
+        assertEquals(
+            "Delegate tasks to team",
+            WorkingPanelData.toolLabelBn("omo_coordinate"),
+        )
     }
 
     @Test
@@ -291,9 +402,9 @@ class OmoCoordinateAliasTest {
         assertNotNull(roleError)
         assertTrue(roleError!!.contains("Slice role must be one of"))
 
-        // Malformed subAgents is kept verbatim and refused as an
-        // unknown argument; normalizeArgs itself never throws
-        // (the loop-signature path calls it pre-dispatch).
+        // Malformed subAgents is kept verbatim and refused
+        // actionably; normalizeArgs itself never throws (the
+        // loop-signature path calls it pre-dispatch).
         for (bad in listOf(
             """{"task":"Build it","subAgents":"Architect"}""",
             """{"task":"Build it","subAgents":[42,"Reviewer"]}""",
@@ -304,10 +415,13 @@ class OmoCoordinateAliasTest {
             )
             assertTrue(normalized.entries.containsKey("subAgents"))
             assertFalse(normalized.entries.containsKey("slices"))
-            assertNotNull(
-                AgentToolPolicy.validateArguments(
-                    ToolDefs.DELEGATE_SLICES, normalized,
-                ),
+            val refusal = AgentToolPolicy.validateArguments(
+                ToolDefs.DELEGATE_SLICES, normalized,
+            )
+            assertNotNull(refusal)
+            assertTrue(refusal!!.contains("subAgents"))
+            assertTrue(
+                refusal.contains("re-issue delegate_slices"),
             )
         }
 
@@ -324,8 +438,11 @@ class OmoCoordinateAliasTest {
         assertNotNull(missing)
         assertTrue(missing!!.contains("Missing required argument 'goal'"))
 
-        // More sub-agents than the slice cap: refused by slice
-        // count validation, not truncated.
+        // More sub-agents than the slice cap: synthesis is
+        // capped BEFORE allocation — no slices are synthesised
+        // at all (and nothing is silently truncated to 6); the
+        // subAgents array is kept verbatim and argument
+        // validation refuses it actionably as a failed call.
         val many = ExtraBuildTools.normalizeArgs(
             ExtraBuildTools.OMO_COORDINATE,
             args(
@@ -335,11 +452,44 @@ class OmoCoordinateAliasTest {
                     """"reviewer"]}""",
             ),
         )
-        assertEquals(7, slicesOf(many).size)
-        assertNotNull(
-            AgentToolPolicy.validateArguments(
-                ToolDefs.DELEGATE_SLICES, many,
+        assertFalse(many.entries.containsKey("slices"))
+        assertEquals(
+            7,
+            many["subAgents"]!!.asArray()!!.items.size,
+        )
+        val manyRefusal = AgentToolPolicy.validateArguments(
+            ToolDefs.DELEGATE_SLICES, many,
+        )
+        assertNotNull(manyRefusal)
+        assertTrue(manyRefusal!!.contains("7 entries"))
+        assertTrue(manyRefusal.contains("max 6"))
+        assertTrue(manyRefusal.contains("nothing was run"))
+        assertTrue(
+            manyRefusal.contains("re-issue delegate_slices"),
+        )
+        assertTrue(manyRefusal.contains("disjoint"))
+
+        // A huge subAgents array likewise synthesises nothing:
+        // normalizeArgs must not allocate a slice (with prompt)
+        // per entry on the pre-dispatch path.
+        val huge = ExtraBuildTools.normalizeArgs(
+            ExtraBuildTools.OMO_COORDINATE,
+            args(
+                """{"task":"Build it","subAgents":[""" +
+                    List(10_000) { "\"research\"" }
+                        .joinToString(",") + "]}",
             ),
         )
+        assertFalse(huge.entries.containsKey("slices"))
+        assertEquals(
+            10_000,
+            huge["subAgents"]!!.asArray()!!.items.size,
+        )
+        val hugeRefusal = AgentToolPolicy.validateArguments(
+            ExtraBuildTools.OMO_COORDINATE, huge,
+        )
+        assertNotNull(hugeRefusal)
+        assertTrue(hugeRefusal!!.contains("10000 entries"))
+        assertTrue(hugeRefusal.contains("max 6"))
     }
 }

@@ -1,5 +1,6 @@
 package com.farid.websitebuilder.chat
 
+import com.farid.websitebuilder.agents.MAX_SLICES
 import com.farid.websitebuilder.core.AgentMode
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.core.JsonValue
@@ -255,7 +256,13 @@ object ExtraBuildTools {
      *    them), an unknown sub-agent name becomes a slice with
      *    that raw role (validation refuses unknown roles), and a
      *    malformed `subAgents` (not an array of non-blank strings)
-     *    is kept verbatim (validation refuses the unknown key).
+     *    is kept verbatim (validation refuses it with an
+     *    actionable message). More than [MAX_SLICES] sub-agents
+     *    is likewise kept verbatim and refused, never truncated:
+     *    the size is checked BEFORE mapping/synthesising, so a
+     *    huge model-supplied array cannot allocate an unbounded
+     *    slice list (each with its own prompt) on this
+     *    pre-dispatch path.
      *    This function must not throw: the loop-signature path
      *    calls it before dispatch, outside the tool-error handler.
      *  - A purely canonical call (no site keys) passes through
@@ -263,10 +270,10 @@ object ExtraBuildTools {
      *
      * Synthesised slices carry no `files` (the site call names
      * none): planner/reviewer/research slices run as-is, while a
-     * synthesised coder/tester slice is refused by delegate
-     * validation ("needs a non-empty file set") until the
-     * coordinator re-issues `delegate_slices` with assigned
-     * files — inventing a write set here would be worse.
+     * synthesised coder/tester slice is refused as a FAILED tool
+     * call by argument validation, telling the coordinator to
+     * re-issue `delegate_slices` with disjoint assigned files —
+     * inventing a write set here would be worse.
      */
     private fun normalizeDelegateArgs(
         args: JsonValue.Obj,
@@ -289,6 +296,11 @@ object ExtraBuildTools {
             val names: List<String>? = when {
                 subAgents == null -> OMO_DEFAULT_ROLES
                 subAgents.asArray() == null -> null
+                // Cap BEFORE allocating: >MAX_SLICES sub-agents
+                // is refused verbatim (below), never mapped or
+                // synthesised into an unbounded slice list and
+                // never silently truncated to fit.
+                subAgents.asArray()!!.items.size > MAX_SLICES -> null
                 else -> {
                     val items = subAgents.asArray()!!.items
                     val strings = items.map {
@@ -304,7 +316,9 @@ object ExtraBuildTools {
                 }
             }
             if (names == null) {
-                // Malformed: keep verbatim for validation to refuse.
+                // Malformed or over the cap: keep verbatim (a
+                // reference, no new allocation) for argument
+                // validation to refuse as a failed call.
                 out["subAgents"] = subAgents!!
             } else {
                 out["slices"] = JsonValue.Arr(

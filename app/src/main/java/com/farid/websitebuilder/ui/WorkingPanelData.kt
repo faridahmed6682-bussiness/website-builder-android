@@ -291,7 +291,7 @@ object WorkingPanelData {
         "list_files" -> "List files"
         "delete_file" -> "Delete file"
         "grep", "search_files" -> "Search files"
-        "delegate_slices" -> "Delegate tasks to team"
+        "delegate_slices", "omo_coordinate" -> "Delegate tasks to team"
         "ask_question" -> "Ask you a question"
         "browse_navigate" -> "Open page in browser"
         "browse_click" -> "Click in browser"

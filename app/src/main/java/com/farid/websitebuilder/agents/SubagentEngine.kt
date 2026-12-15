@@ -264,7 +264,9 @@ data class DelegateResult(
      */
     fun toCoordinatorText(): String {
         if (rejected) {
-            return "delegate_slices rejected (do the work serially or re-plan):\n" +
+            return "delegate_slices rejected; nothing was run. " +
+                "Fix the slices and re-issue delegate_slices, " +
+                "or do the work serially:\n" +
                 validationErrors.joinToString("\n") { "- $it" }
         }
         // Merge ledger first-class AND first: the coordinator
@@ -877,11 +879,16 @@ fun validateDelegateRequest(request: DelegateRequest): ValidationResult {
         canonicalFiles.groupBy { it.lowercase() }.filterValues { it.size > 1 }.keys
             .forEach { errors += "$label: file '$it' listed more than once" }
         if (slice.role.writesAllowed && canonicalFiles.isEmpty()) {
-            errors += "$label: coder slice needs a non-empty file set"
+            errors += "$label: coder slice needs a non-empty file set; " +
+                "re-issue delegate_slices with explicit slices and " +
+                "disjoint assigned files for every coder " +
+                "(omo_coordinate cannot assign files)"
         }
         if (slice.role == AgentRole.TESTER && canonicalFiles.isEmpty()) {
-            errors += "$label: tester slice needs the files to verify " +
-                "(assign the merged coder files, depends_on the coders)"
+            errors += "$label: tester slice needs the files to verify; " +
+                "re-issue delegate_slices assigning the tester the " +
+                "merged coder files (coder write sets disjoint), " +
+                "depends_on the coders"
         }
         if (slice.role == AgentRole.PLANNER && canonicalFiles.isNotEmpty()) {
             errors += "$label: planner slice takes no files"

@@ -1253,7 +1253,7 @@ object PendingTurnStore {
  * Classifies the runner's progress strings (tool summaries like
  * `write_file index.html`, `read_skill`, `delegate_slices`, plus
  * free-text status lines) into build-checkpoint notes: skill load,
- * omo (delegate_slices coordination), preview, file written,
+ * omo (delegate_slices / omo_coordinate), preview, file written,
  * verifying. Pure string logic — unit-testable without Android.
  */
 object BuildProgressClassifier {
@@ -1272,7 +1272,9 @@ object BuildProgressClassifier {
                     rest.ifBlank { tool },
                 ),
             )
-            "delegate_slices" -> listOf(
+            // Site alias included: stored/original progress
+            // strings keep the omo_coordinate spelling.
+            "delegate_slices", "omo_coordinate" -> listOf(
                 Note(BuildEventType.OMO, rest),
             )
             "write_file", "edit_file" -> {
