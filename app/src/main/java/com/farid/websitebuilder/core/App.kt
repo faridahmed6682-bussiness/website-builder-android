@@ -24,6 +24,7 @@ import com.farid.websitebuilder.bg.LiveCallService
 import com.farid.websitebuilder.bg.Notifications
 import com.farid.websitebuilder.bg.PendingTurnStore
 import com.farid.websitebuilder.bg.ResumeCheckWorker
+import com.farid.websitebuilder.bg.ResumeNonceStore
 import com.farid.websitebuilder.chat.AgentEngine
 import com.farid.websitebuilder.chat.AgentEngineConfig
 import com.farid.websitebuilder.chat.AgentToolPolicy
@@ -419,9 +420,37 @@ class App : Application() {
         })
     }
 
+    /** Consume the resume flag + nonce so later resumes cannot re-fire it. */
+    private fun consumeResumeFlag(intent: Intent) {
+        intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
+        intent.removeExtra(Notifications.EXTRA_RESUME_NONCE)
+    }
+
     private fun handleResumeIntent(activity: Activity) {
         val intent = activity.intent ?: return
         if (!intent.getBooleanExtra(Notifications.EXTRA_RESUME_JOB, false)) return
+        // SECURITY: MainActivity is exported, so any app can launch
+        // it with bg_resume_job=true. The flag alone proves nothing:
+        // only a tap on a resume prompt THIS app posted carries the
+        // unguessable per-prompt nonce minted app-side into its
+        // FLAG_IMMUTABLE PendingIntent (ResumeNonceStore). Verify
+        // BEFORE any checkpoint lookup/side effect, bound to the
+        // exact tapped job id (null = legacy slot prompt). A forged
+        // intent fails closed and must not clear the stored hashes,
+        // or it could DoS the real prompt. The nonce is NOT consumed
+        // here: created/started/resumed retry the same tap when the
+        // FGS start is refused; it is cleared on success/terminal
+        // paths below, making the prompt one-shot.
+        val tappedJobId = intent.getStringExtra(Notifications.EXTRA_JOB_ID)
+            ?.takeIf { it.isNotBlank() }
+        if (!ResumeNonceStore.verify(
+                this, tappedJobId,
+                intent.getStringExtra(Notifications.EXTRA_RESUME_NONCE),
+            )
+        ) {
+            consumeResumeFlag(intent)
+            return
+        }
         // Flag is consumed only on success / terminal surface below: at
         // onActivityCreated the FGS start can still be refused, and
         // started/resumed must be able to retry the same tap. The handled
@@ -429,8 +458,6 @@ class App : Application() {
         // The tapped job may be queued/deferred behind another job's
         // checkpoint slot: look it up by id first (pass-4 bg wiring),
         // falling back to the slot only for legacy prompts with no id.
-        val tappedJobId = intent.getStringExtra(Notifications.EXTRA_JOB_ID)
-            ?.takeIf { it.isNotBlank() }
         val checkpoint = if (tappedJobId != null) {
             AgentCheckpoint.findResumable(this, tappedJobId)
         } else {
@@ -440,7 +467,8 @@ class App : Application() {
             // Stale prompt: that job is gone. Consume the flag
             // (BG-06) or every later activity resume re-checks it
             // and a future checkpoint could surprise-resume.
-            intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
+            consumeResumeFlag(intent)
+            ResumeNonceStore.clear(this, tappedJobId)
             return
         }
         // Waiting on an answer is not resumable work; the chat (already
@@ -448,7 +476,9 @@ class App : Application() {
         // the flag so every later resume does not re-check (and a later
         // state change cannot trigger a surprise resume).
         if (checkpoint.state == AgentCheckpoint.STATE_NEEDS_INPUT) {
-            intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
+            consumeResumeFlag(intent)
+            ResumeNonceStore.clear(this, tappedJobId)
+            ResumeNonceStore.clear(this, checkpoint.jobId)
             return
         }
         val jobId = checkpoint.jobId
@@ -457,7 +487,7 @@ class App : Application() {
             // flag and re-offer resume prompts for deferred jobs
             // instead of silently swallowing the tap — and do NOT
             // mark the job handled, so its prompt stays resumable.
-            intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
+            consumeResumeFlag(intent)
             runCatching { ResumeCheckWorker.postResumePrompts(this) }
             return
         }
@@ -477,7 +507,9 @@ class App : Application() {
             // interrupted and its text is gone (pre-fix checkpoint or
             // over-cap prompt), so the user must re-send.
             handledResumeJobs.release(jobId)
-            intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
+            consumeResumeFlag(intent)
+            ResumeNonceStore.clear(this, tappedJobId)
+            ResumeNonceStore.clear(this, jobId)
             // Only THIS job: another job's slot/queue entry must
             // survive a dead tap for this one.
             AgentCheckpoint.clearCheckpointAndQueued(
@@ -527,7 +559,9 @@ class App : Application() {
             )
         }.getOrDefault(false)
         if (started) {
-            intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
+            consumeResumeFlag(intent)
+            ResumeNonceStore.clear(this, tappedJobId)
+            ResumeNonceStore.clear(this, jobId)
             resumeAttempts.remove(jobId)
         } else {
             // FGS refused: keep checkpoint + persisted turn (and the flag,
@@ -548,7 +582,9 @@ class App : Application() {
             resumeAttempts[jobId] = attempts to now
             if (attempts >= 3) {
                 resumeAttempts.remove(jobId)
-                intent.removeExtra(Notifications.EXTRA_RESUME_JOB)
+                consumeResumeFlag(intent)
+                ResumeNonceStore.clear(this, tappedJobId)
+                ResumeNonceStore.clear(this, jobId)
                 broadcastAgentEvent(
                     chatId, type = "error",
                     text = "The task could not be restarted — keep the app open and try again.",

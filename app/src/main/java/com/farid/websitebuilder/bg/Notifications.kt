@@ -79,6 +79,14 @@ object Notifications {
     const val EXTRA_OPEN_LIVE_CALL = "bg_open_live_call"
     const val EXTRA_RESUME_JOB = "bg_resume_job"
     /**
+     * Unguessable per-prompt nonce minted app-side in
+     * [openAppPendingIntent] for resume prompts and verified in
+     * App.handleResumeIntent (see [ResumeNonceStore]). MainActivity
+     * is exported, so [EXTRA_RESUME_JOB] alone must never be
+     * trusted: any app could otherwise resume agent work.
+     */
+    const val EXTRA_RESUME_NONCE = "bg_resume_nonce"
+    /**
      * P3-BG-10: updatedAtMs of the checkpoint/queue entry a prompt was
      * posted for, carried on its delete intent. A dismiss whose entry
      * has since been re-queued (newer updatedAtMs) must not delete the
@@ -434,8 +442,22 @@ object Notifications {
             else removeExtra(EXTRA_JOB_ID)
             if (openLiveCall) putExtra(EXTRA_OPEN_LIVE_CALL, true)
             else removeExtra(EXTRA_OPEN_LIVE_CALL)
-            if (resumeJob) putExtra(EXTRA_RESUME_JOB, true)
-            else removeExtra(EXTRA_RESUME_JOB)
+            if (resumeJob) {
+                putExtra(EXTRA_RESUME_JOB, true)
+                // Minted here, app-side, after caller extras: a push
+                // payload / caller extra can neither supply nor
+                // override the nonce, and the FLAG_IMMUTABLE
+                // PendingIntent below keeps it unreadable to other
+                // apps. Deliberately NOT part of the identity uri
+                // below, so re-posts still update in place.
+                putExtra(
+                    EXTRA_RESUME_NONCE,
+                    ResumeNonceStore.mint(context, jobId),
+                )
+            } else {
+                removeExtra(EXTRA_RESUME_JOB)
+                removeExtra(EXTRA_RESUME_NONCE)
+            }
             // Identity beyond the request-code bucket (see
             // pendingIntentIdentityUri): extras are sorted so map
             // iteration order cannot split one identity in two.
