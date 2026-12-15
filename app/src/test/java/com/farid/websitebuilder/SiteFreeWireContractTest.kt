@@ -50,7 +50,9 @@ import org.junit.Test
  *    credit ONLY the served lane (requested lane park/lastUsed
  *    untouched); error.code and X-Free-Model drop credential
  *    echoes (key / anon key / pairing header value), overlong
- *    and sentence-shaped values; lane priorities match the
+ *    and sentence-shaped values; scrub() drops upper-cased
+ *    pairing echoes from the message body and quota markers
+ *    and generic x-nexus-pairing echoes; lane priorities match the
  *    site registry (agnes 66/chat 106, kilo 63, tokenharbor
  *    64, xkiro 65).
  *
@@ -660,6 +662,61 @@ class SiteFreeWireContractTest {
         assertEquals("upstream_error", scrubbed.errorCode)
         assertFalse(scrubbed.body.contains(PAIRING_ID))
         assertFalse((scrubbed.message ?: "").contains(PAIRING_ID))
+    }
+
+    @Test
+    fun scrubDropsUppercasedPairingInMessageAndQuotaMarker() {
+        // Upper-cased pairing echo in BOTH the message body and
+        // a quotaId marker: containsCredential already dropped
+        // it from error.code/X-Free-Model, but scrub() replaced
+        // credentials case-sensitively, so the body leaked it.
+        // Generic x-nexus-pairing echoes of OTHER values (bare
+        // header form and quoted JSON form) must also scrub:
+        // only CREDENTIAL_ECHO_REGEX can catch those. A real
+        // quotaId beside the echo is the positive control.
+        val transport = Transport()
+        transport.enqueue(
+            502,
+            "{\"error\":{\"message\":\"pairing " +
+                "${PAIRING_ID.uppercase()} rejected; " +
+                "X-NEXUS-PAIRING: other-pairing-value-999 " +
+                "rejected; \\\"x-nexus-pairing\\\": " +
+                "\\\"quoted-other-value-888\\\"\",\"code\":" +
+                "\"upstream_error\",\"details\":[{\"violations\":" +
+                "[{\"quotaId\":\"GenerateRequestsPerDay\"}," +
+                "{\"quotaId\":\"quota-" +
+                "${PAIRING_ID.uppercase()}-PerDay\"}]}]}}",
+        )
+        val client = OpenAiCompatClient(
+            siteFreeProvider(),
+            transport.client, transport.client,
+        )
+        val e = assertThrows(ApiException::class.java) {
+            runBlocking {
+                client.streamSuspend(
+                    ChatRequest(
+                        model = "free:zai",
+                        messages = listOf(ChatMessage.user("hi")),
+                    ),
+                    null,
+                )
+            }
+        }
+        assertEquals("upstream_error", e.errorCode)
+        for (shown in listOf(e.body, e.message ?: "")) {
+            assertFalse(
+                shown, shown.contains(PAIRING_ID, ignoreCase = true),
+            )
+            assertFalse(shown, shown.contains("other-pairing-value-999"))
+            assertFalse(shown, shown.contains("quoted-other-value-888"))
+        }
+        // Quota marker survives, scrubbed; legit quotaId kept.
+        assertTrue(
+            e.body,
+            e.body.contains(
+                "[quotaId=GenerateRequestsPerDay,quota-***-PerDay]",
+            ),
+        )
     }
 
     @Test

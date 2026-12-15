@@ -2351,29 +2351,46 @@ class OpenAiCompatClient(
         // Scrub every presented credential, not just the key:
         // on keyless lanes the pairing/anon credential is the
         // secret and apiKey is null (see credentialValues).
+        // Every variant is replaced case-insensitively: the
+        // pairing id is hex, so an upper-cased echo in the
+        // message body or a quota marker is the same credential
+        // (containsCredential already drops it from code/model).
         for (credential in credentialValues(apiKey)) {
-            out = out.replace(credential, "***")
+            out = out.replace(credential, "***", ignoreCase = true)
             // Pass-4 L3: JSON-escaped / URL-encoded echoes of the
             // same key must not survive scrubbing.
             val jsonEscaped = MiniJson.stringify(credential)
                 .removeSurrounding("\"", "\"")
             if (jsonEscaped != credential) {
-                out = out.replace(jsonEscaped, "***")
+                out = out.replace(
+                    jsonEscaped, "***", ignoreCase = true,
+                )
             }
             val urlEncoded = URLEncoder.encode(credential, "UTF-8")
             if (urlEncoded != credential) {
-                out = out.replace(urlEncoded, "***")
-                out = out.replace(urlEncoded.replace("+", "%20"), "***")
-                // Pass-5 L7: lowercase %xx hex echoes.
-                out = out.replace(urlEncoded.lowercase(), "***")
                 out = out.replace(
-                    urlEncoded.replace("+", "%20").lowercase(), "***",
+                    urlEncoded, "***", ignoreCase = true,
+                )
+                out = out.replace(
+                    urlEncoded.replace("+", "%20"), "***",
+                    ignoreCase = true,
+                )
+                // Pass-5 L7: lowercase %xx hex echoes.
+                out = out.replace(
+                    urlEncoded.lowercase(), "***",
+                    ignoreCase = true,
+                )
+                out = out.replace(
+                    urlEncoded.replace("+", "%20").lowercase(),
+                    "***", ignoreCase = true,
                 )
             }
             // Pass-5 L7: JSON \/ and \uXXXX escaped echoes.
             val slashEscaped = jsonEscaped.replace("/", "\\/")
             if (slashEscaped != jsonEscaped) {
-                out = out.replace(slashEscaped, "***")
+                out = out.replace(
+                    slashEscaped, "***", ignoreCase = true,
+                )
             }
             for (hexFormat in listOf("\\u%04x", "\\u%04X")) {
                 val unicodeEscaped = buildString {
@@ -2386,14 +2403,17 @@ class OpenAiCompatClient(
                     }
                 }
                 if (unicodeEscaped != credential) {
-                    out = out.replace(unicodeEscaped, "***")
+                    out = out.replace(
+                        unicodeEscaped, "***", ignoreCase = true,
+                    )
                 }
             }
         }
         out = out.replace(BEARER_REGEX, "Bearer ***")
         // Generic credential echoes (M14): "x-api-key": "<value>",
-        // authorization=<value>, api_key: <value> in JSON/header form,
-        // whatever shape the echoed token itself has.
+        // authorization=<value>, api_key: <value>,
+        // x-nexus-pairing: <value> in JSON/header form, whatever
+        // shape the echoed token itself has.
         out = CREDENTIAL_ECHO_REGEX.replace(out) { match ->
             match.groupValues[1].ifEmpty { match.groupValues[2] } + "***"
         }
@@ -2478,9 +2498,11 @@ class OpenAiCompatClient(
         val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
         val BEARER_REGEX = Regex("""(?i)(?:Bearer|Basic|Token)\s+[A-Za-z0-9._\-+/=]{8,}""")
         val CREDENTIAL_ECHO_REGEX = Regex(
-            """(?i)("(?:x-api-key|x-goog-api-key|authorization|api_key|apikey)"\s*:\s*")""" +
+            """(?i)("(?:x-api-key|x-goog-api-key|x-nexus-pairing|""" +
+                """authorization|api_key|apikey)"\s*:\s*")""" +
                 """[^"]+""" +
-                """|((?:x-api-key|x-goog-api-key|authorization|api_key|apikey)\s*[:=]\s*)""" +
+                """|((?:x-api-key|x-goog-api-key|x-nexus-pairing|""" +
+                """authorization|api_key|apikey)\s*[:=]\s*)""" +
                 """(?:(?:Basic|Bearer|Token)\s+)?[^\s"',}]+""",
         )
         val KEY_SHAPE_REGEX = Regex(
