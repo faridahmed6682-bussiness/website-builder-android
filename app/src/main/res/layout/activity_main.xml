@@ -91,11 +91,20 @@
                     android:textSize="11sp" />
             </FrameLayout>
 
+            <!-- Tappable (opens the working panel): 48dp minimum
+                 touch target both ways, text vertically centred.
+                 Labels are shortened in code
+                 (shortHeaderStatusLabel) so they fit 88dp. -->
             <TextView
                 android:id="@+id/tvStatus"
                 android:layout_width="wrap_content"
                 android:maxWidth="88dp"
+                android:minWidth="48dp"
                 android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:gravity="center"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
                 android:ellipsize="end"
                 android:maxLines="1"
                 android:textColor="@color/text_secondary"

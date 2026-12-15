@@ -419,20 +419,30 @@ object ActionHistory {
         // IS the parameters line). A detail alongside arguments is
         // the outcome, so it lands in RESULT (or ERROR on failure)
         // instead of being mislabelled as input or dropped.
+        // The broadcast detail is the step summary, which is also
+        // the title: painting it again as a box would duplicate
+        // the header line under INPUT/RESULT/ERROR.
+        val legacyDetail = item.detail.takeIf {
+            it.isNotBlank() && it.trim() != item.title.trim()
+        }.orEmpty()
         val inputRaw = item.argumentsSummary.ifBlank {
             if (item.resultSummary.isBlank() &&
                 item.errorSummary.isBlank() && !failed
             ) {
-                item.detail
+                legacyDetail
             } else {
                 ""
             }
         }
         val resultRaw = item.resultSummary.ifBlank {
-            if (!failed && item.detail != inputRaw) item.detail else ""
+            if (!failed && legacyDetail != inputRaw) {
+                legacyDetail
+            } else {
+                ""
+            }
         }
         val errorRaw = item.errorSummary.ifBlank {
-            if (failed) item.detail else ""
+            if (failed) legacyDetail else ""
         }
         val inputBox = box(INPUT_LABEL, inputRaw, ActionHistoryBoxTone.INPUT)
         val errorBox = box(ERROR_LABEL, errorRaw, ActionHistoryBoxTone.ERROR)
@@ -554,6 +564,39 @@ object ActionHistory {
         )
         if (body.isBlank()) return null
         return ActionHistoryBox(label, body, tone)
+    }
+
+    /** Generic status wording that is not a plan line. */
+    private val GENERIC_STATUS_LINES: Set<String> = setOf(
+        "Working…", "Thinking…", "Waiting…", "Writing…",
+        "Queued…", "Ready", "Done", "Stopping…",
+    )
+
+    /**
+     * Delta to append to a thinking row's summary for one live
+     * status line, or "" when the line adds nothing: blank,
+     * generic phase wording, or a line the summary already
+     * carries (status repeats every round/retry — the summary
+     * must not fill with the same model label). The host feeds
+     * engine status events through this so the THINKING PROCESS
+     * box shows the turn's real progress lines instead of
+     * staying empty until a provider emits reasoning text.
+     * Lines are capped; the box scrubs + caps again at render.
+     */
+    fun thinkingSummaryDelta(existing: String, line: String): String {
+        val clean = scrubActivityText(
+            line.trim().replace(WHITESPACE, " "),
+        )
+        if (clean.isBlank() || clean in GENERIC_STATUS_LINES) {
+            return ""
+        }
+        val capped = ActivityStep.capText(clean, MAX_TITLE_CHARS)
+        val already = existing.lineSequence()
+            .map { it.removePrefix("• ").trim() }
+            .any { it == capped }
+        if (already) return ""
+        val bullet = "• $capped"
+        return if (existing.isBlank()) bullet else "\n$bullet"
     }
 
     private fun cleanTitle(raw: String): String =

@@ -510,3 +510,34 @@ object WorkingPanelData {
 
     private const val MAX_SHARE_TASKS = 12
 }
+
+/**
+ * Short label for the header status (tvStatus, 88dp at 11sp —
+ * about 16 characters before it ellipsizes mid-word). Known long
+ * states map to short forms; anything else (a tool title, a
+ * model label) is cut at a word boundary with an ellipsis. The
+ * full text still shows in the working chip/panel; this only
+ * keeps the header readable at 360dp.
+ */
+internal fun shortHeaderStatusLabel(raw: String): String {
+    val clean = raw.trim().replace(Regex("\\s+"), " ")
+    if (clean.isBlank()) return "Ready"
+    return when {
+        clean == "Working in another chat" -> "Other chat busy"
+        clean.startsWith("Queued —") || clean.startsWith("Queued -") ->
+            "Queued"
+        clean.startsWith("The job is waiting") -> "Waiting to run"
+        clean.startsWith("The job isn't running") -> "Not running"
+        clean == "Something went wrong" -> "Failed"
+        clean == "Queued job cancelled" -> "Cancelled"
+        clean.length <= HEADER_STATUS_MAX_CHARS -> clean
+        else -> {
+            val cut = clean.take(HEADER_STATUS_MAX_CHARS)
+            val boundary = cut.lastIndexOf(' ')
+            (if (boundary >= 8) cut.take(boundary) else cut.trimEnd()) +
+                "…"
+        }
+    }
+}
+
+internal const val HEADER_STATUS_MAX_CHARS: Int = 16

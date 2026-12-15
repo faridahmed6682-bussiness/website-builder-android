@@ -196,6 +196,19 @@ class ChatAdapter(
      *  below are the actual option-binding authority. */
     @Volatile
     var boundSessionId: String = ""
+        set(value) {
+            if (field == value) return
+            val switching = field.isNotBlank() && value.isNotBlank()
+            field = value
+            if (switching) {
+                // Show/Hide choices belong to the chat they were
+                // made in: step ids repeat across chats (call_1,
+                // working rows), so carrying overrides over a
+                // switch expanded/collapsed the new chat's cards
+                // by another chat's choices.
+                actionHistoryOverrides.clear()
+            }
+        }
 
     private val items = mutableListOf<ChatItem>()
     /** Session each item belongs to, parallel to [items]: an option
@@ -384,6 +397,12 @@ class ChatAdapter(
      * Absent = default (expanded while running, then collapsed).
      */
     private val actionHistoryOverrides = mutableMapOf<String, Boolean>()
+
+    /** Session of the last [submit]; a submit for another chat
+     *  clears [actionHistoryOverrides] even when the host set
+     *  [boundSessionId] before submitting (the setter alone
+     *  cannot see that switch). */
+    private var lastSubmittedSessionId: String = ""
 
     /**
      * Header identity + working state. Rebinds only assistant-side
@@ -604,7 +623,20 @@ class ChatAdapter(
                 .filterIsInstance<ActionHistoryRow.Group>()
                 .map { it.group }
         }
-        val previousOverrides = actionHistoryOverrides.toMap()
+        val sessionSwitched = lastSubmittedSessionId.isNotBlank() &&
+            sessionId.isNotBlank() &&
+            sessionId != lastSubmittedSessionId
+        if (sessionId.isNotBlank()) {
+            lastSubmittedSessionId = sessionId
+        }
+        // On a chat switch the old chat's Show/Hide choices are
+        // dropped (failed cards still auto-expand via
+        // resolveOverrides); same-chat reloads keep them.
+        val previousOverrides = if (sessionSwitched) {
+            emptyMap()
+        } else {
+            actionHistoryOverrides.toMap()
+        }
         val resolvedOverrides = ActionHistory.resolveOverrides(
             oldGroups, newGroups, previousOverrides,
         )
@@ -985,6 +1017,27 @@ class ChatAdapter(
         }
     }
 
+    /**
+     * Feed one live status line into the per-chat working row's
+     * thinking summary (the THINKING PROCESS box + panel).
+     * Deduped/generic-filtered by
+     * [ActionHistory.thinkingSummaryDelta]; no row is created
+     * for a line that adds nothing, and a finished row is never
+     * reopened by a late status.
+     */
+    fun appendWorkingSummary(sessionId: String, line: String) {
+        assertMainThread()
+        val existing = workingRow(sessionId)
+        if (existing != null && !existing.isRunning) return
+        val delta = ActionHistory.thinkingSummaryDelta(
+            existing?.summary.orEmpty(), line,
+        )
+        if (delta.isEmpty()) return
+        appendThinkingSummary(
+            workingRowId(sessionId), delta, sessionId,
+        )
+    }
+
     /** Finish a thinking row in place ("Thought for 0:12" / failed). */
     fun finishThinking(
         id: String,
@@ -1345,6 +1398,11 @@ class ChatAdapter(
             }
             workingChip = TextView(ctx).apply {
                 textSize = 11f
+                // One line, ellipsized: a long tool title as the
+                // working label used to push the chip (and the
+                // header row) past the 360dp screen edge.
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
                 importantForAccessibility =
                     View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 setTextColor(ContextCompat.getColor(ctx, R.color.success))
@@ -1356,6 +1414,8 @@ class ChatAdapter(
                 ).apply { marginStart = dp(ctx, 8) }
             }
             root.removeView(tvRole)
+            tvRole.maxLines = 1
+            tvRole.ellipsize = TextUtils.TruncateAt.END
             tvRole.layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -1434,6 +1494,9 @@ class ChatAdapter(
             workingChip.visibility =
                 if (showWorkingChip) View.VISIBLE else View.GONE
             if (showWorkingChip) {
+                workingChip.maxWidth =
+                    (ctx.resources.displayMetrics.widthPixels * 0.52f)
+                        .toInt()
                 workingChip.text = "● " + workingLabel.ifBlank {
                     ctx.getString(R.string.agent_working)
                 }
