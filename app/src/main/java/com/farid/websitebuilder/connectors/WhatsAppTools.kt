@@ -20,8 +20,9 @@ import kotlinx.coroutines.CancellationException
  *   POST /api/whatsapp/send   {"chatId":"…","message":"…"}
  *                             (or {"to":"8801…","message":"…"})
  *
- * Every call carries the Firebase Bearer token + site pairing
- * header ([WhatsAppAuthedClient], same transport as pairing).
+ * Every call carries the Firebase Bearer token, plus the site
+ * pairing header when present (Bearer-only fallback, audit
+ * pass-2; [WhatsAppAuthedClient], same transport as pairing).
  * Reply parsing accepts the alias field spellings the pairing
  * parser already tolerates (success/ok, chats|data|result,
  * id|jid|chatId, body|text, …) so a server-side rename does not

@@ -34,7 +34,7 @@ class WhatsAppToolsTest {
     private fun args(json: String): JsonValue.Obj =
         Json.parseOrNull(json)!!.asObject()!!
 
-    // ---- auth: Firebase Bearer + pairing, both always ----
+    // ---- auth: Firebase Bearer required, pairing optional ----
 
     @Test
     fun `auth headers carry bearer token and pairing id`() {
@@ -50,20 +50,29 @@ class WhatsAppToolsTest {
     }
 
     @Test
-    fun `auth headers fail closed without either credential`() {
+    fun `auth headers bearer only fallback without pairing`() {
+        // Audit pass-2: signed in but no pairing on this device
+        // must not fail locally — Bearer alone authenticates.
+        for (pairing in listOf<String?>(null, "", "  ")) {
+            val headers = whatsAppAuthHeaders(
+                "eyJhbGciOiJSUzI1NiJ9.payload.signature", pairing,
+            )!!
+            assertEquals(
+                "Bearer eyJhbGciOiJSUzI1NiJ9.payload.signature",
+                headers["Authorization"],
+            )
+            assertNull(headers["x-nexus-pairing"])
+            assertEquals(1, headers.size)
+        }
+    }
+
+    @Test
+    fun `auth headers fail closed without bearer token`() {
         assertNull(whatsAppAuthHeaders(null, "pairing-abc"))
         assertNull(whatsAppAuthHeaders("", "pairing-abc"))
         assertNull(whatsAppAuthHeaders("short", "pairing-abc"))
-        assertNull(
-            whatsAppAuthHeaders(
-                "eyJhbGciOiJSUzI1NiJ9.payload.signature", null,
-            ),
-        )
-        assertNull(
-            whatsAppAuthHeaders(
-                "eyJhbGciOiJSUzI1NiJ9.payload.signature", "  ",
-            ),
-        )
+        // Pairing alone never authenticates.
+        assertNull(whatsAppAuthHeaders(null, null))
         // Header injection shapes never reach a request.
         assertNull(
             whatsAppAuthHeaders(

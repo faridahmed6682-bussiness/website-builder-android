@@ -7,6 +7,8 @@ import com.farid.websitebuilder.health.HealthSnapshot
 import com.farid.websitebuilder.net.ApiException
 import com.farid.websitebuilder.net.ChatMessage
 import com.farid.websitebuilder.net.ChatRequest
+import com.farid.websitebuilder.net.FREE_LANE_FIRST_BYTE_CAP_MS
+import com.farid.websitebuilder.net.firstByteIdleMs
 import com.farid.websitebuilder.net.CooldownStore
 import com.farid.websitebuilder.net.KeyEntry
 import com.farid.websitebuilder.net.KeySource
@@ -3603,6 +3605,42 @@ class RouterPass5Test {
                 com.farid.websitebuilder.net.RenderWakeState.Failed,
         )
         pinger.stop()
+    }
+
+    @Test
+    fun `free lane first byte capped per attempt, own key not`() {
+        // Audit pass-2: a silent free lane fails over at the cap
+        // instead of holding the turn for the 180 s idle budget.
+        assertEquals(30_000L, FREE_LANE_FIRST_BYTE_CAP_MS)
+        for (provider in listOf(
+            Providers.SITE_FREE, Providers.KILO,
+            Providers.POLLINATIONS, Providers.UNCLOSEAI,
+        )) {
+            assertEquals(
+                provider.id,
+                FREE_LANE_FIRST_BYTE_CAP_MS,
+                firstByteIdleMs(provider, 180_000L),
+            )
+            // A smaller caller idle budget still wins.
+            assertEquals(
+                provider.id, 5_000L,
+                firstByteIdleMs(provider, 5_000L),
+            )
+        }
+        // Own-key providers keep the caller's idle budget.
+        for (provider in listOf(
+            Providers.GEMINI, Providers.GROQ, Providers.OPENROUTER,
+        )) {
+            assertEquals(
+                provider.id, 180_000L,
+                firstByteIdleMs(provider, 180_000L),
+            )
+        }
+        // AI Horde's documented queue allowance is exempt.
+        assertEquals(
+            240_000L,
+            firstByteIdleMs(Providers.AI_HORDE, 180_000L),
+        )
     }
 
     @Test

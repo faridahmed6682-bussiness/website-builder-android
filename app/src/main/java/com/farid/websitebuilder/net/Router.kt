@@ -381,6 +381,35 @@ class PartialStreamException(
 
 // ----------------------------------------------------------------- router
 
+/**
+ * Per-attempt first-byte budget (audit pass-2). A keyless free
+ * lane that sends nothing must fail over in seconds, not hold
+ * the turn for the full 180 s idle budget — with 23+ server
+ * lanes queued behind it, one silent lane used to eat the
+ * whole turn before the next lane was tried. So a free lane's
+ * first-byte wait is capped at [FREE_LANE_FIRST_BYTE_CAP_MS]
+ * (or the caller's smaller idle budget). Exceptions, both
+ * deliberate: own-key providers keep the caller's idle budget
+ * (the user is paying for that attempt; a slow first token on
+ * a coding model is normal), and a lane with an explicit
+ * [ProviderConfig.readTimeoutSec] (AI Horde's queue) keeps its
+ * documented allowance — that allowance is also what
+ * allowFirstByteExtension may extend past the total.
+ * Once any activity arrives the normal idle budget governs;
+ * this caps only the wait for the FIRST byte, per attempt.
+ */
+internal const val FREE_LANE_FIRST_BYTE_CAP_MS = 30_000L
+
+internal fun firstByteIdleMs(
+    provider: ProviderConfig,
+    idleMs: Long,
+): Long {
+    val allowanceMs = (provider.readTimeoutSec ?: 0) * 1000L
+    if (allowanceMs > 0L) return maxOf(idleMs, allowanceMs)
+    if (!provider.keyless) return idleMs
+    return minOf(idleMs, FREE_LANE_FIRST_BYTE_CAP_MS)
+}
+
 class Router(
     private val keySource: KeySource,
     private val cooldowns: CooldownStore = CooldownStore(),
@@ -1668,10 +1697,10 @@ class Router(
         onDelta: (String) -> Unit,
         onReasoningDelta: (String) -> Unit,
     ): ChatResult = coroutineScope {
-        val firstByteIdleMs = maxOf(
-            idleMs,
-            (provider.readTimeoutSec ?: 0) * 1000L,
-        )
+        // Audit pass-2: free lanes get a per-attempt first-byte
+        // cap so a silent lane fails over instead of holding
+        // the turn for the full idle budget (see firstByteIdleMs).
+        val firstByteBudgetMs = firstByteIdleMs(provider, idleMs)
         val attemptStartMs = clock()
         fun markActivity() {
             // Pass-5 L1: a dead attempt must not refresh clocks.
@@ -1698,12 +1727,12 @@ class Router(
         try {
             while (true) {
                 val nowMs = clock()
-                val idleLimit = if (sawDelta.get()) idleMs else firstByteIdleMs
+                val idleLimit = if (sawDelta.get()) idleMs else firstByteBudgetMs
                 val effectiveTotalMs = when {
                     !allowFirstByteExtension -> totalDeadlineMs
                     !sawDelta.get() -> maxOf(
                         totalDeadlineMs,
-                        attemptStartMs + firstByteIdleMs,
+                        attemptStartMs + firstByteBudgetMs,
                     )
                     else -> latchedTotalMs ?: run {
                         val firstActivityMs = lastActivityMs.get()

@@ -47,15 +47,20 @@ import okhttp3.RequestBody.Companion.toRequestBody
  *
  * EVERY /api/whatsapp/… call (pairing + the whatsapp_* tools in
  * WhatsAppTools.kt) is authenticated the same way: the signed-in
- * account's Firebase ID token as `Authorization: Bearer …` AND
- * the site pairing id as `x-nexus-pairing`. Both, always — the
- * Bearer token proves the Firebase account, the pairing id binds
- * the call to this device's site session. Signed out, unpaired,
- * or token-unavailable = no network call at all (fail closed),
- * never an anonymous request the server might attribute to a
- * shared slot. The token is fetched fresh per call, never
- * logged/stored, and a 401 retries once with a force-refreshed
- * token (cached near-expiry token, same uid only).
+ * account's Firebase ID token as `Authorization: Bearer …`,
+ * plus the site pairing id as `x-nexus-pairing` when this device
+ * has one. The Bearer token proves the Firebase account and is
+ * REQUIRED; the pairing id binds the call to this device's site
+ * session when present. Audit pass-2 Bearer-only fallback: a
+ * signed-in account whose pairing was never minted (or was
+ * cleared) no longer fails every WhatsApp call locally — like
+ * /api/free, the site accepts the Bearer token alone. Signed
+ * out or token-unavailable = no network call at all (fail
+ * closed), never an anonymous request the server might
+ * attribute to a shared slot. The token is fetched fresh per
+ * call, never logged/stored, and a 401 retries once with a
+ * force-refreshed token and the pairing dropped (stale pairing
+ * or cached near-expiry token, same uid only).
  *
  * Expected JSON (any of the alias fields is accepted):
  *   {"success":true,"state":"connected","phone":"8801…"}
@@ -362,10 +367,13 @@ class WhatsAppPairingStore(context: Context) {
 
 /**
  * Auth headers for one /api/whatsapp/… call, or null when the
- * call must not be made: BOTH the Firebase Bearer token and the
- * site pairing id are required, and both must be header-safe
- * (a whitespace/control-bearing value would be header injection
- * or an OkHttp exception echoing the value). Pure; unit-tested.
+ * call must not be made. The Firebase Bearer token is required
+ * and must be header-safe (a whitespace/control-bearing value
+ * would be header injection or an OkHttp exception echoing the
+ * value). The pairing id is optional (Bearer-only fallback,
+ * audit pass-2): absent/blank simply omits the header, while a
+ * present-but-unsafe pairing still fails closed rather than
+ * being silently dropped. Pure; unit-tested.
  */
 internal fun whatsAppAuthHeaders(
     idToken: String?,
@@ -380,6 +388,9 @@ internal fun whatsAppAuthHeaders(
         !token.all { it.isLetterOrDigit() || it in "._~+/=-" }
     ) {
         return null
+    }
+    if (pairing.isEmpty()) {
+        return mapOf("Authorization" to "Bearer $token")
     }
     if (!headerSafe(pairing)) return null
     return mapOf(
@@ -437,7 +448,7 @@ internal data class WhatsAppServerReply(
  * Shared authenticated transport for every /api/whatsapp/…
  * endpoint (pairing + chats/messages/send). Same origin
  * discipline as [SiteClient]; see [whatsAppAuthHeaders] for the
- * both-headers-always rule. Throws [WhatsAppServerException]
+ * Bearer-required / pairing-optional rule. Throws [WhatsAppServerException]
  * with a plain-words message when the call must not / could
  * not be made; HTTP error replies are returned, not thrown, so
  * callers can map 404 (endpoint absent) / 401 / not-connected
@@ -482,24 +493,23 @@ internal class WhatsAppAuthedClient(
                 "Sign in first, then connect WhatsApp.",
             )
         }
+        // Bearer-only fallback (audit pass-2): no pairing on this
+        // device is NOT a local failure while signed in — the
+        // Bearer token alone authenticates, as on /api/free.
         val pairingId = uid?.let {
             runCatching { SiteClient(context).pairingIdFor(it) }
                 .getOrNull()
-        }
-        if (pairingId.isNullOrBlank()) {
-            throw WhatsAppServerException(
-                "Sign in to the site first, then connect WhatsApp.",
-            )
-        }
+        }?.takeIf { it.isNotBlank() }
         var reply = requestOnce(method, path, jsonBody, pairingId, uid)
         if (reply.httpCode == 401) {
-            // Cached near-expiry ID token: one force-refreshed
-            // retry, same account only (AuthManager pattern).
+            // One retry, same account only: force-refreshed token
+            // (cached near-expiry) AND pairing dropped (stale/
+            // revoked pairing must not 401 every call forever).
             // A 401 means the server did not process the call,
             // so retrying a send cannot duplicate it.
             if (whatsAppCurrentUid() == uid) {
                 reply = requestOnce(
-                    method, path, jsonBody, pairingId, uid,
+                    method, path, jsonBody, null, uid,
                     forceRefreshToken = true,
                 )
             }
@@ -518,7 +528,7 @@ internal class WhatsAppAuthedClient(
         method: String,
         path: String,
         jsonBody: String?,
-        pairingId: String,
+        pairingId: String?,
         uid: String?,
         forceRefreshToken: Boolean = false,
     ): WhatsAppServerReply {
@@ -587,8 +597,9 @@ internal class WhatsAppAuthedClient(
 
 /**
  * Pairing-endpoint client. Every call carries the Firebase
- * Bearer token + site pairing header via [WhatsAppAuthedClient]
- * — status included: pairing state is per-account, so a
+ * Bearer token (plus the site pairing header when present) via
+ * [WhatsAppAuthedClient] — status included: pairing state is
+ * per-account, so a
  * signed-out status probe would be meaningless (and must never
  * read another account's session).
  */

@@ -5,8 +5,11 @@ import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.core.JsonValue
 import com.farid.websitebuilder.net.ToolDef
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -69,6 +72,22 @@ data class McpAdvertisedTool(
 )
 
 /**
+ * One server's explicit classification spec. [knownTools] is
+ * exactly read + write; anything else the site lists for this
+ * server is unclassified. [destructiveTools] must be a subset
+ * of [writeTools]; [neverAdvertised] a subset of known.
+ */
+data class McpServerAllowlist(
+    val serverId: String,
+    val readTools: Set<String>,
+    val writeTools: Set<String>,
+    val destructiveTools: Set<String> = emptySet(),
+    val neverAdvertised: Set<String> = emptySet(),
+) {
+    val knownTools: Set<String> get() = readTools + writeTools
+}
+
+/**
  * Local classification allowlist. Ported from the site's
  * server/mcp/knownTools.ts (KNOWN_MCP_TOOLS / WRITE_MCP_TOOLS) plus
  * the Railway destructive list (server/mcp/servers/railway.ts).
@@ -76,190 +95,307 @@ data class McpAdvertisedTool(
  */
 object McpClassification {
 
-    val KNOWN_TOOLS: Map<String, Set<String>> = mapOf(
-        "github" to setOf(
-            "add_issue_comment", "create_branch", "create_issue", "create_or_update_file",
-            "create_pull_request", "create_pull_request_review", "create_repository",
-            "fork_repository", "get_file_contents", "get_issue", "get_pull_request",
-            "get_pull_request_comments", "get_pull_request_files", "get_pull_request_reviews",
-            "get_pull_request_status", "list_commits", "list_issues", "list_pull_requests",
-            "merge_pull_request", "push_files", "search_code", "search_issues",
-            "search_repositories", "search_users", "update_issue", "update_pull_request_branch",
+    /**
+     * THE extensible registry (audit pass-2): adding a site MCP
+     * server (the MCP-5 pattern — Stripe/Sentry/Search Console/
+     * Railway were added exactly this way) is ONE entry here,
+     * with every tool classified EXPLICITLY as read, write or
+     * destructive (destructive is a subset of write). There is
+     * no default class: a tool listed nowhere, a server listed
+     * nowhere, a tool listed as both read and write/destructive,
+     * or a read tool with a delete_/remove_ name shape is
+     * UNCLASSIFIED and never advertised (fail-closed — see
+     * [classify] and [allowlistProblems]). A known tool name on
+     * an unknown server inherits nothing.
+     */
+    val SERVERS: List<McpServerAllowlist> = listOf(
+        McpServerAllowlist(
+            serverId = "github",
+            readTools = setOf(
+                "get_file_contents", "get_issue", "get_pull_request",
+                "get_pull_request_comments", "get_pull_request_files",
+                "get_pull_request_reviews", "get_pull_request_status", "list_commits",
+                "list_issues", "list_pull_requests", "search_code", "search_issues",
+                "search_repositories", "search_users",
+            ),
+            writeTools = setOf(
+                "add_issue_comment", "create_branch", "create_issue",
+                "create_or_update_file", "create_pull_request",
+                "create_pull_request_review", "create_repository", "fork_repository",
+                "merge_pull_request", "push_files", "update_issue",
+                "update_pull_request_branch",
+            ),
+            destructiveTools = setOf(
+                "merge_pull_request",
+            ),
+            neverAdvertised = setOf(
+                "create_repository", "fork_repository",
+            ),
         ),
-        "supabase" to setOf(
-            "apply_migration", "confirm_cost", "create_branch", "create_notebook",
-            "create_project", "delete_branch", "delete_feedback", "delete_notebook",
-            "deploy_edge_function", "execute_sql", "generate_typescript_types", "get_advisors",
-            "get_cost", "get_edge_function", "get_issues", "get_notebook", "get_organization",
-            "get_project", "get_project_url", "get_publishable_keys", "list_branches",
-            "list_edge_functions", "list_extensions", "list_migrations", "list_notebooks",
-            "list_organizations", "list_projects", "list_tables", "merge_branch", "pause_project",
-            "query_logs", "rebase_branch", "reset_branch", "restore_project", "run_notebook",
-            "search_docs", "submit_feedback",
+        McpServerAllowlist(
+            serverId = "supabase",
+            readTools = setOf(
+                "confirm_cost", "generate_typescript_types", "get_advisors",
+                "get_cost", "get_edge_function", "get_issues", "get_notebook",
+                "get_organization", "get_project", "get_project_url",
+                "get_publishable_keys", "list_branches", "list_edge_functions",
+                "list_extensions", "list_migrations", "list_notebooks",
+                "list_organizations", "list_projects", "list_tables", "query_logs",
+                "search_docs",
+            ),
+            writeTools = setOf(
+                "apply_migration", "create_branch", "create_notebook",
+                "create_project", "delete_branch", "delete_feedback",
+                "delete_notebook", "deploy_edge_function", "execute_sql",
+                "merge_branch", "pause_project", "rebase_branch", "reset_branch",
+                "restore_project", "run_notebook", "submit_feedback",
+            ),
+            destructiveTools = setOf(
+                "apply_migration", "execute_sql", "merge_branch", "pause_project",
+                "rebase_branch", "reset_branch", "restore_project", "run_notebook",
+            ),
         ),
-        "context7" to setOf(
-            "resolve-library-id", "query-docs",
+        McpServerAllowlist(
+            serverId = "context7",
+            readTools = setOf(
+                "resolve-library-id", "query-docs",
+            ),
+            writeTools = emptySet(),
         ),
-        "sequential-thinking" to setOf(
-            "sequentialthinking",
+        McpServerAllowlist(
+            serverId = "sequential-thinking",
+            readTools = setOf(
+                "sequentialthinking",
+            ),
+            writeTools = emptySet(),
         ),
-        "stripe" to setOf(
-            "stripe_api_search", "stripe_api_details", "stripe_api_read", "stripe_api_write",
-            "get_stripe_account_info", "atlas_company_formation", "stripe_analytics",
-            "stripe_directory_search", "get_balance_summary", "convert_currency", "send_money",
-            "setup_recipient", "transfer_money", "search_stripe_documentation",
-            "stripe_implementation_planner", "send_stripe_feedback",
+        McpServerAllowlist(
+            serverId = "stripe",
+            readTools = setOf(
+                "stripe_api_search", "stripe_api_details", "stripe_api_read",
+                "get_stripe_account_info", "stripe_analytics",
+                "stripe_directory_search", "get_balance_summary",
+                "search_stripe_documentation", "stripe_implementation_planner",
+            ),
+            writeTools = setOf(
+                "stripe_api_write", "atlas_company_formation", "convert_currency",
+                "send_money", "setup_recipient", "transfer_money",
+                "send_stripe_feedback",
+            ),
+            destructiveTools = setOf(
+                "atlas_company_formation", "convert_currency", "send_money",
+                "setup_recipient", "stripe_api_write", "transfer_money",
+            ),
         ),
-        "sentry" to setOf(
-            "find_alert_rules", "find_dashboards", "find_dropped_events", "find_metric_monitors",
-            "find_monitors", "find_organizations", "find_project_members", "find_projects",
-            "find_related_issues", "find_releases", "find_teams", "find_uptime_monitors",
-            "get_agent_conversation_details", "get_alert_options", "get_alert_rule",
-            "get_dashboard_details", "get_doc", "get_event_attachment", "get_event_stacktrace",
-            "get_issue_activity", "get_issue_breadcrumbs", "get_issue_details",
-            "get_issue_tag_values", "get_issue_user_reports", "get_latest_base_snapshot",
-            "get_metric_monitor_details", "get_monitor_details", "get_profile",
-            "get_profile_details", "get_release_details", "get_replay_details",
-            "get_sentry_mcp_info", "get_sentry_resource", "get_snapshot", "get_snapshot_image",
-            "get_span_details", "get_trace_details", "get_uptime_monitor_details",
-            "onboarding_status_update", "render_issue_chart", "render_sentry_chart",
-            "search_agent_conversations", "search_attributes", "search_docs", "search_errors",
-            "search_issue_events", "search_issues", "search_logs", "search_metrics",
-            "search_profiles", "search_replays", "search_traces", "submit_feedback_to_sentry_team",
-            "whoami", "add_issue_note", "add_team_to_project", "analyze_issue_with_seer",
-            "approve_snapshot", "create_alert_rule", "create_dsn", "create_metric_monitor",
-            "create_monitor", "create_project", "create_team", "create_uptime_monitor",
-            "delete_alert_rule", "delete_metric_monitor", "delete_monitor_environment",
-            "delete_uptime_monitor", "find_dsns", "link_issue", "remove_team_from_project",
-            "unlink_issue", "update_alert_rule", "update_dsn", "update_issue",
-            "update_metric_monitor", "update_project", "update_uptime_monitor",
+        McpServerAllowlist(
+            serverId = "sentry",
+            readTools = setOf(
+                "find_alert_rules", "find_dashboards", "find_dropped_events",
+                "find_metric_monitors", "find_monitors", "find_organizations",
+                "find_project_members", "find_projects", "find_related_issues",
+                "find_releases", "find_teams", "find_uptime_monitors",
+                "get_agent_conversation_details", "get_alert_options",
+                "get_alert_rule", "get_dashboard_details", "get_doc",
+                "get_event_attachment", "get_event_stacktrace", "get_issue_activity",
+                "get_issue_breadcrumbs", "get_issue_details", "get_issue_tag_values",
+                "get_issue_user_reports", "get_latest_base_snapshot",
+                "get_metric_monitor_details", "get_monitor_details", "get_profile",
+                "get_profile_details", "get_release_details", "get_replay_details",
+                "get_sentry_mcp_info", "get_sentry_resource", "get_snapshot",
+                "get_snapshot_image", "get_span_details", "get_trace_details",
+                "get_uptime_monitor_details", "render_issue_chart",
+                "render_sentry_chart", "search_agent_conversations",
+                "search_attributes", "search_docs", "search_errors",
+                "search_issue_events", "search_issues", "search_logs",
+                "search_metrics", "search_profiles", "search_replays", "search_traces",
+                "whoami",
+            ),
+            writeTools = setOf(
+                "onboarding_status_update", "submit_feedback_to_sentry_team",
+                "add_issue_note", "add_team_to_project", "analyze_issue_with_seer",
+                "approve_snapshot", "create_alert_rule", "create_dsn",
+                "create_metric_monitor", "create_monitor", "create_project",
+                "create_team", "create_uptime_monitor", "delete_alert_rule",
+                "delete_metric_monitor", "delete_monitor_environment",
+                "delete_uptime_monitor", "find_dsns", "link_issue",
+                "remove_team_from_project", "unlink_issue", "update_alert_rule",
+                "update_dsn", "update_issue", "update_metric_monitor",
+                "update_project", "update_uptime_monitor",
+            ),
+            neverAdvertised = setOf(
+                "onboarding_status_update", "submit_feedback_to_sentry_team",
+                "add_issue_note", "add_team_to_project", "analyze_issue_with_seer",
+                "approve_snapshot", "create_alert_rule", "create_dsn",
+                "create_metric_monitor", "create_monitor", "create_project",
+                "create_team", "create_uptime_monitor", "delete_alert_rule",
+                "delete_metric_monitor", "delete_monitor_environment",
+                "delete_uptime_monitor", "find_dsns", "link_issue",
+                "remove_team_from_project", "unlink_issue", "update_alert_rule",
+                "update_dsn", "update_issue", "update_metric_monitor",
+                "update_project", "update_uptime_monitor",
+            ),
         ),
-        "search-console" to setOf(
-            "gsc_list_sites", "gsc_get_site", "gsc_health_check", "gsc_query_search_analytics",
-            "gsc_inspect_url", "gsc_bulk_inspect_urls", "gsc_list_sitemaps", "gsc_get_sitemap",
-            "gsc_get_sitemap_health", "gsc_compare_search_types", "gsc_get_data_freshness",
-            "gsc_monitor_indexation_freshness", "gsc_track_sitemap_deltas",
-            "gsc_analyze_search_appearance_trends", "gsc_plan_large_site_sampling",
-            "gsc_indexation_watchlist", "gsc_find_losses_gains", "gsc_cluster_queries",
-            "gsc_detect_cannibalization", "gsc_validate_query",
+        McpServerAllowlist(
+            serverId = "search-console",
+            readTools = setOf(
+                "gsc_list_sites", "gsc_get_site", "gsc_health_check",
+                "gsc_query_search_analytics", "gsc_inspect_url",
+                "gsc_bulk_inspect_urls", "gsc_list_sitemaps", "gsc_get_sitemap",
+                "gsc_get_sitemap_health", "gsc_compare_search_types",
+                "gsc_get_data_freshness", "gsc_monitor_indexation_freshness",
+                "gsc_track_sitemap_deltas", "gsc_analyze_search_appearance_trends",
+                "gsc_plan_large_site_sampling", "gsc_indexation_watchlist",
+                "gsc_find_losses_gains", "gsc_cluster_queries",
+                "gsc_detect_cannibalization", "gsc_validate_query",
+            ),
+            writeTools = emptySet(),
         ),
-        "railway" to setOf(
-            "add_reference_variable", "connect_service_source", "create_bucket",
-            "create_environment", "create_project", "create_service", "create_tcp_proxy",
-            "create_volume", "delete_domain", "deploy", "deploy_template",
-            "disconnect_service_source", "docs_fetch", "docs_search", "domain_status",
-            "environment_status", "generate_domain", "get_logs", "get_service_config",
-            "get_tcp_proxy", "http_error_rate", "http_requests", "http_response_time",
-            "link_environment", "link_service", "list_deployments", "list_domains",
-            "list_projects", "list_services", "list_tcp_proxies", "list_variables",
-            "list_workspaces", "private_network_status", "private_network_update", "remove_bucket",
-            "remove_service", "remove_tcp_proxy", "remove_volume", "retry_domain_certificate",
-            "scale_service", "search_templates", "service_metrics", "set_variables",
-            "update_domain", "update_service", "update_volume", "whoami",
+        McpServerAllowlist(
+            serverId = "railway",
+            readTools = setOf(
+                "docs_fetch", "docs_search", "domain_status", "environment_status",
+                "get_logs", "get_service_config", "get_tcp_proxy", "http_error_rate",
+                "http_requests", "http_response_time", "list_deployments",
+                "list_domains", "list_projects", "list_services", "list_tcp_proxies",
+                "list_variables", "list_workspaces", "private_network_status",
+                "search_templates", "service_metrics", "whoami",
+            ),
+            writeTools = setOf(
+                "add_reference_variable", "connect_service_source", "create_bucket",
+                "create_environment", "create_project", "create_service",
+                "create_tcp_proxy", "create_volume", "delete_domain", "deploy",
+                "deploy_template", "disconnect_service_source", "generate_domain",
+                "link_environment", "link_service", "private_network_update",
+                "remove_bucket", "remove_service", "remove_tcp_proxy", "remove_volume",
+                "retry_domain_certificate", "scale_service", "set_variables",
+                "update_domain", "update_service", "update_volume",
+            ),
+            destructiveTools = setOf(
+                "delete_domain", "deploy", "deploy_template",
+                "disconnect_service_source", "remove_bucket", "remove_service",
+                "remove_tcp_proxy", "remove_volume", "scale_service", "set_variables",
+                "update_service",
+            ),
         ),
     )
 
-    val WRITE_TOOLS: Map<String, Set<String>> = mapOf(
-        "github" to setOf(
-            "add_issue_comment", "create_branch", "create_issue", "create_or_update_file",
-            "create_pull_request", "create_pull_request_review", "create_repository",
-            "fork_repository", "merge_pull_request", "push_files", "update_issue",
-            "update_pull_request_branch",
-        ),
-        "supabase" to setOf(
-            "apply_migration", "create_branch", "create_notebook", "create_project",
-            "delete_branch", "delete_feedback", "delete_notebook", "deploy_edge_function",
-            "execute_sql", "merge_branch", "pause_project", "rebase_branch", "reset_branch",
-            "restore_project", "run_notebook", "submit_feedback",
-        ),
-        "stripe" to setOf(
-            "stripe_api_write", "atlas_company_formation", "convert_currency", "send_money",
-            "setup_recipient", "transfer_money", "send_stripe_feedback",
-        ),
-        "sentry" to setOf(
-            "onboarding_status_update", "submit_feedback_to_sentry_team", "add_issue_note",
-            "add_team_to_project", "analyze_issue_with_seer", "approve_snapshot",
-            "create_alert_rule", "create_dsn", "create_metric_monitor", "create_monitor",
-            "create_project", "create_team", "create_uptime_monitor", "delete_alert_rule",
-            "delete_metric_monitor", "delete_monitor_environment", "delete_uptime_monitor",
-            "find_dsns", "link_issue", "remove_team_from_project", "unlink_issue",
-            "update_alert_rule", "update_dsn", "update_issue", "update_metric_monitor",
-            "update_project", "update_uptime_monitor",
-        ),
-        "railway" to setOf(
-            "add_reference_variable", "connect_service_source", "create_bucket",
-            "create_environment", "create_project", "create_service", "create_tcp_proxy",
-            "create_volume", "delete_domain", "deploy", "deploy_template",
-            "disconnect_service_source", "generate_domain", "link_environment", "link_service",
-            "private_network_update", "remove_bucket", "remove_service", "remove_tcp_proxy",
-            "remove_volume", "retry_domain_certificate", "scale_service", "set_variables",
-            "update_domain", "update_service", "update_volume",
-        ),
-    )
+    /** Derived views kept for existing callers/tests. */
+    val KNOWN_TOOLS: Map<String, Set<String>> =
+        SERVERS.associate { it.serverId to it.knownTools }
+
+    val WRITE_TOOLS: Map<String, Set<String>> =
+        SERVERS.associate { it.serverId to it.writeTools }
+            .filterValues { it.isNotEmpty() }
+
+    val DESTRUCTIVE_TOOLS: Map<String, Set<String>> =
+        SERVERS.associate { it.serverId to it.destructiveTools }
+            .filterValues { it.isNotEmpty() }
 
     /**
-     * Known but never advertised, because the site ALWAYS refuses
-     * them at call time — advertising one would break
-     * advertised == dispatchable:
-     *  - github `create_repository` / `fork_repository`: neither
-     *    names an allow-listed destination repo, so neither can
-     *    ever pass the site's repo allow-list gate.
-     *  - EVERY sentry write tool: Sentry has no write opt-in on
-     *    the site (read-only by construction); the two mutating
-     *    inspect tools and the excluded-by-skill writes are all
-     *    refused there.
+     * Known but never advertised, because the site ALWAYS
+     * refuses them at call time — advertising one would break
+     * advertised == dispatchable (github create/fork repository:
+     * no allow-listed destination; every Sentry write: no write
+     * opt-in on the site). Declared per server in [SERVERS].
      */
-    val NEVER_ADVERTISED: Set<Pair<String, String>> = setOf(
-        "github" to "create_repository",
-        "github" to "fork_repository",
-    ) + WRITE_TOOLS.getValue("sentry").map { "sentry" to it }
-
-    /**
-     * Destructive beyond the delete/remove name shape: Railway's
-     * destructive list verbatim, the site's explicit-ask
-     * money/destructive set (Stripe money movement incl.
-     * setup_recipient / convert_currency / atlas formation,
-     * Supabase branch merge/reset/pause + SQL/migration), plus
-     * calls that destroy/merge or run arbitrary SQL. Only these
-     * (and delete-/remove- prefixed known tools) raise the card.
-     */
-    val DESTRUCTIVE_TOOLS: Map<String, Set<String>> = mapOf(
-        "github" to setOf("merge_pull_request"),
-        "supabase" to setOf(
-            "apply_migration", "execute_sql", "merge_branch",
-            "pause_project", "rebase_branch", "reset_branch",
-            "restore_project", "run_notebook",
-        ),
-        "stripe" to setOf(
-            "atlas_company_formation", "convert_currency",
-            "send_money", "setup_recipient", "stripe_api_write",
-            "transfer_money",
-        ),
-        "railway" to setOf(
-            "delete_domain", "deploy", "deploy_template",
-            "disconnect_service_source", "remove_bucket",
-            "remove_service", "remove_tcp_proxy", "remove_volume",
-            "scale_service", "set_variables", "update_service",
-        ),
-    )
+    val NEVER_ADVERTISED: Set<Pair<String, String>> =
+        SERVERS.flatMap { spec ->
+            spec.neverAdvertised.map { spec.serverId to it }
+        }.toSet()
 
     /** Classify one (server, tool); unknown = UNCLASSIFIED. */
-    fun classify(serverId: String, toolName: String): McpToolClass {
-        if (toolName !in KNOWN_TOOLS[serverId].orEmpty()) {
+    fun classify(serverId: String, toolName: String): McpToolClass =
+        classify(SERVERS, serverId, toolName)
+
+    /**
+     * Fail-closed classification against an explicit registry:
+     * unknown server, unknown tool, a duplicated server spec,
+     * a tool claimed as both read and write/destructive, or a
+     * delete_/remove_-shaped tool claimed as read all yield
+     * UNCLASSIFIED — a mis-written new-server entry can only
+     * hide tools, never silently downgrade a write to a
+     * card-free read.
+     */
+    internal fun classify(
+        servers: List<McpServerAllowlist>,
+        serverId: String,
+        toolName: String,
+    ): McpToolClass {
+        val specs = servers.filter { it.serverId == serverId }
+        if (specs.size != 1) return McpToolClass.UNCLASSIFIED
+        val spec = specs.single()
+        val inRead = toolName in spec.readTools
+        val inWrite = toolName in spec.writeTools
+        val inDestructive = toolName in spec.destructiveTools
+        if (!inRead && !inWrite) return McpToolClass.UNCLASSIFIED
+        if (inRead && (inWrite || inDestructive)) {
             return McpToolClass.UNCLASSIFIED
         }
-        if (toolName in DESTRUCTIVE_TOOLS[serverId].orEmpty() ||
-            toolName.startsWith("delete_") ||
+        val destructiveShape = toolName.startsWith("delete_") ||
             toolName.startsWith("remove_")
-        ) {
+        if (inRead && destructiveShape) {
+            return McpToolClass.UNCLASSIFIED
+        }
+        if (inDestructive || (inWrite && destructiveShape)) {
             return McpToolClass.DESTRUCTIVE
         }
-        return if (toolName in WRITE_TOOLS[serverId].orEmpty()) {
-            McpToolClass.WRITE
-        } else {
-            McpToolClass.READ
-        }
+        return if (inWrite) McpToolClass.WRITE else McpToolClass.READ
     }
+
+    /**
+     * Registry self-check for whoever adds the next server:
+     * every spec problem that would make classification
+     * ambiguous or a declaration name collide. The shipped
+     * [SERVERS] must return empty (unit-tested); a new entry
+     * that introduces a problem also fails closed at runtime
+     * via [classify] / [BY_DECLARATION_NAME].
+     */
+    internal fun allowlistProblems(
+        servers: List<McpServerAllowlist> = SERVERS,
+    ): List<String> {
+        val problems = mutableListOf<String>()
+        servers.groupBy { it.serverId }
+            .filterValues { it.size > 1 }
+            .keys.forEach { problems += "duplicate server: $it" }
+        for (spec in servers) {
+            val overlap = spec.readTools intersect
+                (spec.writeTools + spec.destructiveTools)
+            overlap.forEach {
+                problems += "${spec.serverId}/$it: read and write"
+            }
+            (spec.destructiveTools - spec.writeTools).forEach {
+                problems += "${spec.serverId}/$it: " +
+                    "destructive but not write"
+            }
+            (spec.neverAdvertised - spec.knownTools).forEach {
+                problems += "${spec.serverId}/$it: " +
+                    "neverAdvertised but not known"
+            }
+            spec.readTools.filter {
+                it.startsWith("delete_") || it.startsWith("remove_")
+            }.forEach {
+                problems += "${spec.serverId}/$it: " +
+                    "destructive shape classified read"
+            }
+        }
+        declarationNameCollisions(servers).forEach {
+            problems += "declaration name collision: $it"
+        }
+        return problems
+    }
+
+    internal fun declarationNameCollisions(
+        servers: List<McpServerAllowlist>,
+    ): Set<String> = servers
+        .flatMap { spec ->
+            spec.knownTools.map { toolName ->
+                McpDeclarations.modelName(spec.serverId, toolName) to
+                    (spec.serverId to toolName)
+            }
+        }
+        .groupBy({ it.first }, { it.second })
+        .filterValues { it.distinct().size > 1 }
+        .keys
 
     fun isAdvertisable(serverId: String, toolName: String): Boolean =
         classify(serverId, toolName) != McpToolClass.UNCLASSIFIED &&
@@ -277,12 +413,18 @@ object McpClassification {
      * the server part ends (tool names contain underscores too).
      */
     val BY_DECLARATION_NAME: Map<String, Pair<String, String>> =
-        KNOWN_TOOLS.entries.flatMap { (serverId, tools) ->
-            tools.map { toolName ->
-                McpDeclarations.modelName(serverId, toolName) to
-                    (serverId to toolName)
+        SERVERS.flatMap { spec ->
+            spec.knownTools.map { toolName ->
+                McpDeclarations.modelName(spec.serverId, toolName) to
+                    (spec.serverId to toolName)
             }
-        }.toMap()
+        }.groupBy({ it.first }, { it.second })
+            // Fail-closed on collision: if a future server's
+            // sanitised name collides with an existing tool's,
+            // NEITHER identity may claim the name (the old
+            // toMap() silently let the last entry win).
+            .filterValues { it.distinct().size == 1 }
+            .mapValues { it.value.first() }
 
     /**
      * Reverse-map one site declaration name to its allowlisted
@@ -462,11 +604,14 @@ interface McpToolHandler {
     /**
      * Snapshot declarations for [userMessage] (the user's original
      * words verbatim; "" = no relevance narrowing, the Connectors
-     * status read). Never throws for a site/network failure: a
-     * same-(account, message) cached snapshot may be returned
-     * stale (labelled via [McpBridgeStatus]), anything else
-     * snapshots zero tools rather than advertising another
-     * message's relevance set.
+     * status read). Never throws for a site/network failure and
+     * never blocks a turn on a slow list fetch: the tool cache is
+     * keyed by ACCOUNT only (fetched un-narrowed), a stale cache
+     * is returned immediately while a background refresh runs,
+     * and a cold cache waits only a short foreground budget
+     * before snapshotting zero tools for this turn (the fetch
+     * continues in the background for the next). The returned
+     * snapshot still binds THIS turn's exact words for dispatch.
      */
     suspend fun refresh(userMessage: String): McpSnapshot
 
@@ -536,45 +681,68 @@ object McpBridgeStatus {
 /**
  * [McpToolHandler] over [SiteClient]. One shared instance per
  * process (Wiring) so the declaration cache survives across turns.
- * The cache holds ONE snapshot keyed by (uid, userMessage) exact:
- * the site relevance-narrows declarations by the user's words, so
- * a snapshot fetched for one message must never advertise for a
- * different message, and one account's tools must never advertise
- * (or dispatch) under another. Turns still dispatch against their
- * own immutable [McpSnapshot], so a cache overwrite mid-turn
- * changes nothing for a turn already running.
+ *
+ * Audit pass-2 cache shape: the cache is keyed by ACCOUNT only,
+ * NOT by the exact user message. The old (uid, userMessage) key
+ * missed on virtually every turn (each message is new), so every
+ * CODER/GENERAL turn blocked on a list fetch with a 45 s timeout
+ * before the model was even called. Now the list is fetched
+ * UN-narrowed (`userMessage = ""`, the site's no-narrowing read)
+ * once per account and reused across messages; each turn's
+ * [McpSnapshot] still binds that turn's exact original words,
+ * and dispatch sends those exact words, so the site's
+ * explicit-ask gates judge the real turn text exactly as
+ * before. Advertising the account's full classified set instead
+ * of a relevance-narrowed subset is safe: classification is
+ * local/fail-closed and every call is still gated server-side.
+ *
+ * Latency: fresh cache (< [CACHE_TTL_MS]) returns at once; stale
+ * cache (up to [STALE_MAX_MS]) returns at once and refreshes in
+ * the background (stale-while-revalidate, single-flight); a cold
+ * cache waits at most [FOREGROUND_TIMEOUT_MS] in the turn while
+ * the fetch itself may run to [LIST_TIMEOUT_MS] in the
+ * background for the next turn. One account's tools never
+ * advertise or dispatch under another, and a fetch that lands
+ * after an account switch is discarded.
  */
 class SiteMcpToolHandler(
     private val site: SiteClient,
     private val currentUid: () -> String?,
     private val nowMs: () -> Long = System::currentTimeMillis,
+    private val backgroundScope: CoroutineScope =
+        CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val foregroundTimeoutMs: Long = FOREGROUND_TIMEOUT_MS,
 ) : McpToolHandler {
 
-    @Volatile
-    private var cache: McpSnapshot? = null
+    /** Account-keyed tool cache (never message-keyed). */
+    private data class CachedTools(
+        val uid: String,
+        val tools: List<McpAdvertisedTool>,
+        val atMs: Long,
+    )
 
     @Volatile
-    private var cacheAtMs: Long = 0L
+    private var cache: CachedTools? = null
 
-    private val refreshMutex = Mutex()
+    /** Single-flight background fetch, with its account. */
+    private val fetchLock = Any()
+    private var inFlight: Pair<String, Deferred<CachedTools?>>? = null
 
     override fun advertised(): List<McpAdvertisedTool> {
-        val snapshot = cache
-        return if (snapshot != null && snapshot.uid != null &&
-            snapshot.uid == currentUid()
+        val cached = cache
+        return if (cached != null && cached.uid == currentUid() &&
+            nowMs() - cached.atMs < STALE_MAX_MS
         ) {
-            snapshot.tools
+            cached.tools
         } else {
             emptyList()
         }
     }
 
-    private fun cachedFor(
-        uid: String,
-        userMessage: String,
-    ): McpSnapshot? = cache?.takeIf {
-        it.uid == uid && it.userMessage == userMessage
-    }
+    private fun cachedFor(uid: String): CachedTools? =
+        cache?.takeIf {
+            it.uid == uid && nowMs() - it.atMs < STALE_MAX_MS
+        }
 
     override suspend fun refresh(
         userMessage: String,
@@ -582,7 +750,6 @@ class SiteMcpToolHandler(
         val uid = currentUid()
         if (uid == null) {
             cache = null
-            cacheAtMs = 0L
             McpBridgeStatus.update(
                 McpBridgeStatus.Snapshot(signedIn = false),
             )
@@ -593,10 +760,11 @@ class SiteMcpToolHandler(
         ) {
             // Never truncate the user's words to fit: a cut could
             // change the site's explicit-ask verdict. No MCP this
-            // turn, said plainly in the status line.
+            // turn, said plainly in the status line. (The account
+            // cache itself stays valid for other turns.)
             McpBridgeStatus.update(
                 McpBridgeStatus.Snapshot(
-                    lastRefreshMs = cacheAtMs,
+                    lastRefreshMs = cache?.atMs ?: 0L,
                     lastError = "message too long for MCP " +
                         "(${userMessage.length} chars)",
                     signedIn = true,
@@ -604,86 +772,109 @@ class SiteMcpToolHandler(
             )
             return McpSnapshot(uid, userMessage, emptyList())
         }
-        cachedFor(uid, userMessage)?.let { snapshot ->
-            if (nowMs() - cacheAtMs < CACHE_TTL_MS) return snapshot
+        cachedFor(uid)?.let { cached ->
+            if (nowMs() - cached.atMs >= CACHE_TTL_MS) {
+                // Stale-while-revalidate: this turn advertises the
+                // stale set now; the refresh lands for the next.
+                ensureFetch(uid)
+            }
+            return McpSnapshot(uid, userMessage, cached.tools)
         }
-        return refreshMutex.withLock {
-            // Re-check inside the lock: a concurrent turn may have
-            // refreshed the same key (or the account may have
-            // changed) meanwhile.
-            val uidNow = currentUid()
-                ?: return@withLock McpSnapshot(
-                    null, userMessage, emptyList(),
-                )
-            if (uidNow != uid) {
-                return@withLock McpSnapshot(
-                    uidNow, userMessage, emptyList(),
-                )
+        // Cold cache: short foreground wait only. The fetch runs
+        // in the background scope, so a foreground timeout (or
+        // the turn being cancelled) does not kill it — it still
+        // populates the cache for the next turn.
+        val fetched = try {
+            withTimeoutOrNull(foregroundTimeoutMs) {
+                ensureFetch(uid).await()
             }
-            cachedFor(uidNow, userMessage)?.let { snapshot ->
-                if (nowMs() - cacheAtMs < CACHE_TTL_MS) {
-                    return@withLock snapshot
-                }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        if (currentUid() != uid) {
+            return McpSnapshot(uid, userMessage, emptyList())
+        }
+        val tools = fetched?.takeIf { it.uid == uid }?.tools
+            ?: cachedFor(uid)?.tools
+            ?: emptyList()
+        return McpSnapshot(uid, userMessage, tools)
+    }
+
+    /** Start (or join) the single background fetch for [uid]. */
+    private fun ensureFetch(uid: String): Deferred<CachedTools?> =
+        synchronized(fetchLock) {
+            val existing = inFlight
+            if (existing != null && existing.first == uid &&
+                existing.second.isActive
+            ) {
+                return@synchronized existing.second
             }
-            try {
-                val declarations = withTimeoutOrNull(LIST_TIMEOUT_MS) {
-                    // expectedUid = the account captured for this
-                    // snapshot: a switch before/during the token
-                    // fetch refuses in SiteClient instead of
-                    // listing under the new account.
-                    site.mcpListTools(
-                        userMessage, expectedUid = uidNow,
-                    )
-                } ?: throw SiteClient.SiteMcpException(
-                    "timed out after ${LIST_TIMEOUT_MS / 1_000}s",
-                )
-                if (currentUid() != uidNow) {
-                    // Account switched mid-fetch: snapshot nothing
-                    // for either account from this response.
-                    return@withLock McpSnapshot(
-                        uidNow, userMessage, emptyList(),
-                    )
-                }
-                val snapshot = McpSnapshot(
-                    uid = uidNow,
-                    userMessage = userMessage,
-                    tools = McpDeclarations.convert(declarations)
-                        .toList(),
-                )
-                cache = snapshot
-                cacheAtMs = nowMs()
-                McpBridgeStatus.update(
-                    McpBridgeStatus.Snapshot(
-                        toolCount = snapshot.tools.size,
-                        serverIds = snapshot.tools
-                            .map { it.serverId }.distinct().sorted(),
-                        lastRefreshMs = cacheAtMs,
-                        signedIn = true,
-                    ),
-                )
-                snapshot
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // Honest failure: a stale snapshot for the SAME
-                // (account, message) may still advertise (labelled
-                // stale in the status line); a different message's
-                // relevance set never carries over.
-                val stale = cachedFor(uidNow, userMessage)
+            val deferred = backgroundScope.async { fetch(uid) }
+            inFlight = uid to deferred
+            deferred
+        }
+
+    /**
+     * One un-narrowed list fetch for [uid]. Returns the new
+     * cache entry, or null on failure/account switch (status
+     * updated honestly either way; a stale same-account cache
+     * keeps advertising, labelled via [McpBridgeStatus]).
+     */
+    private suspend fun fetch(uid: String): CachedTools? {
+        return try {
+            val declarations = withTimeoutOrNull(LIST_TIMEOUT_MS) {
+                // "" = no relevance narrowing: the account's full
+                // classified set, reusable across messages.
+                // expectedUid binds the fetch to this account: a
+                // switch before/during the token fetch refuses in
+                // SiteClient instead of listing under the new one.
+                site.mcpListTools("", expectedUid = uid)
+            } ?: throw SiteClient.SiteMcpException(
+                "timed out after ${LIST_TIMEOUT_MS / 1_000}s",
+            )
+            if (currentUid() != uid) {
+                // Account switched mid-fetch: cache nothing for
+                // either account from this response.
+                return null
+            }
+            val fresh = CachedTools(
+                uid = uid,
+                tools = McpDeclarations.convert(declarations)
+                    .toList(),
+                atMs = nowMs(),
+            )
+            cache = fresh
+            McpBridgeStatus.update(
+                McpBridgeStatus.Snapshot(
+                    toolCount = fresh.tools.size,
+                    serverIds = fresh.tools
+                        .map { it.serverId }.distinct().sorted(),
+                    lastRefreshMs = fresh.atMs,
+                    signedIn = true,
+                ),
+            )
+            fresh
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (currentUid() == uid) {
+                val stale = cachedFor(uid)
                 McpBridgeStatus.update(
                     McpBridgeStatus.Snapshot(
                         toolCount = stale?.tools?.size ?: 0,
                         serverIds = stale?.tools
                             ?.map { it.serverId }
                             ?.distinct()?.sorted().orEmpty(),
-                        lastRefreshMs = cacheAtMs,
+                        lastRefreshMs = stale?.atMs ?: 0L,
                         lastError = e.message?.take(120)
                             ?: e.javaClass.simpleName,
                         signedIn = true,
                     ),
                 )
-                stale ?: McpSnapshot(uidNow, userMessage, emptyList())
             }
+            null
         }
     }
 
@@ -737,11 +928,20 @@ class SiteMcpToolHandler(
     }
 
     companion object {
-        /** Snapshot cache lifetime for one (account, message). */
+        /** Fresh-cache lifetime for one account's tool list. */
         const val CACHE_TTL_MS = 5L * 60L * 1_000L
 
-        /** List deadline (Render wake + server spawn headroom). */
-        const val LIST_TIMEOUT_MS = 45_000L
+        /** Oldest stale cache still advertised while refreshing. */
+        const val STALE_MAX_MS = 60L * 60L * 1_000L
+
+        /**
+         * How long a cold-cache turn waits in the foreground.
+         * The fetch continues in the background past this.
+         */
+        const val FOREGROUND_TIMEOUT_MS = 8_000L
+
+        /** Background list deadline (was a 45 s in-turn block). */
+        const val LIST_TIMEOUT_MS = 20_000L
 
         /** Site parity: MCP_MAX_ARGS_JSON_CHARS. */
         const val MAX_ARGS_JSON_CHARS = 65_536

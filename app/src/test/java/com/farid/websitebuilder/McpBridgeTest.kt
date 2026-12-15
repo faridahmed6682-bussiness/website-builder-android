@@ -8,6 +8,7 @@ import com.farid.websitebuilder.chat.McpBridgeStatus
 import com.farid.websitebuilder.chat.McpCardDetail
 import com.farid.websitebuilder.chat.McpClassification
 import com.farid.websitebuilder.chat.McpDeclarations
+import com.farid.websitebuilder.chat.McpServerAllowlist
 import com.farid.websitebuilder.chat.McpToolClass
 import com.farid.websitebuilder.chat.TurnRequest
 import com.farid.websitebuilder.chat.originalUserText
@@ -643,16 +644,17 @@ class McpBridgeTest {
     }
 
     @Test
-    fun snapshotCacheKeyedByMessageAndDispatchBound() = runBlocking {
+    fun snapshotCacheKeyedByAccountNotMessage() = runBlocking {
+        // Audit pass-2: the cache is account-keyed and fetched
+        // un-narrowed, so a NEW message (every turn) does not
+        // refetch/block; each snapshot still binds its own
+        // turn's exact words for dispatch.
         val githubList =
             """{"tools":[{"name":"mcp_github_list_issues","parametersJsonSchema":{"type":"object","properties":{}}}]}"""
-        val stripeList =
-            """{"tools":[{"name":"mcp_stripe_get_balance_summary","parametersJsonSchema":{"type":"object","properties":{}}}]}"""
         val fake = FakeSite(
             ArrayDeque(
                 listOf(
                     200 to githubList,
-                    200 to stripeList,
                     200 to """{"content":"issues"}""",
                 ),
             ),
@@ -664,31 +666,29 @@ class McpBridgeTest {
             listOf("mcp_github_list_issues"),
             first.tools.map { it.name },
         )
-        // Same (account, message) within TTL: cache, no new call.
-        assertEquals(first, handler.refresh("github issues দেখাও"))
-        assertEquals(1, fake.requests.size)
-        // Different message: relevance set differs, must refetch —
-        // the github snapshot never advertises for a stripe turn.
+        // The list fetch itself is un-narrowed (userMessage "").
+        val listBody = Json.parseOrNull(fake.bodies[0])!!
+            .asObject()!!
+        assertEquals("", listBody["userMessage"]!!.asStringOrNull())
+        // Same account, DIFFERENT message within TTL: cache hit,
+        // no new call, snapshot binds the new turn's words.
         val second = handler.refresh("stripe balance দেখাও")
-        assertEquals(
-            listOf("mcp_stripe_get_balance_summary"),
-            second.tools.map { it.name },
-        )
-        assertEquals(2, fake.requests.size)
-        // First snapshot is immutable and still dispatchable with
-        // its own original words, cache overwrite notwithstanding.
+        assertEquals(first.tools, second.tools)
+        assertEquals("stripe balance দেখাও", second.userMessage)
+        assertEquals(1, fake.requests.size)
+        // Dispatch from the second snapshot sends ITS exact words.
         assertEquals(
             "issues",
             handler.execute(
                 "mcp_github_list_issues",
                 Json.parseOrNull("{}")!!.asObject()!!,
-                "github issues দেখাও", first,
+                "stripe balance দেখাও", second,
             ),
         )
-        val callBody = Json.parseOrNull(fake.bodies[2])!!
+        val callBody = Json.parseOrNull(fake.bodies[1])!!
             .asObject()!!
         assertEquals(
-            "github issues দেখাও",
+            "stripe balance দেখাও",
             callBody["userMessage"]!!.asStringOrNull(),
         )
         // Paraphrased words refuse before any request.
@@ -702,8 +702,10 @@ class McpBridgeTest {
         } catch (e: IllegalStateException) {
             assertTrue(e.message!!.contains("NOT run"))
         }
-        // Account switch refuses dispatch under the new account.
+        // Account switch: cached tools never advertise for the
+        // new account, and dispatch refuses under it.
         uid = "uid-2"
+        assertTrue(handler.advertised().isEmpty())
         try {
             handler.execute(
                 "mcp_github_list_issues",
@@ -714,7 +716,158 @@ class McpBridgeTest {
         } catch (e: IllegalStateException) {
             assertTrue(e.message!!.contains("NOT run"))
         }
-        assertEquals(3, fake.requests.size)
+        assertEquals(2, fake.requests.size)
+    }
+
+    @Test
+    fun staleCacheReturnsImmediatelyAndRefreshesInBackground() =
+        runBlocking {
+            val githubList =
+                """{"tools":[{"name":"mcp_github_list_issues","parametersJsonSchema":{"type":"object","properties":{}}}]}"""
+            val stripeList =
+                """{"tools":[{"name":"mcp_stripe_get_balance_summary","parametersJsonSchema":{"type":"object","properties":{}}}]}"""
+            val fake = FakeSite(
+                ArrayDeque(
+                    listOf(200 to githubList, 200 to stripeList),
+                ),
+            )
+            var now = 1_000_000L
+            val handler = SiteMcpToolHandler(
+                siteClient(fake), { "uid-1" }, nowMs = { now },
+            )
+            val first = handler.refresh("github দেখাও")
+            assertEquals(
+                listOf("mcp_github_list_issues"),
+                first.tools.map { it.name },
+            )
+            // Past the fresh TTL: stale set returns at once (no
+            // blocking refetch in the turn) ...
+            now += SiteMcpToolHandler.CACHE_TTL_MS + 1
+            val stale = handler.refresh("stripe দেখাও")
+            assertEquals(
+                listOf("mcp_github_list_issues"),
+                stale.tools.map { it.name },
+            )
+            // ... and the background refresh lands for next turns.
+            val deadlineMs = System.currentTimeMillis() + 10_000
+            while (System.currentTimeMillis() < deadlineMs &&
+                handler.advertised().map { it.name } !=
+                listOf("mcp_stripe_get_balance_summary")
+            ) {
+                Thread.sleep(25)
+            }
+            assertEquals(
+                listOf("mcp_stripe_get_balance_summary"),
+                handler.advertised().map { it.name },
+            )
+            assertEquals(2, fake.requests.size)
+            // Timeouts are the short audit pass-2 budgets, not 45 s.
+            assertTrue(SiteMcpToolHandler.LIST_TIMEOUT_MS <= 20_000L)
+            assertTrue(
+                SiteMcpToolHandler.FOREGROUND_TIMEOUT_MS <= 10_000L,
+            )
+        }
+
+    @Test
+    fun allowlistRegistryExtensibleAndFailClosed() {
+        // Shipped registry is internally consistent, and the
+        // MCP-5 servers are present as explicit entries.
+        assertEquals(
+            emptyList<String>(),
+            McpClassification.allowlistProblems(),
+        )
+        val serverIds = McpClassification.SERVERS
+            .map { it.serverId }.toSet()
+        for (id in listOf(
+            "stripe", "sentry", "search-console", "railway",
+        )) {
+            assertTrue("$id missing", id in serverIds)
+        }
+        // A hypothetical next server (MCP-5 pattern): one entry,
+        // explicit classes; unlisted tools stay unclassified.
+        val extended = McpClassification.SERVERS +
+            McpServerAllowlist(
+                serverId = "figma",
+                readTools = setOf("get_file"),
+                writeTools = setOf("post_comment", "delete_comment"),
+                destructiveTools = setOf("delete_comment"),
+            )
+        assertEquals(
+            McpToolClass.READ,
+            McpClassification.classify(extended, "figma", "get_file"),
+        )
+        assertEquals(
+            McpToolClass.WRITE,
+            McpClassification.classify(
+                extended, "figma", "post_comment",
+            ),
+        )
+        assertEquals(
+            McpToolClass.DESTRUCTIVE,
+            McpClassification.classify(
+                extended, "figma", "delete_comment",
+            ),
+        )
+        assertEquals(
+            McpToolClass.UNCLASSIFIED,
+            McpClassification.classify(
+                extended, "figma", "brand_new_tool",
+            ),
+        )
+        // Mis-written entries fail closed, never downgrade:
+        // read+write overlap, delete-shaped read, duplicate
+        // server, destructive outside write (problem report).
+        val ambiguous = listOf(
+            McpServerAllowlist(
+                serverId = "x",
+                readTools = setOf("do_thing", "delete_thing"),
+                writeTools = setOf("do_thing"),
+                destructiveTools = setOf("nuke"),
+            ),
+            McpServerAllowlist(
+                serverId = "x",
+                readTools = setOf("do_thing"),
+                writeTools = emptySet(),
+            ),
+        )
+        assertEquals(
+            McpToolClass.UNCLASSIFIED,
+            McpClassification.classify(ambiguous, "x", "do_thing"),
+        )
+        assertTrue(
+            McpClassification.allowlistProblems(ambiguous)
+                .isNotEmpty(),
+        )
+        val deleteRead = listOf(
+            McpServerAllowlist(
+                serverId = "y",
+                readTools = setOf("delete_thing"),
+                writeTools = emptySet(),
+            ),
+        )
+        assertEquals(
+            McpToolClass.UNCLASSIFIED,
+            McpClassification.classify(
+                deleteRead, "y", "delete_thing",
+            ),
+        )
+        // Declaration-name collision: neither identity resolves.
+        val colliding = listOf(
+            McpServerAllowlist(
+                serverId = "a-b",
+                readTools = setOf("c"),
+                writeTools = emptySet(),
+            ),
+            McpServerAllowlist(
+                serverId = "a",
+                readTools = setOf("b_c"),
+                writeTools = emptySet(),
+            ),
+        )
+        assertEquals(
+            setOf("mcp_a_b_c"),
+            McpClassification.declarationNameCollisions(colliding),
+        )
     }
 
     @Test
@@ -906,10 +1059,13 @@ class McpBridgeTest {
                 assertTrue(e.message!!.contains("NOT"))
             }
             assertEquals(1, fake.requests.size)
-            // Fresh list for a different message, flip mid-token:
-            // empty snapshot + honest status, still no request.
+            // Cold-cache list on a FRESH handler (the first handler's
+            // account cache would now legitimately hit), flip
+            // mid-token: empty snapshot + honest status, still
+            // no request.
             uid = "uid-1"
-            val second = handler.refresh("stripe balance দেখাও")
+            val coldHandler = SiteMcpToolHandler(site, { uid })
+            val second = coldHandler.refresh("stripe balance দেখাও")
             assertTrue(second.tools.isEmpty())
             assertEquals(1, fake.requests.size)
             assertTrue(

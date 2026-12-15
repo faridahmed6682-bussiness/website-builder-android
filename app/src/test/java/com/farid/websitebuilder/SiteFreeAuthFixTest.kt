@@ -99,6 +99,43 @@ private class FakeChain(
     ): Interceptor.Chain = this
 }
 
+/** Scripted chain: queued status codes, records every proceed. */
+private class ScriptedChain(
+    private val original: Request,
+    private val codes: ArrayDeque<Int>,
+) : Interceptor.Chain {
+    val proceeded = mutableListOf<Request>()
+    override fun request(): Request = original
+    override fun proceed(request: Request): Response {
+        proceeded += request
+        val code = if (codes.isEmpty()) 200 else codes.removeFirst()
+        return Response.Builder()
+            .request(request)
+            .protocol(Protocol.HTTP_1_1)
+            .code(code)
+            .message("scripted")
+            .body("".toResponseBody(null))
+            .build()
+    }
+    override fun connection(): Connection? = null
+    override fun call(): Call = throw UnsupportedOperationException()
+    override fun connectTimeoutMillis(): Int = 0
+    override fun withConnectTimeout(
+        timeout: Int,
+        unit: TimeUnit,
+    ): Interceptor.Chain = this
+    override fun readTimeoutMillis(): Int = 0
+    override fun withReadTimeout(
+        timeout: Int,
+        unit: TimeUnit,
+    ): Interceptor.Chain = this
+    override fun writeTimeoutMillis(): Int = 0
+    override fun withWriteTimeout(
+        timeout: Int,
+        unit: TimeUnit,
+    ): Interceptor.Chain = this
+}
+
 class SiteFreeBearerFallbackTest {
 
     private fun run(
@@ -200,6 +237,96 @@ class SiteFreeBearerFallbackTest {
             token = { throw IOException("refresh failed") },
         )
         assertNull(threw.header("Authorization"))
+    }
+
+    @Test
+    fun pairing401RetriesOnceBearerOnly() {
+        // Audit pass-2: stale/revoked pairing 401s; the retry
+        // drops the pairing and carries the Bearer token.
+        var fetches = 0
+        val request = Request.Builder().url(SITE_FREE_CHAT)
+            .header(SiteClient.PAIRING_HEADER, "stale-pairing")
+            .build()
+        val chain = ScriptedChain(request, ArrayDeque(listOf(401, 200)))
+        val response = SiteFreeAuthInterceptor(
+            currentUid = { "uid-1" },
+            idToken = { fetches++; "fake-id-token" },
+        ).intercept(chain)
+        assertEquals(200, response.code)
+        assertEquals(1, fetches)
+        assertEquals(2, chain.proceeded.size)
+        assertEquals(
+            "stale-pairing",
+            chain.proceeded[0].header(SiteClient.PAIRING_HEADER),
+        )
+        assertNull(chain.proceeded[0].header("Authorization"))
+        assertNull(
+            chain.proceeded[1].header(SiteClient.PAIRING_HEADER),
+        )
+        assertEquals(
+            "Bearer fake-id-token",
+            chain.proceeded[1].header("Authorization"),
+        )
+    }
+
+    @Test
+    fun pairingNon401AndSecond401AreNotRetriedFurther() {
+        var fetches = 0
+        val token: suspend (String) -> String? =
+            { fetches++; "fake-id-token" }
+        fun pairingRequest() = Request.Builder().url(SITE_FREE_CHAT)
+            .header(SiteClient.PAIRING_HEADER, "pairing-id")
+            .build()
+        // 200 with pairing: no token fetch, one proceed.
+        val ok = ScriptedChain(pairingRequest(), ArrayDeque(listOf(200)))
+        assertEquals(
+            200,
+            SiteFreeAuthInterceptor({ "uid-1" }, token)
+                .intercept(ok).code,
+        )
+        assertEquals(1, ok.proceeded.size)
+        assertEquals(0, fetches)
+        // 500 is not an auth verdict: returned as-is.
+        val err = ScriptedChain(pairingRequest(), ArrayDeque(listOf(500)))
+        assertEquals(
+            500,
+            SiteFreeAuthInterceptor({ "uid-1" }, token)
+                .intercept(err).code,
+        )
+        assertEquals(1, err.proceeded.size)
+        assertEquals(0, fetches)
+        // Bearer retry also 401: returned, exactly two proceeds.
+        val both = ScriptedChain(
+            pairingRequest(), ArrayDeque(listOf(401, 401, 200)),
+        )
+        assertEquals(
+            401,
+            SiteFreeAuthInterceptor({ "uid-1" }, token)
+                .intercept(both).code,
+        )
+        assertEquals(2, both.proceeded.size)
+        assertEquals(1, fetches)
+        // No token available: original 401 stands, one proceed.
+        val noToken = ScriptedChain(
+            pairingRequest(), ArrayDeque(listOf(401, 200)),
+        )
+        assertEquals(
+            401,
+            SiteFreeAuthInterceptor({ "uid-1" }, { null })
+                .intercept(noToken).code,
+        )
+        assertEquals(1, noToken.proceeded.size)
+        // Signed out: no fetch, original 401 stands.
+        val signedOut = ScriptedChain(
+            pairingRequest(), ArrayDeque(listOf(401, 200)),
+        )
+        assertEquals(
+            401,
+            SiteFreeAuthInterceptor({ null }, token)
+                .intercept(signedOut).code,
+        )
+        assertEquals(1, signedOut.proceeded.size)
+        assertEquals(1, fetches)
     }
 
     @Test

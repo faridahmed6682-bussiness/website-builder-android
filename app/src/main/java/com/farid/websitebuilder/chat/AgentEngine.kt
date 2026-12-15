@@ -1259,14 +1259,17 @@ class AgentEngine(
             // and only those exact names are dispatchable.
             // MCP bridge (S7/S3): snapshot declarations once,
             // before advertising, CODER/GENERAL only (never
-            // IMAGE/SEARCH, never casual-direct), keyed to the
-            // user's ORIGINAL words (never the Live paraphrase) —
-            // the site relevance-narrows by them and its
-            // explicit-ask gates judge them at call time. Refresh
-            // never throws for a site failure; an empty snapshot
-            // simply advertises nothing. The snapshot is fixed
-            // for the turn, so advertised == dispatchable even if
-            // the handler cache refreshes mid-turn.
+            // IMAGE/SEARCH, never casual-direct). The snapshot
+            // binds the user's ORIGINAL words (never the Live
+            // paraphrase) for dispatch — the site's explicit-ask
+            // gates judge them at call time — while the tool
+            // cache itself is account-keyed and refreshes in the
+            // background, so a turn never blocks on a list fetch
+            // (audit pass-2). Refresh never throws for a site
+            // failure; an empty snapshot simply advertises
+            // nothing. The snapshot is fixed for the turn, so
+            // advertised == dispatchable even if the handler
+            // cache refreshes mid-turn.
             val mcpSnapshot: McpSnapshot? =
                 if (casualDirect || mcp == null ||
                     (request.mode != AgentMode.CODER &&
@@ -1280,8 +1283,7 @@ class AgentEngine(
                         throw e
                     } catch (_: Exception) {
                         // Refresh already reports honestly via
-                        // McpBridgeStatus; advertise nothing rather
-                        // than another message's cached set.
+                        // McpBridgeStatus; advertise nothing.
                         null
                     }
                 }

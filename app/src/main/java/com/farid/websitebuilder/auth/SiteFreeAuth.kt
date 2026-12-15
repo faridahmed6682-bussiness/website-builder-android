@@ -29,7 +29,14 @@ import okhttp3.Response
  *     `Authorization: Bearer …` — the site accepts either
  *     credential, so a signed-in account whose pairing was never
  *     minted (or was cleared) no longer 401s on every server lane
- *     while direct lanes serve.
+ *     while direct lanes serve;
+ *  3. audit pass-2: if a request WITH a pairing still answers
+ *     401 (stale/revoked pairing — previously that 401 was final
+ *     and every server lane stayed dead until re-pairing), retry
+ *     ONCE with the pairing dropped and a Bearer token attached.
+ *     A 401 means the proxy did not process the request, so the
+ *     retry cannot duplicate a chat completion; a one-shot body
+ *     is never replayed, and a second 401 is returned as-is.
  *
  * The Bearer fallback is scoped hard: [SiteFreeAuthInterceptor]
  * only ever fetches/attaches a token for an https request to the
@@ -83,16 +90,50 @@ internal class SiteFreeAuthInterceptor(
         // fetch, so the token cannot leak to a direct lane or an
         // own-key provider sharing this HTTP stack.
         if (!isSiteFreeUrl(request.url)) return chain.proceed(request)
-        // Pairing is preferred; an existing Authorization (anon
-        // key shape) is never overwritten.
-        if (request.header(SiteClient.PAIRING_HEADER) != null ||
-            request.header("Authorization") != null
-        ) {
+        // An existing Authorization (anon key shape) is never
+        // overwritten and never retried around.
+        if (request.header("Authorization") != null) {
             return chain.proceed(request)
         }
+        if (request.header(SiteClient.PAIRING_HEADER) != null) {
+            // Pairing is preferred — but a stale/revoked pairing
+            // must not 401 every server lane forever (audit
+            // pass-2). On 401 only, retry once Bearer-only.
+            val response = chain.proceed(request)
+            if (response.code != 401 ||
+                request.body?.isOneShot() == true
+            ) {
+                return response
+            }
+            val token = fetchTokenForCurrentUid()
+                ?: return response
+            response.close()
+            return chain.proceed(
+                request.newBuilder()
+                    .removeHeader(SiteClient.PAIRING_HEADER)
+                    .header("Authorization", "Bearer $token")
+                    .build(),
+            )
+        }
+        val token = fetchTokenForCurrentUid()
+            ?: return chain.proceed(request)
+        return chain.proceed(
+            request.newBuilder()
+                .header("Authorization", "Bearer $token")
+                .build(),
+        )
+    }
+
+    /**
+     * Bearer token for the account current at fetch start, or
+     * null (signed out / fetch failed / account switched during
+     * the async fetch — the fetched token would belong to the
+     * previous account and must not be sent).
+     */
+    private fun fetchTokenForCurrentUid(): String? {
         val expectedUid = runCatching { currentUid() }
             .getOrNull()?.takeIf { it.isNotBlank() }
-            ?: return chain.proceed(request)
+            ?: return null
         val token = try {
             runBlocking {
                 withTimeoutOrNull(fetchTimeoutMs) {
@@ -104,20 +145,12 @@ internal class SiteFreeAuthInterceptor(
         } catch (e: Exception) {
             null
         }?.takeIf { it.isNotBlank() }
-        // Account-switch guard: the fetch is async; if the
-        // signed-in account changed (or signed out) while it ran,
-        // the fetched token belongs to the previous account and
-        // must not be sent.
         if (token == null ||
             runCatching { currentUid() }.getOrNull() != expectedUid
         ) {
-            return chain.proceed(request)
+            return null
         }
-        return chain.proceed(
-            request.newBuilder()
-                .header("Authorization", "Bearer $token")
-                .build(),
-        )
+        return token
     }
 
     companion object {
