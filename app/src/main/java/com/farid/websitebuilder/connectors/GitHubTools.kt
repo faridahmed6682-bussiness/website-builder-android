@@ -70,12 +70,21 @@ import kotlinx.coroutines.withContext
  * Where github_import writes: the current chat's project sandbox.
  * Implemented by the wiring layer (it owns session -> project);
  * returns a human summary of written/skipped-existing files.
+ *
+ * [overwriteApproved] is the engine's card approval for this
+ * exact call (threaded like the screenshot sink's, slice C
+ * TOCTOU): overwrite=true ran card-free only when the
+ * destination was absent/empty at probe time, and the zipball
+ * download takes time, so the sink re-probes per file at write
+ * time and replaces an existing file only when the user
+ * actually approved the overwrite.
  */
 fun interface GitHubImportSink {
     suspend fun importFiles(
         files: List<GhImportFile>,
         destPath: String?,
         overwrite: Boolean,
+        overwriteApproved: Boolean,
     ): String
 }
 
@@ -1130,6 +1139,14 @@ class GitHubToolExecutor(
                     bundle.files,
                     args.optStringOrNull("path"),
                     args.optBoolean("overwrite", false),
+                    // Engine-injected card approval (model copy
+                    // stripped pre-validation); absent = the
+                    // overwrite was never approved, so files
+                    // that appeared during the download are
+                    // kept by the sink.
+                    args.optBoolean(
+                        ToolDefs.OVERWRITE_APPROVED_ARG, false,
+                    ),
                 )
                 buildString {
                     append(

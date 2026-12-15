@@ -3151,11 +3151,15 @@ class AgentEngine(
             if (call.name in ToolDefs.GITHUB_TOOLS) {
                 args.entries.keys.removeAll { it.startsWith("confirm_") }
             }
-            // Same discipline for the screenshot overwrite
-            // approval the engine injects at dispatch: a model
-            // must never self-approve replacing an existing file.
-            if (call.name == ToolDefs.BROWSE_SCREENSHOT) {
-                args.entries.remove(SCREENSHOT_OVERWRITE_APPROVED_ARG)
+            // Same discipline for the overwrite approval the
+            // engine injects at dispatch (screenshot, move,
+            // github_import): a model must never self-approve
+            // replacing an existing file.
+            if (call.name == ToolDefs.BROWSE_SCREENSHOT ||
+                call.name == ExtraBuildTools.MOVE_FILE ||
+                call.name == ToolDefs.GITHUB_IMPORT
+            ) {
+                args.entries.remove(ToolDefs.OVERWRITE_APPROVED_ARG)
             }
             AgentToolPolicy.validateArguments(call.name, args)?.let {
                 throw ProjectFileException(it)
@@ -3400,8 +3404,10 @@ class AgentEngine(
             // (or empty) at probe time ran card-free; if the
             // destination appeared since, replacing it was never
             // approved — refuse and let the model re-issue so the
-            // card can fire. The screenshot sink re-probes again
-            // immediately before writeBytes (capture takes time).
+            // card can fire. The sinks re-probe again at write
+            // time (capture/download take time; confirmationGranted
+            // is threaded through dispatch so only an approved
+            // overwrite may replace a target that exists then).
             if (!confirmationGranted && !writeTargetExists &&
                 isDestructiveOverwrite(call.name, args)
             ) {
@@ -4071,6 +4077,10 @@ class AgentEngine(
                     ),
                 )
             },
+            // move_file sink re-probe: only a card-approved
+            // overwrite may replace a destination that exists
+            // at move time (slice C TOCTOU).
+            overwriteApproved = confirmationGranted,
         )
         in ToolDefs.MEMORY_TOOLS -> memoryTools?.execute(
             call.name, args,
@@ -4124,7 +4134,7 @@ class AgentEngine(
                 JsonValue.Obj(
                     LinkedHashMap(args.entries).apply {
                         put(
-                            SCREENSHOT_OVERWRITE_APPROVED_ARG,
+                            ToolDefs.OVERWRITE_APPROVED_ARG,
                             JsonValue.Bool(confirmationGranted),
                         )
                     },
@@ -4210,6 +4220,18 @@ class AgentEngine(
                                 assessment, confirmationGranted,
                             )) {
                             put(flag, JsonValue.Bool(true))
+                        }
+                        if (call.name == ToolDefs.GITHUB_IMPORT) {
+                            // Import sink re-probe (slice C
+                            // TOCTOU): the zipball download takes
+                            // time, so per-file replacement at
+                            // write time needs the card approval,
+                            // not just overwrite=true. Model copy
+                            // was stripped pre-validation.
+                            put(
+                                ToolDefs.OVERWRITE_APPROVED_ARG,
+                                JsonValue.Bool(confirmationGranted),
+                            )
                         }
                     },
                 )
@@ -5013,14 +5035,12 @@ class AgentEngine(
         private const val MAX_STORED_NAME_CHARS = 128
         private const val MAX_BLOCKED_DUPLICATES = 2
         /**
-         * Engine-injected screenshot arg (never model-supplied;
-         * stripped pre-validation): true only when the user
-         * approved replacing the existing screenshot target, so
-         * the sink can re-probe before writeBytes and refuse a
-         * target that appeared after the card decision.
+         * Alias of [ToolDefs.OVERWRITE_APPROVED_ARG] (the
+         * screenshot sink was its first user; move/github_import
+         * sinks share it now).
          */
         const val SCREENSHOT_OVERWRITE_APPROVED_ARG: String =
-            "overwrite_approved"
+            ToolDefs.OVERWRITE_APPROVED_ARG
         /** Blocked-only rounds before the turn stops itself. */
         private const val MAX_BLOCKED_ONLY_ROUNDS = 3
         private const val MAX_QUESTIONS_PER_TURN = 3

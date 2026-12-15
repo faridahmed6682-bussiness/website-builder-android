@@ -43,10 +43,12 @@ class ExtraBuildToolsTest {
         },
         planSink: ((String?, List<com.farid.websitebuilder.chat.ExtraPlanStep>) -> Unit)? = null,
         nowMs: Long = 1_700_000_000_000L,
+        overwriteApproved: Boolean = false,
     ): String = runBlocking {
         ExtraBuildTools.execute(
             files, name, args(json),
             planSink = planSink, imageFetcher = fetcher, nowMs = nowMs,
+            overwriteApproved = overwriteApproved,
         )
     }
 
@@ -490,11 +492,25 @@ class ExtraBuildToolsTest {
             )
         }
         assertEquals("b", File(files.root, "b.txt").readText())
+        // overwrite=true without card approval must not replace
+        // (slice C TOCTOU: it ran card-free only while b.txt was
+        // absent at probe time).
+        expectFailure {
+            exec(
+                files,
+                ExtraBuildTools.MOVE_FILE,
+                """{"source_path":"a.txt","destination_path":"b.txt",
+                    "overwrite":true}""",
+            )
+        }
+        assertEquals("b", File(files.root, "b.txt").readText())
+        assertEquals("a", File(files.root, "a.txt").readText())
         exec(
             files,
             ExtraBuildTools.MOVE_FILE,
             """{"source_path":"a.txt","destination_path":"b.txt",
                 "overwrite":true}""",
+            overwriteApproved = true,
         )
         assertEquals("a", File(files.root, "b.txt").readText())
 
@@ -551,6 +567,48 @@ class ExtraBuildToolsTest {
                 """{"source_path":"link.txt","destination_path":"c.txt"}""",
             )
         }
+    }
+
+    @Test
+    fun `move race destination appearing after probe is kept`() {
+        val files = project()
+        files.write("src.txt", "new")
+        // Destination absent at the engine's probe, so
+        // overwrite=true ran card-free (overwriteApproved=false);
+        // it appears before the move executes. The unapproved
+        // move must refuse instead of replacing it, and the
+        // source must stay put for a re-issue that cards.
+        files.write("dst.txt", "appeared")
+        val message = expectFailure {
+            exec(
+                files,
+                ExtraBuildTools.MOVE_FILE,
+                """{"source_path":"src.txt",
+                    "destination_path":"dst.txt","overwrite":true}""",
+            )
+        }
+        assertTrue(message.contains("never approved"))
+        assertEquals("appeared", File(files.root, "dst.txt").readText())
+        assertEquals("new", File(files.root, "src.txt").readText())
+        // Card-approved re-issue replaces it.
+        exec(
+            files,
+            ExtraBuildTools.MOVE_FILE,
+            """{"source_path":"src.txt",
+                "destination_path":"dst.txt","overwrite":true}""",
+            overwriteApproved = true,
+        )
+        assertEquals("new", File(files.root, "dst.txt").readText())
+        assertFalse(File(files.root, "src.txt").exists())
+        // Unapproved move onto a still-absent destination works.
+        files.write("solo.txt", "solo")
+        exec(
+            files,
+            ExtraBuildTools.MOVE_FILE,
+            """{"source_path":"solo.txt",
+                "destination_path":"moved.txt","overwrite":true}""",
+        )
+        assertEquals("solo", File(files.root, "moved.txt").readText())
     }
 
     // --------------------------------------------------- delete_dir

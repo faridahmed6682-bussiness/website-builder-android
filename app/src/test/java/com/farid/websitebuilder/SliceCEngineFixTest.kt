@@ -10,8 +10,10 @@ import com.farid.websitebuilder.chat.ProjectFiles
 import com.farid.websitebuilder.chat.ToolConfirmationHandler
 import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.chat.TurnRequest
+import com.farid.websitebuilder.connectors.GhImportFile
 import com.farid.websitebuilder.core.AgentMode
 import com.farid.websitebuilder.core.Json
+import com.farid.websitebuilder.core.Wiring
 import com.farid.websitebuilder.core.JsonValue
 import com.farid.websitebuilder.core.ToolCallStatus
 import com.farid.websitebuilder.net.KeyEntry
@@ -625,6 +627,107 @@ class SliceCEngineFixTest {
                 result.toolCalls.all {
                     it.status == ToolCallStatus.SUCCEEDED
                 },
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun githubImportDestAppearingDuringDownloadIsKept() {
+        val script = ConcurrentLinkedQueue<String>()
+        // Model tries to self-approve both times. Import 1:
+        // destination folder absent at probe -> card-free,
+        // approved=false; the fake download creates a file at
+        // the target meanwhile, and the sink must keep it.
+        // Import 2: destination non-empty -> card fires despite
+        // the flag, approved=true, existing file replaced.
+        script.add(
+            sseTool(
+                "c1", ToolDefs.GITHUB_IMPORT,
+                """{"repoUrl":"o/r","path":"imported",""" +
+                    """"overwrite":true,"overwrite_approved":true}""",
+            ),
+        )
+        script.add(
+            sseTool(
+                "c2", ToolDefs.GITHUB_IMPORT,
+                """{"repoUrl":"o/r2","path":"imported",""" +
+                    """"overwrite":true,"overwrite_approved":true}""",
+            ),
+        )
+        script.add(sseText("imports done"))
+        val dir = Files.createTempDirectory("slice-c-import").toFile()
+        try {
+            val approvedSeen = mutableListOf<Boolean>()
+            val summaries = mutableListOf<String>()
+            var downloads = 0
+            val github = object : GitHubToolHandler {
+                override suspend fun execute(
+                    toolName: String,
+                    args: JsonValue.Obj,
+                ): String {
+                    downloads++
+                    if (downloads == 1) {
+                        // Fake download window: the destination
+                        // file appears after the engine's probe.
+                        val appeared = File(dir, "imported/index.html")
+                        appeared.parentFile?.mkdirs()
+                        appeared.writeText("appeared")
+                    }
+                    val approved = args.optBoolean(
+                        ToolDefs.OVERWRITE_APPROVED_ARG, false,
+                    )
+                    approvedSeen.add(approved)
+                    val summary = Wiring.importFilesInto(
+                        ProjectFiles(dir),
+                        listOf(
+                            GhImportFile(
+                                "index.html",
+                                "imported".toByteArray(),
+                            ),
+                            // Duplicate bundle path: first copy
+                            // wins, this one is counted, not
+                            // written over it.
+                            GhImportFile(
+                                "index.html",
+                                "duplicate".toByteArray(),
+                            ),
+                            GhImportFile(
+                                "app.js", "js".toByteArray(),
+                            ),
+                        ),
+                        args.optString("path").ifBlank { null },
+                        args.optBoolean("overwrite", false),
+                        approved,
+                    )
+                    summaries.add(summary)
+                    return summary
+                }
+            }
+            val confirmations = AtomicInteger(0)
+            val result = runScripted(
+                script, dir, github = github,
+                confirmations = confirmations,
+            )
+            assertEquals(1, confirmations.get())
+            assertEquals(listOf(false, true), approvedSeen)
+            assertTrue(
+                result.toolCalls.all {
+                    it.status == ToolCallStatus.SUCCEEDED
+                },
+            )
+            // Unapproved: appeared file kept + counted, other
+            // file written, duplicate counted.
+            assertTrue(summaries[0].contains("Kept 1 existing"))
+            assertTrue(summaries[0].contains("duplicate"))
+            // Approved re-issue replaced it with the first copy.
+            assertEquals(
+                "imported",
+                File(dir, "imported/index.html").readText(),
+            )
+            assertEquals(
+                "js", File(dir, "imported/app.js").readText(),
             )
         } finally {
             dir.deleteRecursively()

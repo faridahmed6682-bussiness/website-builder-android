@@ -56,6 +56,7 @@ import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.chat.WebSearchHandler
 import com.farid.websitebuilder.chat.WorkspaceActivityEntry
 import com.farid.websitebuilder.chat.WorkspaceSubagent
+import com.farid.websitebuilder.connectors.GhImportFile
 import com.farid.websitebuilder.connectors.GitHubImportSink
 import com.farid.websitebuilder.connectors.GitHubToolExecutor
 import com.farid.websitebuilder.connectors.envTemplateHasRealValues
@@ -1629,11 +1630,36 @@ object Wiring {
 
     /**
      * github_import sink: write the fenced zipball files into this
-     * chat's project sandbox. Existing files are kept unless the
-     * call said overwrite=true (the engine cards that first —
-     * ToolDefs.requiresConfirmation); every write goes through
-     * [ProjectFiles.writeBytes] (secret/symlink/quota guards), and
-     * per-file failures are counted, not fatal to the rest.
+     * chat's project sandbox ([importFilesInto] is the testable
+     * core; this only resolves session -> project).
+     */
+    fun githubImportSink(
+        context: Context,
+        sessionId: String,
+    ): GitHubImportSink = GitHubImportSink {
+            files, destPath, overwrite, overwriteApproved ->
+        importFilesInto(
+            ProjectFiles.forProject(context, sessionId),
+            files, destPath, overwrite, overwriteApproved,
+        )
+    }
+
+    /**
+     * Write fenced zipball [files] into [project]. An existing
+     * file is replaced only when the call said overwrite=true
+     * AND the user approved that overwrite on the card
+     * ([overwriteApproved], engine-threaded like the screenshot
+     * sink). overwrite=true onto an absent/empty destination
+     * runs card-free, so approval is false then — and the
+     * zipball download takes time — therefore existence is
+     * re-probed per file here, at write time: a file that
+     * appeared during the download is kept and counted, never
+     * silently replaced (slice C TOCTOU). Duplicate bundle
+     * paths keep the first copy; later copies are counted, not
+     * written (the parser dedupes too — defence in depth).
+     * Every write goes through [ProjectFiles.writeBytes]
+     * (secret/symlink/quota guards), and per-file failures are
+     * counted, not fatal to the rest.
      *
      * Defence in depth behind parseGitHubZipball's fence: a
      * sensitive/executable-config target (lexical or canonical,
@@ -1644,11 +1670,13 @@ object Wiring {
      * config (package.json/vite.config) and placeholder env
      * templates pass, exactly as in the parser.
      */
-    fun githubImportSink(
-        context: Context,
-        sessionId: String,
-    ): GitHubImportSink = GitHubImportSink { files, destPath, overwrite ->
-        val project = ProjectFiles.forProject(context, sessionId)
+    internal suspend fun importFilesInto(
+        project: ProjectFiles,
+        files: List<GhImportFile>,
+        destPath: String?,
+        overwrite: Boolean,
+        overwriteApproved: Boolean,
+    ): String {
         val dest = destPath?.trim()?.trim('/')?.takeIf {
             it.isNotEmpty() && it != "."
         }
@@ -1662,7 +1690,7 @@ object Wiring {
                     "executable-config path: $dest",
             )
         }
-        withContext(Dispatchers.IO) {
+        return withContext(Dispatchers.IO) {
             if (dest != null) {
                 val destFile = project.resolve(dest)
                 if (destFile.exists() && !destFile.isDirectory) {
@@ -1674,10 +1702,12 @@ object Wiring {
             }
             var written = 0
             var keptExisting = 0
+            var keptDuplicates = 0
             var refusedSensitive = 0
             var failed = 0
             val failures = ArrayList<String>()
             val refused = ArrayList<String>()
+            val seenTargets = HashSet<String>()
             for (file in files) {
                 val target = if (dest == null) {
                     file.path
@@ -1706,7 +1736,20 @@ object Wiring {
                     if (refused.size < 5) refused.add(file.path)
                     continue
                 }
-                if (!overwrite && project.exists(target)) {
+                // Duplicate bundle path (case-insensitive, like
+                // the parser): keep the first copy even when an
+                // approved overwrite would replace it with the
+                // later one.
+                if (!seenTargets.add(
+                        (canonical ?: target).lowercase(),
+                    )
+                ) {
+                    keptDuplicates++
+                    continue
+                }
+                if (project.exists(target) &&
+                    (!overwrite || !overwriteApproved)
+                ) {
                     keptExisting++
                     continue
                 }
@@ -1732,8 +1775,18 @@ object Wiring {
                 if (keptExisting > 0) {
                     append(
                         " Kept $keptExisting existing file(s) " +
-                            "(overwrite=true replaces them, " +
-                            "after user confirmation).",
+                            "unreplaced (replacing them needs " +
+                            "overwrite=true approved by the user; " +
+                            "re-issue github_import so the user " +
+                            "can approve the overwrite).",
+                    )
+                }
+                if (keptDuplicates > 0) {
+                    append(
+                        " Kept the first copy of " +
+                            "$keptDuplicates duplicate path(s) " +
+                            "in the bundle; later copies were " +
+                            "not written.",
                     )
                 }
                 if (refusedSensitive > 0) {

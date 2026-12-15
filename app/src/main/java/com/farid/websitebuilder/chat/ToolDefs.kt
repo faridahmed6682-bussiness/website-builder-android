@@ -86,6 +86,19 @@ object ToolDefs {
     // Site name: imports a repo zipball into the current project.
     const val GITHUB_IMPORT = "github_import"
 
+    /**
+     * Engine-injected overwrite approval (never model-supplied;
+     * stripped pre-validation, not in any schema/ARG_KEYS): true
+     * only when the user approved the destructive-overwrite card
+     * for this exact call. Sinks that write after a delay
+     * (screenshot capture, github_import download, move) re-probe
+     * at write time: an existing target may be replaced only
+     * when this is true, so a destination that appeared after
+     * the engine's card-free probe is kept, never silently
+     * replaced (slice C TOCTOU).
+     */
+    const val OVERWRITE_APPROVED_ARG = "overwrite_approved"
+
     // Google connector read tools (connectors/GoogleOAuth.kt
     // GoogleTools owns the schemas; names duplicated here so chat/
     // never imports connectors/). Advertised only for connectors

@@ -10,6 +10,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
@@ -533,6 +534,11 @@ object ExtraBuildTools {
      * failure (same contract as the engine's file tools).
      * [planSink] receives each accepted plan for persistence/UI;
      * [imageFetcher] and [nowMs] are test seams.
+     * [overwriteApproved] is the engine's card approval for this
+     * exact call (never model-supplied): move_file may replace
+     * an existing destination only when it is true, so a
+     * destination that appeared after the engine's card-free
+     * probe is refused at move time (slice C TOCTOU).
      */
     suspend fun execute(
         files: ProjectFiles,
@@ -541,6 +547,7 @@ object ExtraBuildTools {
         planSink: ((title: String?, steps: List<ExtraPlanStep>) -> Unit)? = null,
         imageFetcher: ExtraImageFetcher = PollinationsImageFetcher,
         nowMs: Long = System.currentTimeMillis(),
+        overwriteApproved: Boolean = false,
     ): String {
         val tool = canonical(name)
         if (tool !in NAMES) {
@@ -566,7 +573,9 @@ object ExtraBuildTools {
                 synchronized(lockFor(files)) { multiReplace(files, args) }
             }
             MOVE_FILE -> withContext(Dispatchers.IO) {
-                synchronized(lockFor(files)) { moveFile(files, args) }
+                synchronized(lockFor(files)) {
+                    moveFile(files, args, overwriteApproved)
+                }
             }
             DELETE_DIR -> withContext(Dispatchers.IO) {
                 synchronized(lockFor(files)) { deleteDir(files, args) }
@@ -989,7 +998,11 @@ object ExtraBuildTools {
 
     // ------------------------------------------------------- move
 
-    private fun moveFile(files: ProjectFiles, args: JsonValue.Obj): String {
+    private fun moveFile(
+        files: ProjectFiles,
+        args: JsonValue.Obj,
+        overwriteApproved: Boolean,
+    ): String {
         val source = stringArg(args, "source_path", "SourcePath")
             ?.takeIf { it.isNotBlank() }
             ?: throw ProjectFileException("move_file needs source_path.")
@@ -1043,6 +1056,19 @@ object ExtraBuildTools {
                 "overwrite only replaces a file with a file: $destination",
             )
         }
+        if (destExists && overwrite && !overwriteApproved) {
+            // Slice C TOCTOU: overwrite=true ran card-free only
+            // because the destination was absent at the engine's
+            // probe; it exists now, so replacing it was never
+            // approved. Refuse; a re-issue cards for real.
+            throw ProjectFileException(
+                "Move NOT run: destination already exists: " +
+                    "$destination. It appeared after it was " +
+                    "checked, so replacing it was never approved; " +
+                    "re-issue move_file so the user can approve " +
+                    "the overwrite.",
+            )
+        }
         val parent = destFile.parentFile
             ?: throw ProjectFileException(
                 "Cannot move to the project root itself: $destination",
@@ -1058,23 +1084,34 @@ object ExtraBuildTools {
         refuseSecret(files, destination, checkedDest)
         refuseSymlinkComponents(files, destination)
         try {
-            if (overwrite && destExists) {
+            if (overwrite && overwriteApproved) {
+                // Card-approved replacement. REPLACE_EXISTING
+                // also covers a destination that (re)appeared
+                // after the probe above: the user approved
+                // replacing whatever sits there.
                 Files.move(
                     sourceFile.toPath(), checkedDest.toPath(),
                     StandardCopyOption.REPLACE_EXISTING,
                 )
             } else {
-                try {
-                    Files.move(
-                        sourceFile.toPath(), checkedDest.toPath(),
-                        StandardCopyOption.ATOMIC_MOVE,
-                    )
-                } catch (e: IOException) {
-                    // Atomic move unsupported on this filesystem:
-                    // plain move within the same sandbox tree.
-                    Files.move(sourceFile.toPath(), checkedDest.toPath())
-                }
+                // Unapproved: non-replacing move only. No
+                // ATOMIC_MOVE — a POSIX rename replaces an
+                // existing target silently, which would reopen
+                // the race this branch exists to close. If the
+                // destination appears between the probe above
+                // and here, Files.move refuses with
+                // FileAlreadyExistsException instead of
+                // clobbering it.
+                Files.move(sourceFile.toPath(), checkedDest.toPath())
             }
+        } catch (e: FileAlreadyExistsException) {
+            throw ProjectFileException(
+                "Move NOT run: destination already exists: " +
+                    "$destination. It appeared after it was " +
+                    "checked, so replacing it was never approved; " +
+                    "re-issue move_file so the user can approve " +
+                    "the overwrite.",
+            )
         } catch (e: IOException) {
             throw ProjectFileException(
                 "Move failed for $source -> $destination: ${e.message}",
