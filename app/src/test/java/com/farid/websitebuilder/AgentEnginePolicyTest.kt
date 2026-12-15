@@ -91,11 +91,16 @@ class AgentEnginePolicyTest {
             includeGitHub = true,
             includeAskQuestion = true,
             googleToolNames = ToolDefs.GOOGLE_TOOLS,
+            // WhatsApp is connected-only: ALL_TOOL_NAMES (which
+            // includes whatsapp_*) is reached only with the flag
+            // the engine derives from handler availability.
+            includeWhatsApp = true,
             includeSkills = true,
             includeMemoryTools = true,
             includeVersionTools = true,
         )
         assertEquals(ToolDefs.ALL_TOOL_NAMES, generalNames)
+        assertTrue(ToolDefs.WHATSAPP_TOOLS.all { it in generalNames })
         assertTrue(ToolDefs.BROWSER_TOOLS.all { it in generalNames })
         assertTrue(ToolDefs.WRITE_FILE in generalNames)
         assertTrue(ToolDefs.EDIT_FILE in generalNames)
@@ -116,6 +121,8 @@ class AgentEnginePolicyTest {
         )
         assertFalse(ToolDefs.DELEGATE_SLICES in bareGeneral)
         assertTrue(bareGeneral.none { it.startsWith("github_") })
+        // Not connected (no includeWhatsApp): no whatsapp_* at all.
+        assertTrue(bareGeneral.none { it in ToolDefs.WHATSAPP_TOOLS })
         assertTrue(ToolDefs.WRITE_FILE in bareGeneral)
         for (mode in listOf(AgentMode.IMAGE)) {
             val names = ToolDefs.allowedNames(
@@ -125,6 +132,7 @@ class AgentEnginePolicyTest {
                 includeWebSearch = true,
                 includeGitHub = true,
                 includeAskQuestion = true,
+                includeWhatsApp = true,
             )
             assertTrue(ToolDefs.READ_FILE in names)
             assertTrue(ToolDefs.GITHUB_READ_FILE in names)
@@ -137,6 +145,8 @@ class AgentEnginePolicyTest {
             assertFalse(ToolDefs.BROWSE_NAVIGATE in names)
             assertFalse(ToolDefs.BROWSE_SCROLL in names)
             assertFalse(ToolDefs.DELEGATE_SLICES in names)
+            // WhatsApp is CODER/GENERAL-only, even when connected.
+            assertTrue(names.none { it in ToolDefs.WHATSAPP_TOOLS })
         }
         // Google private-data tools: GENERAL yes, IMAGE no (H2).
         val general = ToolDefs.allowedNames(
@@ -165,11 +175,15 @@ class AgentEnginePolicyTest {
             includeGitHub = true,
             includeAskQuestion = true,
             googleToolNames = ToolDefs.GOOGLE_TOOLS,
+            // Connected-only WhatsApp (see GENERAL test): the flag
+            // is what completes ALL_TOOL_NAMES.
+            includeWhatsApp = true,
             includeSkills = true,
             includeMemoryTools = true,
             includeVersionTools = true,
         )
         assertEquals(ToolDefs.ALL_TOOL_NAMES, full)
+        assertTrue(ToolDefs.WHATSAPP_TOOLS.all { it in full })
         val bare = ToolDefs.allowedNames(
             AgentMode.CODER,
             includeBrowser = false,
@@ -183,6 +197,8 @@ class AgentEnginePolicyTest {
         // Skill tools only when the skill store is wired.
         assertTrue(bare.none { it in ToolDefs.SKILL_TOOLS })
         assertTrue(bare.none { it.startsWith("github_") })
+        // Not connected (no includeWhatsApp): no whatsapp_* at all.
+        assertTrue(bare.none { it in ToolDefs.WHATSAPP_TOOLS })
         assertTrue(ToolDefs.DELETE_FILE in bare)
     }
 
@@ -1618,13 +1634,21 @@ class AgentEnginePolicyTest {
 
     @Test
     fun delegateAndScrollValidationMatchesSchema() {
-        fun slice(id: String, prompt: String = "do it") = mapOf(
+        // Coder slices must carry assigned files (file-less coder/
+        // tester slices are refused pre-dispatch by design).
+        fun slice(id: String, prompt: String = "do it") =
+            mapOf<String, Any>(
+                "id" to id, "role" to "coder", "title" to "t",
+                "prompt" to prompt,
+                "files" to listOf("src/$id.kt"),
+            )
+        fun filelessSlice(id: String) = mapOf<String, Any>(
             "id" to id, "role" to "coder", "title" to "t",
-            "prompt" to prompt,
+            "prompt" to "do it",
         )
         fun delegate(
             goal: String,
-            slices: List<Map<String, String>>,
+            slices: List<Map<String, Any>>,
             architecture: String? = null,
         ): String? {
             val map = LinkedHashMap<String, Any?>()
@@ -1641,6 +1665,31 @@ class AgentEnginePolicyTest {
             delegate(
                 "g".repeat(3_000),
                 listOf(slice("s1"), slice("s2")),
+            ),
+        )
+        // File-less coder slice: rejected pre-dispatch, exact
+        // fix-it error, nothing runs (by design — omo_coordinate
+        // cannot assign files).
+        assertEquals(
+            "Slice 's1' (coder) has no assigned files; " +
+                "nothing was run. omo_coordinate cannot assign " +
+                "files: re-issue delegate_slices with explicit " +
+                "slices \u2014 a non-empty files list for every " +
+                "coder, coder write sets pairwise disjoint " +
+                "(no file in two coder slices), and any tester " +
+                "slice assigned the merged coder files with " +
+                "depends_on the coders.",
+            delegate("g", listOf(filelessSlice("s1"), slice("s2"))),
+        )
+        // Empty files list is the same rejection.
+        assertNotNull(
+            delegate(
+                "g",
+                listOf(
+                    filelessSlice("s1") +
+                        ("files" to emptyList<String>()),
+                    slice("s2"),
+                ),
             ),
         )
         // Schema minItems is 2; one slice fails here, not later.
