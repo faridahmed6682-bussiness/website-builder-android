@@ -360,8 +360,9 @@ jobs:
           set +e
           esc() { printf '%s' "$1" | sed 's/%/%25/g; s/\r/%0D/g'; }
           GOOGLE_OAUTH_CLIENT_ID=$(printf '%s' "${GOOGLE_OAUTH_CLIENT_ID:-}" | tr -d '[:space:]'); export GOOGLE_OAUTH_CLIENT_ID
-          gradle :app:lintRelease > /tmp/gradle-lint.log 2>&1
-          code=$?
+          # Stream Gradle output so a long lint analysis does not look hung.
+          gradle --console=plain :app:lintRelease 2>&1 | tee /tmp/gradle-lint.log
+          code=${PIPESTATUS[0]}
           tail -60 /tmp/gradle-lint.log
           if [ "$code" -ne 0 ]; then
             echo "::warning title=Lint::lintRelease reported problems (exit $code). Non-blocking for now; see the lint-report artifact. FLIP CONDITION (tracked here): after the first green main run whose lintRelease exits 0, or once every finding is triaged/fixed, remove continue-on-error from this step so lint blocks publish; do not leave it non-blocking past that point."
