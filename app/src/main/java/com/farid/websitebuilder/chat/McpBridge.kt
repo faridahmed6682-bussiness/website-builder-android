@@ -15,8 +15,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 /**
  * App MCP bridge (slice S7): the site's MCP servers (GitHub, Supabase,
  * Context7, Sequential Thinking, Stripe, Sentry, Search Console,
- * Railway — server/mcp/ on the site) exposed to the app agent through
- * the site's bridge endpoints ([SiteClient.mcpListTools] /
+ * Railway, Gemini Docs — server/mcp/ on the site) exposed to the
+ * app agent through the site's bridge endpoints
+ * ([SiteClient.mcpListTools] /
  * [SiteClient.mcpCallTool], pairing header + Firebase Bearer).
  *
  * Safety contract, fail-closed at every layer:
@@ -276,6 +277,18 @@ object McpClassification {
                 "remove_tcp_proxy", "remove_volume", "scale_service", "set_variables",
                 "update_service",
             ),
+        ),
+        McpServerAllowlist(
+            // Gemini API documentation search/read, served by the
+            // site worker from https://gemini-api-docs-mcp.dev.
+            // Read-only by design: no write tools exist to
+            // classify, and any future upstream tool stays
+            // UNCLASSIFIED until added here deliberately.
+            serverId = "geminiDocs",
+            readTools = setOf(
+                "gemini_search_docs", "gemini_get_doc",
+            ),
+            writeTools = emptySet(),
         ),
     )
 

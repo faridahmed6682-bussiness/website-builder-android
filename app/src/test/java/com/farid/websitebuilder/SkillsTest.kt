@@ -25,7 +25,8 @@ import org.junit.Test
  * matching/injection, the mandatory frontend-design gate, the
  * read_skill/list_skills executor, and ToolDefs gating. The real
  * catalog + every bundled asset are parsed too (5 core + 629
- * website file skills + 37 inline-only website skills = 671), so
+ * website file skills + 37 inline-only website skills
+ * + 4 Gemini skills = 675), so
  * a malformed SKILL.md fails here, not on the user's phone.
  */
 class SkillsTest {
@@ -144,9 +145,34 @@ class SkillsTest {
         // 5 core first, then 629 website file skills + 37 of the
         // website's 41 inline-only registry skills (the other 4 —
         // frontend-design, code-review, testing, accessibility —
-        // are already core), ids unique: 671 = the website's 670
-        // registry skills + the app-only core `security`.
-        assertEquals(671, metas.size)
+        // are already core) + 4 Gemini skills (gemini-api-dev,
+        // gemini-live-api-dev, gemini-api-cli,
+        // gemini-omni-flash-api), ids unique: 675 = the website's
+        // 670 registry skills + the app-only core `security`
+        // + the 4 Gemini skills.
+        assertEquals(675, metas.size)
+        for (geminiId in listOf(
+            "gemini-api-dev", "gemini-live-api-dev",
+            "gemini-api-cli", "gemini-omni-flash-api",
+        )) {
+            assertTrue(
+                "Gemini skill missing: $geminiId",
+                metas.any { it.id == geminiId },
+            )
+            // Attributed local summary pointing at the Docs MCP
+            // read tools, never an unattributed verbatim copy.
+            val body = File(
+                assetsDir, "skills/$geminiId/SKILL.md",
+            ).readText()
+            assertTrue(body.contains("google-gemini/gemini-skills"))
+            assertTrue(body.contains("Apache License 2.0"))
+            assertTrue(
+                body.contains("mcp_geminiDocs_gemini_search_docs"),
+            )
+            assertTrue(
+                body.contains("mcp_geminiDocs_gemini_get_doc"),
+            )
+        }
         val ids = metas.map { it.id }.toSet()
         for (inlineId in inlineOnlyIds) {
             assertTrue("inline-only skill missing: $inlineId", inlineId in ids)

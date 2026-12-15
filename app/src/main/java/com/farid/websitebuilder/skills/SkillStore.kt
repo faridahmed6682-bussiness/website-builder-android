@@ -59,7 +59,7 @@ class SkillStore(
      * Catalog metas with the core skills guaranteed first, in
      * core order. The old acceptance test demanded the catalog
      * literally start with the 5 core rows; one reordered,
-     * duplicated-away or malformed core row rejected all 671
+     * duplicated-away or malformed core row rejected all 675
      * skills down to the 5-skill fallback. Now a missing core
      * row is filled from that skill's own SKILL.md, core rows
      * are moved to the front (trigger tie-breaks and the

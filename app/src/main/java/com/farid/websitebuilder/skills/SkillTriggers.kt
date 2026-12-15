@@ -116,7 +116,7 @@ object SkillTriggers {
     private fun containsPhrase(haystack: String, phrase: String): Boolean {
         if (phrase.isBlank()) return false
         // Word-bounded substring search without compiling a
-        // regex per trigger: with 671 skills x ~4 triggers this
+        // regex per trigger: with 675 skills x ~4 triggers this
         // runs every turn on the phone, and the old code compiled
         // a fresh Unicode-lookaround pattern for every substring
         // hit. A boundary is any neighbour that is not a Unicode

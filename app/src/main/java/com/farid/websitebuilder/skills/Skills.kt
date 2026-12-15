@@ -199,7 +199,7 @@ object SkillCatalog {
      *
      *  - a UTF-8 BOM (some generators/editors add one) must not
      *    poison the first row's id: that row is a core skill,
-     *    and losing it used to reject the whole 671-skill
+     *    and losing it used to reject the whole 675-skill
      *    catalog down to the 5-skill fallback;
      *  - a tab inside a description makes extra columns: the
      *    last column is triggers, the middle rejoins as the

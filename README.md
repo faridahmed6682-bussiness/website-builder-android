@@ -58,7 +58,7 @@
   বারের মডেল নামে ট্যাপ করলে মডেল বাছাই করা যায় (Auto-সহ সব মডেল);
   হ্যামবার্গার মেনুর **Usage**-এ প্রতি-কী ও মোট টোকেন খরচ/বাকি দেখায়
   — যেখানে provider হিসাব দেয় না, সেখানে "Unknown" লেখে, অনুমান করে
-  না। অ্যাপে 671টি skill ফাইল বান্ডল করা আছে। ওয়েব সার্চ নিজের
+  না। অ্যাপে 675টি skill ফাইল বান্ডল করা আছে। ওয়েব সার্চ নিজের
   Gemini কী থাকলে Google Search grounding, না থাকলে ফ্রি DuckDuckGo
   সার্চ (grounding নয় বলে লেবেল দেওয়া থাকে)।
 - **সাইন ইন** — Firebase Auth (Google), ওয়েবসাইটের একই প্রজেক্ট;
@@ -225,7 +225,7 @@ Bengali-first Android app: the mobile version of the website-builder agent.
   Tapping the model name in the top bar opens the model selector (Auto
   plus every available model); hamburger menu → **Usage** shows per-key
   and total token spend/remaining, saying "Unknown" where a provider
-  reports no quota instead of guessing. 671 skill files are bundled in
+  reports no quota instead of guessing. 675 skill files are bundled in
   the app.
 - **Sign-in** — Firebase Auth (Google), same project as the website;
   chats sync to Firestore while signed in. App settings/preferences

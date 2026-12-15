@@ -137,6 +137,60 @@ class McpBridgeTest {
     }
 
     @Test
+    fun geminiDocsIsReadOnlyAndAdvertisable() {
+        // Site worker serves the Gemini API docs MCP
+        // (https://gemini-api-docs-mcp.dev) as server
+        // `geminiDocs`; both tools are reads, card-free, and
+        // anything else upstream stays unclassified.
+        for (tool in listOf("gemini_search_docs", "gemini_get_doc")) {
+            assertEquals(
+                McpToolClass.READ,
+                McpClassification.classify("geminiDocs", tool),
+            )
+            assertTrue(
+                McpClassification.isAdvertisable("geminiDocs", tool),
+            )
+            assertEquals(
+                "geminiDocs" to tool,
+                McpClassification.resolveDeclarationName(
+                    McpDeclarations.modelName("geminiDocs", tool),
+                ),
+            )
+        }
+        assertEquals(
+            "mcp_geminiDocs_gemini_search_docs",
+            McpDeclarations.modelName(
+                "geminiDocs", "gemini_search_docs",
+            ),
+        )
+        assertEquals(
+            McpToolClass.UNCLASSIFIED,
+            McpClassification.classify(
+                "geminiDocs", "gemini_delete_doc",
+            ),
+        )
+        // Advertised == dispatchable through convert(), and an
+        // unclassified sibling declaration is dropped.
+        val converted = McpDeclarations.convert(
+            listOf(
+                decl("geminiDocs", "gemini_search_docs"),
+                decl("geminiDocs", "gemini_get_doc"),
+                decl("geminiDocs", "gemini_delete_doc"),
+            ),
+        )
+        assertEquals(
+            listOf(
+                "mcp_geminiDocs_gemini_search_docs",
+                "mcp_geminiDocs_gemini_get_doc",
+            ),
+            converted.map { it.name },
+        )
+        assertTrue(
+            converted.all { it.toolClass == McpToolClass.READ },
+        )
+    }
+
+    @Test
     fun declarationNamesReverseThroughAllowlist() {
         // Hyphenated server/tool ids arrive sanitised; the reverse
         // map (never a guessed split) recovers the real pair.
@@ -780,6 +834,7 @@ class McpBridgeTest {
             .map { it.serverId }.toSet()
         for (id in listOf(
             "stripe", "sentry", "search-console", "railway",
+            "geminiDocs",
         )) {
             assertTrue("$id missing", id in serverIds)
         }
