@@ -29,10 +29,12 @@ import kotlinx.coroutines.withTimeoutOrNull
  *    402 (credits) 1 h, Groq/OpenRouter daily 429 to midnight;
  *  - site-free is 24 upstream lanes behind one proxy provider id:
  *    lane faults (401/403/402/429/daily/5xx/stall) park/skip only
- *    that free:<lane>, never all 24; only a proxy-shaped 404/400
- *    (endpoint missing / request rejected by the proxy itself)
- *    parks the provider, briefly, so the turn does not walk all
- *    24 lanes into the same dead endpoint;
+ *    that free:<lane>, never all 24; only a 404/400 whose BODY is
+ *    proxy-shaped (the site route/endpoint itself missing or
+ *    rejecting) parks the provider, briefly, so the turn does not
+ *    walk all 24 lanes into the same dead endpoint. A model /
+ *    invalid / context-length 400/404 is an upstream lane fault
+ *    and falls through to the next free:<lane>;
  *  - transport/5xx faults never park the key (M1): 5xx parks the model
  *    30 s and skips the candidate's other keys (pass-3 H1: a
  *    model/provider-shaped failure must not walk every key);
@@ -2335,20 +2337,46 @@ class Router(
         laneStateId(provider, model)
 
     /**
-     * Proxy-shaped site-free failure: 404/400 from the site proxy
-     * endpoint itself, which every free:<lane> shares. Thought-
-     * signature and tool-support 400s are history/lane-shaped
-     * (repaired / bare-retried, other lanes may accept), so they
-     * never park the provider.
+     * Proxy-shaped site-free failure: a 404/400 whose body names
+     * the site proxy route/endpoint itself (the site answers
+     * unknown /api/* paths with "API route not found."), which
+     * every free:<lane> shares. Status alone never proves it: an
+     * upstream lane's model-not-found 404, invalid-request/model/
+     * key 400, or context-length 400/404 is lane-shaped and must
+     * fall through to the next free:<lane> (recordFailurePark's
+     * model/invalid-key/generic-400 arms park at most that lane),
+     * so those markers exclude the proxy park even when the body
+     * also mentions the proxy. Thought-signature and tool-support
+     * 400s are history/lane-shaped (repaired / bare-retried, other
+     * lanes may accept), so they never park the provider either.
+     * An ambiguous body ("not found") is not proxy-shaped.
      */
     private fun isSiteFreeProxyFault(
         provider: ProviderConfig,
         error: ApiException,
-    ): Boolean =
-        provider.id == Providers.SITE_FREE.id &&
-            (error.httpStatus == 404 || error.httpStatus == 400) &&
-            !error.mentionsThoughtSignature &&
-            !error.mentionsTools
+    ): Boolean {
+        if (provider.id != Providers.SITE_FREE.id ||
+            (error.httpStatus != 404 && error.httpStatus != 400) ||
+            error.mentionsThoughtSignature ||
+            error.mentionsTools ||
+            error.isInvalidKey
+        ) {
+            return false
+        }
+        val body = error.body.lowercase()
+        if (SITE_FREE_LANE_FAULT_MARKERS.any { body.contains(it) }) {
+            return false
+        }
+        val trimmed = body.trimStart()
+        // An HTML error page is an edge/proxy page, never an
+        // OpenAI-compat upstream lane's JSON error.
+        if (trimmed.startsWith("<!doctype") ||
+            trimmed.startsWith("<html")
+        ) {
+            return true
+        }
+        return SITE_FREE_PROXY_MARKERS.any { body.contains(it) }
+    }
     private fun modelParkId(providerId: String, model: String) =
         "model:$providerId:$model"
     private fun providerParkId(providerId: String) = "provider:$providerId"
@@ -2414,6 +2442,32 @@ class Router(
             "api key", "leaked", "project",
             "generative language api", "has not been used",
             "billing", "service disabled", "api has not been",
+        )
+        // Site-free proxy-fault body markers (lowercase substring
+        // match): the body must name the proxy route/endpoint
+        // itself. "api route not found" is the site's own unknown
+        // /api/* 404; "/api/free" is the proxy path echoed back
+        // (e.g. Express "Cannot POST /api/free/...").
+        private val SITE_FREE_PROXY_MARKERS = listOf(
+            "api route not found", "route not found", "no route",
+            "unknown route", "endpoint not found",
+            "unknown endpoint", "no such endpoint",
+            "path not found", "unknown path", "/api/free",
+            "site proxy", "free proxy", "proxy endpoint",
+            "proxy route", "proxy not configured",
+            "proxy is not configured", "proxy disabled",
+            "proxy unavailable",
+        )
+        // Upstream lane-fault markers that veto the proxy park:
+        // model-shaped, invalid-shaped, and context-length
+        // 400/404s fall through to the next free:<lane> instead
+        // of parking all 24 behind the provider.
+        private val SITE_FREE_LANE_FAULT_MARKERS = listOf(
+            "model", "deployment", "no endpoints found for",
+            "invalid", "malformed", "unsupported", "parameter",
+            "context", "too many tokens", "token limit",
+            "max_tokens", "maximum tokens", "prompt too long",
+            "input too long", "message too long",
         )
 
         private val PACIFIC: ZoneId = ZoneId.of("America/Los_Angeles")

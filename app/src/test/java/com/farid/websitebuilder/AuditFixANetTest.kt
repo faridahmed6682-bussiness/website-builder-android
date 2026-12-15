@@ -33,8 +33,9 @@ import org.junit.Test
 
 /**
  * Audit slice A (net): BazaarLink chat-only, site-free parks
- * lane-scoped with a short provider park only for proxy
- * 404/400, thought_signature 400 repair retry + google
+ * lane-scoped with a short provider park only for a
+ * proxy-shaped-body 404/400 (model/invalid/context lane faults
+ * fall through), thought_signature 400 repair retry + google
  * extra_content stripped for non-Gemini, direct local lanes
  * pinnable in the selector.
  *
@@ -198,10 +199,16 @@ class AuditFixANetTest {
 
     @Test
     fun siteFreeProxy404And400ParkProviderBrieflyNot24Walks() {
-        for (status in listOf(404, 400)) {
+        // Only a proxy-shaped BODY parks the provider: the site's
+        // own unknown-/api/* 404, and a proxy-endpoint 400.
+        val proxyBodies = mapOf(
+            404 to "API route not found.",
+            400 to "site proxy endpoint not configured",
+        )
+        for ((status, body) in proxyBodies) {
             val harness = FixAHarness()
             harness.parkDirectLanes()
-            harness.transport.enqueue(status, fixAError("not found"))
+            harness.transport.enqueue(status, fixAError(body))
             val e = assertThrows(
                 NoProviderAvailableException::class.java,
             ) { harness.chat() }
@@ -230,6 +237,69 @@ class AuditFixANetTest {
             harness.transport.enqueue(200, fixASse("back"))
             assertEquals("free:zai", harness.chat().model)
         }
+    }
+
+    @Test
+    fun siteFreeModelInvalidContext400404FallThroughToNextLane() {
+        // Upstream lane-shaped 400/404s must NOT park the
+        // provider (all 24 lanes): each falls through to
+        // free:freeai in the same turn. Includes an ambiguous
+        // bare "not found" (status/body do not prove the proxy
+        // route is missing) and a proxy-mentioning body whose
+        // model fault vetoes the proxy park.
+        val cases = listOf(
+            404 to "model not found",
+            404 to "invalid model: glm-4.7-flash",
+            400 to "invalid model",
+            400 to "invalid request: messages[0] is malformed",
+            400 to "invalid api key",
+            400 to "context length exceeded: maximum context " +
+                "length is 8192 tokens",
+            404 to "context_length_exceeded",
+            404 to "not found",
+            404 to "proxy upstream error: model not found",
+        )
+        for ((status, body) in cases) {
+            val harness = FixAHarness()
+            harness.transport.enqueue(status, fixAError(body))
+            harness.transport.enqueue(200, fixASse("freeai ok"))
+            val result = harness.chat()
+            assertEquals("$status $body", "free:freeai", result.model)
+            assertEquals("$status $body", 2, harness.transport.bodies.size)
+            assertFalse(
+                "$status $body provider parked",
+                harness.cooldowns.isParked(
+                    "provider:site-free", FIX_A_NOW,
+                ),
+            )
+            assertFalse(
+                "$status $body next lane parked",
+                harness.cooldowns.isParked(
+                    "lane:site-free:freeai", FIX_A_NOW,
+                ),
+            )
+        }
+        // The lane-scoped consequence still lands: a model 404
+        // model-parks only free:zai, an invalid-key 400 parks
+        // only that lane — the next turn starts at free:freeai.
+        val modelFault = FixAHarness()
+        modelFault.transport.enqueue(404, fixAError("model not found"))
+        modelFault.transport.enqueue(200, fixASse("one"))
+        assertEquals("free:freeai", modelFault.chat().model)
+        assertTrue(
+            modelFault.cooldowns.isParked(
+                "model:site-free:free:zai", FIX_A_NOW,
+            ),
+        )
+        val invalidKey = FixAHarness()
+        invalidKey.transport.enqueue(400, fixAError("invalid api key"))
+        invalidKey.transport.enqueue(200, fixASse("one"))
+        assertEquals("free:freeai", invalidKey.chat().model)
+        assertTrue(
+            invalidKey.cooldowns.isParked(
+                "lane:site-free:zai", FIX_A_NOW,
+            ),
+        )
     }
 
     @Test
