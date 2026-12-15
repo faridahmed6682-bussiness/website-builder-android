@@ -389,6 +389,7 @@ class SliceCEngineFixTest {
         github: GitHubToolHandler? = null,
         browser: BrowserToolHandler? = null,
         confirmations: AtomicInteger = AtomicInteger(0),
+        userText: String = "Do the requested tool work",
     ) = runBlocking {
         AgentEngine(
             router = scriptedRouter(script),
@@ -403,7 +404,7 @@ class SliceCEngineFixTest {
         ).runTurn(
             TurnRequest(
                 sessionId = "s-slice-c",
-                userText = "Do the requested tool work",
+                userText = userText,
                 mode = AgentMode.GENERAL,
                 persist = false,
             ),
@@ -617,9 +618,17 @@ class SliceCEngineFixTest {
                 "screenshot ok"
             }
             val confirmations = AtomicInteger(0)
+            // Owner rule (2026-12-15): browse_* is offered ONLY
+            // on an explicit browser ask, so the generic harness
+            // prompt strips browse_screenshot before dispatch.
+            // Mixed browser+build ask: explicit browser unlocks
+            // it, the build half keeps the full toolset with no
+            // forced first browse call (restrictTools=false).
             val result = runScripted(
                 script, dir, browser = browser,
                 confirmations = confirmations,
+                userText = "ব্রাউজার খোলো, তারপর একটা " +
+                    "ওয়েবসাইট বানাও আর স্ক্রিনশট নাও",
             )
             assertEquals(1, confirmations.get())
             assertEquals(listOf(false, true), approvedSeen)
