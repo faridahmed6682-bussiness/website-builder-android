@@ -29,8 +29,11 @@ import com.farid.websitebuilder.R
 import com.farid.websitebuilder.chat.BuildVerify
 import com.farid.websitebuilder.core.Json
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.MessageDigest
 
 /**
@@ -1061,86 +1064,10 @@ class PreviewFragment : Fragment() {
     ): ByteArray? {
         val projectRoot = root ?: return null
         val entry = reactEntry ?: return null
-        var truncated = false
-        // Walk first (bounded), then read in priority order.
-        val candidates = mutableListOf<Pair<String, File>>()
-        val stack = ArrayDeque<Pair<File, Int>>()
-        stack.addLast(projectRoot to 0)
-        while (stack.isNotEmpty()) {
-            val (dir, depth) = stack.removeLast()
-            val children = dir.listFiles()?.sortedBy { it.name }
-                ?: continue
-            for (child in children) {
-                if (candidates.size >= MAX_WALK_CANDIDATES) {
-                    truncated = true
-                    break
-                }
-                val rel = child.canonicalPath
-                    .removePrefix(
-                        projectRoot.canonicalPath + File.separator,
-                    )
-                    .replace(File.separatorChar, '/')
-                if (child.isDirectory) {
-                    if (depth < PreviewReactPolicy.MAX_DEPTH &&
-                        !PreviewFilePolicy.isProtectedRelativePath(rel) &&
-                        child.name != "node_modules" &&
-                        rel != PreviewReactPolicy.RESERVED_PREFIX
-                            .trimEnd('/')
-                    ) {
-                        if (isInside(projectRoot, child)) {
-                            stack.addLast(child to depth + 1)
-                        }
-                    }
-                    continue
-                }
-                if (!child.isFile || !isInside(projectRoot, child) ||
-                    !PreviewReactPolicy.isPreviewTextPath(rel)
-                ) {
-                    continue
-                }
-                candidates.add(rel to child)
-            }
-        }
-        fun priority(rel: String): Int = when {
-            rel == entry -> 0
-            rel == "index.html" -> 1
-            rel == "package.json" -> 2
-            rel.startsWith("src/") -> 3
-            rel.substringAfterLast('.', "").lowercase() in
-                setOf("tsx", "jsx", "ts", "js", "mjs", "css",
-                    "scss", "sass", "less") -> 4
-            else -> 5
-        }
-        candidates.sortWith(
-            compareBy({ priority(it.first) }, { it.first }),
+        val collected = PreviewFilesJsonCollector.collect(
+            projectRoot, entry,
         )
-        val files = linkedMapOf<String, String>()
-        var totalChars = 0
-        for ((rel, child) in candidates) {
-            if (files.size >= PreviewReactPolicy.MAX_FILES) {
-                truncated = true
-                break
-            }
-            // The entry is exempt from the per-file cap: without
-            // it there is no preview at all, only an overlay.
-            if (rel != entry &&
-                child.length() > PreviewReactPolicy.MAX_FILE_CHARS
-            ) {
-                truncated = true
-                continue
-            }
-            val text = runCatching {
-                child.readText(Charsets.UTF_8)
-            }.getOrNull() ?: continue
-            if (totalChars + text.length >
-                PreviewReactPolicy.MAX_TOTAL_CHARS
-            ) {
-                truncated = true
-                continue
-            }
-            totalChars += text.length
-            files[rel] = text
-        }
+        val files = collected.files
         val unsupported = PreviewReactPolicy.unsupportedImports(files)
         if (unsupported.isNotEmpty()) {
             // Info, not error: stubbed packages still render, so
@@ -1158,7 +1085,7 @@ class PreviewFragment : Fragment() {
             entry = entry,
             internetAllowed = internet,
             files = files,
-            truncated = truncated,
+            truncated = collected.truncated,
         ).toByteArray(Charsets.UTF_8)
     }
 
@@ -1570,9 +1497,6 @@ class PreviewFragment : Fragment() {
         private const val SW_CLEAR_MAX_POLLS = 25 // ~5s
         private const val PREVIEW_LOG_TAG = "WbPreview"
         private const val MAX_HOOK_HTML_BYTES = 512L * 1024L
-        // Bound on the files.json directory walk itself, before
-        // priority ordering applies the tighter read caps.
-        private const val MAX_WALK_CANDIDATES = 4_000
         // Read back the injected capture hook's buffer
         // (window.__wbConsole) as a JSON string array.
         private const val CONSOLE_READBACK_JS =
@@ -1643,6 +1567,230 @@ class PreviewFragment : Fragment() {
             PreviewFragment().apply {
                 arguments = Bundle().apply { putString(ARG_PROJECT_DIR, projectDir) }
             }
+    }
+}
+
+/**
+ * Collects the project's text files for files.json.
+ *
+ * Bounds and fences, all enforced here rather than trusted from
+ * an earlier pass:
+ *  - the walk has a GLOBAL node cap: every directory entry
+ *    examined counts, directories included, and hitting the cap
+ *    stops the whole walk (the old candidate-only cap let a tree
+ *    of endless directories / non-text files be walked forever,
+ *    and `listFiles()` materialised each directory unbounded —
+ *    this iterates a DirectoryStream lazily instead);
+ *  - each file is REVALIDATED at read time: its canonical path
+ *    must still be exactly the collected relative path, inside
+ *    the project, and not protected. A file swapped for a
+ *    symlink to `.env` or outside the project between the walk
+ *    and the read is refused, and the open itself is NOFOLLOW on
+ *    the canonical target;
+ *  - every read is bounded, the entry included: the entry may
+ *    use the whole total budget but never more, and an overlong
+ *    entry is included as a truncated prefix (flagged
+ *    truncated) instead of being read unbounded into memory or
+ *    dropped entirely. Other files over the per-file cap are
+ *    skipped, as before — judged on the bytes actually read, so
+ *    a file growing after the walk cannot blow the cap either.
+ *
+ * Entry, index.html and src/ code are read FIRST so the caps can
+ * never truncate the entry out of a large project.
+ */
+internal object PreviewFilesJsonCollector {
+
+    /** Bound on the walk itself, before the tighter read caps. */
+    const val MAX_WALK_NODES = 4_000
+
+    data class Collected(
+        val files: Map<String, String>,
+        val truncated: Boolean,
+    )
+
+    fun collect(
+        projectRoot: File,
+        entry: String,
+        maxWalkNodes: Int = MAX_WALK_NODES,
+    ): Collected {
+        val root = projectRoot.canonicalFile
+        val rootPath = root.path
+        var truncated = false
+        var visited = 0
+        val candidates = mutableListOf<String>()
+        val seen = HashSet<String>()
+        val stack = ArrayDeque<Pair<File, Int>>()
+        stack.addLast(root to 0)
+        walk@ while (stack.isNotEmpty()) {
+            val (dir, depth) = stack.removeLast()
+            // Revalidate the directory itself before descending:
+            // it may have been swapped since it was queued.
+            val dirRel = relativeInside(rootPath, dir)
+            if (dirRel == null && dir != root) continue
+            if (dirRel != null &&
+                PreviewFilePolicy.isProtectedRelativePath(dirRel)
+            ) {
+                continue
+            }
+            val children = ArrayList<File>()
+            try {
+                Files.newDirectoryStream(dir.toPath()).use { stream ->
+                    for (path in stream) {
+                        if (++visited > maxWalkNodes) {
+                            truncated = true
+                            break
+                        }
+                        children.add(path.toFile())
+                    }
+                }
+            } catch (_: Exception) {
+                continue
+            }
+            children.sortBy { it.name }
+            for (child in children) {
+                val rel = relativeInside(rootPath, child)
+                    ?: continue
+                if (child.isDirectory) {
+                    if (depth < PreviewReactPolicy.MAX_DEPTH &&
+                        !PreviewFilePolicy.isProtectedRelativePath(rel) &&
+                        child.name != "node_modules" &&
+                        rel != PreviewReactPolicy.RESERVED_PREFIX
+                            .trimEnd('/')
+                    ) {
+                        stack.addLast(child to depth + 1)
+                    }
+                    continue
+                }
+                if (!child.isFile ||
+                    !PreviewReactPolicy.isPreviewTextPath(rel)
+                ) {
+                    continue
+                }
+                if (seen.add(rel)) candidates.add(rel)
+            }
+            if (truncated) break@walk
+        }
+        fun priority(rel: String): Int = when {
+            rel == entry -> 0
+            rel == "index.html" -> 1
+            rel == "package.json" -> 2
+            rel.startsWith("src/") -> 3
+            rel.substringAfterLast('.', "").lowercase() in
+                setOf("tsx", "jsx", "ts", "js", "mjs", "css",
+                    "scss", "sass", "less") -> 4
+            else -> 5
+        }
+        candidates.sortWith(
+            compareBy({ priority(it) }, { it }),
+        )
+        val files = linkedMapOf<String, String>()
+        var totalChars = 0
+        for (rel in candidates) {
+            if (files.size >= PreviewReactPolicy.MAX_FILES) {
+                truncated = true
+                break
+            }
+            val isEntry = rel == entry
+            val capBytes = if (isEntry) {
+                PreviewReactPolicy.MAX_TOTAL_CHARS
+            } else {
+                PreviewReactPolicy.MAX_FILE_CHARS
+            }
+            // Cheap size hint only (the bounded read is the
+            // authority): avoids reading 512 KB of every oversize
+            // candidate just to skip it.
+            if (!isEntry && File(root, rel).length() > capBytes) {
+                truncated = true
+                continue
+            }
+            val read = readRevalidated(root, rootPath, rel, capBytes)
+                ?: continue
+            if (read.overCap && !isEntry) {
+                truncated = true
+                continue
+            }
+            val text = if (read.overCap) {
+                truncated = true
+                read.text.take(PreviewReactPolicy.MAX_TOTAL_CHARS)
+            } else {
+                read.text
+            }
+            if (totalChars + text.length >
+                PreviewReactPolicy.MAX_TOTAL_CHARS
+            ) {
+                truncated = true
+                continue
+            }
+            totalChars += text.length
+            files[rel] = text
+        }
+        return Collected(files, truncated)
+    }
+
+    /** Canonical relative path of [file] inside [rootPath], or null. */
+    private fun relativeInside(rootPath: String, file: File): String? {
+        val path = try {
+            file.canonicalPath
+        } catch (_: Exception) {
+            return null
+        }
+        if (!path.startsWith(rootPath + File.separator)) return null
+        return path.removePrefix(rootPath + File.separator)
+            .replace(File.separatorChar, '/')
+    }
+
+    private class BoundedRead(val text: String, val overCap: Boolean)
+
+    /**
+     * Read [rel] under [root] with at-read revalidation and a
+     * hard byte cap. Null = refused/unreadable (swapped symlink,
+     * protected, escaped, vanished). [BoundedRead.overCap] means
+     * the file is longer than [capBytes]; text holds the first
+     * [capBytes] bytes decoded (UTF-8, replacement on a cut
+     * sequence).
+     */
+    private fun readRevalidated(
+        root: File,
+        rootPath: String,
+        rel: String,
+        capBytes: Int,
+    ): BoundedRead? {
+        if (PreviewFilePolicy.isProtectedRelativePath(rel) ||
+            !PreviewReactPolicy.isPreviewTextPath(rel)
+        ) {
+            return null
+        }
+        val target = File(root, rel)
+        // The canonical path must still be exactly this rel: a
+        // symlink (final or intermediate) pointing at .env,
+        // another file, or outside the project changes it.
+        if (relativeInside(rootPath, target) != rel) return null
+        return try {
+            Files.newInputStream(
+                target.toPath(), LinkOption.NOFOLLOW_LINKS,
+            ).use { input ->
+                val out = ByteArrayOutputStream()
+                val buffer = ByteArray(64 * 1024)
+                var overCap = false
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    val room = capBytes - out.size()
+                    if (read > room) {
+                        if (room > 0) out.write(buffer, 0, room)
+                        overCap = true
+                        break
+                    }
+                    out.write(buffer, 0, read)
+                }
+                BoundedRead(
+                    out.toByteArray().toString(Charsets.UTF_8),
+                    overCap,
+                )
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 }
 

@@ -29,14 +29,16 @@ import com.farid.websitebuilder.connectors.redactSecrets
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.keys.encryptedPrefs
 import com.farid.websitebuilder.net.Http
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.net.URI
 import java.net.URLEncoder
-import java.nio.ByteBuffer
-import java.nio.charset.CodingErrorAction
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.MessageDigest
 import java.text.DateFormat
 import java.util.Base64
@@ -191,12 +193,27 @@ class ProjectExporter(private val projectRoot: File) {
             // (snapshots and GitHub deploys do preserve it).
             zip.putNextEntry(zipEntry)
             var copied = 0L
-            entry.file.inputStream().use { input ->
+            // NOFOLLOW: scan excluded symlinks, so a symlink here
+            // means the file was swapped after the scan (TOCTOU) —
+            // refuse rather than zip whatever it now points at.
+            Files.newInputStream(
+                entry.file.toPath(), LinkOption.NOFOLLOW_LINKS,
+            ).use { input ->
                 while (true) {
                     val read = input.read(buffer)
                     if (read < 0) break
-                    zip.write(buffer, 0, read)
                     copied += read
+                    // Abort as soon as the file outgrows its scanned
+                    // size instead of streaming an unbounded swapped
+                    // file into the ZIP/temp first.
+                    if (copied > entry.sizeBytes) {
+                        throw ProjectTreeException(
+                            "${entry.relPath} changed while the ZIP " +
+                                "was being written; wait for the " +
+                                "current work to finish and export again.",
+                        )
+                    }
+                    zip.write(buffer, 0, read)
                 }
             }
             zip.closeEntry()
@@ -242,6 +259,254 @@ internal fun zipEntryTimeMs(modifiedAtMs: Long): Long =
     modifiedAtMs.coerceAtLeast(ZIP_EPOCH_MS)
 
 private const val ZIP_EPOCH_MS = 315_532_800_000L // 1980-01-01 UTC
+
+// ------------------------------------------------------- secret scanning
+
+/**
+ * Streaming secret scan over RAW bytes, for deploy fencing.
+ *
+ * Bytes are decoded ISO-8859-1 (a 1:1 byte-to-char map), so
+ * undecodable / binary content is scanned as-is instead of being
+ * waved through as "not text": an ASCII token embedded in a
+ * binary file, after invalid UTF-8, or after NUL bytes still
+ * matches. A NUL-stripped copy of each window is scanned too, so
+ * a UTF-16LE/BE-encoded token (ASCII interleaved with NULs) is
+ * caught as well. Clean binary assets match none of the
+ * token-shaped patterns and pass.
+ *
+ * The stream is read in [chunkBytes] chunks with a
+ * [SECRET_SCAN_OVERLAP_CHARS] tail carried into the next window,
+ * so a secret spanning a chunk boundary is seen whole (every
+ * pattern's minimum match is far shorter than the overlap).
+ * Memory stays bounded regardless of file size — there is no
+ * size cap on what gets scanned. Env-template files additionally
+ * get the per-line real-value check, assembled line by line with
+ * overlong lines flushed in bounded segments.
+ *
+ * Each window passes through the scan transforms first: the
+ * shared pattern set backtracks quadratically on very long
+ * unbroken token runs / lines (a 64 KB run of one letter takes
+ * ~a minute), which scanning whole files of any size would
+ * otherwise turn into a deploy hang on minified bundles and
+ * base64 assets.
+ */
+internal fun secretMaterialInStream(
+    input: InputStream,
+    isEnvTemplate: Boolean,
+    chunkBytes: Int = SECRET_SCAN_CHUNK_BYTES,
+): Boolean {
+    val buffer = ByteArray(chunkBytes)
+    var tail = ""
+    val line = StringBuilder()
+    fun envLineHasSecret(text: String): Boolean =
+        isEnvTemplate &&
+            envTemplateHasRealValues(secretScanSkeleton(text).text)
+    while (true) {
+        val read = input.read(buffer)
+        if (read < 0) break
+        if (read == 0) continue
+        val chunk = String(buffer, 0, read, Charsets.ISO_8859_1)
+        val window = tail + chunk
+        if (windowHasSecret(window)) return true
+        if ('\u0000' in window &&
+            windowHasSecret(window.replace("\u0000", ""))
+        ) {
+            return true
+        }
+        tail = window.takeLast(SECRET_SCAN_OVERLAP_CHARS)
+        if (isEnvTemplate) {
+            var start = 0
+            while (start < chunk.length) {
+                val newline = chunk.indexOf('\n', start)
+                val end = if (newline < 0) chunk.length else newline
+                line.append(chunk, start, end)
+                if (line.length >= SECRET_SCAN_MAX_LINE_CHARS) {
+                    if (envLineHasSecret(line.toString())) return true
+                    line.setLength(0)
+                }
+                if (newline < 0) break
+                if (envLineHasSecret(line.toString())) return true
+                line.setLength(0)
+                start = newline + 1
+            }
+        }
+    }
+    return envLineHasSecret(line.toString())
+}
+
+/** [secretMaterialInStream] over the exact bytes to be uploaded. */
+internal fun secretMaterialInBytes(
+    bytes: ByteArray,
+    isEnvTemplate: Boolean,
+): Boolean = secretMaterialInStream(
+    ByteArrayInputStream(bytes),
+    isEnvTemplate,
+)
+
+/**
+ * Prefix hints for every token-shaped pattern in
+ * [containsSecretMaterial]; a superset gate for the segmented
+ * pass (a false hint only costs the scan, never a miss).
+ */
+private val TOKEN_HINT = Regex(
+    "(?i)gh[pousr]_|github_pat_|glpat-|AKIA|ASIA|AIza|ya29\\.|" +
+        "sk-|[sr]k_live_|whsec_|SG\\.|npm_|pypi-|dckr_pat_|hf_|" +
+        "xox[baprs]-|hooks\\.slack\\.com|discord|:AA|eyJ|Bearer|" +
+        "gsk_|xai-|sq0(?:atp|csp)-|shpat_|lin_api_|Authorization|" +
+        "Cookie|AccountKey",
+)
+
+private val PEM_HEADER = Regex(
+    "-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----",
+    RegexOption.IGNORE_CASE,
+)
+
+private fun windowHasSecret(window: String): Boolean {
+    val skeleton = secretScanSkeleton(window)
+    // A bare PEM header is already secret material; checking it
+    // directly (linear) avoids the block pattern's lazy scan to
+    // end-of-window at every repeated header.
+    if (PEM_HEADER.containsMatchIn(skeleton.text)) return true
+    if (containsSecretMaterial(skeleton.text)) return true
+    // A token buried inside a run longer than the skeleton cap
+    // was dropped from the skeleton; the segmented pass emits
+    // such runs in overlapping segments so every short token
+    // substring appears whole in some segment. It only runs
+    // when a token-pattern prefix hint is present at all — a
+    // clean base64 blob otherwise pays a full second scan.
+    // (Assignment/URL/PEM forms are already covered by the
+    // skeleton pass, whose syntax survives run capping.)
+    return skeleton.droppedRun &&
+        TOKEN_HINT.containsMatchIn(window) &&
+        containsSecretMaterial(secretScanSegmented(window))
+}
+
+private class ScanSkeleton(val text: String, val droppedRun: Boolean)
+
+private fun isScanTokenChar(c: Char): Boolean =
+    c.isLetterOrDigit() || c in "._~+/=-"
+
+/**
+ * Skeleton pass: maximal token-char runs capped at
+ * [SECRET_SCAN_MAX_RUN_CHARS] (head kept, rest dropped, so the
+ * following character — `@`, closing quote — stays adjacent).
+ * This preserves the long-value forms (quoted assignment,
+ * credentialled URL, concat) whose value run is capped but
+ * whose surrounding syntax survives, while bounding the
+ * pattern set's quadratic backtracking on long runs. Long
+ * lines are broken at a delimiter (or forcibly at
+ * [SECRET_SCAN_MAX_LINE_CHARS]) for the same reason; PEM body
+ * lines (64-72 chars) are untouched.
+ */
+private fun secretScanSkeleton(text: String): ScanSkeleton {
+    val out = StringBuilder(text.length)
+    var run = 0
+    var line = 0
+    var dropped = false
+    for (c in text) {
+        if (c == '\n') {
+            run = 0
+            line = 0
+            out.append(c)
+            continue
+        }
+        if (isScanTokenChar(c)) {
+            run++
+            if (run > SECRET_SCAN_MAX_RUN_CHARS) {
+                dropped = true
+                continue
+            }
+        } else {
+            run = 0
+        }
+        if (line >= SECRET_SCAN_MAX_LINE_CHARS &&
+            (c == ' ' || c == ';' || c == ',' ||
+                line >= SECRET_SCAN_FORCE_LINE_CHARS)
+        ) {
+            out.append('\n')
+            line = 0
+        }
+        line++
+        out.append(c)
+    }
+    return ScanSkeleton(out.toString(), dropped)
+}
+
+/**
+ * Segmented pass: token-char runs are emitted in
+ * [SECRET_SCAN_SEGMENT_CHARS]-char segments overlapping by
+ * [SECRET_SCAN_SEGMENT_OVERLAP_CHARS], so any token substring
+ * up to the overlap length (every token pattern's minimum
+ * match) appears whole in some segment, wherever in the run it
+ * was buried. Long lines are broken as in the skeleton pass.
+ */
+private fun secretScanSegmented(text: String): String {
+    val out = StringBuilder(text.length + text.length / 2)
+    var segmentRun = 0
+    var line = 0
+    val tail = StringBuilder()
+    for (c in text) {
+        if (c == '\n') {
+            segmentRun = 0
+            tail.setLength(0)
+            line = 0
+            out.append(c)
+            continue
+        }
+        if (line >= SECRET_SCAN_MAX_LINE_CHARS &&
+            (c == ' ' || c == ';' || c == ',' ||
+                line >= SECRET_SCAN_FORCE_LINE_CHARS)
+        ) {
+            out.append('\n')
+            line = 0
+        }
+        line++
+        out.append(c)
+        if (isScanTokenChar(c)) {
+            segmentRun++
+            tail.append(c)
+            if (tail.length > SECRET_SCAN_SEGMENT_OVERLAP_CHARS) {
+                tail.deleteCharAt(0)
+            }
+            if (segmentRun >= SECRET_SCAN_SEGMENT_CHARS) {
+                out.append('\n').append(tail)
+                line = tail.length
+                segmentRun = SECRET_SCAN_SEGMENT_OVERLAP_CHARS
+            }
+        } else {
+            segmentRun = 0
+            tail.setLength(0)
+        }
+    }
+    return out.toString()
+}
+
+/**
+ * Read at most [maxBytes] from [input]; null when the stream is
+ * longer (a file that grew past its scanned size/cap), so a
+ * swapped-in huge file cannot OOM the deploy read.
+ */
+internal fun readBounded(input: InputStream, maxBytes: Long): ByteArray? {
+    val out = java.io.ByteArrayOutputStream()
+    val buffer = ByteArray(64 * 1024)
+    var total = 0L
+    while (true) {
+        val read = input.read(buffer)
+        if (read < 0) break
+        total += read
+        if (total > maxBytes) return null
+        out.write(buffer, 0, read)
+    }
+    return out.toByteArray()
+}
+
+private const val SECRET_SCAN_CHUNK_BYTES = 256 * 1024
+private const val SECRET_SCAN_OVERLAP_CHARS = 32 * 1024
+private const val SECRET_SCAN_MAX_LINE_CHARS = 2 * 1024
+private const val SECRET_SCAN_FORCE_LINE_CHARS = 8 * 1024
+private const val SECRET_SCAN_MAX_RUN_CHARS = 256
+private const val SECRET_SCAN_SEGMENT_CHARS = 96
+private const val SECRET_SCAN_SEGMENT_OVERLAP_CHARS = 48
 
 // ------------------------------------------------------------- share/save
 
@@ -337,18 +602,60 @@ object ProjectShare {
             )
         }
 
-    /** Write the project ZIP into a SAF-picked [uri]. Blocking IO. */
+    /**
+     * Write the project ZIP into a SAF-picked [uri]. Blocking IO.
+     *
+     * The ZIP is built completely in a cache temp file FIRST and
+     * only then copied to [uri]: opening the SAF document with
+     * "wt" truncates whatever file the user picked, so streaming
+     * the export straight into it destroyed the picked file and
+     * left a torn ZIP behind whenever the export failed midway
+     * (file changed during export, disk full, …). With temp-first,
+     * an export failure never touches the picked document at all.
+     */
     fun writeZipToUri(
         context: Context,
         uri: Uri,
         projectRoot: File,
         includeSecrets: Boolean = false,
     ): ZipExportResult {
-        val out = context.contentResolver.openOutputStream(uri, "wt")
-            ?: throw ProjectTreeException("Could not open the chosen file.")
-        return out.use { stream ->
-            ProjectExporter(projectRoot)
-                .exportZipTo(stream, includeSecrets = includeSecrets)
+        val exportsDir = File(context.cacheDir, "exports")
+        if (!exportsDir.exists()) exportsDir.mkdirs()
+        return writeZipViaTemp(exportsDir, projectRoot, includeSecrets) {
+            context.contentResolver.openOutputStream(uri, "wt")
+                ?: throw ProjectTreeException(
+                    "Could not open the chosen file.",
+                )
+        }
+    }
+
+    /**
+     * Build the ZIP in [tempDir], then copy the finished file to
+     * the stream from [openDestination]. [openDestination] is not
+     * called until the ZIP is complete and valid, so a failed
+     * export leaves the destination untouched. The temp file is
+     * always removed. Internal seam so the ordering is testable
+     * without a Context/ContentResolver.
+     */
+    internal fun writeZipViaTemp(
+        tempDir: File,
+        projectRoot: File,
+        includeSecrets: Boolean = false,
+        openDestination: () -> OutputStream,
+    ): ZipExportResult {
+        if (!tempDir.exists() && !tempDir.mkdirs()) {
+            throw ProjectTreeException("Could not create a temp folder.")
+        }
+        val tmp = File.createTempFile(".saf-export-", ".zip", tempDir)
+        try {
+            val result = ProjectExporter(projectRoot)
+                .exportZip(tmp, includeSecrets = includeSecrets)
+            openDestination().use { out ->
+                tmp.inputStream().use { input -> input.copyTo(out) }
+            }
+            return result
+        } finally {
+            tmp.delete()
         }
     }
 
@@ -616,13 +923,28 @@ class ProjectDeployer(
                     "). Deploying it needs explicit confirmation.",
             )
         }
+        // Every entry, every size, streamed: a size cap here let a
+        // >1 MB file carry a token straight past the fence, and
+        // treating undecodable/binary files as clean let a token
+        // embedded in binary (or invalid UTF-8) through. The
+        // scanner reads raw bytes, so neither trick works; clean
+        // binary assets (images, wasm) still deploy.
         val secretContent = scan.entries
-            .filter { it.sizeBytes <= MAX_SECRET_SCAN_BYTES }
             .filter { entry ->
-                val text = readUtf8OrNull(entry.file) ?: return@filter false
-                containsSecretMaterial(text) ||
-                    (isEnvTemplatePath(entry.relPath) &&
-                        envTemplateHasRealValues(text))
+                try {
+                    Files.newInputStream(
+                        entry.file.toPath(), LinkOption.NOFOLLOW_LINKS,
+                    ).use { input ->
+                        secretMaterialInStream(
+                            input,
+                            isEnvTemplate = isEnvTemplatePath(entry.relPath),
+                        )
+                    }
+                } catch (_: IOException) {
+                    // Unreadable / swapped for a symlink after the
+                    // scan: fail closed, never publish unscanned.
+                    true
+                }
             }
             .map { it.relPath }
         if (secretContent.isNotEmpty()) {
@@ -790,18 +1112,41 @@ class ProjectDeployer(
 
         val treeEntries = ArrayList<Map<String, Any?>>()
         for (entry in scan.entries) {
+            // Bounded, NOFOLLOW read of the exact bytes that will
+            // be uploaded. The pre-scan above ran before network
+            // calls, so a file swapped since (same size, secret
+            // content; or a symlink to one) would otherwise ride
+            // through on the old verdict — the bytes themselves
+            // are re-scanned here, immediately before upload.
             val bytes = try {
-                entry.file.readBytes()
+                Files.newInputStream(
+                    entry.file.toPath(), LinkOption.NOFOLLOW_LINKS,
+                ).use { input ->
+                    readBounded(input, MAX_DEPLOY_FILE_BYTES)
+                }
             } catch (e: IOException) {
                 return DeployResult.Failed(
-                    "Could not read ${entry.relPath}: ${e.message}",
+                    "Could not read ${entry.relPath}: ${e.message}. " +
+                        "No commit was made.",
                 )
             }
-            if (bytes.size.toLong() != entry.sizeBytes) {
+            if (bytes == null || bytes.size.toLong() != entry.sizeBytes) {
                 return DeployResult.Failed(
                     "${entry.relPath} changed during deploy; wait for " +
                         "the current work to finish and deploy again. " +
                         "No commit was made.",
+                )
+            }
+            if (secretMaterialInBytes(
+                    bytes,
+                    isEnvTemplate = isEnvTemplatePath(entry.relPath),
+                )
+            ) {
+                return DeployResult.Failed(
+                    "Refused: ${entry.relPath} contains what looks " +
+                        "like a real token/key and must never be " +
+                        "published. Remove the secret (use env vars) " +
+                        "and deploy again. No commit was made.",
                 )
             }
             val blob = try {
@@ -1069,21 +1414,6 @@ class ProjectDeployer(
             .ifBlank { "no detail from GitHub" }
     }
 
-    private fun readUtf8OrNull(file: File): String? = try {
-        val bytes = file.readBytes()
-        if (bytes.contains(0.toByte())) {
-            null
-        } else {
-            Charsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(bytes))
-                .toString()
-        }
-    } catch (_: Exception) {
-        null
-    }
-
     private fun urlPath(ref: String): String =
         ref.split('/').joinToString("/") { segment ->
             URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
@@ -1093,7 +1423,6 @@ class ProjectDeployer(
         const val MAX_DEPLOY_FILES = 500
         const val MAX_DEPLOY_BYTES = 50L * 1024 * 1024
         const val MAX_DEPLOY_FILE_BYTES = 10L * 1024 * 1024
-        private const val MAX_SECRET_SCAN_BYTES = 1024L * 1024
 
         private val OWNER_REGEX =
             Regex("[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
