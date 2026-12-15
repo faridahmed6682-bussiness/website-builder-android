@@ -1943,17 +1943,18 @@ internal fun capChars(text: String, maxChars: Int): String {
 
 /**
  * Tool-chip status for the AGENT_EVENT broadcast. The UI vocabulary
- * is running/done/failed (anything else renders as running), so a
- * CANCELLED tool must map to "failed": it used to fall through to
- * "done", showing a stopped tool as successfully finished.
+ * is running/done/failed/cancelled (anything else renders as
+ * running). A CANCELLED tool broadcasts "cancelled" end-to-end so
+ * the receiver sets cancelled=true and the card renders
+ * ⊘ Cancelled — it must never read as ✕ Failed or ✓ Done.
  */
 internal fun toolBroadcastStatus(
     started: Boolean,
     status: ToolCallStatus?,
 ): String = when {
     started -> "running"
-    status == ToolCallStatus.FAILED ||
-        status == ToolCallStatus.CANCELLED -> "failed"
+    status == ToolCallStatus.CANCELLED -> "cancelled"
+    status == ToolCallStatus.FAILED -> "failed"
     else -> "done"
 }
 

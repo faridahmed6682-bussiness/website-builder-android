@@ -589,8 +589,22 @@ class ChatAdapter(
         // reload / chat-switch callers tail-append every turn's
         // steps + thinking after the last bubble, and grouping
         // that as-is merged all turns into one bottom card.
+        // Bound the in-memory store: at most MAX_STEPS_PER_CHAT
+        // tool steps survive a submit (oldest finished dropped
+        // first; messages/thinking untouched). The persisted
+        // transcript rebuilds anything dropped here.
+        val normalized = normalizeIds(rawItems)
+        val keptSteps = ActionHistoryRestore.capSteps(
+            normalized.filterIsInstance<ChatItem.ToolStep>(),
+        )
+        val keptStepSet = java.util.Collections.newSetFromMap(
+            java.util.IdentityHashMap<ChatItem.ToolStep, Boolean>(),
+        )
+        keptStepSet.addAll(keptSteps)
         val newItems = ActionHistory.interleaveByTimestamp(
-            normalizeIds(rawItems),
+            normalized.filter { item ->
+                item !is ChatItem.ToolStep || item in keptStepSet
+            },
         )
         val old = synchronized(items) { items.toList() }
         val oldRows = ActionHistory.project(
@@ -791,6 +805,41 @@ class ChatAdapter(
     fun toolSteps(): List<ChatItem.ToolStep> =
         synchronized(items) { items.filterIsInstance<ChatItem.ToolStep>() }
 
+    /**
+     * Turn-end sweep: close every still-RUNNING tool step as
+     * interrupted/cancelled (missed finish broadcast, stopped
+     * turn) so no Action history card spins forever. Returns
+     * how many steps were closed.
+     */
+    fun finishRunningToolSteps(nowMs: Long): Int {
+        assertMainThread()
+        val changedRows = mutableListOf<Int>()
+        var closed = 0
+        synchronized(items) {
+            val swept = ActionHistoryRestore.sweepRunning(
+                items.filterIsInstance<ChatItem.ToolStep>(), nowMs,
+            )
+            val sweptById = swept.associateBy { it.id }
+            for (index in items.indices) {
+                val item = items[index] as? ChatItem.ToolStep
+                    ?: continue
+                val replacement = sweptById[item.id] ?: continue
+                if (replacement != item) {
+                    items[index] = replacement
+                    closed++
+                    val row = rowIndexOfStore(index)
+                    if (row >= 0 && row !in changedRows) {
+                        changedRows.add(row)
+                    }
+                }
+            }
+            if (closed > 0) recomputeLastMessageIndex()
+        }
+        changedRows.forEach { notifyItemChanged(it) }
+        if (closed > 0) notifyAfterActivityChange()
+        return closed
+    }
+
     /** Thinking rows in the store (working panel input). */
     fun thinkingSteps(): List<ChatItem.Thinking> =
         synchronized(items) { items.filterIsInstance<ChatItem.Thinking>() }
@@ -884,6 +933,18 @@ class ChatAdapter(
         old: ChatItem.ToolStep,
         new: ChatItem.ToolStep,
     ): ChatItem.ToolStep = new.copy(
+        // A stale RUNNING rebroadcast (start event replayed after
+        // the finish) must not un-cancel / un-finish a terminal
+        // step back into a spinner.
+        status = if (old.cancelled &&
+            new.status == ChatItem.ToolStatus.RUNNING
+        ) {
+            old.status
+        } else {
+            new.status
+        },
+        cancelled = new.cancelled || (old.cancelled &&
+            new.status == ChatItem.ToolStatus.RUNNING),
         title = new.title.ifBlank { old.title },
         detail = new.detail.ifBlank { old.detail },
         toolName = new.toolName.ifBlank { old.toolName },
@@ -894,7 +955,9 @@ class ChatAdapter(
         errorSummary = new.errorSummary.ifBlank { old.errorSummary },
         startedAtMs = old.startedAtMs ?: new.startedAtMs,
         finishedAtMs = new.finishedAtMs
-            ?: if (new.status == ChatItem.ToolStatus.RUNNING) {
+            ?: if (new.status == ChatItem.ToolStatus.RUNNING &&
+                !old.cancelled
+            ) {
                 null
             } else {
                 old.finishedAtMs

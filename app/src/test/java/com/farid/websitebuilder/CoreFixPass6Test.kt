@@ -127,7 +127,7 @@ class CoreFixPass6Test {
     }
 
     @Test
-    fun cancelledToolBroadcastsAsFailed() {
+    fun cancelledToolBroadcastsAsCancelled() {
         assertEquals(
             "running",
             toolBroadcastStatus(true, ToolCallStatus.RUNNING),
@@ -140,10 +140,11 @@ class CoreFixPass6Test {
             "failed",
             toolBroadcastStatus(false, ToolCallStatus.FAILED),
         )
-        // UI renders unknown statuses as running; cancelled must
-        // not read as done (or running) either.
+        // Cancelled is its own wire value end-to-end: the
+        // receiver sets cancelled=true and the card renders
+        // ⊘ Cancelled, never ✕ Failed or ✓ Done.
         assertEquals(
-            "failed",
+            "cancelled",
             toolBroadcastStatus(false, ToolCallStatus.CANCELLED),
         )
         assertEquals("done", toolBroadcastStatus(false, null))

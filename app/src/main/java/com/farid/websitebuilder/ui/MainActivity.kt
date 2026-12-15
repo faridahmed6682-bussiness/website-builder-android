@@ -858,6 +858,7 @@ class MainActivity : AppCompatActivity() {
                     .put("title", step.title.take(200))
                     .put("detail", step.detail.take(500))
                     .put("status", step.status.name)
+                    .put("cancelled", step.cancelled)
                     // INPUT/RESULT/ERROR boxes survive a recreate
                     // too, capped tighter than the live broadcast
                     // so 30 steps cannot blow the saved-state
@@ -907,6 +908,7 @@ class MainActivity : AppCompatActivity() {
                         status = runCatching {
                             ChatItem.ToolStatus.valueOf(obj.optString("status"))
                         }.getOrDefault(ChatItem.ToolStatus.INFO),
+                        cancelled = obj.optBoolean("cancelled", false),
                         startedAtMs = obj.optLong("startedAt")
                             .takeIf { it > 0L },
                         finishedAtMs = obj.optLong("finishedAt")
@@ -915,7 +917,9 @@ class MainActivity : AppCompatActivity() {
                 )
             }
             if (steps.isNotEmpty() && currentSessionId.isNotBlank()) {
-                toolStepsBySession[currentSessionId] = steps
+                ActionHistoryRestore.stashSteps(
+                    toolStepsBySession, currentSessionId, steps,
+                )
             }
         }
     }
@@ -1975,6 +1979,65 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * One AGENT_EVENT tool broadcast as a step. "cancelled" maps
+     * to cancelled=true (⊘ Cancelled), never FAILED. Broadcasts
+     * carry no timestamps; stamp first-seen/finish here (adapter
+     * merge keeps the earliest start) so the panel shows real
+     * elapsed/duration.
+     */
+    private fun toolStepFromIntent(
+        intent: Intent,
+    ): ChatItem.ToolStep {
+        val (toolStatus, cancelled) =
+            ActionHistoryRestore.parseBroadcastStatus(
+                intent.getStringExtra(EXTRA_STATUS),
+            )
+        val nowMs = System.currentTimeMillis()
+        return ChatItem.ToolStep(
+            id = intent.getStringExtra(EXTRA_STEP_ID)
+                ?: UUID.randomUUID().toString(),
+            title = intent.getStringExtra(EXTRA_TITLE)
+                ?: intent.getStringExtra(EXTRA_TEXT)
+                ?: "Working…",
+            detail = intent.getStringExtra(EXTRA_DETAIL).orEmpty(),
+            status = toolStatus,
+            toolName = intent
+                .getStringExtra(EXTRA_TOOL_NAME).orEmpty(),
+            argumentsSummary = intent
+                .getStringExtra(EXTRA_ARGUMENTS).orEmpty(),
+            resultSummary = intent
+                .getStringExtra(EXTRA_RESULT).orEmpty(),
+            errorSummary = intent
+                .getStringExtra(EXTRA_ERROR).orEmpty(),
+            startedAtMs = nowMs,
+            finishedAtMs = if (
+                toolStatus == ChatItem.ToolStatus.RUNNING
+            ) {
+                null
+            } else {
+                nowMs
+            },
+            cancelled = cancelled,
+        )
+    }
+
+    /** Close still-RUNNING steps of the open chat + refresh its
+     *  stash, so a later switch-back cannot resurrect a spinner. */
+    private fun sweepRunningToolSteps() {
+        if (!::chatAdapter.isInitialized) return
+        chatAdapter.finishRunningToolSteps(
+            System.currentTimeMillis(),
+        )
+        if (currentSessionId.isNotBlank()) {
+            ActionHistoryRestore.stashSteps(
+                toolStepsBySession,
+                currentSessionId,
+                chatAdapter.toolSteps(),
+            )
+        }
+    }
+
     private fun onAgentEvent(intent: Intent) {
         val sessionId = intent.getStringExtra(EXTRA_SESSION_ID)
         // A malformed broadcast with no session must not append to
@@ -2009,11 +2072,39 @@ class MainActivity : AppCompatActivity() {
             // অন্য সেশনের ঘটনা: বর্তমান চ্যাটে ঢোকাই না; অবস্থা শুধু
             // প্যাসিভ লেবেল, এই চ্যাটের Send/Stop বদলায় না।
             when (intent.getStringExtra(EXTRA_TYPE)) {
+                "tool" -> {
+                    // Stash the other chat's live steps so opening
+                    // it mid-turn shows its Action history card;
+                    // the persisted transcript rebuilds it after
+                    // the turn (loadMessages) either way.
+                    ActionHistoryRestore.stashSteps(
+                        toolStepsBySession,
+                        sessionId,
+                        ActionHistoryRestore.mergeSteps(
+                            toolStepsBySession[sessionId].orEmpty(),
+                            listOf(toolStepFromIntent(intent)),
+                        ),
+                    )
+                    if (!agentWorking) {
+                        tvStatus.text = "Other chat busy"
+                    }
+                }
                 "done", "error" -> {
                     localWorkingChatIds.remove(sessionId)
                     localWorkingSinceMs.remove(sessionId)
                     retainedTurnBySession.remove(sessionId)
                     cancelledQueuedSessionIds.remove(sessionId)
+                    // Turn over: no stashed step may stay RUNNING.
+                    toolStepsBySession[sessionId]?.let { stashed ->
+                        ActionHistoryRestore.stashSteps(
+                            toolStepsBySession,
+                            sessionId,
+                            ActionHistoryRestore.sweepRunning(
+                                stashed,
+                                System.currentTimeMillis(),
+                            ),
+                        )
+                    }
                     refreshWorkingUi()
                 }
                 "user" -> {
@@ -2063,47 +2154,9 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             "tool" -> {
-                val toolStatus = when (
-                    intent.getStringExtra(EXTRA_STATUS)
-                ) {
-                    "done" -> ChatItem.ToolStatus.DONE
-                    "failed", "error" -> ChatItem.ToolStatus.FAILED
-                    "info" -> ChatItem.ToolStatus.INFO
-                    else -> ChatItem.ToolStatus.RUNNING
-                }
-                val nowMs = System.currentTimeMillis()
-                chatAdapter.upsertToolStep(
-                    ChatItem.ToolStep(
-                        id = intent.getStringExtra(EXTRA_STEP_ID)
-                            ?: UUID.randomUUID().toString(),
-                        title = intent.getStringExtra(EXTRA_TITLE)
-                            ?: intent.getStringExtra(EXTRA_TEXT)
-                            ?: "Working…",
-                        detail = intent.getStringExtra(EXTRA_DETAIL).orEmpty(),
-                        status = toolStatus,
-                        toolName = intent
-                            .getStringExtra(EXTRA_TOOL_NAME).orEmpty(),
-                        argumentsSummary = intent
-                            .getStringExtra(EXTRA_ARGUMENTS).orEmpty(),
-                        resultSummary = intent
-                            .getStringExtra(EXTRA_RESULT).orEmpty(),
-                        errorSummary = intent
-                            .getStringExtra(EXTRA_ERROR).orEmpty(),
-                        // Broadcasts carry no timestamps; stamp
-                        // first-seen/finish here (adapter merge
-                        // keeps the earliest start) so the panel
-                        // shows real elapsed/duration.
-                        startedAtMs = nowMs,
-                        finishedAtMs = if (
-                            toolStatus == ChatItem.ToolStatus.RUNNING
-                        ) {
-                            null
-                        } else {
-                            nowMs
-                        },
-                    ),
-                    currentSessionId,
-                )
+                val step = toolStepFromIntent(intent)
+                val toolStatus = step.status
+                chatAdapter.upsertToolStep(step, currentSessionId)
                 if (toolStatus == ChatItem.ToolStatus.RUNNING &&
                     thinkingFinishedSessionId != currentSessionId
                 ) {
@@ -2137,8 +2190,10 @@ class MainActivity : AppCompatActivity() {
                     // Consume the marker: leaving it swallowed a
                     // later genuine error for this chat (M2).
                     cancelledQueuedSessionIds.remove(currentSessionId)
+                    sweepRunningToolSteps()
                     return
                 }
+                sweepRunningToolSteps()
                 localWorkingChatIds.remove(currentSessionId)
                 localWorkingSinceMs.remove(currentSessionId)
                 retainedTurnBySession.remove(currentSessionId)
@@ -2170,6 +2225,9 @@ class MainActivity : AppCompatActivity() {
                     currentSessionId in cancelledQueuedSessionIds &&
                         currentSessionId !in localWorkingChatIds
                 cancelledQueuedSessionIds.remove(currentSessionId)
+                // Turn over: a step whose finish broadcast was
+                // missed must not spin forever in the card.
+                sweepRunningToolSteps()
                 localWorkingChatIds.remove(currentSessionId)
                 localWorkingSinceMs.remove(currentSessionId)
                 retainedTurnBySession.remove(currentSessionId)
@@ -3701,13 +3759,19 @@ class MainActivity : AppCompatActivity() {
             // text, restore the incoming chat's (or clear).
             stashComposerDraft()
             if (::chatAdapter.isInitialized) {
-                toolStepsBySession[currentSessionId] =
-                    chatAdapter.toolSteps()
+                ActionHistoryRestore.stashSteps(
+                    toolStepsBySession,
+                    currentSessionId,
+                    chatAdapter.toolSteps(),
+                )
                 // All thinking steps, not just the live row:
                 // preserved previous-turn thoughts belong to
                 // their turns' cards and must survive the switch.
                 thinkingBySession[currentSessionId] =
                     chatAdapter.thinkingSteps()
+                        .takeLast(
+                            ActionHistoryRestore.MAX_STEPS_PER_CHAT,
+                        )
             }
             currentSessionId = session.id
             publishForegroundChat()
@@ -3885,14 +3949,43 @@ class MainActivity : AppCompatActivity() {
             val liveSteps = chatAdapter.toolSteps().filter { step ->
                 snapshotSteps[step.id] != step
             }
-            val stepsById = LinkedHashMap<String, ChatItem.ToolStep>()
-            toolStepsBySession[sessionId].orEmpty()
-                .forEach { stepsById[it.id] = it }
-            if (snapshotIsThisChat) {
-                snapshotStepList.forEach { stepsById[it.id] = it }
+            // Restored (persisted) steps are the base; the live
+            // stash / on-screen / during-load steps merge over
+            // them by id (terminal beats RUNNING either way, so a
+            // missed finish broadcast cannot resurrect a spinner
+            // and a live finish is never erased by a stale row).
+            val restoredSteps =
+                items.filterIsInstance<ChatItem.ToolStep>()
+            val liveOverlay = toolStepsBySession[sessionId].orEmpty() +
+                (if (snapshotIsThisChat) {
+                    snapshotStepList
+                } else {
+                    emptyList()
+                }) + liveSteps
+            val mergedSteps = ActionHistoryRestore.mergeSteps(
+                restoredSteps, liveOverlay,
+            )
+            // No live turn for this chat (relaunch after process
+            // death, background turn already over): a step still
+            // RUNNING never finished — close it as interrupted
+            // instead of spinning forever.
+            val serviceState = AgentWorkService.state.value
+            val turnActive = runningChatId == sessionId ||
+                sessionId in localWorkingChatIds ||
+                (serviceState.running &&
+                    serviceState.chatId == sessionId) ||
+                sessionId in serviceState.queuedChatIds ||
+                App.activeCallSessionId == sessionId
+            val steps = if (turnActive) {
+                mergedSteps
+            } else {
+                ActionHistoryRestore.sweepRunning(
+                    mergedSteps, System.currentTimeMillis(),
+                )
             }
-            liveSteps.forEach { stepsById[it.id] = it }
-            val steps = stepsById.values.toList()
+            ActionHistoryRestore.stashSteps(
+                toolStepsBySession, sessionId, steps,
+            )
             // Thinking steps survive the submit (they are not in
             // the persisted messages): switch-away stash, then
             // same-chat on-screen thoughts, then anything
@@ -3922,7 +4015,8 @@ class MainActivity : AppCompatActivity() {
             // so each turn groups into its own Action history
             // card instead of one merged card at the bottom.
             chatAdapter.submit(
-                items + appendedTail + steps + thinking, sessionId,
+                loadedMessages + appendedTail + steps + thinking,
+                sessionId,
             )
             displayedSessionId = sessionId
             // Adapter now shows this chat: re-sync working state
@@ -6327,10 +6421,21 @@ class MainActivity : AppCompatActivity() {
         }.getOrDefault(false)
         if (!canServe) return emptyList()
         val cached = loadCachedMessages(sessionId).toList()
-        val stored = runCatching {
+        // Durable Action history: rebuild tool steps from the
+        // persisted transcript (blank-content assistant records
+        // still carry their toolCalls), so kill/relaunch and
+        // background/other-chat turns keep their cards. The
+        // caller merges these by id over the live stash and
+        // sweeps still-RUNNING steps when no turn is live.
+        val storedRaw = runCatching {
             sync.storedMessagesForCurrentAccount(
                 sessionId, MAX_CACHED_MESSAGES,
             )
+        }.getOrDefault(emptyList())
+        val restoredSteps =
+            ActionHistoryRestore.stepsFromMessages(storedRaw)
+        val stored = runCatching {
+            storedRaw
                 .filter { it.content.isNotBlank() }
                 .map { message ->
                     ChatItem.Message(
@@ -6348,7 +6453,7 @@ class MainActivity : AppCompatActivity() {
                 }
         }.getOrDefault(emptyList())
         if (sessionId in deletedSessionIds) return emptyList()
-        if (stored.isEmpty()) return cached
+        if (stored.isEmpty()) return cached + restoredSteps
         val unmatched = cached.toMutableList()
         val merged = stored.map { message ->
             // Match tiers: shared id, then exact role+text (closest
@@ -6400,9 +6505,11 @@ class MainActivity : AppCompatActivity() {
         }
         // Cache-only leftovers (blank chip bubbles included) join in
         // timestamp order; duplicates already matched above are gone.
+        // Restored steps ride along; submit interleaves them into
+        // their turns by timestamp.
         return (merged + unmatched)
             .sortedBy { it.timestampMs }
-            .takeLast(MAX_CACHED_MESSAGES)
+            .takeLast(MAX_CACHED_MESSAGES) + restoredSteps
     }
 
     private fun persistMessage(item: ChatItem.Message) {
