@@ -1236,7 +1236,10 @@ class SessionStore(private val dir: File) {
                     }
                     log(BuildEventType.SKILL_LOAD, skill)
                 }
-                "delegate_slices" -> log(BuildEventType.OMO, call.summary)
+                // Stored records keep the original name, so the
+                // site alias logs as OMO exactly like canonical.
+                "delegate_slices", "omo_coordinate" ->
+                    log(BuildEventType.OMO, call.summary)
                 "write_file", "edit_file" -> {
                     val path = args?.optString("path", "")?.trim().orEmpty()
                     if (path.isNotBlank() &&

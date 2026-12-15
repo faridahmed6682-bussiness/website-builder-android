@@ -62,6 +62,7 @@ object AgentTools {
      */
     val FORBIDDEN_FOR_SUBAGENTS: Set<String> = setOf(
         "delegate_slices", // depth = 1: subagents do not dispatch subagents
+        "omo_coordinate", // site alias of delegate_slices, same fence
         "ask_question",    // only the coordinator talks to the user
         "deploy",
         "push",

@@ -79,7 +79,12 @@ fun interface ExtraImageFetcher {
  * Site-name aliases (`multi_replace_file_content`, `move`,
  * `generate_image_pollinations`) are accepted by [execute] via
  * [canonical] but never advertised, so a model replaying site habits
- * still lands on the one canonical implementation.
+ * still lands on the one canonical implementation. The site's
+ * `omo_coordinate` (Architect -> Executor -> Reviewer handoff) is
+ * likewise an alias, of `delegate_slices` (ToolDefs owns that tool;
+ * it is deliberately NOT in [NAMES], so dispatch never routes it to
+ * [execute] here): [normalizeArgs] translates its
+ * task/context/subAgents arguments into goal/architecture/slices.
  */
 object ExtraBuildTools {
 
@@ -97,11 +102,18 @@ object ExtraBuildTools {
         MOVE_FILE, DELETE_DIR, GENERATE_IMAGE, PLAN,
     )
 
+    /** Site OmO handoff tool; alias of `delegate_slices`. */
+    const val OMO_COORDINATE = "omo_coordinate"
+
     /** Site spellings accepted at dispatch, never advertised. */
     val ALIASES: Map<String, String> = mapOf(
         "multi_replace_file_content" to MULTI_REPLACE,
         "move" to MOVE_FILE,
         "generate_image_pollinations" to GENERATE_IMAGE,
+        // Literal, not ToolDefs.DELEGATE_SLICES: ToolDefs folds
+        // NAMES into its own init, so referencing it here would
+        // make the two objects' initialisation circular.
+        OMO_COORDINATE to "delegate_slices",
     )
 
     fun canonical(name: String): String = ALIASES[name] ?: name
@@ -135,7 +147,26 @@ object ExtraBuildTools {
             "AspectRatio" to "aspect_ratio",
         ),
         PLAN to mapOf("goal" to "title"),
+        // No delegate_slices entry: omo_coordinate translation
+        // (task/context/subAgents) is not a one-key rename, so
+        // normalizeDelegateArgs handles it separately.
     )
+
+    /** Site sub-agent names -> app slice role ids. */
+    private val OMO_ROLE_ALIASES: Map<String, String> = mapOf(
+        "architect" to "planner",
+        "executor" to "coder",
+        "reviewer" to "reviewer",
+        // Canonical role ids pass through as themselves.
+        "planner" to "planner",
+        "coder" to "coder",
+        "research" to "research",
+        "tester" to "tester",
+    )
+
+    /** Default OmO handoff when no subAgents are named. */
+    private val OMO_DEFAULT_ROLES: List<String> =
+        listOf("planner", "coder", "reviewer")
 
     /** Nested site spellings inside one multi_replace chunk. */
     private val CHUNK_ARG_ALIASES: Map<String, String> = mapOf(
@@ -154,6 +185,9 @@ object ExtraBuildTools {
      */
     fun normalizeArgs(name: String, args: JsonValue.Obj): JsonValue.Obj {
         val tool = canonical(name)
+        if (tool == "delegate_slices") {
+            return normalizeDelegateArgs(args)
+        }
         val aliases = ARG_ALIASES[tool] ?: return args
         if (args.entries.keys.none { it in aliases }) return args
         val out = LinkedHashMap<String, JsonValue>()
@@ -197,6 +231,186 @@ object ExtraBuildTools {
             }
         }
         return JsonValue.Obj(out)
+    }
+
+    /**
+     * Translate a site `omo_coordinate` call
+     * (`task`/`context`/`subAgents`) into the canonical
+     * `delegate_slices` shape (`goal`/`architecture`/`slices`).
+     * Also runs for a canonical `delegate_slices` call carrying
+     * site-spelled keys. Rules, mirroring [normalizeArgs]:
+     *  - Canonical keys win: a present `goal`/`architecture`/
+     *    `slices` is kept verbatim and the site spelling dropped,
+     *    so both-spellings calls can never smuggle a second goal
+     *    or slice set past the gates that read the canonical keys.
+     *  - `slices` is synthesised from `subAgents` only when the
+     *    canonical key is absent: each named sub-agent becomes one
+     *    slice (Architect->planner, Executor->coder,
+     *    Reviewer->reviewer; canonical role ids pass through),
+     *    chained with `depends_on` in handoff order. Absent or
+     *    empty `subAgents` synthesises the default
+     *    planner -> coder -> reviewer handoff.
+     *  - Unknown is refused, never silently coerced: unknown
+     *    top-level keys are kept (argument validation refuses
+     *    them), an unknown sub-agent name becomes a slice with
+     *    that raw role (validation refuses unknown roles), and a
+     *    malformed `subAgents` (not an array of non-blank strings)
+     *    is kept verbatim (validation refuses the unknown key).
+     *    This function must not throw: the loop-signature path
+     *    calls it before dispatch, outside the tool-error handler.
+     *  - A purely canonical call (no site keys) passes through
+     *    unchanged.
+     *
+     * Synthesised slices carry no `files` (the site call names
+     * none): planner/reviewer/research slices run as-is, while a
+     * synthesised coder/tester slice is refused by delegate
+     * validation ("needs a non-empty file set") until the
+     * coordinator re-issues `delegate_slices` with assigned
+     * files — inventing a write set here would be worse.
+     */
+    private fun normalizeDelegateArgs(
+        args: JsonValue.Obj,
+    ): JsonValue.Obj {
+        val siteKeys = setOf("task", "context", "subAgents")
+        if (args.entries.keys.none { it in siteKeys }) return args
+        val out = LinkedHashMap<String, JsonValue>()
+        // Canonical (and unknown) keys first so they win.
+        for ((key, value) in args.entries) {
+            if (key !in siteKeys) out[key] = value
+        }
+        if ("goal" !in out) {
+            args.entries["task"]?.let { out["goal"] = it }
+        }
+        if ("architecture" !in out) {
+            args.entries["context"]?.let { out["architecture"] = it }
+        }
+        if ("slices" !in out) {
+            val subAgents = args.entries["subAgents"]
+            val names: List<String>? = when {
+                subAgents == null -> OMO_DEFAULT_ROLES
+                subAgents.asArray() == null -> null
+                else -> {
+                    val items = subAgents.asArray()!!.items
+                    val strings = items.map {
+                        it.asStringOrNull()?.trim()
+                    }
+                    if (strings.any { it.isNullOrBlank() }) {
+                        null
+                    } else if (strings.isEmpty()) {
+                        OMO_DEFAULT_ROLES
+                    } else {
+                        strings.filterNotNull()
+                    }
+                }
+            }
+            if (names == null) {
+                // Malformed: keep verbatim for validation to refuse.
+                out["subAgents"] = subAgents!!
+            } else {
+                out["slices"] = JsonValue.Arr(
+                    synthesiseOmoSlices(
+                        names,
+                        out["goal"]?.asStringOrNull().orEmpty(),
+                    ),
+                )
+            }
+        }
+        return JsonValue.Obj(out)
+    }
+
+    /** One chained slice per named sub-agent, in handoff order. */
+    private fun synthesiseOmoSlices(
+        names: List<String>,
+        goal: String,
+    ): List<JsonValue> {
+        // Prompt excerpt only: the full goal rides in `goal`;
+        // slice prompts are capped well below the goal cap.
+        val goalExcerpt = goal.trim().take(1_200)
+            .ifBlank { "(see the batch goal)" }
+        val usedIds = HashSet<String>()
+        var previousId: String? = null
+        return names.map { raw ->
+            val role = OMO_ROLE_ALIASES[raw.lowercase()] ?: raw
+            val baseId = if (role in OMO_ROLE_ALIASES.values) {
+                role
+            } else {
+                "slice"
+            }
+            var id = baseId
+            var suffix = 2
+            while (!usedIds.add(id)) {
+                id = "$baseId-${suffix++}"
+            }
+            val (title, prompt, acceptance) = when (role) {
+                "planner" -> Triple(
+                    "Plan the work (Architect)",
+                    "You are the Architect in an OmO handoff. " +
+                        "Produce the plan for this task: " +
+                        "architecture, file layout, contracts " +
+                        "between parts, and the order of work. " +
+                        "Task: $goalExcerpt",
+                    "A concrete plan naming files, contracts " +
+                        "and work order.",
+                )
+                "coder" -> Triple(
+                    "Implement the plan (Executor)",
+                    "You are the Executor in an OmO handoff. " +
+                        "Implement the task following the " +
+                        "planner's plan in your dependency " +
+                        "context, writing only your assigned " +
+                        "files. Task: $goalExcerpt",
+                    "Assigned files implement the plan and " +
+                        "match its contracts.",
+                )
+                "reviewer" -> Triple(
+                    "Review the result (Reviewer)",
+                    "You are the Reviewer in an OmO handoff. " +
+                        "Review the preceding slices' results " +
+                        "against the task: correctness, " +
+                        "edge cases and gaps. Report findings; " +
+                        "do not rewrite files. Task: $goalExcerpt",
+                    "A verdict with concrete findings, or an " +
+                        "explicit pass.",
+                )
+                "tester" -> Triple(
+                    "Verify the result (Tester)",
+                    "You are the Tester in an OmO handoff. " +
+                        "Verify the preceding slices' results " +
+                        "against the task and report what " +
+                        "passes and what fails. Task: $goalExcerpt",
+                    "A pass/fail verdict per acceptance point.",
+                )
+                "research" -> Triple(
+                    "Research the task",
+                    "You are the Researcher in an OmO " +
+                        "handoff. Investigate what the task " +
+                        "needs and report concrete findings. " +
+                        "Task: $goalExcerpt",
+                    "Concrete findings the next slice can " +
+                        "build on.",
+                )
+                else -> Triple(
+                    "Coordinate sub-agent",
+                    "Carry out your part of this task: " +
+                        goalExcerpt,
+                    "Your part of the task is done and " +
+                        "summarised.",
+                )
+            }
+            val slice = LinkedHashMap<String, JsonValue>()
+            slice["id"] = JsonValue.Str(id)
+            slice["role"] = JsonValue.Str(role)
+            slice["title"] = JsonValue.Str(title)
+            slice["prompt"] = JsonValue.Str(prompt)
+            slice["acceptance"] = JsonValue.Str(acceptance)
+            previousId?.let {
+                slice["depends_on"] = JsonValue.Arr(
+                    listOf(JsonValue.Str(it)),
+                )
+            }
+            previousId = id
+            JsonValue.Obj(slice)
+        }
     }
 
     /** Pure reads of project files (private-data reads, no writes). */

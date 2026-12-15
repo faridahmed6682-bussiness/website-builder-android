@@ -68,8 +68,18 @@ class SliceAToolsTest {
         )
         // Canonical names are the advertised set the allowlist
         // gate checks; aliases themselves are never advertised.
+        // omo_coordinate canonicalises to delegate_slices, which
+        // ToolDefs owns (not an ExtraBuildTools.NAMES tool).
+        assertEquals(
+            ToolDefs.DELEGATE_SLICES,
+            ExtraBuildTools.canonical("omo_coordinate"),
+        )
         for ((alias, canonical) in ExtraBuildTools.ALIASES) {
-            assertTrue(canonical in ExtraBuildTools.NAMES)
+            assertTrue(
+                canonical in ExtraBuildTools.NAMES ||
+                    canonical == ToolDefs.DELEGATE_SLICES,
+            )
+            assertTrue(canonical in ToolDefs.ALL_TOOL_NAMES)
             assertFalse(alias in ToolDefs.ALL_TOOL_NAMES)
         }
     }
