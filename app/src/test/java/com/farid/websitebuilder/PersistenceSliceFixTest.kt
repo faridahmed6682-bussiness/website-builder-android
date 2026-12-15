@@ -103,6 +103,7 @@ class PersistenceSliceFixTest {
     @Test
     fun `secret in category context or title is refused`() {
         val store = MemoryToolStore(
+            currentOwnerHash = { "owner-a-hash" },
             dir = File(tmp.root, "mem"), clock = { 1_700_000_000_000L },
         )
         val secret = "sk-" + "a".repeat(24)
@@ -128,6 +129,7 @@ class PersistenceSliceFixTest {
     fun `colliding generated ids are regenerated unique`() {
         var calls = 0
         val store = MemoryToolStore(
+            currentOwnerHash = { "owner-a-hash" },
             dir = File(tmp.root, "mem"),
             clock = { 1_700_000_000_000L },
             // First two generations collide; third differs.
@@ -146,13 +148,13 @@ class PersistenceSliceFixTest {
     fun `complete tmp write recovers when main file is missing`() {
         val dir = File(tmp.root, "mem")
         var now = 1_700_000_000_000L
-        val store = MemoryToolStore(dir = dir, clock = { now })
+        val store = MemoryToolStore(dir = dir, clock = { now }, currentOwnerHash = { "owner-a-hash" })
         store.saveMemory("durable fact")
         // Simulate kill after tmp fsync, before/without the rename
         // landing: only the tmp copy remains.
         val main = File(dir, MemoryToolStore.FILE_NAME)
         assertTrue(main.renameTo(File(dir, "store.json.tmp-12345")))
-        val reopened = MemoryToolStore(dir = dir, clock = { now })
+        val reopened = MemoryToolStore(dir = dir, clock = { now }, currentOwnerHash = { "owner-a-hash" })
         assertEquals(
             listOf("durable fact"),
             reopened.readMemories().map { it.text },
@@ -165,6 +167,7 @@ class PersistenceSliceFixTest {
         var now = 1_700_000_000_000L
         var counter = 0
         val store = MemoryToolStore(
+            currentOwnerHash = { "owner-a-hash" },
             dir = File(tmp.root, "mem"),
             clock = { now },
             idGen = { prefix -> "$prefix-${++counter}" },
@@ -181,6 +184,7 @@ class PersistenceSliceFixTest {
     @Test
     fun `context block honours a tiny cap`() {
         val store = MemoryToolStore(
+            currentOwnerHash = { "owner-a-hash" },
             dir = File(tmp.root, "mem"), clock = { 1_700_000_000_000L },
         )
         store.saveMemory("a fact worth remembering")
@@ -191,9 +195,11 @@ class PersistenceSliceFixTest {
     fun `extreme reminder time is refused and not persisted`() {
         val now = 1_700_000_000_000L
         val store = MemoryToolStore(
+            currentOwnerHash = { "owner-a-hash" },
             dir = File(tmp.root, "mem"), clock = { now },
         )
         val executor = MemoryToolExecutor(
+            currentOwnerHash = { "owner-a-hash" },
             store = store,
             scheduler = object : ReminderScheduler {
                 override fun schedule(reminder: ReminderEntry) = Unit

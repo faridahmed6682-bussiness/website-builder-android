@@ -46,6 +46,7 @@ class MemoryToolsTest {
         maxGoals: Int = MemoryToolStore.MAX_GOALS,
         maxPendingReminders: Int =
             MemoryToolStore.MAX_PENDING_REMINDERS,
+        owner: () -> String? = { OWNER_A },
     ): MemoryToolStore = MemoryToolStore(
         dir = dir,
         clock = { now },
@@ -53,6 +54,7 @@ class MemoryToolsTest {
         maxMemories = maxMemories,
         maxGoals = maxGoals,
         maxPendingReminders = maxPendingReminders,
+        currentOwnerHash = owner,
     )
 
     private class FakeScheduler : ReminderScheduler {
@@ -75,8 +77,10 @@ class MemoryToolsTest {
     private fun executor(
         store: MemoryToolStore,
         scheduler: FakeScheduler = FakeScheduler(),
+        owner: () -> String? = { OWNER_A },
     ): MemoryToolExecutor = MemoryToolExecutor(
         store = store, scheduler = scheduler, clock = { now },
+        currentOwnerHash = owner,
     )
 
     private fun args(json: String): JsonValue.Obj =
@@ -748,4 +752,240 @@ class MemoryToolsTest {
         assertEquals(2, s.memoryCount())
     }
 
+
+    // ------------------------------------------------------ owner gate
+
+    @Test
+    fun ownerIsolationAcrossAccountsAndSignedOut() {
+        val dir = tempDir()
+        var owner: String? = OWNER_A
+        val s = store(dir, owner = { owner })
+        s.saveMemory("A private fact", pinned = true)
+        s.saveLesson("A lesson")
+        val goal = s.saveGoal("A goal").entry
+        val reminder = s.addReminder("A reminder", now + 60_000)
+        assertEquals(OWNER_A, s.readMemories().single().ownerUidHash)
+
+        // Account B: nothing of A's is visible, countable or
+        // mutable, and the same text saves as B's own row.
+        owner = OWNER_B
+        assertTrue(s.readMemories().isEmpty())
+        assertTrue(s.readLessons().isEmpty())
+        assertTrue(s.listGoals().isEmpty())
+        assertTrue(s.listReminders(status = null).isEmpty())
+        assertEquals(0, s.memoryCount())
+        assertEquals("", s.contextBlock())
+        assertNull(s.reminder(reminder.id))
+        assertFalse(s.cancelReminder(reminder.id))
+        assertFalse(s.markReminderFired(reminder.id, delivered = true))
+        try {
+            s.saveGoal("renamed", id = goal.id)
+            fail("another owner's goal id must read as unknown")
+        } catch (expected: IllegalArgumentException) {
+        }
+        val bSaved = s.saveMemory("A private fact")
+        assertFalse(bSaved.deduped)
+        assertEquals(OWNER_B, bSaved.entry.ownerUidHash)
+
+        // Signed out: reads/context empty, writes refused, dispatch
+        // refused, no reminder re-arm.
+        owner = null
+        assertTrue(s.readMemories().isEmpty())
+        assertEquals("", s.contextBlock())
+        assertNull(s.reminder(reminder.id))
+        try {
+            s.saveMemory("signed-out fact")
+            fail("signed-out save must be refused")
+        } catch (expected: IllegalStateException) {
+        }
+        val scheduler = FakeScheduler()
+        val ex = executor(s, scheduler, owner = { owner })
+        assertEquals("", ex.contextBlock())
+        assertEquals(0, ex.reschedulePending())
+        try {
+            runBlocking {
+                ex.execute(MemoryTools.READ_MEMORY, args("{}"))
+            }
+            fail("signed-out dispatch must be refused")
+        } catch (expected: IllegalArgumentException) {
+        }
+        // Explicit signed-out turn owner refuses even when the
+        // executor's current account is signed in.
+        owner = OWNER_A
+        try {
+            runBlocking {
+                ex.execute(
+                    MemoryTools.READ_MEMORY, args("{}"),
+                    ownerUidHash = "",
+                )
+            }
+            fail("explicit signed-out turn must be refused")
+        } catch (expected: IllegalArgumentException) {
+        }
+
+        // Back as A: A's rows intact (B's save/cancel attempts and
+        // the signed-out session touched none of them).
+        assertEquals(
+            listOf("A private fact"),
+            s.readMemories().map { it.text },
+        )
+        assertTrue(s.contextBlock().contains("A private fact"))
+        assertEquals(
+            ReminderStatus.PENDING, s.reminder(reminder.id)?.status,
+        )
+        assertEquals(1, ex.reschedulePending())
+        assertEquals(
+            listOf(reminder.id), scheduler.scheduled.map { it.id },
+        )
+    }
+
+    @Test
+    fun perOwnerCapsDoNotEvictOtherAccount() {
+        val dir = tempDir()
+        var owner: String? = OWNER_A
+        val s = store(dir, maxMemories = 1, owner = { owner })
+        s.saveMemory("A only fact")
+        owner = OWNER_B
+        s.saveMemory("B only fact")
+        assertEquals(
+            listOf("B only fact"), s.readMemories().map { it.text },
+        )
+        owner = OWNER_A
+        assertEquals(
+            listOf("A only fact"), s.readMemories().map { it.text },
+        )
+    }
+
+    @Test
+    fun legacyUnownedRowsClaimedByFirstSignedInOwnerOnly() {
+        val dir = tempDir()
+        dir.mkdirs()
+        val file = File(dir, MemoryToolStore.FILE_NAME)
+        file.writeText(
+            """{"version":1,
+              "memories":[{"id":"mem-1","text":"legacy fact",
+                "createdAtMs":1,"updatedAtMs":2}],
+              "lessons":[{"id":"les-1","text":"legacy lesson",
+                "createdAtMs":1,"updatedAtMs":2}],
+              "goals":[{"id":"goal-1","title":"legacy goal",
+                "status":"active","createdAtMs":1,"updatedAtMs":2}],
+              "reminders":[{"id":"rem-1","text":"legacy reminder",
+                "dueAtMs":${now + 60_000},"status":"pending",
+                "createdAtMs":1}]}
+            """.trimIndent(),
+            Charsets.UTF_8,
+        )
+        // Signed out: hidden, and the file is not stamped/claimed.
+        val signedOut = store(dir, owner = { null })
+        assertTrue(signedOut.readMemories().isEmpty())
+        assertEquals("", signedOut.contextBlock())
+        assertTrue(signedOut.listReminders(status = null).isEmpty())
+        assertFalse(file.readText(Charsets.UTF_8).contains("ownerUidHash"))
+
+        // First signed-in owner claims the legacy rows; the stamp
+        // persists, so account B afterwards sees none of them.
+        val a = store(dir, owner = { OWNER_A })
+        assertEquals(
+            listOf("legacy fact"), a.readMemories().map { it.text },
+        )
+        assertEquals(OWNER_A, a.readMemories().single().ownerUidHash)
+        assertTrue(
+            file.readText(Charsets.UTF_8).contains(OWNER_A),
+        )
+        val b = store(dir, owner = { OWNER_B })
+        assertTrue(b.readMemories().isEmpty())
+        assertTrue(b.readLessons().isEmpty())
+        assertTrue(b.listGoals().isEmpty())
+        assertTrue(b.listReminders(status = null).isEmpty())
+        assertEquals(
+            listOf("legacy reminder"),
+            a.listReminders().map { it.text },
+        )
+    }
+
+    // ---------------------------------------------------- secret fence
+
+    @Test
+    fun secretRowsAreDroppedOnLoadNotReplayed() {
+        val dir = tempDir()
+        dir.mkdirs()
+        val secret = "xsk-" + "a".repeat(24)
+        File(dir, MemoryToolStore.FILE_NAME).writeText(
+            """{"version":2,
+              "memories":[
+                {"id":"mem-1","text":"clean fact","createdAtMs":1,
+                 "updatedAtMs":2,"ownerUidHash":"$OWNER_A"},
+                {"id":"mem-2","text":"note $secret","createdAtMs":1,
+                 "updatedAtMs":2,"ownerUidHash":"$OWNER_A"},
+                {"id":"mem-3","text":"category secret",
+                 "category":"$secret","createdAtMs":1,
+                 "updatedAtMs":2,"ownerUidHash":"$OWNER_A"}],
+              "lessons":[
+                {"id":"les-1","text":"clean lesson","createdAtMs":1,
+                 "updatedAtMs":2,"ownerUidHash":"$OWNER_A"},
+                {"id":"les-2","text":"lesson","context":"$secret",
+                 "createdAtMs":1,"updatedAtMs":2,
+                 "ownerUidHash":"$OWNER_A"}],
+              "goals":[
+                {"id":"goal-1","title":"clean goal","createdAtMs":1,
+                 "updatedAtMs":2,"ownerUidHash":"$OWNER_A"},
+                {"id":"goal-2","title":"goal","detail":"$secret",
+                 "createdAtMs":1,"updatedAtMs":2,
+                 "ownerUidHash":"$OWNER_A"}],
+              "reminders":[
+                {"id":"rem-1","text":"clean reminder",
+                 "dueAtMs":${now + 60_000},"status":"pending",
+                 "createdAtMs":1,"ownerUidHash":"$OWNER_A"},
+                {"id":"rem-2","text":"reminder","title":"$secret",
+                 "dueAtMs":${now + 60_000},"status":"pending",
+                 "createdAtMs":1,"ownerUidHash":"$OWNER_A"}]}
+            """.trimIndent(),
+            Charsets.UTF_8,
+        )
+        val s = store(dir)
+        assertEquals(
+            listOf("clean fact"), s.readMemories().map { it.text },
+        )
+        assertEquals(
+            listOf("clean lesson"), s.readLessons().map { it.text },
+        )
+        assertEquals(
+            listOf("clean goal"), s.listGoals().map { it.title },
+        )
+        assertEquals(
+            listOf("clean reminder"),
+            s.listReminders(status = null).map { it.text },
+        )
+        assertFalse(s.contextBlock().contains("sk-"))
+        // The next write persists the cleaned document: the secret
+        // rows are gone from disk, not just hidden.
+        s.saveMemory("another clean fact")
+        val onDisk = File(dir, MemoryToolStore.FILE_NAME)
+            .readText(Charsets.UTF_8)
+        assertFalse(onDisk.contains(secret))
+        assertTrue(onDisk.contains("clean fact"))
+    }
+
+    @Test
+    fun gluedPrefixSecretsAreRefusedAtSave() {
+        val s = store(tempDir())
+        for (text in listOf(
+            "note xsk-" + "a".repeat(24),
+            "note xghp_" + "a".repeat(24),
+            "note xAIza" + "a".repeat(24),
+            "xpassword: hunter2value",
+        )) {
+            try {
+                s.saveMemory(text)
+                fail("glued-prefix secret must be refused: $text")
+            } catch (expected: IllegalArgumentException) {
+            }
+        }
+        assertEquals(0, s.memoryCount())
+    }
+
+    private companion object {
+        const val OWNER_A = "owner-a-hash"
+        const val OWNER_B = "owner-b-hash"
+    }
 }

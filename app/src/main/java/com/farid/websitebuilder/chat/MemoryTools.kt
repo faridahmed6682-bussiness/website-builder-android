@@ -44,17 +44,25 @@ import java.util.concurrent.TimeUnit
  * no exact-alarm permission are needed; Doze may still defer delivery
  * somewhat, which the tool description states honestly).
  *
- * This is the GLOBAL store: it complements, and does not replace, the
- * per-chat memory notes in [ChatWorkspaceStore]. Nothing here is
- * per-account: entries are device-local user data, so the wiring layer
- * should treat reads as private data (like file reads) for exfiltration
- * gating, and must not advertise the tools to subagents.
+ * This is the cross-chat store: it complements, and does not replace,
+ * the per-chat memory notes in [ChatWorkspaceStore]. Every entry is
+ * stamped with its owning account's uid hash ([ownerUidHash], hash
+ * only, like the chat-notes marker) and every read/write/context/
+ * reminder path is gated on the current owner: another account — and
+ * signed-out, which gets nothing — never sees, counts, evicts or
+ * fires the first account's rows. Legacy unowned rows (pre-stamp
+ * store) are claimed by the first signed-in owner to touch the store
+ * and hidden from everyone until then; they are never assigned to a
+ * signed-out session. The wiring layer must still treat reads as
+ * private data (like file reads) for exfiltration gating, and must
+ * not advertise the tools to subagents.
  *
  * Safety: secret-shaped text (API keys, private keys) is refused at
- * save time — durable memory is replayed into prompts and must never
- * become a credential stash. Caps bound every list; a corrupt store
- * file is quarantined (renamed aside, never silently overwritten) and
- * reported in read results.
+ * save time AND dropped row-wise at load time (a hand-edited or
+ * pre-fence store must not replay a credential into prompts) —
+ * durable memory must never become a credential stash. Caps bound
+ * every list per owner; a corrupt store file is quarantined (renamed
+ * aside, never silently overwritten) and reported in read results.
  */
 
 // ------------------------------------------------------------------ models
@@ -66,6 +74,8 @@ data class MemoryEntry(
     val pinned: Boolean = false,
     val createdAtMs: Long,
     val updatedAtMs: Long,
+    /** Owning account uid hash; "" only on a legacy unclaimed row. */
+    val ownerUidHash: String = "",
 )
 
 data class LessonEntry(
@@ -74,6 +84,8 @@ data class LessonEntry(
     val context: String = "",
     val createdAtMs: Long,
     val updatedAtMs: Long,
+    /** Owning account uid hash; "" only on a legacy unclaimed row. */
+    val ownerUidHash: String = "",
 )
 
 enum class GoalStatus { ACTIVE, DONE, CANCELLED }
@@ -85,6 +97,8 @@ data class GoalEntry(
     val status: GoalStatus = GoalStatus.ACTIVE,
     val createdAtMs: Long,
     val updatedAtMs: Long,
+    /** Owning account uid hash; "" only on a legacy unclaimed row. */
+    val ownerUidHash: String = "",
 )
 
 enum class ReminderStatus { PENDING, FIRED, CANCELLED }
@@ -99,6 +113,8 @@ data class ReminderEntry(
     val firedAtMs: Long = 0L,
     /** True only when the notification was actually handed to the OS. */
     val delivered: Boolean = false,
+    /** Owning account uid hash; "" only on a legacy unclaimed row. */
+    val ownerUidHash: String = "",
 )
 
 /** Result of a save that may have de-duplicated onto an existing row. */
@@ -122,9 +138,18 @@ class MemoryToolStore(
     private val maxLessons: Int = MAX_LESSONS,
     private val maxGoals: Int = MAX_GOALS,
     private val maxPendingReminders: Int = MAX_PENDING_REMINDERS,
+    /**
+     * Signed-in account's owner uid hash, resolved per call (the
+     * account can switch under a shared store). Null/blank/garbage =
+     * signed out, which gets nothing — never "anyone". The default
+     * fails closed; production wiring passes the Firebase-backed
+     * resolver, tests pass a fake owner.
+     */
+    private val currentOwnerHash: () -> String? = { null },
 ) {
     constructor(context: Context) : this(
         File(context.applicationContext.filesDir, DIR_NAME),
+        currentOwnerHash = { ChatSync.currentOwnerHashOrNull() },
     )
 
     init {
@@ -145,6 +170,82 @@ class MemoryToolStore(
     var recoveredCorruptFile: String? = null
         private set
 
+    /**
+     * Effective owner for one call: an explicit [explicit] hash wins
+     * (a queued turn resumed after an account switch must act for
+     * its own account, "" = that turn was signed out); null resolves
+     * the currently signed-in account. Anything unusable reads as
+     * signed out ("") so every gate below fails closed.
+     */
+    private fun resolveOwner(explicit: String?): String =
+        (explicit ?: runCatching { currentOwnerHash() }.getOrNull())
+            ?.trim()
+            ?.takeIf { owner ->
+                owner.isNotEmpty() && owner.length <= MAX_OWNER_CHARS &&
+                    owner.none { it.isWhitespace() || it.isISOControl() }
+            }
+            ?: ""
+
+    private fun requireOwner(explicit: String?): String =
+        resolveOwner(explicit).ifBlank {
+            throw IllegalStateException(
+                "Memory tools need a signed-in account; nothing " +
+                    "was saved or read while signed out.",
+            )
+        }
+
+    /**
+     * Load the full document for [owner] (LOCK held), claiming any
+     * legacy unowned rows for that signed-in owner and persisting
+     * the stamp so no later account can claim them instead. A
+     * signed-out load claims nothing and leaves the file untouched:
+     * unclaimed rows stay hidden until an owner signs in. Other
+     * owners' rows ride along untouched so a write never drops them.
+     */
+    private fun loadForOwnerLocked(owner: String): Doc {
+        val doc = loadLocked()
+        if (owner.isBlank()) return doc
+        var claimed = false
+        doc.memories.replaceAll { row ->
+            if (row.ownerUidHash.isBlank()) {
+                claimed = true
+                row.copy(ownerUidHash = owner)
+            } else {
+                row
+            }
+        }
+        doc.lessons.replaceAll { row ->
+            if (row.ownerUidHash.isBlank()) {
+                claimed = true
+                row.copy(ownerUidHash = owner)
+            } else {
+                row
+            }
+        }
+        doc.goals.replaceAll { row ->
+            if (row.ownerUidHash.isBlank()) {
+                claimed = true
+                row.copy(ownerUidHash = owner)
+            } else {
+                row
+            }
+        }
+        doc.reminders.replaceAll { row ->
+            if (row.ownerUidHash.isBlank()) {
+                claimed = true
+                row.copy(ownerUidHash = owner)
+            } else {
+                row
+            }
+        }
+        if (claimed) {
+            // Best-effort persist: the in-memory claim already gates
+            // this call; a failed write re-claims on the next load.
+            runCatching { writeLocked(doc) }
+        }
+        return doc
+    }
+
     private data class Doc(
         val memories: MutableList<MemoryEntry> = mutableListOf(),
         val lessons: MutableList<LessonEntry> = mutableListOf(),
@@ -158,16 +259,18 @@ class MemoryToolStore(
         text: String,
         category: String = "",
         pinned: Boolean = false,
+        ownerUidHash: String? = null,
     ): SaveOutcome<MemoryEntry> {
+        val owner = requireOwner(ownerUidHash)
         val clean = requireCleanText(text, MAX_MEMORY_CHARS, "memory")
         val cleanCategory = category.trim().take(MAX_CATEGORY_CHARS)
         // Category is replayed into the prompt context block too.
         if (cleanCategory.isNotBlank()) refuseSecrets(cleanCategory, "memory")
         return synchronized(LOCK) {
-            val doc = loadLocked()
+            val doc = loadForOwnerLocked(owner)
             val key = normalize(clean)
             val existing = doc.memories.firstOrNull {
-                normalize(it.text) == key
+                it.ownerUidHash == owner && normalize(it.text) == key
             }
             if (existing != null) {
                 val updated = existing.copy(
@@ -184,9 +287,10 @@ class MemoryToolStore(
                 id = uniqueIdLocked("mem", doc.memories.map { it.id }.toSet()), text = clean,
                 category = cleanCategory, pinned = pinned,
                 createdAtMs = now, updatedAtMs = now,
+                ownerUidHash = owner,
             )
             doc.memories += entry
-            evictMemoriesLocked(doc, protectId = entry.id)
+            evictMemoriesLocked(doc, owner, protectId = entry.id)
             writeLocked(doc)
             SaveOutcome(entry, deduped = false)
         }
@@ -201,10 +305,14 @@ class MemoryToolStore(
         query: String = "",
         category: String = "",
         limit: Int = DEFAULT_READ_LIMIT,
+        ownerUidHash: String? = null,
     ): List<MemoryEntry> = synchronized(LOCK) {
+        val owner = resolveOwner(ownerUidHash)
+        if (owner.isBlank()) return@synchronized emptyList()
         val tokens = query.lowercase().split(Regex("\\s+"))
             .filter { it.isNotBlank() }
-        loadLocked().memories
+        loadForOwnerLocked(owner).memories
+            .filter { it.ownerUidHash == owner }
             .filter {
                 category.isBlank() ||
                     it.category.equals(category.trim(), ignoreCase = true)
@@ -220,24 +328,33 @@ class MemoryToolStore(
             .take(limit.coerceIn(1, MAX_READ_LIMIT))
     }
 
-    fun memoryCount(): Int = synchronized(LOCK) {
-        loadLocked().memories.size
-    }
+    fun memoryCount(ownerUidHash: String? = null): Int =
+        synchronized(LOCK) {
+            val owner = resolveOwner(ownerUidHash)
+            if (owner.isBlank()) {
+                0
+            } else {
+                loadForOwnerLocked(owner).memories
+                    .count { it.ownerUidHash == owner }
+            }
+        }
 
     // ------------------------------------------------------------- lessons
 
     fun saveLesson(
         text: String,
         context: String = "",
+        ownerUidHash: String? = null,
     ): SaveOutcome<LessonEntry> {
+        val owner = requireOwner(ownerUidHash)
         val clean = requireCleanText(text, MAX_LESSON_CHARS, "lesson")
         val cleanContext = context.trim().take(MAX_CONTEXT_CHARS)
         if (cleanContext.isNotBlank()) refuseSecrets(cleanContext, "lesson")
         return synchronized(LOCK) {
-            val doc = loadLocked()
+            val doc = loadForOwnerLocked(owner)
             val key = normalize(clean)
             val existing = doc.lessons.firstOrNull {
-                normalize(it.text) == key
+                it.ownerUidHash == owner && normalize(it.text) == key
             }
             if (existing != null) {
                 val updated = existing.copy(
@@ -252,13 +369,20 @@ class MemoryToolStore(
             val entry = LessonEntry(
                 id = uniqueIdLocked("les", doc.lessons.map { it.id }.toSet()), text = clean, context = cleanContext,
                 createdAtMs = now, updatedAtMs = now,
+                ownerUidHash = owner,
             )
             doc.lessons += entry
-            while (doc.lessons.size > maxLessons) {
+            while (doc.lessons.count { it.ownerUidHash == owner } >
+                maxLessons
+            ) {
                 // Never evict the just-saved lesson (clock-backwards
-                // makes it the oldest; see evictMemoriesLocked).
+                // makes it the oldest; see evictMemoriesLocked), and
+                // never another owner's lesson to make room.
                 val victim = doc.lessons.indices
-                    .filter { doc.lessons[it].id != entry.id }
+                    .filter {
+                        doc.lessons[it].ownerUidHash == owner &&
+                            doc.lessons[it].id != entry.id
+                    }
                     .minByOrNull { doc.lessons[it].updatedAtMs }
                     ?: break
                 doc.lessons.removeAt(victim)
@@ -271,10 +395,14 @@ class MemoryToolStore(
     fun readLessons(
         query: String = "",
         limit: Int = DEFAULT_READ_LIMIT,
+        ownerUidHash: String? = null,
     ): List<LessonEntry> = synchronized(LOCK) {
+        val owner = resolveOwner(ownerUidHash)
+        if (owner.isBlank()) return@synchronized emptyList()
         val tokens = query.lowercase().split(Regex("\\s+"))
             .filter { it.isNotBlank() }
-        loadLocked().lessons
+        loadForOwnerLocked(owner).lessons
+            .filter { it.ownerUidHash == owner }
             .filter { entry ->
                 val hay = (entry.text + " " + entry.context).lowercase()
                 tokens.all { it in hay }
@@ -294,19 +422,25 @@ class MemoryToolStore(
         detail: String = "",
         status: GoalStatus = GoalStatus.ACTIVE,
         id: String = "",
+        ownerUidHash: String? = null,
     ): SaveOutcome<GoalEntry> {
+        val owner = requireOwner(ownerUidHash)
         val cleanTitle = requireCleanText(title, MAX_GOAL_TITLE_CHARS, "goal")
         val cleanDetail = detail.trim().take(MAX_GOAL_DETAIL_CHARS)
         if (cleanDetail.isNotBlank()) refuseSecrets(cleanDetail, "goal")
         return synchronized(LOCK) {
-            val doc = loadLocked()
+            val doc = loadForOwnerLocked(owner)
+            // Another owner's goal id reads as unknown, never as a
+            // row this account may rename or close.
             val existing = when {
-                id.isNotBlank() -> doc.goals.firstOrNull { it.id == id }
-                    ?: throw IllegalArgumentException(
-                        "No goal with id '$id'. Use list_goals to see ids.",
-                    )
+                id.isNotBlank() -> doc.goals.firstOrNull {
+                    it.id == id && it.ownerUidHash == owner
+                } ?: throw IllegalArgumentException(
+                    "No goal with id '$id'. Use list_goals to see ids.",
+                )
                 else -> doc.goals.firstOrNull {
-                    normalize(it.title) == normalize(cleanTitle)
+                    it.ownerUidHash == owner &&
+                        normalize(it.title) == normalize(cleanTitle)
                 }
             }
             if (existing != null) {
@@ -320,12 +454,18 @@ class MemoryToolStore(
                 writeLocked(doc)
                 return@synchronized SaveOutcome(updated, deduped = true)
             }
-            while (doc.goals.size >= maxGoals) {
-                // Make room from finished goals only; never drop an
-                // active goal silently. Loop: a loaded over-cap doc
+            while (doc.goals.count { it.ownerUidHash == owner } >=
+                maxGoals
+            ) {
+                // Make room from this owner's finished goals only;
+                // never drop an active goal silently, and never
+                // another owner's goal. Loop: a loaded over-cap doc
                 // must come back within the cap, not stay over it.
                 val finished = doc.goals
-                    .filter { it.status != GoalStatus.ACTIVE }
+                    .filter {
+                        it.ownerUidHash == owner &&
+                            it.status != GoalStatus.ACTIVE
+                    }
                     .minByOrNull { it.updatedAtMs }
                     ?: throw IllegalStateException(
                         "Goal list is full ($maxGoals active goals). " +
@@ -338,6 +478,7 @@ class MemoryToolStore(
                 id = uniqueIdLocked("goal", doc.goals.map { it.id }.toSet()), title = cleanTitle,
                 detail = cleanDetail, status = status,
                 createdAtMs = now, updatedAtMs = now,
+                ownerUidHash = owner,
             )
             doc.goals += entry
             writeLocked(doc)
@@ -346,9 +487,15 @@ class MemoryToolStore(
     }
 
     /** Active first, then done, then cancelled; newest first inside. */
-    fun listGoals(status: GoalStatus? = null): List<GoalEntry> =
+    fun listGoals(
+        status: GoalStatus? = null,
+        ownerUidHash: String? = null,
+    ): List<GoalEntry> =
         synchronized(LOCK) {
-            loadLocked().goals
+            val owner = resolveOwner(ownerUidHash)
+            if (owner.isBlank()) return@synchronized emptyList()
+            loadForOwnerLocked(owner).goals
+                .filter { it.ownerUidHash == owner }
                 .filter { status == null || it.status == status }
                 .sortedWith(
                     compareBy<GoalEntry> { it.status.ordinal }
@@ -362,14 +509,17 @@ class MemoryToolStore(
         text: String,
         dueAtMs: Long,
         title: String = "",
+        ownerUidHash: String? = null,
     ): ReminderEntry {
+        val owner = requireOwner(ownerUidHash)
         val clean = requireCleanText(text, MAX_REMINDER_CHARS, "reminder")
         val cleanTitle = title.trim().take(MAX_REMINDER_TITLE_CHARS)
         if (cleanTitle.isNotBlank()) refuseSecrets(cleanTitle, "reminder")
         return synchronized(LOCK) {
-            val doc = loadLocked()
+            val doc = loadForOwnerLocked(owner)
             val pending = doc.reminders.count {
-                it.status == ReminderStatus.PENDING
+                it.ownerUidHash == owner &&
+                    it.status == ReminderStatus.PENDING
             }
             if (pending >= maxPendingReminders) {
                 throw IllegalStateException(
@@ -380,30 +530,54 @@ class MemoryToolStore(
             val entry = ReminderEntry(
                 id = uniqueIdLocked("rem", doc.reminders.map { it.id }.toSet()), text = clean, title = cleanTitle,
                 dueAtMs = dueAtMs, createdAtMs = clock(),
+                ownerUidHash = owner,
             )
             doc.reminders += entry
-            pruneRemindersLocked(doc)
+            pruneRemindersLocked(doc, owner)
             writeLocked(doc)
             entry
         }
     }
 
-    fun reminder(id: String): ReminderEntry? = synchronized(LOCK) {
-        loadLocked().reminders.firstOrNull { it.id == id }
+    /**
+     * One reminder by id, only for its owner: another account (or
+     * signed-out) reads it as unknown, so the fire path can never
+     * deliver or consume a reminder whose owner is not signed in.
+     */
+    fun reminder(
+        id: String,
+        ownerUidHash: String? = null,
+    ): ReminderEntry? = synchronized(LOCK) {
+        val owner = resolveOwner(ownerUidHash)
+        if (owner.isBlank()) return@synchronized null
+        loadForOwnerLocked(owner).reminders.firstOrNull {
+            it.id == id && it.ownerUidHash == owner
+        }
     }
 
     fun listReminders(
         status: ReminderStatus? = ReminderStatus.PENDING,
+        ownerUidHash: String? = null,
     ): List<ReminderEntry> = synchronized(LOCK) {
-        loadLocked().reminders
+        val owner = resolveOwner(ownerUidHash)
+        if (owner.isBlank()) return@synchronized emptyList()
+        loadForOwnerLocked(owner).reminders
+            .filter { it.ownerUidHash == owner }
             .filter { status == null || it.status == status }
             .sortedBy { it.dueAtMs }
     }
 
     /** False when the id is unknown or the reminder already fired. */
-    fun cancelReminder(id: String): Boolean = synchronized(LOCK) {
-        val doc = loadLocked()
-        val idx = doc.reminders.indexOfFirst { it.id == id }
+    fun cancelReminder(
+        id: String,
+        ownerUidHash: String? = null,
+    ): Boolean = synchronized(LOCK) {
+        val owner = resolveOwner(ownerUidHash)
+        if (owner.isBlank()) return@synchronized false
+        val doc = loadForOwnerLocked(owner)
+        val idx = doc.reminders.indexOfFirst {
+            it.id == id && it.ownerUidHash == owner
+        }
         if (idx < 0 ||
             doc.reminders[idx].status != ReminderStatus.PENDING
         ) {
@@ -417,10 +591,18 @@ class MemoryToolStore(
     }
 
     /** Idempotent: only a pending reminder transitions to fired. */
-    fun markReminderFired(id: String, delivered: Boolean): Boolean =
+    fun markReminderFired(
+        id: String,
+        delivered: Boolean,
+        ownerUidHash: String? = null,
+    ): Boolean =
         synchronized(LOCK) {
-            val doc = loadLocked()
-            val idx = doc.reminders.indexOfFirst { it.id == id }
+            val owner = resolveOwner(ownerUidHash)
+            if (owner.isBlank()) return@synchronized false
+            val doc = loadForOwnerLocked(owner)
+            val idx = doc.reminders.indexOfFirst {
+                it.id == id && it.ownerUidHash == owner
+            }
             if (idx < 0 ||
                 doc.reminders[idx].status != ReminderStatus.PENDING
             ) {
@@ -442,9 +624,28 @@ class MemoryToolStore(
      * recent lessons, active goals. Empty string when nothing is
      * stored, so wiring can append it unconditionally.
      */
-    fun contextBlock(maxChars: Int = MAX_CONTEXT_BLOCK_CHARS): String =
+    fun contextBlock(
+        maxChars: Int = MAX_CONTEXT_BLOCK_CHARS,
+        ownerUidHash: String? = null,
+    ): String =
         synchronized(LOCK) {
-            val doc = loadLocked()
+            val owner = resolveOwner(ownerUidHash)
+            // Signed out gets no saved-memory block at all, and a
+            // legacy store is not claimed by a signed-out read.
+            if (owner.isBlank()) return@synchronized ""
+            val loaded = loadForOwnerLocked(owner)
+            val doc = Doc(
+                memories = loaded.memories
+                    .filter { it.ownerUidHash == owner }
+                    .toMutableList(),
+                lessons = loaded.lessons
+                    .filter { it.ownerUidHash == owner }
+                    .toMutableList(),
+                goals = loaded.goals
+                    .filter { it.ownerUidHash == owner }
+                    .toMutableList(),
+                reminders = mutableListOf(),
+            )
             if (doc.memories.isEmpty() && doc.lessons.isEmpty() &&
                 doc.goals.none { it.status == GoalStatus.ACTIVE }
             ) {
@@ -511,14 +712,24 @@ class MemoryToolStore(
 
     // ------------------------------------------------------------- storage
 
-    private fun evictMemoriesLocked(doc: Doc, protectId: String = "") {
-        while (doc.memories.size > maxMemories) {
+    private fun evictMemoriesLocked(
+        doc: Doc,
+        owner: String,
+        protectId: String = "",
+    ) {
+        while (doc.memories.count { it.ownerUidHash == owner } >
+            maxMemories
+        ) {
             // Oldest non-pinned goes first; pinned only when all are.
             // The just-saved row is never the victim: with the clock
             // set backwards it is the "oldest" and save would report
-            // success for a row that was never persisted.
+            // success for a row that was never persisted. Another
+            // owner's rows are never victims either.
             val candidates = doc.memories.indices
-                .filter { doc.memories[it].id != protectId }
+                .filter {
+                    doc.memories[it].ownerUidHash == owner &&
+                        doc.memories[it].id != protectId
+                }
             val victim = candidates
                 .filter { !doc.memories[it].pinned }
                 .minByOrNull { doc.memories[it].updatedAtMs }
@@ -530,10 +741,14 @@ class MemoryToolStore(
         }
     }
 
-    private fun pruneRemindersLocked(doc: Doc) {
-        // Keep history bounded: newest finished rows only.
+    private fun pruneRemindersLocked(doc: Doc, owner: String) {
+        // Keep this owner's history bounded: newest finished rows
+        // only; another owner's history is not pruned by this save.
         val finished = doc.reminders
-            .filter { it.status != ReminderStatus.PENDING }
+            .filter {
+                it.ownerUidHash == owner &&
+                    it.status != ReminderStatus.PENDING
+            }
             .sortedByDescending { maxOf(it.firedAtMs, it.createdAtMs) }
         if (finished.size > MAX_REMINDER_HISTORY) {
             // Index-based: removeAll(set) also drops equal-valued
@@ -543,8 +758,9 @@ class MemoryToolStore(
             var dropped = 0
             val excess = finished.size - MAX_REMINDER_HISTORY
             doc.reminders.removeAll {
-                it.status != ReminderStatus.PENDING && it.id in dropIds &&
-                    dropped++ < excess
+                it.ownerUidHash == owner &&
+                    it.status != ReminderStatus.PENDING &&
+                    it.id in dropIds && dropped++ < excess
             }
         }
     }
@@ -672,88 +888,173 @@ class MemoryToolStore(
         // a hand-edited/corrupt-but-parseable doc must not persist
         // unbounded lists, duplicate ids (cancel/update hit the
         // first match only) or future stamps that win every
-        // eviction/ordering comparison forever.
+        // eviction/ordering comparison forever. Caps apply PER
+        // OWNER (one account's rows never crowd out another's),
+        // with a hard multi-owner ceiling so a hand-edited doc with
+        // thousands of fake owners still loads bounded.
         val now = clock()
         fun stamp(o: JsonValue.Obj, key: String): Long =
             o.optLong(key).coerceIn(0L, now)
+        // Owner stamp: "" = legacy unclaimed row (hidden until a
+        // signed-in owner claims it); a malformed stamp drops the
+        // row — it could never match a real owner, and keeping it
+        // would let it ride every rewrite forever.
+        fun ownerOf(o: JsonValue.Obj): String? =
+            o.optString("ownerUidHash").trim().takeIf { owner ->
+                owner.length <= MAX_OWNER_CHARS &&
+                    owner.none { it.isWhitespace() || it.isISOControl() }
+            }
+        // Secret fence on LOAD, not just save: a pre-fence or
+        // hand-edited store must not replay a credential into the
+        // prompt, a tool result or a notification. The row is
+        // dropped (quarantined from every read); the next write
+        // persists the cleaned document without it.
+        fun secretFree(vararg fields: String): Boolean =
+            fields.all { field ->
+                field.isBlank() || runCatching {
+                    refuseSecrets(field, "memory")
+                }.isSuccess
+            }
         val memories = arr("memories").mapNotNull { o ->
             val id = o.optString("id").take(MAX_ID_CHARS)
             val t = o.optString("text").take(MAX_MEMORY_CHARS)
-            if (id.isBlank() || t.isBlank()) null else MemoryEntry(
-                id = id, text = t,
-                category = o.optString("category")
-                    .take(MAX_CATEGORY_CHARS),
-                pinned = o.optBoolean("pinned"),
-                createdAtMs = stamp(o, "createdAtMs"),
-                updatedAtMs = stamp(o, "updatedAtMs"),
-            )
+            val category = o.optString("category")
+                .take(MAX_CATEGORY_CHARS)
+            val owner = ownerOf(o)
+            if (id.isBlank() || t.isBlank() || owner == null ||
+                !secretFree(id, t, category)
+            ) {
+                null
+            } else {
+                MemoryEntry(
+                    id = id, text = t,
+                    category = category,
+                    pinned = o.optBoolean("pinned"),
+                    createdAtMs = stamp(o, "createdAtMs"),
+                    updatedAtMs = stamp(o, "updatedAtMs"),
+                    ownerUidHash = owner,
+                )
+            }
         }.distinctBy { it.id }
+            .groupBy { it.ownerUidHash }
+            .values.flatMap { own ->
+                own.sortedWith(
+                    compareByDescending<MemoryEntry> { it.pinned }
+                        .thenByDescending { it.updatedAtMs },
+                ).take(maxMemories)
+            }
             .sortedWith(
                 compareByDescending<MemoryEntry> { it.pinned }
                     .thenByDescending { it.updatedAtMs },
             )
-            .take(maxMemories)
+            .take(maxMemories * MAX_OWNERS_KEPT)
             .sortedBy { it.createdAtMs }
         val lessons = arr("lessons").mapNotNull { o ->
             val id = o.optString("id").take(MAX_ID_CHARS)
             val t = o.optString("text").take(MAX_LESSON_CHARS)
-            if (id.isBlank() || t.isBlank()) null else LessonEntry(
-                id = id, text = t,
-                context = o.optString("context").take(MAX_CONTEXT_CHARS),
-                createdAtMs = stamp(o, "createdAtMs"),
-                updatedAtMs = stamp(o, "updatedAtMs"),
-            )
+            val context = o.optString("context")
+                .take(MAX_CONTEXT_CHARS)
+            val owner = ownerOf(o)
+            if (id.isBlank() || t.isBlank() || owner == null ||
+                !secretFree(id, t, context)
+            ) {
+                null
+            } else {
+                LessonEntry(
+                    id = id, text = t, context = context,
+                    createdAtMs = stamp(o, "createdAtMs"),
+                    updatedAtMs = stamp(o, "updatedAtMs"),
+                    ownerUidHash = owner,
+                )
+            }
         }.distinctBy { it.id }
+            .groupBy { it.ownerUidHash }
+            .values.flatMap { own ->
+                own.sortedByDescending { it.updatedAtMs }
+                    .take(maxLessons)
+            }
             .sortedByDescending { it.updatedAtMs }
-            .take(maxLessons)
+            .take(maxLessons * MAX_OWNERS_KEPT)
             .sortedBy { it.createdAtMs }
         val goals = arr("goals").mapNotNull { o ->
             val id = o.optString("id").take(MAX_ID_CHARS)
             val t = o.optString("title").take(MAX_GOAL_TITLE_CHARS)
-            if (id.isBlank() || t.isBlank()) null else GoalEntry(
-                id = id, title = t,
-                detail = o.optString("detail")
-                    .take(MAX_GOAL_DETAIL_CHARS),
-                status = runCatching {
-                    GoalStatus.valueOf(
-                        o.optString("status").uppercase(),
-                    )
-                }.getOrDefault(GoalStatus.ACTIVE),
-                createdAtMs = stamp(o, "createdAtMs"),
-                updatedAtMs = stamp(o, "updatedAtMs"),
-            )
+            val detail = o.optString("detail")
+                .take(MAX_GOAL_DETAIL_CHARS)
+            val owner = ownerOf(o)
+            if (id.isBlank() || t.isBlank() || owner == null ||
+                !secretFree(id, t, detail)
+            ) {
+                null
+            } else {
+                GoalEntry(
+                    id = id, title = t,
+                    detail = detail,
+                    status = runCatching {
+                        GoalStatus.valueOf(
+                            o.optString("status").uppercase(),
+                        )
+                    }.getOrDefault(GoalStatus.ACTIVE),
+                    createdAtMs = stamp(o, "createdAtMs"),
+                    updatedAtMs = stamp(o, "updatedAtMs"),
+                    ownerUidHash = owner,
+                )
+            }
         }.distinctBy { it.id }
+            .groupBy { it.ownerUidHash }
+            .values.flatMap { own ->
+                own.sortedWith(
+                    compareBy<GoalEntry> { it.status.ordinal }
+                        .thenByDescending { it.updatedAtMs },
+                ).take(maxGoals)
+            }
             .sortedWith(
                 compareBy<GoalEntry> { it.status.ordinal }
                     .thenByDescending { it.updatedAtMs },
             )
-            .take(maxGoals)
+            .take(maxGoals * MAX_OWNERS_KEPT)
         val reminders = arr("reminders").mapNotNull { o ->
             val id = o.optString("id").take(MAX_ID_CHARS)
             val t = o.optString("text").take(MAX_REMINDER_CHARS)
-            if (id.isBlank() || t.isBlank()) null else ReminderEntry(
-                id = id, text = t,
-                title = o.optString("title")
-                    .take(MAX_REMINDER_TITLE_CHARS),
-                dueAtMs = o.optLong("dueAtMs").coerceAtLeast(0L),
-                status = runCatching {
-                    ReminderStatus.valueOf(
-                        o.optString("status").uppercase(),
-                    )
-                }.getOrDefault(ReminderStatus.PENDING),
-                createdAtMs = stamp(o, "createdAtMs"),
-                firedAtMs = stamp(o, "firedAtMs"),
-                delivered = o.optBoolean("delivered"),
-            )
+            val title = o.optString("title")
+                .take(MAX_REMINDER_TITLE_CHARS)
+            val owner = ownerOf(o)
+            if (id.isBlank() || t.isBlank() || owner == null ||
+                !secretFree(id, t, title)
+            ) {
+                null
+            } else {
+                ReminderEntry(
+                    id = id, text = t,
+                    title = title,
+                    dueAtMs = o.optLong("dueAtMs").coerceAtLeast(0L),
+                    status = runCatching {
+                        ReminderStatus.valueOf(
+                            o.optString("status").uppercase(),
+                        )
+                    }.getOrDefault(ReminderStatus.PENDING),
+                    createdAtMs = stamp(o, "createdAtMs"),
+                    firedAtMs = stamp(o, "firedAtMs"),
+                    delivered = o.optBoolean("delivered"),
+                    ownerUidHash = owner,
+                )
+            }
         }.distinctBy { it.id }
         // Pending reminders are never dropped by the load cap (they
-        // are future user commitments); finished history is capped.
+        // are future user commitments); finished history is capped
+        // per owner.
         val pending = reminders
             .filter { it.status == ReminderStatus.PENDING }
         val finished = reminders
             .filter { it.status != ReminderStatus.PENDING }
+            .groupBy { it.ownerUidHash }
+            .values.flatMap { own ->
+                own.sortedByDescending {
+                    maxOf(it.firedAtMs, it.createdAtMs)
+                }.take(MAX_REMINDER_HISTORY)
+            }
             .sortedByDescending { maxOf(it.firedAtMs, it.createdAtMs) }
-            .take(MAX_REMINDER_HISTORY)
+            .take(MAX_REMINDER_HISTORY * MAX_OWNERS_KEPT)
         return Doc(
             memories = memories.toMutableList(),
             lessons = lessons.toMutableList(),
@@ -784,13 +1085,14 @@ class MemoryToolStore(
         dir.mkdirs()
         val payload = Json.stringify(
             linkedMapOf<String, Any?>(
-                "version" to 1,
+                "version" to 2,
                 "memories" to doc.memories.map { m ->
                     linkedMapOf<String, Any?>(
                         "id" to m.id, "text" to m.text,
                         "category" to m.category, "pinned" to m.pinned,
                         "createdAtMs" to m.createdAtMs,
                         "updatedAtMs" to m.updatedAtMs,
+                        "ownerUidHash" to m.ownerUidHash,
                     )
                 },
                 "lessons" to doc.lessons.map { l ->
@@ -799,6 +1101,7 @@ class MemoryToolStore(
                         "context" to l.context,
                         "createdAtMs" to l.createdAtMs,
                         "updatedAtMs" to l.updatedAtMs,
+                        "ownerUidHash" to l.ownerUidHash,
                     )
                 },
                 "goals" to doc.goals.map { g ->
@@ -808,6 +1111,7 @@ class MemoryToolStore(
                         "status" to g.status.name.lowercase(),
                         "createdAtMs" to g.createdAtMs,
                         "updatedAtMs" to g.updatedAtMs,
+                        "ownerUidHash" to g.ownerUidHash,
                     )
                 },
                 "reminders" to doc.reminders.map { r ->
@@ -818,6 +1122,7 @@ class MemoryToolStore(
                         "createdAtMs" to r.createdAtMs,
                         "firedAtMs" to r.firedAtMs,
                         "delivered" to r.delivered,
+                        "ownerUidHash" to r.ownerUidHash,
                     )
                 },
             ),
@@ -888,6 +1193,10 @@ class MemoryToolStore(
         const val MAX_READ_LIMIT = 50
         const val MAX_CONTEXT_BLOCK_CHARS = 4_000
         private const val MAX_ID_CHARS = 500
+        private const val MAX_OWNER_CHARS = 128
+
+        /** Multi-owner load ceiling multiplier (see parseDoc). */
+        private const val MAX_OWNERS_KEPT = 16
         private const val MAX_QUARANTINE_FILES = 3
         private const val BACKUP_SUFFIX = ".bak"
         private const val GEN_SUFFIX = ".gen"
@@ -917,7 +1226,11 @@ class MemoryToolStore(
         // Slice J: broadened to the provider shapes the rest of
         // the app already fences (AgentToolPolicy/GitHubFence) —
         // durable memory is replayed into prompts, so any of these
-        // landing here is a credential stash. Assignment-shaped
+        // landing here is a credential stash. No word-boundary
+        // anchors, matching SecretShapes: a key glued to a
+        // preceding word character ("xsk-…") or a trailing one
+        // must still match — a missed key is worse than refusing a
+        // lookalike identifier. Assignment-shaped
         // secrets (`password: …`, `api_key=…`) are judged by value
         // below so ordinary prose about passwords still saves.
         private val SECRET_PATTERNS = listOf(
@@ -925,47 +1238,47 @@ class MemoryToolStore(
                 "-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----",
                 RegexOption.IGNORE_CASE,
             ),
-            Regex("\\bsk-[A-Za-z0-9_-]{20,}\\b"),
-            Regex("\\bAIza[A-Za-z0-9_-]{20,}\\b"),
-            Regex("\\bgh[pousr]_[A-Za-z0-9]{20,}\\b"),
-            Regex("\\bgithub_pat_[A-Za-z0-9_]{20,}\\b"),
-            Regex("\\bglpat-[A-Za-z0-9_-]{16,}\\b"),
-            Regex("\\bxox[baprs]-[A-Za-z0-9-]{10,}\\b"),
-            Regex("\\bxapp-[A-Za-z0-9-]{10,}\\b"),
+            Regex("sk-[A-Za-z0-9_-]{20,}"),
+            Regex("AIza[A-Za-z0-9_-]{20,}"),
+            Regex("gh[pousr]_[A-Za-z0-9]{20,}"),
+            Regex("github_pat_[A-Za-z0-9_]{20,}"),
+            Regex("glpat-[A-Za-z0-9_-]{16,}"),
+            Regex("xox[baprs]-[A-Za-z0-9-]{10,}"),
+            Regex("xapp-[A-Za-z0-9-]{10,}"),
             Regex("hooks\\.slack\\.com/services/[A-Za-z0-9/]+"),
             Regex("discord(?:app)?\\.com/api/webhooks/\\d+/[A-Za-z0-9_-]+"),
-            Regex("\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b"),
-            Regex("\\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}\\b"),
-            Regex("\\bwhsec_[A-Za-z0-9]{16,}\\b"),
-            Regex("\\bSG\\.[A-Za-z0-9_-]{16,}\\.[A-Za-z0-9_-]{16,}\\b"),
-            Regex("\\bnpm_[A-Za-z0-9]{20,}\\b"),
-            Regex("\\bpypi-[A-Za-z0-9_-]{20,}\\b"),
-            Regex("\\bdckr_pat_[A-Za-z0-9_-]{16,}\\b"),
-            Regex("\\bhf_[A-Za-z0-9]{20,}\\b"),
-            Regex("\\bgsk_[A-Za-z0-9]{20,}\\b"),
-            Regex("\\bxai-[A-Za-z0-9]{20,}\\b"),
-            Regex("\\bnvapi-[A-Za-z0-9_-]{20,}\\b"),
-            Regex("\\bpplx-[A-Za-z0-9]{20,}\\b"),
-            Regex("\\br8_[A-Za-z0-9]{20,}\\b"),
-            Regex("\\bsbp_[A-Za-z0-9_-]{16,}\\b"),
-            Regex("\\brnd_[A-Za-z0-9_-]{16,}\\b"),
-            Regex("\\bcsk-[A-Za-z0-9_-]{16,}\\b"),
-            Regex("\\bdop_v1_[A-Za-z0-9]{32,}\\b"),
-            Regex("\\bshpat_[A-Za-z0-9]{16,}\\b"),
-            Regex("\\blin_api_[A-Za-z0-9]{16,}\\b"),
-            Regex("\\bsq0(?:atp|csp)-[A-Za-z0-9_-]{16,}\\b"),
-            Regex("\\bya29\\.[A-Za-z0-9_-]{8,}(?:\\.[A-Za-z0-9_-]+)*"),
-            Regex("\\b\\d{8,10}:AA[A-Za-z0-9_-]{30,}\\b"),
+            Regex("(?:AKIA|ASIA)[0-9A-Z]{16}"),
+            Regex("[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"),
+            Regex("whsec_[A-Za-z0-9]{16,}"),
+            Regex("SG\\.[A-Za-z0-9_-]{16,}\\.[A-Za-z0-9_-]{16,}"),
+            Regex("npm_[A-Za-z0-9]{20,}"),
+            Regex("pypi-[A-Za-z0-9_-]{20,}"),
+            Regex("dckr_pat_[A-Za-z0-9_-]{16,}"),
+            Regex("hf_[A-Za-z0-9]{20,}"),
+            Regex("gsk_[A-Za-z0-9]{20,}"),
+            Regex("xai-[A-Za-z0-9]{20,}"),
+            Regex("nvapi-[A-Za-z0-9_-]{20,}"),
+            Regex("pplx-[A-Za-z0-9]{20,}"),
+            Regex("r8_[A-Za-z0-9]{20,}"),
+            Regex("sbp_[A-Za-z0-9_-]{16,}"),
+            Regex("rnd_[A-Za-z0-9_-]{16,}"),
+            Regex("csk-[A-Za-z0-9_-]{16,}"),
+            Regex("dop_v1_[A-Za-z0-9]{32,}"),
+            Regex("shpat_[A-Za-z0-9]{16,}"),
+            Regex("lin_api_[A-Za-z0-9]{16,}"),
+            Regex("sq0(?:atp|csp)-[A-Za-z0-9_-]{16,}"),
+            Regex("ya29\\.[A-Za-z0-9_-]{8,}(?:\\.[A-Za-z0-9_-]+)*"),
+            Regex("\\d{8,10}:AA[A-Za-z0-9_-]{30,}"),
             Regex(
-                "\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}" +
-                    "\\.[A-Za-z0-9_-]{10,}\\b",
+                "eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}" +
+                    "\\.[A-Za-z0-9_-]{10,}",
             ),
-            Regex("(?i)\\bBearer\\s+[A-Za-z0-9._~+/=-]{16,}"),
+            Regex("(?i)Bearer\\s+[A-Za-z0-9._~+/=-]{16,}"),
             Regex(
-                "(?i)\\bAuthorization\\s*:\\s*(?:Basic|Token|Digest|" +
+                "(?i)Authorization\\s*:\\s*(?:Basic|Token|Digest|" +
                     "OAuth|ApiKey|API-Key)\\s+[A-Za-z0-9._~+/=-]{8,}",
             ),
-            Regex("(?i)\\bAccountKey\\s*=\\s*[A-Za-z0-9+/=]{20,}"),
+            Regex("(?i)AccountKey\\s*=\\s*[A-Za-z0-9+/=]{20,}"),
             // Credentialled URL with a real password part.
             Regex(
                 "[a-z][a-z0-9+.-]*://[^\\s/'\"<>@]+:" +
@@ -977,11 +1290,11 @@ class MemoryToolStore(
         ) + SecretShapes.ALL
 
         private val SECRET_ASSIGNMENT = Regex(
-            "(?i)\\b(?:api[_\\s-]?key|access[_\\s-]?token|" +
+            "(?i)(?:api[_\\s-]?key|access[_\\s-]?token|" +
                 "refresh[_\\s-]?token|auth[_\\s-]?token|" +
                 "client[_\\s-]?secret|secret[_\\s-]?key|" +
                 "private[_\\s-]?key|password|passwd|passphrase|" +
-                "credentials?)\\b\\s*(?:is|:|=)\\s*" +
+                "credentials?)\\s*(?:is|:|=)\\s*" +
                 "(?:[\"']([^\"']{4,})[\"']|([^\\s,;]{4,}))",
         )
 
@@ -1107,7 +1420,13 @@ class ReminderWorker(
         val id = inputData.getString(KEY_REMINDER_ID)
             ?.takeIf { it.isNotBlank() } ?: return Result.success()
         val store = MemoryToolStore(applicationContext)
-        val reminder = store.reminder(id)
+        // Owner-gated fire: the reminder delivers only while its
+        // owning account is the signed-in one. Signed out or a
+        // different account reads it as unknown and skips WITHOUT
+        // consuming it — it stays pending for its owner (re-armed
+        // by reschedulePending on a later signed-in start).
+        val owner = ChatSync.currentOwnerHashOrNull() ?: ""
+        val reminder = store.reminder(id, ownerUidHash = owner)
         return when (
             reminderFireDecision(reminder, System.currentTimeMillis())
         ) {
@@ -1126,7 +1445,7 @@ class ReminderWorker(
                 // Mark fired either way: re-delivering a reminder the
                 // OS refused (permission off) on every retry would
                 // spam; `delivered` records the truth for list output.
-                store.markReminderFired(id, delivered)
+                store.markReminderFired(id, delivered, owner)
                 Result.success()
             }
         }
@@ -1238,25 +1557,65 @@ class MemoryToolExecutor(
     private val store: MemoryToolStore,
     private val scheduler: ReminderScheduler,
     private val clock: () -> Long = System::currentTimeMillis,
+    /**
+     * Signed-in account's owner uid hash, resolved per call.
+     * Null/blank = signed out: dispatch refuses and the context
+     * block is empty. Default fails closed; production wiring
+     * passes the Firebase-backed resolver.
+     */
+    private val currentOwnerHash: () -> String? = { null },
 ) {
-    /** Compact saved-memory block for the system prompt ("" = none). */
-    fun contextBlock(): String =
-        runCatching { store.contextBlock() }.getOrDefault("")
+    /**
+     * Effective owner: explicit [explicit] wins ("" = the turn was
+     * signed out), null resolves the signed-in account.
+     */
+    private fun resolveOwner(explicit: String?): String =
+        (explicit ?: runCatching { currentOwnerHash() }.getOrNull())
+            ?.trim().orEmpty()
 
-    suspend fun execute(toolName: String, args: JsonValue.Obj): String =
-        when (toolName) {
-            MemoryTools.SAVE_MEMORY -> saveMemory(args)
-            MemoryTools.READ_MEMORY -> readMemory(args)
-            MemoryTools.SAVE_LESSON -> saveLesson(args)
-            MemoryTools.REMIND -> remind(args)
-            MemoryTools.LIST_REMINDERS -> listReminders(args)
-            MemoryTools.CANCEL_REMINDER -> cancelReminder(args)
-            MemoryTools.SAVE_GOAL -> saveGoal(args)
-            MemoryTools.LIST_GOALS -> listGoals(args)
+    /**
+     * Compact saved-memory block for the system prompt ("" = none,
+     * and always "" signed out / for another account's rows).
+     */
+    fun contextBlock(ownerUidHash: String? = null): String {
+        val owner = resolveOwner(ownerUidHash)
+        if (owner.isBlank()) return ""
+        return runCatching {
+            store.contextBlock(ownerUidHash = owner)
+        }.getOrDefault("")
+    }
+
+    suspend fun execute(
+        toolName: String,
+        args: JsonValue.Obj,
+        ownerUidHash: String? = null,
+    ): String {
+        // Dispatch gate, same rule as the chat-notes context: the
+        // tools act only for the signed-in owner (or the explicit
+        // turn owner); signed out gets a refusal, never data.
+        val owner = resolveOwner(ownerUidHash)
+        if (owner.isBlank()) {
+            throw IllegalArgumentException(
+                "Memory tools need a signed-in account; signed-out " +
+                    "sessions cannot read or save memory, goals or " +
+                    "reminders.",
+            )
+        }
+        return when (toolName) {
+            MemoryTools.SAVE_MEMORY -> saveMemory(args, owner)
+            MemoryTools.READ_MEMORY -> readMemory(args, owner)
+            MemoryTools.SAVE_LESSON -> saveLesson(args, owner)
+            MemoryTools.REMIND -> remind(args, owner)
+            MemoryTools.LIST_REMINDERS -> listReminders(args, owner)
+            MemoryTools.CANCEL_REMINDER ->
+                cancelReminder(args, owner)
+            MemoryTools.SAVE_GOAL -> saveGoal(args, owner)
+            MemoryTools.LIST_GOALS -> listGoals(args, owner)
             else -> throw IllegalArgumentException(
                 "Unknown memory tool: $toolName",
             )
         }
+    }
 
     /**
      * Re-arm every pending reminder (call once at wiring/app start).
@@ -1265,9 +1624,11 @@ class MemoryToolExecutor(
      * still arrives instead of rotting as pending forever.
      * Returns how many were (re)scheduled.
      */
-    fun reschedulePending(): Int {
+    fun reschedulePending(ownerUidHash: String? = null): Int {
+        val owner = resolveOwner(ownerUidHash)
+        if (owner.isBlank()) return 0
         var count = 0
-        for (reminder in store.listReminders()) {
+        for (reminder in store.listReminders(ownerUidHash = owner)) {
             if (runCatching { scheduler.schedule(reminder) }.isSuccess) {
                 count++
             }
@@ -1275,11 +1636,12 @@ class MemoryToolExecutor(
         return count
     }
 
-    private fun saveMemory(args: JsonValue.Obj): String {
+    private fun saveMemory(args: JsonValue.Obj, owner: String): String {
         val outcome = store.saveMemory(
             text = args.requireString("text"),
             category = args.optionalString("category"),
             pinned = args.optionalBoolean("pinned"),
+            ownerUidHash = owner,
         )
         return result(
             "saved" to true,
@@ -1288,7 +1650,7 @@ class MemoryToolExecutor(
         )
     }
 
-    private fun readMemory(args: JsonValue.Obj): String {
+    private fun readMemory(args: JsonValue.Obj, owner: String): String {
         val limit = args.optionalInt(
             "limit", MemoryToolStore.DEFAULT_READ_LIMIT,
         )
@@ -1296,15 +1658,17 @@ class MemoryToolExecutor(
             query = args.optionalString("query"),
             category = args.optionalString("category"),
             limit = limit,
+            ownerUidHash = owner,
         )
         val pairs = mutableListOf<Pair<String, Any?>>(
             "count" to memories.size,
-            "total_memories" to store.memoryCount(),
+            "total_memories" to store.memoryCount(owner),
             "memories" to memories.map { memoryJson(it) },
         )
         if (args.optionalBoolean("include_lessons")) {
             val lessons = store.readLessons(
                 query = args.optionalString("query"), limit = limit,
+                ownerUidHash = owner,
             )
             pairs += "lessons" to lessons.map { lessonJson(it) }
         }
@@ -1316,10 +1680,11 @@ class MemoryToolExecutor(
         return result(*pairs.toTypedArray())
     }
 
-    private fun saveLesson(args: JsonValue.Obj): String {
+    private fun saveLesson(args: JsonValue.Obj, owner: String): String {
         val outcome = store.saveLesson(
             text = args.requireString("text"),
             context = args.optionalString("context"),
+            ownerUidHash = owner,
         )
         return result(
             "saved" to true,
@@ -1328,7 +1693,7 @@ class MemoryToolExecutor(
         )
     }
 
-    private fun remind(args: JsonValue.Obj): String {
+    private fun remind(args: JsonValue.Obj, owner: String): String {
         val now = clock()
         val atMs = args.optionalLongOrNull("at_epoch_ms")
         val delayMinutes = args.optionalDoubleOrNull("delay_minutes")
@@ -1351,6 +1716,7 @@ class MemoryToolExecutor(
             text = args.requireString("text"),
             dueAtMs = dueAtMs,
             title = args.optionalString("title"),
+            ownerUidHash = owner,
         )
         // Stored first, then scheduled: if scheduling fails the row
         // stays pending and reschedulePending() re-arms it later;
@@ -1371,7 +1737,7 @@ class MemoryToolExecutor(
         )
     }
 
-    private fun listReminders(args: JsonValue.Obj): String {
+    private fun listReminders(args: JsonValue.Obj, owner: String): String {
         val statusArg = args.optionalString("status")
             .ifBlank { "pending" }.lowercase()
         val status = when (statusArg) {
@@ -1383,7 +1749,7 @@ class MemoryToolExecutor(
                 "status must be pending, fired, cancelled or all.",
             )
         }
-        val reminders = store.listReminders(status)
+        val reminders = store.listReminders(status, owner)
         return result(
             "count" to reminders.size,
             "now_epoch_ms" to clock(),
@@ -1391,9 +1757,9 @@ class MemoryToolExecutor(
         )
     }
 
-    private fun cancelReminder(args: JsonValue.Obj): String {
+    private fun cancelReminder(args: JsonValue.Obj, owner: String): String {
         val id = args.requireString("id")
-        val cancelled = store.cancelReminder(id)
+        val cancelled = store.cancelReminder(id, owner)
         if (cancelled) scheduler.cancel(id)
         return result(
             "id" to id,
@@ -1407,7 +1773,7 @@ class MemoryToolExecutor(
         )
     }
 
-    private fun saveGoal(args: JsonValue.Obj): String {
+    private fun saveGoal(args: JsonValue.Obj, owner: String): String {
         val statusArg = args.optionalString("status")
             .ifBlank { "active" }.lowercase()
         val status = when (statusArg) {
@@ -1423,6 +1789,7 @@ class MemoryToolExecutor(
             detail = args.optionalString("detail"),
             status = status,
             id = args.optionalString("id"),
+            ownerUidHash = owner,
         )
         return result(
             "saved" to true,
@@ -1431,7 +1798,7 @@ class MemoryToolExecutor(
         )
     }
 
-    private fun listGoals(args: JsonValue.Obj): String {
+    private fun listGoals(args: JsonValue.Obj, owner: String): String {
         val statusArg = args.optionalString("status")
             .ifBlank { "all" }.lowercase()
         val status = when (statusArg) {
@@ -1443,8 +1810,8 @@ class MemoryToolExecutor(
                 "status must be active, done, cancelled or all.",
             )
         }
-        val goals = store.listGoals(status)
-        val all = store.listGoals(null)
+        val goals = store.listGoals(status, owner)
+        val all = store.listGoals(null, owner)
         return result(
             "count" to goals.size,
             "active_count" to all.count { it.status == GoalStatus.ACTIVE },
@@ -1611,6 +1978,7 @@ object MemoryTools {
         val executor = MemoryToolExecutor(
             store = MemoryToolStore(appContext),
             scheduler = WorkManagerReminderScheduler(appContext),
+            currentOwnerHash = { ChatSync.currentOwnerHashOrNull() },
         )
         runCatching { executor.reschedulePending() }
         return executor

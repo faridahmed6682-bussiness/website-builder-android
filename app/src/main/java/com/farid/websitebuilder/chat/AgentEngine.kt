@@ -1317,13 +1317,17 @@ class AgentEngine(
                         // (MemoryTools: pinned/recent memories,
                         // lessons, active goals). An explicit ""
                         // memoryContext suppresses both.
+                        // One turn owner for both memory surfaces:
+                        // explicit turn owner wins, else the
+                        // signed-in account, else "" (signed out
+                        // gets no chat notes and no saved memory).
+                        val turnOwner = request.ownerUidHash
+                            ?: resolveOwnerHash() ?: ""
                         val chatNotes = request.memoryContext
                             ?: runCatching {
-                                val owner = request.ownerUidHash
-                                    ?: resolveOwnerHash() ?: ""
                                 workspaceStore?.memoryContext(
                                     request.sessionId,
-                                    ownerUidHash = owner,
+                                    ownerUidHash = turnOwner,
                                 )
                             }.getOrNull().orEmpty()
                         val saved = if (
@@ -1331,7 +1335,9 @@ class AgentEngine(
                         ) {
                             ""
                         } else {
-                            memoryTools?.contextBlock().orEmpty()
+                            memoryTools?.contextBlock(
+                                ownerUidHash = turnOwner,
+                            ).orEmpty()
                         }
                         listOf(chatNotes, saved)
                             .filter { it.isNotBlank() }
@@ -4116,6 +4122,11 @@ class AgentEngine(
         )
         in ToolDefs.MEMORY_TOOLS -> memoryTools?.execute(
             call.name, args,
+            // Same owner gate as the context block: dispatch acts
+            // for the turn's account only; "" (signed out) refuses
+            // inside the executor instead of reading global rows.
+            ownerUidHash = request.ownerUidHash
+                ?: resolveOwnerHash() ?: "",
         ) ?: throw ProjectFileException(
             "Memory tools are not available right now.",
         )

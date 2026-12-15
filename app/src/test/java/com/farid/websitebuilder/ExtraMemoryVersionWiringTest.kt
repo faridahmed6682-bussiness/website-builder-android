@@ -542,7 +542,11 @@ class ExtraMemoryVersionWiringTest {
                 versionsRoot = File(dir.parentFile, dir.name + "-versions"),
             )
             val memory = MemoryToolExecutor(
-                store = MemoryToolStore(memoryDir),
+                currentOwnerHash = { "owner-a-hash" },
+                store = MemoryToolStore(
+                    dir = memoryDir,
+                    currentOwnerHash = { "owner-a-hash" },
+                ),
                 scheduler = object : ReminderScheduler {
                     override fun schedule(reminder: ReminderEntry) = Unit
                     override fun cancel(reminderId: String) = Unit
@@ -551,6 +555,7 @@ class ExtraMemoryVersionWiringTest {
             val engine = AgentEngine(
                 router = scriptedRouter(script, bodies),
                 files = ProjectFiles(dir),
+                currentOwnerHash = { "owner-a-hash" },
                 config = AgentEngineConfig(allowKeyless = false),
                 memoryTools = memory,
                 projectVersions = { versions },
