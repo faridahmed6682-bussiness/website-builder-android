@@ -1306,6 +1306,18 @@ sealed interface DeployResult {
     ) : DeployResult
 
     /**
+     * Files pushed to a repository branch without changing GitHub Pages.
+     */
+    data class GitHubSynced(
+        override val message: String,
+        val repoUrl: String,
+        val commitSha: String,
+        val fileCount: Int,
+        val skippedSecretPaths: Int,
+        val warnings: List<String>,
+    ) : DeployResult
+
+    /**
      * Render accepted the deploy hook. That triggers a build of the
      * repo/branch Render is connected to — it does not upload this
      * phone's files and does not prove the deploy succeeded.
@@ -1360,6 +1372,8 @@ class ProjectDeployer(
         /** Include workflow/CI files under `.github` (executable config). */
         confirmExecutableConfig: Boolean = false,
         commitMessage: String = "Deploy website from Website Builder app",
+        /** True = enable/update GitHub Pages; false = pure branch sync. */
+        enablePages: Boolean = true,
     ): DeployResult {
         val token = tokenProvider()?.takeIf { it.isNotBlank() }
             ?: return DeployResult.NeedsSetup(
@@ -1780,6 +1794,18 @@ class ProjectDeployer(
             )
         }
 
+        if (!enablePages) {
+            return DeployResult.GitHubSynced(
+                message = "Pushed ${scan.entries.size} file(s) to " +
+                    "$owner/$repo@$branch (commit ${commitSha.take(7)}).",
+                repoUrl = "https://github.com/$owner/$repo/tree/$branch",
+                commitSha = commitSha,
+                fileCount = scan.entries.size,
+                skippedSecretPaths = scan.skippedSecretPaths,
+                warnings = warnings,
+            )
+        }
+
         // --- enable / update Pages --------------------------------------
         val pagesBody = mapOf(
             "source" to mapOf("branch" to branch, "path" to "/"),
@@ -2022,6 +2048,21 @@ data class GitHubDeployTarget(
     val branch: String = "gh-pages",
 )
 
+/** Per-chat GitHub sync state (timestamp, commit, options, synced blob SHAs). */
+data class GitHubSyncMetadata(
+    val targetKey: String,
+    val lastSyncedAtMs: Long,
+    val lastCommitSha: String? = null,
+    val enablePages: Boolean = false,
+    val sourceSubdir: String? = null,
+    val commitMessage: String = DEFAULT_SYNC_COMMIT_MESSAGE,
+    val syncedBlobShas: Map<String, String> = emptyMap(),
+) {
+    companion object {
+        const val DEFAULT_SYNC_COMMIT_MESSAGE = "Update website from Website Builder"
+    }
+}
+
 /**
  * Per-chat deploy settings in encrypted prefs: the Render hook URL
  * (secret-bearing) and the last GitHub target. Keys are hashed
@@ -2078,8 +2119,66 @@ class DeploySettingsStore(context: Context) {
             )
             .commit()
 
+    fun clearGitHubTarget(sessionId: String): Boolean =
+        prefs().edit()
+            .remove(key(sessionId, "github_target"))
+            .remove(key(sessionId, "github_sync_meta"))
+            .commit()
+
+    fun gitHubSyncState(sessionId: String): GitHubSyncMetadata? {
+        val raw = prefs().getString(key(sessionId, "github_sync_meta"), null)
+            ?: return null
+        val map = Json.parseObjectOrNull(raw) ?: return null
+        val targetKey = map["targetKey"] as? String ?: ""
+        val lastSyncedAtMs = (map["lastSyncedAtMs"] as? Number)?.toLong() ?: 0L
+        val lastCommitSha = (map["lastCommitSha"] as? String)?.takeIf { it.isNotBlank() }
+        val enablePages = map["enablePages"] as? Boolean ?: false
+        val sourceSubdir = (map["sourceSubdir"] as? String)?.takeIf { it.isNotBlank() }
+        val commitMessage = (map["commitMessage"] as? String)
+            ?.takeIf { it.isNotBlank() }
+            ?: GitHubSyncMetadata.DEFAULT_SYNC_COMMIT_MESSAGE
+        val rawHashes = map["syncedBlobShas"] as? Map<*, *>
+        val hashes = LinkedHashMap<String, String>()
+        rawHashes?.forEach { (k, v) ->
+            if (k is String && v is String) hashes[k] = v
+        }
+        return GitHubSyncMetadata(
+            targetKey = targetKey,
+            lastSyncedAtMs = lastSyncedAtMs,
+            lastCommitSha = lastCommitSha,
+            enablePages = enablePages,
+            sourceSubdir = sourceSubdir,
+            commitMessage = commitMessage,
+            syncedBlobShas = hashes,
+        )
+    }
+
+    fun setGitHubSyncState(
+        sessionId: String,
+        state: GitHubSyncMetadata,
+    ): Boolean = prefs().edit()
+        .putString(
+            key(sessionId, "github_sync_meta"),
+            Json.stringify(
+                mapOf(
+                    "targetKey" to state.targetKey,
+                    "lastSyncedAtMs" to state.lastSyncedAtMs,
+                    "lastCommitSha" to state.lastCommitSha,
+                    "enablePages" to state.enablePages,
+                    "sourceSubdir" to state.sourceSubdir,
+                    "commitMessage" to state.commitMessage,
+                    // Cap stored manifest entries cleanly.
+                    "syncedBlobShas" to state.syncedBlobShas.entries
+                        .take(MAX_STORED_HASHES)
+                        .associate { it.key to it.value },
+                ),
+            ),
+        )
+        .commit()
+
     private companion object {
         const val PREFS_NAME = "deploy_settings_encrypted"
+        const val MAX_STORED_HASHES = 500
     }
 }
 

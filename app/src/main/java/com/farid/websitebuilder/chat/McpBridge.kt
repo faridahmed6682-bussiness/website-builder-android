@@ -849,7 +849,16 @@ class SiteMcpToolHandler(
             )
             if (currentUid() != uid) {
                 // Account switched mid-fetch: cache nothing for
-                // either account from this response.
+                // either account from this response, and do not
+                // leave the status line claiming the old
+                // account's tools under the new account.
+                McpBridgeStatus.update(
+                    McpBridgeStatus.Snapshot(
+                        lastError = "account changed during MCP " +
+                            "tool list fetch",
+                        signedIn = currentUid() != null,
+                    ),
+                )
                 return null
             }
             val fresh = CachedTools(
@@ -884,6 +893,18 @@ class SiteMcpToolHandler(
                         lastError = e.message?.take(120)
                             ?: e.javaClass.simpleName,
                         signedIn = true,
+                    ),
+                )
+            } else {
+                // Account switched mid-fetch (SiteClient refuses
+                // with "account changed"): record the refusal
+                // honestly instead of leaving the previous
+                // account's tool count/error state in place.
+                McpBridgeStatus.update(
+                    McpBridgeStatus.Snapshot(
+                        lastError = e.message?.take(120)
+                            ?: e.javaClass.simpleName,
+                        signedIn = currentUid() != null,
                     ),
                 )
             }
