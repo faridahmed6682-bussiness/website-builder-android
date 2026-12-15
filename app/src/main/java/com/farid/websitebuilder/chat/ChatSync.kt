@@ -1975,10 +1975,36 @@ class ChatSync(
             (decisionCheckpoint == null ||
                 localCheckpointBefore.updatedAtMs >
                 decisionCheckpoint.updatedAtMs)
-        val superset = merged != snapshot.messages ||
-            mergedNotes != snapshot.memoryNotes ||
+        // The UI slice as it will land, built here so the superset
+        // check below can compare it sync-normalised.
+        val mergedUi = pulledUi?.let {
+            if (preserveLocalDraft && localUi != null) {
+                it.copy(
+                    draft = localUi.draft,
+                    draftTruncated = localUi.draftTruncated,
+                    updatedAtMs = maxOf(
+                        it.updatedAtMs, localUi.updatedAtMs,
+                    ),
+                )
+            } else {
+                it
+            }
+        }
+        // Superset = pushing would convey something the cloud copy
+        // lacks, compared sync-normalised (B1): restored attachment
+        // URIs / over-cap summaries, content, tool JSON, notes and
+        // drafts re-encode to the pulled copy and must not bump the
+        // stamp or push back. Genuine during-pull edits and
+        // local-only additions still encode differently.
+        val superset = ChatSyncCodec.isSyncSuperset(
+            merged, snapshot.messages,
+        ) ||
+            ChatSyncCodec.isNotesSyncSuperset(
+                mergedNotes, snapshot.memoryNotes,
+            ) ||
             activityEditedDuringPull || draftEditedDuringPull ||
-            preserveLocalDraft ||
+            (mergedUi != null && pulledUi != null &&
+                ChatSyncCodec.isUiSyncSuperset(mergedUi, pulledUi)) ||
             (pulledUi == null && !localUi?.draft.isNullOrEmpty())
         // Row stays at the CLOUD stamp until the workspace slice
         // lands (H7): a crash before that leaves the pending
@@ -2028,20 +2054,9 @@ class ChatSync(
                     stampMs = if (superset) supersetStamp
                     else snapshot.updatedAtMs,
                 )
-                pulledUi?.let {
-                    val mergedUi = if (preserveLocalDraft && localUi != null) {
-                        it.copy(
-                            draft = localUi.draft,
-                            draftTruncated = localUi.draftTruncated,
-                            updatedAtMs = maxOf(
-                                it.updatedAtMs, localUi.updatedAtMs,
-                            ),
-                        )
-                    } else {
-                        it
-                    }
+                mergedUi?.let {
                     workspaces.restoreUiState(
-                        chatId, mergedUi, force = preserveLocalDraft,
+                        chatId, it, force = preserveLocalDraft,
                     )
                 }
                 when {
@@ -2441,6 +2456,8 @@ object ChatSyncCodec {
     private const val MAX_CONTENT_CHARS = 200_000
     private const val MAX_TOOL_JSON_CHARS = 64_000
     private const val MAX_SUMMARY_CHARS = 2_000
+    /** extraContentJson longer than this is dropped cloud-side. */
+    private const val MAX_EXTRA_CONTENT_JSON_CHARS = 16_384
     private const val MAX_ATTACHMENTS_PER_MESSAGE = 20
     private const val MAX_TOOL_CALLS_PER_MESSAGE = 100
     private const val MAX_NOTES_JSON_BYTES = 128_000
@@ -2792,8 +2809,11 @@ object ChatSyncCodec {
     /**
      * Messages to store after a pull. Normally the cloud copy
      * replaces local (LWW). When the cloud copy is known-truncated,
-     * union by id instead and keep the longer body per id, so this
-     * device's full history survives its own truncated cloud copy.
+     * union by id instead and keep the fuller local field per id
+     * where truncation evidence exists (see
+     * [preserveLocalMessageFields]), so this device's full history
+     * survives its own truncated cloud copy without reverting
+     * cloud edits that shortened a message.
      * Trade-off: a message deleted elsewhere can reappear in that
      * truncated case — losing text silently is worse.
      */
@@ -2839,6 +2859,14 @@ object ChatSyncCodec {
      * truncates or never carries (slice J): fuller content, tool
      * calls whose arguments/results were stubbed or dropped by the
      * per-message cap, and attachment URIs (always blank cloud-side).
+     *
+     * Longer-local wins ONLY on truncation evidence for THIS field
+     * (slice J re-audit): the chat-level [cloudTruncated] flag says
+     * some other message was truncated, not this one, so a cloud
+     * edit that shortened this message must survive the pull.
+     * Content evidence is the encoder's [TRUNCATION_MARKER] (any
+     * pull) or, in a truncated cloud copy, the pulled body being a
+     * proper prefix of the local body — the notes/draft pattern.
      */
     private fun preserveLocalMessageFields(
         local: ChatMessage?,
@@ -2846,12 +2874,17 @@ object ChatSyncCodec {
         cloudTruncated: Boolean,
     ): ChatMessage {
         if (local == null) return pulled
-        val content = if (cloudTruncated &&
-            local.content.length > pulled.content.length
-        ) {
-            local.content
-        } else {
-            pulled.content
+        val pulledBody = pulled.content.removeSuffix(TRUNCATION_MARKER)
+        val content = when {
+            // Marker: the encoder cut this body at a cap; the
+            // local body it was cut from starts with the kept part
+            // (equal when the marker is the only difference).
+            pulled.content.endsWith(TRUNCATION_MARKER) &&
+                local.content.startsWith(pulledBody) -> local.content
+            cloudTruncated && pulled.content.isNotEmpty() &&
+                local.content.length > pulled.content.length &&
+                local.content.startsWith(pulled.content) -> local.content
+            else -> pulled.content
         }
         return pulled.copy(
             content = content,
@@ -2873,31 +2906,43 @@ object ChatSyncCodec {
         val localById = local.associateBy { it.id }
         fun fuller(pulledCall: ToolCall): ToolCall {
             val localCall = localById[pulledCall.id] ?: return pulledCall
+            // The encoder never take()-truncates tool JSON: an
+            // oversized value becomes TRUNCATED_JSON_STUB, anything
+            // else travels verbatim. The stub is therefore the only
+            // truncation evidence; a shorter/blank/null pulled value
+            // is a cloud edit and wins over the longer local one.
             fun json(pulledJson: String?, localJson: String?): String? =
-                when {
-                    pulledJson.isNullOrBlank() ||
-                        pulledJson == TRUNCATED_JSON_STUB ->
-                        localJson ?: pulledJson
-                    localJson != null &&
-                        localJson != TRUNCATED_JSON_STUB &&
-                        cloudTruncated &&
-                        localJson.length > pulledJson.length -> localJson
-                    else -> pulledJson
+                if (pulledJson == TRUNCATED_JSON_STUB) {
+                    localJson ?: pulledJson
+                } else {
+                    pulledJson
                 }
             return pulledCall.copy(
                 argumentsJson = json(
                     pulledCall.argumentsJson, localCall.argumentsJson,
                 ) ?: "{}",
                 resultJson = json(pulledCall.resultJson, localCall.resultJson),
-                summary = if (localCall.summary.length >
-                    pulledCall.summary.length
+                // Summary evidence is cap+prefix: the encoder caps
+                // at MAX_SUMMARY_CHARS, so only a pulled summary
+                // sitting at the cap that prefixes the longer local
+                // summary was cut by sync. Anything shorter is the
+                // cloud's current text, however long local is.
+                summary = if (pulledCall.summary.length >=
+                    MAX_SUMMARY_CHARS &&
+                    localCall.summary.length > pulledCall.summary.length &&
+                    localCall.summary.startsWith(pulledCall.summary)
                 ) {
                     localCall.summary
                 } else {
                     pulledCall.summary
                 },
+                // extraContentJson is dropped cloud-side only when
+                // oversized; a pulled null with a small local value
+                // means the cloud copy cleared/never had it.
                 extraContentJson = pulledCall.extraContentJson
-                    ?: localCall.extraContentJson,
+                    ?: localCall.extraContentJson?.takeIf {
+                        it.length > MAX_EXTRA_CONTENT_JSON_CHARS
+                    },
                 startedAtMs = if (pulledCall.startedAtMs > 0L) {
                     pulledCall.startedAtMs
                 } else {
@@ -3071,6 +3116,68 @@ object ChatSyncCodec {
             }
         }
         return out.values.toList()
+    }
+
+    /**
+     * True when pushing [merged] would convey message content the
+     * cloud copy [pulled] does not already hold (slice J re-audit
+     * B1). The comparison is sync-normalised — both sides through
+     * the real chunk encoder — because a pull legitimately restores
+     * local-only fields the encoder blanks/caps again (attachment
+     * URIs, over-cap summaries/content/tool JSON): comparing the
+     * raw lists marked every such pull a superset, bumped the
+     * stamp, pushed an identical cloud copy, and ping-ponged with
+     * every other device while clobbering genuine edits in the
+     * stamp window. Extra/edited messages, dropped tool calls or
+     * attachments that fit the caps, and order changes still encode
+     * differently and remain supersets worth one pushback.
+     */
+    fun isSyncSuperset(
+        merged: List<ChatMessage>,
+        pulled: List<ChatMessage>,
+    ): Boolean {
+        if (merged == pulled) return false
+        return syncNormalised(merged) != syncNormalised(pulled)
+    }
+
+    /**
+     * What another device would store after pulling [messages]:
+     * encode through the chunk caps, decode back. Comparing the
+     * encoded JSON directly would still differ on encoder-only
+     * metadata the decoder ignores (the per-message `truncated`
+     * flag flips when a restored over-cap summary re-encodes).
+     * Session id is re-stamped from the chat id on decode, so it
+     * is normalised away here too.
+     */
+    private fun syncNormalised(
+        messages: List<ChatMessage>,
+    ): List<ChatMessage> = chunkMessages(messages).chunks.flatMap {
+        messagesFromJson(it, chatId = "")
+    }
+
+    /** Notes version of [isSyncSuperset] (same futile-pushback). */
+    fun isNotesSyncSuperset(
+        merged: List<ChatMemoryNote>,
+        pulled: List<ChatMemoryNote>,
+    ): Boolean {
+        if (merged == pulled) return false
+        // The encoder invents a random id for a blank one; pin it
+        // so identical blank-id notes do not read as a superset.
+        fun pinned(notes: List<ChatMemoryNote>) = notes.map {
+            if (it.id.isBlank()) it.copy(id = "note-blank") else it
+        }
+        return encodeNotesCapped(pinned(merged)).first !=
+            encodeNotesCapped(pinned(pulled)).first
+    }
+
+    /** Workspace-UI version of [isSyncSuperset] (draft caps). */
+    fun isUiSyncSuperset(
+        merged: ChatUiState,
+        pulled: ChatUiState,
+    ): Boolean {
+        if (merged == pulled) return false
+        return encodeWorkspaceUiCapped(merged) !=
+            encodeWorkspaceUiCapped(pulled)
     }
 
     // ---------------------------------------------------------- main doc
@@ -3593,7 +3700,7 @@ object ChatSyncCodec {
                     "startedAtMs" to tc.startedAtMs,
                     "finishedAtMs" to tc.finishedAtMs,
                     "extraContentJson" to tc.extraContentJson
-                        ?.takeIf { it.length <= 16_384 },
+                        ?.takeIf { it.length <= MAX_EXTRA_CONTENT_JSON_CHARS },
                 )
             },
             "attachments" to m.attachments.take(MAX_ATTACHMENTS_PER_MESSAGE).map { a ->
@@ -3661,7 +3768,7 @@ object ChatSyncCodec {
                     finishedAtMs = clampCloudStamp(map.long("finishedAtMs")),
                     extraContentJson =
                         (map["extraContentJson"] as? String)
-                            ?.takeIf { it.length <= 16_384 },
+                            ?.takeIf { it.length <= MAX_EXTRA_CONTENT_JSON_CHARS },
                 )
             } ?: emptyList(),
             attachments = (m["attachments"] as? List<*>)

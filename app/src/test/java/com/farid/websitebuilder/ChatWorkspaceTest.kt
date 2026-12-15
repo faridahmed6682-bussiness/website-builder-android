@@ -743,6 +743,77 @@ class ChatWorkspaceTest {
     }
 
     @Test
+    fun `note edit after partial apply wins over pending reapply`() {
+        // Slice J re-audit B3: the pending-reapply guard checked
+        // only state.updatedAtMs, but a note edit stamps
+        // notesUpdatedAtMs + the note while preserving
+        // state.updatedAtMs — the re-apply overwrote the edit.
+        val store = store()
+        val stamp = 1_700_000_000_000L
+        fun snapshotFor(chatId: String) = ChatWorkspaceSnapshot(
+            sessionId = chatId,
+            updatedAtMs = stamp,
+            ui = ChatUiState(draft = "cloud draft", updatedAtMs = stamp),
+            memoryNotes = listOf(
+                com.farid.websitebuilder.chat.WorkspaceMemoryNote(
+                    id = "n1", sessionId = chatId,
+                    text = "cloud note", updatedAtMs = stamp,
+                ),
+            ),
+        )
+        // Partial apply: notes slice landed at the snapshot stamp,
+        // marker remains, state/ui did not land.
+        val ws = store.ensureWorkspace("chat-pending-note")
+        val snapshot = snapshotFor("chat-pending-note")
+        store.replaceMemoryNotes(
+            "chat-pending-note", snapshot.memoryNotes, stampMs = stamp,
+        )
+        File(ws.metaDir, "apply-pending.json").writeText(
+            "{\"sessionId\":\"chat-pending-note\"," +
+                "\"updatedAtMs\":$stamp}",
+        )
+        // Genuine note edit after the partial apply.
+        store.addMemoryNote("chat-pending-note", "edited after crash")
+        store.applySnapshot(snapshot)
+        assertTrue(
+            store.memoryNotes("chat-pending-note")
+                .any { it.text == "edited after crash" },
+        )
+        assertFalse(
+            store.uiState("chat-pending-note").draft == "cloud draft",
+        )
+        // Same for an activity edit: it stamps only its own row.
+        val ws2 = store.ensureWorkspace("chat-pending-activity")
+        val snapshot2 = snapshotFor("chat-pending-activity")
+        store.replaceMemoryNotes(
+            "chat-pending-activity", snapshot2.memoryNotes,
+            stampMs = stamp,
+        )
+        File(ws2.metaDir, "apply-pending.json").writeText(
+            "{\"sessionId\":\"chat-pending-activity\"," +
+                "\"updatedAtMs\":$stamp}",
+        )
+        val now = System.currentTimeMillis()
+        store.upsertActivity(
+            WorkspaceActivityEntry(
+                id = "a1", sessionId = "chat-pending-activity",
+                title = "step after crash",
+                status = WorkspaceActivityEntry.STATUS_DONE,
+                startedAtMs = now, finishedAtMs = now,
+            ),
+        )
+        store.applySnapshot(snapshot2)
+        assertTrue(
+            store.activity("chat-pending-activity")
+                .any { it.title == "step after crash" },
+        )
+        assertFalse(
+            store.uiState("chat-pending-activity").draft ==
+                "cloud draft",
+        )
+    }
+
+    @Test
     fun `deleteWorkspace legacy only on exact marker match`() {
         val store = store()
         store.ensureWorkspace("a/b")

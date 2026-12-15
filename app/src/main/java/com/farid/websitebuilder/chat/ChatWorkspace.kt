@@ -2193,16 +2193,75 @@ class ChatWorkspaceStore(
             // makes local look EQUAL to the snapshot, and the
             // equal-stamp guard below refused the re-apply forever,
             // cementing a partial apply. A marker naming this exact
-            // stamp re-applies — unless the state file itself is
-            // newer, which means a genuine local edit landed after
-            // the partial apply and must win.
+            // stamp re-applies — unless a genuine local edit landed
+            // after the partial apply and must win. The guard checks
+            // EVERY stamp component, not just state.updatedAtMs
+            // (re-audit B3): a note edit stamps notesUpdatedAtMs and
+            // the note itself while preserving state.updatedAtMs,
+            // and activity/subagent/checkpoint writes stamp only
+            // their own rows, so the state stamp alone let a
+            // re-apply overwrite those edits. Each component is
+            // compared against the newest stamp that component
+            // could legitimately carry from the snapshot itself, so
+            // slices that already landed never block the re-apply.
+            // An unreadable state file fails closed (no re-apply).
             val pendingStamp = readApplyPendingLocked(snapshot.sessionId)
-            val stateStamp = runCatching {
-                readStateLocked(snapshot.sessionId).updatedAtMs
-            }.getOrDefault(Long.MAX_VALUE)
+            val snapshotStamp = clampFutureStamp(snapshot.updatedAtMs)
+            val localState = runCatching {
+                readStateLocked(snapshot.sessionId)
+            }.getOrNull()
+            fun componentCeiling(stamp: Long): Long =
+                maxOf(snapshotStamp, stamp)
+            val editedAfterPartialApply = localState == null ||
+                localState.updatedAtMs > snapshotStamp ||
+                localState.notesUpdatedAtMs > snapshotStamp ||
+                localState.ui.updatedAtMs > componentCeiling(
+                    clampFutureStamp(snapshot.ui.updatedAtMs),
+                ) ||
+                (localState.checkpoint?.updatedAtMs ?: 0L) >
+                componentCeiling(
+                    clampFutureStamp(
+                        snapshot.checkpoint?.updatedAtMs ?: 0L,
+                    ),
+                ) ||
+                local.memoryNotes.any {
+                    it.updatedAtMs > componentCeiling(
+                        clampFutureStamp(
+                            snapshot.memoryNotes.maxOfOrNull { note ->
+                                note.updatedAtMs
+                            } ?: 0L,
+                        ),
+                    )
+                } ||
+                local.activity.any {
+                    maxOf(it.finishedAtMs ?: 0L, it.startedAtMs ?: 0L) >
+                        componentCeiling(
+                            clampFutureStamp(
+                                snapshot.activity.maxOfOrNull { entry ->
+                                    maxOf(
+                                        entry.finishedAtMs ?: 0L,
+                                        entry.startedAtMs ?: 0L,
+                                    )
+                                } ?: 0L,
+                            ),
+                        )
+                } ||
+                local.subagents.any {
+                    maxOf(it.finishedAtMs ?: 0L, it.startedAtMs ?: 0L) >
+                        componentCeiling(
+                            clampFutureStamp(
+                                snapshot.subagents.maxOfOrNull { slice ->
+                                    maxOf(
+                                        slice.finishedAtMs ?: 0L,
+                                        slice.startedAtMs ?: 0L,
+                                    )
+                                } ?: 0L,
+                            ),
+                        )
+                }
             val pendingReapply = pendingStamp != null &&
-                pendingStamp == clampFutureStamp(snapshot.updatedAtMs) &&
-                stateStamp <= clampFutureStamp(snapshot.updatedAtMs)
+                pendingStamp == snapshotStamp &&
+                !editedAfterPartialApply
             if (!localEmpty && !pendingReapply &&
                 snapshot.updatedAtMs <= local.updatedAtMs
             ) {

@@ -855,6 +855,191 @@ class ChatSyncTest {
     }
 
     @Test
+    fun attachmentPullIsNotSuperset() {
+        // Slice J re-audit B1: a pull restores local-only fields
+        // (attachment URI blanked cloud-side, summary capped), so
+        // the raw merged list differs from the pulled list — but
+        // pushing it back would encode to the identical cloud
+        // copy. It must not read as a superset (stamp bump +
+        // pushback ping-pong on every pull with attachments).
+        val local = listOf(
+            message("m-1", "see file").copy(
+                toolCalls = listOf(
+                    ToolCall(
+                        id = "tc-1", name = "write_file",
+                        argumentsJson = "{}",
+                        status = ToolCallStatus.SUCCEEDED,
+                        summary = "s".repeat(2_500),
+                    ),
+                ),
+                attachments = listOf(
+                    Attachment(
+                        id = "att-1", name = "photo.png",
+                        mimeType = "image/png",
+                        uri = "content://media/photo",
+                        sizeBytes = 1234L,
+                    ),
+                ),
+            ),
+        )
+        val pulled = ChatSyncCodec.messagesFromJson(
+            ChatSyncCodec.chunkMessages(local).chunks[0],
+            "local-chat-1",
+        )
+        val merged = ChatSyncCodec.mergePulledMessages(
+            local, pulled, cloudTruncated = false,
+        )
+        // Local-only fields really were restored...
+        assertEquals("content://media/photo", merged[0].attachments[0].uri)
+        assertEquals(2_500, merged[0].toolCalls[0].summary.length)
+        assertTrue(merged != pulled)
+        // ...yet the pull is not a superset worth pushing back.
+        assertFalse(ChatSyncCodec.isSyncSuperset(merged, pulled))
+        // Genuine additions/edits still are supersets.
+        assertTrue(
+            ChatSyncCodec.isSyncSuperset(
+                merged + message("m-2", "added during pull"), pulled,
+            ),
+        )
+        assertTrue(
+            ChatSyncCodec.isSyncSuperset(
+                listOf(merged[0].copy(content = "edited")), pulled,
+            ),
+        )
+        // Restored truncated content re-encodes to the pulled
+        // copy too: no futile pushback.
+        val hugeLocal = listOf(message("m-big", "y".repeat(250_000)))
+        val hugePulled = ChatSyncCodec.messagesFromJson(
+            ChatSyncCodec.chunkMessages(hugeLocal).chunks[0],
+            "local-chat-1",
+        )
+        val hugeMerged = ChatSyncCodec.mergePulledMessages(
+            hugeLocal, hugePulled, cloudTruncated = true,
+        )
+        assertEquals(250_000, hugeMerged[0].content.length)
+        assertFalse(ChatSyncCodec.isSyncSuperset(hugeMerged, hugePulled))
+        // Same normalisation for notes and the workspace UI slice.
+        val fullNote = ChatMemoryNote(
+            id = "n-1", text = "n".repeat(20_000), updatedAtMs = 5,
+        )
+        val cappedNote = fullNote.copy(text = "n".repeat(10_000))
+        assertFalse(
+            ChatSyncCodec.isNotesSyncSuperset(
+                listOf(fullNote), listOf(cappedNote),
+            ),
+        )
+        assertTrue(
+            ChatSyncCodec.isNotesSyncSuperset(
+                listOf(fullNote, fullNote.copy(id = "n-2")),
+                listOf(cappedNote),
+            ),
+        )
+        val pulledUi = ChatUiState(
+            draft = "d".repeat(50_000), draftTruncated = true,
+            updatedAtMs = 100,
+        )
+        assertFalse(
+            ChatSyncCodec.isUiSyncSuperset(
+                pulledUi.copy(draft = "d".repeat(60_000)), pulledUi,
+            ),
+        )
+        assertTrue(
+            ChatSyncCodec.isUiSyncSuperset(
+                pulledUi.copy(draft = "genuinely different draft"),
+                pulledUi,
+            ),
+        )
+    }
+
+    @Test
+    fun cloudShortenedSurvivesTruncatedPull() {
+        // Slice J re-audit B2: cloudTruncated is chat-level (some
+        // other message was cut); it must not make longer-local win
+        // per field without truncation evidence for that field, or
+        // a cloud edit that shortened a message is reverted.
+        val localCall = ToolCall(
+            id = "tc-1", name = "write_file",
+            argumentsJson = "{\"path\":\"a\",\"content\":\"full body\"}",
+            status = ToolCallStatus.SUCCEEDED,
+            resultJson = "{\"ok\":true,\"detail\":\"full result\"}",
+            summary = "s".repeat(3_000),
+            extraContentJson = "{\"sig\":\"abc\"}",
+        )
+        val evidenceCall = ToolCall(
+            id = "tc-3", name = "read_file",
+            argumentsJson = "{\"path\":\"b\",\"content\":\"full\"}",
+            status = ToolCallStatus.SUCCEEDED,
+            resultJson = "{\"ok\":true,\"detail\":\"full\"}",
+            summary = "t".repeat(2_500),
+            extraContentJson = "e".repeat(20_000),
+        )
+        val local = listOf(
+            message("m-1", "local long body ".repeat(10))
+                .copy(toolCalls = listOf(localCall)),
+            message("m-3", "full text ".repeat(100))
+                .copy(toolCalls = listOf(evidenceCall)),
+        )
+        val pulled = listOf(
+            // Cloud edit shortened everything, no truncation
+            // evidence: different body, shorter valid JSON, result
+            // and extra payload cleared, summary below the cap.
+            message("m-1", "shortened by cloud edit").copy(
+                toolCalls = listOf(
+                    localCall.copy(
+                        argumentsJson = "{\"path\":\"a\"}",
+                        resultJson = null,
+                        summary = "done",
+                        extraContentJson = null,
+                    ),
+                ),
+            ),
+            // Genuine truncation evidence: marker + prefix body,
+            // stubbed JSON, summary at the cap prefixing local,
+            // oversized extra payload dropped cloud-side.
+            message(
+                "m-3",
+                local[1].content.take(500) +
+                    ChatSyncCodec.TRUNCATION_MARKER,
+            ).copy(
+                toolCalls = listOf(
+                    evidenceCall.copy(
+                        argumentsJson = ChatSyncCodec.TRUNCATED_JSON_STUB,
+                        resultJson = ChatSyncCodec.TRUNCATED_JSON_STUB,
+                        summary = "t".repeat(2_000),
+                        extraContentJson = null,
+                    ),
+                ),
+            ),
+        )
+        val merged = ChatSyncCodec.mergePulledMessages(
+            local, pulled, cloudTruncated = true,
+        )
+        assertEquals("shortened by cloud edit", merged[0].content)
+        assertEquals(
+            "{\"path\":\"a\"}", merged[0].toolCalls[0].argumentsJson,
+        )
+        assertNull(merged[0].toolCalls[0].resultJson)
+        assertEquals("done", merged[0].toolCalls[0].summary)
+        assertNull(merged[0].toolCalls[0].extraContentJson)
+        // Evidence-backed fields still restore the local originals.
+        assertEquals(local[1].content, merged[1].content)
+        assertEquals(
+            evidenceCall.argumentsJson,
+            merged[1].toolCalls[0].argumentsJson,
+        )
+        assertEquals(
+            evidenceCall.resultJson, merged[1].toolCalls[0].resultJson,
+        )
+        assertEquals(
+            evidenceCall.summary, merged[1].toolCalls[0].summary,
+        )
+        assertEquals(
+            evidenceCall.extraContentJson,
+            merged[1].toolCalls[0].extraContentJson,
+        )
+    }
+
+    @Test
     fun truncatedNotesPullUnionsAndFlags() {
         val localNote = ChatMemoryNote(
             id = "n-local", text = "only local", updatedAtMs = 5,
