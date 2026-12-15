@@ -2339,7 +2339,7 @@ class Router(
     /**
      * Proxy-shaped site-free failure: a 404/400 whose body names
      * the site proxy route/endpoint itself (the site answers
-     * unknown /api/* paths with "API route not found."), which
+     * unknown /api/<path> paths with "API route not found."), which
      * every free:<lane> shares. Status alone never proves it: an
      * upstream lane's model-not-found 404, invalid-request/model/
      * key 400, or context-length 400/404 is lane-shaped and must
