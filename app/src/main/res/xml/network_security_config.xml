@@ -2,8 +2,9 @@
 <!-- Audit A5: cleartext is refused everywhere except loopback (local dev
      server on the phone itself). System trust anchors only: no user-added
      CA can MITM provider/site traffic carrying keys and tokens.
-     Cleartext loopback spellings covered here are exactly: localhost
-     (and its subdomains, which resolve to loopback), 127.0.0.1 and ::1.
+     Cleartext loopback spellings covered here are exactly the three
+     exact hosts below: localhost, 127.0.0.1 and ::1. Subdomains are
+     NOT covered (includeSubdomains="false" on every entry).
      Other loopback forms the browser gate recognises (the rest of
      127.0.0.0/8, ::ffff:127.x) have no NSC entry and stay cleartext-
      blocked by this config; use localhost, 127.0.0.1 or [::1]. -->

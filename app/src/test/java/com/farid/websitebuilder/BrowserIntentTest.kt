@@ -227,6 +227,8 @@ class BrowserIntentTest {
             "do not ever check github in the browser",
             "ব্রাউজার খুলো এখন না",
             "ব্রাউজার চালু করো এখন না",
+            "ব্রাউজার ওপেন করো এখন না",
+            "ব্রাউজার ওপেন করো না",
             "ব্রাউজারে চেক এখন করো না",
             "ব্রাউজার এখনই না খুলে PR বানাও",
             "ব্রাউজার না এখন খুলে PR বানাও",
@@ -235,10 +237,17 @@ class BrowserIntentTest {
         )) {
             assertNull(prompt, Providers.detectBrowserIntent(prompt))
         }
-        // "না হলে" (otherwise) is not a negation of the open ask.
+        // "না হলে" (otherwise) is not a negation of the open ask,
+        // with or without comma/আর and with or without এখন, for
+        // both the plain-verb and the ওপেন করো alternatives.
         for (prompt in listOf(
             "ব্রাউজার খোলো, না হলে আমি নিজে খুলবো",
             "ব্রাউজার খোলো আর না হলে আমি নিজে খুলবো",
+            "ব্রাউজার খোলো এখন না হলে আমি নিজে খুলবো",
+            "ব্রাউজার খোলো না হলে আমি নিজে খুলবো",
+            "ব্রাউজার ওপেন করো এখন না হলে আমি নিজে খুলবো",
+            "ব্রাউজার ওপেন করো না হলে আমি নিজে খুলবো",
+            "browser kholo ekhon na hole ami nije khulbo",
             "please open the browser now",
         )) {
             assertNotNull(prompt, Providers.detectBrowserIntent(prompt))

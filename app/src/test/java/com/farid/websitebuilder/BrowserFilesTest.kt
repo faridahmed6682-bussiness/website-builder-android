@@ -653,6 +653,9 @@ class BrowserFilesTest {
         val def = BrowserController.defaultScreenshotPath(123L)
         assertEquals(".browser-screenshots/browser-screenshot-123.png", def)
         assertNull(BrowserController.screenshotPathRefusal(def))
+        // Signed-in captures must not export/deploy/snapshot/push:
+        // every walk that honours SKIPPED_DIRS skips the folder.
+        assertTrue(".browser-screenshots" in ProjectFiles.SKIPPED_DIRS)
         for (path in listOf(
             "public/shot.png",
             "./public/shot.png",

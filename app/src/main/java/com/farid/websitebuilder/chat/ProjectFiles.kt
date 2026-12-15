@@ -1131,8 +1131,16 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
         const val MAX_LIST_CHILDREN = 20_000
         const val MAX_TREE_NODES = 100_000
 
-        /** Never listed/searched: build output and VCS internals. */
-        val SKIPPED_DIRS: Set<String> = setOf(".git", "node_modules", "dist", ".gradle")
+        /**
+         * Never listed/searched/exported/snapshotted: build output,
+         * VCS internals, and browser screenshots (a signed-in page
+         * capture must not ride along in a ZIP, deploy, version
+         * snapshot or GitHub push manifest).
+         */
+        val SKIPPED_DIRS: Set<String> = setOf(
+            ".git", "node_modules", "dist", ".gradle",
+            ".browser-screenshots",
+        )
 
         /**
          * Folders whose whole contents are credential material.
