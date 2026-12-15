@@ -164,10 +164,20 @@ class SliceHLiveCallBgFixTest {
     fun goAwayClosesSocketForImmediateFallback() {
         val client = source("bg/GeminiLiveClient.kt")
         val goAway = client.substringAfter("obj.has(\"goAway\")")
-        // Socket closed + activeSocket cleared at once so start()
-        // throws and LiveCall falls back; no dead-but-connected
-        // call painted IDLE.
-        assertTrue(goAway.contains("activeSocket = null"))
+            .substringBefore("private fun rejectOversizeMessage")
+        // Socket closed + atomic claim invalidated at once so
+        // start() throws and LiveCall falls back; no
+        // dead-but-connected call painted IDLE. Only the source
+        // socket is invalidated when known (a delayed goAway must
+        // not tear down a newer session); otherwise whatever is
+        // current is invalidated.
+        assertTrue(
+            goAway.contains(
+                "socketClaim.invalidateIfCurrent(sourceSocket)",
+            ),
+        )
+        assertTrue(goAway.contains("socketClaim.invalidateCurrent()"))
+        assertFalse(goAway.contains("activeSocket = null"))
         assertTrue(goAway.contains("socket?.close(1000, \"goAway\")"))
         assertFalse(goAway.contains("LiveCallPhase.IDLE"))
     }
