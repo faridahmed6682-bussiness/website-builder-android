@@ -95,6 +95,7 @@ class AgentEnginePolicyTest {
             // includes whatsapp_*) is reached only with the flag
             // the engine derives from handler availability.
             includeWhatsApp = true,
+            includeDeploySite = true,
             includeSkills = true,
             includeMemoryTools = true,
             includeVersionTools = true,
@@ -178,6 +179,7 @@ class AgentEnginePolicyTest {
             // Connected-only WhatsApp (see GENERAL test): the flag
             // is what completes ALL_TOOL_NAMES.
             includeWhatsApp = true,
+            includeDeploySite = true,
             includeSkills = true,
             includeMemoryTools = true,
             includeVersionTools = true,

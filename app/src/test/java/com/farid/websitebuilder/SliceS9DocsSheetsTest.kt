@@ -328,7 +328,7 @@ class SliceS9DocsSheetsTest {
     @Test
     fun `docs sheets tools advertised only when connected`() {
         assertEquals(
-            setOf(GoogleTools.GOOGLE_DOCS_READ),
+            setOf(GoogleTools.GOOGLE_DOCS_READ, GoogleTools.DOCS_CREATE),
             GoogleTools.toolDefs(setOf("google_docs"))
                 .map { it.name }.toSet(),
         )

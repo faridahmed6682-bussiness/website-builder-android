@@ -688,6 +688,7 @@ class SkillsTest {
             // includes whatsapp_*) is reached only with the flag
             // the engine derives from handler availability.
             includeWhatsApp = true,
+            includeDeploySite = true,
             includeSkills = true,
             includeMemoryTools = true,
             includeVersionTools = true,

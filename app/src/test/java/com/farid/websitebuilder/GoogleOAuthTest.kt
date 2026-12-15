@@ -225,10 +225,22 @@ class GoogleScopeAndConfigTest {
         assertTrue(
             missingGrantedScopes(
                 requested,
-                "https://www.googleapis.com/auth/gmail.readonly openid",
+                "https://www.googleapis.com/auth/gmail.readonly " +
+                    "https://www.googleapis.com/auth/gmail.compose openid",
             ).isEmpty(),
         )
-        assertTrue(missingGrantedScopes(requested, "gmail.readonly").isEmpty())
+        // Granular consent: compose unchecked -> exactly it is missing.
+        assertEquals(
+            listOf("https://www.googleapis.com/auth/gmail.compose"),
+            missingGrantedScopes(
+                requested,
+                "https://www.googleapis.com/auth/gmail.readonly openid",
+            ),
+        )
+        assertEquals(
+            listOf("https://www.googleapis.com/auth/gmail.compose"),
+            missingGrantedScopes(requested, "gmail.readonly"),
+        )
         assertEquals(
             requested,
             missingGrantedScopes(requested, "openid email"),
@@ -327,7 +339,10 @@ class GoogleScopeAndConfigTest {
     fun `tool defs are subsetted by connected connectors`() {
         assertTrue(GoogleTools.toolDefs(emptySet()).isEmpty())
         assertEquals(
-            setOf(GoogleTools.GMAIL_LIST_RECENT, GoogleTools.GMAIL_READ_MESSAGE),
+            setOf(
+                GoogleTools.GMAIL_LIST_RECENT, GoogleTools.GMAIL_READ_MESSAGE,
+                GoogleTools.GMAIL_SEND, GoogleTools.GMAIL_DRAFT,
+            ),
             GoogleTools.toolDefs(setOf("gmail")).map { it.name }.toSet(),
         )
         assertEquals(

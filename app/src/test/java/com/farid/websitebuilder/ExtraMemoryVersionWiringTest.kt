@@ -71,6 +71,7 @@ class ExtraMemoryVersionWiringTest {
         // includes whatsapp_*) is reached only with the flag
         // the engine derives from handler availability.
         includeWhatsApp = true,
+        includeDeploySite = true,
         includeSkills = true,
         includeMemoryTools = memory,
         includeVersionTools = versions,
@@ -138,6 +139,7 @@ class ExtraMemoryVersionWiringTest {
                 // Matching allowed(): connected WhatsApp schemas
                 // on the wire exactly when the names are allowed.
                 includeWhatsApp = true,
+                includeDeploySite = true,
                 includeSkills = true,
                 includeMemoryTools = true,
                 includeVersionTools = true,
