@@ -15,6 +15,7 @@ import com.farid.websitebuilder.agents.MAX_SLICE_PROMPT_CHARS
 import com.farid.websitebuilder.agents.MAX_SLICE_TITLE_CHARS
 import com.farid.websitebuilder.agents.MIN_SLICES
 import com.farid.websitebuilder.browser.BrowserTurnPolicy
+import com.farid.websitebuilder.browser.UntrustedWebFence
 import com.farid.websitebuilder.connectors.GitHubConfirmationFlags
 import com.farid.websitebuilder.connectors.executableConfigPathsIn
 import com.farid.websitebuilder.core.AgentEvent
@@ -3576,10 +3577,22 @@ class AgentEngine(
         // or replay that key forever.
         val resultCap = toolResultCap(call.name, config.maxToolResultChars)
             .coerceAtLeast(MAX_STORED_RESULT_CHARS)
-        val resultText = truncateToolResult(
-            AgentToolPolicy.redactSecrets(rawResultText.take(resultCap)),
+        // Browser/web results are untrusted page/search text: fence
+        // them here, at the one choke point, so the wire result,
+        // the stored copy and history replay all carry the
+        // UNTRUSTED marker (and forged markers inside the page are
+        // neutralised). The fence truncates inside itself, so the
+        // closing marker survives the cap.
+        val resultText = UntrustedWebFence.fenceToolResult(
+            call.name,
+            truncateToolResult(
+                AgentToolPolicy.redactSecrets(
+                    rawResultText.take(resultCap),
+                ),
+                resultCap,
+                originalLength = rawResultText.length,
+            ),
             resultCap,
-            originalLength = rawResultText.length,
         )
         val finished = running.copy(
             status = when {

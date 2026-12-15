@@ -794,7 +794,12 @@ object Providers {
         // near the verb counts, but adverbs may sit between them
         // ("don't ever open…", "খুলো এখন না", "এখনই না খুলে…") —
         // "খোলো না হলে…" / "খোলো এখন না হলে…" (otherwise,
-        // with or without comma/আর) still opens.
+        // with or without comma/আর) still opens. The যাবে না
+        // prohibition ("ব্যবহার/ক্লিক/স্ক্রল/ওপেন করা যাবে না",
+        // "যাওয়া যাবে না"), a comma correction ("ব্রাউজার খোলো,
+        // না …" / "খোলো, না") and "do not under any
+        // circumstances open…" are negations too; না হলে stays
+        // positive in every form.
         if (Regex(
                 // Bengali verb + না, every open/act/browse verb.
                 "(খোলো|খুলো|খুলুন|খুলবেন|খুলবে|ঢুকো|ঢোকো|যাও|যান|দেখো|" +
@@ -804,9 +809,27 @@ object Providers {
                     "চালু(?:\\s+(?:এখনই|এখন|আজকে|আজ))?\\s*কর(ো|বেন|বে)|" +
                     "ব্রাউজ(িং)?(?:\\s+(?:এখনই|এখন|আজকে|আজ))?\\s*কর(ো|বেন|বে)|" +
                     "ক্লিক((?:\\s+(?:এখনই|এখন|আজকে|আজ))?\\s*কর(ো|বেন|বে))?)" +
-                    "(?:\\s+(?:এখনই|এখন|আজকে|আজ|কখনো|কখনও|ভুলেও))*\\s*না(?!\\s+হলে)($|[\\s,।.!?])|" +
+                    "(?:\\s+(?:এখনই|এখন|আজকে|আজ|কখনো|কখনও|ভুলেও))*\\s*না(?![\\s,]*হলে)($|[\\s,।.!?])|" +
+                    // যাবে না prohibition: "ব্যবহার করা যাবে না",
+                    // "ক্লিক/স্ক্রল/ওপেন করা যাবে না", "যাওয়া
+                    // যাবে না", "খোলা যাবে না" (না হলে = otherwise
+                    // stays positive, comma or not).
+                    // (সার্চ/লগইন deliberately absent: "না হলে
+                    // লগইন করা যাবে না" is a consequence clause
+                    // after a positive open, not a prohibition.)
+                    "(ব্যবহার|ক্লিক|স্ক্রল|যাওয়া|ওপেন|খোলা|ব্রাউজ|টাইপ)" +
+                    "(?:\\s*করা)?" +
+                    "(?:\\s+(?:এখনই|এখন|আজকে|আজ|কখনো|কখনও|ভুলেও))*" +
+                    "\\s*যাবে\\s*না(?![\\s,]*হলে)($|[\\s,।.!?])|" +
+                    // Comma correction: "ব্রাউজার খোলো, না" /
+                    // "ওপেন করো, না।" — the trailing না retracts
+                    // the open just asked for ("খোলো, না হলে…"
+                    // is otherwise, not a correction, and the
+                    // terminal anchor keeps it positive).
+                    "(খোলো|খুলো|খুলুন|ওপেন\\s*করো|ব্যবহার\\s*করো|" +
+                    "ব্রাউজ\\s*করো)[^।.!?]{0,40},\\s*না\\s*($|[।.!?])|" +
                     "\\b(kholo|khulo|khulben|khulbe)" +
-                    "(?:\\s+(?:ekhon|aj|kokhono))*\\s+na(?!\\s+hole)($|[\\s,।.!?])|" +
+                    "(?:\\s+(?:ekhon|aj|kokhono))*\\s+na(?![\\s,]*hole)($|[\\s,।.!?])|" +
                     // "ব্রাউজার ছাড়া…", "browser না খুলে…"
                     "(ব্রাউজার|\\bbrowser\\b)(?:\\s+(?:এখনই|এখন|আজকে|আজ|কখনো|কখনও|ভুলেও))*\\s*" +
                     "(ছাড়া|না(?:\\s+(?:এখনই|এখন|আজকে|আজ|কখনো|কখনও|ভুলেও))*\\s+খুলে)|" +
@@ -814,12 +837,20 @@ object Providers {
                     "(ব্যবহার|\\buse\\b)\\s*না\\s*করে|" +
                     "\\bno\\s+browser\\b|" +
                     "(\\bbrowse\\b|\\bbrowser\\s+use\\b|\\bopen\\b|ওপেন|" +
-                    "\\blogin\\b|লগইন|সার্চ)(?:\\s+(?:এখনই|এখন|আজকে|আজ))?\\s*কর(ো|বেন|বে)(?:\\s+(?:এখনই|এখন|আজকে|আজ|কখনো|কখনও|ভুলেও))*\\s*না(?!\\s+হলে)($|[\\s,।.!?])|" +
+                    "\\blogin\\b|লগইন|সার্চ)(?:\\s+(?:এখনই|এখন|আজকে|আজ))?\\s*কর(ো|বেন|বে)(?:\\s+(?:এখনই|এখন|আজকে|আজ|কখনো|কখনও|ভুলেও))*\\s*না(?![\\s,]*হলে)($|[\\s,।.!?])|" +
                     "\\bwithout\\s+(the\\s+)?browser\\b|" +
                     "\\bnot\\s+(?:ever\\s+|really\\s+)?in\\s+(the\\s+)?browser\\b|" +
+                    // "under no circumstances open…" with no do-not.
+                    "\\b(under\\s+no\\s+circumstances|in\\s+no\\s+case)" +
+                    "\\s+(open|launch|start|show|visit|navigate|browse|" +
+                    "use|go|click|type|scroll)\\b|" +
                     "\\b(don't|do not|never|dont)" +
                     "(?:\\s+(?:ever|please|just|really|actually|now|" +
-                    "again|directly|automatically|even|at\\s+all))*\\s+" +
+                    "again|directly|automatically|even|at\\s+all|" +
+                    // "do not under any circumstances open…"
+                    "under\\s+any\\s+circumstances|" +
+                    "under\\s+no\\s+circumstances|in\\s+any\\s+case|" +
+                    "at\\s+any\\s+cost|for\\s+any\\s+reason))*\\s+" +
                     "(open|launch|start|show|visit|navigate|browse|use|go|" +
                     "check|read|look|click|type|scroll|reload|login|search)\\b",
                 RegexOption.IGNORE_CASE,

@@ -459,4 +459,56 @@ class BrowserIntentTest {
             noIntentAllowed.none { it in ToolDefs.BROWSER_TOOLS },
         )
     }
+
+    @Test
+    fun bengaliJabeNaProhibitionNeverOpensBrowser() {
+        // যাবে না = "must not": the করা form slipped past the
+        // verb+না patterns and opened the browser anyway.
+        for (prompt in listOf(
+            "ব্রাউজার ব্যবহার করা যাবে না",
+            "ব্রাউজারে ক্লিক করা যাবে না",
+            "ব্রাউজারে স্ক্রল করা যাবে না",
+            "ব্রাউজারে যাওয়া যাবে না",
+            "ব্রাউজার ওপেন করা যাবে না",
+            "ব্রাউজার খোলা যাবে না",
+            "ব্রাউজার ব্যবহার করা যাবেনা",
+            // Comma correction retracting the open just asked for.
+            "ব্রাউজার খোলো, না ব্যবহার করা যাবে না",
+            "ব্রাউজার ওপেন করো, না ওপেন করা যাবে না",
+            "ব্রাউজার খোলো, না",
+            "ব্রাউজার খোলো, না খুলো না",
+            // English emphatic negation.
+            "do not under any circumstances open the browser",
+            "don't under any circumstances use the browser",
+            "under no circumstances open the browser",
+            "never under any circumstances browse in the browser",
+        )) {
+            assertNull(prompt, Providers.detectBrowserIntent(prompt))
+            assertFalse(prompt, Providers.isBrowserWork(prompt))
+            val allowed = BrowserTurnPolicy.allowedNames(
+                coderAllowedWithBrowser(),
+                BrowserTurnPolicy.intentFor(prompt, null),
+            )
+            assertTrue(
+                prompt,
+                allowed.none { it in ToolDefs.BROWSER_TOOLS },
+            )
+        }
+    }
+
+    @Test
+    fun naHoleOtherwiseStaysPositive() {
+        // না হলে = "otherwise": an instruction TO open, in every
+        // form the negation patterns now cover.
+        for (prompt in listOf(
+            "ব্রাউজার খোলো না হলে কাজ আটকে যাবে",
+            "ব্রাউজার খোলো, না হলে কাজ হবে না",
+            "ব্রাউজার ব্যবহার করো না হলে পেজ দেখা যাবে না",
+            "ব্রাউজার ওপেন করো, না হলে লগইন করা যাবে না",
+            "ব্রাউজার খোলো না, হলে সমস্যা হবে",
+        )) {
+            assertNotNull(prompt, Providers.detectBrowserIntent(prompt))
+            assertTrue(prompt, Providers.isBrowserWork(prompt))
+        }
+    }
 }
