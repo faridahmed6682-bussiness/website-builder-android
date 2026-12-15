@@ -229,16 +229,29 @@ class ConnectorStore internal constructor(
         // markScopePending can land after the last refresh, and a
         // stale verified=true here would advertise the previous
         // account's tools in the pending window.
-        return if (stored.connected && scopeBlockedForHash != null &&
+        if (stored.connected && scopeBlockedForHash != null &&
             stored.verified
         ) {
-            stored.copy(
+            return stored.copy(
                 verified = false,
                 verifyErrorBn = SCOPE_BLOCKED_VERIFY_ERROR,
             )
-        } else {
-            stored
         }
+        // Slice I: a Google grant carrying excess scopes is never
+        // verified, however the stored flag reads (legacy grant,
+        // refresh that widened, verify-again) — derive it live so
+        // tools/pins refuse it until a clean reconnect.
+        val def = Connectors.byId(connectorId)
+        if (stored.connected && stored.verified && def != null &&
+            def.isGoogle &&
+            excessGrantedScopes(def, stored.grantedScopes).isNotEmpty()
+        ) {
+            return stored.copy(
+                verified = false,
+                verifyErrorBn = GOOGLE_EXCESS_SCOPE_ERROR,
+            )
+        }
+        return stored
     }
 
     fun isConnected(connectorId: String): Boolean = status(connectorId).connected
@@ -355,6 +368,18 @@ class ConnectorStore internal constructor(
             return@synchronized false
         }
         if (tokenFor(connectorId) == null) return@synchronized false
+        // Slice I: never persist verified=true for an excess-scope
+        // Google grant (scopes being learned now, else stored) —
+        // Verify-again must not re-verify a broader-than-read-only
+        // token; only a clean reconnect can.
+        val def = Connectors.byId(connectorId)
+        if (def != null && def.isGoogle) {
+            val effectiveScopes = grantedScopes
+                ?: status(connectorId).grantedScopes
+            if (excessGrantedScopes(def, effectiveScopes).isNotEmpty()) {
+                return@synchronized false
+            }
+        }
         val editor = prefs.edit()
             .putBoolean(key(connectorId, SUFFIX_VERIFIED), true)
             .remove(key(connectorId, SUFFIX_VERIFY_ERROR))
@@ -1149,6 +1174,20 @@ class ConnectorStore internal constructor(
         // snapshot (ghost connected+verified after disconnect).
         sharedStatuses.value = Connectors.ALL.associate { def ->
             val connected = prefsString(key(def.id, SUFFIX_TOKEN))?.isNotBlank() == true
+            val grantedScopes = if (connected) {
+                sanitizeStoredScopes(
+                    def.id,
+                    prefsString(key(def.id, SUFFIX_GRANTED_SCOPES))
+                        ?.split(' ')?.filter { it.isNotBlank() }
+                        ?: emptyList(),
+                )
+            } else {
+                emptyList()
+            }
+            // Slice I: excess Google scopes => unverified (see
+            // status()'s live derivation; both must agree).
+            val googleExcess = connected && def.isGoogle &&
+                excessGrantedScopes(def, grantedScopes).isNotEmpty()
             def.id to ConnectorStatus(
                 connectorId = def.id,
                 connected = connected,
@@ -1163,26 +1202,21 @@ class ConnectorStore internal constructor(
                 connectedAtEpochMs = if (connected) prefsLong(key(def.id, SUFFIX_CONNECTED_AT)) else 0L,
                 // Slice C: while scoping is blocked the card must
                 // not advertise a verified, usable connection.
+                // Slice I: neither may an excess-scope Google grant.
                 verified = connected && scopeBlockedForHash == null &&
+                    !googleExcess &&
                     prefsBoolean(key(def.id, SUFFIX_VERIFIED)),
                 expiresAtEpochMs = if (connected) prefsLong(key(def.id, SUFFIX_EXPIRES_AT)) else 0L,
                 hasRefreshToken = connected &&
                     prefsString(key(def.id, SUFFIX_REFRESH))?.isNotBlank() == true,
-                grantedScopes = if (connected) {
-                    sanitizeStoredScopes(
-                        def.id,
-                        prefsString(key(def.id, SUFFIX_GRANTED_SCOPES))
-                            ?.split(' ')?.filter { it.isNotBlank() }
-                            ?: emptyList(),
-                    )
-                } else {
-                    emptyList()
-                },
+                grantedScopes = grantedScopes,
                 gitHubWorkflowOptIn = connected &&
                     def.id == Connectors.GITHUB.id &&
                     prefsBoolean(key(def.id, SUFFIX_WORKFLOW_OPT_IN)),
                 verifyErrorBn = if (connected && scopeBlockedForHash != null) {
                     SCOPE_BLOCKED_VERIFY_ERROR
+                } else if (googleExcess) {
+                    GOOGLE_EXCESS_SCOPE_ERROR
                 } else if (connected) {
                     prefsString(key(def.id, SUFFIX_VERIFY_ERROR))
                         ?.takeIf { it.isNotBlank() }

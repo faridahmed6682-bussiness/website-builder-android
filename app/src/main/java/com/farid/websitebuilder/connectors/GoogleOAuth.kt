@@ -612,6 +612,21 @@ class GoogleOAuth(
                     "insufficient_scope", needsReconnect = true, reason,
                 )
             }
+            // Slice I: the mirror image — a refresh reporting MORE
+            // than the read-only scopes requested (a legacy/widened
+            // grant) must un-verify and withhold the token, exactly
+            // like narrowing. An absent scope field is not excess.
+            if (googleExcessGrantedScopes(def, grantedScope).isNotEmpty()) {
+                store.markUnverified(
+                    def.id,
+                    GOOGLE_EXCESS_SCOPE_ERROR,
+                    expectedGeneration = generation,
+                )
+                throw GoogleAuthException(
+                    "excess_scope", needsReconnect = true,
+                    GOOGLE_EXCESS_SCOPE_ERROR,
+                )
+            }
             return@withContext accessToken
         }
 

@@ -594,8 +594,8 @@ class GitHubToolExecutor(
                 if (text == null) {
                     "File $safeHeader (${file.sizeBytes} bytes) is " +
                         "binary or too large to return as text." +
-                        (file.htmlUrl?.let {
-                            " View: ${oneLineGitHubText(it, 300)}"
+                        (safeGitHubUrl(file.htmlUrl)?.let {
+                            " View: $it"
                         } ?: "")
                 } else {
                     "# $safeHeader (${file.sizeBytes} bytes)\n" +
@@ -638,8 +638,8 @@ class GitHubToolExecutor(
                     (written.commitSha?.let {
                         " (commit ${gitHubShortSha(it)})"
                     } ?: "") +
-                    (written.htmlUrl?.let {
-                        " ${oneLineGitHubText(it, 300)}"
+                    (safeGitHubUrl(written.htmlUrl)?.let {
+                        " $it"
                     } ?: "")
             }
 
@@ -798,8 +798,8 @@ class GitHubToolExecutor(
                 }
                 "Created issue #${issue.number} in " +
                     oneLineGitHubText("$owner/$repo", 200) +
-                    (issue.htmlUrl?.let {
-                        " ${oneLineGitHubText(it, 300)}"
+                    (safeGitHubUrl(issue.htmlUrl)?.let {
+                        " $it"
                     } ?: "") +
                     (if (droppedLabels.isEmpty()) {
                         ""
@@ -900,8 +900,8 @@ class GitHubToolExecutor(
                     oneLineGitHubText("$owner/$repo", 200) +
                     " (${oneLineGitHubText(head, 200)} → " +
                     "${oneLineGitHubText(base, 200)})" +
-                    (pr.htmlUrl?.let {
-                        " ${oneLineGitHubText(it, 300)}"
+                    (safeGitHubUrl(pr.htmlUrl)?.let {
+                        " $it"
                     } ?: "") +
                     ". The user reviews and merges it; the agent never " +
                     "merges.\n" +

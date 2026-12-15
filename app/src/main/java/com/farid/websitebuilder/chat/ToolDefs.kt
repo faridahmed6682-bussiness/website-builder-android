@@ -1030,7 +1030,8 @@ object ToolDefs {
             props(
                 "path" to str(
                     "Project-relative .png path. Default: " +
-                        "public/browser-screenshot-<time>.png.",
+                        ".browser-screenshots/" +
+                        "browser-screenshot-<time>.png.",
                     512,
                 ),
             ),

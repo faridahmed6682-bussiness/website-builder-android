@@ -156,6 +156,16 @@ data class GhCodeSearchResult(
     val items: List<GhCodeSearchItem>,
 )
 
+/**
+ * One code-search text-match fragment, capped for display.
+ * Slice I: redact BEFORE truncating — cutting first left a secret
+ * straddling the 300-char cap as a partial token the redaction
+ * patterns no longer recognised, and the tool layer's later
+ * redactSecrets could not take it back. Pure; unit-tested.
+ */
+internal fun codeSearchFragment(raw: String): String =
+    redactSecrets(raw).take(300)
+
 /** One file extracted from a repo zipball, ready to write locally. */
 class GhImportFile(
     val path: String,
@@ -996,7 +1006,7 @@ class GitHubWork(
                 fragments = obj["text_matches"].asArray()
                     .mapNotNull {
                         it.asObjectOrNull()?.str("fragment")
-                            ?.take(300)
+                            ?.let { fragment -> codeSearchFragment(fragment) }
                     }
                     .take(2),
             )

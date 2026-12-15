@@ -575,6 +575,14 @@ private fun connectorCard(
             // verify coroutine.
             isEnabled = "verify:" + def.id !in connectorUiInFlight
             setOnClickListener {
+                // Slice I: Verify-again cannot cure an excess-scope
+                // grant — only disconnect + clean reconnect can.
+                if (excessGrantedScopes(def, status.grantedScopes)
+                        .isNotEmpty()
+                ) {
+                    toast(context, GOOGLE_EXCESS_SCOPE_ERROR)
+                    return@setOnClickListener
+                }
                 if (!tryAcquireConnectorUiAction(
                         connectorUiInFlight, "verify:" + def.id,
                     )
@@ -2370,6 +2378,15 @@ object ConnectorOAuth {
                         "Not all permissions were checked — reconnect and " +
                             "grant all permissions",
                     )
+                }
+                // Slice I: excess is the mirror failure — Google
+                // granting more than the read-only scopes asked for
+                // (a remembered broader grant) must not be saved
+                // and verified; refuse before the token lands.
+                if (googleExcessGrantedScopes(def, grantedScope)
+                        .isNotEmpty()
+                ) {
+                    throw IllegalStateException(GOOGLE_EXCESS_SCOPE_ERROR)
                 }
                 ensureActive()
                 if (def.isGoogle) {

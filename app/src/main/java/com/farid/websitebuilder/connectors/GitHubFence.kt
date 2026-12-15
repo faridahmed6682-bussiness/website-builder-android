@@ -1375,6 +1375,12 @@ private val SECRET_PATTERNS: List<Regex> = listOf(
     Regex("""sq0(?:atp|csp)-[A-Za-z0-9_-]{16,}"""),
     Regex("""shpat_[A-Za-z0-9]{16,}"""),
     Regex("""lin_api_[A-Za-z0-9]{16,}"""),
+    // Slice I: this app's own service connectors — Supabase
+    // personal access tokens (sbp_…) and Render API keys (rnd_…)
+    // are pasted into Connectors, so they must never be posted to
+    // GitHub or echoed back by a read/search either.
+    Regex("""\bsbp_[A-Za-z0-9_-]{16,}"""),
+    Regex("""\brnd_[A-Za-z0-9_-]{16,}"""),
     Regex("""(?i)Authorization\s*:\s*Basic\s+[A-Za-z0-9+/=]{8,}"""),
     // Pass-5 H1: `Authorization: Token …` and session cookies.
     Regex("""(?i)Authorization\s*:\s*Token\s+[A-Za-z0-9._~+/=-]{8,}"""),
@@ -1852,7 +1858,21 @@ fun isValidGitHubWebUrl(url: String?): Boolean {
         )
 }
 
-/** [url] one-lined/redacted when it is a real GitHub URL, else null. */
-fun safeGitHubUrl(url: String?): String? =
-    url?.takeIf { isValidGitHubWebUrl(it) }
-        ?.let { oneLineGitHubText(it, 500) }
+/**
+ * [url] one-lined/redacted when it is a real GitHub URL, else null.
+ * Slice I: query and fragment are stripped — a server-supplied
+ * html_url/download_url can carry a signed `?token=…` query (or a
+ * fragment echoing one), and echoing it to the model/history would
+ * leak that credential even though the host is GitHub's. The path
+ * alone identifies the page/file; nothing legitimate needs the
+ * query to be displayed.
+ */
+fun safeGitHubUrl(url: String?): String? {
+    val trimmed = url?.trim()?.takeIf { isValidGitHubWebUrl(it) }
+        ?: return null
+    val parsed = runCatching { java.net.URI(trimmed) }.getOrNull()
+        ?: return null
+    val host = parsed.host?.lowercase() ?: return null
+    val stripped = "https://" + host + (parsed.rawPath ?: "")
+    return oneLineGitHubText(stripped, 500)
+}

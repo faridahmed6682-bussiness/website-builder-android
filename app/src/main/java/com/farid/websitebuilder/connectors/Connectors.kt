@@ -275,6 +275,34 @@ internal fun excessGrantedScopes(def: ConnectorDef, granted: List<String>): List
         }
 }
 
+/**
+ * Slice I: excess scopes on a GOOGLE grant, from the provider's
+ * granted-scope string. An absent/blank string is Google omitting
+ * the field (not excess); a present string granting anything
+ * beyond the read-only scopes requested (gmail.send,
+ * calendar.events, drive.readonly, …) is excess, and such a
+ * connection must stay UNVERIFIED — tools unadvertised — until
+ * the user disconnects and reconnects with only the requested
+ * permissions. Non-Google defs never report excess here (GitHub
+ * has its own opt-in-aware warning). Pure; unit-tested.
+ */
+internal fun googleExcessGrantedScopes(
+    def: ConnectorDef,
+    granted: String?,
+): List<String> {
+    if (!def.isGoogle || granted.isNullOrBlank()) return emptyList()
+    return excessGrantedScopes(
+        def,
+        granted.split(' ', ',').map { it.trim() }.filter { it.isNotEmpty() },
+    )
+}
+
+/** Card/status reason for an excess-scope Google grant (slice I). */
+internal const val GOOGLE_EXCESS_SCOPE_ERROR: String =
+    "Google granted more permissions than this app asked for " +
+        "(read-only) — for safety this connection is not verified. " +
+        "Disconnect and reconnect, allowing only the read permission."
+
 /** Known GitHub OAuth/GitHub App client-id shapes (pass-5 M3). Pure. */
 internal fun isValidGitHubClientId(value: String): Boolean =
     Regex("""^[0-9a-fA-F]{20}$""").matches(value) ||

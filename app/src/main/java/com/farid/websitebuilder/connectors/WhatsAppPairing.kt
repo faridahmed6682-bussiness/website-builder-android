@@ -205,6 +205,46 @@ internal fun whatsAppPairingStatusLine(state: WhatsAppPairingState): String =
     }
 
 /**
+ * Slice I: polling must ride THROUGH a transient NotConnected —
+ * while a pairing code is being entered the server can report
+ * not_connected before the linked session opens, and stopping
+ * there stranded a pairing that completed seconds later. Only a
+ * confirmed Connected (or a missing endpoint) ends the poll;
+ * NotConnected/AwaitingCode/Failed keep waiting until timeout.
+ * Pure; unit-tested.
+ */
+internal fun whatsAppPollTerminal(state: WhatsAppPairingState): Boolean =
+    state is WhatsAppPairingState.Connected ||
+        state is WhatsAppPairingState.ServerUnavailable
+
+/**
+ * Slice I: a pairing result may only be applied/saved when the
+ * signed-in uid still matches the uid captured when the request
+ * started — stamping the CURRENT uid at save time let the previous
+ * account's Connected record land under the new account after a
+ * mid-request switch. Pure; unit-tested.
+ */
+internal fun whatsAppUidMatches(capturedUid: String?, currentUid: String?): Boolean =
+    capturedUid == currentUid
+
+/** Slice I: start/disconnect mutate a per-account server session. */
+internal fun whatsAppSignInRequired(uid: String?): Boolean = uid.isNullOrBlank()
+
+/** Current Firebase uid, or null when signed out/unavailable. */
+internal fun whatsAppCurrentUid(): String? = runCatching {
+    FirebaseAuth.getInstance().currentUser?.uid
+}.getOrNull()?.takeIf { it.isNotBlank() }
+
+/**
+ * Per-account prefs slot (slice I): each uid keeps its own
+ * confirmed record, so a status check under another account (or
+ * signed out) can never overwrite/erase this account's record.
+ * Pure; unit-tested.
+ */
+internal fun whatsAppPairingSlotKey(base: String, uid: String?): String =
+    base + ":" + (uid?.takeIf { it.isNotBlank() } ?: "signed-out")
+
+/**
  * Last server-confirmed state, persisted so the Channels row and the
  * Connectors card can show it without a network call. Only
  * Connected / NotConnected / ServerUnavailable are stored; a pairing
@@ -214,50 +254,86 @@ class WhatsAppPairingStore(context: Context) {
     private val prefs = context.applicationContext
         .getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
 
-    private fun currentUid(): String? = runCatching {
-        FirebaseAuth.getInstance().currentUser?.uid
-    }.getOrNull()?.takeIf { it.isNotBlank() }
+    internal fun currentUid(): String? = whatsAppCurrentUid()
 
     fun load(): WhatsAppPairingState {
         // The pairing belongs to the account that confirmed it:
         // after a sign-out / account switch the previous account's
         // "Connected (+phone)" must not show for the new account
-        // (same quarantine rule as ConnectorStore). The record is
-        // kept, so signing back in restores it; opening the dialog
-        // re-checks the server and re-stamps it either way.
-        if (prefs.getString(KEY_UID, null) != currentUid()) {
+        // (same quarantine rule as ConnectorStore). Slice I: the
+        // record lives in a per-uid slot, so another account's
+        // checks cannot overwrite it and signing back restores it.
+        val uid = currentUid()
+        val slotState = prefs.getString(
+            whatsAppPairingSlotKey(KEY_STATE, uid), null,
+        )
+        if (slotState != null) {
+            return stateFromStored(
+                slotState,
+                prefs.getString(whatsAppPairingSlotKey(KEY_LABEL, uid), null),
+            )
+        }
+        // Legacy single-slot record: honoured only when its uid
+        // stamp matches the current uid exactly.
+        if (prefs.getString(KEY_UID, null) != uid) {
             return WhatsAppPairingState.NotConnected
         }
-        return when (prefs.getString(KEY_STATE, null)) {
-            "connected" -> WhatsAppPairingState.Connected(
-                prefs.getString(KEY_LABEL, null)?.takeIf { it.isNotBlank() },
-            )
-            "unavailable" -> WhatsAppPairingState.ServerUnavailable(
-                "Server pairing is not set up yet",
-            )
-            else -> WhatsAppPairingState.NotConnected
-        }
+        return stateFromStored(
+            prefs.getString(KEY_STATE, null),
+            prefs.getString(KEY_LABEL, null),
+        )
     }
 
-    fun save(state: WhatsAppPairingState) {
+    private fun stateFromStored(
+        stored: String?,
+        label: String?,
+    ): WhatsAppPairingState = when (stored) {
+        "connected" -> WhatsAppPairingState.Connected(
+            label?.takeIf { it.isNotBlank() },
+        )
+        "unavailable" -> WhatsAppPairingState.ServerUnavailable(
+            "Server pairing is not set up yet",
+        )
+        else -> WhatsAppPairingState.NotConnected
+    }
+
+    /**
+     * Persist a confirmed state for [expectedUid] (the uid captured
+     * when the request started). Slice I: if the signed-in uid no
+     * longer matches, nothing is saved — the result belongs to the
+     * previous account and must not be stamped as this one's.
+     * Returns whether the record was written.
+     */
+    fun save(state: WhatsAppPairingState, expectedUid: String?): Boolean {
+        if (!whatsAppUidMatches(expectedUid, currentUid())) return false
         val editor = prefs.edit()
+        val stateKey = whatsAppPairingSlotKey(KEY_STATE, expectedUid)
+        val labelKey = whatsAppPairingSlotKey(KEY_LABEL, expectedUid)
         when (state) {
             is WhatsAppPairingState.Connected -> editor
-                .putString(KEY_STATE, "connected")
-                .putString(KEY_LABEL, state.label)
+                .putString(stateKey, "connected")
+                .putString(labelKey, state.label)
             is WhatsAppPairingState.ServerUnavailable -> editor
-                .putString(KEY_STATE, "unavailable")
-                .remove(KEY_LABEL)
+                .putString(stateKey, "unavailable")
+                .remove(labelKey)
             WhatsAppPairingState.NotConnected -> editor
-                .putString(KEY_STATE, "not_connected")
-                .remove(KEY_LABEL)
+                .putString(stateKey, "not_connected")
+                .remove(labelKey)
             // Transient states never overwrite the confirmed record.
             is WhatsAppPairingState.AwaitingCode,
-            is WhatsAppPairingState.Failed -> return
+            is WhatsAppPairingState.Failed -> return false
         }
-        val uid = currentUid()
-        if (uid == null) editor.remove(KEY_UID) else editor.putString(KEY_UID, uid)
-        editor.putLong(KEY_CHECKED_AT, System.currentTimeMillis()).apply()
+        // Migrated: a legacy record stamped for this same uid is
+        // superseded by the per-uid slot. Another uid's legacy
+        // record is left untouched for their return.
+        if (prefs.getString(KEY_UID, null) == expectedUid) {
+            editor.remove(KEY_STATE).remove(KEY_LABEL).remove(KEY_UID)
+        }
+        editor.putLong(
+            whatsAppPairingSlotKey(KEY_CHECKED_AT, expectedUid),
+            System.currentTimeMillis(),
+        ).apply()
+        return true
     }
 
     private companion object {
@@ -291,6 +367,14 @@ class WhatsAppPairingClient(
         call("GET", "/api/whatsapp/pairing/status", null)
 
     suspend fun start(phoneDigits: String): WhatsAppPairingState {
+        // Slice I: pairing is a per-account server session —
+        // starting it signed out would pair into an anonymous/
+        // shared server slot. Sign-in is required, no network call.
+        if (whatsAppSignInRequired(whatsAppCurrentUid())) {
+            return WhatsAppPairingState.Failed(
+                "Sign in first, then connect WhatsApp.",
+            )
+        }
         // Direct callers get the same validation as the dialog: an
         // unnormalised/oversized string must never reach the server
         // as a "phone".
@@ -306,28 +390,48 @@ class WhatsAppPairingClient(
             "POST",
             "/api/whatsapp/pairing/start",
             Json.stringify(mapOf("phone" to phoneDigits)),
+            requireAuth = true,
         )
     }
 
-    suspend fun disconnect(): WhatsAppPairingState =
-        call("POST", "/api/whatsapp/pairing/disconnect", "{}")
+    suspend fun disconnect(): WhatsAppPairingState {
+        // Slice I: same as start — a signed-out disconnect must
+        // never reach the server, where it could tear down a
+        // session that is not this (anonymous) caller's.
+        if (whatsAppSignInRequired(whatsAppCurrentUid())) {
+            return WhatsAppPairingState.Failed(
+                "Sign in first, then disconnect WhatsApp.",
+            )
+        }
+        return call(
+            "POST", "/api/whatsapp/pairing/disconnect", "{}",
+            requireAuth = true,
+        )
+    }
 
     private suspend fun call(
         method: String,
         path: String,
         jsonBody: String?,
+        requireAuth: Boolean = false,
     ): WhatsAppPairingState = withContext(Dispatchers.IO) {
         val builder = Request.Builder()
             .url(base + path)
             .header("Accept", "application/json")
-        val uid = runCatching {
-            FirebaseAuth.getInstance().currentUser?.uid
-        }.getOrNull()?.takeIf { it.isNotBlank() }
-        if (uid != null) {
-            runCatching { SiteClient(context).pairingIdFor(uid) }
+        val uid = whatsAppCurrentUid()
+        val pairingId = uid?.let {
+            runCatching { SiteClient(context).pairingIdFor(it) }
                 .getOrNull()
-                ?.let { builder.header(SiteClient.PAIRING_HEADER, it) }
         }
+        // Slice I: start/disconnect need the pairing header that
+        // attributes the session to this account; without it the
+        // request would be anonymous even while signed in.
+        if (requireAuth && pairingId.isNullOrBlank()) {
+            return@withContext WhatsAppPairingState.Failed(
+                "Sign in first, then connect WhatsApp.",
+            )
+        }
+        pairingId?.let { builder.header(SiteClient.PAIRING_HEADER, it) }
         if (method == "POST") {
             builder.post(
                 (jsonBody ?: "{}").toRequestBody(JSON_MEDIA_TYPE),
@@ -503,14 +607,29 @@ fun showWhatsAppPairingDialog(
         sendButton.isEnabled = true
     }
 
-    fun applyState(next: WhatsAppPairingState) {
+    // Slice I: [expectedUid] is captured when the request started.
+    // A result arriving after an account switch is discarded and
+    // the new account's own stored state is shown instead.
+    fun applyState(
+        next: WhatsAppPairingState,
+        expectedUid: String?,
+    ): Boolean {
+        if (!whatsAppUidMatches(expectedUid, store.currentUid())) {
+            state = store.load()
+            busy = false
+            onStateChanged()
+            render()
+            return false
+        }
         state = next
-        store.save(next)
+        store.save(next, expectedUid)
         onStateChanged()
         render()
+        return true
     }
 
     fun pollUntilConnected(dialog: AlertDialog) {
+        val expectedUid = store.currentUid()
         pollJob?.cancel()
         pollJob = scope.launch {
             // Pairing codes live a few minutes; poll ~3 minutes max.
@@ -519,25 +638,30 @@ fun showWhatsAppPairingDialog(
                 if (!isActive || !dialog.isShowing) return@launch
                 val next = client.status()
                 if (!dialog.isShowing) return@launch
-                when (next) {
-                    is WhatsAppPairingState.Connected,
-                    WhatsAppPairingState.NotConnected,
-                    is WhatsAppPairingState.ServerUnavailable -> {
+                if (!whatsAppUidMatches(expectedUid, store.currentUid())) {
+                    // Account switched mid-poll: stop; the new
+                    // account must not inherit this pairing result.
+                    applyState(next, expectedUid)
+                    return@launch
+                }
+                when {
+                    whatsAppPollTerminal(next) -> {
                         busy = false
-                        applyState(next)
+                        applyState(next, expectedUid)
                         return@launch
                     }
-                    is WhatsAppPairingState.AwaitingCode -> {
+                    next is WhatsAppPairingState.AwaitingCode -> {
                         // Server rotated the code: show the fresh
                         // one, not the stale first code.
                         if (next.code != null &&
                             next != state
                         ) {
-                            applyState(next)
+                            applyState(next, expectedUid)
                         }
                     }
-                    // Transient failure: keep waiting, keep the
-                    // code on screen.
+                    // Slice I: NotConnected (pairing not open yet)
+                    // and transient failures keep polling, code
+                    // stays on screen, until the timeout below.
                     else -> Unit
                 }
             }
@@ -548,6 +672,7 @@ fun showWhatsAppPairingDialog(
                         "Pairing did not finish in time — tap Connect " +
                             "WhatsApp to get a fresh code.",
                     ),
+                    expectedUid,
                 )
             }
         }
@@ -574,19 +699,20 @@ fun showWhatsAppPairingDialog(
         }
         busy = true
         render()
+        val expectedUid = store.currentUid()
         scope.launch {
             val next = client.start(phone)
             if (!dialog.isShowing) return@launch
             when (next) {
                 is WhatsAppPairingState.AwaitingCode -> {
-                    applyState(next)
+                    if (!applyState(next, expectedUid)) return@launch
                     // Code stays visible while polling; busy only
                     // blocks a second start.
                     pollUntilConnected(dialog)
                 }
                 else -> {
                     busy = false
-                    applyState(next)
+                    applyState(next, expectedUid)
                 }
             }
         }
@@ -595,6 +721,7 @@ fun showWhatsAppPairingDialog(
         if (busy) return@setOnClickListener
         busy = true
         render()
+        val expectedUid = store.currentUid()
         scope.launch {
             val next = client.disconnect()
             if (!dialog.isShowing) return@launch
@@ -605,10 +732,10 @@ fun showWhatsAppPairingDialog(
             // clearing it locally would lie about the pairing.
             when (next) {
                 WhatsAppPairingState.NotConnected ->
-                    applyState(WhatsAppPairingState.NotConnected)
+                    applyState(WhatsAppPairingState.NotConnected, expectedUid)
                 is WhatsAppPairingState.Connected,
                 is WhatsAppPairingState.AwaitingCode -> {
-                    applyState(next)
+                    if (!applyState(next, expectedUid)) return@launch
                     Toast.makeText(
                         context,
                         "WhatsApp is still connected on the server — " +
@@ -622,11 +749,11 @@ fun showWhatsAppPairingDialog(
                     }
                 }
                 is WhatsAppPairingState.Failed -> {
-                    applyState(state)
+                    applyState(state, expectedUid)
                     Toast.makeText(context, next.message, Toast.LENGTH_LONG).show()
                 }
                 is WhatsAppPairingState.ServerUnavailable ->
-                    applyState(state)
+                    applyState(state, expectedUid)
             }
         }
     }
@@ -661,6 +788,7 @@ fun showWhatsAppPairingDialog(
     // A stored Connected is re-verified, never trusted forever.
     busy = true
     render()
+    val initialUid = store.currentUid()
     scope.launch {
         val next = client.status()
         if (!dialog.isShowing) return@launch
@@ -672,7 +800,7 @@ fun showWhatsAppPairingDialog(
             busy = false
             render()
         } else {
-            applyState(next)
+            if (!applyState(next, initialUid)) return@launch
             if (next is WhatsAppPairingState.AwaitingCode) {
                 // Pairing was already in progress (started in an
                 // earlier dialog): keep polling or the code screen
