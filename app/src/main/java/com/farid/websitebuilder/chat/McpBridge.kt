@@ -267,8 +267,8 @@ object McpClassification {
 
     /**
      * Canonical declaration name -> (server, tool), built from the
-     * allowlist with the site's sanitisation (every non
-     * [A-Za-z0-9_] folded to `_`: `sequential-thinking` ->
+     * allowlist with the site's sanitisation (hyphens folded to
+     * `_`: `sequential-thinking` ->
      * `mcp_sequential_thinking_sequentialthinking`,
      * `context7/resolve-library-id` ->
      * `mcp_context7_resolve_library_id`). This reverse map is the
@@ -286,16 +286,20 @@ object McpClassification {
 
     /**
      * Reverse-map one site declaration name to its allowlisted
-     * (server, tool), or null when unclassified. The incoming
-     * name is folded with the same sanitisation before lookup, so
-     * a hyphenated spelling (`mcp_context7_resolve-library-id`)
-     * resolves to the same tool and is advertised/dispatched
-     * under the canonical sanitised name the site issued.
+     * (server, tool), or null when unclassified. ONLY hyphens
+     * fold to `_` before lookup, so a hyphenated spelling
+     * (`mcp_context7_resolve-library-id`) resolves to the same
+     * tool and is advertised/dispatched under the canonical
+     * sanitised name the site issued. Any other punctuation
+     * (`mcp.github.list_issues`, `mcp/github/list_issues`, a
+     * trailing `!`) and any surrounding whitespace (no trim)
+     * simply do not resolve — folding arbitrary punctuation
+     * would let a look-alike name claim a classified identity.
      */
     fun resolveDeclarationName(
         declarationName: String,
     ): Pair<String, String>? = BY_DECLARATION_NAME[
-        declarationName.replace(Regex("[^A-Za-z0-9_]"), "_")
+        declarationName.replace('-', '_')
     ]
 }
 
@@ -318,10 +322,10 @@ object McpDeclarations {
 
     private val NAME_RE = Regex("^[A-Za-z0-9_]{1,128}$")
 
-    /** `mcp_<server>_<tool>`, non [A-Za-z0-9_] folded to `_`. */
+    /** `mcp_<server>_<tool>`, hyphens folded to `_` (only). */
     fun modelName(serverId: String, toolName: String): String =
-        "mcp_" + serverId.replace(Regex("[^A-Za-z0-9_]"), "_") +
-            "_" + toolName.replace(Regex("[^A-Za-z0-9_]"), "_")
+        "mcp_" + serverId.replace('-', '_') +
+            "_" + toolName.replace('-', '_')
 
     fun isMcpName(name: String): Boolean = name.startsWith("mcp_")
 
@@ -341,8 +345,9 @@ object McpDeclarations {
         val seen = HashSet<String>()
         for (decl in declarations) {
             if (out.size >= MAX_ADVERTISED) break
+            // No trim: a padded name is not the issued name.
             val (serverId, toolName) = McpClassification
-                .resolveDeclarationName(decl.name.trim())
+                .resolveDeclarationName(decl.name)
                 ?: continue
             if (!McpClassification.isAdvertisable(serverId, toolName)) {
                 continue
@@ -622,7 +627,13 @@ class SiteMcpToolHandler(
             }
             try {
                 val declarations = withTimeoutOrNull(LIST_TIMEOUT_MS) {
-                    site.mcpListTools(userMessage)
+                    // expectedUid = the account captured for this
+                    // snapshot: a switch before/during the token
+                    // fetch refuses in SiteClient instead of
+                    // listing under the new account.
+                    site.mcpListTools(
+                        userMessage, expectedUid = uidNow,
+                    )
                 } ?: throw SiteClient.SiteMcpException(
                     "timed out after ${LIST_TIMEOUT_MS / 1_000}s",
                 )
@@ -688,7 +699,8 @@ class SiteMcpToolHandler(
                     "(not in this turn's MCP list for this " +
                     "account). It was NOT run.",
             )
-        if (snapshot.uid == null || snapshot.uid != currentUid()) {
+        val snapshotUid = snapshot.uid
+        if (snapshotUid == null || snapshotUid != currentUid()) {
             throw IllegalStateException(
                 "The signed-in account changed since this turn's " +
                     "MCP list was fetched. MCP tool $toolName was " +
@@ -714,8 +726,14 @@ class SiteMcpToolHandler(
         }
         // Exactly one attempt, namespaced name + original words.
         // No retry here, no retry in SiteClient: a write may
-        // already have landed server-side.
-        return site.mcpCallTool(tool.name, argsJson, userMessage)
+        // already have landed server-side. expectedUid binds the
+        // call to the snapshot's account inside SiteClient too,
+        // so a switch after the check above still cannot send
+        // it under the new account.
+        return site.mcpCallTool(
+            tool.name, argsJson, userMessage,
+            expectedUid = snapshotUid,
+        )
     }
 
     companion object {

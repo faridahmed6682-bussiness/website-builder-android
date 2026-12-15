@@ -170,6 +170,27 @@ class McpBridgeTest {
                 "mcp_github_get_pull_request_files",
             ),
         )
+        // ONLY hyphen folds: other punctuation and padding do
+        // not resolve (no trim, no arbitrary-punctuation fold).
+        for (lookAlike in listOf(
+            "mcp.github.list_issues",
+            "mcp/github/list_issues",
+            "mcp_github_list_issues!",
+            "mcp_github_list_issues ",
+            " mcp_github_list_issues",
+            "mcp_github_list-issues.evil",
+        )) {
+            assertNull(
+                lookAlike,
+                McpClassification.resolveDeclarationName(lookAlike),
+            )
+            assertTrue(
+                lookAlike,
+                McpDeclarations.convert(
+                    listOf(rawDecl(lookAlike)),
+                ).isEmpty(),
+            )
+        }
         // Unknown / unclassified names never resolve.
         assertNull(
             McpClassification.resolveDeclarationName(
@@ -390,19 +411,26 @@ class McpBridgeTest {
                 .build()
     }
 
-    private fun siteClient(fake: FakeSite): SiteClient {
+    private fun siteClient(
+        fake: FakeSite,
+        uidProvider: () -> String? = { "uid-1" },
+        pairingOwner: String? = "uid-1",
+        tokenProvider: suspend () -> String? = { "test-id-token" },
+    ): SiteClient {
         val prefs = MemoryPrefs()
-        prefs.edit()
+        val edit = prefs.edit()
             .putString(
                 "pairing_id",
                 "0123456789abcdef0123456789abcdef",
             )
-            .putString("pairing_owner_uid", "uid-1")
-            .commit()
+        if (pairingOwner != null) {
+            edit.putString("pairing_owner_uid", pairingOwner)
+        }
+        edit.commit()
         return SiteClient(
-            { prefs }, { "uid-1" },
+            { prefs }, uidProvider,
             "https://example.invalid",
-            idTokenProvider = { "test-id-token" },
+            idTokenProvider = tokenProvider,
             httpClient = fake.client,
         )
     }
@@ -420,7 +448,7 @@ class McpBridgeTest {
             )
             val site = siteClient(fake)
             val original = "github-এ issue গুলো দেখাও"
-            val declarations = site.mcpListTools(original)
+            val declarations = site.mcpListTools(original, "uid-1")
             assertEquals(2, declarations.size)
             assertEquals(
                 "mcp_github_list_issues", declarations[0].name,
@@ -439,7 +467,7 @@ class McpBridgeTest {
             )
             val result = site.mcpCallTool(
                 "mcp_github_list_issues", """{"owner":"me"}""",
-                original,
+                original, "uid-1",
             )
             assertEquals("issue #1", result)
             assertEquals(2, fake.requests.size)
@@ -508,6 +536,7 @@ class McpBridgeTest {
         val site = siteClient(fake)
         val structured = site.mcpCallTool(
             "mcp_supabase_list_tables", "{}", "tables দেখাও",
+            "uid-1",
         )
         assertTrue(structured.startsWith("rows"))
         assertTrue(structured.contains("[structuredContent]"))
@@ -516,13 +545,13 @@ class McpBridgeTest {
             "(MCP tool returned no text.)",
             site.mcpCallTool(
                 "mcp_sequential_thinking_sequentialthinking",
-                "{}", "ভাবো",
+                "{}", "ভাবো", "uid-1",
             ),
         )
         // Tool-level refusal: exact site error, no may-or-may-not.
         try {
             site.mcpCallTool(
-                "mcp_sentry_whoami", "{}", "sentry দেখাও",
+                "mcp_sentry_whoami", "{}", "sentry দেখাও", "uid-1",
             )
             fail("expected SiteMcpException")
         } catch (e: SiteClient.SiteMcpException) {
@@ -533,7 +562,7 @@ class McpBridgeTest {
             "mcp_github_list_issues", "mcp_github_search_code",
         )) {
             try {
-                site.mcpCallTool(name, "{}", "github দেখাও")
+                site.mcpCallTool(name, "{}", "github দেখাও", "uid-1")
                 fail("expected unreadable-shape refusal")
             } catch (e: SiteClient.SiteMcpException) {
                 assertTrue(e.message!!.contains("unreadable"))
@@ -549,14 +578,14 @@ class McpBridgeTest {
             SiteClient.MAX_MCP_USER_MESSAGE_CHARS + 1,
         )
         try {
-            site.mcpListTools(tooLong)
+            site.mcpListTools(tooLong, "uid-1")
             fail("expected refusal")
         } catch (e: SiteClient.SiteMcpException) {
             assertTrue(e.message!!.contains("NOT"))
         }
         try {
             site.mcpCallTool(
-                "mcp_github_list_issues", "{}", tooLong,
+                "mcp_github_list_issues", "{}", tooLong, "uid-1",
             )
             fail("expected refusal")
         } catch (e: SiteClient.SiteMcpException) {
@@ -575,6 +604,7 @@ class McpBridgeTest {
         try {
             site.mcpCallTool(
                 "mcp_github_create_issue", "{}", "issue বানাও",
+                "uid-1",
             )
             fail("expected SiteMcpException")
         } catch (e: SiteClient.SiteMcpException) {
@@ -758,5 +788,288 @@ class McpBridgeTest {
         )
         assertTrue(plain.length <= 4_000)
         assertFalse(plain.contains("UNTRUSTED"))
+    }
+
+    @Test
+    fun expectedUidMismatchSendsNoRequestUnderNewAccount() =
+        runBlocking {
+            // Signed in as uid-2 (pairing owned by uid-2, so the
+            // OLD builder would happily have sent under uid-2);
+            // the turn/snapshot belongs to uid-1.
+            val fake = FakeSite(ArrayDeque())
+            val site = siteClient(
+                fake,
+                uidProvider = { "uid-2" },
+                pairingOwner = "uid-2",
+            )
+            try {
+                site.mcpListTools("github দেখাও", "uid-1")
+                fail("expected account-change refusal (list)")
+            } catch (e: SiteClient.SiteMcpException) {
+                assertTrue(e.message!!.contains("account changed"))
+                assertTrue(e.message!!.contains("NOT"))
+            }
+            try {
+                site.mcpCallTool(
+                    "mcp_github_list_issues", "{}",
+                    "github দেখাও", "uid-1",
+                )
+                fail("expected account-change refusal (call)")
+            } catch (e: SiteClient.SiteMcpException) {
+                assertTrue(e.message!!.contains("account changed"))
+                assertTrue(e.message!!.contains("NOT"))
+            }
+            // Blank expected uid fails closed too.
+            try {
+                site.mcpListTools("github দেখাও", "")
+                fail("expected blank-uid refusal")
+            } catch (e: SiteClient.SiteMcpException) {
+                assertTrue(e.message!!.contains("NOT"))
+            }
+            assertEquals(0, fake.requests.size)
+        }
+
+    @Test
+    fun accountSwitchDuringTokenFetchSendsNoRequest() =
+        runBlocking {
+            // Account flips WHILE the token is fetched: the
+            // post-token assertion in mcpRequestBuilder must
+            // refuse before any request leaves.
+            var uid: String? = "uid-1"
+            val fake = FakeSite(ArrayDeque())
+            val site = siteClient(
+                fake,
+                uidProvider = { uid },
+                pairingOwner = "uid-1",
+                tokenProvider = {
+                    uid = "uid-2"
+                    "test-id-token"
+                },
+            )
+            try {
+                site.mcpListTools("github দেখাও", "uid-1")
+                fail("expected account-change refusal (list)")
+            } catch (e: SiteClient.SiteMcpException) {
+                assertTrue(e.message!!.contains("account changed"))
+            }
+            uid = "uid-1"
+            try {
+                site.mcpCallTool(
+                    "mcp_github_list_issues", "{}",
+                    "github দেখাও", "uid-1",
+                )
+                fail("expected account-change refusal (call)")
+            } catch (e: SiteClient.SiteMcpException) {
+                assertTrue(e.message!!.contains("account changed"))
+            }
+            assertEquals(0, fake.requests.size)
+        }
+
+    @Test
+    fun handlerThreadsExpectedUidThroughListAndCall() =
+        runBlocking {
+            // End-to-end: handler snapshot for uid-1; the account
+            // flips during the token fetch of the CALL and then
+            // of a fresh LIST. Neither request may leave.
+            var uid: String? = "uid-1"
+            var flipOnToken = false
+            val fake = FakeSite(
+                ArrayDeque(
+                    listOf(
+                        200 to """{"tools":[{"name":"mcp_github_list_issues","parametersJsonSchema":{"type":"object","properties":{}}}]}""",
+                    ),
+                ),
+            )
+            val site = siteClient(
+                fake,
+                uidProvider = { uid },
+                pairingOwner = "uid-1",
+                tokenProvider = {
+                    if (flipOnToken) uid = "uid-2"
+                    "test-id-token"
+                },
+            )
+            val handler = SiteMcpToolHandler(site, { uid })
+            val snapshot = handler.refresh("github issues দেখাও")
+            assertEquals(1, snapshot.tools.size)
+            assertEquals(1, fake.requests.size)
+            flipOnToken = true
+            try {
+                handler.execute(
+                    "mcp_github_list_issues",
+                    Json.parseOrNull("{}")!!.asObject()!!,
+                    "github issues দেখাও", snapshot,
+                )
+                fail("expected account-change refusal (call)")
+            } catch (e: SiteClient.SiteMcpException) {
+                assertTrue(e.message!!.contains("account changed"))
+                assertTrue(e.message!!.contains("NOT"))
+            }
+            assertEquals(1, fake.requests.size)
+            // Fresh list for a different message, flip mid-token:
+            // empty snapshot + honest status, still no request.
+            uid = "uid-1"
+            val second = handler.refresh("stripe balance দেখাও")
+            assertTrue(second.tools.isEmpty())
+            assertEquals(1, fake.requests.size)
+            assertTrue(
+                McpBridgeStatus.snapshot.lastError!!
+                    .contains("account changed"),
+            )
+        }
+
+    @Test
+    fun strictDeclarationParseExtraKeysAndTypes() = runBlocking {
+        val good =
+            """{"name":"mcp_github_list_issues","description":"List","parametersJsonSchema":{"type":"object","properties":{}},"responseJsonSchema":{"type":"object"}}"""
+        // Mixed list: extra-key declarations (pre-S3 server/tool,
+        // inputSchema, anything else) drop; the good one stays.
+        val mixedFake = FakeSite(
+            ArrayDeque(
+                listOf(
+                    200 to """{"tools":[$good,{"name":"mcp_github_search_code","server":"github","tool":"search_code","parametersJsonSchema":{"type":"object"}},{"name":"mcp_github_search_issues","inputSchema":{"type":"object"}},{"name":"mcp_github_list_commits","surprise":true,"parametersJsonSchema":{"type":"object"}}]}""",
+                ),
+            ),
+        )
+        val mixed = siteClient(mixedFake)
+            .mcpListTools("github দেখাও", "uid-1")
+        assertEquals(
+            listOf("mcp_github_list_issues"), mixed.map { it.name },
+        )
+        // Absent description/parameters/response is fine.
+        val bareFake = FakeSite(
+            ArrayDeque(
+                listOf(
+                    200 to """{"tools":[{"name":"mcp_github_list_issues"}]}""",
+                ),
+            ),
+        )
+        assertEquals(
+            1,
+            siteClient(bareFake)
+                .mcpListTools("github দেখাও", "uid-1").size,
+        )
+        // Every one of these single-declaration lists is
+        // unreadable as a whole — an error, never 0-tools
+        // success. First entry: the pre-S3 old shape.
+        val unreadableLists = listOf(
+            """{"tools":[{"server":"github","tool":"list_issues","inputSchema":{"type":"object","properties":{}}}]}""",
+            """{"tools":[{"name":"mcp_github_list_issues","server":"github"}]}""",
+            """{"tools":[{"name":"mcp_github_list_issues","description":123}]}""",
+            """{"tools":[{"name":"mcp_github_list_issues","description":null}]}""",
+            """{"tools":[{"name":"mcp_github_list_issues","parametersJsonSchema":"object"}]}""",
+            """{"tools":[{"name":"mcp_github_list_issues","parametersJsonSchema":null}]}""",
+            """{"tools":[{"name":"mcp_github_list_issues","parametersJsonSchema":[]}]}""",
+            """{"tools":[{"name":"mcp_github_list_issues","responseJsonSchema":"object"}]}""",
+            """{"tools":[{"name":"mcp_github_list_issues","responseJsonSchema":null}]}""",
+            """{"tools":[{"name":"mcp.github.list_issues","parametersJsonSchema":{"type":"object"}}]}""",
+            """{"tools":[{"name":" mcp_github_list_issues ","parametersJsonSchema":{"type":"object"}}]}""",
+            """{"tools":[{"name":123,"parametersJsonSchema":{"type":"object"}}]}""",
+            """{"tools":["mcp_github_list_issues"]}""",
+        )
+        for (body in unreadableLists) {
+            val fake = FakeSite(ArrayDeque(listOf(200 to body)))
+            try {
+                siteClient(fake).mcpListTools("github দেখাও", "uid-1")
+                fail("expected unreadable-list error: $body")
+            } catch (e: SiteClient.SiteMcpException) {
+                assertTrue(
+                    body,
+                    e.message!!.contains("unreadable"),
+                )
+            }
+        }
+        // Empty list is still a legitimate 0-tools success.
+        val emptyFake = FakeSite(
+            ArrayDeque(listOf(200 to """{"tools":[]}""")),
+        )
+        assertTrue(
+            siteClient(emptyFake)
+                .mcpListTools("github দেখাও", "uid-1").isEmpty(),
+        )
+    }
+
+    @Test
+    fun rawDeclarationCapIs120() = runBlocking {
+        val one =
+            """{"name":"mcp_github_list_issues","parametersJsonSchema":{"type":"object","properties":{}}}"""
+        val body = (1..121).joinToString(
+            ",", """{"tools":[""", "]}",
+        ) { one }
+        val fake = FakeSite(ArrayDeque(listOf(200 to body)))
+        val declarations = siteClient(fake)
+            .mcpListTools("github দেখাও", "uid-1")
+        assertEquals(120, declarations.size)
+    }
+
+    @Test
+    fun malformedCallArgsRefusedNeverEmptyObject() = runBlocking {
+        val fake = FakeSite(ArrayDeque())
+        val site = siteClient(fake)
+        val malformed = listOf(
+            "{nope",
+            "",
+            "   ",
+            "[]",
+            "[1,2]",
+            "\"x\"",
+            "null",
+            "123",
+            "true",
+            """{"q":}""",
+            """{"q":1,}""",
+            """{"q":1} trailing""",
+            """{"q":1,"q":2}""",
+            """{"q":"\x"}""",
+            """{'q':1}""",
+            """{"q":01}""",
+            """{"q":[1,]}""",
+            """{"q":"unterminated}""",
+        )
+        for (args in malformed) {
+            try {
+                site.mcpCallTool(
+                    "mcp_github_list_issues", args,
+                    "github দেখাও", "uid-1",
+                )
+                fail("expected malformed-args refusal: $args")
+            } catch (e: SiteClient.SiteMcpException) {
+                assertTrue(
+                    args,
+                    e.message!!.contains("NOT run"),
+                )
+            }
+        }
+        // Nothing was sent — in particular not with {} args.
+        assertEquals(0, fake.requests.size)
+        // Valid empty object and null-valued args still run.
+        val okFake = FakeSite(
+            ArrayDeque(
+                listOf(
+                    200 to """{"content":"ok"}""",
+                    200 to """{"content":"ok2"}""",
+                ),
+            ),
+        )
+        val okSite = siteClient(okFake)
+        assertEquals(
+            "ok",
+            okSite.mcpCallTool(
+                "mcp_github_list_issues", "{}",
+                "github দেখাও", "uid-1",
+            ),
+        )
+        assertEquals(
+            "ok2",
+            okSite.mcpCallTool(
+                "mcp_github_list_issues", """{"q":null}""",
+                "github দেখাও", "uid-1",
+            ),
+        )
+        assertEquals(2, okFake.requests.size)
+        val sentArgs = Json.parseOrNull(okFake.bodies[1])!!
+            .asObject()!!["args"]!!.asObject()!!
+        assertTrue("q" in sentArgs.keys)
+        assertTrue(sentArgs["q"]!!.asStringOrNull() == null)
     }
 }

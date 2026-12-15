@@ -808,6 +808,11 @@ class SiteClient internal constructor(
     // Firebase ID token as Authorization: Bearer — pairing alone
     // selects the slot and the token proves the account; either
     // missing fails closed locally, before any request leaves.
+    // Both also take the caller's [expectedUid] (captured when the
+    // turn/snapshot started): [mcpRequestBuilder] asserts it is
+    // STILL the signed-in account before pairing/token are read
+    // and again after the token fetch, so an account switch
+    // mid-turn can never send the request under the new account.
     // The site re-checks owner/enabled/write gates at call time;
     // nothing here trusts a declaration (chat/McpBridge classifies
     // locally, fail-closed). A call is exactly ONE attempt: never
@@ -815,18 +820,26 @@ class SiteClient internal constructor(
     // a failure surfaces.
 
     /**
-     * Declarations for this account's enabled MCP servers,
+     * Declarations for [expectedUid]'s enabled MCP servers,
      * relevance-narrowed by the site to [userMessage] (empty =
-     * no narrowing, the Connectors status read).
+     * no narrowing, the Connectors status read). A declaration
+     * that is not the exact S3 shape is dropped as unreadable
+     * ([parseMcpDeclaration]); a non-empty list in which NO
+     * declaration is readable (e.g. the pre-S3
+     * `{server, tool, inputSchema}` shape) is an unreadable-list
+     * error, never a silent "0 tools" success.
      */
     suspend fun mcpListTools(
         userMessage: String,
+        expectedUid: String,
     ): List<McpDeclaration> = withContext(Dispatchers.IO) {
         requireMcpUserMessage(userMessage)
         val body = SiteJson.stringify(
             mapOf("userMessage" to userMessage),
         )
-        val request = mcpRequestBuilder("/api/mcp/tools/list")
+        val request = mcpRequestBuilder(
+            "/api/mcp/tools/list", expectedUid,
+        )
             .post(body.toRequestBody(JSON_MEDIA_TYPE))
             .build()
         try {
@@ -835,10 +848,17 @@ class SiteClient internal constructor(
                     ?: throw SiteMcpException(
                         "The site sent an unreadable MCP tool list.",
                     )
-                // Site caps declarations at 120/turn; a longer
-                // list is not a shape this server issues.
-                raw.take(MAX_MCP_DECLARATIONS)
+                // Raw cap = the site's own 120/turn cap: read at
+                // most that many declarations, never more.
+                val capped = raw.take(MAX_MCP_DECLARATIONS)
+                val declarations = capped
                     .mapNotNull { parseMcpDeclaration(it) }
+                if (capped.isNotEmpty() && declarations.isEmpty()) {
+                    throw SiteMcpException(
+                        "The site sent an unreadable MCP tool list.",
+                    )
+                }
+                declarations
             }
         } catch (e: SiteMcpException) {
             throw e
@@ -854,14 +874,16 @@ class SiteClient internal constructor(
      * declaration name (`mcp_<server>_<tool>`), [argumentsJson] a
      * JSON object text (validated by the engine against the
      * declaration before dispatch), [userMessage] the user's
-     * original words verbatim. Returns result text (capped, with
-     * an explicit note when capped); throws [SiteMcpException] on
-     * any failure. Single attempt, no retry.
+     * original words verbatim, [expectedUid] the account the
+     * turn's snapshot was fetched under. Returns result text
+     * (capped, with an explicit note when capped); throws
+     * [SiteMcpException] on any failure. Single attempt, no retry.
      */
     suspend fun mcpCallTool(
         name: String,
         argumentsJson: String,
         userMessage: String,
+        expectedUid: String,
     ): String = withContext(Dispatchers.IO) {
         requireMcpUserMessage(userMessage)
         if (name.isBlank() || name.length > MAX_MCP_TOOL_NAME_CHARS) {
@@ -870,13 +892,14 @@ class SiteClient internal constructor(
                     "the call was NOT run.",
             )
         }
-        val args = runCatching { SiteJson.parseObject(argumentsJson) }
-            .getOrElse {
-                throw SiteMcpException(
-                    "MCP arguments were not a JSON object; " +
-                        "the call was NOT run.",
-                )
-            }
+        // Strict parse: malformed / non-object arguments refuse
+        // here. The lenient parseObject turned every malformed
+        // input into {} and ran the tool with empty arguments.
+        val args = SiteJson.parseObjectStrict(argumentsJson)
+            ?: throw SiteMcpException(
+                "MCP arguments were not a JSON object; " +
+                    "the call was NOT run.",
+            )
         val body = SiteJson.stringify(
             mapOf(
                 "name" to name,
@@ -884,7 +907,9 @@ class SiteClient internal constructor(
                 "userMessage" to userMessage,
             ),
         )
-        val request = mcpRequestBuilder("/api/mcp/tools/call")
+        val request = mcpRequestBuilder(
+            "/api/mcp/tools/call", expectedUid,
+        )
             .post(body.toRequestBody(JSON_MEDIA_TYPE))
             .build()
         try {
@@ -924,13 +949,27 @@ class SiteClient internal constructor(
         }
     }
 
+    /**
+     * Build an MCP request ONLY for [expectedUid] — the account
+     * the caller captured when the turn/snapshot started, never
+     * whoever happens to be signed in by the time this runs.
+     * Asserted before the pairing/token are read and again after
+     * the (suspending) token fetch: an account switch at either
+     * point refuses locally, so no request ever leaves under the
+     * new account for the old account's turn. Once built, the
+     * headers are frozen to [expectedUid]'s pairing + token.
+     */
     private suspend fun mcpRequestBuilder(
         path: String,
+        expectedUid: String,
     ): Request.Builder {
-        val uid = currentUid() ?: throw SiteMcpException(
-            "Not signed in — MCP tools need your account.",
-        )
-        if (pairingIdFor(uid) == null) {
+        if (expectedUid.isBlank() || currentUid() != expectedUid) {
+            throw SiteMcpException(
+                "The signed-in account changed — MCP was NOT " +
+                    "run; try again.",
+            )
+        }
+        if (pairingIdFor(expectedUid) == null) {
             throw SiteMcpException(
                 "This device is not linked to the site yet — " +
                     "sign in again to use MCP tools.",
@@ -942,38 +981,59 @@ class SiteClient internal constructor(
                 "Could not get a sign-in token for MCP; " +
                     "sign in again.",
             )
-        if (currentUid() != uid) {
+        if (currentUid() != expectedUid) {
             throw SiteMcpException(
-                "The signed-in account changed — try again.",
+                "The signed-in account changed — MCP was NOT " +
+                    "run; try again.",
             )
         }
-        return requestBuilder(path, uid)
+        return requestBuilder(path, expectedUid)
             .header("Authorization", "Bearer $token")
     }
 
     /**
-     * One S3 FunctionDeclaration. Only the exact site shape is
-     * accepted: string `name`, optional string `description`,
-     * optional object `parametersJsonSchema` (`responseJsonSchema`
-     * is ignored — the app never advertises it). Anything else
-     * drops the declaration; chat/McpBridge then reverse-maps the
-     * name through its allowlist and drops unclassified names.
+     * One S3 FunctionDeclaration, strict: ONLY the keys `name`,
+     * `description`, `parametersJsonSchema` and
+     * `responseJsonSchema` may be present — any extra key (the
+     * pre-S3 `server` / `tool` / `inputSchema`, or anything else)
+     * makes the declaration unreadable and it is dropped.
+     * `name` must be a string of `[A-Za-z0-9_-]` only (the site's
+     * sanitised/hyphenated spelling; no trim, no other
+     * punctuation is folded or forgiven). `description`, when
+     * present, must be a string (explicit null is not a string);
+     * `parametersJsonSchema` / `responseJsonSchema`, when
+     * present, must be JSON objects (explicit null / string /
+     * array drops the declaration; `responseJsonSchema` is
+     * type-checked then ignored — the app never advertises it).
+     * chat/McpBridge then reverse-maps the name through its
+     * allowlist and drops unclassified names.
      */
     private fun parseMcpDeclaration(raw: Any?): McpDeclaration? {
         @Suppress("UNCHECKED_CAST")
         val obj = raw as? Map<String, Any?> ?: return null
+        if (!MCP_DECLARATION_KEYS.containsAll(obj.keys)) return null
         val name = (obj["name"] as? String)
-            ?.takeIf { it.isNotBlank() && it.length <= MAX_MCP_TOOL_NAME_CHARS }
+            ?.takeIf {
+                it.length <= MAX_MCP_TOOL_NAME_CHARS &&
+                    MCP_TOOL_NAME_RE.matches(it)
+            }
             ?: return null
-        val description = when (val rawDescription = obj["description"]) {
-            null -> null
-            is String -> rawDescription
-            else -> return null
+        val description = if ("description" in obj) {
+            obj["description"] as? String ?: return null
+        } else {
+            null
         }
-        val schemaJson = when (val schemaRaw = obj["parametersJsonSchema"]) {
-            null -> null
-            is Map<*, *> -> SiteJson.stringify(schemaRaw)
-            else -> return null
+        val schemaJson = if ("parametersJsonSchema" in obj) {
+            val schemaRaw = obj["parametersJsonSchema"]
+                as? Map<*, *> ?: return null
+            SiteJson.stringify(schemaRaw)
+        } else {
+            null
+        }
+        if ("responseJsonSchema" in obj &&
+            obj["responseJsonSchema"] !is Map<*, *>
+        ) {
+            return null
         }
         return McpDeclaration(
             name = name,
@@ -1226,8 +1286,20 @@ class SiteClient internal constructor(
         /** Site parity: MCP_BRIDGE_MAX_TOOL_NAME_CHARS. */
         private const val MAX_MCP_TOOL_NAME_CHARS = 256
 
-        /** Raw declarations read per list (site caps at 120). */
-        private const val MAX_MCP_DECLARATIONS = 256
+        /** Raw declarations read per list: site cap parity. */
+        private const val MAX_MCP_DECLARATIONS = 120
+
+        /** The only keys an S3 FunctionDeclaration may carry. */
+        private val MCP_DECLARATION_KEYS = setOf(
+            "name", "description",
+            "parametersJsonSchema", "responseJsonSchema",
+        )
+
+        /**
+         * Declaration name shape: sanitised `[A-Za-z0-9_]` plus
+         * the hyphenated spelling — nothing else, no trim.
+         */
+        private val MCP_TOOL_NAME_RE = Regex("^[A-Za-z0-9_-]+$")
 
         /**
          * MCP call client: bounded well under the engine's 90 s
@@ -1317,20 +1389,43 @@ internal object SiteJson {
     private val JSON_NUMBER_RE =
         Regex("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
 
+    /**
+     * Parse-failure sentinel, distinct from a valid JSON `null`:
+     * a malformed nested value (bad escape, duplicate key, etc.)
+     * must fail the WHOLE document, never degrade to a null
+     * member inside an otherwise-accepted object.
+     */
+    private val FAIL = Any()
+
     fun parseObject(text: String): Map<String, Any?> {
         @Suppress("UNCHECKED_CAST")
         return parse(text) as? Map<String, Any?> ?: emptyMap()
     }
 
-    fun parse(text: String): Any? = try {
+    /**
+     * Strict object parse for MCP call arguments: the map only
+     * when [text] is exactly one well-formed JSON object
+     * (duplicate keys, bad escapes, trailing content and every
+     * non-object shape included in the refusal); null otherwise.
+     * Unlike [parseObject], malformed input NEVER becomes `{}`.
+     */
+    fun parseObjectStrict(text: String): Map<String, Any?>? {
+        @Suppress("UNCHECKED_CAST")
+        return parseStrict(text) as? Map<String, Any?>
+    }
+
+    fun parse(text: String): Any? =
+        parseStrict(text).takeIf { it !== FAIL }
+
+    private fun parseStrict(text: String): Any? = try {
         val parser = Parser(text)
         val value = parser.readValue()
         parser.skipWhitespace()
-        if (parser.atEnd()) value else null
+        if (value !== FAIL && parser.atEnd()) value else FAIL
     } catch (e: IllegalArgumentException) {
         // Nesting deeper than MAX_DEPTH: malformed for our purposes,
-        // degrade to null instead of throwing (audit L5).
-        null
+        // degrade to failure instead of throwing (audit L5).
+        FAIL
     }
 
     fun stringify(value: Any?): String {
@@ -1417,7 +1512,7 @@ internal object SiteJson {
         fun readValue(depth: Int = 0): Any? {
             require(depth <= MAX_DEPTH) { "JSON nesting deeper than $MAX_DEPTH" }
             skipWhitespace()
-            if (atEnd()) return null
+            if (atEnd()) return FAIL
             return when (text[pos]) {
                 '{' -> readObject(depth)
                 '[' -> readArray(depth)
@@ -1429,7 +1524,7 @@ internal object SiteJson {
             }
         }
 
-        private fun readObject(depth: Int): Map<String, Any?>? {
+        private fun readObject(depth: Int): Any? {
             pos++ // '{'
             val map = LinkedHashMap<String, Any?>()
             skipWhitespace()
@@ -1439,32 +1534,35 @@ internal object SiteJson {
             }
             while (true) {
                 skipWhitespace()
-                if (atEnd() || text[pos] != '"') return null
-                val key = readString() ?: return null
+                if (atEnd() || text[pos] != '"') return FAIL
+                val key = readString() as? String ?: return FAIL
                 skipWhitespace()
-                if (atEnd() || text[pos] != ':') return null
+                if (atEnd() || text[pos] != ':') return FAIL
                 pos++
                 // Duplicate keys are malformed for our purposes
                 // (audit L8): fail the object instead of silently
                 // taking one of two values.
-                if (key in map) return null
-                // A JSON null value and a parse failure both read as null;
-                // the key is kept either way so presence checks still work.
-                map[key] = readValue(depth + 1)
+                if (key in map) return FAIL
+                // A valid JSON null value is stored as null (the
+                // key is kept so presence checks still work); a
+                // parse FAILURE fails the whole object.
+                val value = readValue(depth + 1)
+                if (value === FAIL) return FAIL
+                map[key] = value
                 skipWhitespace()
-                if (atEnd()) return null
+                if (atEnd()) return FAIL
                 when (text[pos]) {
                     ',' -> pos++
                     '}' -> {
                         pos++
                         return map
                     }
-                    else -> return null
+                    else -> return FAIL
                 }
             }
         }
 
-        private fun readArray(depth: Int): List<Any?>? {
+        private fun readArray(depth: Int): Any? {
             pos++ // '['
             val list = mutableListOf<Any?>()
             skipWhitespace()
@@ -1473,21 +1571,24 @@ internal object SiteJson {
                 return list
             }
             while (true) {
-                list.add(readValue(depth + 1))
+                val value = readValue(depth + 1)
+                if (value === FAIL) return FAIL
+                list.add(value)
                 skipWhitespace()
-                if (atEnd()) return null
+                if (atEnd()) return FAIL
                 when (text[pos]) {
                     ',' -> pos++
                     ']' -> {
                         pos++
                         return list
                     }
-                    else -> return null
+                    else -> return FAIL
                 }
             }
         }
 
-        private fun readString(): String? {
+        /** The string, or [FAIL] on any malformed escape/control. */
+        private fun readString(): Any? {
             pos++ // opening quote
             val out = StringBuilder()
             while (pos < text.length) {
@@ -1495,7 +1596,7 @@ internal object SiteJson {
                 when (ch) {
                     '"' -> return out.toString()
                     '\\' -> {
-                        if (pos >= text.length) return null
+                        if (pos >= text.length) return FAIL
                         when (val esc = text[pos++]) {
                             '"' -> out.append('"')
                             '\\' -> out.append('\\')
@@ -1506,23 +1607,23 @@ internal object SiteJson {
                             'r' -> out.append('\r')
                             't' -> out.append('\t')
                             'u' -> {
-                                if (pos + 4 > text.length) return null
+                                if (pos + 4 > text.length) return FAIL
                                 val hex = text.substring(pos, pos + 4)
-                                val code = hex.toIntOrNull(16) ?: return null
+                                val code = hex.toIntOrNull(16) ?: return FAIL
                                 out.append(code.toChar())
                                 pos += 4
                             }
-                            else -> return null
+                            else -> return FAIL
                         }
                     }
                     else -> {
                         // Raw control chars are invalid in JSON strings.
-                        if (ch < ' ') return null
+                        if (ch < ' ') return FAIL
                         out.append(ch)
                     }
                 }
             }
-            return null
+            return FAIL
         }
 
         private fun readLiteral(word: String, value: Any?): Any? {
@@ -1530,26 +1631,19 @@ internal object SiteJson {
                 pos += word.length
                 value
             } else {
-                pos = text.length // force overall parse failure
-                null
+                FAIL
             }
         }
 
-        private fun readNumber(): Double? {
+        private fun readNumber(): Any? {
             val start = pos
             while (pos < text.length && text[pos] in "-+0123456789.eE") pos++
-            if (pos == start) {
-                pos = text.length
-                return null
-            }
+            if (pos == start) return FAIL
             // Strict JSON number grammar (audit L8): no leading +,
             // no bare '.', no leading zeros, exponent needs digits.
             val raw = text.substring(start, pos)
-            if (!JSON_NUMBER_RE.matches(raw)) {
-                pos = text.length
-                return null
-            }
-            return raw.toDoubleOrNull()
+            if (!JSON_NUMBER_RE.matches(raw)) return FAIL
+            return raw.toDoubleOrNull() ?: FAIL
         }
     }
 }
