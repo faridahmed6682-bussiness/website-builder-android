@@ -368,37 +368,63 @@ private fun espRetryDueLocked(fileName: String): Boolean {
  * Returns false (caller stays memory-only) when the ESP cannot be
  * read or the migration commit fails. Pure over the
  * SharedPreferences interface so it is unit-testable.
+ *
+ * The merge itself runs under [MemoryPrefs]' migration lock
+ * (concurrency H3, see [MemoryPrefs.migrateInto]): the old shape
+ * read clearedAll / deletedNames / all as three separate
+ * snapshots with no lock against concurrent writers, so a write
+ * landing mid-migration — or after it, through a stale
+ * MemoryPrefs reference a caller still held — went into the
+ * orphaned in-memory map and vanished on the swap to the ESP.
  */
 internal fun migrateMemoryPrefs(
     memory: MemoryPrefs,
     target: SharedPreferences,
-): Boolean {
-    // Probe readability first: merging blind over unread rows could
-    // overwrite the real pool with a partial memory view.
-    if (runCatching { target.all }.isFailure) return false
-    val editor = target.edit()
-    if (memory.clearedAll) editor.clear()
-    for (name in memory.deletedNames()) editor.remove(name)
-    for ((name, value) in memory.all) {
-        when (value) {
-            is String -> editor.putString(name, value)
-            is Set<*> -> @Suppress("UNCHECKED_CAST")
-                editor.putStringSet(name, value as Set<String>)
-            is Int -> editor.putInt(name, value)
-            is Long -> editor.putLong(name, value)
-            is Float -> editor.putFloat(name, value)
-            is Boolean -> editor.putBoolean(name, value)
-            else -> Unit // unknown type: never written by this app
-        }
+): Boolean = memory.migrateInto(target)
+
+/** Replay one entry into [editor]; null removes. Unknown types skip. */
+private fun putPrefsValue(
+    editor: SharedPreferences.Editor,
+    name: String,
+    value: Any?,
+) {
+    when (value) {
+        null -> editor.remove(name)
+        is String -> editor.putString(name, value)
+        is Set<*> -> @Suppress("UNCHECKED_CAST")
+            editor.putStringSet(name, HashSet(value as Set<String>))
+        is Int -> editor.putInt(name, value)
+        is Long -> editor.putLong(name, value)
+        is Float -> editor.putFloat(name, value)
+        is Boolean -> editor.putBoolean(name, value)
+        else -> Unit // unknown type: never written by this app
     }
     return runCatching { editor.commit() }.getOrDefault(false)
 }
 
-/** Process-lifetime fallback when encrypted storage is unusable. */
+/**
+ * Process-lifetime fallback when encrypted storage is unusable.
+ *
+ * Migration lock (concurrency H3): [migrateInto] and every
+ * [Editor] apply/commit take [migrationLock], so a write either
+ * lands in [map] before the migration snapshot (and is merged)
+ * or after [migratedTo] is set (and is forwarded to the recovered
+ * ESP) — never into the orphaned map in between. Callers holding
+ * a stale reference to this instance after the cache swaps to the
+ * ESP therefore keep reading/writing the real store instead of a
+ * dead in-memory copy. Reads delegate once migrated.
+ */
 internal class MemoryPrefs : SharedPreferences {
     private val map = HashMap<String, Any?>()
     private val listeners =
         mutableSetOf<SharedPreferences.OnSharedPreferenceChangeListener>()
+    /** Serialises migration against editor writes (H3). */
+    private val migrationLock = Any()
+
+    /** Recovered ESP this instance migrated into, once done (H3). */
+    @Volatile
+    private var migratedTo: SharedPreferences? = null
+
 
     // Names removed while memory-only, so ESP recovery migration
     // (pass-5 M8) deletes them there too instead of resurrecting a
@@ -412,33 +438,97 @@ internal class MemoryPrefs : SharedPreferences {
 
     fun deletedNames(): Set<String> = synchronized(map) { HashSet(deleted) }
 
-    override fun getAll(): Map<String, *> = synchronized(map) { HashMap(map) }
-    override fun getString(key: String, defValue: String?): String? =
-        synchronized(map) { map[key] as? String ?: defValue }
-    override fun getStringSet(key: String, defValues: Set<String>?): Set<String>? =
-        synchronized(map) {
-            @Suppress("UNCHECKED_CAST")
-            (map[key] as? Set<String>) ?: defValues
+    /**
+     * Merge this instance into [target] under the migration lock
+     * (H3): snapshot (clear flag + deletions + entries) is one
+     * consistent view, writers block for the commit and then
+     * forward to [target], and listeners registered here are
+     * re-registered there so change events keep flowing. Returns
+     * false (still memory-only, retry later) when [target] cannot
+     * be read or the commit fails; idempotent once migrated.
+     */
+    fun migrateInto(target: SharedPreferences): Boolean =
+        synchronized(migrationLock) {
+            migratedTo?.let { return@synchronized it === target }
+            // Probe readability first: merging blind over unread
+            // rows could overwrite the real pool with a partial
+            // memory view.
+            if (runCatching { target.all }.isFailure) {
+                return@synchronized false
+            }
+            val clear: Boolean
+            val deletions: Set<String>
+            val entries: Map<String, Any?>
+            synchronized(map) {
+                clear = clearedAll
+                deletions = HashSet(deleted)
+                entries = HashMap(map)
+            }
+            val editor = target.edit()
+            if (clear) editor.clear()
+            for (name in deletions) editor.remove(name)
+            for ((name, value) in entries) {
+                putPrefsValue(editor, name, value)
+            }
+            if (!runCatching { editor.commit() }.getOrDefault(false)) {
+                return@synchronized false
+            }
+            migratedTo = target
+            val registered = synchronized(listeners) { listeners.toList() }
+            for (listener in registered) {
+                runCatching {
+                    target.registerOnSharedPreferenceChangeListener(listener)
+                }
+            }
+            true
         }
+
+    override fun getAll(): Map<String, *> =
+        migratedTo?.all ?: synchronized(map) { HashMap(map) }
+    override fun getString(key: String, defValue: String?): String? =
+        migratedTo?.getString(key, defValue)
+            ?: synchronized(map) { map[key] as? String ?: defValue }
+    override fun getStringSet(key: String, defValues: Set<String>?): Set<String>? =
+        migratedTo?.getStringSet(key, defValues)
+            ?: synchronized(map) {
+                @Suppress("UNCHECKED_CAST")
+                (map[key] as? Set<String>)?.let { HashSet(it) }
+                    ?: defValues
+            }
     override fun getInt(key: String, defValue: Int): Int =
-        synchronized(map) { map[key] as? Int ?: defValue }
+        migratedTo?.getInt(key, defValue)
+            ?: synchronized(map) { map[key] as? Int ?: defValue }
     override fun getLong(key: String, defValue: Long): Long =
-        synchronized(map) { map[key] as? Long ?: defValue }
+        migratedTo?.getLong(key, defValue)
+            ?: synchronized(map) { map[key] as? Long ?: defValue }
     override fun getFloat(key: String, defValue: Float): Float =
-        synchronized(map) { map[key] as? Float ?: defValue }
+        migratedTo?.getFloat(key, defValue)
+            ?: synchronized(map) { map[key] as? Float ?: defValue }
     override fun getBoolean(key: String, defValue: Boolean): Boolean =
-        synchronized(map) { map[key] as? Boolean ?: defValue }
-    override fun contains(key: String): Boolean = synchronized(map) { key in map }
+        migratedTo?.getBoolean(key, defValue)
+            ?: synchronized(map) { map[key] as? Boolean ?: defValue }
+    override fun contains(key: String): Boolean =
+        migratedTo?.contains(key)
+            ?: synchronized(map) { key in map }
     override fun edit(): SharedPreferences.Editor = Editor()
     override fun registerOnSharedPreferenceChangeListener(
         listener: SharedPreferences.OnSharedPreferenceChangeListener,
     ) {
-        synchronized(listeners) { listeners += listener }
+        // Under migrationLock (H3) so registration cannot slip
+        // between migrateInto's listener snapshot and migratedTo
+        // being set, which would lose the listener entirely.
+        synchronized(migrationLock) {
+            synchronized(listeners) { listeners += listener }
+            migratedTo?.registerOnSharedPreferenceChangeListener(listener)
+        }
     }
     override fun unregisterOnSharedPreferenceChangeListener(
         listener: SharedPreferences.OnSharedPreferenceChangeListener,
     ) {
-        synchronized(listeners) { listeners -= listener }
+        synchronized(migrationLock) {
+            synchronized(listeners) { listeners -= listener }
+            migratedTo?.unregisterOnSharedPreferenceChangeListener(listener)
+        }
     }
 
     private inner class Editor : SharedPreferences.Editor {
@@ -450,7 +540,10 @@ internal class MemoryPrefs : SharedPreferences {
         override fun putStringSet(
             key: String,
             values: Set<String>?,
-        ): SharedPreferences.Editor = apply { pending[key] = values }
+        ): SharedPreferences.Editor =
+            // Copy: the caller mutating its set afterwards must
+            // not mutate the stored/migrated value.
+            apply { pending[key] = values?.let { HashSet(it) } }
         override fun putInt(key: String, value: Int): SharedPreferences.Editor =
             apply { pending[key] = value }
         override fun putLong(key: String, value: Long): SharedPreferences.Editor =
@@ -463,21 +556,34 @@ internal class MemoryPrefs : SharedPreferences {
             apply { pending[key] = null }
         override fun clear(): SharedPreferences.Editor = apply { clearAll = true }
         override fun commit(): Boolean {
+            applyInternal(commit = false)
+        }
+
+        /**
+         * Under [migrationLock] (H3): before migration the write
+         * lands in [map] (and is in the migration snapshot); once
+         * migrated it forwards to the recovered ESP, so a stale
+         * MemoryPrefs reference can never swallow a write into
+         * the orphaned map. Listener notification happens outside
+         * the lock (a listener may write back in here).
+         */
+        private fun applyInternal(commit: Boolean): Boolean {
             apply()
             return true
         }
         override fun apply() {
             val changed: List<String>
-            synchronized(map) {
-                if (clearAll) {
-                    map.clear()
-                    deleted.clear()
-                    clearedAll = true
-                }
-                for ((key, value) in pending) {
-                    if (value == null) {
-                        map.remove(key)
-                        deleted += key
+            synchronized(migrationLock) {
+                val target = migratedTo
+                if (target != null) {
+                    val editor = target.edit()
+                    if (clearAll) editor.clear()
+                    for ((key, value) in pending) {
+                        putPrefsValue(editor, key, value)
+                    }
+                    return if (commit) {
+                        runCatching { editor.commit() }
+                            .getOrDefault(false)
                     } else {
                         map[key] = value
                         deleted -= key

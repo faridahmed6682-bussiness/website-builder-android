@@ -3,7 +3,6 @@ package com.farid.websitebuilder.agents
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
@@ -930,6 +929,25 @@ class SubagentEngine(
     /** Live slice snapshots for the team strip / slice list / persistence. */
     val states: StateFlow<List<SliceState>> = _states.asStateFlow()
 
+    /**
+     * Stop-registration lock (concurrency H1). Every transition a
+     * stop can race is decided under this one monitor, so a stop is
+     * never lost between two individually-atomic steps:
+     *  - [stopSlice] checking [_states] / recording the stop /
+     *    capturing the job to cancel;
+     *  - job registration (slice + merge) putting into [activeJobs]
+     *    and rechecking [individuallyStopped] before starting;
+     *  - [delegate] claiming the engine and marking the batch
+     *    unsettled with no live states yet;
+     *  - batch setup consuming [pendingStopped] / [stopAllRequested]
+     *    and publishing [_states] (until then [_states] may still
+     *    hold the PREVIOUS batch's terminal rows, which must not
+     *    make a stop for the starting batch read as "terminal").
+     * Cancellation itself happens outside the lock: cancelling a
+     * job can run completion handlers that call back in here.
+     */
+    private val stopLock = Any()
+
     private val activeJobs = ConcurrentHashMap<String, Deferred<SliceResult>>()
     private val individuallyStopped = ConcurrentHashMap.newKeySet<String>()
 
@@ -941,9 +959,13 @@ class SubagentEngine(
      * wiring layer creates one engine per batch; a concurrent call
      * is a caller bug and is rejected fail-soft (serial fallback),
      * never interleaved. Sequential reuse after settlement is fine
-     * and starts from clean per-batch state.
+     * and starts from clean per-batch state. Guarded by [stopLock]
+     * (not a bare CAS): claiming the engine and flipping
+     * [delegateSettled]/[statesLive] must be one atomic step, or a
+     * stop landing between them still reads the previous batch as
+     * settled/terminal and is dropped.
      */
-    private val delegateActive = AtomicBoolean(false)
+    private var delegateActive = false
 
     /** Collected [DelegateEvent]s for [DelegateResult.events]. */
     private val events: MutableList<DelegateEvent> =
@@ -1013,11 +1035,36 @@ class SubagentEngine(
      */
     private val pendingStopped = ConcurrentHashMap.newKeySet<String>()
 
-    @Volatile
+    /** Guarded by [stopLock]. */
     private var stopAllRequested = false
 
-    @Volatile
+    /** Guarded by [stopLock]. */
     private var delegateSettled = false
+
+    /**
+     * Guarded by [stopLock]: [_states] currently holds THIS batch's
+     * rows. False before the first batch and during batch setup
+     * (when [_states] is empty or still the previous batch's
+     * terminal rows), so [stopSlice] records a pending stop instead
+     * of reading a stale terminal row and dropping the request.
+     */
+    private var statesLive = false
+
+    /**
+     * Register [deferred] for [sliceId] and recheck the stop set
+     * atomically (H1): a stop recorded before registration is seen
+     * here (returns false — caller cancels instead of starting); a
+     * stop recorded after registration captures the job in
+     * [stopSlice] and cancels it, even if [Deferred.start] has not
+     * run yet (cancelling a lazy deferred prevents its body).
+     */
+    private fun registerJob(
+        sliceId: String,
+        deferred: Deferred<SliceResult>,
+    ): Boolean = synchronized(stopLock) {
+        activeJobs[sliceId] = deferred
+        sliceId !in individuallyStopped
+    }
 
     /** Current-attempt spend reported via progress (pass-5 M-1). */
     private data class AttemptLedger(
@@ -1054,22 +1101,37 @@ class SubagentEngine(
         } else {
             raw
         }
-        val state = _states.value.firstOrNull { it.id == id }
-        if (state == null) {
-            // Pre-delegate window (M-6): only a batch-qualified id
-            // proves this engine is the target; record it and let
-            // delegate() settle that slice CANCELLED without running.
-            if ('/' in raw && !delegateSettled && id.isNotBlank()) {
-                pendingStopped += id
-                return true
+        // Decide + record + capture under stopLock (H1): batch
+        // setup consuming pending stops / publishing states, and
+        // job registration, take the same lock, so this stop is
+        // either seen by setup/registration or captures the
+        // registered job — never falls between the two.
+        val jobToCancel: Deferred<SliceResult>?
+        synchronized(stopLock) {
+            if (!statesLive) {
+                // Pre-delegate / batch-setup window (M-6): only a
+                // batch-qualified id proves this engine is the
+                // target; record it and let delegate() settle that
+                // slice CANCELLED without running. [_states] here
+                // is empty or the previous batch's terminal rows —
+                // neither may swallow the stop.
+                if ('/' in raw && !delegateSettled && id.isNotBlank()) {
+                    pendingStopped += id
+                    return true
+                }
+                return false
             }
-            return false
+            val state = _states.value.firstOrNull { it.id == id }
+                ?: return false
+            // Merge-pending coders are RUNNING, not DONE (H-1), so
+            // this also stops a finished-but-unmerged slice.
+            if (state.status.isTerminal) return false
+            individuallyStopped += id
+            jobToCancel = activeJobs[id]
         }
-        // Merge-pending coders are RUNNING, not DONE (H-1), so this
-        // also stops a finished-but-unmerged slice before merge.
-        if (state.status.isTerminal) return false
-        individuallyStopped += id
-        activeJobs[id]?.cancel()
+        // Outside the lock: cancellation can run handlers that
+        // call back into stopSlice/requestStopAll.
+        jobToCancel?.cancel()
         return true
     }
 
@@ -1087,9 +1149,18 @@ class SubagentEngine(
      * the same engines this acts on.
      */
     fun requestStopAll(): Int {
-        if (!delegateSettled) stopAllRequested = true
+        // Flag + snapshot under stopLock (H1): if setup has not
+        // consumed the flag/published states yet, the flag alone
+        // stops the whole batch at setup; if it has, the snapshot
+        // is this batch's live rows. The old shape set the flag,
+        // then read possibly-stale states, and setup — having
+        // already checked the flag — ran the batch anyway.
+        val liveStates = synchronized(stopLock) {
+            if (!delegateSettled) stopAllRequested = true
+            if (statesLive) _states.value else emptyList()
+        }
         var stopped = 0
-        for (state in _states.value) {
+        for (state in liveStates) {
             if (!state.status.isTerminal &&
                 stopSlice(state.qualifiedId)
             ) {
@@ -1119,7 +1190,22 @@ class SubagentEngine(
      * [delegateActive]) instead of corrupting the running batch.
      */
     suspend fun delegate(request: DelegateRequest): DelegateResult {
-        if (!delegateActive.compareAndSet(false, true)) {
+        // Claim + unsettled + no-live-states in one locked step
+        // (H1): from here on, a qualified stopSlice records a
+        // pending stop and requestStopAll sets the flag setup
+        // will consume, instead of either reading the previous
+        // batch's settled/terminal state and being dropped.
+        val claimed = synchronized(stopLock) {
+            if (delegateActive) {
+                false
+            } else {
+                delegateActive = true
+                delegateSettled = false
+                statesLive = false
+                true
+            }
+        }
+        if (!claimed) {
             return DelegateResult(
                 slices = emptyList(),
                 validationErrors = listOf(
@@ -1131,7 +1217,7 @@ class SubagentEngine(
         try {
             return delegateInternal(request)
         } finally {
-            delegateActive.set(false)
+            synchronized(stopLock) { delegateActive = false }
         }
     }
 
@@ -1144,9 +1230,16 @@ class SubagentEngine(
             // batch are moot. Clearing them (and marking settled)
             // stops a rejected batch's stop-all from silently
             // cancelling every slice of a later sequential reuse.
-            delegateSettled = true
-            pendingStopped.clear()
-            stopAllRequested = false
+            // Under stopLock (H1) so a stop racing the rejection
+            // is either cleared here or sees settled/live states
+            // and records nothing — never lands in pendingStopped
+            // after the clear and poisons the next batch.
+            synchronized(stopLock) {
+                delegateSettled = true
+                statesLive = true
+                pendingStopped.clear()
+                stopAllRequested = false
+            }
             synchronized(events) { events.clear() }
             emit(
                 DelegateEventKind.BATCH_REJECTED,
@@ -1159,17 +1252,9 @@ class SubagentEngine(
             )
         }
         val normalised = validation.normalised
-        delegateSettled = false
         // Sequential reuse: the result must carry THIS batch's
         // events only, not the previous batch's log as well.
         synchronized(events) { events.clear() }
-        individuallyStopped.clear()
-        // Honour stops recorded before states existed (M-6).
-        individuallyStopped += pendingStopped
-        pendingStopped.clear()
-        if (stopAllRequested) {
-            individuallyStopped += normalised.slices.map { it.id }
-        }
         attemptLedgers.clear()
         batchTokensUsed.set(0L)
         emit(
@@ -1178,15 +1263,34 @@ class SubagentEngine(
                 it.id + ":" + it.role.id
             },
         )
-        _states.value = normalised.slices.map { slice ->
-            SliceState(
-                id = slice.id,
-                role = slice.role,
-                title = slice.title,
-                filesTotal = slice.files.size,
-                batchId = batchId,
-                sessionId = sessionId,
-            )
+        // Consume pre-delegate/setup stops and publish states in
+        // ONE locked step (H1). The old order — copy pending,
+        // clear it, check stop-all, then publish — lost any stop
+        // landing after the copy/check but before publication:
+        // it went into the just-cleared pending set (poisoning a
+        // later batch) or set a flag nobody rechecked, and the
+        // slice ran in full. Now a stop either lands before this
+        // block (pending/flag, consumed here) or after it (live
+        // states, recorded + job captured in stopSlice).
+        synchronized(stopLock) {
+            individuallyStopped.clear()
+            // Honour stops recorded before states existed (M-6).
+            individuallyStopped += pendingStopped
+            pendingStopped.clear()
+            if (stopAllRequested) {
+                individuallyStopped += normalised.slices.map { it.id }
+            }
+            _states.value = normalised.slices.map { slice ->
+                SliceState(
+                    id = slice.id,
+                    role = slice.role,
+                    title = slice.title,
+                    filesTotal = slice.files.size,
+                    batchId = batchId,
+                    sessionId = sessionId,
+                )
+            }
+            statesLive = true
         }
         try {
             val results = LinkedHashMap<String, SliceResult>()
@@ -1261,11 +1365,12 @@ class SubagentEngine(
                                 )
                             }
                         }.also { deferred ->
-                            activeJobs[slice.id] = deferred
-                            if (slice.id in individuallyStopped) {
-                                deferred.cancel()
-                            } else {
+                            // Register + recheck under stopLock
+                            // (H1, see registerJob).
+                            if (registerJob(slice.id, deferred)) {
                                 deferred.start()
+                            } else {
+                                deferred.cancel()
                             }
                         }
                     }
@@ -1334,11 +1439,12 @@ class SubagentEngine(
                             ) {
                                 mergeOne(slice, result, appliedLedger)
                             }
-                            activeJobs[slice.id] = mergeDeferred
-                            if (slice.id in individuallyStopped) {
-                                mergeDeferred.cancel()
-                            } else {
+                            // Register + recheck under stopLock
+                            // (H1, see registerJob).
+                            if (registerJob(slice.id, mergeDeferred)) {
                                 mergeDeferred.start()
+                            } else {
+                                mergeDeferred.cancel()
                             }
                             try {
                                 mergeDeferred.await()
@@ -1385,9 +1491,15 @@ class SubagentEngine(
             }
             throw e
         } finally {
-            activeJobs.clear()
-            delegateSettled = true
-            stopAllRequested = false
+            // Under stopLock (H1): a stop racing settlement either
+            // records + captures its job before this clear, or
+            // sees settled/terminal state after it and records
+            // nothing for a later batch.
+            synchronized(stopLock) {
+                activeJobs.clear()
+                delegateSettled = true
+                stopAllRequested = false
+            }
         }
     }
 

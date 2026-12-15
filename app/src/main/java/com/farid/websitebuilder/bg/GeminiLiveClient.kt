@@ -39,6 +39,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /** One leased own-Gemini key for a Live session. Value never logged. */
 class LiveKeyLease(
@@ -272,6 +273,140 @@ object GeminiLiveProtocol {
     fun breakToNextModelImmediately(outcome: LiveConnectOutcome): Boolean =
         outcome == LiveConnectOutcome.SETUP_FAILED
 }
+/**
+ * Atomic socket claim with a generation counter (concurrency H2).
+ *
+ * The old `@Volatile var activeSocket` made every claim/clear a
+ * check-then-act pair on OkHttp callback threads racing the
+ * connect coroutine: a timed-out attempt's late `onOpen` could
+ * re-claim its dead socket after the timeout cleared it (blocking
+ * the next attempt's claim, whose frames then dropped as stale),
+ * a stale `onFailure` could clear a newer attempt's socket, and
+ * `stop()` could miss a socket claimed just after it read the
+ * field. Here (generation, socket) is ONE [AtomicReference] state
+ * and every transition is a CAS on the whole state:
+ *  - [beginAttempt] bumps the generation and clears the slot, so
+ *    every callback from earlier attempts is stale by construction;
+ *  - [claim] only succeeds for the current generation into an
+ *    empty (or own) slot, and never once [isStopped];
+ *  - [invalidateAttempt] / [invalidateCurrent] bump the generation
+ *    while clearing, so a late claim from the invalidated attempt
+ *    can never resurrect its socket, and a stale attempt cannot
+ *    clear a newer attempt's claim.
+ * Generic over the socket type so it is JVM-unit-testable without
+ * OkHttp/Android.
+ */
+internal class AtomicSocketClaim<T : Any>(
+    private val isStopped: () -> Boolean = { false },
+) {
+    private data class State<T : Any>(val generation: Int, val socket: T?)
+
+    private val state = AtomicReference(State<T>(0, null))
+
+    /** The currently claimed socket, if any. */
+    fun current(): T? = state.get().socket
+
+    /** True when [socket] is the claimed one (frame gate). */
+    fun isCurrent(socket: T): Boolean = state.get().socket === socket
+
+    /**
+     * Start a new attempt: bump the generation, clear the slot.
+     * Returns the new generation and the evicted socket (caller
+     * cancels it; normally null — the previous attempt already
+     * cleaned up, this is the belt-and-braces path).
+     */
+    fun beginAttempt(): Pair<Int, T?> {
+        while (true) {
+            val cur = state.get()
+            val next = State<T>(cur.generation + 1, null)
+            if (state.compareAndSet(cur, next)) {
+                return next.generation to cur.socket
+            }
+        }
+    }
+
+    /**
+     * Claim [socket] for attempt [generation]. Idempotent for the
+     * same socket (post-creation claim + `onOpen` claim); false
+     * when the generation is stale, another socket holds the slot,
+     * or the client is stopping.
+     */
+    fun claim(socket: T, generation: Int): Boolean {
+        while (true) {
+            if (isStopped()) return false
+            val cur = state.get()
+            if (cur.generation != generation) return false
+            if (cur.socket === socket) return true
+            if (cur.socket != null) return false
+            if (state.compareAndSet(cur, State(generation, socket))) {
+                return true
+            }
+        }
+    }
+
+    /**
+     * Invalidate attempt [generation] (timeout / failure / close /
+     * non-connected cleanup): bump the generation and clear the
+     * slot, but only if that attempt is still the current
+     * generation — a stale attempt must not clear a newer claim.
+     * Returns true when [socket] was the claimed one (the caller
+     * may surface a session error); false when it never claimed
+     * or a newer attempt already owns the slot.
+     */
+    fun invalidateAttempt(socket: T, generation: Int): Boolean {
+        while (true) {
+            val cur = state.get()
+            if (cur.generation != generation) return false
+            val wasClaimed = cur.socket === socket
+            if (state.compareAndSet(
+                    cur, State<T>(cur.generation + 1, null),
+                )
+            ) {
+                return wasClaimed
+            }
+        }
+    }
+
+    /**
+     * Invalidate whatever session is current (stop / goAway /
+     * capture failure / post-setup error): bump the generation,
+     * clear the slot, return the evicted socket for the caller to
+     * close. A claim racing this either lands first (and is the
+     * socket returned/closed here) or fails its CAS / generation
+     * recheck afterwards — it can never slip in after the clear.
+     */
+    fun invalidateCurrent(): T? {
+        while (true) {
+            val cur = state.get()
+            if (state.compareAndSet(
+                    cur, State<T>(cur.generation + 1, null),
+                )
+            ) {
+                return cur.socket
+            }
+        }
+    }
+
+    /**
+     * Invalidate only if [socket] is still the claimed one (a
+     * delayed error/goAway frame from a dead attempt must not
+     * tear down the newer session). Returns the socket to close,
+     * or null when it was no longer current.
+     */
+    fun invalidateIfCurrent(socket: T): T? {
+        while (true) {
+            val cur = state.get()
+            if (cur.socket !== socket) return null
+            if (state.compareAndSet(
+                    cur, State<T>(cur.generation + 1, null),
+                )
+            ) {
+                return socket
+            }
+        }
+    }
+}
+
 
 /**
  * Real Gemini Live transport: WebSocket BidiGenerateContent, 16k PCM in,
@@ -318,7 +453,13 @@ class GeminiLiveClient(
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
-    @Volatile private var activeSocket: WebSocket? = null
+    /**
+     * The one claimed socket + attempt generation (H2, see
+     * [AtomicSocketClaim]). Read via [activeSocket]; every claim /
+     * clear goes through the claim object, never a bare assignment.
+     */
+    private val socketClaim = AtomicSocketClaim<WebSocket> { stopped.get() }
+    private val activeSocket: WebSocket? get() = socketClaim.current()
     /** Lease of the CONNECTED session, for recording a post-setup
      *  quota/auth error frame against its key (cleared once used). */
     @Volatile private var connectedLease: LiveKeyLease? = null
@@ -432,14 +573,17 @@ class GeminiLiveClient(
             .header("x-goog-api-key", lease.value)
             .build()
         val socket = http.newWebSocket(req, object : WebSocketListener() {
+        // New generation (H2): every callback from earlier attempts
+        // is stale from here on and can neither claim the slot nor
+        // clear this attempt's claim.
+        val (generation, evicted) = socketClaim.beginAttempt()
+        evicted?.let { runCatching { it.cancel() } }
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 // A timed-out attempt's late onOpen must not clobber
                 // a newer attempt's socket (or resurrect itself after
                 // its setup already failed/timed out).
                 if (done.isCompleted) return
-                val current = activeSocket
-                if (current != null && current !== webSocket) return
-                activeSocket = webSocket
+                if (!socketClaim.claim(webSocket, generation)) return
                 if (!webSocket.send(GeminiLiveProtocol.setupJson(model))) {
                     // Socket already dead: transient, next key.
                     done.complete(LiveConnectOutcome.TRANSIENT_FAILED to 0)
@@ -449,8 +593,8 @@ class GeminiLiveClient(
             override fun onMessage(webSocket: WebSocket, text: String) {
                 // A cancelled attempt's late frames must not drive the
                 // live session (transcripts, tool calls, phases).
-                if (webSocket !== activeSocket) return
-                handleMessage(text, done)
+                if (!socketClaim.isCurrent(webSocket)) return
+                handleMessage(text, done, webSocket)
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
@@ -469,10 +613,12 @@ class GeminiLiveClient(
                 response: Response?,
             ) {
                 val code = response?.code ?: 0
-                // Capture before clearing: a stale socket's late
-                // failure must not error over a newer live session.
-                val wasActive = activeSocket === webSocket
-                if (wasActive) activeSocket = null
+                // Invalidate this generation atomically (H2): a
+                // stale socket's late failure neither clears nor
+                // errors over a newer live session, and this
+                // attempt's late onOpen can no longer claim.
+                val wasActive =
+                    socketClaim.invalidateAttempt(webSocket, generation)
                 if (!done.isCompleted) {
                     done.complete(GeminiLiveProtocol.failureOutcome(code))
                 } else if (!stopped.get() && wasActive) {
@@ -481,22 +627,31 @@ class GeminiLiveClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (activeSocket === webSocket) activeSocket = null
+                socketClaim.invalidateAttempt(webSocket, generation)
                 if (!done.isCompleted) {
                     done.complete(GeminiLiveProtocol.closeOutcome(reason))
                 }
             }
         })
-        // onOpen may not have fired yet; claim the socket so its first
-        // frames are not dropped as stale, without clobbering a newer one.
-        if (activeSocket == null && !done.isCompleted) activeSocket = socket
+        // onOpen may not have fired yet; claim the socket so its
+        // first frames are not dropped as stale. The claim is
+        // atomic for this generation (H2): it fails only when the
+        // attempt already died (failure/close invalidated the
+        // generation) or stop() landed meanwhile — then cancel at
+        // once instead of leaking an unclaimed socket until the
+        // setup timeout. (Cancelling completes done via onFailure
+        // when it was not already completed.)
+        if (!socketClaim.claim(socket, generation)) {
+            runCatching { socket.cancel() }
+        }
         val awaited = withTimeoutOrNull(SETUP_TIMEOUT_MS) { done.await() }
         val (outcome, code) = awaited ?: run {
-            // Setup timeout: detach + cancel first, then complete
-            // done, so late callbacks (onOpen/onMessage/onFailure)
-            // see a stale socket and a completed deferred and are
-            // ignored instead of driving/erroring the next attempt.
-            if (activeSocket === socket) activeSocket = null
+            // Setup timeout: invalidate the generation + cancel
+            // first, then complete done, so late callbacks
+            // (onOpen/onMessage/onFailure) see a stale generation
+            // and a completed deferred and are ignored instead of
+            // resurrecting this socket over the next attempt.
+            socketClaim.invalidateAttempt(socket, generation)
             runCatching { socket.cancel() }
             // A setup TIMEOUT is transient (slow network/server),
             // never proof the model is bad: next key, same model.
@@ -513,6 +668,9 @@ class GeminiLiveClient(
         return outcome
     }
 
+            // Invalidate before cancelling (H2) so the cancel's
+            // callbacks already see a stale generation.
+            socketClaim.invalidateAttempt(socket, generation)
     private fun handleMessage(
         text: String,
         sourceSocket: WebSocket? = null,
@@ -520,7 +678,7 @@ class GeminiLiveClient(
         // Frame-size gate BEFORE JSONObject parses it (H2): an
         // oversized frame is never parsed, retained or mirrored.
         if (text.length > GeminiLiveProtocol.MAX_MESSAGE_CHARS) {
-            rejectOversizeMessage(setupDone, null)
+            rejectOversizeMessage(setupDone, sourceSocket)
             return
         }
         val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
@@ -542,13 +700,26 @@ class GeminiLiveClient(
             )
             if (setupDone != null && !setupDone.isCompleted) {
                 setupDone.complete(outcome)
-            } else if (!stopped.get()) {
+            } else if (!stopped.get() &&
+                (sourceSocket == null ||
+                    socketClaim.isCurrent(sourceSocket))
+            ) {
                 if (outcome.first == LiveConnectOutcome.KEY_REJECTED) {
                     // Post-setup quota/auth death: record it
                     // against the connected key (cooldown) and
                     // close now so start() throws and the call
                     // falls back instead of sitting on a dead
-                    // session. Once only: lease cleared first.
+                    // session. Invalidate the SOURCE socket first
+                    // (H2): if a newer session already claimed the
+                    // slot, this delayed frame must not record
+                    // against its lease or close its socket.
+                    val socket = if (sourceSocket != null) {
+                        socketClaim.invalidateIfCurrent(sourceSocket)
+                    } else {
+                        socketClaim.invalidateCurrent()
+                    }
+                    if (sourceSocket != null && socket == null) return
+                    // Once only: lease cleared first.
                     val lease = connectedLease
                     connectedLease = null
                     if (outcome.second != 0) {
@@ -697,13 +868,22 @@ class GeminiLiveClient(
                 setupDone.complete(
                     LiveConnectOutcome.TRANSIENT_FAILED to 0
                 )
-            } else if (!stopped.get()) {
+            } else if (!stopped.get() &&
+                (sourceSocket == null ||
+                    socketClaim.isCurrent(sourceSocket))
+            ) {
                 listener?.onError(
                     "Live session ending — continuing in tap-to-talk mode."
                 )
             }
-            val socket = activeSocket
-            activeSocket = null
+            // Invalidate only the source socket (H2): a delayed
+            // goAway from a dead attempt must not clear/close the
+            // newer session that claimed the slot meanwhile.
+            val socket = if (sourceSocket != null) {
+                socketClaim.invalidateIfCurrent(sourceSocket)
+            } else {
+                socketClaim.invalidateCurrent()
+            }
             runCatching { socket?.close(1000, "goAway") }
         }
     }
@@ -726,13 +906,9 @@ class GeminiLiveClient(
         }
         if (stopped.get()) return
         val socket = if (sourceSocket != null) {
-            if (activeSocket !== sourceSocket) return
-            activeSocket = null
-            sourceSocket
+            socketClaim.invalidateIfCurrent(sourceSocket)
         } else {
-            val current = activeSocket
-            activeSocket = null
-            current
+            socketClaim.invalidateCurrent()
         }
         listener?.onError(
             "Live session sent an oversized message — " +
@@ -748,6 +924,7 @@ class GeminiLiveClient(
 
     private fun handleToolCall(id: String, name: String, request: String) {
         val intent = VoiceCommands.classify(request)
+        if (sourceSocket != null && socket == null) return
         when {
             name == "end_call" || intent == VoiceIntent.END_CALL -> {
                 sendToolResponse(id, name, "Ending the call.")
@@ -1007,8 +1184,9 @@ class GeminiLiveClient(
             return
         }
         listener?.onError("$message Continuing in tap-to-talk mode.")
-        val socket = activeSocket
-        activeSocket = null
+        // Atomic invalidate (H2): generation bump means no late
+        // claim from this session can resurrect the slot.
+        val socket = socketClaim.invalidateCurrent()
         runCatching { socket?.close(1011, "microphone failed") }
     }
 
@@ -1137,8 +1315,12 @@ class GeminiLiveClient(
         stopped.set(true)
         connectedLease = null
         shutdownCaptureAndPlayback()
-        runCatching { activeSocket?.close(1000, "end") }
-        activeSocket = null
+        // Atomic invalidate (H2): a socket claimed concurrently
+        // with stop() is either the one returned here (closed) or
+        // fails its claim on the bumped generation / stopped flag
+        // and is cancelled by connectOnce — never left open.
+        val socket = socketClaim.invalidateCurrent()
+        runCatching { socket?.close(1000, "end") }
         synchronized(toolJobsById) { toolJobsById.clear() }
         scope.cancel()
         playbackScope.cancel()
