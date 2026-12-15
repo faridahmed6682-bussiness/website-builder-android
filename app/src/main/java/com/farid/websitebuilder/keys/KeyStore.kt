@@ -1278,9 +1278,16 @@ class KeyStore internal constructor(
         var corruptDropped = 0
         var restoreSkipped = 0
         val activeValues = HashSet<String>()
+        // Active rows by value (name to row as it will be stored),
+        // so a quarantined duplicate dropped in pass 2 can pass
+        // its disabled verdict to the surviving active copy.
+        val activeRowsByValue =
+            HashMap<String, MutableList<Pair<String, StoredKey>>>()
         val providerCounts = HashMap<KeyProvider, Int>()
-        fun countActive(key: StoredKey) {
+        fun countActive(name: String, key: StoredKey) {
             activeValues += key.value
+            activeRowsByValue.getOrPut(key.value) { mutableListOf() }
+                .add(name to key)
             providerCounts[key.provider] =
                 (providerCounts[key.provider] ?: 0) + 1
         }
@@ -1296,11 +1303,11 @@ class KeyStore internal constructor(
                 continue
             }
             when {
-                key.ownerUidHash == myHash -> countActive(key)
+                key.ownerUidHash == myHash -> countActive(name, key)
                 key.ownerUidHash.isEmpty() -> {
                     val bound = key.copy(ownerUidHash = myHash)
                     editor.putString(name, KeyCodec.encode(bound))
-                    countActive(key)
+                    countActive(name, bound)
                     claimed++
                 }
                 else -> {
@@ -1333,7 +1340,30 @@ class KeyStore internal constructor(
                 continue
             }
             when {
-                key.value in activeValues -> editor.remove(name)
+                key.value in activeValues -> {
+                    // Duplicate: the active copy wins and this
+                    // quarantined copy is dropped — but a disabled
+                    // verdict on the dropped copy (401/leaked while
+                    // quarantined) must be inherited by the active
+                    // copy, or dropping the duplicate resurrects a
+                    // dead key enabled.
+                    if (key.disabled) {
+                        val rows = activeRowsByValue[key.value]
+                            .orEmpty()
+                        rows.forEachIndexed { index, (rowName, row) ->
+                            if (!row.disabled) {
+                                val disabledRow =
+                                    row.copy(disabled = true)
+                                editor.putString(
+                                    rowName,
+                                    KeyCodec.encode(disabledRow),
+                                )
+                                rows[index] = rowName to disabledRow
+                            }
+                        }
+                    }
+                    editor.remove(name)
+                }
                 (providerCounts[key.provider] ?: 0) >=
                     KeyCodec.MAX_KEYS_PER_PROVIDER -> {
                     restoreSkipped++
@@ -1341,11 +1371,12 @@ class KeyStore internal constructor(
                 }
                 else -> {
                     editor.remove(name)
+                    val restoredKey = key.copy(ownerUidHash = myHash)
                     editor.putString(
                         prefKey(id),
-                        KeyCodec.encode(key.copy(ownerUidHash = myHash)),
+                        KeyCodec.encode(restoredKey),
                     )
-                    countActive(key)
+                    countActive(prefKey(id), restoredKey)
                     restored++
                 }
             }
@@ -1470,9 +1501,15 @@ class KeyStore internal constructor(
                 "storage",
             )
         val counts = existing.groupingBy { it.provider }.eachCount().toMutableMap()
+        val quarantinedDisabled = quarantinedDisabledValuesLocked()
+            ?: return AddKeyResult.Invalid(
+                KeyCodec.hintFor(provider, KeyCodec.cleanToken(rawValue)),
+                "storage",
+            )
         val editor = prefs.edit()
         val result = addLocked(
-            rawValue, provider, group, label, nowMs, existing, counts, editor,
+            rawValue, provider, group, label, nowMs, existing, counts,
+            editor, quarantinedDisabled,
         )
         if ((result is AddKeyResult.Added || result is AddKeyResult.Exists) &&
             !runCatching { editor.commit() }.getOrDefault(false)
@@ -1541,6 +1578,23 @@ class KeyStore internal constructor(
                 inputTruncated = inputTruncated,
             )
         val counts = existing.groupingBy { it.provider }.eachCount().toMutableMap()
+        val quarantinedDisabled = quarantinedDisabledValuesLocked()
+        if (quarantinedDisabled == null) {
+            return BulkAddResult(
+                results = entries.map { entry ->
+                    AddKeyResult.Invalid(
+                        KeyCodec.hintFor(
+                            KeyCodec.detectProvider(entry.token)
+                                ?: defaultProvider,
+                            entry.token,
+                        ),
+                        "storage",
+                    )
+                },
+                truncated = truncated,
+                inputTruncated = inputTruncated,
+            )
+        }
         val editor = prefs.edit()
         var overrides = 0
         val results = entries.map { entry ->
@@ -1556,7 +1610,7 @@ class KeyStore internal constructor(
             addLocked(
                 token, detected ?: defaultProvider,
                 entry.group.ifBlank { group }, "", nowMs,
-                existing, counts, editor,
+                existing, counts, editor, quarantinedDisabled,
             )
         }
         val committed = runCatching { editor.commit() }.getOrDefault(false)
@@ -1596,6 +1650,29 @@ class KeyStore internal constructor(
         )
     }
 
+    /**
+     * Values of quarantined rows carrying a disabled verdict, or
+     * null when storage could not be read (fail closed like the
+     * add path's other reads). Re-adding such a value — as a
+     * fresh row or over an enabled active duplicate — must
+     * inherit the disabled verdict, exactly as a delete
+     * tombstone does: otherwise a 401/leaked key quarantined
+     * under another account resurrects enabled when pasted again
+     * signed-out or under a different account.
+     */
+    private fun quarantinedDisabledValuesLocked(): Set<String>? {
+        val all = safeAllOrNull() ?: return null
+        val values = HashSet<String>()
+        for ((name, raw) in all) {
+            if (!name.startsWith("q:") || raw !is String) continue
+            val key = KeyCodec.decode(
+                name.substringAfterLast(':'), raw,
+            ) ?: continue
+            if (key.disabled) values += key.value
+        }
+        return values
+    }
+
     /** Shared add path; [existing]/[counts] are updated in place. */
     private fun addLocked(
         rawValue: String,
@@ -1606,6 +1683,7 @@ class KeyStore internal constructor(
         existing: MutableList<StoredKey>,
         counts: MutableMap<KeyProvider, Int>,
         editor: SharedPreferences.Editor,
+        quarantinedDisabled: Set<String>,
     ): AddKeyResult {
         val value = KeyCodec.cleanToken(rawValue)
         val resolved = provider ?: KeyCodec.detectProvider(value)
@@ -1640,6 +1718,13 @@ class KeyStore internal constructor(
             ) {
                 updated = updated.copy(group = newGroup)
             }
+            // A quarantined copy of this value carries a disabled
+            // verdict: the active duplicate inherits it instead
+            // of staying enabled (see
+            // quarantinedDisabledValuesLocked).
+            if (!updated.disabled && value in quarantinedDisabled) {
+                updated = updated.copy(disabled = true)
+            }
             if (updated != duplicate) {
                 existing[duplicateIndex] = updated
                 editor.putString(
@@ -1662,8 +1747,10 @@ class KeyStore internal constructor(
             label = label.trim().take(KeyCodec.MAX_LABEL_CHARS),
             addedAtMs = nowMs,
             // Audit L4: re-adding a previously deleted DISABLED key
-            // (401/leaked) must not resurrect it enabled.
-            disabled = tombstoneDisabledLocked(value),
+            // (401/leaked) must not resurrect it enabled; same for
+            // a value whose quarantined copy is disabled.
+            disabled = tombstoneDisabledLocked(value) ||
+                value in quarantinedDisabled,
             ownerUidHash = ownerHash,
         )
         existing += stored

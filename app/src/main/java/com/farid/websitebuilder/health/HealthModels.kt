@@ -357,7 +357,20 @@ internal object HealthCodec {
     }
 
     /** Tolerant: a corrupt line is dropped, never crashes the caller. */
-    fun decode(text: String?): HealthSnapshot {
+    fun decode(text: String?): HealthSnapshot =
+        decodeOrNull(text) ?: HealthSnapshot()
+
+    /**
+     * Like [decode], but a present-yet-undecodable snapshot
+     * (bad header, non-numeric stamps) reads as null — a LOAD
+     * FAILURE, distinct from "no snapshot stored" (null/blank
+     * text, an empty snapshot). Callers that merge into the
+     * previous snapshot and save must not overwrite the stored
+     * snapshot when this returns null: the empty merge base
+     * would erase every stored verdict/throttle on a transient
+     * decrypt failure. Corrupt ENTRY lines still drop singly.
+     */
+    fun decodeOrNull(text: String?): HealthSnapshot? {
         if (text.isNullOrBlank()) return HealthSnapshot()
         val lines = text.split('\n')
         val header = lines.first().split("|")
@@ -365,15 +378,15 @@ internal object HealthCodec {
         val lastRunAt: Long
         when {
             header.size == 3 && header[0] == "v2" -> {
-                checkedAt = header[1].toLongOrNull() ?: 0L
-                lastRunAt = header[2].toLongOrNull() ?: 0L
+                checkedAt = header[1].toLongOrNull() ?: return null
+                lastRunAt = header[2].toLongOrNull() ?: return null
             }
             // Pre-M-3 snapshots: only the full-sweep stamp existed.
             header.size == 2 && header[0] == "v1" -> {
-                checkedAt = header[1].toLongOrNull() ?: 0L
+                checkedAt = header[1].toLongOrNull() ?: return null
                 lastRunAt = checkedAt
             }
-            else -> return HealthSnapshot()
+            else -> return null
         }
         // Dedupe by id (last wins, as saveMerged's map does): a
         // duplicated line in a corrupt/hand-edited file otherwise

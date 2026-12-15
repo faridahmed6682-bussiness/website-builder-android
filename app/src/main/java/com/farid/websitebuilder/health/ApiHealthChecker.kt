@@ -343,7 +343,15 @@ class ApiHealthChecker(
         } else {
             Long.MAX_VALUE
         }
-        val previous = healthStore.load()
+        // Load failure (decrypt throw / undecodable row) is not
+        // "no previous snapshot": merging from empty and saving
+        // would overwrite the stored verdicts/throttles with
+        // this partial run. Probe anyway (pool verdicts still
+        // land, the gate still updates in memory) but do not
+        // persist the merged snapshot over the stored one.
+        val loadedPrevious = healthStore.loadOrNull()
+        val loadFailed = loadedPrevious == null
+        val previous = loadedPrevious ?: HealthSnapshot()
         val merged = previous.entries.associateBy { it.id }.toMutableMap()
 
         val keys = if (includeKeys) keyStore.listMasked() else emptyList()
@@ -526,6 +534,7 @@ class ApiHealthChecker(
                 lastRunAtMs = if (earnsLastRunStamp()) runStartedMs
                 else previous.lastRunAtMs,
                 currentKeys = keys, keysIncluded = includeKeys,
+                persist = !loadFailed,
             )
             throw e
         } catch (e: Exception) {
@@ -538,6 +547,7 @@ class ApiHealthChecker(
                     lastRunAtMs = if (earnsLastRunStamp()) runStartedMs
                     else previous.lastRunAtMs,
                     currentKeys = keys, keysIncluded = includeKeys,
+                    persist = !loadFailed,
                 )
             }
             throw e
@@ -569,6 +579,7 @@ class ApiHealthChecker(
         else previous.lastRunAtMs
         val snapshot = saveMerged(
             merged, checkedAtMs, lastRunAtMs, keys, includeKeys,
+            persist = !loadFailed,
         )
         return HealthRunResult(
             snapshot = snapshot,
@@ -591,6 +602,7 @@ class ApiHealthChecker(
         lastRunAtMs: Long,
         currentKeys: List<MaskedKey>,
         keysIncluded: Boolean,
+        persist: Boolean = true,
     ): HealthSnapshot {
         val liveKeyIds = currentKeys.map { it.id }.toSet()
         val liveLaneIds = Providers.keylessLanes.map { HealthEntry.laneId(it.id) }.toSet()
@@ -615,7 +627,10 @@ class ApiHealthChecker(
             checkedAtMs = checkedAtMs,
             lastRunAtMs = lastRunAtMs,
         )
-        healthStore.save(snapshot)
+        // persist=false on the load-failed path: gate-only, the
+        // stored snapshot must not be overwritten (see
+        // checkAllLocked).
+        healthStore.save(snapshot, persist = persist)
         return snapshot
     }
 
@@ -661,8 +676,10 @@ class ApiHealthChecker(
         val daily = !limitExhausted && HealthClassifier.isDailyQuota(
             result.httpStatus, result.retryAfterSec, result.errorSnippet,
         )
-        val disabledAfter =
-            applyKeyVerdict(key, previous, status, result, limitExhausted)
+        val disabledAfter = applyKeyVerdict(
+            key, previous, status, result, limitExhausted,
+            probeStartedMs = startedMs,
+        )
         return base.copy(
             status = status,
             httpStatus = result.httpStatus,
@@ -708,6 +725,7 @@ class ApiHealthChecker(
         status: HealthStatus,
         result: ProbeResult,
         limitExhausted: Boolean = false,
+        probeStartedMs: Long = 0L,
     ): Boolean {
         if (shouldRecordProbe(result)) {
             runCatching { keyPool.recordProbe(key.id) }
@@ -726,7 +744,10 @@ class ApiHealthChecker(
         // disabled flag below follows what actually landed.
         val feedback = when (status) {
             HealthStatus.DEAD_401 -> runCatching {
-                keyPool.recordFailure(key.id, httpCode = 401)
+                keyPool.recordFailure(
+                    key.id, httpCode = 401,
+                    callStartedMs = probeStartedMs,
+                )
             }
 
             HealthStatus.QUOTA_429 -> if (limitExhausted) {
@@ -734,6 +755,7 @@ class ApiHealthChecker(
                     key.id,
                     httpCode = 429,
                     retryAfterSec = LIMIT_EXHAUSTED_PARK_SEC,
+                    callStartedMs = probeStartedMs,
                 ) }
             } else {
                 val daily = HealthClassifier.isDailyQuota(
@@ -745,6 +767,7 @@ class ApiHealthChecker(
                     retryAfterSec = result.retryAfterSec,
                     errorText = result.errorSnippet,
                     explicitDaily = daily,
+                    callStartedMs = probeStartedMs,
                 ) }
             }
 
@@ -753,6 +776,7 @@ class ApiHealthChecker(
                     keyPool.recordFailure(
                         key.id, httpCode = 403,
                         errorText = result.errorSnippet,
+                        callStartedMs = probeStartedMs,
                     )
                 }
 
@@ -762,7 +786,10 @@ class ApiHealthChecker(
                 // stays disabled until the user re-enables it.
                 if (shouldReviveHealthKey(key.disabled, previous)) {
                     runCatching {
-                        val revived = keyPool.recordTestSuccess(key.id)
+                        val revived = keyPool.recordTestSuccess(
+                            key.id,
+                            callStartedMs = probeStartedMs,
+                        )
                         // Pass-5 M4: health revive must not clear
                         // Router quota parks (daily park preserved
                         // by recordTestSuccess).

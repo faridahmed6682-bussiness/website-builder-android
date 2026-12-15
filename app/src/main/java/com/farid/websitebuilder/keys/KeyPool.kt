@@ -3,6 +3,7 @@ package com.farid.websitebuilder.keys
 import android.content.Context
 import android.content.SharedPreferences
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 
 /**
@@ -44,6 +45,13 @@ data class KeyStatus(
     val cooldownUntilMs: Long,
     val limitKind: KeyLimitKind,
     val lastUsedAtMs: Long,
+    /**
+     * Persisted pool state for this key was present but
+     * undecodable: the key is withheld (DISABLED) until an
+     * explicit re-enable / successful test rewrites the row,
+     * never silently treated as a fresh, unparked key.
+     */
+    val corruptState: Boolean = false,
 ) {
     fun isParked(nowMs: Long): Boolean = cooldownUntilMs > nowMs
 
@@ -55,8 +63,8 @@ data class KeyStatus(
      * Only reEnable / a successful explicit test clears it.
      */
     fun isUsable(nowMs: Long): Boolean =
-        !key.disabled && limitKind != KeyLimitKind.DISABLED &&
-            !isParked(nowMs)
+        !corruptState && !key.disabled &&
+            limitKind != KeyLimitKind.DISABLED && !isParked(nowMs)
 }
 
 /**
@@ -95,6 +103,16 @@ internal data class KeyState(
     val limitKind: KeyLimitKind = KeyLimitKind.NONE,
     /** When the current park was recorded (pass-5 M7 ordering). */
     val parkSetMs: Long = 0L,
+    /**
+     * When the latest verdict (failure park/disable, success,
+     * explicit re-enable/test success) was recorded. Unlike
+     * [parkSetMs] it survives a park being cleared, so a late
+     * verdict from a call that started before it can be dropped
+     * as stale instead of re-parking/re-disabling the key.
+     */
+    val verdictSetMs: Long = 0L,
+    /** Row was present but undecodable: fail closed, never fresh. */
+    val corrupt: Boolean = false,
 )
 
 /** Pure rotation / timing rules, unit-testable without Android. */
@@ -152,23 +170,44 @@ internal object KeyPoolRules {
         // wins outright; it must not smuggle the verdict in as a
         // synthetic "daily" tag in the error text (audit M7/L4).
         if (explicitDaily != null) return explicitDaily
-        if (retryAfterSec != null && retryAfterSec > 3600) return true
-        val text = errorText?.lowercase() ?: return false
+        val text = errorText?.lowercase()
+        // Per-minute veto (mirrors HealthClassifier / ApiException):
+        // a body can mention the daily quota while the limit
+        // actually hit is GenerateRequestsPerMinute…, and the
+        // daily markers below used to win that body and park a
+        // per-minute key to Pacific midnight. Any explicit
+        // per-minute signal decides, whatever else the body (or a
+        // long Retry-After, which the RPM park still honours)
+        // says. Bare "minute" is not a signal ("retry next
+        // minute" beside a PerDay metric stays daily).
+        if (text != null && PER_MINUTE_MARKERS.any { it in text }) {
+            return false
+        }
+        // A concrete Retry-After decides alone, as in the health
+        // classifier: over an hour is daily-scale, an hour or
+        // less is a per-minute-scale wait whatever the body
+        // mentions (an RPM park on a truly daily key simply
+        // re-parks on the next 429).
+        if (retryAfterSec != null) return retryAfterSec > 3600
+        if (text == null) return false
         // Metric names only (audit L4): bare "daily"/"rpd" substrings
         // false-positive on per-minute bodies and model names.
-        // Anchored (audit L7): bare "per day" in prose like "limit
-        // per day resets each minute" must not park to midnight —
-        // it counts only with no per-minute wording alongside.
         if ("perday" in text || "per_day" in text ||
             "per-day" in text || "requests per day" in text ||
             "quota per day" in text
         ) {
             return true
         }
-        return "per day" in text &&
-            "per minute" !in text && "each minute" !in text &&
-            "perminute" !in text
+        return "per day" in text
     }
+
+    private val PER_MINUTE_MARKERS = listOf(
+        "per_minute", "per-minute", "perminute", "per minute",
+        "requests per minute", "generaterequestsperminute",
+        // "limit per day resets each minute" is per-minute prose
+        // carrying a bare "per day" marker (audit L7 anchor).
+        "each minute",
+    )
 
     /** 403 bodies that mean the key itself is dead, not just denied. */
     private val LEAKED_KEY_MARKERS = listOf(
@@ -271,6 +310,79 @@ internal object KeyPoolRules {
         callStartedMs: Long,
     ): Boolean = successClearsPark(kind) &&
         (callStartedMs <= 0L || parkSetMs <= callStartedMs)
+
+    /**
+     * A verdict from a call that STARTED before the latest
+     * recorded verdict is stale: a slow call's late 429/401 must
+     * not re-park/re-disable a key a newer call already proved
+     * good (or the user explicitly re-enabled/tested) meanwhile,
+     * and a slow success must not clear/stamp over a newer park
+     * or disable. [callStartedMs] 0 = legacy caller with no start
+     * stamp (never stale, old behaviour); [verdictSetMs] 0 = no
+     * verdict recorded yet. Equal stamps are not stale (same
+     * millisecond is not proof of ordering).
+     */
+    fun verdictIsStale(verdictSetMs: Long, callStartedMs: Long): Boolean =
+        callStartedMs > 0L && verdictSetMs > callStartedMs
+
+    /**
+     * Strict decode of one persisted state line, or null when the
+     * row is corrupt. The old lenient decode coerced negatives,
+     * defaulted bad stamps and — worst — turned an unparseable
+     * row into a fresh state, resurrecting a parked/disabled key
+     * with a zeroed daily counter. Anything our own writer could
+     * not have written is corrupt and fails closed in
+     * [KeyPool.stateLocked]. Legacy rows stay readable:
+     * parkSetMs absent pre-pass-5, verdictSetMs absent pre-slice-F.
+     */
+    fun parseStateLine(line: String): KeyState? {
+        val p = line.split("|")
+        if (p.size !in 5..7) return null
+        val usesToday = p[0].toIntOrNull()?.takeIf { it >= 0 }
+            ?: return null
+        // A malformed bucket read as "a different day" and reset
+        // the daily counter: only a real Pacific date is valid.
+        val bucket = p[1].takeIf {
+            runCatching { LocalDate.parse(it) }.isSuccess
+        } ?: return null
+        val lastUsedAtMs = p[2].toLongOrNull()?.takeIf { it >= 0L }
+            ?: return null
+        val cooldown = p[3].toLongOrNull()?.takeIf { it >= 0L }
+            ?: return null
+        val kind = runCatching { KeyLimitKind.valueOf(p[4]) }
+            .getOrNull() ?: return null
+        val parkSetMs = if (p.size >= 6) {
+            p[5].toLongOrNull()?.takeIf { it >= 0L } ?: return null
+        } else {
+            0L
+        }
+        val verdictSetMs = if (p.size >= 7) {
+            p[6].toLongOrNull()?.takeIf { it >= 0L } ?: return null
+        } else {
+            0L
+        }
+        // NONE/DISABLED with a cooldown parked invisibly and
+        // recordSuccess never cleared it (audit L7): our writer
+        // never emits the pair, so it is corrupt, not a park to
+        // normalise away. A timed kind with no cooldown is just
+        // an expired park and normalises to NONE.
+        if ((kind == KeyLimitKind.NONE ||
+                kind == KeyLimitKind.DISABLED) && cooldown != 0L
+        ) {
+            return null
+        }
+        val expiredPark = cooldown == 0L &&
+            kind != KeyLimitKind.NONE && kind != KeyLimitKind.DISABLED
+        return KeyState(
+            usesToday = usesToday,
+            dayBucket = bucket,
+            lastUsedAtMs = lastUsedAtMs,
+            cooldownUntilMs = cooldown,
+            limitKind = if (expiredPark) KeyLimitKind.NONE else kind,
+            parkSetMs = if (expiredPark) 0L else parkSetMs,
+            verdictSetMs = verdictSetMs,
+        )
+    }
 
     /**
      * Pass-5 M7: a failure verdict must never move an unexpired
@@ -635,6 +747,15 @@ class KeyPool internal constructor(
             KeyProvider.OPENROUTER -> KeyPoolRules.OPENROUTER_DAILY_BUDGET_SHARED
             else -> null
         }
+        // Corrupt state fail-closed: a corrupt row's usesToday is
+        // unknown, so a shared provider-wide budget (Groq/
+        // OpenRouter) cannot be verified while one exists — no
+        // key of that provider leases. Gemini's per-key/group
+        // caps still bound the other keys exactly, so only the
+        // corrupt key itself is withheld there (below).
+        if (sharedBudget != null && states.values.any { it.corrupt }) {
+            return null
+        }
         if (sharedBudget != null &&
             states.values.sumOf { it.usesToday } >= sharedBudget
         ) {
@@ -665,7 +786,7 @@ class KeyPool internal constructor(
             val state = states.getValue(key.id)
             val groupKey = key.group.trim().lowercase().ifBlank { key.id }
             val (groupUses, groupKeys) = geminiGroups[groupKey] ?: (0 to 1)
-            !key.disabled &&
+            !key.disabled && !state.corrupt &&
                 // Pool DISABLED verdict whose store disable failed
                 // to land: still never lease (see KeyStatus.isUsable).
                 state.limitKind != KeyLimitKind.DISABLED &&
@@ -756,6 +877,11 @@ class KeyPool internal constructor(
             KeyProvider.OPENROUTER -> KeyPoolRules.OPENROUTER_DAILY_BUDGET_SHARED
             else -> null
         }
+        // Mirror acquire: corrupt state makes a shared budget
+        // unverifiable, so nothing of that provider is usable.
+        if (sharedBudget != null && all.any { it.corruptState }) {
+            return false
+        }
         if (sharedBudget != null && all.sumOf { it.usesToday } >= sharedBudget) {
             return false
         }
@@ -822,6 +948,7 @@ class KeyPool internal constructor(
                             else -> KeyLimitKind.NONE
                         },
                         lastUsedAtMs = state.lastUsedAtMs,
+                        corruptState = state.corrupt,
                     )
                 }
         }
@@ -851,23 +978,41 @@ class KeyPool internal constructor(
         synchronized(lock) {
             if (store.existsAnywhere(id) != true) return false // deleted/unreadable: no orphan row (L5/M4)
             if (safeAllOrNull() == null) return false // unreadable state: never overwrite a park (H2)
-            val bucket = KeyPoolRules.pacificDayBucket(nowMs())
+            val now = nowMs()
+            val bucket = KeyPoolRules.pacificDayBucket(now)
             val state = stateLocked(id, bucket)
-            if (KeyPoolRules.successClearsPark(
-                    state.limitKind, state.parkSetMs, callStartedMs,
-                ) && state.cooldownUntilMs != 0L
-            ) {
-                saveLocked(
-                    id,
-                    state.copy(
-                        cooldownUntilMs = 0L,
-                        limitKind = KeyLimitKind.NONE,
-                        parkSetMs = 0L,
-                    ),
+            // Corrupt row: a routine success must not rewrite it
+            // into a fresh usable state (fail closed; explicit
+            // re-enable/test is the recovery path).
+            if (state.corrupt) return false
+            // Stale success (call started before the latest
+            // verdict): it must neither clear a newer park nor
+            // stamp over a newer disable/park.
+            if (KeyPoolRules.verdictIsStale(
+                    state.verdictSetMs, callStartedMs,
                 )
-            } else {
-                true
+            ) {
+                return true
             }
+            val clears = KeyPoolRules.successClearsPark(
+                state.limitKind, state.parkSetMs, callStartedMs,
+            ) && state.cooldownUntilMs != 0L
+            // Stamp the verdict even when no park was cleared:
+            // without it a slower call's late failure (started
+            // before this success) would re-park a proven-good
+            // key. Apply(), like use-counting: losing the stamp
+            // to process death only re-opens that narrow race.
+            saveLocked(
+                id,
+                state.copy(
+                    cooldownUntilMs = if (clears) 0L
+                    else state.cooldownUntilMs,
+                    limitKind = if (clears) KeyLimitKind.NONE
+                    else state.limitKind,
+                    parkSetMs = if (clears) 0L else state.parkSetMs,
+                    verdictSetMs = maxOf(now, state.verdictSetMs),
+                ),
+            )
         }
 
     /**
@@ -890,6 +1035,9 @@ class KeyPool internal constructor(
             val now = nowMs()
             val bucket = KeyPoolRules.pacificDayBucket(now)
             val state = stateLocked(id, bucket)
+            // Never rewrite a corrupt row into a fresh one just
+            // to count a probe (fail closed).
+            if (state.corrupt) return
             saveLocked(
                 id,
                 state.copy(
@@ -912,9 +1060,9 @@ class KeyPool internal constructor(
     /**
      * Returns false when the verdict could not be recorded /
      * committed (pass-5 L4) so callers can tell a failed durable
-     * park from success. [callStartedMs] is accepted for symmetry
-     * with [recordSuccess]; park-shortening protection below does
-     * not need it.
+     * park from success. A stale verdict ([callStartedMs] before
+     * the latest recorded verdict) is dropped and reports true:
+     * the newer verdict already on record is the outcome.
      */
     fun recordFailure(
         id: String,
@@ -934,6 +1082,15 @@ class KeyPool internal constructor(
         )
         if (decision.limitKind == KeyLimitKind.NONE) {
             // 400/404: not the key's fault, leave state untouched.
+            return true
+        }
+        // Stale failure: the call started before the latest
+        // verdict (a newer success, re-enable or test), so its
+        // late 429/401 must not re-park/re-disable the key.
+        if (KeyPoolRules.verdictIsStale(
+                state.verdictSetMs, callStartedMs,
+            )
+        ) {
             return true
         }
         // Pass-5 M7: a weaker/later failure must not shorten ANY
@@ -957,6 +1114,13 @@ class KeyPool internal constructor(
                 cooldownUntilMs = decision.cooldownUntilMs,
                 limitKind = decision.limitKind,
                 parkSetMs = now,
+                verdictSetMs = maxOf(now, state.verdictSetMs),
+                // A disable verdict is the one routine write that
+                // may replace a corrupt row: it lands as a known
+                // DISABLED state, never as a revived key. Weaker
+                // decisions never reach here over corrupt state
+                // (the DISABLED sentinel park survives them).
+                corrupt = false,
             ),
             durable = true,
         )
@@ -971,14 +1135,20 @@ class KeyPool internal constructor(
         if (store.existsAnywhere(id) != true) return false // deleted/unreadable: no orphan row (L5/M4)
         if (safeAllOrNull() == null) return false // unreadable state: never overwrite a park (H2)
         val enabled = store.setDisabled(id, false)
-        val bucket = KeyPoolRules.pacificDayBucket(nowMs())
+        val now = nowMs()
+        val bucket = KeyPoolRules.pacificDayBucket(now)
         val state = stateLocked(id, bucket)
+        // Explicit user action: also the recovery path for a
+        // corrupt row, and stamped so a late verdict from a call
+        // started before the re-enable cannot undo it.
         val saved = saveLocked(
             id,
             state.copy(
                 cooldownUntilMs = 0L,
                 limitKind = KeyLimitKind.NONE,
                 parkSetMs = 0L,
+                verdictSetMs = maxOf(now, state.verdictSetMs),
+                corrupt = false,
             ),
             durable = true,
         )
@@ -992,14 +1162,28 @@ class KeyPool internal constructor(
      * endpoint answering 200 does not prove daily quota is back.
      * Manual re-enable ([reEnable]) still clears everything.
      */
-    /** Returns commit success (pass-5 L4). */
-    fun recordTestSuccess(id: String): Boolean = synchronized(lock) {
+    /**
+     * Returns commit success (pass-5 L4). [callStartedMs] is when
+     * the test probe started: a test that started before the
+     * latest verdict (e.g. a real call disabled the key while the
+     * probe was in flight) is stale and must not revive it.
+     */
+    fun recordTestSuccess(
+        id: String,
+        callStartedMs: Long = 0L,
+    ): Boolean = synchronized(lock) {
         if (store.existsAnywhere(id) != true) return false
         if (safeAllOrNull() == null) return false
-        val enabled = store.setDisabled(id, false)
         val now = nowMs()
         val bucket = KeyPoolRules.pacificDayBucket(now)
         val state = stateLocked(id, bucket)
+        if (KeyPoolRules.verdictIsStale(
+                state.verdictSetMs, callStartedMs,
+            )
+        ) {
+            return true
+        }
+        val enabled = store.setDisabled(id, false)
         val (kind, until) = KeyPoolRules.parkAfterTestSuccess(
             state.limitKind, state.cooldownUntilMs, now,
         )
@@ -1011,6 +1195,10 @@ class KeyPool internal constructor(
                 // Preserved RPD park keeps its set stamp; a cleared
                 // park has none (pass-5 M7).
                 parkSetMs = if (until > 0L) state.parkSetMs else 0L,
+                verdictSetMs = maxOf(now, state.verdictSetMs),
+                // Explicit test success is a recovery path for a
+                // corrupt row (the key just proved itself alive).
+                corrupt = false,
             ),
             durable = true,
         )
@@ -1063,43 +1251,37 @@ class KeyPool internal constructor(
             .onFailure { encryptedPrefsMarkReset(PREFS_FILE) }
             .getOrNull()
 
-    private fun safeGet(name: String): String? =
-        runCatching { prefs.getString(name, null) }
-            .onFailure { encryptedPrefsMarkReset(PREFS_FILE) }
-            .getOrNull()
-
     private fun prefKey(id: String): String = "s:$id"
 
     // State line: usesToday|dayBucket|lastUsedAtMs|cooldownUntilMs|
-    // limitKind|parkSetMs (parkSetMs absent in pre-pass-5 rows)
+    // limitKind|parkSetMs|verdictSetMs (trailing stamps absent in
+    // older rows). A present-but-undecodable row is CORRUPT and
+    // fails closed as DISABLED — never as a fresh state, which
+    // resurrected parked/disabled keys with zeroed counters.
+    // Only a genuinely absent row is fresh.
     private fun stateLocked(id: String, currentBucket: String): KeyState {
-        val line = safeGet(prefKey(id)) ?: return KeyState(
+        fun corrupt() = KeyState(
             dayBucket = currentBucket,
+            limitKind = KeyLimitKind.DISABLED,
+            corrupt = true,
         )
-        val parsed = runCatching {
-            val p = line.split("|")
-            val kind = KeyLimitKind.valueOf(p[4])
-            val cooldown = p[3].toLong().coerceAtLeast(0L)
-            KeyState(
-                usesToday = p[0].toInt().coerceAtLeast(0),
-                dayBucket = p[1],
-                lastUsedAtMs = p[2].toLong().coerceAtLeast(0L),
-                // Audit L7: NONE/DISABLED with a future cooldown
-                // parked invisibly and recordSuccess never cleared
-                // it. Normalise the pair on decode.
-                cooldownUntilMs = if (
-                    kind == KeyLimitKind.NONE ||
-                    kind == KeyLimitKind.DISABLED
-                ) {
-                    0L
-                } else {
-                    cooldown
-                },
-                limitKind = kind,
-                parkSetMs = p.getOrNull(5)?.toLongOrNull()
-                    ?.coerceAtLeast(0L) ?: 0L,
-            )
-        }.getOrNull() ?: return KeyState(dayBucket = currentBucket)
+        val read = runCatching { prefs.getString(prefKey(id), null) }
+            .onFailure { encryptedPrefsMarkReset(PREFS_FILE) }
+        if (read.isFailure) return corrupt()
+        val line = read.getOrNull() ?: run {
+            // Null string but the name exists: a type-corrupt
+            // value (real prefs throw above; MemoryPrefs reads
+            // it as absent). Present-but-unreadable is corrupt.
+            val present = runCatching { prefs.contains(prefKey(id)) }
+                .getOrElse { return corrupt() }
+            return if (present) {
+                corrupt()
+            } else {
+                KeyState(dayBucket = currentBucket)
+            }
+        }
+        val parsed = KeyPoolRules.parseStateLine(line)
+            ?: return corrupt()
         // New Pacific day: daily counters reset; an RPD park whose
         // expiry has passed is simply over (checked against now).
         return if (parsed.dayBucket != currentBucket) {
@@ -1126,6 +1308,7 @@ class KeyPool internal constructor(
             state.cooldownUntilMs.toString(),
             state.limitKind.name,
             state.parkSetMs.toString(),
+            state.verdictSetMs.toString(),
         ).joinToString("|")
         // Guarded (audit M4): an ESP encrypt throw must not
         // propagate into acquire/record callers. Park/disable

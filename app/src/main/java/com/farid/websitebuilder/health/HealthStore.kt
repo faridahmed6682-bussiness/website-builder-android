@@ -16,41 +16,66 @@ import com.farid.websitebuilder.keys.encryptedPrefs
  * it falls back to plain prefs rather than crashing a background worker —
  * acceptable precisely because nothing secret is stored here.
  */
-class HealthStore(context: Context) {
-
-    private val appContext: Context = context.applicationContext
+class HealthStore internal constructor(
+    private val prefsProvider: () -> SharedPreferences,
+) {
+    // Via a factory so the stored lambda captures only the
+    // application context, never an Activity.
+    constructor(context: Context) : this(prefsProviderFor(context))
 
     // Resolved per access, like KeyStore/KeyPool: the ESP cache
     // may swap a memory-only/read-failed instance for a recovered
     // one, and a captured instance would keep reading/writing the
     // broken fallback for the life of this store.
-    private val prefs: SharedPreferences get() = openPrefs(appContext)
+    private val prefs: SharedPreferences get() = prefsProvider()
 
-    fun load(): HealthSnapshot = synchronized(LOCK) {
-        // Guarded: an ESP decrypt throw (keystore busy/corrupt
-        // row) must read as "no snapshot", never crash the worker,
-        // the status screen's init, or app-start priming. The
-        // gate is only updated on a successful read, so a failed
-        // load cannot regress skips a newer run established.
+    fun load(): HealthSnapshot = loadOrNull() ?: HealthSnapshot()
+
+    /**
+     * Stored snapshot, or null when the load FAILED (ESP decrypt
+     * throw, or a present-but-undecodable row) as opposed to no
+     * snapshot being stored yet (empty snapshot). Merge-and-save
+     * callers (ApiHealthChecker) must use this and skip the
+     * persist on null: merging from the empty failure snapshot
+     * and saving overwrote the stored verdicts/throttles with a
+     * partial run on a transient read failure. The gate is only
+     * updated on a successful read, so a failed load cannot
+     * regress skips a newer run established. Never throws: a
+     * decrypt failure must not crash the worker, the status
+     * screen's init, or app-start priming.
+     */
+    fun loadOrNull(): HealthSnapshot? = synchronized(LOCK) {
         val raw = runCatching { prefs.getString(KEY_SNAPSHOT, null) }
-            .getOrElse { return HealthSnapshot() }
-        val snapshot = HealthCodec.decode(raw)
+            .getOrElse { return null }
+        val snapshot = HealthCodec.decodeOrNull(raw) ?: return null
         // Guarded inside HealthGate: a stale load never regresses skips
         // that a newer in-memory run already established.
         HealthGate.update(snapshot)
         snapshot
     }
 
-    fun save(snapshot: HealthSnapshot) {
+    /**
+     * Persist [snapshot] and prime the gate. With
+     * [persist] = false only the in-memory gate takes the
+     * verdicts and the stored snapshot is left untouched — the
+     * load-failed path, where this run merged from an empty
+     * base and writing it would erase the stored snapshot.
+     */
+    fun save(snapshot: HealthSnapshot, persist: Boolean = true) {
         synchronized(LOCK) {
-            // Guarded for the same reason: a failed persist must
-            // not abort the run that produced these verdicts. The
-            // in-memory gate still takes them, so lane skipping
-            // works for this process even if the write was lost.
-            runCatching {
-                prefs.edit()
-                    .putString(KEY_SNAPSHOT, HealthCodec.encode(snapshot))
-                    .apply()
+            if (persist) {
+                // Guarded: a failed persist must not abort the
+                // run that produced these verdicts. The in-memory
+                // gate still takes them, so lane skipping works
+                // for this process even if the write was lost.
+                runCatching {
+                    prefs.edit()
+                        .putString(
+                            KEY_SNAPSHOT,
+                            HealthCodec.encode(snapshot),
+                        )
+                        .apply()
+                }
             }
             HealthGate.update(snapshot)
         }
@@ -61,9 +86,16 @@ class HealthStore(context: Context) {
         // instance, so a per-instance lock serialised nothing.
         private val LOCK = Any()
 
-        private const val KEY_SNAPSHOT = "snapshot_v1"
+        internal const val KEY_SNAPSHOT = "snapshot_v1"
         private const val ENCRYPTED_FILE = "wba_health_encrypted"
         private const val PLAIN_FILE = "wba_health"
+
+        private fun prefsProviderFor(
+            context: Context,
+        ): () -> SharedPreferences {
+            val appContext = context.applicationContext
+            return { openPrefs(appContext) }
+        }
 
         private fun openPrefs(appContext: Context): SharedPreferences =
             try {
