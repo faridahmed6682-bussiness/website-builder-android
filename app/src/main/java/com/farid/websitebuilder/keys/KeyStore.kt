@@ -1314,12 +1314,19 @@ class KeyStore internal constructor(
      * Resolves [prefs] FIRST (pass-5 M8): resolving triggers the
      * throttled ESP recovery retry, so the add path probing this
      * can recover storage instead of refusing forever until some
-     * unrelated read happens to retry. Call off the main thread —
-     * a due retry touches the keystore.
+     * unrelated read happens to retry. Keyed on the factory's
+     * per-file flag, not `prefs is MemoryPrefs` (ConnectorStore
+     * parity): the factory sets the flag whenever it hands out
+     * the memory fallback, so production refusal is unchanged,
+     * while unit tests injecting MemoryPrefs directly stay
+     * writable instead of every addKey returning Invalid.
+     * Call off the main thread — a due retry touches the keystore.
      */
     val storageIsMemoryOnly: Boolean
-        get() = prefs is MemoryPrefs ||
-            encryptedPrefsIsMemoryOnly(PREFS_FILE)
+        get() {
+            prefs
+            return encryptedPrefsIsMemoryOnly(PREFS_FILE)
+        }
 
     /** UI showed the reset warning; do not warn forever (M6). */
     fun acknowledgeStorageReset() = encryptedPrefsAcknowledgeReset(PREFS_FILE)
