@@ -26,30 +26,58 @@ class RedactionBlockersTest {
 
     private val fakeAq = "AQ." + "Ab1_-".repeat(6)
     private val fakeJina = "jina_" + "Cd2_-".repeat(6)
+    private val fakeYa29 = "ya29." + "Ef3_-".repeat(6)
+    private val fakeGocspx = "GOCSPX-" + "Gh4_-".repeat(6)
 
     @Test
     fun sharedShapesMatchBareKeysOnly() {
         assertTrue(SecretShapes.GEMINI_AQ_KEY.containsMatchIn(fakeAq))
         assertTrue(SecretShapes.JINA_KEY.containsMatchIn(fakeJina))
+        assertTrue(
+            SecretShapes.GOOGLE_OAUTH_ACCESS_TOKEN
+                .containsMatchIn(fakeYa29),
+        )
+        assertTrue(
+            SecretShapes.GOOGLE_CLIENT_SECRET
+                .containsMatchIn(fakeGocspx),
+        )
         // Too short: not a key. Glued to a word character: still
         // caught, like the AIza patterns (no word boundary).
         assertFalse(SecretShapes.GEMINI_AQ_KEY.containsMatchIn("AQ.short"))
         assertFalse(SecretShapes.JINA_KEY.containsMatchIn("jina_short"))
+        assertFalse(
+            SecretShapes.GOOGLE_OAUTH_ACCESS_TOKEN
+                .containsMatchIn("ya29.short"),
+        )
+        assertFalse(
+            SecretShapes.GOOGLE_CLIENT_SECRET
+                .containsMatchIn("GOCSPX-short"),
+        )
         assertTrue(
             SecretShapes.GEMINI_AQ_KEY.containsMatchIn("x" + fakeAq),
         )
         assertTrue(
             SecretShapes.JINA_KEY.containsMatchIn("my" + fakeJina),
         )
+        assertTrue(
+            SecretShapes.GOOGLE_OAUTH_ACCESS_TOKEN
+                .containsMatchIn("x" + fakeYa29),
+        )
+        assertTrue(
+            SecretShapes.GOOGLE_CLIENT_SECRET
+                .containsMatchIn("x" + fakeGocspx),
+        )
     }
 
     @Test
-    fun agentToolPolicyRedactsBareAqAndJina() {
+    fun agentToolPolicyRedactsBareAqJinaAndGoogleShapes() {
         val out = AgentToolPolicy.redactSecrets(
-            "gemini $fakeAq jina $fakeJina end",
+            "gemini $fakeAq jina $fakeJina google $fakeYa29 $fakeGocspx end",
         )
         assertFalse(out.contains(fakeAq))
         assertFalse(out.contains(fakeJina))
+        assertFalse(out.contains(fakeYa29))
+        assertFalse(out.contains(fakeGocspx))
         assertTrue(out.contains("[redacted]"))
     }
 
@@ -62,10 +90,14 @@ class RedactionBlockersTest {
     }
 
     @Test
-    fun activityScrubMasksBareAqAndJina() {
-        val out = scrubActivityText("gemini $fakeAq jina $fakeJina")
+    fun activityScrubMasksBareAqJinaAndGoogleShapes() {
+        val out = scrubActivityText(
+            "gemini $fakeAq jina $fakeJina google $fakeYa29 $fakeGocspx",
+        )
         assertFalse(out.contains(fakeAq))
         assertFalse(out.contains(fakeJina))
+        assertFalse(out.contains(fakeYa29))
+        assertFalse(out.contains(fakeGocspx))
     }
 
     @Test

@@ -843,7 +843,7 @@ private val LONG_SPAN_COOKIE_FRAGMENT = Regex(
  * pass (a false hint only costs the scan, never a miss).
  */
 private val TOKEN_HINT = Regex(
-    "(?i)gh[pousr]_|github_pat_|glpat-|AKIA|ASIA|AIza|ya29\\.|" +
+    "(?i)gh[pousr]_|github_pat_|glpat-|AKIA|ASIA|AIza|ya29\\.|GOCSPX-|" +
         "AQ\\.|jina_|" +
         "sk-|[sr]k_live_|whsec_|SG\\.|npm_|pypi-|dckr_pat_|hf_|" +
         "xox[baprs]-|hooks\\.slack\\.com|discord|:AA|eyJ|Bearer|" +
