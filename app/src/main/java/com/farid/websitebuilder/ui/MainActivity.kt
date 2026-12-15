@@ -401,7 +401,7 @@ class MainActivity : AppCompatActivity() {
                                 }?.title
                             ?: "Another chat"
                         toast(
-                            "অনুমতির অপেক্ষায়: $title — " +
+                            "Waiting for permission: $title — " +
                                 request.toolName,
                         )
                     }
@@ -837,6 +837,14 @@ class MainActivity : AppCompatActivity() {
                     .put("title", step.title.take(200))
                     .put("detail", step.detail.take(500))
                     .put("status", step.status.name)
+                    // INPUT/RESULT/ERROR boxes survive a recreate
+                    // too, capped tighter than the live broadcast
+                    // so 30 steps cannot blow the saved-state
+                    // transaction.
+                    .put("toolName", step.toolName.take(200))
+                    .put("arguments", step.argumentsSummary.take(500))
+                    .put("result", step.resultSummary.take(500))
+                    .put("error", step.errorSummary.take(500))
                 // Timestamps place the step in its turn's Action
                 // history card after a recreate (submit
                 // interleaves by time); without them restored
@@ -871,6 +879,10 @@ class MainActivity : AppCompatActivity() {
                             ?: UUID.randomUUID().toString(),
                         title = obj.optString("title"),
                         detail = obj.optString("detail"),
+                        toolName = obj.optString("toolName"),
+                        argumentsSummary = obj.optString("arguments"),
+                        resultSummary = obj.optString("result"),
+                        errorSummary = obj.optString("error"),
                         status = runCatching {
                             ChatItem.ToolStatus.valueOf(obj.optString("status"))
                         }.getOrDefault(ChatItem.ToolStatus.INFO),
@@ -1615,7 +1627,7 @@ class MainActivity : AppCompatActivity() {
      * appended to the text the agent receives (project-relative paths
      * of the copied files) while [attachmentDisplayNote] is the short
      * form shown in the user's bubble. Attachment-only sends (no typed
-     * text) get a default Bengali line so the turn is never blank.
+     * text) get a default English line so the turn is never blank.
      */
     private fun sendUserText(
         raw: String,
@@ -1644,7 +1656,7 @@ class MainActivity : AppCompatActivity() {
         }
         Prefs.get(this).unsentDraft = ""
 
-        val baseText = text.ifEmpty { "এই সংযুক্ত ফাইলটা দেখুন।" }
+        val baseText = text.ifEmpty { "Please look at the attached file." }
         val displayText = baseText + attachmentDisplayNote
         val promptText = baseText + attachmentPromptNote
         // Re-send of a send that never reached the service: its
@@ -1990,7 +2002,7 @@ class MainActivity : AppCompatActivity() {
                     confirmationDeniedSessionIds.remove(sessionId)
                 }
                 else -> {
-                    if (!agentWorking) tvStatus.text = "Working in another chat"
+                    if (!agentWorking) tvStatus.text = "Other chat busy"
                 }
             }
             return
@@ -2048,6 +2060,14 @@ class MainActivity : AppCompatActivity() {
                             ?: "Working…",
                         detail = intent.getStringExtra(EXTRA_DETAIL).orEmpty(),
                         status = toolStatus,
+                        toolName = intent
+                            .getStringExtra(EXTRA_TOOL_NAME).orEmpty(),
+                        argumentsSummary = intent
+                            .getStringExtra(EXTRA_ARGUMENTS).orEmpty(),
+                        resultSummary = intent
+                            .getStringExtra(EXTRA_RESULT).orEmpty(),
+                        errorSummary = intent
+                            .getStringExtra(EXTRA_ERROR).orEmpty(),
                         // Broadcasts carry no timestamps; stamp
                         // first-seen/finish here (adapter merge
                         // keeps the earliest start) so the panel
@@ -2153,6 +2173,14 @@ class MainActivity : AppCompatActivity() {
                 // Denial clearing is by service job id in the
                 // collector (M10), not by matching status text.
                 statusBySession[currentSessionId] = status
+                // Status lines are the turn's real progress: feed
+                // them into the thinking summary so the card's
+                // THINKING PROCESS box is not empty live.
+                if (::chatAdapter.isInitialized) {
+                    chatAdapter.appendWorkingSummary(
+                        currentSessionId, status,
+                    )
+                }
                 refreshWorkingUi(serviceStatus = status)
             }
             else -> {
@@ -2288,15 +2316,17 @@ class MainActivity : AppCompatActivity() {
             if (::emptyChat.isInitialized) refreshEmptyState()
         }
         if (::tvStatus.isInitialized) {
-            tvStatus.text = when {
-                currentRunning -> serviceStatus?.takeIf { it.isNotBlank() }
-                    ?: getString(R.string.agent_working)
-                currentQueued -> "Queued — will run when the current job finishes"
-                currentDeferred ->
-                    "The job is waiting — run it from the notification"
-                otherRunning -> "Working in another chat"
-                else -> statusBySession[currentSessionId] ?: "Ready"
-            }
+            tvStatus.text = shortHeaderStatusLabel(
+                when {
+                    currentRunning -> serviceStatus
+                        ?.takeIf { it.isNotBlank() }
+                        ?: getString(R.string.agent_working)
+                    currentQueued -> "Queued"
+                    currentDeferred -> "Waiting to run"
+                    otherRunning -> "Other chat busy"
+                    else -> statusBySession[currentSessionId] ?: "Ready"
+                },
+            )
         }
     }
 
@@ -6470,6 +6500,10 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_TYPE = "type"
         const val EXTRA_TITLE = "title"
         const val EXTRA_DETAIL = "detail"
+        const val EXTRA_TOOL_NAME = "tool_name"
+        const val EXTRA_ARGUMENTS = "arguments"
+        const val EXTRA_RESULT = "result"
+        const val EXTRA_ERROR = "error"
         const val EXTRA_STATUS = "status"
         const val EXTRA_STEP_ID = "step_id"
         const val EXTRA_OPTIONS = "options"

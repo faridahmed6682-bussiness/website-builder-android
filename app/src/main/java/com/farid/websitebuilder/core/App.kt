@@ -26,6 +26,7 @@ import com.farid.websitebuilder.bg.PendingTurnStore
 import com.farid.websitebuilder.bg.ResumeCheckWorker
 import com.farid.websitebuilder.chat.AgentEngine
 import com.farid.websitebuilder.chat.AgentEngineConfig
+import com.farid.websitebuilder.chat.AgentToolPolicy
 import com.farid.websitebuilder.chat.BuildScaffold
 import com.farid.websitebuilder.chat.ChatSync
 import com.farid.websitebuilder.chat.ChatWorkspaceStore
@@ -781,6 +782,7 @@ class App : Application() {
                 val call = event.toolCall
                 val title = event.text.ifBlank { call?.name ?: "Working…" }
                 runCatching { progress(title) }
+                val detail = toolBroadcastDetail(call)
                 broadcastAgentEvent(
                     sessionId, type = "tool", text = title, title = title,
                     stepId = call?.id,
@@ -788,6 +790,11 @@ class App : Application() {
                         event.type == AgentEvent.Type.TOOL_STARTED,
                         call?.status,
                     ),
+                    detail = detail.detail,
+                    toolName = detail.toolName,
+                    arguments = detail.arguments,
+                    result = detail.result,
+                    error = detail.error,
                 )
             }
             AgentEvent.Type.PREVIEW_READY -> broadcastPreviewRefresh()
@@ -869,6 +876,7 @@ class App : Application() {
                     val call = event.toolCall
                     val title = event.text.ifBlank { call?.name ?: "" }
                     if (title.isNotBlank()) {
+                        val detail = toolBroadcastDetail(call)
                         broadcastAgentEvent(
                             sessionId, type = "tool", text = title,
                             title = title, stepId = call?.id,
@@ -877,6 +885,11 @@ class App : Application() {
                                     AgentEvent.Type.TOOL_STARTED,
                                 call?.status,
                             ),
+                            detail = detail.detail,
+                            toolName = detail.toolName,
+                            arguments = detail.arguments,
+                            result = detail.result,
+                            error = detail.error,
                         )
                     }
                 }
@@ -1091,6 +1104,11 @@ class App : Application() {
         stepId: String? = null,
         options: List<String> = emptyList(),
         trainsOnPrompts: Boolean = false,
+        detail: String? = null,
+        toolName: String? = null,
+        arguments: String? = null,
+        result: String? = null,
+        error: String? = null,
     ) {
         runCatching {
             sendBroadcast(
@@ -1107,6 +1125,26 @@ class App : Application() {
                         }
                         status?.let { putExtra(MainActivity.EXTRA_STATUS, it) }
                         stepId?.let { putExtra(MainActivity.EXTRA_STEP_ID, it) }
+                        // Tool detail for the Action history card
+                        // (INPUT / RESULT / ERROR boxes): already
+                        // capped + redacted by toolBroadcastDetail;
+                        // blank fields are omitted, never sent as
+                        // empty extras the UI would paint as boxes.
+                        detail?.takeIf { it.isNotBlank() }?.let {
+                            putExtra(MainActivity.EXTRA_DETAIL, it)
+                        }
+                        toolName?.takeIf { it.isNotBlank() }?.let {
+                            putExtra(MainActivity.EXTRA_TOOL_NAME, it)
+                        }
+                        arguments?.takeIf { it.isNotBlank() }?.let {
+                            putExtra(MainActivity.EXTRA_ARGUMENTS, it)
+                        }
+                        result?.takeIf { it.isNotBlank() }?.let {
+                            putExtra(MainActivity.EXTRA_RESULT, it)
+                        }
+                        error?.takeIf { it.isNotBlank() }?.let {
+                            putExtra(MainActivity.EXTRA_ERROR, it)
+                        }
                         if (options.isNotEmpty()) {
                             putExtra(
                                 MainActivity.EXTRA_OPTIONS,
@@ -1917,4 +1955,74 @@ internal fun toolBroadcastStatus(
     status == ToolCallStatus.FAILED ||
         status == ToolCallStatus.CANCELLED -> "failed"
     else -> "done"
+}
+
+/**
+ * Tool detail carried on the AGENT_EVENT broadcast so the live
+ * Action history card can paint its INPUT / RESULT / ERROR boxes
+ * without waiting for a reload (the receiver used to read
+ * EXTRA_DETAIL that no sender ever set, so live steps had no
+ * boxes at all). Every field is secret-redacted and capped here,
+ * at the broadcast boundary, whatever the engine already did:
+ * arguments/result text can echo file contents or page text.
+ */
+internal data class ToolBroadcastDetail(
+    val detail: String = "",
+    val toolName: String = "",
+    val arguments: String = "",
+    val result: String = "",
+    val error: String = "",
+)
+
+/** Per-field broadcast caps; the card's box cap is 2,000 chars. */
+internal const val TOOL_DETAIL_MAX_CHARS: Int = 500
+internal const val TOOL_NAME_MAX_CHARS: Int = 200
+internal const val TOOL_FIELD_MAX_CHARS: Int = 2_000
+
+internal fun capRedactedBroadcastField(
+    text: String?,
+    maxChars: Int,
+): String {
+    val raw = text?.trim().orEmpty()
+    if (raw.isEmpty()) return ""
+    return capChars(AgentToolPolicy.redactSecrets(raw), maxChars)
+}
+
+/**
+ * Map one engine [ToolCall] onto its broadcast detail. The stored
+ * result is a `{"result": "…"}` envelope; the card wants the inner
+ * text. A failed/cancelled call's text is the ERROR box, never a
+ * RESULT; an empty/`{}` argument object is no INPUT box at all.
+ */
+internal fun toolBroadcastDetail(call: ToolCall?): ToolBroadcastDetail {
+    if (call == null) return ToolBroadcastDetail()
+    val resultText = call.resultJson?.let { raw ->
+        val inner = Json.parseOrNull(raw)?.get("result")
+        (inner as? JsonValue.Str)?.value ?: raw
+    }
+    val failed = call.status == ToolCallStatus.FAILED ||
+        call.status == ToolCallStatus.CANCELLED
+    val arguments = call.argumentsJson.trim()
+        .takeIf { it.isNotEmpty() && it != "{}" && it != "null" }
+    return ToolBroadcastDetail(
+        detail = capRedactedBroadcastField(
+            call.summary, TOOL_DETAIL_MAX_CHARS,
+        ),
+        toolName = capRedactedBroadcastField(
+            call.name, TOOL_NAME_MAX_CHARS,
+        ),
+        arguments = capRedactedBroadcastField(
+            arguments, TOOL_FIELD_MAX_CHARS,
+        ),
+        result = if (failed) {
+            ""
+        } else {
+            capRedactedBroadcastField(resultText, TOOL_FIELD_MAX_CHARS)
+        },
+        error = if (failed) {
+            capRedactedBroadcastField(resultText, TOOL_FIELD_MAX_CHARS)
+        } else {
+            ""
+        },
+    )
 }
