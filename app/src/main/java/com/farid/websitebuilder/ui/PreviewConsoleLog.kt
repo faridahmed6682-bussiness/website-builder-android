@@ -19,6 +19,15 @@ internal object PreviewConsoleLog {
     const val MAX_MESSAGE_CHARS = 2_000
     const val STRUCTURED_PREFIX = "__WB_PREVIEW__ "
 
+    /**
+     * Hard cap on a structured payload we will even attempt to
+     * parse. Console text is page-controlled and can be
+     * megabytes; parsing (and unescaping into a fresh string)
+     * before truncating let one console.error allocate without
+     * bound. Anything longer is kept as a plain truncated line.
+     */
+    const val MAX_STRUCTURED_CHARS = 16_384
+
     data class Entry(
         val level: String,
         val message: String,
@@ -57,16 +66,19 @@ internal object PreviewConsoleLog {
     ): Entry {
         val raw = message.orEmpty()
         val structured = parseStructured(raw)
-        val text = (structured?.second ?: raw)
-            .take(MAX_MESSAGE_CHARS)
+        val fullText = structured?.second ?: raw
+        val text = fullText.take(MAX_MESSAGE_CHARS)
         val entry = Entry(
             // Unsupported imports are stubbed and the site still
             // renders: a preview limitation, not a site error.
             // Downgrade centrally so every reporter (fragment,
             // loader.js structured report, in-page hook) is info
             // and verify_build never fails on it.
+            // Judged on the untruncated text (bounded): a long
+            // spec list truncated mid-name must still downgrade.
             level = if (
-                PreviewReactPolicy.isUnsupportedImportsMessage(text)
+                fullText.length <= MAX_STRUCTURED_CHARS &&
+                    isHostUnsupportedImportsMessage(fullText)
             ) {
                 "info"
             } else {
@@ -120,11 +132,7 @@ internal object PreviewConsoleLog {
             .filter { it.level == "error" || it.level == "warn" }
             // Belt-and-braces: add() already downgrades these
             // to info; never let one fail a build check.
-            .filter {
-                !PreviewReactPolicy.isUnsupportedImportsMessage(
-                    it.message,
-                )
-            }
+            .filter { !isHostUnsupportedImportsMessage(it.message) }
             .map { entry ->
                 val where = if (entry.source.isNullOrBlank()) {
                     ""
@@ -154,23 +162,24 @@ internal object PreviewConsoleLog {
     ): Int {
         var added = 0
         for (raw in hookEntries.take(50)) {
-            val text = raw.trim()
+            // Cap before trim/parse: hook lines are page text.
+            val text = raw.take(MAX_STRUCTURED_CHARS).trim()
             val level = when {
                 text.startsWith("error:", ignoreCase = true) -> "error"
                 text.startsWith("warn:", ignoreCase = true) -> "warn"
                 else -> continue
             }
             val rawMessage = text.substringAfter(':').trim()
-                .take(MAX_MESSAGE_CHARS)
             if (rawMessage.isBlank()) continue
             // The hook may carry the loader's structured line
             // verbatim; unwrap it so de-duplication matches the
             // onConsoleMessage entry (which stores it unwrapped)
             // and the unsupported-imports downgrade applies.
-            val message = parseStructured(rawMessage)?.second
+            val fullMessage = parseStructured(rawMessage)?.second
                 ?: rawMessage
+            val message = fullMessage.take(MAX_MESSAGE_CHARS)
             val effectiveLevel = if (
-                PreviewReactPolicy.isUnsupportedImportsMessage(message)
+                isHostUnsupportedImportsMessage(fullMessage)
             ) {
                 "info"
             } else {
@@ -192,6 +201,32 @@ internal object PreviewConsoleLog {
     @Synchronized
     fun size(): Int = entries.size
 
+    /**
+     * True only for the EXACT host-authored unsupported-imports
+     * report — the fragment's / loader.js's canonical shape:
+     *
+     *   unsupported imports in phone preview (stubbed so the
+     *   site still renders): spec-a, @scope/spec-b
+     *
+     * Case-sensitive, no leading whitespace, and the tail must be
+     * a bare specifier list (no spaces or prose). The old
+     * prefix-only, case-insensitive check let any page hide a
+     * real error from verify_build by prefixing it with those
+     * words; arbitrary error text after the prefix now stays an
+     * error. (A page forging the exact shape with fake spec
+     * names is indistinguishable from the loader's report, but
+     * it can no longer smuggle arbitrary failures past.)
+     */
+    fun isHostUnsupportedImportsMessage(message: String): Boolean =
+        HOST_UNSUPPORTED_IMPORTS.matches(message)
+
+    private val HOST_UNSUPPORTED_IMPORTS = Regex(
+        "^unsupported imports in phone preview " +
+            "\\(stubbed so the site still renders\\): " +
+            "[A-Za-z0-9@][A-Za-z0-9@._~:+/-]*" +
+            "(, [A-Za-z0-9@][A-Za-z0-9@._~:+/-]*)*$",
+    )
+
     private fun normalizeLevel(level: String): String =
         when (level.lowercase()) {
             "error", "warn", "warning", "info", "log", "debug" ->
@@ -209,6 +244,7 @@ internal object PreviewConsoleLog {
      * null for anything that is not exactly that shape.
      */
     fun parseStructured(raw: String): Pair<String, String>? {
+        if (raw.length > MAX_STRUCTURED_CHARS) return null
         if (!raw.startsWith(STRUCTURED_PREFIX)) return null
         val json = raw.removePrefix(STRUCTURED_PREFIX).trim()
         val level = jsonStringField(json, "level") ?: return null
@@ -228,33 +264,40 @@ internal object PreviewConsoleLog {
         if (i >= json.length || json[i] != '"') return null
         i++
         val sb = StringBuilder()
+        // Appends stop at the structured-payload cap (the input
+        // is already capped at the same bound); scanning
+        // continues to the close quote so the shape is still
+        // validated. Storage truncation happens in add().
+        fun appendBounded(ch: Char) {
+            if (sb.length < MAX_STRUCTURED_CHARS) sb.append(ch)
+        }
         while (i < json.length) {
             val c = json[i]
             when {
                 c == '"' -> return sb.toString()
                 c == '\\' && i + 1 < json.length -> {
                     when (val esc = json[i + 1]) {
-                        '"' -> sb.append('"')
-                        '\\' -> sb.append('\\')
-                        '/' -> sb.append('/')
-                        'n' -> sb.append('\n')
-                        'r' -> sb.append('\r')
-                        't' -> sb.append('\t')
-                        'b' -> sb.append('\b')
-                        'f' -> sb.append('\u000C')
+                        '"' -> appendBounded('"')
+                        '\\' -> appendBounded('\\')
+                        '/' -> appendBounded('/')
+                        'n' -> appendBounded('\n')
+                        'r' -> appendBounded('\r')
+                        't' -> appendBounded('\t')
+                        'b' -> appendBounded('\b')
+                        'f' -> appendBounded('\u000C')
                         'u' -> {
                             if (i + 5 >= json.length) return null
                             val hex = json.substring(i + 2, i + 6)
                             val code = hex.toIntOrNull(16) ?: return null
-                            sb.append(code.toChar())
+                            appendBounded(code.toChar())
                             i += 4
                         }
-                        else -> sb.append(esc)
+                        else -> appendBounded(esc)
                     }
                     i += 2
                 }
                 else -> {
-                    sb.append(c)
+                    appendBounded(c)
                     i++
                 }
             }
