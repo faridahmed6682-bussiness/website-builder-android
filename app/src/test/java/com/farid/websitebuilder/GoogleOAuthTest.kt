@@ -98,6 +98,8 @@ class GoogleRedirectUriTest {
         assertTrue(Connectors.GMAIL.isGoogle)
         assertTrue(Connectors.GOOGLE_CALENDAR.isGoogle)
         assertTrue(Connectors.GOOGLE_DRIVE.isGoogle)
+        assertTrue(Connectors.GOOGLE_DOCS.isGoogle)
+        assertTrue(Connectors.GOOGLE_SHEETS.isGoogle)
         assertFalse(Connectors.FACEBOOK_PAGE.isGoogle)
     }
 }
@@ -322,7 +324,10 @@ class GoogleScopeAndConfigTest {
         assertEquals(
             GoogleTools.TOOL_NAMES,
             GoogleTools.toolDefs(
-                setOf("gmail", "google_calendar", "google_drive", "firebase"),
+                setOf(
+                    "gmail", "google_calendar", "google_drive",
+                    "google_docs", "google_sheets", "firebase",
+                ),
             ).map { it.name }.toSet(),
         )
     }

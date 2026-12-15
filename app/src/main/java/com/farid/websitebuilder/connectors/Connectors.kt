@@ -12,7 +12,7 @@ package com.farid.websitebuilder.connectors
  *
  * Honesty rules (pass-2 audit H1/H3): a connector is only presented as
  * connectable when a real consumer exists for its token. Google
- * Gmail/Calendar/Drive have read-only consumers + agent tools
+ * Gmail/Calendar/Drive/Docs/Sheets have read-only consumers + agent tools
  * (GoogleOAuth.kt) and request only the read scopes those consumers use.
  * Facebook (token exchange needs a client secret, which must never ship
  * in the APK) and the PAT services with no consumer yet are marked
@@ -64,7 +64,7 @@ data class ConnectorDef(
     /** WhatsApp stopgap: share intent only, never a stored credential. */
     val isShareOnly: Boolean get() = authType == ConnectorAuthType.SHARE
 
-    /** Gmail / Calendar / Drive: Google installed-app OAuth rules apply. */
+    /** Google connectors: Google installed-app OAuth rules apply. */
     val isGoogle: Boolean get() = id in GOOGLE_IDS
 
     /**
@@ -101,7 +101,10 @@ data class ConnectorDef(
         if (isGoogle) googleRedirectUri(clientId, id) else redirectUri
 
     companion object {
-        val GOOGLE_IDS: Set<String> = setOf("gmail", "google_calendar", "google_drive", "firebase")
+        val GOOGLE_IDS: Set<String> = setOf(
+            "gmail", "google_calendar", "google_drive",
+            "google_docs", "google_sheets", "firebase",
+        )
     }
 }
 
@@ -164,6 +167,23 @@ internal fun normalizeClientId(def: ConnectorDef, raw: String?): String? {
     val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     return if (def.isGoogle) trimmed.lowercase() else trimmed
 }
+
+/**
+ * Effective shared Google client id (S9): a pasted override wins;
+ * otherwise the id baked into this build at build time
+ * (BuildConfig.GOOGLE_OAUTH_CLIENT_ID, from the same
+ * GOOGLE_OAUTH_CLIENT_ID that derives the manifest redirect
+ * scheme) is used, so the user never has to paste the same id a
+ * second time. Blank/blank is null (config still needed). Pure;
+ * unit-tested. Shape validation stays with the caller
+ * ([clientIdValidationErrorBn] / [googleRedirectUri]), so a
+ * malformed build-time value is never sent to Google.
+ */
+internal fun resolveGoogleClientId(
+    pasted: String?,
+    buildDefault: String?,
+): String? = pasted?.trim()?.takeIf { it.isNotEmpty() }?.lowercase()
+    ?: buildDefault?.trim()?.takeIf { it.isNotEmpty() }?.lowercase()
 
 /**
  * Validate a client id BEFORE it is stored (pass-2 M5): a pasted client
@@ -280,7 +300,8 @@ internal fun excessGrantedScopes(def: ConnectorDef, granted: List<String>): List
  * granted-scope string. An absent/blank string is Google omitting
  * the field (not excess); a present string granting anything
  * beyond the read-only scopes requested (gmail.send,
- * calendar.events, drive.readonly, …) is excess, and such a
+ * calendar.events, drive.readonly, documents, spreadsheets,
+ * any drive.* on a Docs/Sheets grant, …) is excess, and such a
  * connection must stay UNVERIFIED — tools unadvertised — until
  * the user disconnects and reconnects with only the requested
  * permissions. Non-Google defs never report excess here (GitHub
@@ -369,10 +390,10 @@ private fun percentEncode(value: String): String {
  * only half the story.
  */
 internal const val GOOGLE_CONTENT_DISCLOSURE_BN: String =
-    "Privacy: if the agent reads email/calendar/Drive, that text will go to the AI model's " +
+    "Privacy: if the agent reads email/calendar/Drive/Docs/Sheets, that text will go to the AI model's " +
         "server (it may be a free third-party model). The token stays on the phone."
 
-/** Numbered Google setup checklist (pass-2 M4), shared by the three cards. */
+/** Numbered Google setup checklist (pass-2 M4), shared by the Google cards. */
 private fun googleHelpBn(apiName: String): String =
     "Follow these steps:\n" +
         "1) In Google Cloud Console, choose or create a project, then enable " + apiName +
@@ -382,13 +403,15 @@ private fun googleHelpBn(apiName: String): String =
         "expires in 7 days, and you will then need to reconnect.\n" +
         "3) Create an Android-type OAuth client (package: com.farid.websitebuilder, " +
         "using the app's pinned release SHA-1 fingerprint — you will find it in the CI run summary).\n" +
-        "4) Enter that Client ID here. The same Client ID works for Gmail, Calendar, and Drive, " +
-        "and it must exactly match the GOOGLE_OAUTH_CLIENT_ID used when building the app " +
+        "4) If this app build already has the Client ID built in, leave the field blank and " +
+        "tap Connect — no paste is needed. Paste only to override it. The same Client ID " +
+        "works for every Google connector here, and it must exactly match the " +
+        "GOOGLE_OAUTH_CLIENT_ID used when building the app " +
         "— otherwise sign-in will not be able to return to the app.\n" +
         "5) During sign-in, Google may show an ‘unverified app’ warning " +
         "(Advanced → Go to … (unsafe)) — as your own Test user, continue only with your own " +
-        "account. The Gmail read permission (gmail.readonly) is a restricted " +
-        "scope: publishing it for everyone requires Google verification and a security " +
+        "account. Some read permissions (for example gmail.readonly) are restricted " +
+        "scopes: publishing them for everyone requires Google verification and a security " +
         "assessment; in Testing, only added Test users can connect.\n" +
         "You do not need to enter a Redirect URI separately — it is derived from the Client ID.\n" +
         GOOGLE_CONTENT_DISCLOSURE_BN
@@ -469,6 +492,42 @@ object Connectors {
         tokenEndpoint = "https://oauth2.googleapis.com/token",
         tokenHelpUrl = "https://console.cloud.google.com/apis/credentials",
         tokenHelpBn = googleHelpBn("Google Drive API"),
+    )
+
+    val GOOGLE_DOCS = ConnectorDef(
+        id = "google_docs",
+        name = "Google Docs",
+        // Read-only consumer + tool exist (GoogleOAuth.kt). By
+        // ID/URL only: documents.readonly cannot list or search
+        // Docs, and no Drive scope is widened to fake that.
+        descriptionBn = "Read a Google Doc by link or ID (read-only — cannot edit or list Docs)",
+        authType = ConnectorAuthType.OAUTH,
+        scopes = listOf(
+            "https://www.googleapis.com/auth/documents.readonly",
+        ),
+        configNeededByDefault = true,
+        authorizationEndpoint = "https://accounts.google.com/o/oauth2/v2/auth",
+        tokenEndpoint = "https://oauth2.googleapis.com/token",
+        tokenHelpUrl = "https://console.cloud.google.com/apis/credentials",
+        tokenHelpBn = googleHelpBn("Google Docs API"),
+    )
+
+    val GOOGLE_SHEETS = ConnectorDef(
+        id = "google_sheets",
+        name = "Google Sheets",
+        // Read-only consumer + tool exist (GoogleOAuth.kt). By
+        // ID/URL only: spreadsheets.readonly cannot list or
+        // search Sheets, and no Drive scope is widened for that.
+        descriptionBn = "Read a Google Sheet by link or ID (read-only — cannot edit or list Sheets)",
+        authType = ConnectorAuthType.OAUTH,
+        scopes = listOf(
+            "https://www.googleapis.com/auth/spreadsheets.readonly",
+        ),
+        configNeededByDefault = true,
+        authorizationEndpoint = "https://accounts.google.com/o/oauth2/v2/auth",
+        tokenEndpoint = "https://oauth2.googleapis.com/token",
+        tokenHelpUrl = "https://console.cloud.google.com/apis/credentials",
+        tokenHelpBn = googleHelpBn("Google Sheets API"),
     )
 
     val FACEBOOK_PAGE = ConnectorDef(
@@ -643,6 +702,8 @@ object Connectors {
         GMAIL,
         GOOGLE_CALENDAR,
         GOOGLE_DRIVE,
+        GOOGLE_DOCS,
+        GOOGLE_SHEETS,
         FACEBOOK_PAGE,
         WHATSAPP,
         SUPABASE,

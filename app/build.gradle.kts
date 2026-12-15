@@ -104,7 +104,7 @@ val ciVersionCode = System.getenv("ANDROID_VERSION_CODE")?.trim()
 val ciVersionName = System.getenv("ANDROID_VERSION_NAME")?.trim()
     ?.takeIf { it.isNotBlank() } ?: "1.0.0"
 
-// Google connector (Gmail/Calendar/Drive) OAuth redirect delivery.
+// Google connector (Gmail/Calendar/Drive/Docs/Sheets) OAuth redirect.
 // Google only accepts the reversed client ID as the redirect scheme:
 //   com.googleusercontent.apps.<client-id-prefix>:/oauth2redirect/<id>
 // (see connectors/Connectors.kt googleRedirectUri). Android can only
@@ -216,6 +216,19 @@ android {
         // above; placeholder default when no client ID is supplied).
         manifestPlaceholders["googleOAuthRedirectScheme"] =
             googleOAuthRedirectScheme
+        // S9: the same (public, not secret) client ID as a
+        // runtime default, so the user does not have to paste
+        // into the app the exact ID the build already used for
+        // the redirect scheme. A pasted ID in the app still
+        // overrides it (ConnectorConfig); empty when unset, in
+        // which case the paste path is the only one, as before.
+        // googleOAuthClientId is validated above to
+        // [a-z0-9.-] + the fixed suffix, so quoting is safe.
+        buildConfigField(
+            "String",
+            "GOOGLE_OAUTH_CLIENT_ID",
+            "\"" + (googleOAuthClientId ?: "") + "\"",
+        )
     }
 
     signingConfigs {
@@ -264,7 +277,11 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    buildFeatures { viewBinding = true }
+    buildFeatures {
+        viewBinding = true
+        // S9: GOOGLE_OAUTH_CLIENT_ID as a runtime default.
+        buildConfig = true
+    }
 
     packaging {
         resources {
@@ -295,6 +312,11 @@ dependencies {
     // android.webkit). R8 stripped them from release anyway; this also
     // shrinks debug APKs and the dependency graph.
     implementation("androidx.work:work-runtime-ktx:2.9.1")
+    // S9: Custom Tabs for the OAuth sign-in launch only
+    // (ConnectorsUi ConnectorOAuth.launch). Browsers without a
+    // Custom Tabs provider fall back to a plain ACTION_VIEW by
+    // the library itself; the redirect handling is unchanged.
+    implementation("androidx.browser:browser:1.7.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

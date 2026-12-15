@@ -2,6 +2,7 @@ package com.farid.websitebuilder.connectors
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.farid.websitebuilder.BuildConfig
 import com.farid.websitebuilder.keys.KeyCodec
 import com.farid.websitebuilder.keys.encryptedPrefs
 import com.farid.websitebuilder.keys.encryptedPrefsAcknowledgeReset
@@ -1472,10 +1473,16 @@ class ConnectorStore internal constructor(
  * Non-secret connector configuration (OAuth client ids) in plain preferences.
  * A client id is not a secret; a client secret must never be stored or shipped.
  *
- * Gmail/Calendar/Drive share ONE Google client id (pass-2 H2): the
- * manifest can only declare one redirect scheme, so three separately
+ * The Google connectors share ONE client id (pass-2 H2): the
+ * manifest can only declare one redirect scheme, so separately
  * pasted ids could never all work. Legacy per-connector Google keys are
  * read as a fallback once and cleared on the next save.
+ *
+ * S9: when nothing is pasted, the client id baked into this build
+ * (BuildConfig.GOOGLE_OAUTH_CLIENT_ID — the same value that
+ * derived the manifest redirect scheme) is the default, so the
+ * user never pastes the same id a second time. A pasted id still
+ * overrides it; clearing the paste returns to the built-in one.
  */
 class ConnectorConfig(context: Context) {
 
@@ -1488,7 +1495,13 @@ class ConnectorConfig(context: Context) {
         ConnectorStore.noteContext(context)
     }
 
-    fun clientId(connectorId: String): String? {
+    /**
+     * The client id the user actually pasted (shared Google key,
+     * else a legacy per-connector key), with NO build-time
+     * default. The dialog pre-fills from this, so a built-in id
+     * is never copied into prefs just by opening/saving it.
+     */
+    fun pastedClientId(connectorId: String): String? {
         val def = Connectors.byId(connectorId)
         val raw = if (def?.isGoogle == true) {
             // FIX2: a blank stored value (older build / restored
@@ -1503,6 +1516,47 @@ class ConnectorConfig(context: Context) {
         } else {
             prefs.getString("client_id.$connectorId", null)
         }
+        return validatedClientId(def, raw)
+    }
+
+    /** True when this build carries a usable built-in Google id. */
+    fun hasBuiltInGoogleClientId(): Boolean =
+        resolveGoogleClientId(null, BuildConfig.GOOGLE_OAUTH_CLIENT_ID)
+            ?.let {
+                clientIdValidationErrorBn(Connectors.GMAIL, it) == null
+            } == true
+
+    /**
+     * Effective id after saving [raw] for [def]: a blank Google
+     * paste falls back to the built-in id, so "clear the paste"
+     * under a built-in build is NOT a client-id change and must
+     * not disconnect anything (S9). Pure apart from BuildConfig.
+     */
+    fun clientIdAfterSave(def: ConnectorDef, raw: String?): String? =
+        if (def.isGoogle) {
+            resolveGoogleClientId(raw, BuildConfig.GOOGLE_OAUTH_CLIENT_ID)
+        } else {
+            normalizeClientId(def, raw)
+        }
+
+    fun clientId(connectorId: String): String? {
+        val def = Connectors.byId(connectorId)
+        val raw = if (def?.isGoogle == true) {
+            // S9: pasted override first, built-in default second.
+            resolveGoogleClientId(
+                pastedClientId(connectorId),
+                BuildConfig.GOOGLE_OAUTH_CLIENT_ID,
+            )
+        } else {
+            prefs.getString("client_id.$connectorId", null)
+        }
+        return validatedClientId(def, raw)
+    }
+
+    private fun validatedClientId(
+        def: ConnectorDef?,
+        raw: String?,
+    ): String? {
         // Normalise on read too, so a value stored before normalisation
         // existed is still sent in canonical form (pass-2 L3).
         val normalized = if (def != null) {

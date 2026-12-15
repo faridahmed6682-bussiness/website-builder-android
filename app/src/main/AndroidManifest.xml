@@ -84,8 +84,9 @@
                  placeholder derived at build time from the public Android
                  OAuth client ID (app/build.gradle.kts:
                  GOOGLE_OAUTH_CLIENT_ID / -PgoogleOAuthClientId, with a
-                 non-matching placeholder default when unset) and must
-                 match the client ID entered in the app. Scheme only, no
+                 non-matching placeholder default when unset). The same
+                 ID is the runtime default (BuildConfig, S9); a pasted
+                 override must match it. Scheme only, no
                  host/path: the redirect URI is single-slash with no host,
                  and a path attribute without a host is ignored by intent
                  matching anyway — MainActivity validates the

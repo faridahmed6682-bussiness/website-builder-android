@@ -24,6 +24,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.widget.AppCompatButton
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.LifecycleCoroutineScope
@@ -1503,7 +1504,10 @@ private fun showClientIdDialog(
     }
     val input = EditText(context).apply {
         hint = "OAuth Client ID"
-        setText(config.clientId(def.id).orEmpty())
+        // S9: pre-fill only a pasted override. A built-in id
+        // stays out of the field (and out of prefs); blank
+        // means "use the built-in one".
+        setText(config.pastedClientId(def.id).orEmpty())
         // Same hardening as the PAT dialog (pass-2 M5): a client id —
         // and especially a mistakenly pasted secret — must never be
         // offered to autofill or learned by the keyboard.
@@ -1533,6 +1537,14 @@ private fun showClientIdDialog(
                     // the client ID. Showing websitebuilder://oauth/<id>
                     // here (the old text) sent users to register a URI
                     // Google can never accept.
+                    (if (config.hasBuiltInGoogleClientId() &&
+                        config.pastedClientId(def.id) == null
+                    ) {
+                        "\n\nThis app build already has the Client ID built in — " +
+                            "leave this blank and tap Connect; paste only to override it."
+                    } else {
+                        ""
+                    }) +
                     "\n\nThe Client Secret is not needed here; do not enter it."
                 } else {
                     "\n\nUse this Redirect URI: " + def.redirectUri +
@@ -1594,12 +1606,22 @@ private fun showClientIdDialog(
             context,
             when {
                 saved == null -> "Client ID deleted"
+                // S9: cleared paste, built-in id now effective.
+                def.isGoogle && config.pastedClientId(def.id) == null &&
+                    config.hasBuiltInGoogleClientId() &&
+                    googleRedirectResolvesToThisApp(context, def, saved) ->
+                    "Using the Client ID built into this app — now tap Connect"
                 // Pass-2 H2: warn immediately when this build's manifest
                 // scheme cannot deliver the redirect for the saved id.
                 def.isGoogle && !googleRedirectResolvesToThisApp(context, def, saved) ->
                     "Client ID saved, but it does not match this app build — " +
                         "sign-in will not be able to return to the app. Enter the " +
-                        "GOOGLE_OAUTH_CLIENT_ID used when building the app."
+                        "GOOGLE_OAUTH_CLIENT_ID used when building the app" +
+                        (if (config.hasBuiltInGoogleClientId()) {
+                            ", or clear the field to use the built-in one."
+                        } else {
+                            "."
+                        })
                 else -> "Client ID saved — now tap Connect"
             },
         )
@@ -1619,7 +1641,8 @@ private fun showClientIdDialog(
                 toast(context, validationError)
                 return@setPositiveButton
             }
-            val changed = normalizeClientId(def, rawValue) != config.clientId(def.id)
+            val changed = config.clientIdAfterSave(def, rawValue) !=
+                config.clientId(def.id)
             // Pass-2 M3: tokens are bound to the client that issued
             // them. Changing the id under a live connection strands it
             // in a preserved-forever config failure, so disconnect the
@@ -1680,7 +1703,7 @@ private fun showClientIdDialog(
                             // verified under the old client. (A
                             // callback saving after the save below
                             // is refused by its launch generation.)
-                            if (normalizeClientId(def, rawValue) ==
+                            if (config.clientIdAfterSave(def, rawValue) ==
                                 config.clientId(def.id)
                             ) {
                                 save(rawValue)
@@ -1702,7 +1725,9 @@ private fun showClientIdDialog(
                             // new Client ID — and replay can tell
                             // these victims from a fresh reconnect.
                             if (victims.isNotEmpty() && !writePendingDisconnect(
-                                    context, def, rawValue, victims, identities,
+                                    context, def,
+                                    config.clientIdAfterSave(def, rawValue),
+                                    victims, identities,
                                 )
                             ) {
                                 toast(
@@ -1760,7 +1785,9 @@ private fun showClientIdDialog(
                                     it.id to store.generation(it.id)
                                 }
                                 writePendingDisconnect(
-                                    context, def, rawValue, victims, identities,
+                                    context, def,
+                                    config.clientIdAfterSave(def, rawValue),
+                                    victims, identities,
                                 )
                                 for (victim in swept) {
                                     if (victim.isGoogle) {
@@ -1961,6 +1988,9 @@ internal fun pendingReplayDecision(
 private fun writePendingDisconnect(
     context: Context,
     def: ConnectorDef,
+    // S9: the EFFECTIVE id after the save (blank Google paste
+    // resolves to the built-in id), so replay's match check
+    // compares like with like.
     rawNewClientId: String?,
     affected: List<ConnectorDef>,
     identities: Map<String, Long>,
@@ -2135,10 +2165,11 @@ private fun maybeReplayPendingDisconnect(
 /**
  * True when this build's manifest actually claims the Google redirect
  * scheme derived from [clientId] (pass-2 H2). The scheme is baked in
- * at build time from GOOGLE_OAUTH_CLIENT_ID (or a placeholder), while
- * the client id is pasted at runtime; asking PackageManager whether
- * the redirect intent resolves to this app compares the two without
- * needing a BuildConfig field. Own-package visibility always applies.
+ * at build time from GOOGLE_OAUTH_CLIENT_ID (or a placeholder); the
+ * runtime id is that same built-in value (S9) or a pasted override.
+ * Asking PackageManager whether
+ * the redirect intent resolves to this app compares the two.
+ * Own-package visibility always applies.
  */
 internal fun googleRedirectResolvesToThisApp(
     context: Context,
@@ -2176,10 +2207,10 @@ private fun dp(context: Context, value: Int): Int =
 /**
  * OAuth 2.0 authorization-code + PKCE flow (public client, no secret).
  *
- * [launch] opens the provider sign-in in the system browser via
- * ACTION_VIEW. This project has no androidx.browser dependency, so this
- * is NOT a Custom Tab (pass-2 L2) — adding `androidx.browser:browser`
- * and switching to CustomTabsIntent is a host/build change.
+ * [launch] opens the provider sign-in in a Custom Tab (S9,
+ * androidx.browser) so the user stays in-app context; browsers
+ * without a Custom Tabs provider fall back to plain ACTION_VIEW
+ * inside the library. The redirect/callback path is unchanged.
  *
  * The provider redirects to [ConnectorDef.redirectUriFor] (Google:
  * `com.googleusercontent.apps.<prefix>:/oauth2redirect/<connectorId>`,
@@ -2241,8 +2272,12 @@ object ConnectorOAuth {
                 context,
                 "This Client ID does not match this app build — after sign-in, " +
                     "it will not be able to return to the app. Enter the " +
-                    "GOOGLE_OAUTH_CLIENT_ID used when building the app, or rebuild the app with that ID" +
-                    ".",
+                    "GOOGLE_OAUTH_CLIENT_ID used when building the app" +
+                    (if (config.hasBuiltInGoogleClientId()) {
+                        ", or clear the pasted ID to use the built-in one."
+                    } else {
+                        ", or rebuild the app with that ID."
+                    }),
                 Toast.LENGTH_LONG,
             ).show()
             return
@@ -2288,11 +2323,14 @@ object ConnectorOAuth {
             }
             .build()
 
-        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val customTab = CustomTabsIntent.Builder()
+            .setShowTitle(true)
+            .build()
+        if (context !is Activity) {
+            customTab.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         try {
-            context.startActivity(intent)
+            customTab.launchUrl(context, uri)
         } catch (e: ActivityNotFoundException) {
             // Pass-3 L3: no browser opened, so the handshake must not
             // stay valid for its full 10-minute window.

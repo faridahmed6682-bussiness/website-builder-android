@@ -108,6 +108,8 @@ object ToolDefs {
     const val GOOGLE_CALENDAR_LIST_UPCOMING =
         "google_calendar_list_upcoming"
     const val GOOGLE_DRIVE_LIST_FILES = "google_drive_list_files"
+    const val GOOGLE_DOCS_READ = "google_docs_read"
+    const val GOOGLE_SHEETS_READ = "google_sheets_read"
     const val FIREBASE_LIST_PROJECTS = "firebase_list_projects"
     const val RENDER_LIST_SERVICES = "render_list_services"
     const val VERCEL_LIST_PROJECTS = "vercel_list_projects"
@@ -148,6 +150,7 @@ object ToolDefs {
     val GOOGLE_TOOLS: Set<String> = setOf(
         GMAIL_LIST_RECENT, GMAIL_READ_MESSAGE,
         GOOGLE_CALENDAR_LIST_UPCOMING, GOOGLE_DRIVE_LIST_FILES,
+        GOOGLE_DOCS_READ, GOOGLE_SHEETS_READ,
         FIREBASE_LIST_PROJECTS, RENDER_LIST_SERVICES,
         VERCEL_LIST_PROJECTS, NETLIFY_LIST_SITES,
         SUPABASE_LIST_PROJECTS,
@@ -713,6 +716,10 @@ object ToolDefs {
         GMAIL_READ_MESSAGE to setOf("message_id"),
         GOOGLE_CALENDAR_LIST_UPCOMING to setOf("max_results"),
         GOOGLE_DRIVE_LIST_FILES to setOf("max_results", "name_query"),
+        GOOGLE_DOCS_READ to setOf("document_id_or_url", "max_chars"),
+        GOOGLE_SHEETS_READ to setOf(
+            "spreadsheet_id_or_url", "range", "max_rows",
+        ),
         FIREBASE_LIST_PROJECTS to emptySet(),
         RENDER_LIST_SERVICES to emptySet(),
         VERCEL_LIST_PROJECTS to emptySet(),

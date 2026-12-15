@@ -336,6 +336,8 @@ object WorkingPanelData {
         "gmail_read_message" -> "Read Gmail message"
         "google_calendar_list_upcoming" -> "List upcoming calendar events"
         "google_drive_list_files" -> "List Google Drive files"
+        "google_docs_read" -> "Read Google Doc"
+        "google_sheets_read" -> "Read Google Sheet"
         "multi_replace_file_content" -> "Edit file"
         "unknown_tool" -> "Unknown tool"
         "plan" -> "Plan"
