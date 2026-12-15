@@ -44,7 +44,12 @@ class Wave3FBlockersTest {
         HealthGate.clearForTest()
     }
 
-    private fun store() = KeyStore { MemoryPrefs() }
+    private fun store(): KeyStore {
+        // Shared instance: `KeyStore { MemoryPrefs() }` would hand
+        // each access a fresh empty prefs, losing every write.
+        val prefs = MemoryPrefs()
+        return KeyStore { prefs }
+    }
 
     // ------------------------------------------ 1. per-minute veto
 
