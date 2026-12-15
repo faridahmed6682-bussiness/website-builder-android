@@ -65,6 +65,11 @@ class BrowserFragment : Fragment() {
     private var backButton: Button? = null
     private var forwardButton: Button? = null
     private var takeoverButton: Button? = null
+    private var desktopButton: Button? = null
+    private var thirdPartyButton: Button? = null
+    private var popupContainer: LinearLayout? = null
+    private var popupLabel: TextView? = null
+    private var popupHost: FrameLayout? = null
     private var takeoverNote: TextView? = null
     private var progressBar: ProgressBar? = null
     private var vault: CookieVault? = null
@@ -624,7 +629,12 @@ class BrowserFragment : Fragment() {
         backButton = Button(context).apply {
             text = "‹"
             contentDescription = "Back"
-            setOnClickListener { controller?.backUser(); refreshNavButtons() }
+            setOnClickListener {
+                if (controller?.closeTopPopup() != true) {
+                    controller?.backUser()
+                }
+                refreshNavButtons()
+            }
         }
         forwardButton = Button(context).apply {
             text = "›"
@@ -738,6 +748,32 @@ class BrowserFragment : Fragment() {
             ),
         )
         takeoverSection.addView(takeoverButtons)
+        // View options row: desktop-site mode and third-party
+        // cookies, both default OFF (safe) and persisted per uid.
+        desktopButton = Button(context).apply {
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(buttonPadH, paddingTop, buttonPadH, paddingBottom)
+            contentDescription =
+                "Desktop site mode: show the desktop version of pages"
+            setOnClickListener { toggleDesktopMode() }
+        }
+        thirdPartyButton = Button(context).apply {
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(buttonPadH, paddingTop, buttonPadH, paddingBottom)
+            contentDescription =
+                "Third-party cookies: needed by some sign-in flows, " +
+                    "off by default"
+            setOnClickListener { toggleThirdPartyCookies() }
+        }
+        val optionsButtons = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        optionsButtons.addView(desktopButton, buttonParams())
+        optionsButtons.addView(thirdPartyButton, buttonParams())
+        takeoverSection.addView(optionsButtons)
         root.addView(takeoverSection)
         // Honest residual (audit M12): WebSocket/WebRTC traffic does not
         // pass the request gate, so a public page may still attempt
@@ -839,6 +875,14 @@ class BrowserFragment : Fragment() {
             ctrl.setPaused(true)
         }
         syncTakeoverUi()
+        ctrl.onPopupWindowsChanged = { popups -> renderPopups(popups) }
+        ctrl.onPopupPageFinished = { url -> harvestCurrentPage(url) }
+        // Persisted view options (both default OFF/safe).
+        ctrl.setDesktopMode(restoreOption(KEY_DESKTOP_PREFIX))
+        ctrl.setThirdPartyCookies(
+            restoreOption(KEY_THIRD_PARTY_PREFIX)
+        )
+        syncOptionButtons()
         // Page with the agent's visible cursor floating over it. The
         // overlay consumes no touches, so the user can tap the page
         // (and take over) straight through it.
@@ -862,6 +906,52 @@ class BrowserFragment : Fragment() {
                 ),
             )
         }
+        // Popup/login window overlay: header (URL + Close) above
+        // the top popup, covering the page until closed. Hidden
+        // while no popup is open.
+        val popupHeader = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        popupLabel = TextView(context).apply {
+            text = "Sign-in window"
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        val popupClose = Button(context).apply {
+            text = "Close"
+            contentDescription = "Close sign-in window"
+            setOnClickListener { controller?.closeTopPopup() }
+        }
+        popupHeader.addView(
+            popupLabel,
+            LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+            ),
+        )
+        popupHeader.addView(popupClose)
+        popupHost = FrameLayout(context)
+        popupContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setBackgroundColor(
+                android.graphics.Color.rgb(0x1C, 0x1B, 0x1F)
+            )
+            addView(popupHeader)
+            addView(
+                popupHost,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+                ),
+            )
+        }
+        container.addView(
+            popupContainer,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
         root.addView(
             container,
             LinearLayout.LayoutParams(
@@ -1124,6 +1214,88 @@ class BrowserFragment : Fragment() {
         takeoverNote?.text = if (paused) NOTE_USER_DRIVING else NOTE_AGENT_DRIVING
     }
 
+    private fun renderPopups(popups: List<WebView>) {
+        val host = popupHost ?: return
+        val top = popups.lastOrNull()
+        // Detach every popup from wherever it was; only the top
+        // one is shown, the rest stay alive underneath.
+        popups.forEach { (it.parent as? ViewGroup)?.removeView(it) }
+        host.removeAllViews()
+        if (top == null) {
+            popupContainer?.visibility = View.GONE
+            return
+        }
+        host.addView(
+            top,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        popupLabel?.text = top.url?.takeIf { it.isNotBlank() }
+            ?: "Sign-in window"
+        popupContainer?.visibility = View.VISIBLE
+    }
+
+    private fun toggleDesktopMode() {
+        val ctrl = controller ?: return
+        val enabled = !ctrl.desktopMode
+        ctrl.setDesktopMode(enabled)
+        persistOption(KEY_DESKTOP_PREFIX, enabled)
+        syncOptionButtons()
+        toast(
+            if (enabled) {
+                "Desktop site mode on."
+            } else {
+                "Desktop site mode off."
+            }
+        )
+        ctrl.reloadUser()
+    }
+
+    private fun toggleThirdPartyCookies() {
+        val ctrl = controller ?: return
+        val enabled = !ctrl.thirdPartyCookies
+        ctrl.setThirdPartyCookies(enabled)
+        persistOption(KEY_THIRD_PARTY_PREFIX, enabled)
+        syncOptionButtons()
+        toast(
+            if (enabled) {
+                "Third-party cookies on. Some sign-in flows need " +
+                    "this; turn it off when done."
+            } else {
+                "Third-party cookies off."
+            }
+        )
+        ctrl.reloadUser()
+    }
+
+    private fun syncOptionButtons() {
+        desktopButton?.text =
+            if (controller?.desktopMode == true) {
+                "Desktop: On"
+            } else {
+                "Desktop: Off"
+            }
+        thirdPartyButton?.text =
+            if (controller?.thirdPartyCookies == true) {
+                "3P cookies: On"
+            } else {
+                "3P cookies: Off"
+            }
+    }
+
+    private fun restoreOption(prefix: String): Boolean =
+        runCatching { takeoverPrefs().getBoolean(prefix + uid, false) }
+            .getOrDefault(false)
+
+    private fun persistOption(prefix: String, value: Boolean) {
+        runCatching {
+            takeoverPrefs().edit().putBoolean(prefix + uid, value)
+                .commit()
+        }
+    }
+
     private fun takeoverPrefs() =
         requireContext().getSharedPreferences(PREFS_TAKEOVER, Context.MODE_PRIVATE)
 
@@ -1377,6 +1549,7 @@ class BrowserFragment : Fragment() {
     /** Host activity can delegate its back press here; true = handled. */
     fun handleBackPressed(): Boolean {
         val ctrl = controller ?: return false
+        if (ctrl.closeTopPopup()) return true
         if (!ctrl.canGoBack) return false
         ctrl.backUser()
         refreshNavButtons()
@@ -1540,6 +1713,8 @@ class BrowserFragment : Fragment() {
 
         private const val PREFS_TAKEOVER = "browser_takeover"
         private const val KEY_PAUSED_PREFIX = "paused_"
+        private const val KEY_DESKTOP_PREFIX = "desktop_"
+        private const val KEY_THIRD_PARTY_PREFIX = "third_party_cookies_"
 
         private const val NOTE_AGENT_DRIVING =
             "Agent can drive this page. Tap “Take over” to drive it yourself " +

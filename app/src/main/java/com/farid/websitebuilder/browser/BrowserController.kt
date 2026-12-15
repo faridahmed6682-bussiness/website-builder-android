@@ -251,6 +251,31 @@ class BrowserController(initialWebView: WebView) {
     /** Takeover toggled; fragment persists it so it survives process death. */
     var onPausedChanged: ((Boolean) -> Unit)? = null
 
+    /** Desktop-site mode (desktop user agent); default OFF. */
+    @Volatile var desktopMode: Boolean = false
+        private set
+
+    /**
+     * Third-party cookies; default OFF (safe). The fragment flips
+     * it only from the user's explicit toggle, persisted per uid.
+     */
+    @Volatile var thirdPartyCookies: Boolean = false
+        private set
+
+    /** Device user agent captured before any desktop override. */
+    private var defaultUserAgent: String? = null
+
+    /** Open popup/login windows, oldest first. Main thread only. */
+    private val popupWindows = mutableListOf<WebView>()
+
+    val popupCount: Int get() = popupWindows.size
+
+    /** Popup stack changed; fragment renders the top window. */
+    var onPopupWindowsChanged: ((List<WebView>) -> Unit)? = null
+
+    /** A popup page finished; fragment harvests its sign-in cookies. */
+    var onPopupPageFinished: ((String?) -> Unit)? = null
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val pageDialogMutex = Mutex()
 
@@ -548,8 +573,8 @@ class BrowserController(initialWebView: WebView) {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun configureWebView() {
-        with(webView.settings) {
+    private fun applySettings(view: WebView) {
+        with(view.settings) {
             javaScriptEnabled = true
             domStorageEnabled = true
             @Suppress("DEPRECATION")
@@ -566,15 +591,27 @@ class BrowserController(initialWebView: WebView) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 safeBrowsingEnabled = true
             }
-            setSupportMultipleWindows(false)
-            javaScriptCanOpenWindowsAutomatically = false
+            // Popup/login windows are supported, but every
+            // onCreateWindow is gated (BrowserViewOptions): a real
+            // user gesture or an in-flight agent action only, capped,
+            // and the popup gets the same private/DNS/download fence
+            // as the main tab (stricter: no private allowance at all).
+            setSupportMultipleWindows(true)
+            javaScriptCanOpenWindowsAutomatically = true
+            if (defaultUserAgent == null) {
+                defaultUserAgent = userAgentString
+            }
+            BrowserViewOptions.userAgent(desktopMode, defaultUserAgent)
+                ?.let { userAgentString = it }
         }
-        webView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        view.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+    }
+
+    private fun configureWebView() {
+        applySettings(webView)
         CookieManager.getInstance().setAcceptCookie(true)
-        // Third-party cookies off: first-party sign-in still works, but
-        // embedded trackers/iframes get no cookie jar (audit A5).
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
-        webView.webChromeClient = makeChromeClient()
+        applyThirdPartyCookies()
+        webView.webChromeClient = makeChromeClient(isPopup = false)
         webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, contentLength ->
             onDownloadRequested(url, userAgent, contentDisposition, mimeType, contentLength)
         }
@@ -987,17 +1024,237 @@ class BrowserController(initialWebView: WebView) {
         }
     }
 
+    // ------------------------------------------------- view options / popups
+
+    /** Desktop-site toggle; caller reloads. Main thread. */
+    fun setDesktopMode(enabled: Boolean) {
+        desktopMode = enabled
+        val ua = BrowserViewOptions.userAgent(enabled, defaultUserAgent)
+            ?: return
+        runCatching { webView.settings.userAgentString = ua }
+        popupWindows.forEach {
+            runCatching { it.settings.userAgentString = ua }
+        }
+    }
+
+    /** Third-party-cookie toggle (default OFF). Main thread. */
+    fun setThirdPartyCookies(enabled: Boolean) {
+        thirdPartyCookies =
+            BrowserViewOptions.thirdPartyCookiesEnabled(enabled)
+        applyThirdPartyCookies()
+    }
+
+    private fun applyThirdPartyCookies() {
+        // Default off: first-party sign-in still works, but embedded
+        // trackers/iframes get no cookie jar (audit A5). Only the
+        // user's explicit opt-in turns them on, for main + popups.
+        val manager = CookieManager.getInstance()
+        runCatching {
+            manager.setAcceptThirdPartyCookies(webView, thirdPartyCookies)
+        }
+        popupWindows.forEach {
+            runCatching {
+                manager.setAcceptThirdPartyCookies(it, thirdPartyCookies)
+            }
+        }
+    }
+
+    /**
+     * `window.open` / `target=_blank` from the main tab or a popup.
+     * The gate is [BrowserViewOptions.popupDecision]; an allowed
+     * popup is a real WebView with the same settings, download
+     * fence and a stricter navigation fence (no private/cleartext
+     * allowance ever — an OAuth window is https or it is refused).
+     */
+    private fun handleCreateWindow(
+        view: WebView,
+        isUserGesture: Boolean,
+        resultMsg: android.os.Message?,
+    ): Boolean {
+        val decision = BrowserViewOptions.popupDecision(
+            isUserGesture = isUserGesture,
+            agentActionActive = activeAgentActions.get() > 0,
+            sessionReady = sessionReady,
+            destroyed = destroyed,
+            openPopups = popupWindows.size,
+        )
+        if (decision != BrowserViewOptions.PopupDecision.ALLOW) {
+            if (decision ==
+                BrowserViewOptions.PopupDecision.REFUSE_LIMIT
+            ) {
+                onError?.invoke(
+                    "Popup refused: too many login windows open. " +
+                        "Close one first."
+                )
+            }
+            return false
+        }
+        val transport = resultMsg?.obj as? WebView.WebViewTransport
+            ?: return false
+        val popup = WebView(view.context)
+        applySettings(popup)
+        popup.webViewClient = makePopupClient()
+        popup.webChromeClient = makeChromeClient(isPopup = true)
+        popup.setDownloadListener { url, userAgent, contentDisposition,
+            mimeType, contentLength ->
+            onDownloadRequested(
+                url, userAgent, contentDisposition, mimeType, contentLength,
+            )
+        }
+        popupWindows.add(popup)
+        applyThirdPartyCookies()
+        onPopupWindowsChanged?.invoke(popupWindows.toList())
+        transport.webView = popup
+        resultMsg.sendToTarget()
+        return true
+    }
+
+    /** Close one popup window (page `window.close()` or the UI). */
+    fun closePopup(popup: WebView) {
+        if (!popupWindows.remove(popup)) return
+        onPopupWindowsChanged?.invoke(popupWindows.toList())
+        runCatching { popup.stopLoading() }
+        runCatching { popup.webViewClient = WebViewClient() }
+        runCatching { popup.webChromeClient = null }
+        runCatching { popup.setDownloadListener(null) }
+        runCatching { (popup.parent as? ViewGroup)?.removeView(popup) }
+        runCatching { popup.destroy() }
+    }
+
+    /** Close the top popup; true when one was open (back press). */
+    fun closeTopPopup(): Boolean {
+        val top = popupWindows.lastOrNull() ?: return false
+        closePopup(top)
+        return true
+    }
+
+    /** No popup may survive an account switch / clear / destroy. */
+    private fun closeAllPopups() {
+        while (popupWindows.isNotEmpty()) {
+            closePopup(popupWindows.last())
+        }
+    }
+
+    /**
+     * Navigation fence for popup/login windows: same scheme,
+     * private-host, cleartext, nonstandard-port and DNS-rebinding
+     * refusal as the main tab, but with NO user allowance — a
+     * popup can never be bounced onto loopback/LAN, even from a
+     * page the user opened there.
+     */
+    private fun makePopupClient(): WebViewClient = object : WebViewClient() {
+        private fun blocked(): WebResourceResponse = WebResourceResponse(
+            "text/plain", "utf-8", 403, "Blocked", emptyMap(),
+            ByteArrayInputStream(ByteArray(0)),
+        )
+
+        override fun shouldOverrideUrlLoading(
+            view: WebView, request: WebResourceRequest,
+        ): Boolean {
+            val scheme = request.url.scheme?.lowercase()
+            if (scheme !in ALLOWED_SCHEMES) return true
+            if (scheme == "about") {
+                return request.url.toString() != "about:blank"
+            }
+            if (request.isForMainFrame) {
+                val host = request.url.host?.lowercase()
+                if (host == null || '%' in host) return true
+                if (needsPrivateAllowanceParts(
+                        scheme ?: "", host, request.url.port,
+                    )
+                ) {
+                    onError?.invoke(
+                        "Blocked login-window navigation to a " +
+                            "private/local or cleartext address: $host"
+                    )
+                    return true
+                }
+                if (cachedDnsVerdict(host, DNS_MAIN_FRAME_TTL_MS) == false) {
+                    onError?.invoke(
+                        "Blocked login window: $host resolves to a " +
+                            "private/local address."
+                    )
+                    return true
+                }
+            }
+            return false
+        }
+
+        override fun shouldInterceptRequest(
+            view: WebView, request: WebResourceRequest,
+        ): WebResourceResponse? {
+            val scheme = request.url.scheme?.lowercase()
+            if (scheme == "data" || scheme == "blob" ||
+                scheme == "about"
+            ) {
+                return null
+            }
+            if (scheme != "http" && scheme != "https") return blocked()
+            val host = request.url.host?.lowercase()
+            if (host == null || '%' in host) return blocked()
+            if (needsPrivateAllowanceParts(scheme, host, request.url.port)) {
+                if (request.isForMainFrame) {
+                    view.post {
+                        onError?.invoke(
+                            "Blocked login-window navigation to a " +
+                                "private/local or cleartext address: $host"
+                        )
+                    }
+                }
+                return blocked()
+            }
+            if (isLiteralIpHost(host)) return null
+            // Fail closed like the main tab: unknown DNS verdict
+            // (resolver failure) blocks, no gesture grant in popups.
+            val verdict = dnsVerdict(
+                host,
+                if (request.isForMainFrame) {
+                    DNS_MAIN_FRAME_TTL_MS
+                } else {
+                    DNS_CACHE_TTL_MS
+                },
+                mainFrame = request.isForMainFrame,
+            )
+            return if (verdict == true) null else blocked()
+        }
+
+        override fun onPageFinished(view: WebView, url: String?) {
+            // Refresh the popup header label and let the fragment
+            // harvest sign-in cookies the login just set.
+            onPopupWindowsChanged?.invoke(popupWindows.toList())
+            onPopupPageFinished?.invoke(url)
+        }
+
+        override fun onReceivedSslError(
+            view: WebView, handler: SslErrorHandler, error: SslError,
+        ) {
+            handler.cancel()
+        }
+
+        override fun onRenderProcessGone(
+            view: WebView, detail: RenderProcessGoneDetail,
+        ): Boolean {
+            closePopup(view)
+            return true
+        }
+    }
+
     // ------------------------------------------------------------------ chrome / downloads
 
-    private fun makeChromeClient(): WebChromeClient = object : WebChromeClient() {
+    private fun makeChromeClient(isPopup: Boolean): WebChromeClient =
+        object : WebChromeClient() {
         override fun onProgressChanged(view: WebView, newProgress: Int) {
-            refreshCachedHistory(view)
-            onProgress?.invoke(newProgress)
+            if (!isPopup) {
+                refreshCachedHistory(view)
+                onProgress?.invoke(newProgress)
+            }
         }
 
         override fun onReceivedTitle(view: WebView, title: String?) {
-            cachedTitle = title
-            refreshCachedHistory(view)
+            if (!isPopup) {
+                cachedTitle = title
+                refreshCachedHistory(view)
+            }
         }
 
         override fun onJsAlert(
@@ -1069,7 +1326,13 @@ class BrowserController(initialWebView: WebView) {
         override fun onCreateWindow(
             view: WebView, isDialog: Boolean, isUserGesture: Boolean,
             resultMsg: android.os.Message?,
-        ): Boolean = false // multiple windows stay off; popups are refused
+        ): Boolean = handleCreateWindow(view, isUserGesture, resultMsg)
+
+        override fun onCloseWindow(view: WebView) {
+            // window.close() from a login popup; the main tab has
+            // no opener and is never closed by page script.
+            if (isPopup) closePopup(view)
+        }
 
         override fun onGeolocationPermissionsShowPrompt(
             origin: String?,
@@ -3025,6 +3288,8 @@ class BrowserController(initialWebView: WebView) {
             return
         }
         cursor?.hide()
+        // A signed-in login popup must not survive the blank.
+        closeAllPopups()
         pendingAllowance = null
         privateAllowance = null
         dnsAllowance = null
@@ -3131,6 +3396,9 @@ class BrowserController(initialWebView: WebView) {
         fileChooserHandler = null
         onWebViewReplaced = null
         onPausedChanged = null
+        closeAllPopups()
+        onPopupWindowsChanged = null
+        onPopupPageFinished = null
         webView.stopLoading()
         webView.webViewClient = WebViewClient()
         webView.webChromeClient = null
