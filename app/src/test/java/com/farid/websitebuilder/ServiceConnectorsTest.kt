@@ -166,7 +166,15 @@ class ServiceConnectorsTest {
     }
 
     @Test fun verifyDoesNotSaveOnTransientOrMalformed() {
-        val store = ConnectorStore { MemoryPrefs() }
+        // One shared instance: ConnectorStore re-resolves its
+        // prefs provider on every access (the encrypted factory
+        // may swap in a recovered instance), so
+        // `ConnectorStore { MemoryPrefs() }` would hand each
+        // read/write a fresh empty prefs — the verified save
+        // would land in a throwaway instance and status() would
+        // still read disconnected.
+        val prefs = MemoryPrefs()
+        val store = ConnectorStore { prefs }
         fun client(code: Int, body: String) = ServiceConnectorClient(
             store,
             OkHttpClient.Builder()
