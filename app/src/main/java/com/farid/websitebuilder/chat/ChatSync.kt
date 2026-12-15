@@ -1347,7 +1347,10 @@ class ChatSync(
         // (skipped/truncated/failures) is returned for the UI to
         // surface — callers must not discard it.
         if (accountStillCurrent()) {
-            val gate = Semaphore(4)
+            // Bounded restore parallelism (memory/OOM M1): each
+            // pull holds up to MAX_CHUNKS chunk docs plus parsed
+            // messages, so 4-way restore multiplied that peak.
+            val gate = Semaphore(MAX_RESTORE_PARALLEL)
             val outcomes = coroutineScope {
                 cloudMetas.map { meta ->
                     async {
@@ -1791,10 +1794,23 @@ class ChatSync(
         chatId: String,
         keep: Int,
     ): Boolean {
+        // Bounded + projected (memory/OOM M1): never download the
+        // whole chunk collection (each doc up to ~700 KB) just to
+        // find stale indexes. Keepers are the lowest indexes /
+        // doc ids, so one window of keep + one batch, index field
+        // only, always reaches stale docs; repeat per batch.
+        val window = keep.coerceAtLeast(0) + MAX_BATCH_WRITES
         repeat(MAX_STALE_CHUNK_ROUNDS) {
             val snapshot = runCatching {
                 withTimeoutOrNull(TIMEOUT_MS) {
-                    chatRef(uid, chatId).collection(CHUNKS).get().awaitTask()
+                    chatRef(uid, chatId).collection(CHUNKS)
+                        .select("index")
+                        .orderBy(
+                            com.google.firebase.firestore.FieldPath
+                                .documentId(),
+                        )
+                        .limit(window.toLong())
+                        .get().awaitTask()
                 }
             }.getOrNull() ?: return false
             val stale = snapshot.documents.filter { doc ->
@@ -1802,7 +1818,11 @@ class ChatSync(
                     ?: ChatSyncCodec.chunkIndexOf(doc.id)
                 index == null || index >= keep
             }
-            if (stale.isEmpty()) return true
+            if (stale.isEmpty()) {
+                // Full window of keepers: stale docs may sit
+                // beyond it — report incomplete, next round retries.
+                return snapshot.documents.size < window
+            }
             val batch = firestore().batch()
             stale.take(MAX_BATCH_WRITES).forEach {
                 batch.delete(it.reference)
@@ -1812,7 +1832,11 @@ class ChatSync(
                     batch.commit().awaitTask()
                 }
             }.getOrNull() ?: return false
-            if (stale.size <= MAX_BATCH_WRITES) return true
+            if (stale.size <= MAX_BATCH_WRITES &&
+                snapshot.documents.size < window
+            ) {
+                return true
+            }
         }
         return false
     }
@@ -1847,8 +1871,18 @@ class ChatSync(
                 meta.droppedOlderMessageCount <= 0
             return if (hashOk && countOk) meta.copy(messages = emptyList()) else null
         }
+        // Bounded pull (memory/OOM M1): at most chunkCount + 1
+        // docs (the +1 surfaces a stale/torn extra instead of
+        // silently ignoring a huge collection), ordered by doc
+        // id so the expected m-000000.. generation sorts first
+        // and stale higher indexes fall outside the window.
         val snapshot = withTimeoutOrNull(TIMEOUT_MS) {
-            chatRef(uid, meta.session.id).collection(CHUNKS).get().awaitTask()
+            chatRef(uid, meta.session.id).collection(CHUNKS)
+                .orderBy(
+                    com.google.firebase.firestore.FieldPath.documentId(),
+                )
+                .limit((chunkCount + 1).toLong())
+                .get().awaitTask()
         } ?: throw IllegalStateException("Chat sync timed out.")
         val chunks = snapshot.documents.mapNotNull { doc ->
             val data = doc.data ?: return@mapNotNull null
@@ -1872,19 +1906,33 @@ class ChatSync(
             updatedAtMs = meta.rawUpdatedAtMs,
             chunks = chunks,
         ) ?: return null
-        val messages = ArrayList<ChatMessage>()
+        val messages = ArrayDeque<ChatMessage>()
+        var droppedByBudget = 0
         for (json in ordered) {
             messages += ChatSyncCodec.messagesFromJsonOrNull(json, meta.session.id)
                 ?: return null
+            // Local budget while accumulating (M1): a chunk set
+            // of tiny messages must not materialise far more
+            // than the local store will keep; oldest drop first
+            // and join droppedOlder so the merge knows the cloud
+            // copy applied here is a recent window.
+            while (messages.size > TranscriptBudget.MAX_MESSAGES - 1) {
+                messages.removeFirst()
+                droppedByBudget++
+            }
         }
         // The main doc counts the full history; dropped-older are
         // the only messages legitimately absent from the chunks.
-        if (messages.size !=
+        if (messages.size + droppedByBudget !=
             meta.session.messageCount - meta.droppedOlderMessageCount
         ) {
             return null
         }
-        return meta.copy(messages = messages)
+        return meta.copy(
+            messages = messages.toList(),
+            droppedOlderMessageCount =
+                meta.droppedOlderMessageCount + droppedByBudget,
+        )
     }
 
     /**
@@ -2327,6 +2375,9 @@ class ChatSync(
         const val DEFAULT_DEBOUNCE_MS = 2_000L
         const val SCHEMA_VERSION = 1
         const val MAX_CHATS_PER_RESTORE = 200
+
+        /** Concurrent chat restores; see restoreAll (M1). */
+        const val MAX_RESTORE_PARALLEL = 2
         /** Safety cap only; paging normally ends on a short page. */
         const val MAX_RESTORE_PAGES = 100
         private const val FOREIGN_OWNER = "foreign-or-corrupt-store"
@@ -2444,8 +2495,16 @@ object ChatSyncCodec {
      */
     const val MAX_CHUNK_BYTES = 700_000
 
-    /** At most this many chunk docs per chat (~35 MB of transcript). */
-    const val MAX_CHUNKS = 50
+    /**
+     * At most this many chunk docs per chat. Aligned with the
+     * local transcript budget (memory/OOM M1): 5 * 700_000 bytes
+     * ~= TranscriptBudget.MAX_TRANSCRIPT_CHARS, so a pulled chat
+     * always fits the local store instead of arriving as ~35 MB
+     * that bricks on the next local read. Older cloud copies
+     * with more chunks refuse the pull (local copy untouched)
+     * until the source device re-pushes inside the budget.
+     */
+    const val MAX_CHUNKS = 5
 
     const val MAX_ACTIVITY_LINES = 50
     /** Valid-JSON replacement for oversized tool arguments/results. */
@@ -2475,7 +2534,14 @@ object ChatSyncCodec {
         clampFutureStamp(stampMs)
     private const val MAX_NAME_CHARS = 200
     const val MAX_MANIFEST_ENTRIES = 500
+    /**
+     * Sanity cap for counts in cloud metadata / one chunk. The
+     * stored-history budget itself is TranscriptBudget
+     * (MAX_MESSAGES + MAX_TRANSCRIPT_CHARS), enforced locally
+     * on every write and while accumulating a pull.
+     */
     private const val MAX_MESSAGES_PER_CHAT = 1_000_000
+    private const val MAX_MESSAGES_PER_CHUNK = 20_000
     private const val MAX_NOTES = 200
     private const val MAX_NOTE_CHARS = 10_000
 
@@ -2565,7 +2631,8 @@ object ChatSyncCodec {
         updatedAtMs: Long,
         chunks: List<ChunkData>,
     ): List<String>? {
-        if (expectedCount < 0) return null
+        if (expectedCount < 0 || expectedCount > MAX_CHUNKS) return null
+        if (chunks.size > expectedCount + 1_000) return null
         val byIndex = HashMap<Int, String>()
         for (chunk in chunks) {
             // Stale chunks beyond the expected count (pass 4 M10:
@@ -2574,6 +2641,7 @@ object ChatSyncCodec {
             // still fully verified by index/stamp/hash below.
             if (chunk.index >= expectedCount) continue
             if (chunk.index < 0) return null
+            if (chunk.json.length > MAX_CHUNK_BYTES * 2) return null
             if (chunk.chatId != chatId) return null
             // Future stamps clamp to now on both sides (H5); the
             // content hash below is the real generation guard.
@@ -2627,10 +2695,19 @@ object ChatSyncCodec {
         return docId.removePrefix("m-").toIntOrNull()
     }
 
-    fun contentHash(chunks: List<String>): String =
-        MessageDigest.getInstance("SHA-256")
-            .digest(chunks.joinToString("\n").toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
+    /**
+     * SHA-256 of the chunk JSONs joined by "\n", streamed chunk
+     * by chunk (memory/OOM M1): identical digest to joining, but
+     * never materialises the whole transcript as one string.
+     */
+    fun contentHash(chunks: List<String>): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        chunks.forEachIndexed { index, chunk ->
+            if (index > 0) digest.update('\n'.code.toByte())
+            digest.update(chunk.toByteArray(Charsets.UTF_8))
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
 
     fun deriveActivity(
         messages: List<ChatMessage>,
@@ -2795,7 +2872,7 @@ object ChatSyncCodec {
     fun messagesFromJsonOrNull(json: String, chatId: String): List<ChatMessage>? {
         if (utf8Bytes(json) > MAX_CHUNK_BYTES * 2) return null
         val root = Json.parseOrNull(json)?.asArray() ?: return null
-        if (root.items.size > MAX_MESSAGES_PER_CHAT) return null
+        if (root.items.size > MAX_MESSAGES_PER_CHUNK) return null
         val messages = ArrayList<ChatMessage>(root.items.size)
         for (item in root.items) {
             val map = item.toPlain() as? Map<*, *> ?: return null
@@ -4003,8 +4080,11 @@ internal class ChatSyncLocalState(private val dir: File) {
         // Corrupt incl. wrong-typed entries (pass 4 C2/M1): restore
         // the .bak last-good copy, or throw with the corrupt file
         // LEFT IN PLACE so every read keeps failing closed.
-        val text = file.readText(Charsets.UTF_8)
-        val root = if (text.isNotBlank()) {
+        // Length-check BEFORE readText (memory/OOM H1): an
+        // oversized sidecar fails closed via the .bak/throw
+        // path below, never loaded whole, never read as empty.
+        val text = runCatching { readBoundedText(file) }.getOrNull()
+        val root = if (!text.isNullOrBlank()) {
             Json.parseObjectOrNull(text)?.takeIf(::validRoot)
         } else {
             null
@@ -4045,16 +4125,29 @@ internal class ChatSyncLocalState(private val dir: File) {
                 (m["checkpoint"] == null || m["checkpoint"] is Map<*, *>)
         }
 
+    /** Bounded file text; oversized/unreadable throws (H1). */
+    private fun readBoundedText(target: File): String {
+        if (target.length() > MAX_STATE_FILE_BYTES) {
+            throw IOException(
+                "Store file ${target.name} too large " +
+                    "(${target.length()} bytes, " +
+                    "max $MAX_STATE_FILE_BYTES).",
+            )
+        }
+        return target.readText(Charsets.UTF_8)
+    }
+
     private fun restoreFromBackup(): Map<String, Any?>? {
         val backup = File(dir, STATE_FILE + BACKUP_SUFFIX)
         if (!backup.isFile) return null
-        val backupText = runCatching { backup.readText(Charsets.UTF_8) }
+        val backupText = runCatching { readBoundedText(backup) }
             .getOrNull() ?: return null
         if (backupText.isBlank()) return null
         // Commit-marker check (pass 5 M1): an uncommitted backup
         // generation is never restored.
         val gen = File(dir, STATE_FILE + GEN_SUFFIX)
         if (gen.isFile) {
+            if (gen.length() > 4_096L) return null
             val committed = runCatching { gen.readText().trim() }
                 .getOrNull()
             val hash = MessageDigest.getInstance("SHA-256")
@@ -4077,6 +4170,7 @@ internal class ChatSyncLocalState(private val dir: File) {
     /** Copy (never move) the corrupt sidecar aside; see C2/L3. */
     private fun quarantineCopy() {
         if (!file.isFile) return
+        if (file.length() > MAX_STATE_FILE_BYTES) return
         val existing = dir.listFiles()?.any {
             it.name.startsWith("$STATE_FILE.corrupt-") &&
                 it.length() == file.length() &&
@@ -4217,6 +4311,9 @@ internal class ChatSyncLocalState(private val dir: File) {
 
     private companion object {
         const val STATE_FILE = "state.json"
+
+        /** Hard read bound for the sidecar + its backup (H1). */
+        const val MAX_STATE_FILE_BYTES = 16L * 1024L * 1024L
         const val BACKUP_SUFFIX = ".bak"
         const val GEN_SUFFIX = ".gen"
         const val MAX_QUARANTINE_TOTAL = 12

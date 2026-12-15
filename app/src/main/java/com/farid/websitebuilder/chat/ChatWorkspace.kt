@@ -2846,6 +2846,12 @@ class ChatWorkspaceStore(
     }
 
     private fun readJsonMap(file: File): Map<String, Any?>? {
+        // Oversized = corrupt for these capped slices: quarantine
+        // (rename, no copy) instead of loading it whole (H1).
+        if (file.isFile && file.length() > MAX_STORE_FILE_BYTES) {
+            quarantine(file)
+            return null
+        }
         val text = readFileTextOrNull(file) ?: return null
         if (text.isBlank()) {
             quarantine(file)
@@ -2908,6 +2914,7 @@ class ChatWorkspaceStore(
         if (backupText.isNullOrBlank()) return null
         val gen = File(file.parentFile, file.name + GEN_SUFFIX)
         if (gen.isFile) {
+            if (gen.length() > 4_096L) return null
             val committed = runCatching { gen.readText().trim() }
                 .getOrNull()
             val hash = MessageDigest.getInstance("SHA-256")
@@ -2963,6 +2970,16 @@ class ChatWorkspaceStore(
     private fun readFileTextOrNull(file: File): String? {
         if (!file.exists()) return null
         if (!file.isFile) throw IOException("Not a readable file: ${file.name}")
+        // Length-check BEFORE readText (memory/OOM H1): every
+        // workspace slice is field-capped far below this bound,
+        // so anything larger is corrupt and must not be loaded
+        // whole. Callers fail closed / restore from .bak.
+        if (file.length() > MAX_STORE_FILE_BYTES) {
+            throw IOException(
+                "Store file ${file.name} too large " +
+                    "(${file.length()} bytes, max $MAX_STORE_FILE_BYTES).",
+            )
+        }
         return file.readText(Charsets.UTF_8)
     }
 
@@ -2991,6 +3008,7 @@ class ChatWorkspaceStore(
     private fun quarantineCopy(file: File) {
         val parent = file.parentFile ?: return
         if (!file.isFile) return
+        if (file.length() > MAX_STORE_FILE_BYTES) return
         val existing = parent.listFiles()?.any {
             it.name.startsWith("${file.name}.corrupt-") &&
                 it.length() == file.length() &&
@@ -3195,6 +3213,9 @@ class ChatWorkspaceStore(
         private const val MAX_QUARANTINE_FILES = 3
         private const val MAX_QUARANTINE_TOTAL = 12
         private const val QUARANTINE_MAX_AGE_MS = 30L * 24 * 60 * 60 * 1000
+
+        /** Hard read bound for workspace JSON slices (H1). */
+        private const val MAX_STORE_FILE_BYTES = 4L * 1024L * 1024L
         private const val MAX_MANIFEST_CHILDREN = 20_000
         private const val STALE_TRASH_MS = 10L * 60 * 1000
         const val PROJECT_MARKER_FILE = ".chat-workspace-owner.json"
