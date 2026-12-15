@@ -1978,6 +1978,14 @@ class AgentEngine(
                 // continuation round: text resumes where it stopped,
                 // calls are re-issued complete in smaller pieces.
                 if (isTruncatedFinish(result.finishReason)) {
+                    // Extracted into a local suspend function (body
+                    // below is verbatim, indentation kept) because
+                    // runTurnLocked grew large enough that the Kotlin
+                    // coroutine transformer StackOverflowed on its CFG
+                    // (CI run 76 ICE: Couldn't transform method node
+                    // runTurnLocked). Null means: continue the round
+                    // loop; non-null is the turn's finish result.
+                        suspend fun handleTruncatedRound(): TurnResult? {
                     if (truncationContinuations <
                         MAX_TRUNCATION_CONTINUATIONS &&
                         round < config.maxRounds &&
@@ -2061,7 +2069,7 @@ class AgentEngine(
                                 "Reply was cut off — continuing…",
                             ),
                         )
-                        continue
+                        return null
                     }
                     // Continuations exhausted (or no round/time
                     // left): finish honestly as truncated, never
@@ -2087,9 +2095,21 @@ class AgentEngine(
                         trainsOnPrompts = trainsOnPrompts,
                         startedAt = startedAt, emit = ::emit,
                     )
+                    }
+                    val truncatedFinish = handleTruncatedRound()
+                    if (truncatedFinish == null) continue
+                    return truncatedFinish
                 }
 
                 if (result.toolCalls.isEmpty()) {
+                    // Extracted into a local suspend function (body
+                    // below is verbatim, indentation kept) because
+                    // runTurnLocked grew large enough that the Kotlin
+                    // coroutine transformer StackOverflowed on its CFG
+                    // (CI run 76 ICE: Couldn't transform method node
+                    // runTurnLocked). Null means: continue the round
+                    // loop; non-null is the turn's finish result.
+                        suspend fun handleFinalRound(): TurnResult? {
                     // Slice B auto-verify on finish: site writes
                     // since the last verify must not finish on the
                     // model's word alone. Run the same
@@ -2243,7 +2263,7 @@ class AgentEngine(
                                             "— repairing…",
                                     ),
                                 )
-                                continue
+                                return null
                             }
                             val note = "\n\n[Auto " +
                                 report.summary(
@@ -2286,6 +2306,10 @@ class AgentEngine(
                         trainsOnPrompts = trainsOnPrompts,
                         startedAt = startedAt, emit = ::emit,
                     )
+                    }
+                    val finalFinish = handleFinalRound()
+                    if (finalFinish == null) continue
+                    return finalFinish
                 }
 
                 // Echo the assistant tool-call message, then answer
@@ -2386,6 +2410,14 @@ class AgentEngine(
                     ),
                 )
 
+                // Extracted into a local suspend function (body
+                // below is verbatim, indentation kept) because
+                // runTurnLocked grew large enough that the Kotlin
+                // coroutine transformer StackOverflowed on its CFG
+                // (CI run 76 ICE: Couldn't transform method node
+                // runTurnLocked). Null means: continue the round
+                // loop; non-null is the turn's finish result.
+                suspend fun executeToolBatch(): TurnResult? {
                 // Index of the next call not yet recorded in
                 // [executed]. Any abort mid-batch (loop, question,
                 // cancellation, error) records the un-run remainder
@@ -3131,6 +3163,10 @@ class AgentEngine(
                     )
                     throw e
                 }
+                return null
+                }
+                val batchFinish = executeToolBatch()
+                if (batchFinish != null) return batchFinish
             }
 
             val timedOut = deadlineExceeded()
