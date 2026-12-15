@@ -1619,6 +1619,31 @@ internal object PreviewFilesJsonCollector {
         var visited = 0
         val candidates = mutableListOf<String>()
         val seen = HashSet<String>()
+        // Seed the entry / index.html / package.json by direct
+        // probe BEFORE the walk: the walk's global node cap can
+        // be exhausted by unrelated directories before it ever
+        // reaches src/, which used to exclude the entry itself
+        // from files.json (priority sorting only ordered the
+        // candidates the capped walk happened to find). The
+        // probe applies the same fences as the walk/read:
+        // preview-text, not protected, and canonical path
+        // exactly the relative path (no symlink escape).
+        for (rel in listOf(entry, "index.html", "package.json")
+            .distinct()
+        ) {
+            if (!PreviewReactPolicy.isPreviewTextPath(rel) ||
+                PreviewFilePolicy.isProtectedRelativePath(rel)
+            ) {
+                continue
+            }
+            val file = File(root, rel)
+            if (!file.isFile ||
+                relativeInside(rootPath, file) != rel
+            ) {
+                continue
+            }
+            if (seen.add(rel)) candidates.add(rel)
+        }
         val stack = ArrayDeque<Pair<File, Int>>()
         stack.addLast(root to 0)
         walk@ while (stack.isNotEmpty()) {

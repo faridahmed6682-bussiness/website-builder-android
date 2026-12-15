@@ -205,6 +205,20 @@ class ProjectExporter(private val projectRoot: File) {
             // (snapshots and GitHub deploys do preserve it).
             zip.putNextEntry(zipEntry)
             var copied = 0L
+            // Canonical-path check before open: an intermediate
+            // directory swapped for a symlink after the scan
+            // must not let the ZIP swallow a file outside the
+            // project under this entry's relative path.
+            if (!isCanonicalEntryPath(
+                    projectRoot, entry.relPath, entry.file,
+                )
+            ) {
+                throw ProjectTreeException(
+                    "${entry.relPath} changed while the ZIP was " +
+                        "being written; wait for the current work " +
+                        "to finish and export again.",
+                )
+            }
             // NOFOLLOW: scan excluded symlinks, so a symlink here
             // means the file was swapped after the scan (TOCTOU) —
             // refuse rather than zip whatever it now points at.
@@ -272,6 +286,32 @@ internal fun zipEntryTimeMs(modifiedAtMs: Long): Long =
 
 private const val ZIP_EPOCH_MS = 315_532_800_000L // 1980-01-01 UTC
 
+/**
+ * True only when [file]'s canonical path is exactly
+ * [root]'s canonical path + [relPath]. NOFOLLOW on open only
+ * fences the final component; an intermediate directory
+ * swapped for a symlink after the scan would otherwise let an
+ * export/deploy open a file outside the project (or a secret
+ * file inside it) under a clean relative path. The expected
+ * path is built lexically from the canonical root — building
+ * it with File(root, relPath).canonicalPath would resolve the
+ * very symlink this check exists to catch.
+ */
+internal fun isCanonicalEntryPath(
+    root: File,
+    relPath: String,
+    file: File,
+): Boolean {
+    if (relPath.isBlank()) return false
+    return try {
+        val expected = root.canonicalPath + File.separator +
+            relPath.replace('/', File.separatorChar)
+        file.canonicalPath == expected
+    } catch (_: IOException) {
+        false
+    }
+}
+
 // ------------------------------------------------------- secret scanning
 
 /**
@@ -310,6 +350,12 @@ internal fun secretMaterialInStream(
     val buffer = ByteArray(chunkBytes)
     var tail = ""
     val line = StringBuilder()
+    // Long-span forms (quoted assignment / credentialled URL /
+    // Cookie line) whose ends never share a window; the second
+    // tracker sees the NUL-stripped stream so a UTF-16-encoded
+    // long span is carried too.
+    val longSpan = LongSpanSecretTracker()
+    val longSpanNulStripped = LongSpanSecretTracker()
     fun envLineHasSecret(text: String): Boolean =
         isEnvTemplate &&
             envTemplateHasRealValues(secretScanSkeleton(text).text)
@@ -324,6 +370,15 @@ internal fun secretMaterialInStream(
             windowHasSecret(window.replace("\u0000", ""))
         ) {
             return true
+        }
+        if (longSpan.feed(chunk)) return true
+        if ('\u0000' in chunk || longSpanNulStripped.active) {
+            if (longSpanNulStripped.feed(
+                    chunk.replace("\u0000", ""),
+                )
+            ) {
+                return true
+            }
         }
         tail = window.takeLast(SECRET_SCAN_OVERLAP_CHARS)
         if (isEnvTemplate) {
@@ -343,6 +398,9 @@ internal fun secretMaterialInStream(
             }
         }
     }
+    if (longSpan.finish() || longSpanNulStripped.finish()) {
+        return true
+    }
     return envLineHasSecret(line.toString())
 }
 
@@ -356,6 +414,430 @@ internal fun secretMaterialInBytes(
 )
 
 /**
+ * Carry for secret forms whose span can exceed every scan
+ * window, so no single window ever contains both ends:
+ * `api_key="<400 KB>"`, `"private_key": "<400 KB>"`,
+ * `scheme://user:<400 KB>@host`, an unquoted long assignment,
+ * and a `Cookie:` line longer than the skeleton's line break
+ * (the inserted newline used to break the Cookie pattern even
+ * inside one window). The window/skeleton pass already covers
+ * every form that terminates inside a window (run capping keeps
+ * the surrounding syntax adjacent), so this tracker only
+ * registers a context that is still unterminated at the end of
+ * a chunk and carries it across chunks with bounded memory:
+ * the prefix, the first [LONG_SPAN_HEAD_CHARS] value chars,
+ * the last [LONG_SPAN_TAIL_CHARS], the total length, and
+ * whether the value is uniformly placeholder chars (`xxxx…`).
+ * At the terminator (or EOF, fail-closed) a synthetic
+ * prefix + head + tail + terminator is judged by the shared
+ * [containsSecretMaterial], so placeholder/head/tail laundering
+ * is judged the same way as a short value. When the value is
+ * longer than the captured head, its middle is unverifiable:
+ * for a secret-recognised key (probed with a known-real value,
+ * so `author = "<long text>"` stays clean) or a credentialled
+ * URL that fails closed unless the whole value is uniformly
+ * placeholder chars. Clean large files (minified bundles,
+ * base64 assets, long non-secret strings, long Cookie lines
+ * with no session cookie) register at most a handful of
+ * pendings and pass. A small carry tail lets a trigger split
+ * across a chunk boundary still register exactly once.
+ */
+private class LongSpanSecretTracker {
+
+    private enum class Kind { QUOTED, UNQUOTED, URL, COOKIE }
+
+    private class Pending(val kind: Kind, val prefix: String) {
+        val head = StringBuilder()
+        val tail = StringBuilder()
+        var length = 0L
+        var uniformPlaceholder = true
+        var seenColon = false
+        var suffixUniformPlaceholder = true
+        var suffixLength = 0L
+
+        /** URL only: host chars captured after the `@`. */
+        var host: StringBuilder? = null
+
+        /** Cookie only: line tail for a fragment split across chunks. */
+        var fragmentTail = ""
+
+        fun append(segment: String) {
+            if (segment.isEmpty()) return
+            length += segment.length
+            if (head.length < LONG_SPAN_HEAD_CHARS) {
+                head.append(
+                    segment,
+                    0,
+                    minOf(
+                        segment.length,
+                        LONG_SPAN_HEAD_CHARS - head.length,
+                    ),
+                )
+            }
+            if (segment.length >= LONG_SPAN_TAIL_CHARS) {
+                tail.setLength(0)
+                tail.append(
+                    segment,
+                    segment.length - LONG_SPAN_TAIL_CHARS,
+                    segment.length,
+                )
+            } else {
+                tail.append(segment)
+                if (tail.length > LONG_SPAN_TAIL_CHARS) {
+                    tail.delete(0, tail.length - LONG_SPAN_TAIL_CHARS)
+                }
+            }
+            for (c in segment) {
+                if (c !in "xX*.") uniformPlaceholder = false
+                if (seenColon) {
+                    suffixLength++
+                    if (c !in "xX*.") suffixUniformPlaceholder = false
+                } else if (c == ':') {
+                    seenColon = true
+                }
+            }
+        }
+
+        fun cappedValue(): String =
+            if (length <= head.length) {
+                head.toString()
+            } else {
+                head.toString() + tail.toString()
+            }
+
+        /** Whole value (or `user:` + value) is `xxxx…`-shaped. */
+        fun placeholderUniform(): Boolean =
+            uniformPlaceholder ||
+                (seenColon && suffixLength > 0 &&
+                    suffixUniformPlaceholder)
+    }
+
+    private val pendings = ArrayList<Pending>()
+    private var carry = ""
+
+    /** True while a context is being carried across chunks. */
+    val active: Boolean get() = pendings.isNotEmpty()
+
+    /** Feed one new (non-overlapping) chunk; true = secret found. */
+    fun feed(chunk: String): Boolean {
+        val iterator = pendings.iterator()
+        while (iterator.hasNext()) {
+            val (secret, done) = advance(iterator.next(), chunk)
+            if (secret) return true
+            if (done) iterator.remove()
+        }
+        val text = carry + chunk
+        // Index-based remainder checks: copying the remainder
+        // per trigger match would copy the chunk once per
+        // assignment/URL in a minified bundle. The value is
+        // only materialised for a context that actually
+        // registers as pending (unterminated at chunk end).
+        for (match in LONG_SPAN_ASSIGNMENT_TRIGGER.findAll(text)) {
+            // A match ending inside the carry was already
+            // considered with the previous chunk.
+            val valueStart = match.range.last + 1
+            if (valueStart <= carry.length) continue
+            if (match.groupValues[1].isNotEmpty()) {
+                if (text.indexOfAny(LONG_SPAN_QUOTES, valueStart) >= 0) {
+                    continue
+                }
+                if (!register(
+                        Pending(Kind.QUOTED, match.value),
+                        text.substring(valueStart),
+                    )
+                ) {
+                    return true
+                }
+            } else {
+                var end = valueStart
+                while (end < text.length &&
+                    text[end] in LONG_SPAN_UNQUOTED_CHARS
+                ) {
+                    end++
+                }
+                if (end == valueStart || end < text.length) continue
+                if (!register(
+                        Pending(Kind.UNQUOTED, match.value),
+                        text.substring(valueStart),
+                    )
+                ) {
+                    return true
+                }
+            }
+        }
+        for (match in LONG_SPAN_DEFINE_TRIGGER.findAll(text)) {
+            val valueStart = match.range.last + 1
+            if (valueStart <= carry.length) continue
+            if (text.indexOfAny(LONG_SPAN_QUOTES, valueStart) >= 0) {
+                continue
+            }
+            if (!register(
+                    Pending(Kind.QUOTED, match.value),
+                    text.substring(valueStart),
+                )
+            ) {
+                return true
+            }
+        }
+        for (match in LONG_SPAN_URL_TRIGGER.findAll(text)) {
+            val valueStart = match.range.last + 1
+            if (valueStart <= carry.length) continue
+            // `@` or a delimiter inside this text means the
+            // window/skeleton pass already judged it (or it is
+            // not a credentialled URL at all).
+            if (text.indexOfAny(
+                    LONG_SPAN_USERINFO_END, valueStart,
+                ) >= 0
+            ) {
+                continue
+            }
+            if (!register(
+                    Pending(Kind.URL, match.value),
+                    text.substring(valueStart),
+                )
+            ) {
+                return true
+            }
+        }
+        for (match in LONG_SPAN_COOKIE_TRIGGER.findAll(text)) {
+            val valueStart = match.range.last + 1
+            if (valueStart <= carry.length) continue
+            val newline = text.indexOf('\n', valueStart)
+            val lineEnd = if (newline < 0) text.length else newline
+            val line = text.substring(valueStart, lineEnd)
+            // The skeleton's line break breaks the shared Cookie
+            // pattern on long lines, so judge the line directly,
+            // terminated in this chunk or not.
+            if (LONG_SPAN_COOKIE_FRAGMENT.containsMatchIn(line)) {
+                return true
+            }
+            if (newline < 0 &&
+                pendings.none { it.kind == Kind.COOKIE }
+            ) {
+                val pending = Pending(Kind.COOKIE, match.value)
+                pending.fragmentTail =
+                    line.takeLast(LONG_SPAN_TAIL_CHARS)
+                if (!register(pending, "")) return true
+            }
+        }
+        carry = text.takeLast(LONG_SPAN_CARRY_CHARS)
+        return false
+    }
+
+    /** EOF: an unterminated context is judged fail-closed. */
+    fun finish(): Boolean {
+        for (pending in pendings) {
+            val secret = when (pending.kind) {
+                Kind.QUOTED, Kind.UNQUOTED -> judgeAssignment(pending)
+                Kind.URL -> judgeUrl(
+                    pending,
+                    pending.host?.toString()
+                        ?.ifEmpty { "example.com" }
+                        ?: "example.com",
+                )
+                Kind.COOKIE -> LONG_SPAN_COOKIE_FRAGMENT
+                    .containsMatchIn(pending.fragmentTail)
+            }
+            if (secret) return true
+        }
+        return false
+    }
+
+    /** False = pending cap hit; the caller fails closed. */
+    private fun register(pending: Pending, value: String): Boolean {
+        if (pendings.size >= LONG_SPAN_MAX_PENDING) return false
+        pending.append(value)
+        pendings.add(pending)
+        return true
+    }
+
+    /** Advance one pending over [chunk]; (secret, terminated). */
+    private fun advance(
+        pending: Pending,
+        chunk: String,
+    ): Pair<Boolean, Boolean> = when (pending.kind) {
+        Kind.QUOTED -> {
+            val end = chunk.indexOfAny(LONG_SPAN_QUOTES)
+            if (end < 0) {
+                pending.append(chunk)
+                false to false
+            } else {
+                pending.append(chunk.substring(0, end))
+                judgeAssignment(pending) to true
+            }
+        }
+        Kind.UNQUOTED -> {
+            val end = chunk.indexOfFirst {
+                it !in LONG_SPAN_UNQUOTED_CHARS
+            }
+            if (end < 0) {
+                pending.append(chunk)
+                false to false
+            } else {
+                pending.append(chunk.substring(0, end))
+                judgeAssignment(pending) to true
+            }
+        }
+        Kind.URL -> advanceUrl(pending, chunk)
+        Kind.COOKIE -> {
+            val newline = chunk.indexOf('\n')
+            val segment = if (newline < 0) {
+                chunk
+            } else {
+                chunk.substring(0, newline)
+            }
+            val secret = LONG_SPAN_COOKIE_FRAGMENT.containsMatchIn(
+                pending.fragmentTail + segment,
+            )
+            if (newline >= 0) {
+                secret to true
+            } else {
+                pending.fragmentTail =
+                    (pending.fragmentTail + segment)
+                        .takeLast(LONG_SPAN_TAIL_CHARS)
+                secret to false
+            }
+        }
+    }
+
+    private fun advanceUrl(
+        pending: Pending,
+        chunk: String,
+    ): Pair<Boolean, Boolean> {
+        val host = pending.host
+        if (host != null) {
+            val end = chunk.indexOfAny(LONG_SPAN_URL_DELIMITERS)
+            val segment = if (end < 0) chunk else chunk.substring(0, end)
+            if (host.length < LONG_SPAN_TAIL_CHARS) {
+                host.append(
+                    segment,
+                    0,
+                    minOf(
+                        segment.length,
+                        LONG_SPAN_TAIL_CHARS - host.length,
+                    ),
+                )
+            }
+            return if (end >= 0 ||
+                host.length >= LONG_SPAN_TAIL_CHARS
+            ) {
+                judgeUrl(pending, host.toString()) to true
+            } else {
+                false to false
+            }
+        }
+        val end = chunk.indexOfAny(LONG_SPAN_USERINFO_END)
+        if (end < 0) {
+            pending.append(chunk)
+            return false to false
+        }
+        pending.append(chunk.substring(0, end))
+        if (chunk[end] != '@') {
+            // Delimiter before any `@`: not credentialled.
+            return false to true
+        }
+        val rest = chunk.substring(end + 1)
+        val hostEnd = rest.indexOfAny(LONG_SPAN_URL_DELIMITERS)
+        return when {
+            hostEnd >= 0 -> judgeUrl(
+                pending,
+                rest.substring(0, hostEnd)
+                    .take(LONG_SPAN_TAIL_CHARS),
+            ) to true
+            rest.length >= LONG_SPAN_TAIL_CHARS -> judgeUrl(
+                pending,
+                rest.take(LONG_SPAN_TAIL_CHARS),
+            ) to true
+            else -> {
+                pending.host = StringBuilder(rest)
+                false to false
+            }
+        }
+    }
+
+    private fun judgeAssignment(pending: Pending): Boolean {
+        val closing = if (pending.kind == Kind.QUOTED) "\"" else ""
+        if (containsSecretMaterial(
+                pending.prefix + pending.cappedValue() + closing,
+            )
+        ) {
+            return true
+        }
+        if (pending.length <= LONG_SPAN_HEAD_CHARS ||
+            pending.placeholderUniform()
+        ) {
+            return false
+        }
+        // The middle is unverifiable; fail closed only when the
+        // key itself is secret-recognised (probe with a known
+        // real value), so a long string under an innocuous key
+        // that merely contains a trigger substring (`author`)
+        // still deploys.
+        return containsSecretMaterial(
+            pending.prefix + LONG_SPAN_PROBE + closing,
+        )
+    }
+
+    private fun judgeUrl(pending: Pending, host: String): Boolean {
+        if (containsSecretMaterial(
+                pending.prefix + pending.cappedValue() + "@" + host,
+            )
+        ) {
+            return true
+        }
+        return pending.length > LONG_SPAN_HEAD_CHARS &&
+            !pending.placeholderUniform()
+    }
+}
+
+private const val LONG_SPAN_HEAD_CHARS = 1_024
+private const val LONG_SPAN_TAIL_CHARS = 512
+private const val LONG_SPAN_CARRY_CHARS = 1_024
+private const val LONG_SPAN_MAX_PENDING = 16
+private const val LONG_SPAN_PROBE = "Zx9RealSecret123456"
+private const val LONG_SPAN_UNQUOTED_CHARS =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" +
+        "0123456789_~+/=.-!@#\$%^&*"
+private val LONG_SPAN_QUOTES = charArrayOf('"', '\'', '`')
+private val LONG_SPAN_URL_DELIMITERS =
+    charArrayOf(' ', '\t', '\r', '\n', '/', '\'', '"', '<', '>')
+private val LONG_SPAN_USERINFO_END =
+    LONG_SPAN_URL_DELIMITERS + '@'
+
+/**
+ * Secret-assignment trigger, deliberately broader than the
+ * shared assignment key set: the synthetic judgement (and the
+ * probe) decides, so a broad trigger costs a pending slot, not
+ * a false refusal. The lookbehind + bounded key keep the scan
+ * linear on long token runs. Group 1 = opening quote, empty
+ * for an unquoted value.
+ */
+private val LONG_SPAN_ASSIGNMENT_TRIGGER = Regex(
+    "(?i)(?<![A-Za-z0-9_-])[\"']?[A-Za-z0-9_-]{0,96}?" +
+        "(?:api[_-]?key|private[_-]?key|secret|token|password|" +
+        "passwd|passphrase|pass[_-]?phrase|credentials?|auth|" +
+        "cookie|phrase|pass|pwd)" +
+        "[A-Za-z0-9_-]{0,64}[\"']?\\s*\\]?\\s*" +
+        "(?::\\s*[A-Za-z_][A-Za-z0-9_<>.?\\[\\]]*\\s*)?[:=]\\s*" +
+        "(?:!(?:![A-Za-z][A-Za-z0-9_-]*|<[^>\\s]+>|" +
+        "[A-Za-z][A-Za-z0-9_-]*)\\s+)?" +
+        "(?:([\"'`])|(?=[A-Za-z0-9_~+/=.\\-!@#\$%^&*]))",
+)
+private val LONG_SPAN_DEFINE_TRIGGER = Regex(
+    "(?i)define\\s*\\(\\s*['\"][A-Z0-9_]{0,96}?" +
+        "(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|" +
+        "API[_-]?KEY|AUTH)[A-Z0-9_]{0,64}['\"]\\s*,\\s*([\"'`])",
+)
+private val LONG_SPAN_URL_TRIGGER = Regex(
+    "(?i)[a-z][a-z0-9+.-]{0,31}://(?=[^\\s/'\"<>@])",
+)
+private val LONG_SPAN_COOKIE_TRIGGER = Regex("(?i)\\bCookie\\s*:")
+private val LONG_SPAN_COOKIE_FRAGMENT = Regex(
+    "(?i)\\b(?:session|auth|token|sid)[A-Za-z0-9_-]*" +
+        "\\s*=\\s*[A-Za-z0-9._~+/=-]{6,}",
+)
+
+/**
  * Prefix hints for every token-shaped pattern in
  * [containsSecretMaterial]; a superset gate for the segmented
  * pass (a false hint only costs the scan, never a miss).
@@ -365,7 +847,8 @@ private val TOKEN_HINT = Regex(
         "AQ\\.|jina_|" +
         "sk-|[sr]k_live_|whsec_|SG\\.|npm_|pypi-|dckr_pat_|hf_|" +
         "xox[baprs]-|hooks\\.slack\\.com|discord|:AA|eyJ|Bearer|" +
-        "gsk_|xai-|sq0(?:atp|csp)-|shpat_|lin_api_|Authorization|" +
+        "gsk_|xai-|sq0(?:atp|csp)-|shpat_|lin_api_|sbp_|rnd_|" +
+        "Authorization|" +
         "Cookie|AccountKey",
 )
 
@@ -951,8 +1434,36 @@ class ProjectDeployer(
         // embedded in binary (or invalid UTF-8) through. The
         // scanner reads raw bytes, so neither trick works; clean
         // binary assets (images, wasm) still deploy.
+        // Canonical-path check before any deploy open: an
+        // intermediate directory swapped for a symlink after
+        // the scan must not publish a file from outside the
+        // project under a clean relative path.
+        val escaped = scan.entries
+            .filter { entry ->
+                !isCanonicalEntryPath(
+                    sourceRoot, entry.relPath, entry.file,
+                )
+            }
+            .map { it.relPath }
+        if (escaped.isNotEmpty()) {
+            return DeployResult.Failed(
+                "Refused: these files changed or were replaced " +
+                    "by a symlink during deploy: " +
+                    escaped.take(5).joinToString(", ") +
+                    ". Wait for the current work to finish and " +
+                    "deploy again.",
+            )
+        }
         val secretContent = scan.entries
             .filter { entry ->
+                // Re-checked at the open itself (fail closed):
+                // the check above and this open are not atomic.
+                if (!isCanonicalEntryPath(
+                        sourceRoot, entry.relPath, entry.file,
+                    )
+                ) {
+                    return@filter true
+                }
                 try {
                     Files.newInputStream(
                         entry.file.toPath(), LinkOption.NOFOLLOW_LINKS,
@@ -1140,6 +1651,16 @@ class ProjectDeployer(
             // content; or a symlink to one) would otherwise ride
             // through on the old verdict — the bytes themselves
             // are re-scanned here, immediately before upload.
+            if (!isCanonicalEntryPath(
+                    sourceRoot, entry.relPath, entry.file,
+                )
+            ) {
+                return DeployResult.Failed(
+                    "${entry.relPath} changed during deploy; wait " +
+                        "for the current work to finish and deploy " +
+                        "again. No commit was made.",
+                )
+            }
             val bytes = try {
                 Files.newInputStream(
                     entry.file.toPath(), LinkOption.NOFOLLOW_LINKS,

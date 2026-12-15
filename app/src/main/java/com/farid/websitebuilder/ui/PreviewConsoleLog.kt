@@ -238,11 +238,21 @@ internal object PreviewConsoleLog {
     fun isHostUnsupportedImportsMessage(message: String): Boolean =
         HOST_UNSUPPORTED_IMPORTS.matches(message)
 
+    // One bare specifier: bare (`lucide-react`, `@scope/pkg/sub`),
+    // relative/alias/imports-map forms (`./components/Missing`,
+    // `../lib/x`, `~/components/X`, `#imports/foo`), and an
+    // optional query (`some-pkg?url`, `pkg?worker&inline=true`).
+    // Still no spaces or prose anywhere in the tail, so arbitrary
+    // error text behind the prefix stays an error.
+    private val UNSUPPORTED_SPEC =
+        "(?:\\.{1,2}/|~/|#)?[A-Za-z0-9@][A-Za-z0-9@._~:+/-]*" +
+            "(?:\\?[A-Za-z0-9@._~:+/=&%#-]*?)?"
+
     private val HOST_UNSUPPORTED_IMPORTS = Regex(
         "^unsupported imports in phone preview " +
             "\\(stubbed so the site still renders\\): " +
-            "[A-Za-z0-9@][A-Za-z0-9@._~:+/-]*" +
-            "(, [A-Za-z0-9@][A-Za-z0-9@._~:+/-]*)*$",
+            UNSUPPORTED_SPEC +
+            "(, " + UNSUPPORTED_SPEC + ")*$",
     )
 
     private fun normalizeLevel(level: String): String =
