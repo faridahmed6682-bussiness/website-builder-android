@@ -620,6 +620,33 @@ object AgentCheckpoint {
         if (remaining.size != current.size) saveQueue(context, remaining)
     }
 
+    /**
+     * Persist a user stop/dismiss BEFORE the queue advance is
+     * deferred behind the cancelled runner's join: clear the slot
+     * (only if it still holds [slotJobId]) and write the surviving
+     * queue in ONE commit. Without this, process death during the
+     * join left the stopped job's slot at STATE_RUNNING plus its
+     * removed queue entries on disk, and the boot/resume path
+     * resurrected work the user explicitly stopped.
+     */
+    @Synchronized
+    fun clearSlotAndSaveQueue(
+        context: Context,
+        slotJobId: String?,
+        entries: List<QueuedJob>
+    ) {
+        val cutoffs = dismissedCutoffs(context)
+        val kept = entries.filter {
+            !isDismissed(cutoffs, it.job.jobId, it.updatedAtMs)
+        }
+        val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_QUEUE, queueJson(kept))
+        if (slotJobId != null && load(context)?.jobId == slotJobId) {
+            editor.removeCheckpoint()
+        }
+        commitOrLog(editor, "clear stopped slot and save queue")
+    }
+
     @Synchronized
     fun clearQueue(context: Context) {
         // P3-BG-11: commit() — see clear().
@@ -1316,6 +1343,9 @@ class AgentWorkService : Service() {
      * isActive: a cancelling Job already reports isActive=false.
      */
     private var advanceAfterStopJob: Job? = null
+    /** Bounded join deadline for [advanceAfterStopJob]; see
+     *  [advanceOrStopAfterJoinLocked]. Guarded by [stateLock]. */
+    private var advanceAfterStopDeadline: Runnable? = null
     private var wakeLock: PowerManager.WakeLock? = null
     @Volatile private var currentJob: AgentJob? = null
     /**
@@ -1395,7 +1425,15 @@ class AgentWorkService : Service() {
      */
     private val wakeRenewal = object : Runnable {
         override fun run() {
-            if (turnJob?.isActive != true) return
+            // Alive across the join-before-advance too: turnJob is
+            // already cleared there, but the cancelled runner is
+            // still unwinding and the queue has not advanced — the
+            // timed lock must not lapse under it.
+            if (turnJob?.isActive != true &&
+                advanceAfterStopJob?.isCompleted != false
+            ) {
+                return
+            }
             acquireWakeLock()
             wakeHandler.postDelayed(this, WAKE_LOCK_RENEW_MS)
         }
@@ -1645,10 +1683,17 @@ class AgentWorkService : Service() {
                 cancelled?.cancel()
                 turnJob = null
                 currentJob = null
-                stopWakeLockRenewal()
-                stopTurnWatchdog()
                 PendingTurnStore.clearForJobAsync(
                     this, jobId, running.chatId, running.sendId
+                )
+                // Persist the dismiss BEFORE deferring the advance
+                // behind the join (slot + surviving queue, one
+                // commit): death during the join must not resurrect
+                // the dismissed job as an interrupted resume prompt.
+                // Renewal/watchdog stay alive across the join;
+                // advanceOrStopLocked stops them if the queue drains.
+                AgentCheckpoint.clearSlotAndSaveQueue(
+                    this, jobId, queueEntriesLocked()
                 )
                 // Join before advance: next job starts only once
                 // the dismissed runner has actually finished.
@@ -1676,6 +1721,13 @@ class AgentWorkService : Service() {
         }
     }
 
+    /** Drop the deferred-advance token + its deadline. Caller holds [stateLock]. */
+    private fun clearAdvanceAfterStopLocked() {
+        advanceAfterStopJob = null
+        advanceAfterStopDeadline?.let { wakeHandler.removeCallbacks(it) }
+        advanceAfterStopDeadline = null
+    }
+
     /**
      * Join-before-advance: a cancelled runner may still be
      * unwinding (tool cleanup, file writes, a non-cooperative
@@ -1695,10 +1747,34 @@ class AgentWorkService : Service() {
         advanceAfterStopJob = cancelled
         // The stopped job is no longer running; publish idle with
         // the queue as-is until the advance starts the next turn
-        // (or drains and stops). Wake lock stays held across the
-        // join so cleanup can finish; advanceOrStopLocked
-        // releases it if the queue drains.
+        // (or drains and stops). Wake lock + its renewal stay held
+        // across the join so cleanup can finish; advanceOrStopLocked
+        // releases/stops them if the queue drains, runTurn restarts
+        // them for the next turn.
         resetStateIfCurrent()
+        acquireWakeLock()
+        startWakeLockRenewal()
+        // BOUNDED join: a non-cooperative runner (hung socket/tool
+        // ignoring cancellation) never completes, and the unbounded
+        // wait stranded the queue, FGS and wake lock forever with
+        // the watchdog already stopped. At the deadline advance
+        // anyway — generation was already bumped, so the hung
+        // runner's late finish is ignored; bounded overlap beats a
+        // permanent stall.
+        val deadline = Runnable {
+            synchronized(stateLock) {
+                if (advanceAfterStopJob !== cancelled) {
+                    return@synchronized
+                }
+                clearAdvanceAfterStopLocked()
+                if (turnJob?.isActive == true || currentJob != null) {
+                    return@synchronized
+                }
+                advanceOrStopLocked()
+            }
+        }
+        advanceAfterStopDeadline = deadline
+        wakeHandler.postDelayed(deadline, JOIN_DEADLINE_MS)
         cancelled.invokeOnCompletion {
             synchronized(stateLock) {
                 // Superseded (global stop / timeout / destroy
@@ -1707,7 +1783,7 @@ class AgentWorkService : Service() {
                 if (advanceAfterStopJob !== cancelled) {
                     return@synchronized
                 }
-                advanceAfterStopJob = null
+                clearAdvanceAfterStopLocked()
                 // A newer turn somehow owns the queue; its finish
                 // tail advances it.
                 if (turnJob?.isActive == true || currentJob != null) {
@@ -1721,6 +1797,11 @@ class AgentWorkService : Service() {
     /** Advance the queue, or drain deferred + stop. Caller holds [stateLock]. */
     private fun advanceOrStopLocked() {
         if (advanceQueueLocked()) return
+        // Queue drained: renewal/watchdog were kept alive across
+        // the join; nothing runs now, so stop them here (runTurn
+        // restarted them itself when a turn did advance above).
+        stopWakeLockRenewal()
+        stopTurnWatchdog()
         drainDeferredToCheckpointLocked(clearSlotIfEmpty = true)
         releaseWakeLock()
         resetStateIfCurrent()
@@ -2541,7 +2622,7 @@ class AgentWorkService : Service() {
         }
         generation++ // a late outcome from the cancelled runner is ignored
         // Global stop supersedes any deferred join-advance.
-        advanceAfterStopJob = null
+        clearAdvanceAfterStopLocked()
         turnJob?.cancel()
         turnJob = null
         val queuedJobs = synchronized(pendingJobs) {
@@ -2696,8 +2777,15 @@ class AgentWorkService : Service() {
         PendingTurnStore.clearAsync(this, chatId)
         // User stopped this chat on purpose: no build resume.
         runCatching { buildStore.clearBuildCheckpoint(chatId) }
-        stopWakeLockRenewal()
-        stopTurnWatchdog()
+        // Persist the stop BEFORE deferring the advance behind the
+        // join (slot + surviving queue, one commit): death during
+        // the join must not resurrect the stopped chat as an
+        // interrupted resume prompt or restore its removed queue
+        // entries. Renewal/watchdog stay alive across the join;
+        // advanceOrStopLocked stops them if the queue drains.
+        AgentCheckpoint.clearSlotAndSaveQueue(
+            this, stoppedJob?.jobId, queueEntriesLocked()
+        )
         // Advance like the finish tail, but only after the
         // cancelled runner has actually finished (join): cancel()
         // alone let the next job run concurrently with the dying
@@ -2734,7 +2822,7 @@ class AgentWorkService : Service() {
         generation++
         // Timeout supersedes any deferred join-advance: its
         // handler must not drain/clear the timeout checkpoint.
-        advanceAfterStopJob = null
+        clearAdvanceAfterStopLocked()
         turnJob?.cancel()
         turnJob = null
         // BG-05: queued jobs are not dropped — they stay persisted
@@ -2797,7 +2885,7 @@ class AgentWorkService : Service() {
     override fun onDestroy() {
         synchronized(stateLock) {
             generation++ // a finish() tail still in flight must not stop/restart anything
-            advanceAfterStopJob = null // no advance on a destroyed scope
+            clearAdvanceAfterStopLocked() // no advance on a destroyed scope
             // Destroyed mid-turn (app kill path): leave the build
             // checkpoint interrupted/resumable, not mid-phase.
             val dyingJob = currentJob
@@ -3039,6 +3127,8 @@ class AgentWorkService : Service() {
         private const val MAX_DEFERRED_JOBS = 16
         /** BG-10: generous turn ceiling (dataSync budget is 6h/24h). */
         private const val TURN_WATCHDOG_MS = 3L * 60 * 60 * 1000
+        /** Bounded join-before-advance deadline (hung runner). */
+        private const val JOIN_DEADLINE_MS = 30_000L
 
         /** BG-03: instance currently owning [_state]. */
         @Volatile

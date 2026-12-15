@@ -141,8 +141,10 @@ class SliceHLiveCallBgFixTest {
                 404, "NOT_FOUND", "model not found",
             ),
         )
+        // Wave-3 H: only an EXPLICIT model error breaks models;
+        // an unclassified error is transient (next key).
         assertEquals(
-            LiveConnectOutcome.SETUP_FAILED to 0,
+            LiveConnectOutcome.TRANSIENT_FAILED to 0,
             GeminiLiveProtocol.errorFrameOutcome(0, null, "bad setup"),
         )
         val client = source("bg/GeminiLiveClient.kt")
@@ -256,9 +258,10 @@ class SliceHLiveCallBgFixTest {
         assertFalse(
             service.contains("advanceAfterStopJob?.isActive == true"),
         )
-        // Superseding paths clear the deferred-advance token.
+        // Superseding paths clear the deferred-advance token
+        // (and its bounded-join deadline) via the shared helper.
         assertTrue(
-            service.split("advanceAfterStopJob = null").size - 1 >= 3,
+            service.split("clearAdvanceAfterStopLocked()").size - 1 >= 4,
         )
     }
 

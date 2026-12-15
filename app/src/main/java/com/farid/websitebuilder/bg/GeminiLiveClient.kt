@@ -50,7 +50,11 @@ class LiveKeyLease(
 )
 
 /** How one connect attempt ended; decides whether its key may be reused. */
-enum class LiveConnectOutcome { CONNECTED, KEY_REJECTED, SETUP_FAILED }
+/** SETUP_FAILED = explicit model/setup rejection (next model);
+ *  TRANSIENT_FAILED = timeout/network/unknown (next key, same model). */
+enum class LiveConnectOutcome {
+    CONNECTED, KEY_REJECTED, SETUP_FAILED, TRANSIENT_FAILED
+}
 
 /** Pure helpers (JVM-testable, no org.json). */
 object GeminiLiveProtocol {
@@ -127,8 +131,31 @@ object GeminiLiveProtocol {
             "api key" in r || "permission" in r || "unauthenticated" in r ||
                 "unauthorized" in r ->
                 LiveConnectOutcome.KEY_REJECTED to 403
-            else -> LiveConnectOutcome.SETUP_FAILED to 0
+            // Only an EXPLICIT model/setup rejection breaks to the
+            // next model. A bare/generic close (network drop, server
+            // restart, goAway) says nothing about the model: treating
+            // it as SETUP_FAILED skipped every remaining key AND the
+            // model on a transient blip.
+            "invalid argument" in r || "invalid_argument" in r ||
+                "not found" in r || "not_found" in r ||
+                "unsupported" in r ->
+                LiveConnectOutcome.SETUP_FAILED to 0
+            else -> LiveConnectOutcome.TRANSIENT_FAILED to 0
         }
+    }
+
+    /**
+     * Classify a transport failure (no setupComplete). Auth/quota
+     * HTTP codes burn the key; 400/404 are the explicit model/setup
+     * rejection; everything else — no response at all (code 0,
+     * DNS/socket/timeout), 5xx — is transient: next key, same model.
+     */
+    fun failureOutcome(code: Int): Pair<LiveConnectOutcome, Int> = when {
+        code == 401 || code == 403 || code == 429 ->
+            LiveConnectOutcome.KEY_REJECTED to code
+        code == 400 || code == 404 ->
+            LiveConnectOutcome.SETUP_FAILED to code
+        else -> LiveConnectOutcome.TRANSIENT_FAILED to code
     }
 
     /**
@@ -141,7 +168,12 @@ object GeminiLiveProtocol {
      * healthy keys for a perfectly good model. Auth/quota frames
      * are KEY_REJECTED with their code so the caller records the
      * failure and tries the NEXT KEY on the same model; anything
-     * else (unknown model, bad setup) is SETUP_FAILED.
+     * else is classified below. Only an explicit model/setup
+     * rejection (400/404, INVALID_ARGUMENT, NOT_FOUND) is
+     * SETUP_FAILED (next model); anything else (500 INTERNAL,
+     * UNAVAILABLE, unknown) is TRANSIENT_FAILED — next key on the
+     * same model, because a server blip must not skip a working
+     * model.
      */
     fun errorFrameOutcome(
         code: Int,
@@ -159,7 +191,11 @@ object GeminiLiveProtocol {
                 "unauthorized" in text ->
                 LiveConnectOutcome.KEY_REJECTED to
                     if (code == 401 || code == 403) code else 403
-            else -> LiveConnectOutcome.SETUP_FAILED to 0
+            code == 400 || code == 404 ||
+                "invalid_argument" in text || "not_found" in text ||
+                "failed_precondition" in text ->
+                LiveConnectOutcome.SETUP_FAILED to 0
+            else -> LiveConnectOutcome.TRANSIENT_FAILED to 0
         }
     }
 
@@ -294,6 +330,14 @@ class GeminiLiveClient(
                         }
                         lastError = "Gemini key rejected for $model"
                     }
+                    LiveConnectOutcome.TRANSIENT_FAILED -> {
+                        // Timeout/network/unknown: not the model's
+                        // fault and not the key's — try the NEXT
+                        // KEY on this same model (the lease is
+                        // already in excludedForModel, so rotation
+                        // moves on; it stays usable on later models).
+                        lastError = "connection failed for $model"
+                    }
                     LiveConnectOutcome.SETUP_FAILED -> {
                         lastError = "setup failed for $model"
                         // Model-level failure: do not burn the
@@ -331,7 +375,8 @@ class GeminiLiveClient(
                 if (current != null && current !== webSocket) return
                 activeSocket = webSocket
                 if (!webSocket.send(GeminiLiveProtocol.setupJson(model))) {
-                    done.complete(LiveConnectOutcome.SETUP_FAILED to 0)
+                    // Socket already dead: transient, next key.
+                    done.complete(LiveConnectOutcome.TRANSIENT_FAILED to 0)
                 }
             }
 
@@ -358,13 +403,7 @@ class GeminiLiveClient(
                 val wasActive = activeSocket === webSocket
                 if (wasActive) activeSocket = null
                 if (!done.isCompleted) {
-                    done.complete(
-                        if (code == 401 || code == 403 || code == 429) {
-                            LiveConnectOutcome.KEY_REJECTED to code
-                        } else {
-                            LiveConnectOutcome.SETUP_FAILED to code
-                        },
-                    )
+                    done.complete(GeminiLiveProtocol.failureOutcome(code))
                 } else if (!stopped.get() && wasActive) {
                     listener?.onError("Live connection lost — tap to restart.")
                 }
@@ -388,8 +427,10 @@ class GeminiLiveClient(
             // ignored instead of driving/erroring the next attempt.
             if (activeSocket === socket) activeSocket = null
             runCatching { socket.cancel() }
-            done.complete(LiveConnectOutcome.SETUP_FAILED to 0)
-            LiveConnectOutcome.SETUP_FAILED to 0
+            // A setup TIMEOUT is transient (slow network/server),
+            // never proof the model is bad: next key, same model.
+            done.complete(LiveConnectOutcome.TRANSIENT_FAILED to 0)
+            LiveConnectOutcome.TRANSIENT_FAILED to 0
         }
         if (outcome == LiveConnectOutcome.KEY_REJECTED && code != 0) {
             lease.recordFailure(code)
@@ -536,9 +577,15 @@ class GeminiLiveClient(
             // open, so the call sat dead-but-connected until the
             // server eventually closed it. No IDLE phase: the
             // fallback owns the phase from here.
-            if (!stopped.get() &&
-                (setupDone == null || setupDone.isCompleted)
-            ) {
+            if (setupDone != null && !setupDone.isCompleted) {
+                // Pre-setup goAway: complete the setup wait NOW
+                // (transient — next key/model retry) instead of
+                // leaving connectOnce parked until the socket close
+                // callback or the full setup timeout.
+                setupDone.complete(
+                    LiveConnectOutcome.TRANSIENT_FAILED to 0
+                )
+            } else if (!stopped.get()) {
                 listener?.onError(
                     "Live session ending — continuing in tap-to-talk mode."
                 )

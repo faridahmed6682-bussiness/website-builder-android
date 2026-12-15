@@ -1059,8 +1059,38 @@ class LiveCallService : Service() {
         scheduleFocusRetry(gen)
     }
 
+    /**
+     * (Re)set MODE_IN_COMMUNICATION when focus is regained. The
+     * initial request may have skipped it (GSM owned the mode, so
+     * setting was unsafe) and only granted later via delayed gain,
+     * or another app/system moved the mode while we were suspended
+     * — resuming without re-setting left the call routed as normal
+     * media (earpiece/speaker wrong, mic processing off). Only
+     * when safe vs telephony and not already IN_COMMUNICATION
+     * (already there = someone else may own it; don't claim it).
+     * First claim records the CURRENT mode as previous, so abandon
+     * restores that — never the stale GSM mode from request time.
+     */
+    private fun ensureCommunicationModeOnFocusGain() {
+        val manager = audioManager ?: return
+        try {
+            val currentMode = manager.mode
+            if (currentMode == AudioManager.MODE_IN_COMMUNICATION ||
+                !VoiceCommands.shouldSetCommunicationMode(currentMode)
+            ) {
+                return
+            }
+            if (!modeSetByUs) previousAudioMode = currentMode
+            manager.mode = AudioManager.MODE_IN_COMMUNICATION
+            modeSetByUs = true
+        } catch (_: RuntimeException) {
+            // Routing stays default; abandon restores only what we set.
+        }
+    }
+
     private fun handleFocusGain(gen: Int) {
         if (gen != callGeneration) return
+        ensureCommunicationModeOnFocusGain()
         focusLostPermanently = false
         focusAwaitingGain = false
         pendingSetupSuspend = false
@@ -1199,6 +1229,7 @@ class LiveCallService : Service() {
         }
         when (result) {
             AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
+                ensureCommunicationModeOnFocusGain()
                 focusLostPermanently = false
                 focusAwaitingGain = false
                 pendingSetupSuspend = false
