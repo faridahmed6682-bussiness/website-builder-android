@@ -414,13 +414,19 @@ internal class AtomicSocketClaim<T : Any>(
  * gemini-3.8-live (order supplied by caller), own-key lease rotation.
  * Tool calls route to [agentRunner] (full agent/tools), result returned
  * as toolResponse so spoken actions actually execute, incl. background
- * (hosted by the mic FGS service).
+ * (hosted by the mic FGS service). [agentRunner] receives
+ * (modelRequest, userTranscript, progress): the run_agent_task
+ * request arg is authored by the Live model, so browser intent
+ * must be detected on the user's final input transcript alone —
+ * a model paraphrase like "open GitHub in the browser" must not
+ * unlock browse_* the user never explicitly asked for.
  */
 class GeminiLiveClient(
     context: Context,
     private val models: List<String>,
     private val keyProvider: (excludeIds: Set<String>) -> LiveKeyLease?,
-    private val agentRunner: suspend (String, (String) -> Unit) -> String,
+    private val agentRunner:
+        suspend (String, String, (String) -> Unit) -> String,
 ) : GeminiLiveTransport {
 
     @Suppress("unused")
@@ -831,6 +837,11 @@ class GeminiLiveClient(
                     ?.takeIf { it.isNotBlank() }
                     ?.take(GeminiLiveProtocol.MAX_TRANSCRIPT_CHARS)
                     ?: inputBuf.toString()
+                // Snapshot the final user transcript NOW, alongside
+                // the model-authored request: it is the only text
+                // browser intent may be detected on downstream
+                // (blank = no explicit browser ask = no browse_*).
+                val userTranscript = inputBuf.toString().trim()
                 // A resent functionCall must not run the agent twice.
                 val duplicate = id.isNotEmpty() && synchronized(seenToolCallIds) {
                     val seen = !seenToolCallIds.add(id)
@@ -839,7 +850,9 @@ class GeminiLiveClient(
                     }
                     seen
                 }
-                if (!duplicate) handleToolCall(id, name, request)
+                if (!duplicate) {
+                    handleToolCall(id, name, request, userTranscript)
+                }
             }
         }
         obj.optJSONObject("toolCallCancellation")?.optJSONArray("ids")?.let { ids ->
@@ -922,7 +935,12 @@ class GeminiLiveClient(
             GeminiLiveProtocol.toolResponseJson(id, name, result),
         ) == true
 
-    private fun handleToolCall(id: String, name: String, request: String) {
+    private fun handleToolCall(
+        id: String,
+        name: String,
+        request: String,
+        userTranscript: String,
+    ) {
         val intent = VoiceCommands.classify(request)
         if (sourceSocket != null && socket == null) return
         when {
@@ -969,7 +987,9 @@ class GeminiLiveClient(
               toolMutex.withLock {
                 toolRunning = true
                 try {
-                    val result = agentRunner(request) { progress ->
+                    val result = agentRunner(
+                        request, userTranscript,
+                    ) { progress ->
                         if (!stopped.get()) {
                             listener?.onCallStatus(
                                 "Live call",

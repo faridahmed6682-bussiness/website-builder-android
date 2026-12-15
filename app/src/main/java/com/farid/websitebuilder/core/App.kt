@@ -213,6 +213,17 @@ class App : Application() {
         LiveCallBridge.richReplyProvider = { spoken, progress ->
             liveReplyRich(spoken, progress)
         }
+        // Gemini Live run_agent_task: spoken is the MODEL's
+        // paraphrase (task text); userTranscript is what the user
+        // actually said and is the only text browser intent may
+        // be detected on.
+        LiveCallBridge.liveAgentTaskProvider =
+            { spoken, userTranscript, progress ->
+                liveReplyRich(
+                    spoken, progress,
+                    browserIntentText = userTranscript,
+                )
+            }
         LiveCallBridge.liveModelOrderProvider = {
             ModelCatalog.liveCallOrder(
                 Prefs.get(this).pinnedModelProvider,
@@ -822,6 +833,12 @@ class App : Application() {
     private suspend fun liveReplyRich(
         spoken: String,
         progress: (String) -> Unit = {},
+        // Non-null only on the Gemini Live run_agent_task path,
+        // where [spoken] is model-authored: the final user
+        // transcript, and the only text browser intent may be
+        // detected on. Tap-to-talk leaves it null ([spoken] is
+        // the user's own recognized words).
+        browserIntentText: String? = null,
     ): LiveCallReply {
         val sessionId = callSessionId()
         // Same GENERAL-build upgrade as typed turns.
@@ -860,6 +877,7 @@ class App : Application() {
                         mode, scaffoldSuffix,
                     ),
                     persist = true,
+                    browserIntentText = browserIntentText,
                 ),
             ) { event ->
                 // Progress feeds the bridge, so the user can ask by

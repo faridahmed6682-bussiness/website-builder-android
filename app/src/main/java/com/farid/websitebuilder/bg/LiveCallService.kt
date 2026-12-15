@@ -45,6 +45,23 @@ object LiveCallBridge {
     var richReplyProvider:
         (suspend (String, (String) -> Unit) -> LiveCallReply)? = null
 
+    /**
+     * Gemini Live run_agent_task ONLY: (modelRequest,
+     * userTranscript, progress). The request arg is authored by
+     * the Live model (paraphrase), so it must never be the text
+     * browser intent is detected on — [userTranscript] is the
+     * final input transcription of what the user actually said,
+     * and core passes it through as the turn's browserIntentText.
+     * Tap-to-talk keeps using [richReplyProvider] (its text IS
+     * the user's). No fallback to the rich/plain providers here:
+     * unwired means the task does not run, rather than running
+     * with model text unlocking browse_*.
+     */
+    @Volatile
+    var liveAgentTaskProvider:
+        (suspend (String, String, (String) -> Unit) -> LiveCallReply)? =
+        null
+
     @Volatile
     var listener: LiveCallListener? = null
 
@@ -493,18 +510,18 @@ class LiveCallService : Service() {
                         context = this,
                         models = models,
                         keyProvider = keyProvider,
-                        agentRunner = { request, progress ->
+                        agentRunner = { request, userTranscript, progress ->
                             // Progress feeds the call notification/panel
                             // status via the client; discarding it left
                             // a long Live build showing "Working on it…".
-                            val rich = LiveCallBridge.richReplyProvider
-                            if (rich != null) {
-                                rich(request, progress).text
-                            } else {
-                                LiveCallBridge.replyProvider
-                                    ?.invoke(request, progress)
-                                    ?: "Assistant is not ready yet."
-                            }
+                            // request is the model's paraphrase (task
+                            // text); userTranscript — what the user
+                            // actually said — rides alongside so
+                            // browser intent is detected on it alone.
+                            LiveCallBridge.liveAgentTaskProvider
+                                ?.invoke(request, userTranscript, progress)
+                                ?.text
+                                ?: "Assistant is not ready yet."
                         },
                     ),
                 )

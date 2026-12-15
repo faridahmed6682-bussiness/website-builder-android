@@ -3,6 +3,7 @@ package com.farid.websitebuilder.browser
 import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.net.BrowserIntent
 import com.farid.websitebuilder.net.BrowserIntentKind
+import com.farid.websitebuilder.net.Providers
 
 /**
  * Tool routing for one browser-work turn (screenshot bug:
@@ -34,6 +35,39 @@ import com.farid.websitebuilder.net.BrowserIntentKind
  * unreachable when browse_* was never advertised.
  */
 object BrowserTurnPolicy {
+
+    /**
+     * The browser intent that may unlock browse_* for one turn.
+     *
+     * [browserIntentText] is the ONLY text detection may read when
+     * it is non-null — even when blank. Gemini Live's
+     * run_agent_task request is model-authored paraphrase, so the
+     * live path passes the user's final input transcript here: a
+     * model-invented "open GitHub in the browser" must not unlock
+     * browsing the user never asked for, and an explicit spoken
+     * browser ask unlocks it even when the paraphrase drops the
+     * word "browser". Null (typed and tap-to-talk turns, where
+     * [userText] IS the user's own words) detects on [userText],
+     * exactly as before.
+     */
+    fun intentFor(
+        userText: String,
+        browserIntentText: String?,
+    ): BrowserIntent? =
+        Providers.detectBrowserIntent(browserIntentText ?: userText)
+
+    /**
+     * [allowed] for a turn with [intent]: narrowed by
+     * [restrictedNames] when there is one; with NO explicit
+     * browser intent every browse_* tool is stripped (owner rule:
+     * browser only when explicitly told), so the model cannot
+     * open it on its own for GitHub/PR or any other work.
+     */
+    fun allowedNames(
+        allowed: Set<String>,
+        intent: BrowserIntent?,
+    ): Set<String> = intent?.let { restrictedNames(allowed, it) }
+        ?: (allowed - ToolDefs.BROWSER_TOOLS)
 
     /**
      * [allowed] narrowed for [intent]. A mixed browser+coding turn

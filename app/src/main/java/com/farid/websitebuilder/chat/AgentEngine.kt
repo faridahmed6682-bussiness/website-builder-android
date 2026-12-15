@@ -355,6 +355,18 @@ data class TurnRequest(
      * never from user text.
      */
     val resumeContext: String? = null,
+    /**
+     * Text browser intent may be detected on, when [userText] is
+     * NOT the user's own words. Gemini Live's run_agent_task
+     * request is model-authored paraphrase: the live path sets
+     * this to the user's final input transcript (possibly blank),
+     * and detection reads ONLY it — a model-invented "open GitHub
+     * in the browser" cannot unlock browse_* the user never
+     * asked for, while an explicit spoken browser ask still
+     * does. Null (typed / tap-to-talk) detects on [userText].
+     * See BrowserTurnPolicy.intentFor.
+     */
+    val browserIntentText: String? = null,
 )
 
 data class TurnResult(
@@ -1072,10 +1084,17 @@ class AgentEngine(
             // not call tools at all). A mixed browser+coding turn
             // keeps its tier and full toolset; only surface +
             // directive apply.
+            // Detection reads the user's own words only: on the
+            // Gemini Live path userText is the model's paraphrase
+            // and browserIntentText carries the final user
+            // transcript (intentFor); typed/tap-to-talk pass null
+            // and detect on userText as before.
             val browserIntent = if (casualDirect) {
                 null
             } else {
-                Providers.detectBrowserIntent(request.userText)
+                BrowserTurnPolicy.intentFor(
+                    request.userText, request.browserIntentText,
+                )
             }
             var effectiveTaskClass = when {
                 casualDirect -> TaskClass.CHAT
@@ -1136,9 +1155,9 @@ class AgentEngine(
             // turn with no explicit browser intent does not even
             // offer browse_* tools; the model cannot open the
             // browser on its own for GitHub/PR or any other work.
-            val allowedToolNames = browserIntent?.let {
-                BrowserTurnPolicy.restrictedNames(modeToolNames, it)
-            } ?: (modeToolNames - ToolDefs.BROWSER_TOOLS)
+            val allowedToolNames = BrowserTurnPolicy.allowedNames(
+                modeToolNames, browserIntent,
+            )
             val forcedFirstTool = browserIntent?.let {
                 BrowserTurnPolicy.forcedFirstTool(it, allowedToolNames)
             }

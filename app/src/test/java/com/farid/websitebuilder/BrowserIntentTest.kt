@@ -373,4 +373,90 @@ class BrowserIntentTest {
         assertTrue(restricted.none { it in ToolDefs.LOCAL_FILE_TOOLS })
         assertNull(BrowserTurnPolicy.forcedFirstTool(intent, restricted))
     }
+
+    private fun coderAllowedWithBrowser(): Set<String> =
+        ToolDefs.allowedNames(
+            mode = AgentMode.CODER,
+            includeBrowser = true,
+            includeDelegate = true,
+            includeWebSearch = true,
+            includeGitHub = true,
+            includeAskQuestion = true,
+            includeSkills = true,
+        )
+
+    @Test
+    fun liveModelParaphraseCannotUnlockBrowser() {
+        // Gemini Live blocker: run_agent_task's request arg is
+        // model-authored. The user asked for GitHub work; the
+        // model paraphrased it as a browser ask. Detection must
+        // read the final user transcript only, so no browse_*
+        // tool is offered (GitHub/file tools stay).
+        val modelRequest = "open GitHub in the browser and check the PR"
+        // Sanity: the paraphrase alone WOULD have unlocked it.
+        assertNotNull(Providers.detectBrowserIntent(modelRequest))
+        for (transcript in listOf(
+            "GitHub-এ PR-টা চেক করো",
+            "check the pull request on GitHub",
+            "",
+        )) {
+            val intent = BrowserTurnPolicy.intentFor(
+                userText = modelRequest,
+                browserIntentText = transcript,
+            )
+            assertNull(transcript, intent)
+            val allowed = BrowserTurnPolicy.allowedNames(
+                coderAllowedWithBrowser(), intent,
+            )
+            assertTrue(
+                transcript,
+                allowed.none { it in ToolDefs.BROWSER_TOOLS },
+            )
+            assertTrue(
+                transcript,
+                allowed.any { it in ToolDefs.GITHUB_TOOLS },
+            )
+        }
+    }
+
+    @Test
+    fun liveExplicitSpokenBrowserAskStillUnlocks() {
+        // The user explicitly said browser; the model's
+        // paraphrase dropped the word. The transcript verdict
+        // wins and browse_* is offered (restricted sole ask).
+        val intent = BrowserTurnPolicy.intentFor(
+            userText = "check the pull request on GitHub",
+            browserIntentText = "ব্রাউজারে GitHub খোলো",
+        )
+        assertNotNull(intent)
+        assertEquals("https://github.com", intent!!.url)
+        val allowed = BrowserTurnPolicy.allowedNames(
+            coderAllowedWithBrowser(), intent,
+        )
+        assertTrue(ToolDefs.BROWSER_TOOLS.all { it in allowed })
+        assertEquals(
+            ToolDefs.BROWSE_NAVIGATE,
+            BrowserTurnPolicy.forcedFirstTool(intent, allowed),
+        )
+    }
+
+    @Test
+    fun typedAndTapToTalkDetectionUnchanged() {
+        // browserIntentText == null: userText is the user's own
+        // words, detection behaves exactly as before.
+        assertNotNull(
+            BrowserTurnPolicy.intentFor("ব্রাউজার খোলো", null),
+        )
+        assertNull(
+            BrowserTurnPolicy.intentFor(
+                "check the pull request on GitHub", null,
+            ),
+        )
+        val noIntentAllowed = BrowserTurnPolicy.allowedNames(
+            coderAllowedWithBrowser(), null,
+        )
+        assertTrue(
+            noIntentAllowed.none { it in ToolDefs.BROWSER_TOOLS },
+        )
+    }
 }
