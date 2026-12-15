@@ -4,6 +4,8 @@ import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.text.InputType
 import android.view.Gravity
@@ -19,10 +21,12 @@ import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.fragment.app.DialogFragment
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentManager
 import androidx.lifecycle.lifecycleScope
+import com.farid.websitebuilder.R
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -431,6 +435,7 @@ private class KeysPanel(
     context: Context,
     private val scope: CoroutineScope,
 ) {
+    private val uiContext: Context = context
     private val appContext: Context = context.applicationContext
 
     // Built on IO in init (audit M6): ESP creation + pool prune hit
@@ -469,8 +474,10 @@ private class KeysPanel(
                 context,
                 "Keys are stored encrypted only on this phone. " +
                     "The full key is never shown — only the provider prefix is visible.",
-                14f,
-            )
+                13f,
+                colorRes = R.color.text_secondary,
+            ),
+            matchWrap(topMargin = dp(4)),
         )
 
         bulkInput = EditText(context).apply {
@@ -489,6 +496,11 @@ private class KeysPanel(
                 InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             minLines = 3
             gravity = Gravity.TOP or Gravity.START
+            textSize = 14f
+            setTextColor(color(R.color.text_primary))
+            setHintTextColor(color(R.color.text_hint))
+            background = cardDrawable(R.color.surface_container_low, R.color.outline_variant, 12)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
         }
         column.addView(bulkInput, matchWrap(topMargin = dp(12)))
@@ -497,11 +509,20 @@ private class KeysPanel(
             hint = "Gmail / group for unlabelled keys (optional) — e.g. gmail1"
             inputType = InputType.TYPE_CLASS_TEXT or
                 InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            textSize = 14f
+            minimumHeight = dp(48)
+            setTextColor(color(R.color.text_primary))
+            setHintTextColor(color(R.color.text_hint))
+            background = cardDrawable(R.color.surface_container_low, R.color.outline_variant, 12)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
         }
         column.addView(groupInput, matchWrap(topMargin = dp(8)))
 
         providerSpinner = Spinner(context).apply {
+            minimumHeight = dp(48)
+            background = cardDrawable(R.color.surface_container_low, R.color.outline_variant, 12)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
             adapter = ArrayAdapter(
                 context,
                 android.R.layout.simple_spinner_dropdown_item,
@@ -519,9 +540,15 @@ private class KeysPanel(
 
         addButton = Button(context).apply {
             text = "Add keys"
+            isAllCaps = false
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            minimumHeight = dp(48)
+            setTextColor(color(R.color.on_primary))
+            background = cardDrawable(R.color.primary, R.color.primary, 12)
             setOnClickListener { onAddClicked() }
         }
-        column.addView(addButton, matchWrap(topMargin = dp(8)))
+        column.addView(addButton, matchWrap(topMargin = dp(10)))
 
         column.addView(
             text(
@@ -537,26 +564,33 @@ private class KeysPanel(
                     "The clipboard is cleared after adding, but the key may remain in " +
                     "your keyboard's clipboard history.",
                 12f,
+                colorRes = R.color.text_secondary,
             ),
-            matchWrap(topMargin = dp(8)),
+            matchWrap(topMargin = dp(10)),
         )
 
-        statusText = text(context, "", 14f)
-        column.addView(statusText, matchWrap(topMargin = dp(12)))
+        statusText = text(context, "", 13f, colorRes = R.color.text_secondary)
+        column.addView(statusText, matchWrap(topMargin = dp(10)))
 
         column.addView(
             text(context, "Saved keys", 16f, bold = true),
-            matchWrap(topMargin = dp(16)),
+            matchWrap(topMargin = dp(14)),
         )
         listContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
         }
-        column.addView(listContainer, matchWrap())
+        column.addView(listContainer, matchWrap(topMargin = dp(8)))
 
         // Manual quarantine purge (audit M9): other accounts' saved
         // keys must be deletable without signing back in as them.
         purgeButton = Button(context).apply {
             text = "Delete saved keys from other accounts"
+            isAllCaps = false
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            minimumHeight = dp(48)
+            setTextColor(color(R.color.on_error_container))
+            background = cardDrawable(R.color.error_container, R.color.error, 12)
             isEnabled = false
             setOnClickListener { onPurgeClicked() }
         }
@@ -945,7 +979,15 @@ private class KeysPanel(
 
     private fun keyRow(context: Context, status: KeyStatus, nowMs: Long): View {
         val key = status.key
-        val row = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardDrawable(R.color.surface, R.color.outline_variant, 14)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(10) }
+        }
 
         val title = buildString {
             append(key.provider.displayName)
@@ -954,8 +996,16 @@ private class KeysPanel(
             if (key.group.isNotBlank()) append("  •  Group: ").append(key.group)
             if (key.label.isNotBlank()) append("  •  ").append(key.label)
         }
+        val statusColorRes = when {
+            key.disabled || status.limitKind == KeyLimitKind.DISABLED -> R.color.error
+            status.isParked(nowMs) -> R.color.warning
+            else -> R.color.success
+        }
         row.addView(text(context, title, 15f, bold = true))
-        row.addView(text(context, statusLine(status, nowMs), 13f))
+        row.addView(
+            text(context, statusLine(status, nowMs), 13f, colorRes = statusColorRes),
+            matchWrap(topMargin = dp(4)),
+        )
 
         val buttons = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -964,6 +1014,13 @@ private class KeysPanel(
         val testButton = Button(context).apply {
             text = if (testing) "Testing…" else "Test"
             isEnabled = !testing
+            isAllCaps = false
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            minimumHeight = dp(48)
+            setTextColor(color(R.color.on_secondary_container))
+            background = cardDrawable(R.color.secondary_container, R.color.outline_variant, 10)
+            setPadding(dp(14), 0, dp(14), 0)
             setOnClickListener { onTestClicked(status, this) }
         }
         buttons.addView(testButton, wrapWrap())
@@ -974,6 +1031,13 @@ private class KeysPanel(
             val enableButton = Button(context).apply {
                 text = "Enable"
                 isEnabled = !testing
+                isAllCaps = false
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                minimumHeight = dp(48)
+                setTextColor(color(R.color.on_primary))
+                background = cardDrawable(R.color.primary, R.color.primary, 10)
+                setPadding(dp(14), 0, dp(14), 0)
                 setOnClickListener {
                     scope.launch {
                         try {
@@ -1015,15 +1079,28 @@ private class KeysPanel(
                     }
                 }
             }
-            buttons.addView(enableButton, wrapWrap())
+            buttons.addView(
+                enableButton,
+                wrapWrap().apply { marginStart = dp(8) },
+            )
         }
         val deleteButton = Button(context).apply {
             text = "Delete"
             isEnabled = !testing
+            isAllCaps = false
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            minimumHeight = dp(48)
+            setTextColor(color(R.color.on_error_container))
+            background = cardDrawable(R.color.error_container, R.color.error, 10)
+            setPadding(dp(14), 0, dp(14), 0)
             setOnClickListener { onDeleteClicked(status) }
         }
-        buttons.addView(deleteButton, wrapWrap())
-        row.addView(buttons, matchWrap(topMargin = dp(4)))
+        buttons.addView(
+            deleteButton,
+            wrapWrap().apply { marginStart = dp(8) },
+        )
+        row.addView(buttons, matchWrap(topMargin = dp(10)))
         return row
     }
 
@@ -1331,15 +1408,30 @@ private class KeysPanel(
         }
     }
 
+    private fun color(resId: Int): Int = ContextCompat.getColor(uiContext, resId)
+
+    private fun cardDrawable(
+        fillColorRes: Int,
+        strokeColorRes: Int,
+        radiusDp: Int,
+    ): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(radiusDp).toFloat()
+        setColor(color(fillColorRes))
+        setStroke(dp(1), color(strokeColorRes))
+    }
+
     private fun text(
         context: Context,
         value: String,
         sizeSp: Float,
         bold: Boolean = false,
+        colorRes: Int? = null,
     ): TextView = TextView(context).apply {
         text = value
         textSize = sizeSp
-        if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+        setTextColor(ContextCompat.getColor(context, colorRes ?: R.color.text_primary))
+        if (bold) setTypeface(typeface, Typeface.BOLD)
     }
 
     private fun dp(value: Int): Int =

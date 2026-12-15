@@ -86,6 +86,32 @@ class ConnectorsFragment : Fragment() {
         return createConnectorsView(requireContext(), store, config, lifecycleScope)
     }
 
+    override fun onResume() {
+        super.onResume()
+        val ctx = context ?: return
+        if (!::store.isInitialized) store = ConnectorStore(ctx)
+        if (!::config.isInitialized) config = ConnectorConfig(ctx)
+        val status = store.status(Connectors.GITHUB.id)
+        if (status.connected && !status.verified &&
+            !(status.expired && !status.expiredButRefreshable) &&
+            tryAcquireConnectorUiAction(connectorUiInFlight, "verify:" + Connectors.GITHUB.id)
+        ) {
+            lifecycleScope.launch {
+                try {
+                    val updated = GitHubOAuth(ctx.applicationContext, store, config).reverify()
+                    if (isAdded && updated.verified) {
+                        toast(ctx, gitHubConnectedToast(updated))
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                } finally {
+                    connectorUiInFlight.remove("verify:" + Connectors.GITHUB.id)
+                }
+            }
+        }
+    }
+
     override fun onDestroyView() {
         // Rotation / host recreation destroys the activity window a
         // connector dialog is attached to, but AlertDialog does not
@@ -167,6 +193,7 @@ fun createConnectorsView(
             text = "Connectors"
             textSize = 22f
             setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
         })
         list.addView(TextView(context).apply {
             text = "The agent can use connected and verified services. " +
@@ -180,7 +207,8 @@ fun createConnectorsView(
                 "account you sign in with. " +
                 GOOGLE_CONTENT_DISCLOSURE_BN
             textSize = 13f
-            setPadding(0, dp(context, 4), 0, dp(context, 12))
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setPadding(0, dp(context, 4), 0, dp(context, 14))
         })
         for (def in Connectors.ALL) {
             list.addView(connectorCard(context, def, store, config, scope, ::render))
@@ -189,21 +217,39 @@ fun createConnectorsView(
         // labelled as such, never as on-device connectors. Status
         // is the bridge's last honest snapshot (tool count or the
         // plain-words reason there are none).
-        list.addView(TextView(context).apply {
+        val mcpCard = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(context, 14).toFloat()
+                setColor(ContextCompat.getColor(context, R.color.surface_container_low))
+                setStroke(
+                    dp(context, 1),
+                    ContextCompat.getColor(context, R.color.outline_variant),
+                )
+            }
+            setPadding(dp(context, 14), dp(context, 12), dp(context, 14), dp(context, 12))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(context, 6); bottomMargin = dp(context, 12) }
+        }
+        mcpCard.addView(TextView(context).apply {
             text = "MCP সার্ভার (সাইটের মাধ্যমে)"
-            textSize = 18f
+            textSize = 17f
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(0, dp(context, 16), 0, dp(context, 4))
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            setPadding(0, 0, 0, dp(context, 4))
         })
-        list.addView(TextView(context).apply {
+        mcpCard.addView(TextView(context).apply {
             text = "GitHub, Supabase, Context7, Sequential Thinking, " +
                 "Stripe, Sentry, Search Console ও Railway MCP টুল " +
                 "সাইটে চলে; এই ফোন থেকে শুধু ডাকা হয়। চালু/বন্ধ ও " +
                 "চাবি সাইটের Keys → MCP Servers থেকে ঠিক করা যায়।\n" +
                 McpBridgeStatus.statusLineBn()
             textSize = 13f
-            setPadding(0, dp(context, 4), 0, dp(context, 12))
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
         })
+        list.addView(mcpCard)
         if (!mcpRefreshStarted) {
             mcpRefreshStarted = true
             scope.launch {
@@ -409,10 +455,13 @@ private fun connectorCard(
         text = def.name
         textSize = 17f
         setTypeface(typeface, Typeface.BOLD)
+        setTextColor(ContextCompat.getColor(context, R.color.text_primary))
     })
     card.addView(TextView(context).apply {
         text = def.descriptionBn
         textSize = 13f
+        setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+        setPadding(0, dp(context, 2), 0, 0)
     })
     val isGitHub = def.id == Connectors.GITHUB.id
     // Built-in Nexus Agent 6682 GitHub App client id: one-click
@@ -825,6 +874,14 @@ private fun connectorCard(
         })
     }
     if (isGitHub) {
+        if (context is androidx.fragment.app.FragmentActivity) {
+            buttons.add(AppCompatButton(context).apply {
+                text = "GitHub sync"
+                setOnClickListener {
+                    com.farid.websitebuilder.ui.GitHubSyncUi.showFromHost(context)
+                }
+            })
+        }
         // Nexus Agent 6682 GitHub App installation: choose which
         // repositories the app may access (one tap, GitHub page).
         buttons.add(AppCompatButton(context).apply {
@@ -851,6 +908,31 @@ private fun connectorCard(
             orientation = LinearLayout.HORIZONTAL
         }
         for ((index, button) in chunk.withIndex()) {
+            val label = button.text?.toString().orEmpty()
+            val (fillRes, strokeRes, textRes) = when {
+                label == "Disconnect" ->
+                    Triple(R.color.error_container, R.color.error, R.color.on_error_container)
+                label == "Coming soon" ->
+                    Triple(R.color.surface_container, R.color.outline_variant, R.color.text_hint)
+                label == "GitHub sync" ->
+                    Triple(R.color.secondary_container, R.color.btn_tonal_stroke, R.color.on_secondary_container)
+                label == "Connect" || label == "One-click connect" ||
+                    label == "Reconnect" || label == "Configure" ||
+                    label.startsWith("Connect ") || label.startsWith("Open ") ->
+                    Triple(R.color.primary, R.color.primary, R.color.on_primary)
+                else ->
+                    Triple(R.color.surface_container_low, R.color.outline_variant, R.color.text_primary)
+            }
+            button.isAllCaps = false
+            button.textSize = 13f
+            button.setTypeface(button.typeface, Typeface.BOLD)
+            button.setTextColor(ContextCompat.getColor(context, textRes))
+            button.background = GradientDrawable().apply {
+                cornerRadius = dp(context, 12).toFloat()
+                setColor(ContextCompat.getColor(context, fillRes))
+                setStroke(dp(context, 1), ContextCompat.getColor(context, strokeRes))
+            }
+            button.setPadding(dp(context, 12), dp(context, 8), dp(context, 12), dp(context, 8))
             button.maxLines = 1
             button.ellipsize = TextUtils.TruncateAt.END
             button.minHeight = dp(context, 48)
@@ -860,7 +942,7 @@ private fun connectorCard(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
                 ).apply {
                     if (index > 0) marginStart = dp(context, 8)
-                    topMargin = dp(context, 4)
+                    topMargin = dp(context, 6)
                 },
             )
         }

@@ -16,4 +16,7 @@
     <dimen name="composer_text_size">16sp</dimen>
     <dimen name="composer_radius">26dp</dimen>
     <dimen name="composer_min_height">52dp</dimen>
+    <dimen name="card_radius">14dp</dimen>
+    <dimen name="card_stroke_width">1dp</dimen>
+    <dimen name="toolbar_height">56dp</dimen>
 </resources>

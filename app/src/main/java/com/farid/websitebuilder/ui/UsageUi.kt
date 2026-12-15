@@ -506,7 +506,11 @@ private class UsageDialog(private val context: Context) {
     private fun color(resId: Int): Int = ContextCompat.getColor(context, resId)
     private val textPrimary get() = color(R.color.text_primary)
     private val textSecondary get() = color(R.color.text_secondary)
+    private val surface get() = color(R.color.surface)
     private val surfaceContainer get() = color(R.color.surface_container)
+    private val outlineVariant get() = color(R.color.outline_variant)
+    private val primaryContainer get() = color(R.color.primary_container)
+    private val onPrimaryContainer get() = color(R.color.on_primary_container)
     private val success get() = color(R.color.success)
     private val warning get() = color(R.color.warning)
     private val error get() = color(R.color.error)
@@ -740,12 +744,18 @@ private class UsageDialog(private val context: Context) {
                             "Show all ${providerTotal.rows.size} keys" +
                                 " ($hidden more)"
                         },
-                        14f,
-                        color(R.color.primary),
+                        13f,
+                        onPrimaryContainer,
                         bold = true,
                     ).apply {
                         gravity = android.view.Gravity.CENTER
                         minimumHeight = dp(48)
+                        setPadding(dp(14), dp(8), dp(14), dp(8))
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.RECTANGLE
+                            cornerRadius = dp(12).toFloat()
+                            setColor(primaryContainer)
+                        }
                         isClickable = true
                         isFocusable = true
                         contentDescription = text
@@ -762,7 +772,7 @@ private class UsageDialog(private val context: Context) {
                             lastReport?.let { render(it) }
                         }
                     },
-                    matchWrap(topDp = 6),
+                    matchWrap(topDp = 8),
                 )
             }
         }
@@ -1029,15 +1039,16 @@ private class UsageDialog(private val context: Context) {
         orientation = LinearLayout.VERTICAL
         background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(12).toFloat()
-            setColor(surfaceContainer)
+            cornerRadius = dp(14).toFloat()
+            setColor(surface)
+            setStroke(dp(1), outlineVariant)
         }
-        setPadding(dp(12), dp(10), dp(12), dp(10))
+        setPadding(dp(14), dp(12), dp(14), dp(12))
         addView(label(title, 14f, titleColor, bold = true))
         for (line in lines) {
             addView(
                 label(line, 13f, textSecondary),
-                matchWrap(topDp = 3),
+                matchWrap(topDp = 4),
             )
         }
     }

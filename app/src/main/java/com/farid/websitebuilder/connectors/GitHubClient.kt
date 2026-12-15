@@ -473,6 +473,85 @@ class GitHubClient(
                 "GitHub repo response missing default_branch",
             )
 
+    /** List branch names on [owner]/[repo] (capped to one page of [perPage]). */
+    suspend fun listBranches(
+        owner: String,
+        repo: String,
+        perPage: Int = 50,
+    ): List<String> {
+        val arr = request(
+            "GET",
+            "${repoPath(owner, repo)}/branches?per_page=${perPage.coerceIn(1, 100)}",
+        ).asArray()
+        return arr.mapNotNull { item ->
+            item.asObjectOrNull()?.str("name")?.takeIf { it.isNotBlank() }
+        }
+    }
+
+    /** Create a repository under the signed-in GitHub user (`POST /user/repos`). */
+    suspend fun createRepository(
+        name: String,
+        privateRepo: Boolean,
+        description: String = "Website built with Website Builder",
+    ): GitHubRepo {
+        require(REPO.matches(name)) { "Invalid GitHub repository name" }
+        val json = request(
+            "POST",
+            "/user/repos",
+            body = mapOf(
+                "name" to name,
+                "private" to privateRepo,
+                "auto_init" to true,
+                "description" to description.take(250),
+            ),
+        ).asObject()
+        val fullName = json.str("full_name")
+            ?: throw GitHubException(0, "GitHub create-repo response missing full_name")
+        val ownerPart = fullName.substringBefore('/', "")
+        val namePart = fullName.substringAfter('/', "")
+        return GitHubRepo(
+            fullName = fullName,
+            owner = json.obj("owner")?.str("login")
+                ?.takeIf { isValidGitHubLogin(it) } ?: ownerPart,
+            name = json.str("name")?.takeIf { REPO.matches(it) } ?: namePart,
+            private = json.bool("private") ?: privateRepo,
+            defaultBranch = json.str("default_branch")?.takeIf { it.isNotBlank() } ?: "main",
+            htmlUrl = safeGitHubUrl(json.str("html_url")),
+            description = json.str("description"),
+            updatedAt = json.str("updated_at"),
+        )
+    }
+
+    /**
+     * Read recursive blob SHA-1s (`path -> sha`) at [branchOrSha] for accurate
+     * client-side change detection. Returns `emptyMap() to false` if the branch
+     * does not exist yet (404), or `(map, true)` if GitHub truncated the tree.
+     */
+    suspend fun repoTreeBlobShas(
+        owner: String,
+        repo: String,
+        branchOrSha: String,
+    ): Pair<Map<String, String>, Boolean> {
+        requireValidGitRefName(branchOrSha)
+        val headSha = branchSha(owner, repo, branchOrSha) ?: return emptyMap<String, String>() to false
+        val headCommit = request("GET", "${repoPath(owner, repo)}/git/commits/${headSha.requireSha()}").asObject()
+        val baseTreeSha = headCommit.obj("tree")?.str("sha") ?: return emptyMap<String, String>() to false
+        val treeJson = request(
+            "GET",
+            "${repoPath(owner, repo)}/git/trees/${baseTreeSha.requireSha()}?recursive=1",
+        ).asObject()
+        val truncated = treeJson.bool("truncated") == true
+        val map = LinkedHashMap<String, String>()
+        for (item in treeJson["tree"].asArray()) {
+            val obj = item.asObjectOrNull() ?: continue
+            if (obj.str("type") != "blob") continue
+            val path = obj.str("path") ?: continue
+            val sha = obj.str("sha") ?: continue
+            map[path] = sha
+        }
+        return map to truncated
+    }
+
     /** HEAD sha of [branch], or null if the branch does not exist. */
     suspend fun branchSha(owner: String, repo: String, branch: String): String? {
         requireValidGitRefName(branch)

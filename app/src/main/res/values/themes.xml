@@ -178,4 +178,11 @@
         <item name="cornerRadius">12dp</item>
     </style>
 
+    <style name="Widget.WebsiteBuilder.Button.SmallTonal" parent="Widget.WebsiteBuilder.Button.Tonal">
+        <item name="cornerRadius">24dp</item>
+        <item name="android:paddingStart">14dp</item>
+        <item name="android:paddingEnd">14dp</item>
+        <item name="android:textSize">12sp</item>
+    </style>
+
 </resources>

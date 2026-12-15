@@ -486,9 +486,11 @@ internal class WorkingPanelView(
             text = "Share"
             textSize = 13f
             isAllCaps = false
-            cornerRadius = dp(12)
-            backgroundTintList = ColorStateList.valueOf(color(R.color.surface_container_high))
-            setTextColor(color(R.color.text_primary))
+            cornerRadius = dp(14)
+            strokeWidth = dp(1)
+            strokeColor = ColorStateList.valueOf(color(R.color.outline_variant))
+            backgroundTintList = ColorStateList.valueOf(color(R.color.surface_container_low))
+            setTextColor(color(R.color.primary))
             contentDescription = "Share today's tasks"
             setOnClickListener { onShare() }
         }
@@ -2340,8 +2342,13 @@ internal class WorkingPanelView(
     private fun cardRow(): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        background = rounded(color(R.color.surface_container), 14)
-        setPadding(dp(12), dp(10), dp(12), dp(10))
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(14).toFloat()
+            setColor(color(R.color.surface_container_low))
+            setStroke(dp(1), color(R.color.outline_variant))
+        }
+        setPadding(dp(14), dp(12), dp(14), dp(12))
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -2504,13 +2511,15 @@ internal class WorkingPanelView(
         this.text = text
         textSize = 14f
         isAllCaps = false
-        cornerRadius = dp(12)
+        cornerRadius = dp(14)
         if (filled) {
             backgroundTintList = ColorStateList.valueOf(color(R.color.primary))
             setTextColor(color(R.color.on_primary))
         } else {
             backgroundTintList =
-                ColorStateList.valueOf(color(R.color.surface_container_high))
+                ColorStateList.valueOf(color(R.color.surface_container_low))
+            strokeWidth = dp(1)
+            strokeColor = ColorStateList.valueOf(color(R.color.outline_variant))
             setTextColor(color(R.color.text_primary))
         }
         layoutParams = LinearLayout.LayoutParams(

@@ -43,8 +43,18 @@
     <string name="multi_agent">Multi-agent team</string>
 
     <!-- Chat / composer -->
+    <string name="empty_badge">AI STUDIO WORKSPACE</string>
     <string name="empty_title">What shall we build today?</string>
-    <string name="empty_body">Describe any website, online shop, dashboard or game below, or pick an example.</string>
+    <string name="empty_body">Describe any website, online shop, dashboard or game below, or start with a template.</string>
+    <string name="starter_1_title">Modern SaaS Landing Page</string>
+    <string name="starter_1_desc">Hero section, feature grid, pricing table and responsive navbar</string>
+    <string name="starter_1_prompt">Build a clean, modern SaaS landing page with a responsive navigation bar, hero section with CTA, 3-column feature grid, pricing table, and footer.</string>
+    <string name="starter_2_title">Online Storefront</string>
+    <string name="starter_2_desc">Product catalog, category filters, cart drawer and checkout preview</string>
+    <string name="starter_2_prompt">Build a responsive e-commerce storefront with category filter tabs, product cards, an interactive shopping cart drawer, and order summary.</string>
+    <string name="starter_3_title">Analytics Dashboard</string>
+    <string name="starter_3_desc">KPI metric cards, interactive charts, activity table and dark toggle</string>
+    <string name="starter_3_prompt">Build an interactive analytics dashboard with KPI summary cards, revenue chart, recent activity table, and light/dark theme toggle.</string>
     <string name="composer_hint">Describe what you want to build…</string>
     <string name="composer_hint_image">Describe the image in detail…</string>
     <string name="composer_hint_search">Search… (Google-grounded with your Gemini key; free fallback otherwise)</string>
@@ -220,6 +230,7 @@
     <string name="call_title">Live call</string>
     <string name="call_status_off">Call is off</string>
     <string name="files_title">Files</string>
+    <string name="files_github">GitHub</string>
     <string name="files_collapse_all">Collapse all</string>
     <string name="files_refresh">Refresh</string>
     <string name="files_project_empty">This project has no files yet.</string>

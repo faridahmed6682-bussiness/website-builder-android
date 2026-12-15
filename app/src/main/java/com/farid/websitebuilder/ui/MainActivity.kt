@@ -245,7 +245,7 @@ internal fun buildModelSelectorRows(
  *  - সেশন/বার্তার স্থায়ী সত্য chat/SessionStore-এর কাছে; এখানকার prefs শুধু
  *    UI ক্যাশ, যাতে সার্ভিস না থাকলেও স্ক্রিন খালি না দেখায়।
  */
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), GitHubSyncHost {
 
     private data class UiSession(val id: String, var title: String, var updatedAt: Long)
 
@@ -716,6 +716,18 @@ class MainActivity : AppCompatActivity() {
         tabLayout = findViewById(R.id.tabLayout)
         rvChat = findViewById(R.id.rvChat)
         emptyChat = findViewById(R.id.emptyChat)
+        listOf(
+            R.id.cardStarter1 to R.string.starter_1_prompt,
+            R.id.cardStarter2 to R.string.starter_2_prompt,
+            R.id.cardStarter3 to R.string.starter_3_prompt,
+        ).forEach { (cardId, promptRes) ->
+            findViewById<View>(cardId)?.setOnClickListener {
+                val prompt = getString(promptRes)
+                etComposer.setText(prompt)
+                etComposer.setSelection(prompt.length)
+                etComposer.requestFocus()
+            }
+        }
         etComposer = findViewById(R.id.etComposer)
         btnSend = findViewById(R.id.btnSend)
         tvStatus = findViewById(R.id.tvStatus)
@@ -1278,11 +1290,16 @@ class MainActivity : AppCompatActivity() {
             isClickable = false
             isFocusable = false
             textSize = 12f
-            setPadding(28, 12, 28, 12)
+            elevation = dp(4).toFloat()
+            setPadding(dp(14), dp(7), dp(14), dp(7))
             setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
             background = android.graphics.drawable.GradientDrawable().apply {
-                cornerRadius = 40f
+                cornerRadius = dp(20).toFloat()
                 setColor(ContextCompat.getColor(this@MainActivity, R.color.surface))
+                setStroke(
+                    dp(1).coerceAtLeast(1),
+                    ContextCompat.getColor(this@MainActivity, R.color.outline_variant),
+                )
             }
         }
         (findViewById<View>(android.R.id.content) as ViewGroup).addView(
@@ -2324,6 +2341,25 @@ class MainActivity : AppCompatActivity() {
                 else -> getString(R.string.send)
             }
             btnSend.contentDescription = btnSend.text
+            val mb = btnSend as? com.google.android.material.button.MaterialButton
+            when {
+                currentRunning -> {
+                    mb?.backgroundTintList = ContextCompat.getColorStateList(this, R.color.btn_danger_bg_selector)
+                    mb?.setTextColor(ContextCompat.getColorStateList(this, R.color.btn_danger_text_selector))
+                    mb?.setIconResource(0)
+                }
+                currentQueued -> {
+                    mb?.backgroundTintList = ContextCompat.getColorStateList(this, R.color.btn_tonal_bg_selector)
+                    mb?.setTextColor(ContextCompat.getColorStateList(this, R.color.btn_tonal_text_selector))
+                    mb?.setIconResource(0)
+                }
+                else -> {
+                    mb?.backgroundTintList = ContextCompat.getColorStateList(this, R.color.btn_primary_bg_selector)
+                    mb?.setTextColor(ContextCompat.getColorStateList(this, R.color.btn_primary_text_selector))
+                    mb?.setIconResource(R.drawable.ic_send)
+                    mb?.iconTint = ContextCompat.getColorStateList(this, R.color.btn_primary_text_selector)
+                }
+            }
         }
         if (::chatAdapter.isInitialized) {
             // In-chat working chip follows the open chat only;
@@ -2586,6 +2622,26 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    override fun currentGitHubSyncSession(): Pair<String, String>? {
+        val sessionId = currentSessionId.takeIf { it.isNotBlank() } ?: return null
+        val title = sessions.firstOrNull { it.id == sessionId }
+            ?.title?.takeIf { it.isNotBlank() } ?: "Project"
+        return sessionId to title
+    }
+
+    override fun openIntegrationsFromGitHubSync() {
+        tabLayout.getTabAt(TAB_CONNECTORS)?.select()
+    }
+
+    override fun openFilesFromGitHubSync() {
+        tabLayout.getTabAt(TAB_FILES)?.select()
+    }
+
+    override fun onGitHubSynced() {
+        previewFragment?.refresh()
+        filesFragment()?.refresh()
+    }
+
     @Deprecated("ProjectExportUi Save-ZIP picker result")
     override fun onActivityResult(
         requestCode: Int,
@@ -2743,7 +2799,24 @@ class MainActivity : AppCompatActivity() {
             inputType = InputType.TYPE_CLASS_TEXT or
                 InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             contentDescription = "Search models"
-            setPadding(dp(20), dp(10), dp(20), dp(10))
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+            setHintTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_hint))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(ContextCompat.getColor(this@MainActivity, R.color.surface_container_low))
+                setStroke(
+                    dp(1).coerceAtLeast(1),
+                    ContextCompat.getColor(this@MainActivity, R.color.outline_variant),
+                )
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                setMargins(dp(16), dp(8), dp(16), dp(8))
+            }
         }
         val empty = TextView(this).apply {
             text = "No model matches that search."
@@ -2844,10 +2917,18 @@ class MainActivity : AppCompatActivity() {
                 val column = root.getChildAt(1) as LinearLayout
                 val title = column.getChildAt(0) as TextView
                 val detail = column.getChildAt(1) as TextView
+                root.background = if (row.selected) {
+                    android.graphics.drawable.GradientDrawable().apply {
+                        shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                        setColor(ContextCompat.getColor(this@MainActivity, R.color.surface_container_high))
+                    }
+                } else {
+                    null
+                }
                 check.text = if (row.selected) "✓" else ""
                 check.setTextColor(
                     ContextCompat.getColor(
-                        this@MainActivity, R.color.success,
+                        this@MainActivity, R.color.primary,
                     ),
                 )
                 title.text = choice.title

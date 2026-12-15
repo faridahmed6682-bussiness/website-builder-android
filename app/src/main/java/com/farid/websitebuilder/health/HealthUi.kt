@@ -1,6 +1,8 @@
 package com.farid.websitebuilder.health
 
 import android.content.Context
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
@@ -10,9 +12,11 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.fragment.app.DialogFragment
 import androidx.fragment.app.FragmentManager
 import androidx.lifecycle.lifecycleScope
+import com.farid.websitebuilder.R
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -86,6 +90,7 @@ class HealthDialogFragment : DialogFragment() {
 }
 
 private class HealthPanel(context: Context) {
+    private val uiContext: Context = context
     private val appContext: Context = context.applicationContext
     private val store = HealthStore(appContext)
     private val checker = ApiHealthChecker(appContext)
@@ -125,16 +130,27 @@ private class HealthPanel(context: Context) {
                     "A check only requests the model list — no response is " +
                     "generated; even so, each check counts toward that key's usage " +
                     "for today, so limit tracking stays accurate.",
-                14f,
+                13f,
+                colorRes = R.color.text_secondary,
             ),
-            matchWrap(topMargin = dp(8)),
+            matchWrap(topMargin = dp(6)),
         )
 
-        summaryText = text(context, "", 14f)
+        summaryText = text(context, "", 14f).apply {
+            background = cardDrawable(R.color.surface_container, R.color.outline_variant, 14)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setLineSpacing(0f, 1.25f)
+        }
         column.addView(summaryText, matchWrap(topMargin = dp(12)))
 
         recheckButton = Button(context).apply {
             text = "Check again"
+            isAllCaps = false
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            minimumHeight = dp(48)
+            setTextColor(color(R.color.on_primary))
+            background = cardDrawable(R.color.primary, R.color.primary, 12)
             // Enabled once the stored snapshot has loaded, so a
             // tap cannot race the initial render.
             isEnabled = false
@@ -151,10 +167,10 @@ private class HealthPanel(context: Context) {
                 runCheck(manual = true)
             }
         }
-        column.addView(recheckButton, matchWrap(topMargin = dp(8)))
+        column.addView(recheckButton, matchWrap(topMargin = dp(10)))
 
-        progressText = text(context, "", 13f)
-        column.addView(progressText, matchWrap(topMargin = dp(4)))
+        progressText = text(context, "", 13f, colorRes = R.color.text_secondary)
+        column.addView(progressText, matchWrap(topMargin = dp(6)))
 
         listContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -363,7 +379,11 @@ private class HealthPanel(context: Context) {
     }
 
     private fun entryRow(context: Context, entry: HealthEntry, nowMs: Long): View {
-        val row = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardDrawable(R.color.surface, R.color.outline_variant, 14)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
         val title = buildString {
             append(entry.providerName)
             if (entry.kind == HealthKind.KEY) {
@@ -371,8 +391,17 @@ private class HealthPanel(context: Context) {
                 if (entry.group.isNotBlank()) append("  •  Group: ").append(entry.group)
             }
         }
+        val statusColor = when (entry.status) {
+            HealthStatus.OK -> R.color.success
+            HealthStatus.DEAD_401, HealthStatus.FORBIDDEN_403 -> R.color.error
+            HealthStatus.QUOTA_429, HealthStatus.SERVER_5XX, HealthStatus.TIMEOUT, HealthStatus.NETWORK -> R.color.warning
+            else -> R.color.text_secondary
+        }
         row.addView(text(context, title, 15f, bold = true))
-        row.addView(text(context, statusLine(entry, nowMs), 13f))
+        row.addView(
+            text(context, statusLine(entry, nowMs), 13f, colorRes = statusColor),
+            matchWrap(topMargin = dp(4)),
+        )
         return row
     }
 
@@ -437,15 +466,30 @@ private class HealthPanel(context: Context) {
         }
     }
 
+    private fun color(resId: Int): Int = ContextCompat.getColor(uiContext, resId)
+
+    private fun cardDrawable(
+        fillColorRes: Int,
+        strokeColorRes: Int,
+        radiusDp: Int,
+    ): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(radiusDp).toFloat()
+        setColor(color(fillColorRes))
+        setStroke(dp(1), color(strokeColorRes))
+    }
+
     private fun text(
         context: Context,
         value: String,
         sizeSp: Float,
         bold: Boolean = false,
+        colorRes: Int? = null,
     ): TextView = TextView(context).apply {
         text = value
         textSize = sizeSp
-        if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+        setTextColor(ContextCompat.getColor(context, colorRes ?: R.color.text_primary))
+        if (bold) setTypeface(typeface, Typeface.BOLD)
     }
 
     private fun dp(value: Int): Int =
