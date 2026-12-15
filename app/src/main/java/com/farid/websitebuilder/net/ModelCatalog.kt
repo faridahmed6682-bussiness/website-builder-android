@@ -32,15 +32,15 @@ data class ModelChoice(
 object ModelCatalog {
 
     /**
-     * Honest server-lane label: the site does not serve the
-     * /api/free proxy yet (see Providers.SITE_FREE flag), so a
-     * server row must never read as a working lane — pinning one
-     * falls back to the direct/own-key lanes behind it until the
-     * endpoint lands.
+     * Honest server-lane label: the site serves the /api/free
+     * proxy live (verified 2026-12-15, see
+     * Providers.SITE_FREE_PROXY_LIVE), but it needs sign-in —
+     * signed out, Auto skips these rows and the direct lanes
+     * behind them serve instead.
      */
-    const val SITE_PROXY_PENDING_DETAIL =
-        "Server free lane · site proxy pending/unavailable " +
-            "until /api/free — fallback only"
+    const val SITE_PROXY_LIVE_DETAIL =
+        "Server free lane · live via site /api/free proxy · " +
+            "sign-in required"
 
     /**
      * Selector note, matching Router.buildCandidates +
@@ -61,9 +61,10 @@ object ModelCatalog {
             "coding/planning. With free lanes off and a usable " +
             "own key, free lanes (including a free pin) are " +
             "skipped; with no usable own key they still run as " +
-            "the keyless fallback. Server free lanes are " +
-            "pending/unavailable until the site serves " +
-            "/api/free. Live models are for calls only."
+            "the keyless fallback. Server free lanes run " +
+            "through the site's live /api/free proxy and need " +
+            "sign-in; signed out, Auto skips them and direct " +
+            "lanes still run. Live models are for calls only."
 
     fun choices(): List<ModelChoice> =
         listOf(autoChoice()) + freeChoices() + ownChoices() + liveChoices()
@@ -92,7 +93,7 @@ object ModelCatalog {
                 if (direct) {
                     "Direct free lane · bypasses site proxy"
                 } else {
-                    SITE_PROXY_PENDING_DETAIL
+                    SITE_PROXY_LIVE_DETAIL
                 },
             )
             if (ref.model.isBlank()) notes += "model auto-discovered"
@@ -121,13 +122,12 @@ object ModelCatalog {
                 kind = ModelChoiceKind.FREE,
                 // Direct rows share a lane name with their server
                 // row; the suffix keeps the two pins distinct.
-                // Server rows carry the pending suffix so the
-                // header label of a pinned server lane is honest
-                // too, not only the selector detail line.
+                // Server rows are live now and carry no suffix;
+                // the detail line names the proxy + sign-in.
                 title = if (direct) {
                     "$baseTitle · direct"
                 } else {
-                    "$baseTitle · site proxy pending"
+                    baseTitle
                 },
                 detail = notes.joinToString(" · "),
             )

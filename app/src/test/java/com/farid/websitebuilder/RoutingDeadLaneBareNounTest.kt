@@ -18,16 +18,19 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * NO-GO routing fixes:
- * 1. The 24 site-free proxy lanes are known-dead until the site
- *    serves /api/free: Auto candidates skip them (they headed
- *    every free chain), the selector keeps pending labels, and
- *    an explicit pin may still try exactly that one lane.
+ * Site-free flip + bare-noun routing:
+ * 1. /api/free verified live 2026-12-15 (unauthenticated POST
+ *    401, not 404; /api/free-tier/status 200): Auto includes
+ *    the 23 site-free lanes while signed in, skips them signed
+ *    out (the proxy 401s without pairing/token; direct lanes
+ *    serve), the selector labels them live, and an explicit
+ *    pin may still try one signed out.
  * 2. classifyPrompt: a bare coding noun / Bengali statement /
  *    URL alone is chat, not CODING/Hydrogen — CODING requires a
  *    build/change verb or own-code context.
@@ -72,69 +75,82 @@ class RoutingDeadLaneBareNounTest {
         fun apiFreeRequests(): Int = urls.count { "/api/free" in it }
     }
 
-    private fun router(transport: Transport) = Router(
-        // Production default: siteFreeProxyLive = false.
+    private fun router(
+        transport: Transport,
+        signedIn: Boolean = true,
+    ) = Router(
+        // Production defaults: proxy live; sign-in supplied here.
         keySource = KeySource { emptyList() },
         clientFor = { provider ->
             OpenAiCompatClient(provider, transport.client, transport.client)
         },
+        siteFreeSignedIn = { signedIn },
     )
 
-    @Test
-    fun siteFreeProxyIsNotLiveYet() {
-        assertFalse(Providers.SITE_FREE_PROXY_LIVE)
+    private fun chat(
+        transport: Transport,
+        task: TaskClass = TaskClass.CHAT,
+        signedIn: Boolean = true,
+        explicit: ModelRef? = null,
+    ) = runBlocking {
+        router(transport, signedIn).chat(
+            task = task,
+            messages = listOf(ChatMessage.user("hi")),
+            explicit = explicit,
+            preferFree = true,
+            allowKeyless = true,
+            deadlineMs = 180_000L,
+            idleDeadlineMs = 180_000L,
+        )
     }
 
     @Test
-    fun autoChatSkipsDeadSiteFreeLanes() {
-        val transport = Transport()
-        val result = runBlocking {
-            router(transport).chat(
-                task = TaskClass.CHAT,
-                messages = listOf(ChatMessage.user("hi")),
-                preferFree = true,
-                allowKeyless = true,
-                deadlineMs = 180_000L,
-                idleDeadlineMs = 180_000L,
-            )
-        }
-        assertEquals(0, transport.apiFreeRequests())
-        assertTrue(result.providerId != Providers.SITE_FREE.id)
+    fun siteFreeProxyIsLive() {
+        assertTrue(Providers.SITE_FREE_PROXY_LIVE)
     }
 
     @Test
-    fun autoCodingSkipsDeadSiteFreeLanes() {
+    fun autoChatUsesLiveSiteFreeFirst() {
         val transport = Transport()
-        val result = runBlocking {
-            router(transport).chat(
-                task = TaskClass.CODING,
-                messages = listOf(ChatMessage.user("build a website")),
-                preferFree = true,
-                allowKeyless = true,
-                deadlineMs = 180_000L,
-                idleDeadlineMs = 180_000L,
-            )
-        }
-        // Direct Kilo is the keyless coding fallback, not the
-        // 13 tool-capable dead proxy lanes ahead of it.
-        assertEquals(0, transport.apiFreeRequests())
-        assertEquals(Providers.KILO.id, result.providerId)
+        val result = chat(transport)
+        assertEquals(Providers.SITE_FREE.id, result.providerId)
+        assertEquals("free:zai", result.model)
+        assertEquals(1, transport.apiFreeRequests())
     }
 
     @Test
-    fun explicitSiteFreePinMayStillTryThatOneLane() {
+    fun autoCodingUsesLiveSiteFreeToolLane() {
         val transport = Transport()
-        val result = runBlocking {
-            router(transport).chat(
-                task = TaskClass.CHAT,
-                messages = listOf(ChatMessage.user("hi")),
-                explicit = ModelRef(Providers.SITE_FREE.id, "free:zai"),
-                preferFree = true,
-                allowKeyless = true,
-                deadlineMs = 180_000L,
-                idleDeadlineMs = 180_000L,
-            )
-        }
+        val result = chat(transport, task = TaskClass.CODING)
+        assertEquals(Providers.SITE_FREE.id, result.providerId)
+        assertEquals("free:zai", result.model)
+        assertEquals(1, transport.apiFreeRequests())
+    }
+
+    @Test
+    fun signedOutAutoSkipsSiteFree() {
+        val chatTransport = Transport()
+        val chatResult = chat(chatTransport, signedIn = false)
+        assertEquals(0, chatTransport.apiFreeRequests())
+        assertTrue(chatResult.providerId != Providers.SITE_FREE.id)
+
+        val codingTransport = Transport()
+        val codingResult = chat(
+            codingTransport, task = TaskClass.CODING, signedIn = false,
+        )
+        // Direct Kilo is the signed-out keyless coding fallback.
+        assertEquals(0, codingTransport.apiFreeRequests())
+        assertEquals(Providers.KILO.id, codingResult.providerId)
+    }
+
+    @Test
+    fun explicitSiteFreePinMayStillTrySignedOut() {
+        val transport = Transport()
+        val result = chat(
+            transport,
+            signedIn = false,
+            explicit = ModelRef(Providers.SITE_FREE.id, "free:zai"),
+        )
         assertEquals(Providers.SITE_FREE.id, result.providerId)
         assertEquals("free:zai", result.model)
         assertEquals(1, transport.apiFreeRequests())
@@ -142,35 +158,36 @@ class RoutingDeadLaneBareNounTest {
     }
 
     @Test
-    fun failedSiteFreePinDoesNotWalkOtherDeadLanes() {
+    fun failedSiteFreeLaneFallsThroughToNextLane() {
         val transport = Transport(500)
-        val result = runBlocking {
-            router(transport).chat(
-                task = TaskClass.CHAT,
-                messages = listOf(ChatMessage.user("hi")),
-                explicit = ModelRef(Providers.SITE_FREE.id, "free:zai"),
-                preferFree = true,
-                allowKeyless = true,
-                deadlineMs = 180_000L,
-                idleDeadlineMs = 180_000L,
-            )
-        }
-        // Exactly the pinned lane was tried on the dead proxy;
-        // fallback went to direct lanes, not free:freeai etc.
-        assertEquals(1, transport.apiFreeRequests())
-        assertTrue(result.providerId != Providers.SITE_FREE.id)
+        val result = chat(
+            transport,
+            explicit = ModelRef(Providers.SITE_FREE.id, "free:zai"),
+        )
+        // Lane fault: next server lane serves, not a provider park.
+        assertEquals(Providers.SITE_FREE.id, result.providerId)
+        assertEquals("free:freeai", result.model)
+        assertEquals(2, transport.apiFreeRequests())
     }
 
     @Test
-    fun selectorKeepsPendingSiteFreeRows() {
+    fun selectorListsLiveSiteFreeRows() {
         val rows = ModelCatalog.choices().filter {
             it.ref?.providerId == Providers.SITE_FREE.id
         }
-        assertEquals(24, rows.size)
-        assertTrue(rows.all { "pending" in it.detail })
-        assertTrue(rows.all { "site proxy pending" in it.title })
+        assertEquals(23, rows.size)
+        assertTrue(rows.all { "live" in it.detail })
+        assertTrue(rows.none { "pending" in it.detail })
+        assertTrue(rows.none { "pending" in it.title })
         assertNotNull(
             ModelCatalog.chatPin(Providers.SITE_FREE.id, "free:zai"),
+        )
+        // Morph removed (billing-locked): stale pin routes Auto.
+        assertNull(
+            ModelCatalog.chatPin(Providers.SITE_FREE.id, "free:morph"),
+        )
+        assertFalse(
+            Providers.isFreeModel(Providers.SITE_FREE.id, "free:morph"),
         )
     }
 

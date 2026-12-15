@@ -162,9 +162,11 @@ class AuditFixANetTest {
 
     @Test
     fun siteFreeLaneFaultsParkOnlyThatLane() {
-        // 429 / 401 / 402 / 5xx on free:zai must fall through to
-        // free:freeai in the same turn, not park/skip all 24.
-        for (status in listOf(429, 401, 403, 402, 500)) {
+        // Lane 429 / 403 / 402 / 5xx on free:zai must fall
+        // through to free:freeai in the same turn, not park/skip
+        // all 23. (401 is proxy-auth, provider-scoped since the
+        // /api/free flip — see SiteFreeWireContractTest.)
+        for (status in listOf(429, 403, 402, 500)) {
             val harness = FixAHarness()
             harness.transport.enqueue(status, fixAError("lane fault"))
             harness.transport.enqueue(200, fixASse("freeai ok"))
@@ -201,7 +203,7 @@ class AuditFixANetTest {
     }
 
     @Test
-    fun siteFreeProxy404And400ParkProviderBrieflyNot24Walks() {
+    fun siteFreeProxy404And400ParkProviderBrieflyNot23Walks() {
         // Only a proxy-shaped BODY parks the provider: the site's
         // own unknown-/api/* 404, and a proxy-endpoint 400.
         val proxyBodies = mapOf(
@@ -215,7 +217,7 @@ class AuditFixANetTest {
             val e = assertThrows(
                 NoProviderAvailableException::class.java,
             ) { harness.chat() }
-            // One walk, not 24: the provider park skips the rest.
+            // One walk, not 23: the provider park skips the rest.
             assertEquals("$status", 1, e.attempts)
             assertEquals("$status", 1, harness.transport.bodies.size)
             val until = harness.cooldowns
@@ -245,7 +247,7 @@ class AuditFixANetTest {
     @Test
     fun siteFreeModelInvalidContext400404FallThroughToNextLane() {
         // Upstream lane-shaped 400/404s must NOT park the
-        // provider (all 24 lanes): each falls through to
+        // provider (all 23 lanes): each falls through to
         // free:freeai in the same turn. Includes an ambiguous
         // bare "not found" (status/body do not prove the proxy
         // route is missing) and a proxy-mentioning body whose

@@ -29,14 +29,16 @@ import kotlinx.coroutines.withTimeoutOrNull
  *    max(65 s, Retry-After) capped at 1 h — other models on the same
  *    key stay usable. Account-wide faults park the provider instead:
  *    402 (credits) 1 h, Groq/OpenRouter daily 429 to midnight;
- *  - site-free is 24 upstream lanes behind one proxy provider id:
- *    lane faults (401/403/402/429/daily/5xx/stall) park/skip only
- *    that free:<lane>, never all 24; only a 404/400 whose BODY is
- *    proxy-shaped (the site route/endpoint itself missing or
- *    rejecting) parks the provider, briefly, so the turn does not
- *    walk all 24 lanes into the same dead endpoint. A model /
- *    invalid / context-length 400/404 is an upstream lane fault
- *    and falls through to the next free:<lane>;
+ *  - site-free is 23 upstream lanes behind one proxy provider id:
+ *    lane faults (403/402/lane-429/daily/other-5xx/stall) park/skip
+ *    only that free:<lane>, never all 23. Proxy-wide faults park
+ *    the PROVIDER, honouring Retry-After (no 5-minute floor):
+ *    401 (pairing/token rejected — same for every lane), 429-busy
+ *    (proxy concurrency cap), 503 (all lanes down/busy), and a
+ *    404/400 whose BODY is proxy-shaped (route missing/rejecting),
+ *    so the turn does not walk all 23 lanes into the same fault.
+ *    A model / invalid / context-length 400/404 is an upstream
+ *    lane fault and falls through to the next free:<lane>;
  *  - transport/5xx faults never park the key (M1): 5xx parks the model
  *    30 s and skips the candidate's other keys (pass-3 H1: a
  *    model/provider-shaped failure must not walk every key);
@@ -391,10 +393,10 @@ class Router(
         ((Map<String, Map<String, Any>>) -> Unit)? = null,
     /**
      * False while the site does not serve /api/free: Auto
-     * candidates skip the 24 known-dead site-free proxy lanes
-     * (an explicit pin may still try one). Tests that exercise
-     * the server-lane logic pass true to simulate the live
-     * proxy; production flips via Providers.SITE_FREE_PROXY_LIVE.
+     * candidates skip the site-free proxy lanes (an explicit pin
+     * may still try one). Live since 2026-12-15 verification;
+     * production value is Providers.SITE_FREE_PROXY_LIVE, tests
+     * may pass false to simulate a dead proxy.
      */
     private val siteFreeProxyLive: Boolean =
         Providers.SITE_FREE_PROXY_LIVE,
@@ -408,6 +410,16 @@ class Router(
      * never breaks a turn.
      */
     private val usageRecorder: UsageRecorder? = null,
+    /**
+     * The live /api/free proxy requires auth (registered pairing
+     * header or Firebase ID token): signed out, every site-free
+     * call would 401, so Auto candidates skip site-free and the
+     * direct keyless lanes serve instead. An explicit site-free
+     * pin may still try (and provider-parks on its 401). Wiring
+     * supplies the real sign-in state; default true keeps unit
+     * tests on the signed-in path.
+     */
+    private val siteFreeSignedIn: () -> Boolean = { true },
 ) {
     /**
      * Pass-4 H1: the user re-enabled a key in Keys UI (or a health
@@ -1040,7 +1052,7 @@ class Router(
                     if (transportAborted()) break
                     val attemptStartMs = clock()
                     // Site-free state is per free:<lane>: parking
-                    // lane:site-free parked all 24 server lanes for
+                    // lane:site-free parked all 23 server lanes for
                     // one lane's 429/401. Other keyless lanes keep
                     // the plain lane id (their models share a lane).
                     val stateId = key?.id
@@ -1442,7 +1454,7 @@ class Router(
                                 // Pass-5 M4: keyless stall/5xx/408
                                 // skips the lane's other models —
                                 // lane-scoped for site-free, so the
-                                // other 23 server lanes still run.
+                                // other 22 server lanes still run.
                                 if (provider.keyless &&
                                     !syntheticEmptyReply &&
                                     ((e.isLocalDeadline &&
@@ -1672,16 +1684,18 @@ class Router(
         hasKeys: (String) -> Boolean,
     ): List<ModelRef> {
         val own = Providers.chainFor(task).filter { hasKeys(it.providerId) }
-        // Known-dead proxy: while /api/free is not live, Auto
-        // must not head the free chain with 24 site-free lanes
-        // that can only fail (attempts/deadline burned before a
-        // direct lane or own key is reached). Skip them here;
-        // the selector keeps its pending-labelled rows and an
+        // Site-free Auto gate: while /api/free is not live, or
+        // signed out (the live proxy 401s without pairing/token),
+        // Auto must not head the free chain with 23 site-free
+        // lanes that can only fail (attempts/deadline burned
+        // before a direct lane or own key is reached). Skip them
+        // here; the selector keeps its live-labelled rows and an
         // explicit site-free pin is prepended below and may
         // still try exactly that one lane.
+        val siteFreeAuto = siteFreeProxyLive && siteFreeSignedIn()
         val free = if (allowKeyless) {
             Providers.freeChain(task).filter {
-                siteFreeProxyLive ||
+                siteFreeAuto ||
                     it.providerId != Providers.SITE_FREE.id
             }
         } else {
@@ -2260,13 +2274,27 @@ class Router(
     ) {
 
         when {
+            isSiteFreeProviderFault(provider, error) -> {
+                // Proxy-wide fault (401 auth, 429-busy concurrency,
+                // 503 all-lanes-down): every free:<lane> would fail
+                // identically, so park the PROVIDER once and let
+                // the candidate loop skip the remaining lanes this
+                // turn — instead of walking 23 lanes and parking
+                // each with a 5-minute floor. Honour Retry-After
+                // (capped 1 h; a 5 s floor only stops this turn's
+                // walk when the server says retry immediately).
+                park(
+                    providerParkId(provider.id),
+                    now + siteFreeProviderParkMs(error),
+                )
+            }
             isSiteFreeProxyFault(provider, error) -> {
                 // Proxy-shaped 404/400: the site endpoint itself
                 // is missing/rejecting, so every free:<lane> would
                 // fail identically. Park the PROVIDER briefly and
                 // let the candidate loop's provider-park check
-                // skip the remaining 23 lanes this turn (and the
-                // next minute), instead of walking all 24 and
+                // skip the remaining 22 lanes this turn (and the
+                // next minute), instead of walking all 23 and
                 // model-parking each for an hour. Short, because
                 // a redeploy can fix the endpoint at any moment.
                 park(
@@ -2328,7 +2356,19 @@ class Router(
                 // is handled above; per-minute never needs > 1 h.
                 val retryAfterMs = (error.retryAfterSeconds ?: 0L)
                     .coerceIn(0L, MAX_RETRY_AFTER_MS / 1000L) * 1000L
-                val parkMs = if (provider.keyless) {
+                val parkMs = if (provider.id == Providers.SITE_FREE.id) {
+                    // Lane-scoped 429 (not proxy-busy, handled
+                    // above): honour Retry-After exactly, no
+                    // 5-minute floor; absent one, a short 30 s
+                    // lane park. The floor x23 lanes kept every
+                    // server lane out long after the proxy said
+                    // retry.
+                    if (error.retryAfterSeconds != null) {
+                        retryAfterMs.coerceIn(0L, KEYLESS_429_MAX_MS)
+                    } else {
+                        SITE_FREE_LANE_429_PARK_MS
+                    }
+                } else if (provider.keyless) {
                     retryAfterMs.coerceIn(KEYLESS_429_MIN_MS, KEYLESS_429_MAX_MS)
                 } else {
                     retryAfterMs.coerceIn(65_000L, MAX_RETRY_AFTER_MS)
@@ -2354,7 +2394,7 @@ class Router(
             error.httpStatus == 402 -> {
                 if (provider.id == Providers.SITE_FREE.id) {
                     // One upstream lane out of credit is not all
-                    // 24: park only this free:<lane> (stateId is
+                    // 23: park only this free:<lane> (stateId is
                     // lane-scoped for site-free).
                     park(stateId, now + 60 * 60_000L)
                 } else {
@@ -2408,7 +2448,7 @@ class Router(
 
     /**
      * Park/pacing state id for a keyless candidate. Site-free
-     * candidates are 24 distinct upstream lanes behind one
+     * candidates are 23 distinct upstream lanes behind one
      * provider id, so their state is per free:<lane>
      * (`lane:site-free:zai`); every other keyless provider is a
      * single lane whose models share `lane:<provider>` (Kilo's
@@ -2430,6 +2470,48 @@ class Router(
      */
     private fun laneFaultId(provider: ProviderConfig, model: String): String =
         laneStateId(provider, model)
+
+    /**
+     * Proxy-wide site-free failure: 401 (auth rejected for the
+     * pairing/token itself), 429-busy (proxy concurrency cap —
+     * body says busy/concurrent; a plain lane 429 stays
+     * lane-scoped), or 503 (server reports all free lanes
+     * down/busy). Each fails identically on every free:<lane>,
+     * so recordFailurePark provider-parks instead of walking
+     * and parking all 23 lanes.
+     */
+    private fun isSiteFreeProviderFault(
+        provider: ProviderConfig,
+        error: ApiException,
+    ): Boolean {
+        if (provider.id != Providers.SITE_FREE.id) return false
+        return when (error.httpStatus) {
+            401, 503 -> true
+            429 -> {
+                val body = error.body.lowercase()
+                SITE_FREE_BUSY_MARKERS.any { body.contains(it) }
+            }
+            else -> false
+        }
+    }
+
+    /** Provider park for [isSiteFreeProviderFault]: Retry-After
+     * honoured (5 s floor stops this turn's lane walk, 1 h cap),
+     * else a short per-status default — never a 5-minute floor. */
+    private fun siteFreeProviderParkMs(error: ApiException): Long {
+        val retryAfterMs = error.retryAfterSeconds
+            ?.coerceIn(0L, MAX_RETRY_AFTER_MS / 1000L)
+            ?.times(1000L)
+        if (retryAfterMs != null) {
+            return retryAfterMs.coerceIn(
+                SITE_FREE_PROVIDER_PARK_MIN_MS, MAX_RETRY_AFTER_MS,
+            )
+        }
+        return when (error.httpStatus) {
+            401 -> SITE_FREE_AUTH_PARK_MS
+            else -> SITE_FREE_BUSY_PARK_MS
+        }
+    }
 
     /**
      * Proxy-shaped site-free failure: a 404/400 whose body names
@@ -2490,12 +2572,24 @@ class Router(
         private const val RPM_PER_KEY = 15
         private const val LANE_5XX_PARK_MS = 30_000L
         // Site proxy 404/400 provider park: long enough to stop
-        // the 24-lane walk and the next turn's, short enough that
+        // the 23-lane walk and the next turn's, short enough that
         // a redeployed endpoint is retried within a minute.
         private const val PROXY_FAULT_PARK_MS = 60_000L
         private const val MODEL_FAULT_PARK_MS = 60 * 60_000L
         private const val KEYLESS_AUTH_PARK_MS = 15 * 60_000L
         private const val KEYLESS_429_MIN_MS = 5 * 60_000L
+        // Site-free provider park (401/429-busy/503): honour
+        // Retry-After; defaults stay short because sign-in,
+        // pairing registration or a busy slot can clear at any
+        // moment, and direct lanes serve meanwhile.
+        private const val SITE_FREE_PROVIDER_PARK_MIN_MS = 5_000L
+        private const val SITE_FREE_AUTH_PARK_MS = 60_000L
+        private const val SITE_FREE_BUSY_PARK_MS = 30_000L
+        private const val SITE_FREE_LANE_429_PARK_MS = 30_000L
+        private val SITE_FREE_BUSY_MARKERS = listOf(
+            "busy", "concurrent", "concurrency", "queue full",
+            "in flight", "in-flight",
+        )
         private const val KEYLESS_429_MAX_MS = 60 * 60_000L
         private const val MAX_RETRY_AFTER_MS = 60 * 60_000L
         private const val DISCOVERY_OK_CACHE_MS = 60 * 60_000L
@@ -2556,7 +2650,7 @@ class Router(
         // Upstream lane-fault markers that veto the proxy park:
         // model-shaped, invalid-shaped, and context-length
         // 400/404s fall through to the next free:<lane> instead
-        // of parking all 24 behind the provider.
+        // of parking all 23 behind the provider.
         private val SITE_FREE_LANE_FAULT_MARKERS = listOf(
             "model", "deployment", "no endpoints found for",
             "invalid", "malformed", "unsupported", "parameter",

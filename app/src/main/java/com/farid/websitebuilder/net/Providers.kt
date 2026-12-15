@@ -181,21 +181,30 @@ object Providers {
     /**
      * Server free lanes: keys stay on Render, app calls the site
      * proxy with its pairing header (injected in Wiring). Model
-     * ids are `free:<laneId>`; the server walks lanes in registry
-     * priority order with fallback.
+     * ids are `free:<laneId>`.
      *
-     * FLAG (2026-12-15): the site does not serve this /api/free
-     * proxy endpoint yet. While [SITE_FREE_PROXY_LIVE] is false,
-     * Auto routing SKIPS these 24 known-dead lanes entirely
-     * (Router.buildCandidates) instead of heading every free
-     * chain with them and burning attempts/deadline on a dead
-     * proxy before reaching a direct lane or an own key. The
-     * selector still lists them with pending labels and an
-     * explicit pin may still try one. Flip the flag only when
-     * /api/free is verified live; no other app change is then
-     * needed for the 24 lanes to light up in Auto.
+     * LIVE (verified 2026-12-15): unauthenticated
+     * POST /api/free/chat/completions answers 401 (auth required:
+     * registered x-nexus-pairing header or Firebase ID token),
+     * not 404, and GET /api/free-tier/status answers 200 with
+     * freeTierAvailable=true. So Auto routing includes these
+     * lanes — but only while signed in (Router.buildCandidates
+     * skips site-free signed out, where every call would 401;
+     * an explicit pin may still try). Flip back to false only
+     * if the endpoint is verified gone again.
+     *
+     * Auto deliberately keeps ONE CANDIDATE PER LANE instead of
+     * a single `free:auto` candidate: the server-side walk
+     * behind free:auto is unverified from the app (tool/chat
+     * fencing per lane, which lane served for the
+     * trains-on-prompts label, per-lane park/fallthrough), and
+     * the 401 probe cannot verify free:auto is even accepted
+     * (auth runs before model validation). Per-lane candidates
+     * keep the app's own fencing, labelling and parks; the
+     * provider-scoped park in Router stops a proxy-wide
+     * 401/429-busy/503 from walking all lanes.
      */
-    const val SITE_FREE_PROXY_LIVE = false
+    const val SITE_FREE_PROXY_LIVE = true
 
     val SITE_FREE = ProviderConfig(
         id = "site-free",
@@ -205,10 +214,13 @@ object Providers {
         // Server walk may land on a caution lane (Agnes/Kilo/
         // TokenHarbor/xKiro/Nara): label every such turn.
         trainsOnPrompts = true,
+        // Site clamps max_tokens at 128000 for free lanes; send
+        // no more than the proxy accepts (client default ceiling
+        // is 131072, which the proxy would reject/trim).
+        maxTokensCap = 128_000,
         priority = 40,
-        notes = "24 server free providers via site proxy " +
-            "(pending/unavailable until the site serves /api/free); " +
-            "keys on Render only.",
+        notes = "23 server free providers via the live site " +
+            "/api/free proxy (sign-in required); keys on Render only.",
     )
 
     /**
@@ -219,7 +231,11 @@ object Providers {
      * novita 48, cloudflare 50, inferencenet 52, kilo 60,
      * tokenharbor 61, xkiro 62, uncloseai 70, pollinations 80,
      * aihorde 90, nara 96, sealion 97, longcat 98, nscale 99,
-     * publicai 100, bytez 101, morph 102.
+     * publicai 100, bytez 101. Morph (102) is REMOVED: its
+     * server key is billing-locked, so listing it as a free lane
+     * was dishonest and every pin/Auto attempt on it could only
+     * fail; a stored free:morph pin now reads as stale and
+     * routes/displays as Auto.
      */
     val serverFreeLanes: List<Pair<String, String>> = listOf(
         "zai" to "Z.ai (free)",
@@ -245,7 +261,6 @@ object Providers {
         "nscale" to "Nscale (free)",
         "publicai" to "PublicAI (free)",
         "bytez" to "Bytez (free)",
-        "morph" to "Morph (free)",
     )
 
     /** Site registry priority per server lane (coding order). */
@@ -257,7 +272,7 @@ object Providers {
         "tokenharbor" to 61, "xkiro" to 62, "uncloseai" to 70,
         "pollinations" to 80, "aihorde" to 90, "nara" to 96,
         "sealion" to 97, "longcat" to 98, "nscale" to 99,
-        "publicai" to 100, "bytez" to 101, "morph" to 102,
+        "publicai" to 100, "bytez" to 101,
     )
 
     /**
@@ -277,14 +292,14 @@ object Providers {
      * calling, so they never enter a tool/coding/planning chain
      * and Router skips them on tool turns. BazaarLink is chat-only
      * on the site (no tool calling) despite its mid-registry
-     * priority; nara/longcat/nscale/publicai/morph are discovery
+     * priority; nara/longcat/nscale/publicai are discovery
      * lanes whose tools are unverified on the site — fenced
      * chat-only there, so here.
      */
     val chatOnlyServerLanes: Set<String> = setOf(
         "bazaarlink", "uncloseai", "pollinations", "aihorde",
         "nara", "sealion", "longcat", "nscale", "publicai",
-        "bytez", "morph",
+        "bytez",
     )
 
     /**
@@ -457,7 +472,8 @@ object Providers {
      * proxy; routing keeps both endpoints either way. This is
      * the FULL chain (selector + pinned choice); Auto
      * candidates drop the site-free rows while
-     * [SITE_FREE_PROXY_LIVE] is false (Router.buildCandidates).
+     * [SITE_FREE_PROXY_LIVE] is false or the user is signed out
+     * (Router.buildCandidates).
      */
     fun freeChain(task: TaskClass): List<ModelRef> {
         fun serverRef(lane: String) = ModelRef(
@@ -1129,10 +1145,10 @@ object Providers {
             return "$it (:free)"
         }
         if (bare.isBlank()) {
-            // No lane named: the server lanes as a whole are
-            // still pending the site's /api/free proxy.
+            // No lane named: the server lanes as a whole,
+            // served by the live site /api/free proxy.
             if (providerId == SITE_FREE.id) {
-                return "Server free lanes (site proxy pending)"
+                return "Server free lanes"
             }
             return byId(providerId)?.displayName ?: providerId
         }

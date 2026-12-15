@@ -41,31 +41,31 @@ class ModelSelectorTest {
         assertEquals(refs.size, refs.distinct().size)
 
         val free = choices.filter { it.kind == ModelChoiceKind.FREE }
-        // Selector lists the CHAT chain whole: the 24 server
+        // Selector lists the CHAT chain whole: the 23 server
         // lanes, then the direct local copies (UncloseAI/
         // Pollinations/AI Horde/Kilo x2) as labelled direct rows
-        // so a direct lane is pinnable past a dead site proxy.
+        // so a direct lane is pinnable past the site proxy.
         assertEquals(
             Providers.freeChain(TaskClass.CHAT),
             free.map { it.ref },
         )
-        // All 24 server free providers shown once each, site
+        // All 23 server free providers shown once each, site
         // chat ranking: Agnes third, caution lanes
         // nara/tokenharbor/xkiro last among server rows, Kilo
         // demoted; direct rows follow.
-        assertEquals(29, free.size)
+        assertEquals(28, free.size)
         assertEquals("free:zai", free.first().ref?.model)
         assertEquals("free:agnes", free[2].ref?.model)
         assertEquals(
             listOf("free:nara", "free:tokenharbor", "free:xkiro"),
-            free.subList(21, 24).map { it.ref?.model },
+            free.subList(20, 23).map { it.ref?.model },
         )
         assertTrue(
-            free.take(24).all {
+            free.take(23).all {
                 it.ref?.providerId == Providers.SITE_FREE.id
             },
         )
-        val direct = free.drop(24)
+        val direct = free.drop(23)
         assertEquals(
             listOf(
                 Providers.UNCLOSEAI.id, Providers.POLLINATIONS.id,
@@ -83,7 +83,6 @@ class ModelSelectorTest {
         assertTrue(agnes.detail.contains("caution lane"))
         for (lane in listOf(
             "bazaarlink", "nara", "longcat", "nscale", "publicai",
-            "morph",
         )) {
             val row = free.first { it.ref?.model == "free:$lane" }
             assertEquals(lane, false, row.ref?.supportsTools)
@@ -196,30 +195,43 @@ class ModelSelectorTest {
     }
 
     @Test
-    fun serverRowsLabelSiteProxyPendingUntilApiFree() {
+    fun serverRowsLabelSiteProxyLive() {
         val free = ModelCatalog.choices()
             .filter { it.kind == ModelChoiceKind.FREE }
         val server = free.filter {
             it.ref?.providerId == Providers.SITE_FREE.id
         }
-        assertEquals(24, server.size)
-        // Every server row says the proxy is pending/unavailable
-        // until /api/free, in detail AND title (so a pinned
-        // server lane's header label is honest too).
+        assertEquals(23, server.size)
+        // /api/free verified live 2026-12-15: every server row
+        // says live + sign-in required, none says pending, and
+        // titles carry no pending suffix.
         assertTrue(
             server.all {
                 it.detail.contains(
-                    "site proxy pending/unavailable until /api/free",
-                ) && it.title.endsWith("· site proxy pending")
+                    "live via site /api/free proxy",
+                ) && it.detail.contains("sign-in required") &&
+                    !it.detail.contains("pending") &&
+                    !it.title.contains("pending")
             },
         )
         assertEquals(
-            "Z.ai (free) · site proxy pending",
+            "Z.ai (free)",
             ModelCatalog.headerLabel(
                 Providers.SITE_FREE.id, "free:zai",
             ),
         )
-        // Direct rows bypass the proxy and must not claim pending.
+        // Morph (billing-locked) is gone: no row, stale pin = Auto.
+        assertFalse(server.any { it.ref?.model == "free:morph" })
+        assertNull(
+            ModelCatalog.chatPin(Providers.SITE_FREE.id, "free:morph"),
+        )
+        assertEquals(
+            "Auto",
+            ModelCatalog.headerLabel(
+                Providers.SITE_FREE.id, "free:morph",
+            ),
+        )
+        // Direct rows bypass the proxy.
         val direct = free.filter {
             it.ref?.providerId != Providers.SITE_FREE.id
         }
@@ -251,14 +263,15 @@ class ModelSelectorTest {
             note.contains("chat-only free lanes never run coding/planning"),
         )
         // Free-off only skips free lanes with a usable own key;
-        // keyless fallback otherwise. Server lanes pending.
+        // keyless fallback otherwise. Server lanes live.
         assertTrue(note.contains("With free lanes off and a usable own key"))
         assertTrue(note.contains("no usable own key they still run"))
         assertTrue(
             note.contains(
-                "pending/unavailable until the site serves /api/free",
+                "live /api/free proxy and need sign-in",
             ),
         )
+        assertFalse(note.contains("pending"))
     }
 
     @Test

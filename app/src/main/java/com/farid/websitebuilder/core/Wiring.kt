@@ -1334,6 +1334,17 @@ object Wiring {
      * the snapshot carries ids/counters only — no secrets, and no
      * `disabled` flag (KeyPool owns that).
      */
+    /**
+     * Sign-in state for the Router's site-free Auto gate: the
+     * live /api/free proxy 401s without pairing/token, so Auto
+     * skips site-free signed out (direct lanes still serve).
+     * Any auth-check failure reads as signed out — the safe side.
+     */
+    private fun siteFreeSignedIn(context: Context): Boolean =
+        runCatching {
+            AuthManager.shared(context).currentUser()?.uid != null
+        }.getOrDefault(false)
+
     /** Site-free client with account-scoped pairing header. */
     private fun siteFreeAwareClient(
         context: Context,
@@ -1401,6 +1412,7 @@ object Wiring {
             onCooldownsChanged = onCooldownsChanged,
             // S10: per-attempt token usage, encrypted store.
             usageRecorder = UsageStore(context),
+            siteFreeSignedIn = { siteFreeSignedIn(context) },
         )
         runCatching {
             normalizeCooldownJsonForRestore(
@@ -3065,6 +3077,9 @@ object Wiring {
                 onCooldownsChanged = routing.onCooldownsChanged,
                 // S10: coders record into the same usage store.
                 usageRecorder = UsageStore(routing.appContext),
+                siteFreeSignedIn = {
+                    siteFreeSignedIn(routing.appContext)
+                },
             )
         }
     }

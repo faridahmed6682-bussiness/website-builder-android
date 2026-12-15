@@ -2726,7 +2726,7 @@ class MainActivity : AppCompatActivity() {
             // Truthful routing note (ModelCatalog.SELECTOR_NOTE):
             // coding/planning start on own keys but a free pin
             // leads there too and tool-capable free lanes are
-            // the fallback; server lanes are proxy-pending.
+            // the fallback; server lanes are live via /api/free (sign-in).
             text = ModelCatalog.SELECTOR_NOTE
             textSize = 13f
             setTextColor(

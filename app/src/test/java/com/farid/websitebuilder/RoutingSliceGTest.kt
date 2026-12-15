@@ -81,7 +81,7 @@ class RoutingSliceGTest {
 
     @Test
     fun freeLaneFallbackPreservedPerTask() {
-        // 24 server free lanes first, in site registry order,
+        // 23 server free lanes first, in site registry order,
         // reached through the site-free proxy (keys stay on
         // Render); local Kilo is demoted behind them.
         // Registry (coding) order: agnes is priority 30, third —
@@ -92,20 +92,21 @@ class RoutingSliceGTest {
             "cloudflare", "inferencenet", "kilo", "tokenharbor",
             "xkiro", "uncloseai", "pollinations", "aihorde", "nara",
             "sealion", "longcat", "nscale", "publicai", "bytez",
-            "morph",
         )
-        assertEquals(24, serverLanes.size)
+        assertEquals(23, serverLanes.size)
+        // Morph removed: billing-locked server key, not a free lane.
+        assertFalse("morph" in Providers.serverFreeLanes.map { it.first })
         assertEquals(
             serverLanes, Providers.serverFreeLanes.map { it.first },
         )
         // Chat-only server lanes: no native tool calling.
         // BazaarLink is chat-only on the site; the discovery
-        // lanes nara/longcat/nscale/publicai/morph are fenced
+        // lanes nara/longcat/nscale/publicai are fenced
         // chat-only there (tools unverified).
         val chatOnly = setOf(
             "bazaarlink", "uncloseai", "pollinations", "aihorde",
             "nara", "sealion", "longcat", "nscale", "publicai",
-            "bytez", "morph",
+            "bytez",
         )
         assertEquals(chatOnly, Providers.chatOnlyServerLanes)
 
@@ -133,7 +134,7 @@ class RoutingSliceGTest {
             )
         }
 
-        // CHEAP (tool loop): all 24 server lanes in registry
+        // CHEAP (tool loop): all 23 server lanes in registry
         // order (chat-only flagged supportsTools=false), then the
         // direct local lanes as proxy-independent fallback.
         val cheap = Providers.freeChain(TaskClass.CHEAP)
@@ -160,7 +161,7 @@ class RoutingSliceGTest {
             cheap.map { it.supportsTools },
         )
 
-        // CHAT: the 24 server lanes in site chat ranking —
+        // CHAT: the 23 server lanes in site chat ranking —
         // chatPriority demotes Kilo to 85 (behind pollinations,
         // ahead of aihorde) and puts the caution lanes
         // nara/tokenharbor/xkiro last among server lanes — then
@@ -173,7 +174,7 @@ class RoutingSliceGTest {
             "sambanova", "routeway", "bazaarlink", "novita",
             "cloudflare", "inferencenet", "uncloseai",
             "pollinations", "kilo", "aihorde", "sealion",
-            "longcat", "nscale", "publicai", "bytez", "morph",
+            "longcat", "nscale", "publicai", "bytez",
             "nara", "tokenharbor", "xkiro",
         )
         val chat = Providers.freeChain(TaskClass.CHAT)
@@ -376,9 +377,9 @@ class RoutingSliceGTest {
                 Providers.OPENROUTER.id, "openrouter/free",
             ),
         )
-        // No lane named: server lanes as a whole are pending.
+        // No lane named: server lanes as a whole (live proxy).
         assertEquals(
-            "Server free lanes (site proxy pending)",
+            "Server free lanes",
             Providers.modelLabel(Providers.SITE_FREE.id, ""),
         )
     }

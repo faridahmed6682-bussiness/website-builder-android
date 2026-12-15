@@ -204,7 +204,7 @@ private class Harness(
 }
 
 /**
- * Park the site-free proxy provider (all 24 server free lanes)
+ * Park the site-free proxy provider (all 23 server free lanes)
  * so a test about local Kilo's own parking/pacing reaches Kilo,
  * which is now demoted behind the server lanes in the free
  * chain. Lane parks are per free:<lane> now; only the provider
