@@ -101,7 +101,160 @@ data class Usage(
     val promptTokens: Int? = null,
     val completionTokens: Int? = null,
     val totalTokens: Int? = null,
-)
+) {
+    /** True when a positive count was actually reported. */
+    val hasReportedTokens: Boolean
+        get() = (promptTokens ?: 0) > 0 ||
+            (completionTokens ?: 0) > 0 ||
+            (totalTokens ?: 0) > 0
+}
+
+/**
+ * Tolerant usage parsing (slice S10). Lanes disagree on field
+ * names — OpenAI `prompt_tokens`, Anthropic-shaped
+ * `input_tokens`, Gemini-native `usageMetadata.promptTokenCount`
+ * — and on shape: usage rides the chunk top level, inside
+ * `choices[0]`, in an error envelope, as numbers or numeric
+ * strings, all at once in the final chunk or split across
+ * chunks (prompt early, completion late). [fromChunk] finds it
+ * wherever it rode; [merge] folds split reports field-wise so a
+ * later partial chunk never wipes an earlier field, and a
+ * zero placeholder never wipes a real count. Counts clamp to
+ * 0..[Int.MAX_VALUE]: huge/negative provider numbers must not
+ * wrap into token accounting. Pure; unit-tested.
+ */
+internal object UsageParser {
+
+    private val PROMPT_ALIASES = listOf(
+        "prompt_tokens", "input_tokens", "promptTokenCount",
+        "prompt_token_count", "input_token_count",
+    )
+    private val COMPLETION_ALIASES = listOf(
+        "completion_tokens", "output_tokens",
+        "candidatesTokenCount", "completion_token_count",
+        "output_token_count",
+    )
+    private val TOTAL_ALIASES = listOf(
+        "total_tokens", "totalTokenCount", "total_token_count",
+    )
+    private val USAGE_KEYS = listOf(
+        "usage", "usageMetadata", "usage_metadata", "token_usage",
+    )
+
+    /** One usage object (any alias shape), or null if not a map. */
+    fun parse(value: Any?): Usage? {
+        val map = value as? Map<*, *> ?: return null
+        fun countOf(key: String): Int? = tokenCount(map[key])
+        fun firstCount(keys: List<String>): Pair<String, Int>? =
+            keys.firstNotNullOfOrNull { key ->
+                countOf(key)?.let { key to it }
+            }
+        val promptHit = firstCount(PROMPT_ALIASES)
+        var prompt = promptHit?.second
+        // Anthropic-shaped input excludes cache tokens; they are
+        // billed input too, so fold them in — only on that shape,
+        // where prompt_tokens lanes already include them.
+        if (promptHit?.first == "input_tokens") {
+            val cache = listOf(
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+            ).mapNotNull { countOf(it) }
+            if (cache.isNotEmpty()) {
+                prompt = clampSum(prompt ?: 0, cache)
+            }
+        }
+        val completionHit = firstCount(COMPLETION_ALIASES)
+        var completion = completionHit?.second
+        // Gemini-native candidates exclude thought tokens, which
+        // the total does include: fold them into completion so
+        // prompt+completion can reconcile with the total. Only
+        // on that shape — OpenAI completion already counts
+        // reasoning tokens.
+        val thoughts = countOf("thoughtsTokenCount")
+            ?: countOf("thoughts_token_count")
+        if (thoughts != null &&
+            (completionHit == null ||
+                completionHit.first == "candidatesTokenCount")
+        ) {
+            completion = clampSum(completion ?: 0, listOf(thoughts))
+        }
+        return Usage(
+            promptTokens = prompt,
+            completionTokens = completion,
+            totalTokens = firstCount(TOTAL_ALIASES)?.second,
+        )
+    }
+
+    /**
+     * Usage from a whole chunk / error envelope: top-level
+     * usage keys, `error.usage`, or `choices[0].usage`, merged
+     * in that order (later, more specific shapes fill gaps).
+     * Null when the chunk carried no usage object at all.
+     */
+    fun fromChunk(chunk: Map<*, *>): Usage? {
+        var merged: Usage? = null
+        fun absorb(value: Any?) {
+            parse(value)?.let { merged = merge(merged, it) }
+        }
+        for (key in USAGE_KEYS) absorb(chunk[key])
+        (chunk["error"] as? Map<*, *>)?.let { error ->
+            for (key in USAGE_KEYS) absorb(error[key])
+        }
+        val choice = (chunk["choices"] as? List<*>)
+            ?.firstOrNull() as? Map<*, *>
+        if (choice != null) {
+            for (key in USAGE_KEYS) absorb(choice[key])
+        }
+        return merged
+    }
+
+    /**
+     * Field-wise merge of two reports for ONE attempt: a later
+     * non-null field wins, except a zero placeholder never
+     * overwrites a positive count already seen (lanes emit
+     * `"usage":{...0}` early, then the real final chunk — and
+     * some emit the real counts early, then a zeroed trailer).
+     */
+    fun merge(old: Usage?, new: Usage?): Usage? {
+        if (old == null) return new
+        if (new == null) return old
+        fun field(a: Int?, b: Int?): Int? = when {
+            b == null -> a
+            b == 0 && (a ?: 0) > 0 -> a
+            else -> b
+        }
+        return Usage(
+            promptTokens = field(old.promptTokens, new.promptTokens),
+            completionTokens = field(
+                old.completionTokens, new.completionTokens,
+            ),
+            totalTokens = field(old.totalTokens, new.totalTokens),
+        )
+    }
+
+    private fun clampSum(base: Int, parts: List<Int>): Int {
+        var sum = base.toLong().coerceAtLeast(0L)
+        for (part in parts) {
+            sum += part.toLong().coerceAtLeast(0L)
+            if (sum >= Int.MAX_VALUE) return Int.MAX_VALUE
+        }
+        return sum.toInt()
+    }
+
+    private fun tokenCount(value: Any?): Int? = when (value) {
+        is Number -> value.toDouble()
+            .takeIf { it.isFinite() }
+            ?.let {
+                it.coerceIn(0.0, Int.MAX_VALUE.toDouble()).toInt()
+            }
+        is String -> value.trim().toDoubleOrNull()
+            ?.takeIf { it.isFinite() }
+            ?.let {
+                it.coerceIn(0.0, Int.MAX_VALUE.toDouble()).toInt()
+            }
+        else -> null
+    }
+}
 
 data class ChatResult(
     val content: String,
@@ -159,6 +312,14 @@ class ApiException(
      * no RoutedResult/Partial/NoProvider wrapper carries the label.
      */
     var trainsOnPrompts: Boolean = false,
+    /**
+     * Tokens the provider reported for this failed attempt
+     * (slice S10): a mid-stream error after a usage chunk, or
+     * an error envelope carrying usage, still consumed quota.
+     * The Router records it at its usage seam; null when the
+     * provider reported none.
+     */
+    val usage: Usage? = null,
 ) : Exception(
     buildString {
         append(providerId).append('/').append(model)
@@ -1192,6 +1353,7 @@ class OpenAiCompatClient(
         fun capExceeded(what: String): ApiException = ApiException(
             provider.id, model, 502,
             "provider response exceeded the $what size cap",
+            usage = usage,
         )
 
         fun handleChunk(data: String) {
@@ -1205,27 +1367,24 @@ class OpenAiCompatClient(
                 null // tolerate a malformed keepalive chunk, keep streaming
             } ?: return
 
+            // Usage first (S10): an error chunk may carry the
+            // attempt's token counts, and split reports (prompt
+            // early, completion late, alias shapes) merge
+            // field-wise instead of overwriting.
+            UsageParser.fromChunk(chunk)?.let { reported ->
+                usage = UsageParser.merge(usage, reported)
+            }
             // Mid-stream error: HTTP 200 already sent (OpenRouter, R8 §3.1).
             chunk["error"]?.let { err ->
                 val isEmptyError = (err is String && err.isBlank()) ||
                     (err is Map<*, *> && err.isEmpty())
-                if (!isEmptyError) throw midStreamError(err, model, apiKey)
+                if (!isEmptyError) {
+                    throw midStreamError(err, model, apiKey, usage)
+                }
             }
             (chunk["model"] as? String)
                 ?.takeIf { it.length <= MAX_MODEL_ID_CHARS }
                 ?.let { responseModel = it }
-            (chunk["usage"] as? Map<*, *>)?.let { u ->
-                // Clamp: huge/negative provider numbers must not wrap
-                // into token accounting (L6).
-                fun tokenCount(value: Any?): Int? =
-                    (value as? Number)?.toLong()
-                        ?.coerceIn(0L, Int.MAX_VALUE.toLong())?.toInt()
-                usage = Usage(
-                    promptTokens = tokenCount(u["prompt_tokens"]),
-                    completionTokens = tokenCount(u["completion_tokens"]),
-                    totalTokens = tokenCount(u["total_tokens"]),
-                )
-            }
             val choices = chunk["choices"] as? List<*> ?: return
             val choice = choices.firstOrNull() as? Map<*, *> ?: return
             (choice["finish_reason"] as? String)
@@ -1525,6 +1684,7 @@ class OpenAiCompatClient(
                 throw ApiException(
                     provider.id, model, 502,
                     "stream ended without finish (truncated reply)",
+                    usage = usage,
                 )
             }
         }
@@ -1542,6 +1702,7 @@ class OpenAiCompatClient(
             throw ApiException(
                 provider.id, model, 502,
                 "stream ended with incomplete tool-call arguments",
+                usage = usage,
             )
         }
         return ChatResult(
@@ -1809,7 +1970,12 @@ class OpenAiCompatClient(
      * `rate_limit_exceeded`) instead — reading only Number silently
      * downgraded a 429 to 502, so no rate-limit cooldown was recorded.
      */
-    private fun midStreamError(err: Any, model: String, apiKey: String?): ApiException {
+    private fun midStreamError(
+        err: Any,
+        model: String,
+        apiKey: String?,
+        usageSoFar: Usage? = null,
+    ): ApiException {
         val errMap = err as? Map<*, *>
         val metadata = errMap?.get("metadata") as? Map<*, *>
         fun codeFrom(value: Any?): Int? = when (value) {
@@ -1863,6 +2029,12 @@ class OpenAiCompatClient(
             httpStatus = code ?: 502,
             body = withQuotaMarkers(scrub(message, apiKey), errMap, apiKey),
             retryAfterSeconds = retryAfter,
+            // Usage reported before / with the error still
+            // consumed quota (S10).
+            usage = UsageParser.merge(
+                usageSoFar,
+                errMap?.let { UsageParser.fromChunk(it) },
+            ),
         )
     }
 
@@ -1901,9 +2073,12 @@ class OpenAiCompatClient(
         // Prefer the provider's error message over the raw envelope
         // (error may be a bare string, not always an object).
         var errMap: Map<*, *>? = null
+        var envelopeUsage: Usage? = null
         val message = try {
             val root = MiniJson.parse(raw) as? Map<*, *>
             errMap = root?.get("error") as? Map<*, *>
+            // An error envelope may still report consumed tokens.
+            envelopeUsage = root?.let { UsageParser.fromChunk(it) }
             // A parsed JSON envelope with no message leaf gets a
             // fixed placeholder, never the raw envelope (pass-3 M6).
             errorMessage(root?.get("error"))
@@ -1924,6 +2099,7 @@ class OpenAiCompatClient(
                 response.header("Retry-After"),
                 response.header("Date"),
             ) ?: retryDelaySeconds(errMap),
+            usage = envelopeUsage,
         )
     }
 

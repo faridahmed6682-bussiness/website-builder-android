@@ -27,6 +27,12 @@ import com.farid.websitebuilder.keys.KeyPoolRules
 import com.farid.websitebuilder.keys.KeyProvider
 import com.farid.websitebuilder.keys.KeyStatus
 import com.farid.websitebuilder.keys.KeyStore
+import com.farid.websitebuilder.net.Providers
+import com.farid.websitebuilder.usage.UsageAggregation
+import com.farid.websitebuilder.usage.UsageSnapshot
+import com.farid.websitebuilder.usage.UsageStore
+import com.farid.websitebuilder.usage.UsageTotals
+import com.farid.websitebuilder.usage.aggregateUsage
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -46,16 +52,25 @@ import java.util.concurrent.Executors
  *    Groq 1,000/day and OpenRouter 50/day shared across all keys
  *    of the provider. Custom/Jina keys have no
  *    assumed budget, so their remaining count is unknown.
- *  - Token usage is NOT recorded per key anywhere in the app
- *    (chat/subagent token counts are per-turn, in memory only),
- *    and Gemini/Groq/custom providers report no remaining-token
- *    figure to the app. Those rows say "Unknown" rather than
- *    inventing a number. The one provider-reported remainder is
- *    OpenRouter's remaining credit (USD) from the last API health
- *    check ([HealthEntry.limitRemainingUsd]); it is shown with
- *    its check time, and is unknown until a check reports it.
+ *  - Token usage today (slice S10) comes from the encrypted
+ *    usage store the Router records every attempt into:
+ *    per provider (site-free decoded to its upstream lane),
+ *    per model and per key, with a coverage figure
+ *    (attempts that reported tokens / attempts made). Below
+ *    100% coverage the totals are a floor, labelled as such.
+ *  - Remaining tokens are still "Unknown": no provider
+ *    reports a remaining-token figure to the app, and a
+ *    remainder is never invented from the usage totals. The
+ *    one provider-reported remainder is OpenRouter's remaining
+ *    credit (USD) from the last API health check
+ *    ([HealthEntry.limitRemainingUsd]); it is shown with its
+ *    check time, and is unknown until a check reports it.
+ *  - Remaining requests are estimates from the assumed daily
+ *    budgets above and are labelled "Estimated" — a provider
+ *    on a different tier may allow more or fewer.
  *  - Keyless free lanes have no per-user quota figure either;
- *    only their last health verdict counts are shown.
+ *    their recorded tokens show with the other providers and
+ *    their remaining quota stays unknown.
  *
  * Only masked key hints are ever shown — no key value reaches
  * this file. Opened via [UsageUi.show]; the side menu calls it
@@ -92,6 +107,8 @@ internal data class UsageKeyRow(
     val health: HealthEntry?,
     /** Leasable right now: not disabled/parked and budget not spent. */
     val usableNow: Boolean,
+    /** Recorded tokens today for this key; null if none recorded. */
+    val tokens: UsageTotals? = null,
 )
 
 /** One provider's totals (pure; built by [buildUsageReport]). */
@@ -104,6 +121,8 @@ internal data class UsageProviderTotal(
     /** Budget left provider-wide; null when no budget is assumed. */
     val remainingRequests: Int?,
     val usableNow: Int,
+    /** Recorded tokens today on this provider's keys. */
+    val tokens: UsageTotals? = null,
 )
 
 /** Whole-dashboard totals (pure; built by [buildUsageReport]). */
@@ -125,6 +144,14 @@ internal data class UsageReport(
     /** Keyless free-lane health entries from the last check. */
     val freeLanes: List<HealthEntry>,
     val healthLastRunMs: Long,
+    /**
+     * Recorded tokens today grouped per provider/model/key
+     * (all lanes, keyless included); null when no usage
+     * snapshot was supplied to the report builder.
+     */
+    val tokenUsage: UsageAggregation? = null,
+    /** The encrypted usage store could not be read: tokens unknown. */
+    val tokenLoadFailed: Boolean = false,
 )
 
 /**
@@ -148,6 +175,9 @@ internal fun usageCountsTowardRemaining(
 /** Key cards rendered per provider before "show all" (300-key pools). */
 internal const val USAGE_KEY_ROW_LIMIT: Int = 15
 
+/** Model rows rendered per provider in the tokens section. */
+internal const val TOKEN_MODEL_ROW_LIMIT: Int = 15
+
 /** Rows to render for one provider; expanded shows every key. */
 internal fun <T> usageRowsToShow(
     rows: List<T>,
@@ -169,6 +199,59 @@ internal fun <T> usageRowsToShow(
 internal fun sanitizeLimitRemainingUsd(value: Double?): Double? =
     value?.takeIf { it.isFinite() && it >= 0.0 }
 
+/** Thousands-separated count; negatives render as zero. Pure. */
+internal fun formatUsageCount(value: Long): String =
+    String.format(Locale.US, "%,d", value.coerceAtLeast(0L))
+
+/**
+ * One totals row as a dashboard line, e.g.
+ * "12,300 tokens today (10,000 in / 2,300 out) • reported by
+ * 8/10 attempts (80% coverage — totals are a floor)".
+ * Remaining tokens are never part of this line: they are
+ * Unknown and labelled separately. Pure; unit-tested.
+ */
+internal fun usageTokenLine(totals: UsageTotals): String {
+    val base = "${formatUsageCount(totals.totalTokens)} tokens today " +
+        "(${formatUsageCount(totals.promptTokens)} in / " +
+        "${formatUsageCount(totals.completionTokens)} out)"
+    val coverage = totals.coveragePercent ?: return base
+    val reported = "reported by " +
+        "${formatUsageCount(totals.reportedAttempts)}/" +
+        "${formatUsageCount(totals.attempts)} attempts " +
+        "($coverage% coverage"
+    return if (totals.isComplete) {
+        "$base • $reported)"
+    } else {
+        "$base • $reported — totals are a floor, some attempts " +
+            "reported no tokens)"
+    }
+}
+
+/**
+ * Display name for a recorded provider id: own-key/keyless
+ * providers by their config name, decoded site-free lanes by
+ * their lane name ("Z.ai (free)"), anything else as-is. Pure.
+ */
+internal fun usageProviderLabel(providerId: String): String =
+    Providers.byId(providerId)?.displayName
+        ?: Providers.serverFreeLanes
+            .firstOrNull { it.first == providerId }?.second
+        ?: providerId
+
+/**
+ * Display name for a recorded model row. A site-free row whose
+ * upstream model was never reported keeps its `free:<lane>` id,
+ * labelled with the lane name; a blank model is honestly
+ * "(model not reported)". Pure.
+ */
+internal fun usageModelLabel(providerId: String, model: String): String =
+    when {
+        model.isBlank() -> "(model not reported)"
+        model.startsWith("free:") ->
+            Providers.modelLabel(Providers.SITE_FREE.id, model)
+        else -> Providers.modelLabel(providerId, model)
+    }
+
 /**
  * Pure aggregation over the existing stores' snapshots, mirroring
  * [KeyPool.acquire]/[KeyPool.hasUsable] budget semantics exactly so
@@ -183,7 +266,17 @@ internal fun buildUsageReport(
     statuses: List<KeyStatus>,
     health: HealthSnapshot,
     nowMs: Long,
+    tokenUsage: UsageSnapshot? = null,
 ): UsageReport {
+    val tokenAggregation = tokenUsage
+        ?.takeUnless { it.loadFailed }
+        ?.let { aggregateUsage(it.buckets) }
+    val tokensByKeyId = tokenAggregation?.byKey
+        ?.associate { it.keyId to it.totals }
+        ?: emptyMap()
+    val tokensByProviderId = tokenAggregation?.byProvider
+        ?.associate { it.providerId to it.totals }
+        ?: emptyMap()
     val healthById = health.entries
         .filter { it.kind == HealthKind.KEY }
         .associateBy { it.id }
@@ -318,6 +411,7 @@ internal fun buildUsageReport(
                     health = healthById[status.key.id],
                     usableNow = status.isUsable(nowMs) &&
                         (remaining == null || remaining > 0),
+                    tokens = tokensByKeyId[status.key.id],
                 )
             }
         UsageProviderTotal(
@@ -327,6 +421,7 @@ internal fun buildUsageReport(
             usesToday = totalUses,
             remainingRequests = providerRemaining,
             usableNow = rows.count { it.usableNow },
+            tokens = tokensByProviderId[provider.id],
         )
     }
 
@@ -346,6 +441,8 @@ internal fun buildUsageReport(
         healthLastRunMs = maxOf(
             health.lastRunAtMs, health.checkedAtMs,
         ).coerceAtLeast(0L),
+        tokenUsage = tokenAggregation,
+        tokenLoadFailed = tokenUsage?.loadFailed == true,
     )
 }
 
@@ -397,10 +494,13 @@ private class UsageDialog(private val context: Context) {
         executor.execute {
             val result = runCatching {
                 val pool = KeyPool(appContext, KeyStore(appContext))
+                val nowMs = System.currentTimeMillis()
                 buildUsageReport(
                     statuses = pool.statuses(),
                     health = HealthStore(appContext).load(),
-                    nowMs = System.currentTimeMillis(),
+                    nowMs = nowMs,
+                    tokenUsage = UsageStore(appContext)
+                        .loadToday(nowMs),
                 )
             }
             mainHandler.post {
@@ -449,11 +549,12 @@ private class UsageDialog(private val context: Context) {
 
         content.addView(
             label(
-                "Requests are counted for today (Pacific day — the " +
-                    "daily limit resets at midnight Pacific). Token " +
-                    "totals are not recorded per key, so they show " +
-                    "as Unknown unless the provider itself reports a " +
-                    "remaining balance.",
+                "Requests and tokens are counted for today " +
+                    "(Pacific day — daily limits reset at midnight " +
+                    "Pacific). Remaining requests are estimates " +
+                    "from the daily limits the app assumes; " +
+                    "remaining tokens are Unknown — no provider " +
+                    "reports them to the app.",
                 13f,
                 textSecondary,
             ),
@@ -482,10 +583,13 @@ private class UsageDialog(private val context: Context) {
                     "Keys: ${report.totalKeys}  •  " +
                         "Usable now: ${report.usableModelKeys}",
                     "Requests used today: ${fmt(report.totalUsesToday)}",
-                    "Usable requests left today: $knownLeft$unknownNote" +
-                        " (disabled / daily-limited keys excluded)",
-                    "Token usage / remaining: Unknown " +
-                        "(not reported per key — see each key below)",
+                    "Estimated usable requests left today: " +
+                        "$knownLeft$unknownNote (estimate from " +
+                        "assumed daily limits; disabled / " +
+                        "daily-limited keys excluded)",
+                    totalTokenLine(report),
+                    "Remaining tokens: Unknown (no provider " +
+                        "reports a remaining-token figure)",
                 ),
                 titleColor = color(R.color.primary),
             ),
@@ -496,8 +600,9 @@ private class UsageDialog(private val context: Context) {
             content.addView(
                 label(
                     "No API keys saved yet — add keys from the Keys " +
-                        "screen. Until then, free lanes are used and " +
-                        "their token usage is unknown.",
+                        "screen. Until then, free lanes are used; " +
+                        "their recorded tokens show below and their " +
+                        "remaining quota is unknown.",
                     14f,
                     textPrimary,
                 ),
@@ -513,7 +618,9 @@ private class UsageDialog(private val context: Context) {
                         "${providerTotal.rows.size} key(s), " +
                         "${fmt(providerTotal.usesToday)} used today, " +
                         if (providerTotal.remainingRequests != null) {
-                            "${fmt(providerTotal.remainingRequests)} left today"
+                            "estimated " +
+                                "${fmt(providerTotal.remainingRequests)} " +
+                                "left today"
                         } else {
                             "remaining unknown (no assumed daily limit)"
                         },
@@ -523,6 +630,17 @@ private class UsageDialog(private val context: Context) {
                 ),
                 matchWrap(topDp = 18),
             )
+            providerTotal.tokens?.let { tokens ->
+                content.addView(
+                    label(
+                        usageTokenLine(tokens) +
+                            "  •  Remaining tokens: Unknown",
+                        13f,
+                        textSecondary,
+                    ),
+                    matchWrap(topDp = 4),
+                )
+            }
             // Per-Gmail totals: the at-a-glance view of a 300+-key
             // pool (which Gmail is spent, which still has quota).
             val labelledGroups = providerTotal.groups.filter {
@@ -532,7 +650,7 @@ private class UsageDialog(private val context: Context) {
                 val lines = providerTotal.groups.joinToString("\n") { g ->
                     val name = g.group.ifBlank { "No Gmail/group" }
                     val left = g.remainingToday?.let {
-                        ", ${fmt(it)} left today"
+                        ", estimated ${fmt(it)} left today"
                     } ?: ""
                     val parked = if (g.parkedCount > 0) {
                         ", ${g.parkedCount} waiting"
@@ -599,6 +717,19 @@ private class UsageDialog(private val context: Context) {
             }
         }
 
+        // ---- Tokens by provider / model ---------------------------
+        content.addView(
+            label(
+                "Tokens today by provider and model",
+                15f, textPrimary, bold = true,
+            ),
+            matchWrap(topDp = 18),
+        )
+        content.addView(
+            label(tokenSectionText(report), 13f, textSecondary),
+            matchWrap(topDp = 4),
+        )
+
         // ---- Free lanes -------------------------------------------
         content.addView(
             label("Free lanes (no key needed)", 15f, textPrimary, bold = true),
@@ -610,6 +741,66 @@ private class UsageDialog(private val context: Context) {
         )
     }
 
+    private fun totalTokenLine(report: UsageReport): String = when {
+        report.tokenLoadFailed ->
+            "Tokens today: Unknown (usage history could not " +
+                "be read)"
+        report.tokenUsage == null ->
+            "Tokens today: Unknown (not loaded)"
+        report.tokenUsage.total.attempts == 0L ->
+            "Tokens today: none recorded yet"
+        else -> usageTokenLine(report.tokenUsage.total)
+    }
+
+    /**
+     * Per-provider rows with their per-model rows indented
+     * under them (capped per provider so a discovery lane's
+     * rotating models cannot flood the dialog).
+     */
+    private fun tokenSectionText(report: UsageReport): String {
+        if (report.tokenLoadFailed) {
+            return "Unknown — the recorded usage history could " +
+                "not be read. Remaining tokens: Unknown."
+        }
+        val aggregation = report.tokenUsage
+            ?: return "Unknown — token usage was not loaded. " +
+                "Remaining tokens: Unknown."
+        if (aggregation.byProvider.isEmpty()) {
+            return "No attempts recorded yet today. Tokens are " +
+                "recorded as the app makes requests; remaining " +
+                "tokens stay Unknown."
+        }
+        return buildString {
+            for (providerRow in aggregation.byProvider) {
+                append(usageProviderLabel(providerRow.providerId))
+                append(" — ")
+                append(usageTokenLine(providerRow.totals))
+                append('\n')
+                val models = aggregation.byModel.filter {
+                    it.providerId == providerRow.providerId
+                }
+                for (modelRow in models.take(TOKEN_MODEL_ROW_LIMIT)) {
+                    append("    ")
+                    append(
+                        usageModelLabel(
+                            modelRow.providerId,
+                            modelRow.model ?: "",
+                        ),
+                    )
+                    append(" — ")
+                    append(usageTokenLine(modelRow.totals))
+                    append('\n')
+                }
+                if (models.size > TOKEN_MODEL_ROW_LIMIT) {
+                    append("    …and ")
+                    append(models.size - TOKEN_MODEL_ROW_LIMIT)
+                    append(" more model(s)\n")
+                }
+            }
+            append("Remaining tokens: Unknown for every provider.")
+        }.trimEnd()
+    }
+
     private fun keyCard(row: UsageKeyRow, nowMs: Long): View {
         val key = row.status.key
         val name = buildString {
@@ -618,36 +809,42 @@ private class UsageDialog(private val context: Context) {
             if (key.group.isNotBlank()) append("  •  ").append(key.group)
         }
         val remainingLine = if (row.remainingRequests != null) {
-            "Requests left today: ${fmt(row.remainingRequests)}" +
-                (row.remainingScope?.let { " ($it)" } ?: "")
+            "Estimated requests left today: " +
+                fmt(row.remainingRequests) +
+                (row.remainingScope?.let { " ($it)" } ?: "") +
+                " — estimate from the assumed daily limit"
         } else {
-            "Requests left today: Unknown (no assumed daily limit)"
+            "Estimated requests left today: Unknown " +
+                "(no assumed daily limit)"
         }
         val tokenLine = when {
-            row.limitRemainingUsd != null ->
-                "Remaining credit: $" +
-                    "%.2f".format(Locale.US, row.limitRemainingUsd) +
-                    " (reported by OpenRouter" +
-                    (row.health?.checkedAtMs?.takeIf { it > 0L }
-                        ?.let { ", checked ${formatTime(it)}" } ?: "") +
-                    ")  •  Token total: Unknown"
-            key.provider == KeyProvider.OPENROUTER ->
-                "Token usage / remaining credit: Unknown — run the " +
-                    "API health check and OpenRouter can report it"
             key.provider == KeyProvider.JINA ->
-                "Token usage / remaining: Unknown (reader key, " +
-                    "not a model key)"
+                "Tokens today: not recorded (reader key, " +
+                    "not a model key)  •  Remaining: Unknown"
+            row.tokens != null ->
+                usageTokenLine(row.tokens) +
+                    "  •  Remaining tokens: Unknown"
             else ->
-                "Token usage / remaining: Unknown — " +
-                    "${key.provider.displayName} does not report it " +
-                    "to the app"
+                "Tokens today: none recorded yet on this key" +
+                    "  •  Remaining tokens: Unknown"
         }
         val lines = mutableListOf(
             "Used today: ${fmt(row.status.usesToday)} request(s)",
             remainingLine,
             tokenLine,
-            statusLine(row, nowMs),
         )
+        if (row.limitRemainingUsd != null) {
+            lines += "Remaining credit: $" +
+                "%.2f".format(Locale.US, row.limitRemainingUsd) +
+                " (reported by OpenRouter" +
+                (row.health?.checkedAtMs?.takeIf { it > 0L }
+                    ?.let { ", checked ${formatTime(it)}" } ?: "") +
+                ")"
+        } else if (key.provider == KeyProvider.OPENROUTER) {
+            lines += "Remaining credit: Unknown — run the API " +
+                "health check and OpenRouter can report it"
+        }
+        lines += statusLine(row, nowMs)
         if (row.status.lastUsedAtMs > 0L) {
             lines += "Last used: ${formatTime(row.status.lastUsedAtMs)}"
         }
@@ -705,8 +902,9 @@ private class UsageDialog(private val context: Context) {
 
     private fun freeLaneLine(report: UsageReport): String {
         if (report.freeLanes.isEmpty()) {
-            return "Not checked yet. Token usage / remaining for " +
-                "free lanes: Unknown — they report no per-user quota."
+            return "Not checked yet. Recorded free-lane tokens " +
+                "show above; remaining quota: Unknown — free " +
+                "lanes report no per-user quota."
         }
         val ok = report.freeLanes.count { it.status == HealthStatus.OK }
         val limited = report.freeLanes.count {
@@ -722,8 +920,8 @@ private class UsageDialog(private val context: Context) {
             ?.let { " Last check: ${formatTime(it)}." } ?: ""
         return "${report.freeLanes.size} lane(s): $ok OK, " +
             "$limited rate-limited, $problems with problems.$checked " +
-            "Token usage / remaining: Unknown — free lanes report " +
-            "no per-user quota."
+            "Recorded free-lane tokens show above; remaining " +
+            "quota: Unknown — free lanes report no per-user quota."
     }
 
     // ------------------------------------------------------------ views

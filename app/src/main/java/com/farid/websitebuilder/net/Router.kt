@@ -1,6 +1,8 @@
 package com.farid.websitebuilder.net
 
 import com.farid.websitebuilder.health.HealthGate
+import com.farid.websitebuilder.usage.UsageAttempt
+import com.farid.websitebuilder.usage.UsageRecorder
 import java.security.MessageDigest
 import java.time.Instant
 import java.time.ZoneId
@@ -396,6 +398,16 @@ class Router(
      */
     private val siteFreeProxyLive: Boolean =
         Providers.SITE_FREE_PROXY_LIVE,
+    /**
+     * Usage seam (slice S10): receives one record per send this
+     * Router actually makes — success, every failed
+     * fallback/retry (with any tokens the failure reported),
+     * and a stopped send. Sends that never left the phone
+     * (local key refusal, local request-build failure) and
+     * discovery fetches are not recorded. A throwing recorder
+     * never breaks a turn.
+     */
+    private val usageRecorder: UsageRecorder? = null,
 ) {
     /**
      * Pass-4 H1: the user re-enabled a key in Keys UI (or a health
@@ -480,6 +492,33 @@ class Router(
             hook(snapshotCooldowns())
         } catch (e: Exception) {
             // Persistence must never break a chat turn.
+        }
+    }
+
+    /** Record one send at the usage seam; never breaks a turn. */
+    private fun recordUsageAttempt(
+        provider: ProviderConfig,
+        model: String,
+        key: KeyEntry?,
+        usage: Usage?,
+        success: Boolean,
+        responseModel: String? = null,
+    ) {
+        val recorder = usageRecorder ?: return
+        try {
+            recorder.record(
+                UsageAttempt(
+                    providerId = provider.id,
+                    model = model,
+                    responseModel = responseModel,
+                    keyId = key?.id,
+                    usage = usage,
+                    success = success,
+                    atMs = clock(),
+                ),
+            )
+        } catch (e: Exception) {
+            // Usage bookkeeping must never break a chat turn.
         }
     }
 
@@ -1161,6 +1200,9 @@ class Router(
                                     throw ApiException(
                                         provider.id, model, 502,
                                         "$kind (finish=${result.finishReason})",
+                                        // The empty reply still
+                                        // consumed its tokens (S10).
+                                        usage = result.usage,
                                     )
                                 }
                                 recordSuccess(
@@ -1168,6 +1210,12 @@ class Router(
                                     quotaId = quotaParkId(stateId, provider.id, model),
                                     modelId = modelParkId(provider.id, model),
                                     attemptStartMs = attemptStartMs,
+                                )
+                                recordUsageAttempt(
+                                    provider, model, key,
+                                    usage = result.usage,
+                                    success = true,
+                                    responseModel = result.model,
                                 )
                                 return RoutedResult(
                                     result = result,
@@ -1183,7 +1231,14 @@ class Router(
                             } catch (e: CancellationException) {
                                 // Stop pressed: no cooldown, no fallback.
                                 // The daily reservation is refunded; the
-                                // RPM slot stays spent.
+                                // RPM slot stays spent. The send did
+                                // happen, so usage records the attempt
+                                // with unknown tokens (S10).
+                                recordUsageAttempt(
+                                    provider, model, key,
+                                    usage = null,
+                                    success = false,
+                                )
                                 if (key != null) {
                                     refundDaily(provider, key, reservedAtMs)
                                 }
@@ -1193,6 +1248,23 @@ class Router(
                                 throw e
                             } catch (e: ApiException) {
                                 lastError = e
+                                // Usage seam (S10): every failed
+                                // send records once, with any
+                                // tokens the failure reported —
+                                // including the thought/tools
+                                // retries below, which are second
+                                // real sends. Local refusals and
+                                // local build failures never left
+                                // the phone: not recorded.
+                                if (!e.isLocalKeyRefusal &&
+                                    !e.isLocalRequest
+                                ) {
+                                    recordUsageAttempt(
+                                        provider, model, key,
+                                        usage = e.usage,
+                                        success = false,
+                                    )
+                                }
                                 if (e.isLocalKeyRefusal) {
                                     // Net H1: the pool refused THIS
                                     // key before anything was sent

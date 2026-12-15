@@ -89,6 +89,7 @@ import com.farid.websitebuilder.net.TaskClass
 import com.farid.websitebuilder.skills.FrontendDesignGate
 import com.farid.websitebuilder.skills.SkillStore
 import com.farid.websitebuilder.ui.PreviewConsoleLog
+import com.farid.websitebuilder.usage.UsageStore
 import android.graphics.Bitmap
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -1398,6 +1399,8 @@ object Wiring {
                 siteFreeAwareClient(context, provider, recordingHttp)
             },
             onCooldownsChanged = onCooldownsChanged,
+            // S10: per-attempt token usage, encrypted store.
+            usageRecorder = UsageStore(context),
         )
         runCatching {
             normalizeCooldownJsonForRestore(
@@ -3060,6 +3063,8 @@ object Wiring {
                     )
                 },
                 onCooldownsChanged = routing.onCooldownsChanged,
+                // S10: coders record into the same usage store.
+                usageRecorder = UsageStore(routing.appContext),
             )
         }
     }
