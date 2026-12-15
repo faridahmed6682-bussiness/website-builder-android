@@ -35,7 +35,7 @@ enum class ToolCallStatus {
     CANCELLED,
 }
 
-/** Connection state of an external connector / MCP server. */
+/** Connection state of an external connector (direct REST; MCP not yet wired). */
 enum class ConnectorStatus {
     DISCONNECTED,
     CONNECTING,
@@ -208,7 +208,8 @@ data class AgentEvent(
 }
 
 /**
- * State of one external connector / MCP server as shown in the Keys screen.
+ * State of one external connector (direct REST; MCP not yet wired)
+ * as shown in the Keys screen.
  * Holds no credentials: secrets live in encrypted storage / on the server,
  * never in this model.
  */

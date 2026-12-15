@@ -121,7 +121,7 @@
     <string name="keys_none">No keys added yet.</string>
     <string name="keys_already_exists">This key is already in the pool.</string>
     <string name="keys_saved">Key saved</string>
-    <string name="mcp_title">Connectors (MCP servers)</string>
+    <string name="mcp_title">Connectors (direct API — MCP not yet wired)</string>
     <string name="connector_connected">Connected</string>
     <string name="connector_disconnected">Not connected</string>
     <string name="connector_connect">Connect</string>

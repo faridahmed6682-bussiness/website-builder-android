@@ -17,9 +17,12 @@
 - WhatsApp পেয়ারিংয়ের বোতাম/কোড অ্যাপে আছে, কিন্তু সার্ভারে
   পেয়ারিং endpoint এখনো নেই; তাই এখন WhatsApp মানে শুধু wa.me
   শর্টকাট — বার্তা আসে না, অটো-রিপ্লাইও হয় না।
-- ফ্রি মডেল, ভারী যাচাই/MCP আর পুশ পাঠানো Render সার্ভার ও বাইরের
-  provider-দের ওপর নির্ভর করে; সার্ভার ঘুমিয়ে থাকলে বা provider
-  বন্ধ থাকলে সেই অংশ চলবে না, অ্যাপে কারণ দেখানোর চেষ্টা করা হয়।
+- ফ্রি মডেল আর পুশ পাঠানো Render সার্ভার ও বাইরের provider-দের
+  ওপর নির্ভর করে; সার্ভার ঘুমিয়ে থাকলে বা provider বন্ধ থাকলে সেই
+  অংশ চলবে না, অ্যাপে কারণ দেখানোর চেষ্টা করা হয়। বিল্ড যাচাই
+  ফোনেই হয় (on-device static check — আসল `vite build` নয়),
+  কানেক্টর সরাসরি REST API দিয়ে চলে; MCP এখনো যুক্ত হয়নি এবং
+  ভারী যাচাই/MCP Render worker-এ পাঠানোর কোনো পথ এখনো নেই।
 
 ## কী কী আছে
 
@@ -48,8 +51,10 @@
   অন্য অ্যাকাউন্টে সাইন ইন করলে আগের সংযোগ মুছে না গিয়ে আলাদা করে
   রাখা হয়, ওই অ্যাকাউন্টে ফিরলেই আবার পাওয়া যায়।
 - **কী ও ফ্রি মডেল** — নিজের Gemini/Groq/OpenRouter কী (কী ট্যাব) অথবা
-  কী-ছাড়া ফ্রি মডেল; হালকা কাজ ফোন থেকেই সরাসরি চলে, ভারী যাচাই/MCP
-  কাজ যায় Render সার্ভারে (অ্যাপ খুললেই সার্ভার জাগানো হয়)। উপরের
+  কী-ছাড়া ফ্রি মডেল; কাজ ফোন থেকেই সরাসরি চলে — বিল্ড যাচাইও
+  ফোনে (static check), কানেক্টর সরাসরি REST API-তে, MCP এখনো
+  যুক্ত হয়নি। ফ্রি লেনের জন্য Render সার্ভার অ্যাপ খুললেই জাগানো
+  হয়। উপরের
   বারের মডেল নামে ট্যাপ করলে মডেল বাছাই করা যায় (Auto-সহ সব মডেল);
   হ্যামবার্গার মেনুর **Usage**-এ প্রতি-কী ও মোট টোকেন খরচ/বাকি দেখায়
   — যেখানে provider হিসাব দেয় না, সেখানে "Unknown" লেখে, অনুমান করে
@@ -172,10 +177,12 @@ Bengali-first Android app: the mobile version of the website-builder agent.
 - The WhatsApp pairing button/code exists in the app, but the server
   has no pairing endpoint yet, so WhatsApp today is only a wa.me
   shortcut — no receiving, no auto-reply.
-- Free models, heavy verify/MCP and sending push notifications depend
-  on the Render server and outside providers; if the server is asleep
-  or a provider is down, that part will not work (the app tries to say
-  why).
+- Free models and sending push notifications depend on the Render
+  server and outside providers; if the server is asleep or a provider
+  is down, that part will not work (the app tries to say why). Build
+  verify runs on-device (a static check, not a real `vite build`) and
+  connectors talk direct REST; MCP is not wired yet, and there is no
+  path that sends heavy verify/MCP work to a Render worker.
 
 ## Features
 
@@ -207,8 +214,10 @@ Bengali-first Android app: the mobile version of the website-builder agent.
   account quarantines (never deletes) the previous account's
   connections, and they return when that account signs in again.
 - **Keys + free models** — your own Gemini/Groq/OpenRouter keys (Keys tab)
-  or keyless free models; light work runs phone-direct, heavy verify/MCP
-  goes to the Render server (woken when the app opens). Web page reading
+  or keyless free models; work runs phone-direct — build verify is an
+  on-device static check, connectors use direct REST, and MCP is not
+  wired yet. The Render server (for the free lanes) is woken when the
+  app opens. Web page reading
   falls back to the free Jina AI reader when a direct fetch fails; an
   optional Jina AI key (Keys tab) only raises its rate limit. Web search
   uses Google Search grounding on your own Gemini key; without one (or on
