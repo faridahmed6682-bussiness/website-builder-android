@@ -276,6 +276,14 @@ android {
         }
     }
 
+    lint {
+        // Lint the shipped code, not unit/androidTest sources:
+        // lintAnalyzeReleaseUnitTest stalled CI for minutes and
+        // blocked nothing useful (tests already run as their own
+        // jobs). Keeps lintRelease fast and non-blocking.
+        checkTestSources = false
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
