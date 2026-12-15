@@ -55,7 +55,17 @@ internal object TranscriptBudget {
 
     private const val MAX_SUMMARY_CHARS = 2_000
     private const val MAX_EXTRA_CONTENT_JSON_CHARS = 16_384
-    private const val MAX_TOOL_CALLS_PER_MESSAGE = 1_000
+
+    /**
+     * Aligned with SessionStore's read cap (the engine's config
+     * maximum): a lower cap here silently dropped tool calls
+     * 1001+ of a long turn on the next write. Payload is
+     * degraded to fit instead (see [shrink]).
+     */
+    private const val MAX_TOOL_CALLS_PER_MESSAGE = 5_000
+
+    /** Serialised keys/punctuation/status/timestamps per call. */
+    private const val TOOL_CALL_OVERHEAD_CHARS = 224
     private const val MAX_ATTACHMENTS_PER_MESSAGE = 20
     private const val MARKER_RESERVE_CHARS = 512
 
@@ -120,6 +130,22 @@ internal object TranscriptBudget {
             val out = shrink(message)
             if (out != message) shrunk++
             out
+        }.toMutableList()
+        // The newest message is never pruned for size alone:
+        // if it does not fit even by itself (escaping expanded
+        // it past shrink's raw-length accounting), degrade its
+        // payload — extra content, tool JSON, summaries, then
+        // content — until it fits exactly. Dropping the user's
+        // latest turn while keeping a marker is the last resort
+        // this replaces.
+        if (capped.isNotEmpty()) {
+            val limit = MAX_TRANSCRIPT_CHARS - 2 - MARKER_RESERVE_CHARS
+            val newest = capped.last()
+            if (encodeChars(newest) + 1 > limit) {
+                val degraded = degradeToFit(newest, limit, encodeChars)
+                if (degraded != newest) shrunk++
+                capped[capped.lastIndex] = degraded
+            }
         }
         val sizes = capped.map { encodeChars(it).coerceAtLeast(1) + 1 }
         val omittedBefore = previousOmitted + alreadyOmitted
@@ -139,10 +165,9 @@ internal object TranscriptBudget {
             total += size
             keepFrom--
         }
-        // A single newest message larger than the whole budget
-        // (encodeChars disagrees with shrink's caps) is kept only
-        // if it fits with the marker; otherwise it is pruned too
-        // rather than written unreadable.
+        // Safety net only: degradeToFit above bounds the newest
+        // message, so this fires only if encodeChars still
+        // disagrees — prune rather than write unreadable.
         if (keepFrom == capped.size - 1 &&
             total > MAX_TRANSCRIPT_CHARS
         ) {
@@ -167,7 +192,20 @@ internal object TranscriptBudget {
         return Result(out, pruned, shrunk)
     }
 
-    /** Cap one message's fields; identity and order preserved. */
+    /**
+     * Cap one message's fields; identity and order preserved.
+     * The per-message tool budget counts EVERY serialised field
+     * — arguments, result, extra content, summary, id/name and
+     * per-call overhead — not just arguments/result: 300 calls
+     * carrying 16k of extra content each used to sail through
+     * shrink at ~5M chars and then get the whole (newest)
+     * message pruned by [enforce]. Degradation is graduated,
+     * newest calls first: keep verbatim, else drop only the
+     * extra content, else stub arguments/results and shrink
+     * the summary to whatever budget remains. Tool calls
+     * themselves are kept up to the store cap; only payload
+     * degrades.
+     */
     fun shrink(message: ChatMessage): ChatMessage {
         val content = when {
             message.content.length <= MAX_CONTENT_CHARS -> message.content
@@ -183,33 +221,63 @@ internal object TranscriptBudget {
         val calls = message.toolCalls
             .takeLast(MAX_TOOL_CALLS_PER_MESSAGE)
             .asReversed().map { call ->
+                val id = call.id.take(500)
+                val name = call.name.take(200)
+                val summary = call.summary.take(MAX_SUMMARY_CHARS)
                 val args = capToolJson(call.argumentsJson)
                 val result = call.resultJson?.let { capToolJson(it) }
-                val cost = args.length + (result?.length ?: 0)
-                if (cost <= toolBudget) {
-                    toolBudget -= cost
-                    call.copy(
-                        id = call.id.take(500),
-                        name = call.name.take(200),
-                        argumentsJson = args,
-                        resultJson = result,
-                        summary = call.summary.take(MAX_SUMMARY_CHARS),
-                        extraContentJson = call.extraContentJson
-                            ?.takeIf {
-                                it.length <= MAX_EXTRA_CONTENT_JSON_CHARS
-                            },
-                    )
-                } else {
-                    call.copy(
-                        id = call.id.take(500),
-                        name = call.name.take(200),
-                        argumentsJson = stubJson(call.argumentsJson.length),
-                        resultJson = call.resultJson?.let {
+                val extra = call.extraContentJson
+                    ?.takeIf { it.length <= MAX_EXTRA_CONTENT_JSON_CHARS }
+                val skeleton = TOOL_CALL_OVERHEAD_CHARS + id.length +
+                    name.length
+                val payload = args.length + (result?.length ?: 0)
+                val fullCost = skeleton + summary.length + payload +
+                    (extra?.length ?: 0)
+                when {
+                    fullCost <= toolBudget -> {
+                        toolBudget -= fullCost
+                        call.copy(
+                            id = id, name = name,
+                            argumentsJson = args, resultJson = result,
+                            summary = summary, extraContentJson = extra,
+                        )
+                    }
+                    extra != null &&
+                        fullCost - extra.length <= toolBudget -> {
+                        // Drop only the echo payload; the call's
+                        // arguments/result/summary survive.
+                        toolBudget -= fullCost - extra.length
+                        call.copy(
+                            id = id, name = name,
+                            argumentsJson = args, resultJson = result,
+                            summary = summary, extraContentJson = null,
+                        )
+                    }
+                    else -> {
+                        val stubArgs = stubJson(call.argumentsJson.length)
+                        val stubResult = call.resultJson?.let {
                             stubJson(it.length)
-                        },
-                        summary = call.summary.take(MAX_SUMMARY_CHARS),
-                        extraContentJson = null,
-                    )
+                        }
+                        // Skeleton ids/names are capped tighter
+                        // once stubbing: 5,000 stubbed calls must
+                        // still fit the transcript by themselves.
+                        val stubId = id.take(64)
+                        val stubName = name.take(64)
+                        val stubSkeleton = TOOL_CALL_OVERHEAD_CHARS +
+                            stubId.length + stubName.length +
+                            stubArgs.length + (stubResult?.length ?: 0)
+                        val summaryRoom = (toolBudget - stubSkeleton)
+                            .coerceIn(0, 200)
+                        val stubSummary = summary.take(summaryRoom)
+                        toolBudget -= stubSkeleton + stubSummary.length
+                        call.copy(
+                            id = stubId, name = stubName,
+                            argumentsJson = stubArgs,
+                            resultJson = stubResult,
+                            summary = stubSummary,
+                            extraContentJson = null,
+                        )
+                    }
                 }
             }.asReversed()
         return message.copy(
@@ -231,23 +299,63 @@ internal object TranscriptBudget {
     }
 
     /**
-     * Cheap serialised-size estimate for read paths (the exact
-     * size is enforced again on write): field lengths plus fixed
-     * per-message overhead. Escaping can expand the stored form
-     * beyond this, which the write-side exact check then prunes.
+     * Exact-size degradation for a message that must survive
+     * (the newest): apply payload cuts in order, re-measuring
+     * with the caller's exact encoder after each, until it
+     * fits [limit]. The final skeleton (no content, no calls)
+     * always fits, so this never returns an over-limit copy
+     * unless the encoder itself disagrees with that.
      */
-    fun approxChars(message: ChatMessage): Int {
-        var total = 512 + message.content.length + message.id.length +
-            message.model.length
-        for (call in message.toolCalls) {
-            total += 256 + call.argumentsJson.length +
-                (call.resultJson?.length ?: 0) + call.summary.length +
-                (call.extraContentJson?.length ?: 0) + call.name.length
+    private fun degradeToFit(
+        message: ChatMessage,
+        limit: Int,
+        encodeChars: (ChatMessage) -> Int,
+    ): ChatMessage {
+        var out = message
+        fun fits() = encodeChars(out) + 1 <= limit
+        if (fits()) return out
+        out = out.copy(toolCalls = out.toolCalls.map {
+            it.copy(extraContentJson = null)
+        })
+        if (fits()) return out
+        out = out.copy(toolCalls = out.toolCalls.map {
+            it.copy(
+                argumentsJson = stubJson(it.argumentsJson.length),
+                resultJson = it.resultJson?.let { r -> stubJson(r.length) },
+            )
+        })
+        if (fits()) return out
+        out = out.copy(toolCalls = out.toolCalls.map {
+            it.copy(summary = it.summary.take(200))
+        })
+        if (fits()) return out
+        out = out.copy(
+            attachments = emptyList(),
+            toolCalls = out.toolCalls.map {
+                it.copy(
+                    id = it.id.take(64), name = it.name.take(64),
+                    summary = "",
+                )
+            },
+        )
+        if (fits()) return out
+        if (out.content.length > 10_000) {
+            out = out.copy(
+                content = out.content.take(10_000) +
+                    "\n[truncated in stored copy — original was " +
+                    "${message.content.length} chars]",
+            )
+            if (fits()) return out
         }
-        for (a in message.attachments) {
-            total += 128 + a.name.length + a.uri.length
+        while (out.toolCalls.isNotEmpty() && !fits()) {
+            out = out.copy(
+                toolCalls = out.toolCalls.drop(
+                    maxOf(1, out.toolCalls.size / 2),
+                ),
+            )
         }
-        return total
+        if (fits()) return out
+        return out.copy(content = "", toolCalls = emptyList())
     }
 
     private fun capToolJson(json: String): String =
@@ -324,7 +432,9 @@ internal object TranscriptBudget {
             if (elementOversize) return
             if (element.length >= maxElementChars) {
                 elementOversize = true
-                elementPrefix = element.take(prefixChars)
+                elementPrefix = element.substring(
+                    0, minOf(prefixChars, element.length),
+                )
                 element = StringBuilder()
                 return
             }

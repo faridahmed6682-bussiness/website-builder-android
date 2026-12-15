@@ -195,6 +195,201 @@ class TranscriptBudgetTest {
         assertTrue(!source.contains("collection(CHUNKS).get()"))
     }
 
+
+    // -------------------------------------- NO-GO fixes (03ae4d1 audit)
+
+    private fun messageJson(
+        id: String,
+        sessionId: String,
+        content: String,
+    ): String = "{\"id\":\"" + id + "\",\"sessionId\":\"" + sessionId +
+        "\",\"role\":\"USER\",\"content\":\"" + content +
+        "\",\"createdAtMs\":1}"
+
+    private fun writeCommittedBackup(sessionId: String, body: String) {
+        val file = messageFile(sessionId)
+        File(file.path + ".bak").writeText(body)
+        File(file.path + ".gen").writeText(
+            MessageDigest.getInstance("SHA-256")
+                .digest(body.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) },
+        )
+    }
+
+    @Test
+    fun `read path exact budget keeps in-budget messages`() {
+        val store = store()
+        val session = store.createSession(title = "Exact read")
+        // Exact serialised size is inside the budget, but the old
+        // approximate size (512 chars overhead per message)
+        // over-estimated it past the cap and pruned ~900
+        // messages on read; the next append cemented the loss.
+        val count = 3_800
+        val body = buildString {
+            append('[')
+            for (i in 0 until count) {
+                if (i > 0) append(',')
+                append(messageJson("m-$i", session.id, "x".repeat(650)))
+            }
+            append(']')
+        }
+        assertTrue(body.length <= TranscriptBudget.MAX_TRANSCRIPT_CHARS)
+        messageFile(session.id).writeText(body)
+        val read = store().messages(session.id)
+        assertEquals(count, read.size)
+        assertEquals("m-0", read.first().id)
+        assertEquals("m-${count - 1}", read.last().id)
+    }
+
+    @Test
+    fun `extra content and summaries are budgeted not the newest message`() {
+        val store = store()
+        val session = store.createSession(title = "Extra heavy")
+        // 300 calls x 16k extra content + 2k summary each: ~5.4M
+        // chars before shrink. The old shrink budgeted only
+        // arguments/results, so enforce pruned the whole newest
+        // message. Now extra/stub degrades and the turn survives.
+        val turn = ChatMessage(
+            id = "turn-extra",
+            sessionId = session.id,
+            role = MessageRole.ASSISTANT,
+            content = "done",
+            toolCalls = (0 until 300).map { i ->
+                ToolCall(
+                    id = "tc-$i",
+                    name = "write_file",
+                    argumentsJson = "{\"path\":\"f$i\"}",
+                    status = ToolCallStatus.SUCCEEDED,
+                    resultJson = "{\"ok\":true}",
+                    summary = "s".repeat(2_000),
+                    extraContentJson = "{\"sig\":\"" +
+                        "e".repeat(16_000) + "\"}",
+                )
+            },
+        )
+        val stored = store.appendMessage(turn)
+        assertEquals("turn-extra", stored.id)
+        assertEquals(300, stored.toolCalls.size)
+        assertTrue(
+            messageFile(session.id).length() <=
+                TranscriptBudget.MAX_TRANSCRIPT_CHARS,
+        )
+        val read = store().messages(session.id)
+        assertEquals("turn-extra", read.last().id)
+        assertEquals(300, read.last().toolCalls.size)
+        // Newest calls keep their echo payload; older ones lost
+        // extra (or were stubbed) instead of the message dying.
+        assertTrue(read.last().toolCalls.last().extraContentJson != null)
+        assertTrue(
+            read.last().toolCalls.any { it.extraContentJson == null },
+        )
+    }
+
+    @Test
+    fun `tool calls past one thousand are kept up to the store cap`() {
+        val store = store()
+        val session = store.createSession(title = "Long turn")
+        val turn = ChatMessage(
+            id = "turn-long",
+            sessionId = session.id,
+            role = MessageRole.ASSISTANT,
+            content = "done",
+            toolCalls = (0 until 2_400).map { i ->
+                ToolCall(
+                    id = "tc-$i",
+                    name = "read_file",
+                    argumentsJson = "{\"path\":\"f$i\"}",
+                    status = ToolCallStatus.SUCCEEDED,
+                    resultJson = "{\"ok\":true}",
+                    summary = "read f$i",
+                )
+            },
+        )
+        val stored = store.appendMessage(turn)
+        assertEquals(2_400, stored.toolCalls.size)
+        assertEquals("tc-0", stored.toolCalls.first().id)
+        assertEquals("tc-2399", stored.toolCalls.last().id)
+        assertEquals(
+            2_400,
+            store().messages(session.id).last().toolCalls.size,
+        )
+    }
+
+    @Test
+    fun `torn oversized primary yields to complete committed backup`() {
+        val store = store()
+        val session = store.createSession(title = "Torn")
+        val backupBody = "[" +
+            messageJson("b-0", session.id, "backup zero") + "," +
+            messageJson("b-1", session.id, "backup one") + "]"
+        writeCommittedBackup(session.id, backupBody)
+        // Oversized primary, torn mid-element (no closing ]).
+        val torn = buildString {
+            append('[')
+            for (i in 0 until 40) {
+                if (i > 0) append(',')
+                append(messageJson("p-$i", session.id, "y".repeat(100_000)))
+            }
+            append(",{\"id\":\"p-torn\",\"content\":\"")
+        }
+        assertTrue(torn.length > TranscriptBudget.MAX_TRANSCRIPT_CHARS)
+        messageFile(session.id).writeText(torn)
+        val read = store().messages(session.id)
+        assertEquals(listOf("b-0", "b-1"), read.map { it.id })
+        // Healed back inside the budget.
+        assertTrue(
+            messageFile(session.id).length() <=
+                TranscriptBudget.MAX_TRANSCRIPT_CHARS,
+        )
+    }
+
+    @Test
+    fun `invalid element in oversized primary yields to committed backup`() {
+        val store = store()
+        val session = store.createSession(title = "Invalid element")
+        val backupBody = "[" +
+            messageJson("b-0", session.id, "backup zero") + "]"
+        writeCommittedBackup(session.id, backupBody)
+        val body = buildString {
+            append('[')
+            for (i in 0 until 40) {
+                if (i > 0) append(',')
+                append(messageJson("p-$i", session.id, "y".repeat(100_000)))
+            }
+            append(",{\"bogus\":true}]")
+        }
+        assertTrue(body.length > TranscriptBudget.MAX_TRANSCRIPT_CHARS)
+        messageFile(session.id).writeText(body)
+        assertEquals(
+            listOf("b-0"),
+            store().messages(session.id).map { it.id },
+        )
+    }
+
+    @Test
+    fun `uncommitted backup does not shadow partial primary`() {
+        val store = store()
+        val session = store.createSession(title = "Uncommitted")
+        val backupBody = "[" +
+            messageJson("b-0", session.id, "uncommitted") + "]"
+        val file = messageFile(session.id)
+        File(file.path + ".bak").writeText(backupBody)
+        // Commit marker names a different generation.
+        File(file.path + ".gen").writeText("0".repeat(64))
+        val torn = buildString {
+            append('[')
+            for (i in 0 until 40) {
+                if (i > 0) append(',')
+                append(messageJson("p-$i", session.id, "y".repeat(100_000)))
+            }
+            append(",{\"id\":\"p-torn\",\"content\":\"")
+        }
+        file.writeText(torn)
+        val read = store().messages(session.id)
+        assertTrue(read.none { it.id == "b-0" })
+        assertEquals("p-39", read.last().id)
+    }
+
     private fun locateSource(relative: String): File {
         val candidates = listOf(
             "app/src/main/java/com/farid/websitebuilder/$relative",

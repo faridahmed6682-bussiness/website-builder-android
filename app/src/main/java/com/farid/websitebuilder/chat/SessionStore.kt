@@ -1603,7 +1603,23 @@ class SessionStore(private val dir: File) {
         if (file.isFile &&
             file.length() > TranscriptBudget.MAX_TRANSCRIPT_CHARS
         ) {
-            recoverOversizeMessages(file, sessionId)?.let { return it }
+            val recovered = recoverOversizeMessages(file, sessionId)
+            if (recovered != null && recovered.complete) {
+                return recovered.messages
+            }
+            // Torn/invalid oversized primary: its partial window
+            // must not shadow a complete committed backup. Try
+            // the backup first; only when it is absent,
+            // uncommitted or itself incomplete does the partial
+            // primary stand (still better than empty).
+            val backup = committedBackupRecovery(file, sessionId)
+            if (backup != null && backup.complete) {
+                return writeMessages(sessionId, backup.messages)
+            }
+            if (recovered != null) return recovered.messages
+            if (backup != null) {
+                return writeMessages(sessionId, backup.messages)
+            }
         } else {
             // Primary absent/corrupt-small but the committed
             // backup is oversized: recover that instead of
@@ -1616,7 +1632,7 @@ class SessionStore(private val dir: File) {
                 !isReadableMessageFile(file, sessionId)
             ) {
                 recoverOversizeMessages(backup, sessionId)?.let { recovered ->
-                    return writeMessages(sessionId, recovered)
+                    return writeMessages(sessionId, recovered.messages)
                 }
             }
         }
@@ -1642,9 +1658,12 @@ class SessionStore(private val dir: File) {
         }
         // Budget in memory too (count/field caps): a file that
         // parses today must not grow past the parse cap on the
-        // next append. Exact size is re-enforced on write.
+        // next append. EXACT serialised size, same encoder as
+        // the write path: an approximate size over-estimates
+        // small messages, so an in-budget file read back pruned
+        // and the next append cemented the loss.
         return TranscriptBudget.enforce(byId.values.toList()) {
-            TranscriptBudget.approxChars(it)
+            exactMessageChars(it)
         }.messages
     }
 
@@ -1668,6 +1687,19 @@ class SessionStore(private val dir: File) {
             parseMessageArray(text, sessionId) != null
     }
 
+    /** A recovered transcript plus whether it is whole. */
+    private data class Recovery(
+        val messages: List<ChatMessage>,
+        /**
+         * False when the scan hit a torn tail, an unparseable
+         * element or an element too large to buffer: the window
+         * is partial and a complete committed backup wins.
+         * Budget pruning of the oldest messages does NOT make a
+         * recovery incomplete — that is the honest-marker path.
+         */
+        val complete: Boolean,
+    )
+
     /**
      * Recover an oversized message file by streaming its array
      * elements and keeping the newest window inside the budget.
@@ -1675,18 +1707,25 @@ class SessionStore(private val dir: File) {
      * an element too large to buffer becomes a stub message, and
      * null is returned only when the file is not a JSON array at
      * all (genuine corruption keeps the fail-closed path).
+     * Window sizes are the EXACT serialised size of the shrunk
+     * message (same encoder as the write path), so a huge but
+     * shrinkable element cannot evict older in-budget messages
+     * that the write path would have kept.
      */
     private fun recoverOversizeMessages(
         file: File,
         sessionId: String,
-    ): List<ChatMessage>? {
+    ): Recovery? {
         val kept = ArrayDeque<ChatMessage>()
         val keptSizes = ArrayDeque<Int>()
         var keptChars = 0
         var omitted = 0
+        var invalid = 0
         var sawElement = false
-        fun offer(message: ChatMessage, sizeChars: Int) {
-            kept.addLast(message)
+        fun offer(message: ChatMessage) {
+            val shrunk = TranscriptBudget.shrink(message)
+            val sizeChars = exactMessageChars(shrunk)
+            kept.addLast(shrunk)
             keptSizes.addLast(sizeChars + 1)
             keptChars += sizeChars + 1
             while (kept.size > 1 &&
@@ -1712,8 +1751,12 @@ class SessionStore(private val dir: File) {
                                 it as Map<String, Any?>, sessionId,
                             )
                         }
-                        if (message == null) omitted++
-                        else offer(message, text.length)
+                        if (message == null) {
+                            invalid++
+                            omitted++
+                        } else {
+                            offer(message)
+                        }
                     },
                     onOversizeElement = { prefix ->
                         sawElement = true
@@ -1730,23 +1773,80 @@ class SessionStore(private val dir: File) {
                                     "from stored history — it exceeded " +
                                     "the size limit]",
                             ),
-                            256,
                         )
                     },
                 )
             }
         }.getOrNull() ?: return null
-        if (!scan.sawArray || !sawElement) return null
+        if (!scan.sawArray) return null
+        if (!sawElement) {
+            // A closed empty array (however padded) is a whole,
+            // empty transcript; a torn one is not recoverable.
+            return if (scan.truncatedTail) {
+                null
+            } else {
+                Recovery(emptyList(), complete = true)
+            }
+        }
         val byId = LinkedHashMap<String, ChatMessage>()
         for (message in kept) {
             byId.remove(message.id)
             byId[message.id] = message
         }
-        return TranscriptBudget.enforce(
+        val messages = TranscriptBudget.enforce(
             byId.values.toList(),
             alreadyOmitted = omitted,
-        ) { TranscriptBudget.approxChars(it) }.messages
+        ) { exactMessageChars(it) }.messages
+        return Recovery(
+            messages = messages,
+            complete = !scan.truncatedTail && invalid == 0 &&
+                scan.oversizeElements == 0,
+        )
     }
+
+    /**
+     * The committed `.bak` generation of [file] as a recovery,
+     * or null when there is no backup, it is not the committed
+     * generation (an uncommitted backup must never resurrect),
+     * or it does not parse/recover at all. A small backup must
+     * parse whole; an oversized one goes through the streaming
+     * recovery and reports its own completeness.
+     */
+    private fun committedBackupRecovery(
+        file: File,
+        sessionId: String,
+    ): Recovery? {
+        val backup = File(dir, file.name + BACKUP_SUFFIX)
+        if (!backup.isFile || !isCommittedBackup(file, backup)) {
+            return null
+        }
+        if (backup.length() > TranscriptBudget.MAX_TRANSCRIPT_CHARS) {
+            return recoverOversizeMessages(backup, sessionId)
+        }
+        val text = runCatching { readFileTextOrNull(backup) }
+            .getOrNull() ?: return null
+        val root = parseMessageArray(text, sessionId) ?: return null
+        val byId = LinkedHashMap<String, ChatMessage>()
+        for (item in root) {
+            val map = item as? Map<*, *> ?: continue
+            @Suppress("UNCHECKED_CAST")
+            val message = messageFromMap(
+                map as Map<String, Any?>, sessionId,
+            ) ?: continue
+            byId.remove(message.id)
+            byId[message.id] = message
+        }
+        return Recovery(
+            messages = TranscriptBudget.enforce(
+                byId.values.toList(),
+            ) { exactMessageChars(it) }.messages,
+            complete = true,
+        )
+    }
+
+    /** Exact serialised size of one stored message. */
+    private fun exactMessageChars(message: ChatMessage): Int =
+        Json.stringify(messageToMap(message)).length
 
     /**
      * True when [backup] is the committed generation of [file]
@@ -1786,7 +1886,7 @@ class SessionStore(private val dir: File) {
         messages: List<ChatMessage>,
     ): List<ChatMessage> {
         val kept = TranscriptBudget.enforce(messages) {
-            Json.stringify(messageToMap(it)).length
+            exactMessageChars(it)
         }.messages
         writeJsonAtomic(messagesFile(sessionId), kept.map { messageToMap(it) })
         // Migrated: older-named copies must not shadow or linger —
