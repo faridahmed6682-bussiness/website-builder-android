@@ -668,17 +668,20 @@ class GeminiLiveClient(
             lease.recordFailure(code)
         }
         if (outcome != LiveConnectOutcome.CONNECTED) {
+            // Invalidate before cancelling (H2) so the cancel's
+            // callbacks already see a stale generation.
+            socketClaim.invalidateAttempt(socket, generation)
             runCatching { socket.cancel() }
-            if (activeSocket === socket) activeSocket = null
         }
         return outcome
     }
 
-            // Invalidate before cancelling (H2) so the cancel's
-            // callbacks already see a stale generation.
-            socketClaim.invalidateAttempt(socket, generation)
     private fun handleMessage(
         text: String,
+        setupDone: CompletableDeferred<Pair<LiveConnectOutcome, Int>>? = null,
+        // Socket the frame arrived on, so error/goAway teardown
+        // only ever invalidates THAT socket (H2) — a delayed frame
+        // from a dead attempt must not close the newer session.
         sourceSocket: WebSocket? = null,
     ) {
         // Frame-size gate BEFORE JSONObject parses it (H2): an
@@ -734,8 +737,6 @@ class GeminiLiveClient(
                     listener?.onError(
                         "Live session error — continuing in tap-to-talk mode."
                     )
-                    val socket = activeSocket
-                    activeSocket = null
                     runCatching { socket?.close(1011, "live error") }
                 } else {
                     listener?.onError(
@@ -923,6 +924,7 @@ class GeminiLiveClient(
         } else {
             socketClaim.invalidateCurrent()
         }
+        if (sourceSocket != null && socket == null) return
         listener?.onError(
             "Live session sent an oversized message — " +
                 "continuing in tap-to-talk mode."
@@ -942,7 +944,6 @@ class GeminiLiveClient(
         userTranscript: String,
     ) {
         val intent = VoiceCommands.classify(request)
-        if (sourceSocket != null && socket == null) return
         when {
             name == "end_call" || intent == VoiceIntent.END_CALL -> {
                 sendToolResponse(id, name, "Ending the call.")
