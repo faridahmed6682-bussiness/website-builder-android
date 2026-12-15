@@ -185,11 +185,18 @@ object Providers {
      * priority order with fallback.
      *
      * FLAG (2026-12-15): the site does not serve this /api/free
-     * proxy endpoint yet, so these lanes currently fail over to
-     * the own-key / local-Kilo candidates behind them. Kept as-is
-     * (do not break): once the endpoint lands, no app change is
-     * needed for the 24 lanes to light up.
+     * proxy endpoint yet. While [SITE_FREE_PROXY_LIVE] is false,
+     * Auto routing SKIPS these 24 known-dead lanes entirely
+     * (Router.buildCandidates) instead of heading every free
+     * chain with them and burning attempts/deadline on a dead
+     * proxy before reaching a direct lane or an own key. The
+     * selector still lists them with pending labels and an
+     * explicit pin may still try one. Flip the flag only when
+     * /api/free is verified live; no other app change is then
+     * needed for the 24 lanes to light up in Auto.
      */
+    const val SITE_FREE_PROXY_LIVE = false
+
     val SITE_FREE = ProviderConfig(
         id = "site-free",
         displayName = "Server free lanes",
@@ -447,7 +454,10 @@ object Providers {
      * all. The model selector lists both endpoints (server row
      * plus a labelled direct row, see [laneIdentity] /
      * ModelCatalog) so a direct lane can be pinned past a dead
-     * proxy; routing keeps both endpoints either way.
+     * proxy; routing keeps both endpoints either way. This is
+     * the FULL chain (selector + pinned choice); Auto
+     * candidates drop the site-free rows while
+     * [SITE_FREE_PROXY_LIVE] is false (Router.buildCandidates).
      */
     fun freeChain(task: TaskClass): List<ModelRef> {
         fun serverRef(lane: String) = ModelRef(
@@ -533,7 +543,20 @@ object Providers {
         RegexOption.IGNORE_CASE,
     )
     private val OWN_CODE_RE = Regex(
-        "\\b(this|my|that|the)\\s+(code|file|script|function|component|repo)\\b",
+        "\\b(this|my|that|the|our)\\s+" +
+            "(code|file|script|function|component|repo)\\b|" +
+            "(আমার|এই|ওই)\\s*(কোড|ফাইল|স্ক্রিপ্ট|রিপো|repo|code)",
+        RegexOption.IGNORE_CASE,
+    )
+    /**
+     * Own-code artifact named outright: a code fence, a source
+     * filename or a source path. Checked on the prompt with URLs
+     * stripped, so a pasted URL alone (even .../index.html) is
+     * not own-code context and never routes CODING by itself.
+     */
+    private val CODE_ARTIFACT_RE = Regex(
+        "```|[a-z0-9_-]+\\.(kt|kts|tsx?|jsx?|html|css|json|py|md|gradle)\\b|" +
+            "[/\\\\][\\w.-]+\\.(kt|kts|tsx?|jsx?|html|css|json|py|md)\\b",
         RegexOption.IGNORE_CASE,
     )
     /**
@@ -573,20 +596,41 @@ object Providers {
             "(পরিকল্পনা|রিভিউ|পর্যালোচনা|আর্কিটেকচার)",
         RegexOption.IGNORE_CASE,
     )
-    private val CODING_RE = Regex(
-        "\\b(build|builds|building|make|makes|making|create|creates|" +
-            "creating|websites?|web\\s?sites?|web\\s?apps?|apps?|pages?|" +
-            "landing|shops?|stores?|dashboards?|portfolios?|games?|code|" +
-            "codes|coding|fix|fixes|fixing|fixed|bugs?|errors?|debug|" +
-            "debugging|deploy|deploying|html|css|javascript|typescript|" +
-            "react|components?|functions?|apis?|databases?|firebase|" +
-            "buttons?|forms?|layouts?|design|designs|designing|clone|" +
-            "cloning|import|importing|repos?|github|preview|previews|" +
-            "edit|editing|change|changing|update|updating|add|adding|" +
-            "remove|removing|styles?|responsive|pwa|install|installing)\\b|" +
-            "(বানাও|বানান|বানাবো|বানাতে|তৈরি\\s*করো|তৈরি\\s*কর|" +
-            "ঠিক\\s*করো|ঠিক\\s*কর|সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|" +
-            "গেম|ড্যাশবোর্ড)",
+    /**
+     * Coding nouns/tech ONLY. A bare noun ("my shop opens at 9",
+     * "আমার দোকান সকাল ৯টায় খোলে", "this game is fun") is a
+     * statement, not work: it used to route CODING/Hydrogen on
+     * the noun alone. [classifyPrompt] requires a build/change
+     * verb (or own-code context) alongside the noun.
+     */
+    private val CODING_NOUN_RE = Regex(
+        "\\b(websites?|web\\s?sites?|web\\s?apps?|apps?|pages?|" +
+            "landing|shops?|stores?|dashboards?|portfolios?|games?|" +
+            "code|codes|coding|bugs?|errors?|html|css|javascript|" +
+            "typescript|react|components?|functions?|apis?|" +
+            "databases?|firebase|buttons?|forms?|layouts?|repos?|" +
+            "github|preview|previews|styles?|responsive|pwa)\\b|" +
+            "(সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড|পেজ|" +
+            "বাটন|ফর্ম|রিপো|গিটহাব)",
+        RegexOption.IGNORE_CASE,
+    )
+    /**
+     * Strong coding imperatives that are work even with no noun
+     * named ("fix it", "deploy it", "ঠিক করো", "পুশ করো").
+     * Generic verbs (make/write/add/change/run/...) are NOT here:
+     * "write a report" / "make tea" stay chat unless a coding
+     * noun rides along (BUILD_CHANGE_RE + CODING_NOUN_RE). The
+     * possessive/article guard keeps noun uses ("my building
+     * opens at 9") out. Bengali বানাবো/তৈরি করো are generic
+     * (tea too), so they need a noun; বানাও/ঠিক করো/পুশ করো
+     * are build imperatives in this app.
+     */
+    private val STRONG_CODING_VERB_RE = Regex(
+        "(?<!\\b(my|the|this|that|our|your|a|an)\\s)" +
+            "\\b(build|building|fix|fixing|debug|debugging|deploy|" +
+            "deploying|refactor|refactoring|compile|compiling|" +
+            "clone|cloning|implement|implementing)\\b|" +
+            "(বানাও|বানান|ঠিক\\s*করো|ঠিক\\s*কর|পুশ\\s*করো)",
         RegexOption.IGNORE_CASE,
     )
     private val REASONING_RE = Regex(
@@ -611,7 +655,7 @@ object Providers {
      * count. Bengali trivia ("ঢাকা কেন রাজধানী?", "ওয়েবসাইট কী?",
      * "দোকান কোথায়?") used to burn Hydrogen: কেন matched
      * REASONING_RE (-> PLANNING) and ওয়েবসাইট/অ্যাপ/দোকান/গেম
-     * matched CODING_RE, while the English equivalents ("why is
+     * matched the coding nouns, while the English equivalents ("why is
      * Dhaka the capital", "what is a website") are cheap chat via
      * EXPLAIN_RE. A Bengali question with no build verb, no plan /
      * debug / coding-tech context is chat, not Hydrogen work.
@@ -933,7 +977,7 @@ object Providers {
             return TaskClass.CHAT
         }
         // Browser work before explanation/coding: "open
-        // https://…" carries a URL (coding by URL_OR_CODE_RE) and
+        // https://…" carries a URL and
         // "ব্রাউজার খোলো" matches nothing (chat) — both are CHEAP
         // tool work. Mixed browser+coding turns fall through so
         // the coding half keeps its tier.
@@ -985,8 +1029,27 @@ object Providers {
         ) {
             return TaskClass.PLANNING
         }
-        if (URL_OR_CODE_RE.containsMatchIn(trimmed) ||
-            CODING_RE.containsMatchIn(trimmed)
+        // CODING needs work context, never a bare noun or a bare
+        // URL: "my shop opens at 9", Bengali statements naming
+        // দোকান/ওয়েবসাইট/অ্যাপ and a pasted URL alone are chat.
+        // Work = own-code context (my/this code, আমার কোড, a
+        // source filename/fence), a strong coding imperative
+        // ("fix it"), a build/change verb WITH a coding noun
+        // ("add a button", "ওয়েবসাইট বানাবো"), or a failure
+        // report about a coding noun ("অ্যাপ কেন crash করে").
+        // URLs are stripped first so ".../index.html" in a
+        // pasted link is not mistaken for an own source file,
+        // while "build a website like https://…" keeps its verb.
+        val work = trimmed.replace(
+            Regex("https?://\\S+|www\\.\\S+", RegexOption.IGNORE_CASE),
+            " ",
+        )
+        val codingNoun = CODING_NOUN_RE.containsMatchIn(work)
+        if (OWN_CODE_RE.containsMatchIn(work) ||
+            CODE_ARTIFACT_RE.containsMatchIn(work) ||
+            STRONG_CODING_VERB_RE.containsMatchIn(work) ||
+            (BUILD_CHANGE_RE.containsMatchIn(work) && codingNoun) ||
+            (DEBUG_RE.containsMatchIn(work) && codingNoun)
         ) {
             return TaskClass.CODING
         }

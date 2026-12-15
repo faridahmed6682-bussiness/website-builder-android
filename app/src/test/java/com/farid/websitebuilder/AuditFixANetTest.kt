@@ -98,6 +98,9 @@ private class FixAHarness(
     val cooldowns = CooldownStore()
     var now: Long = FIX_A_NOW
     val router = Router(
+        // Lane-logic tests simulate the live /api/free proxy;
+        // production Auto skips site-free until it is live.
+        siteFreeProxyLive = true,
         keySource = KeySource { keys[it].orEmpty() },
         cooldowns = cooldowns,
         clientFor = { provider ->

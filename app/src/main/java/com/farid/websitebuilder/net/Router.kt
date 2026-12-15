@@ -387,6 +387,15 @@ class Router(
      */
     private val onCooldownsChanged:
         ((Map<String, Map<String, Any>>) -> Unit)? = null,
+    /**
+     * False while the site does not serve /api/free: Auto
+     * candidates skip the 24 known-dead site-free proxy lanes
+     * (an explicit pin may still try one). Tests that exercise
+     * the server-lane logic pass true to simulate the live
+     * proxy; production flips via Providers.SITE_FREE_PROXY_LIVE.
+     */
+    private val siteFreeProxyLive: Boolean =
+        Providers.SITE_FREE_PROXY_LIVE,
 ) {
     /**
      * Pass-4 H1: the user re-enabled a key in Keys UI (or a health
@@ -1591,7 +1600,21 @@ class Router(
         hasKeys: (String) -> Boolean,
     ): List<ModelRef> {
         val own = Providers.chainFor(task).filter { hasKeys(it.providerId) }
-        val free = if (allowKeyless) Providers.freeChain(task) else emptyList()
+        // Known-dead proxy: while /api/free is not live, Auto
+        // must not head the free chain with 24 site-free lanes
+        // that can only fail (attempts/deadline burned before a
+        // direct lane or own key is reached). Skip them here;
+        // the selector keeps its pending-labelled rows and an
+        // explicit site-free pin is prepended below and may
+        // still try exactly that one lane.
+        val free = if (allowKeyless) {
+            Providers.freeChain(task).filter {
+                siteFreeProxyLive ||
+                    it.providerId != Providers.SITE_FREE.id
+            }
+        } else {
+            emptyList()
+        }
         // Free-first applies to casual/browsing/tool-loop classes
         // only; planning/coding/review stay Hydrogen-first (own).
         val freeFirst = preferFree &&

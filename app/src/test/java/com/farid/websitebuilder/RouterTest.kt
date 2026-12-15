@@ -160,6 +160,9 @@ private class Harness(
 ) {
     val transport = FakeTransport()
     val router = Router(
+        // Lane-logic tests simulate the live /api/free proxy;
+        // production Auto skips site-free until it is live.
+        siteFreeProxyLive = true,
         keySource = KeySource { providerId -> keys[providerId].orEmpty() },
         cooldowns = cooldowns,
         clientFor = { provider ->
@@ -2130,6 +2133,9 @@ class RouterPass2Test {
         var keysForCalls = 0
         val transport = FakeTransport()
         val router = Router(
+            // Lane-logic tests simulate the live /api/free proxy;
+            // production Auto skips site-free until it is live.
+            siteFreeProxyLive = true,
             keySource = object : KeySource {
                 override fun keysFor(providerId: String): List<KeyEntry> {
                     keysForCalls++
@@ -2913,6 +2919,9 @@ class RouterPass4Test {
             CopyOnWriteArrayList<Map<String, Map<String, Any>>>()
         val transport = FakeTransport()
         val router = Router(
+            // Lane-logic tests simulate the live /api/free proxy;
+            // production Auto skips site-free until it is live.
+            siteFreeProxyLive = true,
             keySource = KeySource { providerId ->
                 if (providerId == Providers.GEMINI.id) {
                     listOf(geminiKey(1))
@@ -2943,6 +2952,9 @@ class RouterPass4Test {
         // disabled is KeyPool-owned and never persisted (M4/H1).
         assertTrue(snapshot.values.none { it.containsKey("disabled") })
         val restored = Router(
+            // Lane-logic tests simulate the live /api/free proxy;
+            // production Auto skips site-free until it is live.
+            siteFreeProxyLive = true,
             keySource = KeySource { emptyList() },
             clock = { NOW },
         )
@@ -3241,6 +3253,9 @@ class RouterPass4Test {
         val pipe = okio.Pipe(64 * 1024)
         val requestSeen = CountDownLatch(1)
         val router = Router(
+            // Lane-logic tests simulate the live /api/free proxy;
+            // production Auto skips site-free until it is live.
+            siteFreeProxyLive = true,
             keySource = KeySource { emptyList() },
             clientFor = { provider ->
                 OpenAiCompatClient(
@@ -3594,6 +3609,9 @@ class RouterPass5Test {
         val pipe = okio.Pipe(64 * 1024)
         val requestSeen = CountDownLatch(1)
         val router = Router(
+            // Lane-logic tests simulate the live /api/free proxy;
+            // production Auto skips site-free until it is live.
+            siteFreeProxyLive = true,
             keySource = KeySource { emptyList() },
             clientFor = { provider ->
                 OpenAiCompatClient(
@@ -3730,6 +3748,9 @@ class RouterAuditB45Test {
             transport: FakeTransport,
             keys: List<KeyEntry>,
         ) = Router(
+            // Lane-logic tests simulate the live /api/free proxy;
+            // production Auto skips site-free until it is live.
+            siteFreeProxyLive = true,
             keySource = KeySource { providerId ->
                 if (providerId == Providers.GEMINI.id) keys
                 else emptyList()
