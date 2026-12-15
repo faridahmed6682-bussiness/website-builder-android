@@ -729,13 +729,17 @@ jobs:
             fi
             grep -q 'string/google_app_id' /tmp/resources.txt || { echo "::error title=Firebase::google_app_id resource missing from the pinned release APK. Refusing to publish."; exit 1; }
           fi
-          # M6: assert our own components/permissions/FGS types in
-          # the PACKAGED manifest (what actually ships, library
+          # M6: assert components/permissions/FGS types in the
+          # PACKAGED manifest (what actually ships, library
           # contributions included). Dumps are archived as a private
-          # artifact below; exported=true components are listed for
-          # visibility (library ones included) but only our own
-          # components are hard-asserted, so a library update cannot
-          # redden CI without a real change to our surface.
+          # artifact below. Hard assertions cover: expected
+          # components (ours + WorkManager's SystemForegroundService)
+          # with exact exported/FGS values, no duplicate components,
+          # all required permissions present, and L allowlists —
+          # any permission or unguarded exported=true component
+          # beyond the reviewed lists below FAILS. A library update
+          # that adds a permission or exported surface therefore
+          # reddens CI by design until it is reviewed and allowlisted.
           if ! "$aapt2" dump xmltree --file AndroidManifest.xml dist/website-builder-release.apk > app/build/packaged-manifest.txt 2>&1; then
             cat app/build/packaged-manifest.txt
             echo "::error title=Manifest::aapt2 dump xmltree failed; cannot verify the packaged manifest. Refusing to publish."
@@ -845,6 +849,10 @@ jobs:
               "android.permission.ACCESS_NETWORK_STATE",
               # Firebase Cloud Messaging push delivery.
               "com.google.android.c2dm.permission.RECEIVE",
+              # play-services-basement (via firebase-auth /
+              # play-services-auth): reads Google Services
+              # configuration.
+              "com.google.android.providers.gsf.permission.READ_GSERVICES",
               # androidx.core dynamic-receiver guard (app-defined).
               "com.farid.websitebuilder.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
           }
