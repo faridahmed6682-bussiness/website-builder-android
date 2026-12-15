@@ -98,16 +98,6 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="${googleOAuthRedirectScheme}" />
             </intent-filter>
-            <!-- Second Firebase-registered Android OAuth client
-                 (older signing SHA-1 in google-services.json): the
-                 runtime selects the candidate matching this APK's
-                 signing certificate, so both schemes must land. -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="${googleOAuthRedirectScheme2}" />
-            </intent-filter>
         </activity>
 
         <!-- After reboot/update: posts "tap to resume" prompts directly

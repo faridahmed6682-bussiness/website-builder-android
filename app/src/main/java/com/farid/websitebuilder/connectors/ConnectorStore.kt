@@ -2,8 +2,6 @@ package com.farid.websitebuilder.connectors
 
 import android.content.Context
 import android.content.SharedPreferences
-import android.content.pm.PackageManager
-import android.os.Build
 import com.farid.websitebuilder.BuildConfig
 import com.farid.websitebuilder.keys.KeyCodec
 import com.farid.websitebuilder.keys.encryptedPrefs
@@ -14,7 +12,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -1482,15 +1479,12 @@ class ConnectorStore internal constructor(
  * read as a fallback once and cleared on the next save.
  *
  * S9: when nothing is pasted, the client id baked into this build
- * (derived at build time from google-services.json Android
- * oauth_client entries, or GOOGLE_OAUTH_CLIENT_ID when set —
- * the same values that derived the manifest redirect schemes) is the default, so the
+ * (BuildConfig.GOOGLE_OAUTH_CLIENT_ID — the same value that
+ * derived the manifest redirect scheme) is the default, so the
  * user never pastes the same id a second time. A pasted id still
  * overrides it; clearing the paste returns to the built-in one.
  */
 class ConnectorConfig(context: Context) {
-
-    private val appContext: Context = context.applicationContext
 
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -1525,57 +1519,9 @@ class ConnectorConfig(context: Context) {
         return validatedClientId(def, raw)
     }
 
-    /**
-     * Built-in Google client id for this APK: candidates baked in
-     * at build time (google-services.json Android clients, or the
-     * GOOGLE_OAUTH_CLIENT_ID override), selected by this build's
-     * actual signing-certificate SHA-1 so the pinned-release and
-     * older-key clients each land on the build Google registered
-     * them for. Null only when the build carries no candidate.
-     */
-    fun builtInGoogleClientId(): String? {
-        cachedBuiltInGoogleClientId?.let { return it }
-        val candidates = listOf(
-            BuiltInGoogleClient(
-                BuildConfig.GOOGLE_OAUTH_CLIENT_ID,
-                BuildConfig.GOOGLE_OAUTH_CERT_SHA1,
-            ),
-            BuiltInGoogleClient(
-                BuildConfig.GOOGLE_OAUTH_CLIENT_ID_2,
-                BuildConfig.GOOGLE_OAUTH_CERT_SHA1_2,
-            ),
-        )
-        val selected = selectBuiltInGoogleClientId(
-            candidates, signingCertSha1(),
-        )
-        cachedBuiltInGoogleClientId = selected
-        return selected
-    }
-
-    /** SHA-1 (hex) of this APK's signing certificate, or null. */
-    private fun signingCertSha1(): String? = runCatching {
-        val pm = appContext.packageManager
-        val signature = if (Build.VERSION.SDK_INT >= 28) {
-            pm.getPackageInfo(
-                appContext.packageName,
-                PackageManager.GET_SIGNING_CERTIFICATES,
-            ).signingInfo?.apkContentsSigners?.firstOrNull()
-        } else {
-            @Suppress("DEPRECATION")
-            pm.getPackageInfo(
-                appContext.packageName,
-                PackageManager.GET_SIGNATURES,
-            ).signatures?.firstOrNull()
-        }
-        signature?.let {
-            MessageDigest.getInstance("SHA-1").digest(it.toByteArray())
-                .joinToString("") { byte -> "%02x".format(byte) }
-        }
-    }.getOrNull()
-
     /** True when this build carries a usable built-in Google id. */
     fun hasBuiltInGoogleClientId(): Boolean =
-        resolveGoogleClientId(null, builtInGoogleClientId())
+        resolveGoogleClientId(null, BuildConfig.GOOGLE_OAUTH_CLIENT_ID)
             ?.let {
                 clientIdValidationErrorBn(Connectors.GMAIL, it) == null
             } == true
@@ -1588,7 +1534,7 @@ class ConnectorConfig(context: Context) {
      */
     fun clientIdAfterSave(def: ConnectorDef, raw: String?): String? =
         if (def.isGoogle) {
-            resolveGoogleClientId(raw, builtInGoogleClientId())
+            resolveGoogleClientId(raw, BuildConfig.GOOGLE_OAUTH_CLIENT_ID)
         } else {
             normalizeClientId(def, raw)
         }
@@ -1599,7 +1545,7 @@ class ConnectorConfig(context: Context) {
             // S9: pasted override first, built-in default second.
             resolveGoogleClientId(
                 pastedClientId(connectorId),
-                builtInGoogleClientId(),
+                BuildConfig.GOOGLE_OAUTH_CLIENT_ID,
             )
         } else {
             prefs.getString("client_id.$connectorId", null)
@@ -1718,10 +1664,6 @@ class ConnectorConfig(context: Context) {
         def.available && def.isOAuth && clientId(def.id) == null
 
     companion object {
-        // Signing cert never changes within an install; resolve once.
-        @Volatile
-        private var cachedBuiltInGoogleClientId: String? = null
-
         private const val PREFS_NAME = "connector_config"
         private const val KEY_GOOGLE_CLIENT_ID = "client_id.google_shared"
     }
