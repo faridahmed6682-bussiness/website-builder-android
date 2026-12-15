@@ -31,6 +31,40 @@ data class ModelChoice(
  */
 object ModelCatalog {
 
+    /**
+     * Honest server-lane label: the site does not serve the
+     * /api/free proxy yet (see Providers.SITE_FREE flag), so a
+     * server row must never read as a working lane — pinning one
+     * falls back to the direct/own-key lanes behind it until the
+     * endpoint lands.
+     */
+    const val SITE_PROXY_PENDING_DETAIL =
+        "Server free lane · site proxy pending/unavailable " +
+            "until /api/free — fallback only"
+
+    /**
+     * Selector note, matching Router.buildCandidates +
+     * App.freeLanePolicy exactly: a pin is tried first (even a
+     * free pin on coding/planning), unpinned coding/planning
+     * start on own keys with tool-capable free lanes as fallback
+     * (chat-only lanes never enter those chains), and free-off
+     * only skips free lanes while a usable own key exists —
+     * with none, keyless lanes still run so the app never dies.
+     */
+    const val SELECTOR_NOTE =
+        "The pinned model is tried first; if it fails, Auto " +
+            "fallback continues. Coding and planning start on " +
+            "your own keys (Hydrogen first), but a pinned free " +
+            "lane is still tried first there, and tool-capable " +
+            "free lanes are the fallback if your keys fail or " +
+            "you have none; chat-only free lanes never run " +
+            "coding/planning. With free lanes off and a usable " +
+            "own key, free lanes (including a free pin) are " +
+            "skipped; with no usable own key they still run as " +
+            "the keyless fallback. Server free lanes are " +
+            "pending/unavailable until the site serves " +
+            "/api/free. Live models are for calls only."
+
     fun choices(): List<ModelChoice> =
         listOf(autoChoice()) + freeChoices() + ownChoices() + liveChoices()
 
@@ -58,7 +92,7 @@ object ModelCatalog {
                 if (direct) {
                     "Direct free lane · bypasses site proxy"
                 } else {
-                    "Server free lane · site order fallback"
+                    SITE_PROXY_PENDING_DETAIL
                 },
             )
             if (ref.model.isBlank()) notes += "model auto-discovered"
@@ -77,16 +111,24 @@ object ModelCatalog {
             if (provider?.supportsTools == false || !ref.supportsTools) {
                 notes += "chat only, no tools"
             }
-            val baseTitle = Providers.serverFreeLanes
-                .firstOrNull { "free:${it.first}" == ref.model }
-                ?.second
-                ?: Providers.modelLabel(ref.providerId, ref.model)
+            // modelLabel names server lanes ("Z.ai (free)") and
+            // direct lanes alike, so selector titles and activity
+            // labels can never drift apart.
+            val baseTitle =
+                Providers.modelLabel(ref.providerId, ref.model)
             ModelChoice(
                 ref = ref,
                 kind = ModelChoiceKind.FREE,
                 // Direct rows share a lane name with their server
                 // row; the suffix keeps the two pins distinct.
-                title = if (direct) "$baseTitle · direct" else baseTitle,
+                // Server rows carry the pending suffix so the
+                // header label of a pinned server lane is honest
+                // too, not only the selector detail line.
+                title = if (direct) {
+                    "$baseTitle · direct"
+                } else {
+                    "$baseTitle · site proxy pending"
+                },
                 detail = notes.joinToString(" · "),
             )
         }

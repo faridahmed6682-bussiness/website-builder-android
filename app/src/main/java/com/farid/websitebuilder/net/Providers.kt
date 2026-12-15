@@ -199,7 +199,9 @@ object Providers {
         // TokenHarbor/xKiro/Nara): label every such turn.
         trainsOnPrompts = true,
         priority = 40,
-        notes = "24 server free providers via site proxy; keys on Render only.",
+        notes = "24 server free providers via site proxy " +
+            "(pending/unavailable until the site serves /api/free); " +
+            "keys on Render only.",
     )
 
     /**
@@ -1001,15 +1003,7 @@ object Providers {
      */
     fun modelLabel(providerId: String, model: String): String {
         val bare = bareModelId(providerId, model.trim())
-        MODEL_LABELS[bare]?.let { return it }
-        MODEL_LABELS[bare.removeSuffix(":free")]?.let {
-            return "$it (:free)"
-        }
-        if (bare.isBlank()) {
-            return byId(providerId)?.displayName ?: providerId
-        }
-        val free = bare.endsWith(":free")
-        val pretty = bare.removeSuffix(":free")
+        fun pretty(id: String): String = id
             .substringAfterLast('/')
             .split('-', '_')
             .filter { it.isNotEmpty() }
@@ -1022,7 +1016,35 @@ object Providers {
                     else -> word.replaceFirstChar { it.uppercase() }
                 }
             }
-        return if (free) "$pretty (:free)" else pretty
+        // Server free lanes are `free:<laneId>` ids: label them
+        // with the lane's own name ("Z.ai (free)"), never the
+        // prettified slug ("Free:zai") the generic path produced.
+        if (bare.startsWith("free:")) {
+            val lane = bare.removePrefix("free:")
+            return serverFreeLanes.firstOrNull { it.first == lane }
+                ?.second ?: "${pretty(lane)} (free)"
+        }
+        // The Kilo gateway serving an `openrouter/free` model id
+        // is not the user's own OpenRouter key lane: name the
+        // gateway so the activity label cannot claim otherwise.
+        if (providerId == KILO.id && bare == "openrouter/free") {
+            return "Kilo Gateway OpenRouter Free Auto-Router"
+        }
+        MODEL_LABELS[bare]?.let { return it }
+        MODEL_LABELS[bare.removeSuffix(":free")]?.let {
+            return "$it (:free)"
+        }
+        if (bare.isBlank()) {
+            // No lane named: the server lanes as a whole are
+            // still pending the site's /api/free proxy.
+            if (providerId == SITE_FREE.id) {
+                return "Server free lanes (site proxy pending)"
+            }
+            return byId(providerId)?.displayName ?: providerId
+        }
+        val free = bare.endsWith(":free")
+        val name = pretty(bare.removeSuffix(":free"))
+        return if (free) "$name (:free)" else name
     }
 
     private val MODEL_LABELS = mapOf(

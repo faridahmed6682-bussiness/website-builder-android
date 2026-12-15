@@ -343,6 +343,44 @@ class RoutingSliceGTest {
             Providers.UNCLOSEAI.displayName,
             Providers.modelLabel(Providers.UNCLOSEAI.id, ""),
         )
+        // Server free lanes (`free:<laneId>`) carry the lane's
+        // own name, never the prettified slug ("Free:zai").
+        for ((lane, name) in Providers.serverFreeLanes) {
+            assertEquals(
+                lane, name,
+                Providers.modelLabel(
+                    Providers.SITE_FREE.id, "free:$lane",
+                ),
+            )
+        }
+        assertEquals(
+            "Z.ai (free)",
+            Providers.modelLabel(Providers.SITE_FREE.id, "free:zai"),
+        )
+        // Unknown server lane: prettified lane name, still free.
+        assertEquals(
+            "Some Lane (free)",
+            Providers.modelLabel(
+                Providers.SITE_FREE.id, "free:some-lane",
+            ),
+        )
+        // Kilo gateway's openrouter/free id is not the user's
+        // own OpenRouter lane; the gateway is named.
+        assertEquals(
+            "Kilo Gateway OpenRouter Free Auto-Router",
+            Providers.modelLabel(Providers.KILO.id, "openrouter/free"),
+        )
+        assertEquals(
+            "OpenRouter Free Auto-Router",
+            Providers.modelLabel(
+                Providers.OPENROUTER.id, "openrouter/free",
+            ),
+        )
+        // No lane named: server lanes as a whole are pending.
+        assertEquals(
+            "Server free lanes (site proxy pending)",
+            Providers.modelLabel(Providers.SITE_FREE.id, ""),
+        )
     }
 
     @Test

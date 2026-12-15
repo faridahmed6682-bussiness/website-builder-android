@@ -115,6 +115,27 @@ import java.util.Locale
 import java.util.UUID
 import kotlin.coroutines.resume
 
+/**
+ * Free-lane switch labels, matching App.freeLanePolicy: off is
+ * NOT "only my own keys" — with no usable own key (none added,
+ * dead or parked) the keyless free lanes still run as fallback
+ * so the app never goes dead; on is free-first for chat only,
+ * coding/planning still start on own keys (Hydrogen first).
+ */
+internal const val FREE_LANES_OFF_LABEL =
+    "Off — my own keys only while one is usable; keyless free " +
+        "lanes still run if I have no usable own key"
+internal const val FREE_LANES_ON_LABEL =
+    "On — free lanes first for chat, own keys fallback " +
+        "(coding/planning still start on my own keys)"
+internal const val FREE_LANES_OFF_TOAST =
+    "Free lanes off — your own keys only while one is usable; " +
+        "keyless free lanes still run if you have no usable own key."
+internal const val FREE_LANES_ON_TOAST =
+    "Free lanes are on for chat; coding/planning still start " +
+        "on your own keys. Some free lanes may train on " +
+        "prompts — replies will be labelled."
+
 /** One rendered row of the header model selector. */
 internal data class ModelSelectorRow(
     /** Section header text; non-null only on header rows. */
@@ -2644,11 +2665,11 @@ class MainActivity : AppCompatActivity() {
         )
 
         val note = TextView(this).apply {
-            text = "The pinned model is tried first; if it fails, " +
-                "Auto fallback continues. Coding and planning " +
-                "stay on your own keys, free lanes still " +
-                "follow the free-lane switch, and live " +
-                "models are for calls only."
+            // Truthful routing note (ModelCatalog.SELECTOR_NOTE):
+            // coding/planning start on own keys but a free pin
+            // leads there too and tool-capable free lanes are
+            // the fallback; server lanes are proxy-pending.
+            text = ModelCatalog.SELECTOR_NOTE
             textSize = 13f
             setTextColor(
                 ContextCompat.getColor(
@@ -2886,13 +2907,15 @@ class MainActivity : AppCompatActivity() {
     /**
      * Free-lane opt-in for signed-in users with their own keys
      * (Prefs.freeLanesEnabled had readers but no writer, so it was
-     * permanently off). Keyless use is unaffected either way.
+     * permanently off). Off is not own-keys-only in absolute
+     * terms: with no usable own key the keyless lanes still run
+     * as fallback (App.freeLanePolicy) — the labels say so.
      */
     private fun showFreeLanesDialog() {
         val prefs = Prefs.get(this)
         val labels = arrayOf(
-            "Off — only my own keys",
-            "On — free lanes first, own keys fallback",
+            FREE_LANES_OFF_LABEL,
+            FREE_LANES_ON_LABEL,
         )
         trackDialog(
             AlertDialog.Builder(this)
@@ -2905,10 +2928,9 @@ class MainActivity : AppCompatActivity() {
                     dialog.dismiss()
                     toast(
                         if (which == 1) {
-                            "Free lanes are on. Some free lanes may train on " +
-                                "prompts — replies will be labelled."
+                            FREE_LANES_ON_TOAST
                         } else {
-                            "Free lanes are off."
+                            FREE_LANES_OFF_TOAST
                         }
                     )
                 }

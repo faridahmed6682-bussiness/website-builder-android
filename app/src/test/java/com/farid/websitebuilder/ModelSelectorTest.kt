@@ -4,6 +4,9 @@ import com.farid.websitebuilder.net.ModelCatalog
 import com.farid.websitebuilder.net.ModelChoiceKind
 import com.farid.websitebuilder.net.Providers
 import com.farid.websitebuilder.net.TaskClass
+import com.farid.websitebuilder.ui.FREE_LANES_OFF_LABEL
+import com.farid.websitebuilder.ui.FREE_LANES_OFF_TOAST
+import com.farid.websitebuilder.ui.FREE_LANES_ON_LABEL
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -189,6 +192,97 @@ class ModelSelectorTest {
         assertEquals(
             "Auto",
             ModelCatalog.headerLabel(Providers.GEMINI.id, "gemini-9-nope"),
+        )
+    }
+
+    @Test
+    fun serverRowsLabelSiteProxyPendingUntilApiFree() {
+        val free = ModelCatalog.choices()
+            .filter { it.kind == ModelChoiceKind.FREE }
+        val server = free.filter {
+            it.ref?.providerId == Providers.SITE_FREE.id
+        }
+        assertEquals(24, server.size)
+        // Every server row says the proxy is pending/unavailable
+        // until /api/free, in detail AND title (so a pinned
+        // server lane's header label is honest too).
+        assertTrue(
+            server.all {
+                it.detail.contains(
+                    "site proxy pending/unavailable until /api/free",
+                ) && it.title.endsWith("· site proxy pending")
+            },
+        )
+        assertEquals(
+            "Z.ai (free) · site proxy pending",
+            ModelCatalog.headerLabel(
+                Providers.SITE_FREE.id, "free:zai",
+            ),
+        )
+        // Direct rows bypass the proxy and must not claim pending.
+        val direct = free.filter {
+            it.ref?.providerId != Providers.SITE_FREE.id
+        }
+        assertTrue(direct.isNotEmpty())
+        assertTrue(
+            direct.all {
+                !it.detail.contains("pending") &&
+                    it.title.endsWith("· direct")
+            },
+        )
+    }
+
+    @Test
+    fun selectorNoteStatesCodingPlanningTruth() {
+        val note = ModelCatalog.SELECTOR_NOTE
+        // Not the old false absolute.
+        assertFalse(note.contains("stay on your own keys"))
+        // Unpinned coding/planning start on own keys…
+        assertTrue(
+            note.contains(
+                "Coding and planning start on your own keys",
+            ),
+        )
+        // …but a pinned free lane still leads there, and
+        // tool-capable free lanes are the fallback.
+        assertTrue(note.contains("pinned free lane is still tried first"))
+        assertTrue(note.contains("tool-capable free lanes are the fallback"))
+        assertTrue(
+            note.contains("chat-only free lanes never run coding/planning"),
+        )
+        // Free-off only skips free lanes with a usable own key;
+        // keyless fallback otherwise. Server lanes pending.
+        assertTrue(note.contains("With free lanes off and a usable own key"))
+        assertTrue(note.contains("no usable own key they still run"))
+        assertTrue(
+            note.contains(
+                "pending/unavailable until the site serves /api/free",
+            ),
+        )
+    }
+
+    @Test
+    fun freeOffLabelStatesKeylessFallbackTruth() {
+        // Off is not "only my own keys": no usable own key still
+        // runs the keyless lanes (App.freeLanePolicy).
+        assertFalse(FREE_LANES_OFF_LABEL.contains("only my own keys"))
+        assertTrue(FREE_LANES_OFF_LABEL.contains("while one is usable"))
+        assertTrue(
+            FREE_LANES_OFF_LABEL.contains(
+                "still run if I have no usable own key",
+            ),
+        )
+        assertTrue(
+            FREE_LANES_OFF_TOAST.contains(
+                "still run if you have no usable own key",
+            ),
+        )
+        // On is free-first for chat only; coding/planning own-first.
+        assertTrue(FREE_LANES_ON_LABEL.contains("first for chat"))
+        assertTrue(
+            FREE_LANES_ON_LABEL.contains(
+                "coding/planning still start on my own keys",
+            ),
         )
     }
 
