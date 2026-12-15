@@ -192,6 +192,42 @@ class SkillsTest {
     }
 
     @Test
+    fun workspaceIntegrationCatalogRowMatchesHonestFrontmatter() {
+        // F9: the catalog row is what list_skills/trigger matching
+        // show before the body is read, so it must carry the same
+        // honest read-only limits as the SKILL.md frontmatter —
+        // not the old client-side OAuth / Bearer-header wording,
+        // which invited putting tokens in generated code.
+        val assetsDir = findAssetsDir()
+        val metas = SkillCatalog.parseCatalog(
+            File(assetsDir, SkillCatalog.CATALOG_PATH).readText(),
+        )
+        val meta = metas.single { it.id == "workspace-integration" }
+        val skill = SkillCatalog.parse(
+            meta.id,
+            File(assetsDir, meta.assetPath).readText(),
+        )
+        assertNotNull(skill)
+        assertEquals(skill!!.meta.description, meta.description)
+        assertEquals(skill.meta.triggers, meta.triggers)
+        assertTrue(meta.description.contains("read-only"))
+        assertTrue(
+            meta.description.contains("Docs and Sheets by link/ID"),
+        )
+        assertTrue(
+            meta.description.contains("no tokens in chat or code"),
+        )
+        assertFalse(meta.description.contains("client-side OAuth"))
+        assertFalse(meta.description.contains("Bearer"))
+        // Docs/Sheets cannot be listed/searched or edited; the
+        // body the catalog row points at must keep saying so.
+        assertTrue(
+            skill.body.contains("cannot be listed or searched"),
+        )
+        assertTrue(skill.body.contains("edit/upload"))
+    }
+
+    @Test
     fun realCatalogTriggerMatchKeepsCoreFirst() {
         val assetsDir = findAssetsDir()
         val metas = SkillCatalog.parseCatalog(
