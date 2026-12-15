@@ -67,6 +67,7 @@ import com.farid.websitebuilder.chat.ChatSync
 import com.farid.websitebuilder.chat.ChatSyncOutcome
 import com.farid.websitebuilder.chat.ChatWorkspaceStore
 import com.farid.websitebuilder.chat.ProjectFiles
+import com.farid.websitebuilder.chat.ProjectVersions
 import com.farid.websitebuilder.chat.SessionStore
 import com.farid.websitebuilder.chat.ConfirmationOutcome
 import com.farid.websitebuilder.chat.DetailedConfirmationHandler
@@ -1577,9 +1578,42 @@ class MainActivity : AppCompatActivity() {
         // cards render in the transcript itself). This was never
         // wired, so bubble avatars were dead taps.
         chatAdapter.onAvatarClick = { showWorkingPanel() }
+        chatAdapter.onUndoCheckpoint = { checkpointId ->
+            confirmRestoreCheckpoint(checkpointId)
+        }
         rvChat.layoutManager = LinearLayoutManager(this).apply { stackFromEnd = true }
         rvChat.adapter = chatAdapter
         setupActivityFeed()
+    }
+
+    private fun confirmRestoreCheckpoint(checkpointId: String) {
+        val sessionId = currentSessionId
+        if (sessionId.isBlank() || checkpointId.isBlank()) return
+        AlertDialog.Builder(this)
+            .setTitle("আগের অবস্থায় ফিরিয়ে আনবেন?")
+            .setMessage(
+                "এই উত্তরের আগের ফাইলগুলো পুনরুদ্ধার করা হবে। বর্তমান অবস্থা ব্যাকআপ স্ন্যাপশট হিসেবে সংরক্ষিত থাকবে।",
+            )
+            .setPositiveButton(R.string.restore) { _, _ ->
+                appScope.launch {
+                    val result = runCatching {
+                        withContext(Dispatchers.IO) {
+                            ProjectVersions.forSession(
+                                applicationContext, sessionId,
+                            ).restore(checkpointId, backupCurrent = true)
+                        }
+                    }
+                    result.onSuccess { restored ->
+                        previewFragment?.refresh()
+                        refreshFilesFragment()
+                        toast("Restored ${restored.fileCount} file(s).")
+                    }.onFailure { err ->
+                        toast(err.message ?: "Could not restore snapshot.")
+                    }
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
     }
 
     /**
@@ -1658,6 +1692,7 @@ class MainActivity : AppCompatActivity() {
         raw: String,
         attachmentPromptNote: String = "",
         attachmentDisplayNote: String = "",
+        imageDataUrls: List<String> = emptyList(),
     ) {
         val text = raw.trim()
         if (text.isEmpty() && attachmentPromptNote.isEmpty()) return
@@ -1760,6 +1795,7 @@ class MainActivity : AppCompatActivity() {
             App.stashPendingTurn(
                 currentSessionId, promptText, currentMode, sendId,
                 preAuthorizedEdits, jobId = jobId,
+                imageDataUrls = imageDataUrls,
             )
         }
         sendBroadcast(
@@ -2008,6 +2044,8 @@ class MainActivity : AppCompatActivity() {
                 .getStringExtra(EXTRA_ARGUMENTS).orEmpty(),
             resultSummary = intent
                 .getStringExtra(EXTRA_RESULT).orEmpty(),
+            diffSummary = intent
+                .getStringExtra(EXTRA_DIFF).orEmpty(),
             errorSummary = intent
                 .getStringExtra(EXTRA_ERROR).orEmpty(),
             startedAtMs = nowMs,
@@ -2138,6 +2176,8 @@ class MainActivity : AppCompatActivity() {
             "assistant" -> {
                 val text = intent.getStringExtra(EXTRA_TEXT).orEmpty()
                 val trains = intent.getBooleanExtra(EXTRA_TRAINS_ON_PROMPTS, false)
+                val checkpointId = intent.getStringExtra(EXTRA_CHECKPOINT_ID)
+                    ?.takeIf { it.isNotBlank() }
                 // Blank text still shows when the training-lane label
                 // must not be lost (chip-only bubble).
                 if (text.isNotBlank() || trains) {
@@ -2149,6 +2189,7 @@ class MainActivity : AppCompatActivity() {
                             options = intent.getStringArrayExtra(EXTRA_OPTIONS)?.toList()
                                 ?: emptyList(),
                             trainsOnPrompts = trains,
+                            checkpointId = checkpointId,
                         )
                     )
                 }
@@ -2228,6 +2269,13 @@ class MainActivity : AppCompatActivity() {
                 // Turn over: a step whose finish broadcast was
                 // missed must not spin forever in the card.
                 sweepRunningToolSteps()
+                val doneCheckpointId = intent.getStringExtra(EXTRA_CHECKPOINT_ID)
+                    ?.takeIf { it.isNotBlank() }
+                if (doneCheckpointId != null && ::chatAdapter.isInitialized) {
+                    chatAdapter.attachCheckpointToLatestAssistant(
+                        doneCheckpointId, currentSessionId,
+                    )?.let { updated -> persistMessage(updated) }
+                }
                 localWorkingChatIds.remove(currentSessionId)
                 localWorkingSinceMs.remove(currentSessionId)
                 retainedTurnBySession.remove(currentSessionId)
@@ -4932,6 +4980,7 @@ class MainActivity : AppCompatActivity() {
                     projectPathCache[currentSessionId],
                 )
                 previewFragment = fragment
+                attachPreviewFixListener(fragment)
                 supportFragmentManager.beginTransaction()
                     .replace(R.id.containerPreview, fragment)
                     .commitNowAllowingStateLoss()
@@ -5161,7 +5210,10 @@ class MainActivity : AppCompatActivity() {
                 findViewById<View>(it).visibility = View.GONE
             }
             when (fragment) {
-                is PreviewFragment -> previewFragment = fragment
+                is PreviewFragment -> {
+                    previewFragment = fragment
+                    attachPreviewFixListener(fragment)
+                }
                 is BrowserFragment -> {
                     browserFragment = fragment
                     browserUid = fragment.arguments
@@ -5172,6 +5224,23 @@ class MainActivity : AppCompatActivity() {
                     observeBrowserController(fragment)
                 }
             }
+        }
+    }
+
+    private fun attachPreviewFixListener(fragment: PreviewFragment) {
+        fragment.onFixWithAssistantListener = { promptText, imageDataUrl ->
+            tabLayout.getTabAt(TAB_CHAT)?.select()
+            val images = listOfNotNull(imageDataUrl)
+            val note = if (images.isNotEmpty()) {
+                "\n\n🖼 Preview screenshot & logs attached"
+            } else {
+                "\n\n🩺 Preview logs attached"
+            }
+            sendUserText(
+                raw = promptText,
+                attachmentDisplayNote = note,
+                imageDataUrls = images,
+            )
         }
     }
 
@@ -6362,6 +6431,8 @@ class MainActivity : AppCompatActivity() {
                         options = options,
                         timestampMs = obj.optLong("ts", System.currentTimeMillis()),
                         trainsOnPrompts = obj.optBoolean("trains", false),
+                        checkpointId = obj.optString("checkpointId")
+                            .takeIf { it.isNotBlank() },
                     )
                 )
             }
@@ -6449,6 +6520,7 @@ class MainActivity : AppCompatActivity() {
                         },
                         text = message.content,
                         timestampMs = message.createdAtMs,
+                        checkpointId = message.checkpointId?.takeIf { it.isNotBlank() },
                     )
                 }
         }.getOrDefault(emptyList())
@@ -6500,6 +6572,8 @@ class MainActivity : AppCompatActivity() {
                     },
                     options = match.options,
                     trainsOnPrompts = match.trainsOnPrompts,
+                    checkpointId = message.checkpointId?.takeIf { it.isNotBlank() }
+                        ?: match.checkpointId?.takeIf { it.isNotBlank() },
                 )
             }
         }
@@ -6535,7 +6609,12 @@ class MainActivity : AppCompatActivity() {
             loadCachedMessages(sessionId)
             val cached = messageCache[sessionId] ?: return@launch
             val snapshot = synchronized(cached) {
-                if (cached.none { it.id == item.id }) cached.add(item)
+                val existingIndex = cached.indexOfFirst { it.id == item.id }
+                if (existingIndex >= 0) {
+                    cached[existingIndex] = item
+                } else {
+                    cached.add(item)
+                }
                 while (cached.size > MAX_CACHED_MESSAGES) {
                     cached.removeAt(0)
                 }
@@ -6556,6 +6635,11 @@ class MainActivity : AppCompatActivity() {
                         .put("options", JSONArray(message.options))
                         .put("ts", message.timestampMs)
                         .put("trains", message.trainsOnPrompts)
+                        .apply {
+                            message.checkpointId?.takeIf { it.isNotBlank() }?.let {
+                                put("checkpointId", it)
+                            }
+                        }
                 )
             }
             if (sessionId !in deletedSessionIds &&
@@ -6633,6 +6717,8 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_ARGUMENTS = "arguments"
         const val EXTRA_RESULT = "result"
         const val EXTRA_ERROR = "error"
+        const val EXTRA_DIFF = "diff"
+        const val EXTRA_CHECKPOINT_ID = "checkpoint_id"
         const val EXTRA_STATUS = "status"
         const val EXTRA_STEP_ID = "step_id"
         const val EXTRA_OPTIONS = "options"

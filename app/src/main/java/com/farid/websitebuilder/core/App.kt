@@ -287,6 +287,7 @@ class App : Application() {
                         text = text,
                         options = meta?.options ?: emptyList(),
                         trainsOnPrompts = meta?.trainsOnPrompts ?: false,
+                        checkpointId = meta?.checkpointId,
                     )
                 }
             }
@@ -753,6 +754,7 @@ class App : Application() {
                     // engine appends it to the system prompt so
                     // the resumed build continues, not restarts.
                     resumeContext = job.resumePrompt,
+                    imageDataUrls = pending.imageDataUrls,
                 ),
             ) { event -> onEngineEvent(sessionId, event, progress) }
         } catch (e: CancellationException) {
@@ -791,8 +793,12 @@ class App : Application() {
                     sessionId, type = "assistant", text = question,
                     options = result.pendingOptions,
                     trainsOnPrompts = result.trainsOnPrompts,
+                    checkpointId = result.checkpointId,
                 )
-                broadcastAgentEvent(sessionId, type = "done")
+                broadcastAgentEvent(
+                    sessionId, type = "done",
+                    checkpointId = result.checkpointId,
+                )
                 AgentTurnOutcome.NeedsInput(question)
             }
             result.finishReason == "error" -> {
@@ -850,9 +856,13 @@ class App : Application() {
                     broadcastAgentEvent(
                         sessionId, type = "assistant", text = result.text,
                         trainsOnPrompts = result.trainsOnPrompts,
+                        checkpointId = result.checkpointId,
                     )
                 }
-                broadcastAgentEvent(sessionId, type = "done")
+                broadcastAgentEvent(
+                    sessionId, type = "done",
+                    checkpointId = result.checkpointId,
+                )
                 if (result.toolCalls.isNotEmpty()) broadcastPreviewRefresh()
                 AgentTurnOutcome.Done(
                     capChars(result.text.trim(), 200)
@@ -896,6 +906,7 @@ class App : Application() {
                     arguments = detail.arguments,
                     result = detail.result,
                     error = detail.error,
+                    diff = detail.diff,
                 )
             }
             AgentEvent.Type.PREVIEW_READY -> broadcastPreviewRefresh()
@@ -998,6 +1009,7 @@ class App : Application() {
                             arguments = detail.arguments,
                             result = detail.result,
                             error = detail.error,
+                            diff = detail.diff,
                         )
                     }
                 }
@@ -1022,6 +1034,7 @@ class App : Application() {
                 trainsOnPrompts = result.trainsOnPrompts,
                 isError = isError,
                 atMs = System.currentTimeMillis(),
+                checkpointId = result.checkpointId,
             ))
             // Full reply returns to the bridge: chat gets it whole
             // via onReply, TTS speaks only the short summary.
@@ -1221,6 +1234,8 @@ class App : Application() {
         arguments: String? = null,
         result: String? = null,
         error: String? = null,
+        diff: String? = null,
+        checkpointId: String? = null,
     ) {
         runCatching {
             sendBroadcast(
@@ -1256,6 +1271,12 @@ class App : Application() {
                         }
                         error?.takeIf { it.isNotBlank() }?.let {
                             putExtra(MainActivity.EXTRA_ERROR, it)
+                        }
+                        diff?.takeIf { it.isNotBlank() }?.let {
+                            putExtra(MainActivity.EXTRA_DIFF, it)
+                        }
+                        checkpointId?.takeIf { it.isNotBlank() }?.let {
+                            putExtra(MainActivity.EXTRA_CHECKPOINT_ID, it)
                         }
                         if (options.isNotEmpty()) {
                             putExtra(
@@ -1445,6 +1466,7 @@ class App : Application() {
             sendId: String? = null,
             preAuthorizedProjectEdits: Boolean = false,
             jobId: String? = null,
+            imageDataUrls: List<String> = emptyList(),
         ) {
             if (sessionId.isBlank() || text.isBlank()) return
             // Queued per session: a rapid second send no longer
@@ -1452,7 +1474,13 @@ class App : Application() {
             // run the second message, then the second job failed).
             val queued = pendingTurns.enqueue(
                 sessionId,
-                PendingTurn(text, mode, sendId, preAuthorizedProjectEdits),
+                PendingTurn(
+                    text = text,
+                    mode = mode,
+                    sendId = sendId,
+                    preAuthorizedProjectEdits = preAuthorizedProjectEdits,
+                    imageDataUrls = imageDataUrls,
+                ),
             )
             // Persist text+mode synchronously: if the process dies before
             // or during the turn, resume-after-death re-runs this exact
@@ -1572,6 +1600,8 @@ internal data class PendingTurn(
     val sendId: String? = null,
     /** User pre-approved project edits for this turn. */
     val preAuthorizedProjectEdits: Boolean = false,
+    /** Optional in-memory JPEG data URLs (never persisted to SharedPreferences). */
+    val imageDataUrls: List<String> = emptyList(),
 )
 
 /**
@@ -1590,6 +1620,7 @@ internal data class LiveReplyMeta(
     val trainsOnPrompts: Boolean,
     val isError: Boolean,
     val atMs: Long,
+    val checkpointId: String? = null,
 )
 
 /** Which surface a running engine turn belongs to (audit M2). */
@@ -1809,6 +1840,7 @@ internal class PendingTurnQueue(
                     last.first.mode == turn.mode &&
                     last.first.preAuthorizedProjectEdits ==
                         turn.preAuthorizedProjectEdits &&
+                    last.first.imageDataUrls == turn.imageDataUrls &&
                     now - last.second in 0..TWIN_WINDOW_MS
                 ) {
                     return@synchronized false
@@ -2090,6 +2122,7 @@ internal data class ToolBroadcastDetail(
     val arguments: String = "",
     val result: String = "",
     val error: String = "",
+    val diff: String = "",
 )
 
 /** Per-field broadcast caps; the card's box cap is 2,000 chars. */
@@ -2114,10 +2147,12 @@ internal fun capRedactedBroadcastField(
  */
 internal fun toolBroadcastDetail(call: ToolCall?): ToolBroadcastDetail {
     if (call == null) return ToolBroadcastDetail()
+    val parsedResult = call.resultJson?.let { Json.parseOrNull(it) }
     val resultText = call.resultJson?.let { raw ->
-        val inner = Json.parseOrNull(raw)?.get("result")
+        val inner = parsedResult?.get("result")
         (inner as? JsonValue.Str)?.value ?: raw
     }
+    val diffText = (parsedResult?.get("diff") as? JsonValue.Str)?.value
     val failed = call.status == ToolCallStatus.FAILED ||
         call.status == ToolCallStatus.CANCELLED
     val arguments = call.argumentsJson.trim()
@@ -2141,6 +2176,11 @@ internal fun toolBroadcastDetail(call: ToolCall?): ToolBroadcastDetail {
             capRedactedBroadcastField(resultText, TOOL_FIELD_MAX_CHARS)
         } else {
             ""
+        },
+        diff = if (failed) {
+            ""
+        } else {
+            capRedactedBroadcastField(diffText, TOOL_FIELD_MAX_CHARS)
         },
     )
 }

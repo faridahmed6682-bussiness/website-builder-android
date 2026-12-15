@@ -167,6 +167,8 @@ data class AgentEvent(
     /** Raw JSON payload exactly as received, for forward compatibility. */
     val rawJson: String = "",
     val timestampMs: Long = System.currentTimeMillis(),
+    /** Optional pre-turn version snapshot id produced during this turn. */
+    val checkpointId: String? = null,
 ) {
     /** 0..100 when the server reports progress, otherwise -1. */
     val progressPercentClamped: Int
@@ -202,8 +204,16 @@ data class AgentEvent(
         fun error(sessionId: String, turnId: String, message: String): AgentEvent =
             AgentEvent(Type.ERROR, sessionId = sessionId, turnId = turnId, text = message)
 
-        fun done(sessionId: String, turnId: String): AgentEvent =
-            AgentEvent(Type.TURN_DONE, sessionId = sessionId, turnId = turnId)
+        fun done(
+            sessionId: String,
+            turnId: String,
+            checkpointId: String? = null,
+        ): AgentEvent = AgentEvent(
+            Type.TURN_DONE,
+            sessionId = sessionId,
+            turnId = turnId,
+            checkpointId = checkpointId,
+        )
     }
 }
 

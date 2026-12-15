@@ -524,13 +524,66 @@ class ProjectVersions(
         synchronized(lock) { createSnapshotLocked(label, protectIds = emptySet()) }
 
     /**
+     * Take an automatic pre-turn checkpoint in a separate `.checkpoints`
+     * store so automatic turn backups never evict the user's explicit
+     * [list] snapshots or pollute `list_versions`.
+     */
+    fun createCheckpoint(label: String = ""): SnapshotResult {
+        val dir = checkpointRootDir()
+        if (Files.isSymbolicLink(dir.toPath())) {
+            throw ProjectTreeException(
+                "Checkpoints folder is a symlink; refusing to follow it.",
+            )
+        }
+        return ProjectVersions(
+            projectRoot = projectRoot,
+            versionsRoot = dir,
+            clock = clock,
+            maxVersions = maxVersions,
+        ).createSnapshot(label)
+    }
+
+    fun getCheckpoint(id: String): ProjectVersion? {
+        if (!ID_REGEX.matches(id)) return null
+        val dir = checkpointRootDir()
+        if (!dir.isDirectory || Files.isSymbolicLink(dir.toPath())) return null
+        return ProjectVersions(
+            projectRoot = projectRoot,
+            versionsRoot = dir,
+            clock = clock,
+            maxVersions = maxVersions,
+        ).get(id)
+    }
+
+    /**
      * Replace the project files with version [id]'s. See the class
      * doc for the backup/staging/rollback discipline. Excluded dirs
      * (`.git`, `node_modules`, `dist`, `.gradle`) and the workspace
      * marker survive untouched.
      */
-    fun restore(id: String, backupCurrent: Boolean = true): RestoreResult =
-        synchronized(lock) { restoreLocked(id, backupCurrent, isRollback = false) }
+    fun restore(id: String, backupCurrent: Boolean = true): RestoreResult {
+        if (get(id) != null) {
+            return synchronized(lock) {
+                restoreLocked(id, backupCurrent, isRollback = false)
+            }
+        }
+        val cp = getCheckpoint(id)
+            ?: throw ProjectTreeException("Saved version \"$id\" no longer exists.")
+        val backup = if (backupCurrent) {
+            createSnapshot("Before restore: ${cp.label}").version
+        } else {
+            null
+        }
+        val cpResult = ProjectVersions(
+            projectRoot = projectRoot,
+            versionsRoot = checkpointRootDir(),
+            clock = clock,
+            maxVersions = maxVersions,
+        ).restore(id, backupCurrent = false)
+        return cpResult.copy(backup = backup)
+    }
+
+    private fun checkpointRootDir(): File = File(versionsRoot, ".checkpoints")
 
     /** Delete one snapshot. False when it did not exist. */
     fun delete(id: String): Boolean = synchronized(lock) {

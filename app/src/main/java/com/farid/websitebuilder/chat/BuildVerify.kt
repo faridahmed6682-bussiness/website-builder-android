@@ -136,6 +136,18 @@ object BuildVerify {
         "test", "timers", "tls", "tty", "url", "util", "vm",
         "worker_threads", "zlib",
     )
+    private val TSX_FRAGMENT_CLOSE_RE = Regex("""</>""")
+    private val TSX_CLOSING_TAG_RE = Regex("""</[A-Za-z_${'$'}][\w${'$'}.]*\s*>""")
+    private val TSX_OPEN_HTML_TAG_RE = Regex(
+        """(?:^|[=({\[,:?!;\s]|return\s)<(?:div|span|section|article|main|header|footer|nav|aside|button|a|p|h[1-6]|ul|ol|li|form|input|label|textarea|select|option|img|svg|path|table|thead|tbody|tr|th|td|strong|em|code|pre|br|hr)\b(?:\s+[A-Za-z_:${'$'}][\w:-]*\s*=|\s*/?>)""",
+        RegexOption.MULTILINE,
+    )
+    private val TOP_DECL_RE = Regex(
+        """^(?:export\s+(?:default\s+)?)?(?:abstract\s+)?(const|let|class|type)\s+([A-Za-z_${'$'}][\w${'$'}]*)\b""",
+    )
+    private val TOP_FN_DECL_RE = Regex(
+        """^(?:export\s+(?:default\s+)?)?(?:async\s+)?function\*?\s+([A-Za-z_${'$'}][\w${'$'}]*)\s*(?:<[^>]*>)?\s*\(""",
+    )
 
     // ------------------------------------------------------------ public
 
@@ -684,17 +696,40 @@ object BuildVerify {
             return PackageInfo(emptySet(), emptySet(), valid = false)
         }
         val deps = HashSet<String>()
+        val depVersions = LinkedHashMap<String, String>()
         for (field in listOf(
             "dependencies", "devDependencies", "peerDependencies",
             "optionalDependencies",
         )) {
-            root[field]?.asObject()?.keys?.let { deps.addAll(it) }
+            val obj = root[field]?.asObject() ?: continue
+            deps.addAll(obj.keys)
+            for ((name, ver) in obj.entries) {
+                val spec = ver.asStringOrNull() ?: continue
+                if (name !in depVersions) depVersions[name] = spec
+            }
         }
         // bundledDependencies is an ARRAY of names, not an object.
         for (field in listOf("bundledDependencies", "bundleDependencies")) {
             root[field]?.asArray()?.items
                 ?.mapNotNull { it.asStringOrNull() }
                 ?.let { deps.addAll(it) }
+        }
+        val reactSpec = depVersions["react"]
+        val reactDomSpec = depVersions["react-dom"]
+        if (reactSpec != null && reactDomSpec != null) {
+            val reactMajor = parseMajorVersion(reactSpec)
+            val reactDomMajor = parseMajorVersion(reactDomSpec)
+            if (reactMajor != null && reactDomMajor != null &&
+                reactMajor != reactDomMajor
+            ) {
+                add(
+                    BuildSeverity.ERROR, "REACT_VERSION_MISMATCH",
+                    "package.json", null,
+                    "\"react\" ($reactSpec) and \"react-dom\" ($reactDomSpec) " +
+                        "have mismatched major versions ($reactMajor vs $reactDomMajor).",
+                    "Align \"react\" and \"react-dom\" to the same major version in package.json.",
+                )
+            }
         }
         val scripts = root["scripts"]?.asObject()?.keys ?: emptySet()
         if (kind == "react") {
@@ -719,6 +754,24 @@ object BuildVerify {
             }
         }
         return PackageInfo(deps, scripts, valid = true)
+    }
+
+    private fun parseMajorVersion(spec: String): Int? {
+        val trimmed = spec.trim()
+        if (trimmed.isEmpty() ||
+            trimmed.startsWith("workspace:", ignoreCase = true) ||
+            trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true) ||
+            trimmed.startsWith("git+", ignoreCase = true) ||
+            trimmed.startsWith("file:", ignoreCase = true) ||
+            trimmed.equals("latest", ignoreCase = true) ||
+            trimmed == "*"
+        ) {
+            return null
+        }
+        val cleaned = trimmed.trimStart('^', '~', '>', '<', '=', 'v', 'V', ' ')
+        val digits = cleaned.takeWhile { it.isDigit() }
+        return digits.toIntOrNull()
     }
 
     private fun checkScaffold(
@@ -1808,6 +1861,16 @@ object BuildVerify {
             )
         }
         val ext = path.substringAfterLast('.', "").lowercase()
+        if (ext == "ts" && !path.lowercase().endsWith(".d.ts")) {
+            checkTsxInPlainTs(path, text, mask.text, add)
+        }
+        if (ext == "ts" || ext == "tsx" || ext == "js" || ext == "jsx" ||
+            ext == "mts" || ext == "mjs" || ext == "cjs"
+        ) {
+            if (!path.lowercase().endsWith(".d.ts")) {
+                checkDuplicateTopLevelDeclarations(path, text, mask.text, add)
+            }
+        }
         if (ext == "tsx" || ext == "jsx") {
             checkTagBalance(path, text, isHtml = false, add)
             for ((attr, replacement) in listOf(
@@ -1826,6 +1889,118 @@ object BuildVerify {
                     )
                 }
             }
+        }
+    }
+
+    private fun checkTsxInPlainTs(
+        path: String,
+        rawText: String,
+        masked: String,
+        add: AddFinding,
+    ) {
+        val hit = TSX_FRAGMENT_CLOSE_RE.find(masked)
+            ?: TSX_CLOSING_TAG_RE.find(masked)
+            ?: TSX_OPEN_HTML_TAG_RE.find(masked)
+            ?: return
+        add(
+            BuildSeverity.ERROR, "TSX_IN_TS_FILE", path,
+            lineAt(rawText, hit.range.first),
+            "$path has JSX syntax in a plain .ts file; TypeScript/Vite will reject it.",
+            "Rename $path to ${path.dropLast(3)}.tsx (and update imports if explicitly suffixed).",
+        )
+    }
+
+    private fun checkDuplicateTopLevelDeclarations(
+        path: String,
+        rawText: String,
+        masked: String,
+        add: AddFinding,
+    ) {
+        val seenValues = HashMap<String, Int>()
+        val seenTypes = HashMap<String, Int>()
+        var braceDepth = 0
+        var parenDepth = 0
+        var bracketDepth = 0
+        var reported = 0
+        var lineStart = 0
+        val len = masked.length
+        while (lineStart <= len && reported < MAX_PER_FILE) {
+            val nl = masked.indexOf('\n', lineStart)
+            val lineEnd = if (nl < 0) len else nl
+            if (braceDepth == 0 && parenDepth == 0 && bracketDepth == 0) {
+                val line = masked.substring(lineStart, lineEnd)
+                val trimmed = line.trimStart()
+                if (trimmed.isNotEmpty() && !trimmed.startsWith("declare ")) {
+                    val valueOrTypeMatch = TOP_DECL_RE.find(trimmed)
+                    val fnMatch = if (valueOrTypeMatch == null) {
+                        TOP_FN_DECL_RE.find(trimmed)
+                    } else {
+                        null
+                    }
+                    if (valueOrTypeMatch != null) {
+                        val kw = valueOrTypeMatch.groupValues[1]
+                        val ident = valueOrTypeMatch.groupValues[2]
+                        val lineNum = lineAt(rawText, lineStart)
+                        val dup = when (kw) {
+                            "type" -> {
+                                val prev = seenTypes.putIfAbsent(ident, lineNum)
+                                prev != null
+                            }
+                            "class" -> {
+                                val prevV = seenValues.putIfAbsent(ident, lineNum)
+                                val prevT = seenTypes.putIfAbsent(ident, lineNum)
+                                prevV != null || prevT != null
+                            }
+                            else -> {
+                                val prev = seenValues.putIfAbsent(ident, lineNum)
+                                prev != null
+                            }
+                        }
+                        if (dup) {
+                            reported++
+                            add(
+                                BuildSeverity.ERROR, "DUPLICATE_DECLARATION", path,
+                                lineNum,
+                                "Duplicate top-level $kw declaration \"$ident\" in $path.",
+                                "Remove or rename the duplicate \"$ident\" declaration in $path.",
+                            )
+                        }
+                    } else if (fnMatch != null) {
+                        // Distinguish real function bodies (`function f(...) {`) from
+                        // TypeScript overload signatures (`function f(x: string): void;`).
+                        val tail = masked.substring(lineStart, minOf(len, lineEnd + 240))
+                        val bracePos = tail.indexOf('{')
+                        val semiPos = tail.indexOf(';')
+                        val isImplementation = bracePos >= 0 && (semiPos < 0 || bracePos < semiPos)
+                        if (isImplementation) {
+                            val ident = fnMatch.groupValues[1]
+                            val lineNum = lineAt(rawText, lineStart)
+                            val prev = seenValues.putIfAbsent(ident, lineNum)
+                            if (prev != null) {
+                                reported++
+                                add(
+                                    BuildSeverity.ERROR, "DUPLICATE_DECLARATION", path,
+                                    lineNum,
+                                    "Duplicate top-level function declaration \"$ident\" in $path.",
+                                    "Keep one implementation of \"$ident\" or combine overloads into it.",
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            for (i in lineStart until lineEnd) {
+                when (masked[i]) {
+                    '{' -> braceDepth++
+                    '}' -> if (braceDepth > 0) braceDepth--
+                    '(' -> parenDepth++
+                    ')' -> if (parenDepth > 0) parenDepth--
+                    '[' -> bracketDepth++
+                    ']' -> if (bracketDepth > 0) bracketDepth--
+                }
+            }
+            if (nl < 0) break
+            lineStart = nl + 1
         }
     }
 

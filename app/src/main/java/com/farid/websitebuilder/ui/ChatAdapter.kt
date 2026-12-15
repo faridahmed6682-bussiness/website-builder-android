@@ -5,7 +5,12 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Looper
 import android.os.SystemClock
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
+import android.text.style.BackgroundColorSpan
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
@@ -40,6 +45,8 @@ sealed class ChatItem {
         /** Turn ran on a free lane that may train on prompts: show the
          *  honest label chip inside this bubble. */
         val trainsOnPrompts: Boolean = false,
+        /** Pre-turn project checkpoint id that restores before this turn's edits. */
+        val checkpointId: String? = null,
     ) : ChatItem()
 
     enum class ToolStatus { RUNNING, DONE, FAILED, INFO }
@@ -71,10 +78,12 @@ sealed class ChatItem {
         /** "Main agent" or the subagent role that ran the tool. */
         val agentLabel: String = "",
         val trainsOnPrompts: Boolean = false,
+        val diffSummary: String = "",
     ) : ChatItem() {
         val hasExpandable: Boolean
             get() = detail.isNotBlank() || argumentsSummary.isNotBlank() ||
-                resultSummary.isNotBlank() || errorSummary.isNotBlank()
+                diffSummary.isNotBlank() || resultSummary.isNotBlank() ||
+                errorSummary.isNotBlank()
 
         fun elapsedMs(nowMs: Long): Long? {
             val start = startedAtMs ?: return null
@@ -253,6 +262,9 @@ class ChatAdapter(
 
     /** Avatar/header tap in chat (host opens the is-working panel). */
     var onAvatarClick: (() -> Unit)? = null
+
+    /** Tap handler for the per-turn 1-tap Restore checkpoint button. */
+    var onUndoCheckpoint: ((String) -> Unit)? = null
 
     /**
      * Render grouped Action history cards in the transcript.
@@ -801,6 +813,38 @@ class ChatAdapter(
         if (count > 0) notifyItemRangeChanged(0, count)
     }
 
+    /** Attach a pre-turn restore checkpoint id to the latest assistant bubble. */
+    fun attachCheckpointToLatestAssistant(
+        checkpointId: String,
+        sessionId: String = boundSessionId,
+    ): ChatItem.Message? {
+        assertMainThread()
+        if (checkpointId.isBlank()) return null
+        var updatedMsg: ChatItem.Message? = null
+        var storeIdx = -1
+        synchronized(items) {
+            for (i in items.indices.reversed()) {
+                val item = items[i]
+                if (item is ChatItem.Message &&
+                    item.role == ChatItem.Role.ASSISTANT &&
+                    (sessionId.isBlank() || itemSessionIds.getOrNull(i) == sessionId)
+                ) {
+                    if (item.checkpointId == checkpointId) return item
+                    updatedMsg = item.copy(checkpointId = checkpointId)
+                    items[i] = updatedMsg!!
+                    storeIdx = i
+                    recomputeLastMessageIndex()
+                    break
+                }
+            }
+        }
+        if (storeIdx >= 0) {
+            val rowIndex = rowIndexOfStore(storeIdx)
+            if (rowIndex >= 0) notifyItemChanged(rowIndex)
+        }
+        return updatedMsg
+    }
+
     /** Tool steps in the store (panel/feed), shown or not. */
     fun toolSteps(): List<ChatItem.ToolStep> =
         synchronized(items) { items.filterIsInstance<ChatItem.ToolStep>() }
@@ -964,6 +1008,7 @@ class ChatAdapter(
             },
         agentLabel = new.agentLabel.ifBlank { old.agentLabel },
         trainsOnPrompts = new.trainsOnPrompts || old.trainsOnPrompts,
+        diffSummary = new.diffSummary.ifBlank { old.diffSummary },
     )
 
     /** Insert/update one thinking row by id (merge like tool steps). */
@@ -1431,6 +1476,7 @@ class ChatAdapter(
         private val bubble: LinearLayout = view.findViewById(R.id.bubble)
         private val tvMessage: TextView = view.findViewById(R.id.tvMessage)
         private val tvTrainLabel: TextView = view.findViewById(R.id.tvTrainLabel)
+        private val btnUndoCheckpoint: Button = view.findViewById(R.id.btnUndoCheckpoint)
         private val optionsContainer: LinearLayout = view.findViewById(R.id.optionsContainer)
         private val tvTime: TextView = view.findViewById(R.id.tvTime)
 
@@ -1622,6 +1668,31 @@ class ChatAdapter(
             // 360px স্ক্রিনে বাবল যেন পুরো প্রস্থ না নেয়।
             tvMessage.maxWidth = (ctx.resources.displayMetrics.widthPixels * 0.78f).toInt()
             tvTrainLabel.maxWidth = tvMessage.maxWidth
+
+            val checkpointId = item.checkpointId?.takeIf { it.isNotBlank() }
+            val showUndo = item.role == ChatItem.Role.ASSISTANT &&
+                checkpointId != null &&
+                onUndoCheckpoint != null
+            if (showUndo && checkpointId != null) {
+                btnUndoCheckpoint.visibility = View.VISIBLE
+                btnUndoCheckpoint.background = roundedStroke(
+                    ctx,
+                    R.color.secondary_container,
+                    R.color.btn_tonal_stroke,
+                    16f,
+                )
+                btnUndoCheckpoint.setTextColor(
+                    ContextCompat.getColor(ctx, R.color.on_secondary_container),
+                )
+                btnUndoCheckpoint.contentDescription =
+                    ctx.getString(R.string.restore) + " changes before this reply"
+                btnUndoCheckpoint.setOnClickListener {
+                    onUndoCheckpoint?.invoke(checkpointId)
+                }
+            } else {
+                btnUndoCheckpoint.visibility = View.GONE
+                btnUndoCheckpoint.setOnClickListener(null)
+            }
 
             optionsContainer.removeAllViews()
             if (item.options.isEmpty()) {
@@ -2203,11 +2274,17 @@ class ChatAdapter(
                 )
                 ActionHistoryBoxTone.INPUT,
                 ActionHistoryBoxTone.RESULT,
+                ActionHistoryBoxTone.DIFF,
                 -> Triple(
                     R.color.surface_container_lowest,
                     R.color.text_hint,
                     R.color.text_primary,
                 )
+            }
+            val renderedBody: CharSequence = if (box.tone == ActionHistoryBoxTone.DIFF) {
+                formatDiffSpannable(ctx, box.body)
+            } else {
+                box.body
             }
             return LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
@@ -2230,7 +2307,7 @@ class ChatAdapter(
                     setTextColor(ContextCompat.getColor(ctx, labelRes))
                 })
                 addView(TextView(ctx).apply {
-                    text = box.body
+                    text = renderedBody
                     textSize = 12f
                     typeface = Typeface.MONOSPACE
                     setTextIsSelectable(true)
@@ -2242,6 +2319,82 @@ class ChatAdapter(
                     ).apply { topMargin = dp(ctx, 4) }
                 })
             }
+        }
+
+        private fun formatDiffSpannable(
+            ctx: android.content.Context,
+            diffText: String,
+        ): CharSequence {
+            val addBg = ContextCompat.getColor(ctx, R.color.diff_add_bg)
+            val addFg = ContextCompat.getColor(ctx, R.color.diff_add_text)
+            val delBg = ContextCompat.getColor(ctx, R.color.diff_del_bg)
+            val delFg = ContextCompat.getColor(ctx, R.color.diff_del_text)
+            val hunkFg = ContextCompat.getColor(ctx, R.color.diff_hunk_text)
+            val ssb = SpannableStringBuilder()
+            val lines = diffText.split('\n')
+            for ((index, line) in lines.withIndex()) {
+                val start = ssb.length
+                ssb.append(line)
+                val end = ssb.length
+                if (end > start) {
+                    when {
+                        line.startsWith("+++") || line.startsWith("---") -> {
+                            ssb.setSpan(
+                                StyleSpan(Typeface.BOLD),
+                                start,
+                                end,
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                            )
+                        }
+                        line.startsWith("@@") -> {
+                            ssb.setSpan(
+                                ForegroundColorSpan(hunkFg),
+                                start,
+                                end,
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                            )
+                            ssb.setSpan(
+                                StyleSpan(Typeface.BOLD),
+                                start,
+                                end,
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                            )
+                        }
+                        line.startsWith("+") -> {
+                            ssb.setSpan(
+                                BackgroundColorSpan(addBg),
+                                start,
+                                end,
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                            )
+                            ssb.setSpan(
+                                ForegroundColorSpan(addFg),
+                                start,
+                                end,
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                            )
+                        }
+                        line.startsWith("-") -> {
+                            ssb.setSpan(
+                                BackgroundColorSpan(delBg),
+                                start,
+                                end,
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                            )
+                            ssb.setSpan(
+                                ForegroundColorSpan(delFg),
+                                start,
+                                end,
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                            )
+                        }
+                    }
+                }
+                if (index < lines.lastIndex) {
+                    ssb.append('\n')
+                }
+            }
+            return ssb
         }
     }
 

@@ -77,10 +77,13 @@ object ActionHistoryRestore {
     ): ChatItem.ToolStep {
         val cancelled = call.status == ToolCallStatus.CANCELLED
         val failed = call.status == ToolCallStatus.FAILED
+        val parsedResult = call.resultJson?.let { Json.parseOrNull(it) }
         val resultText = call.resultJson?.let { raw ->
-            val inner = Json.parseOrNull(raw)?.get("result")
+            val inner = parsedResult?.get("result")
             (inner as? JsonValue.Str)?.value ?: raw
         }.orEmpty()
+        val diffText = (parsedResult?.get("diff") as? JsonValue.Str)?.value
+            .orEmpty()
         val arguments = call.argumentsJson.trim()
             .takeIf { it.isNotEmpty() && it != "{}" && it != "null" }
             .orEmpty()
@@ -106,6 +109,11 @@ object ActionHistoryRestore {
                 ""
             } else {
                 resultText.take(MAX_FIELD_CHARS)
+            },
+            diffSummary = if (failed || cancelled) {
+                ""
+            } else {
+                diffText.take(MAX_FIELD_CHARS)
             },
             errorSummary = if (failed || cancelled) {
                 resultText.take(MAX_FIELD_CHARS)
@@ -181,6 +189,9 @@ object ActionHistoryRestore {
             },
             resultSummary = base.resultSummary.ifBlank {
                 other.resultSummary
+            },
+            diffSummary = base.diffSummary.ifBlank {
+                other.diffSummary
             },
             errorSummary = base.errorSummary.ifBlank {
                 other.errorSummary

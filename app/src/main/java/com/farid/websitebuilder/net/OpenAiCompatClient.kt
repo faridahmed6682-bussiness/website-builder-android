@@ -57,10 +57,13 @@ data class ChatMessage(
     /** For role="assistant": calls being echoed back verbatim. */
     val toolCalls: List<ToolCall> = emptyList(),
     val name: String? = null,
+    /** Optional data-URL screenshots attached to user messages. */
+    val imageDataUrls: List<String> = emptyList(),
 ) {
     companion object {
         fun system(text: String) = ChatMessage("system", text)
-        fun user(text: String) = ChatMessage("user", text)
+        fun user(text: String, imageDataUrls: List<String> = emptyList()) =
+            ChatMessage("user", text, imageDataUrls = imageDataUrls)
         fun assistant(text: String?, toolCalls: List<ToolCall> = emptyList()) =
             ChatMessage("assistant", text, toolCalls = toolCalls)
         fun toolResult(toolCallId: String, content: String) =
@@ -415,6 +418,15 @@ class ApiException(
         get() = (httpStatus == 400 || httpStatus == 403) &&
             INVALID_KEY_MARKERS.any { body.contains(it, ignoreCase = true) }
 
+    /**
+     * Multimodal/image-input rejection (400/415/422): allows Router
+     * to retry once with text-only content when a candidate model
+     * does not accept image_url parts.
+     */
+    val mentionsImage: Boolean
+        get() = httpStatus in setOf(400, 415, 422) &&
+            IMAGE_MARKERS.any { body.contains(it, ignoreCase = true) }
+
     private companion object {
         val DAILY_MARKERS = listOf(
             "per_day", "perday", "per day", "per-day", "daily",
@@ -443,6 +455,11 @@ class ApiException(
         val THOUGHT_SIGNATURE_MARKERS = listOf(
             "thought_signature", "thoughtsignature",
             "thought signature",
+        )
+        val IMAGE_MARKERS = listOf(
+            "image_url", "multimodal", "vision", "image input",
+            "does not support image", "images are not supported",
+            "unsupported image", "image is not supported",
         )
         val INVALID_KEY_MARKERS = listOf(
             "api_key_invalid", "api key not valid", "invalid api key",
@@ -1045,9 +1062,30 @@ class OpenAiCompatClient(
                     provider.id == Providers.GEMINI.id &&
                         msg.toolCalls.isNotEmpty() &&
                         googleThoughtSignature(msg.toolCalls.first()) == null
+                val encodedContent: Any? =
+                    if (msg.role == "user" && msg.imageDataUrls.isNotEmpty()) {
+                        buildList {
+                            add(
+                                linkedMapOf<String, Any?>(
+                                    "type" to "text",
+                                    "text" to msg.content.orEmpty(),
+                                ),
+                            )
+                            msg.imageDataUrls.forEach { url ->
+                                add(
+                                    linkedMapOf<String, Any?>(
+                                        "type" to "image_url",
+                                        "image_url" to linkedMapOf("url" to url),
+                                    ),
+                                )
+                            }
+                        }
+                    } else {
+                        msg.content
+                    }
                 linkedMapOf<String, Any?>(
                     "role" to msg.role,
-                    "content" to msg.content,
+                    "content" to encodedContent,
                     "name" to msg.name,
                     "tool_call_id" to msg.toolCallId,
                     "tool_calls" to msg.toolCalls.takeIf { it.isNotEmpty() }

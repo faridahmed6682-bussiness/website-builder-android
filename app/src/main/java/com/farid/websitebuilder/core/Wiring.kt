@@ -1730,7 +1730,7 @@ object Wiring {
                 toolName: String,
                 args: JsonValue.Obj,
             ): String =
-                if (ServiceConnectors.connectorIdForTool(toolName) != null) {
+                if (ServiceConnectors.connectorIdForAnyTool(toolName) != null) {
                     ServiceTools.execute(context, toolName, args)
                 } else {
                     executor.execute(toolName, args)

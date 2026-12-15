@@ -61,6 +61,21 @@
             android:textSize="@dimen/chat_meta_text_size"
             android:visibility="gone" />
 
+        <!-- Pre-turn auto-checkpoint restore button (shown when turn mutated files). -->
+        <Button
+            android:id="@+id/btnUndoCheckpoint"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:minWidth="48dp"
+            android:minHeight="48dp"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:text="@string/restore"
+            android:textAllCaps="false"
+            android:textSize="13sp"
+            android:visibility="gone" />
+
         <!-- Question option buttons are added here (ChatAdapter). -->
         <LinearLayout
             android:id="@+id/optionsContainer"

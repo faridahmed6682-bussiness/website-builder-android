@@ -3,16 +3,22 @@ package com.farid.websitebuilder.connectors
 import android.content.Context
 import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.net.Http
+import java.net.URI
 import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.util.Base64
 import java.util.zip.ZipInputStream
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
+import kotlinx.coroutines.withContext
 
 /**
  * S14 — GitHub work API: the everyday repo operations the agent needs,
@@ -104,6 +110,26 @@ data class GhActionsRun(
     val isFinished: Boolean get() = status == "completed"
     val isSuccess: Boolean get() = conclusion == "success"
 }
+
+data class GhActionsJob(
+    val id: Long,
+    val name: String,
+    val status: String?,
+    val conclusion: String?,
+    val startedAt: String?,
+    val completedAt: String?,
+    val htmlUrl: String?,
+    val failedSteps: List<String>,
+)
+
+data class GhCheckAnnotation(
+    val path: String?,
+    val startLine: Int?,
+    val endLine: Int?,
+    val level: String?,
+    val title: String?,
+    val message: String?,
+)
 
 data class GhReleaseAsset(
     val id: Long,
@@ -886,6 +912,162 @@ class GitHubWork(
         )
     }
 
+    /** GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs */
+    suspend fun listRunJobs(
+        owner: String,
+        repo: String,
+        runId: Long,
+        perPage: Int = 30,
+    ): List<GhActionsJob> {
+        require(runId > 0L) { "run_id must be positive" }
+        val result = requestWithHeaders(
+            "GET",
+            "${repoPath(owner, repo)}/actions/runs/$runId/jobs" +
+                "?per_page=${perPage.coerceIn(1, 100)}",
+        )
+        val json = result.body.asObjectOrNull() ?: return emptyList()
+        return json["jobs"].asArray().mapNotNull { parseJob(it.asObjectOrNull()) }
+    }
+
+    /** GET /repos/{owner}/{repo}/check-runs/{check_run_id}/annotations */
+    suspend fun listCheckRunAnnotations(
+        owner: String,
+        repo: String,
+        checkRunId: Long,
+        perPage: Int = 30,
+    ): List<GhCheckAnnotation> {
+        require(checkRunId > 0L) { "job_id must be positive" }
+        val result = requestWithHeaders(
+            "GET",
+            "${repoPath(owner, repo)}/check-runs/$checkRunId/annotations" +
+                "?per_page=${perPage.coerceIn(1, 50)}",
+        )
+        return result.body.asArray().mapNotNull { item ->
+            val obj = item.asObjectOrNull() ?: return@mapNotNull null
+            GhCheckAnnotation(
+                path = obj.str("path"),
+                startLine = obj.long("start_line")?.toInt(),
+                endLine = obj.long("end_line")?.toInt(),
+                level = obj.str("annotation_level"),
+                title = obj.str("title"),
+                message = obj.str("message"),
+            )
+        }
+    }
+
+    /**
+     * GET /repos/{owner}/{repo}/actions/jobs/{job_id}/logs.
+     *
+     * GitHub responds with 302 to a signed storage URL; we manually handle the
+     * redirect with followRedirects=false and strip the Authorization header on
+     * the second hop so the GitHub credential never leaves api.github.com.
+     */
+    suspend fun getJobLogsExcerpt(
+        owner: String,
+        repo: String,
+        jobId: Long,
+        maxChars: Int = 6_000,
+    ): String {
+        require(jobId > 0L) { "job_id must be positive" }
+        val token = currentCredential()
+        if (!isValidGitHubHeaderToken(token)) {
+            throw GitHubException(
+                401,
+                "Stored GitHub credential is malformed. Tell the user " +
+                    "to reconnect GitHub from the menu → Connectors.",
+            )
+        }
+        val path = "${repoPath(owner, repo)}/actions/jobs/$jobId/logs"
+        val noRedirectHttp = http.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+        val raw = withContext(Dispatchers.IO) {
+            val apiRequest = Request.Builder()
+                .url(baseUrl + path)
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("User-Agent", Http.USER_AGENT)
+                .get()
+                .build()
+            var redirectLocation: String? = null
+            var directText: String? = null
+            val firstCall = noRedirectHttp.newCall(apiRequest)
+            withCallCancellation({ firstCall.cancel() }) {
+                try {
+                    firstCall.execute().use { response ->
+                        if (response.code in REDIRECT_CODES) {
+                            redirectLocation = response.header("Location")
+                                ?.trim()
+                                ?.takeIf { it.isNotEmpty() }
+                                ?: throw GitHubException(
+                                    response.code,
+                                    "GitHub job log redirect missing Location header",
+                                )
+                        } else if (!response.isSuccessful) {
+                            val detail = gitHubErrorDetail(readBodyCapped(response))
+                            throw GitHubException(
+                                statusCode = response.code,
+                                message = detail
+                                    ?: "GitHub job log request failed (HTTP ${response.code})",
+                            )
+                        } else {
+                            directText = readLogBodyCapped(response)
+                        }
+                    }
+                } catch (e: IOException) {
+                    if (e is GitHubException) throw e
+                    if (!currentCoroutineContext().job.isActive) {
+                        throw CancellationException("GitHub request cancelled")
+                    }
+                    throw GitHubException(
+                        0,
+                        "Network error talking to GitHub: " +
+                            redactSecrets(e.message ?: e.javaClass.simpleName).take(200),
+                    )
+                }
+            }
+            if (directText != null) {
+                directText!!
+            } else {
+                val safeUrl = validateLogRedirectUrl(redirectLocation!!, baseUrl)
+                // Second hop carries NO Authorization header so token never leaks to storage hosts.
+                val logRequest = Request.Builder()
+                    .url(safeUrl)
+                    .header("Accept", "text/plain, */*")
+                    .header("User-Agent", Http.USER_AGENT)
+                    .get()
+                    .build()
+                val secondCall = noRedirectHttp.newCall(logRequest)
+                withCallCancellation({ secondCall.cancel() }) {
+                    try {
+                        secondCall.execute().use { logResp ->
+                            if (!logResp.isSuccessful) {
+                                throw GitHubException(
+                                    logResp.code,
+                                    "GitHub job log download failed (HTTP ${logResp.code})",
+                                )
+                            }
+                            readLogBodyCapped(logResp)
+                        }
+                    } catch (e: IOException) {
+                        if (e is GitHubException) throw e
+                        if (!currentCoroutineContext().job.isActive) {
+                            throw CancellationException("GitHub request cancelled")
+                        }
+                        throw GitHubException(
+                            0,
+                            "Network error downloading GitHub job log: " +
+                                redactSecrets(e.message ?: e.javaClass.simpleName).take(200),
+                        )
+                    }
+                }
+            }
+        }
+        return extractRelevantLogLines(raw, maxChars)
+    }
+
     // --- releases ---------------------------------------------------------------
 
     suspend fun listReleases(
@@ -1195,6 +1377,30 @@ class GitHubWork(
         )
     }
 
+    private fun parseJob(json: Map<String, Any?>?): GhActionsJob? {
+        if (json == null) return null
+        val id = json.long("id")?.takeIf { it > 0 } ?: return null
+        val failedSteps = json["steps"].asArray().mapNotNull { rawStep ->
+            val step = rawStep.asObjectOrNull() ?: return@mapNotNull null
+            val conclusion = step.str("conclusion")
+            if (conclusion in FAILED_CONCLUSIONS) {
+                "${step.str("name") ?: "step"} ($conclusion)"
+            } else {
+                null
+            }
+        }
+        return GhActionsJob(
+            id = id,
+            name = json.str("name") ?: "job",
+            status = json.str("status"),
+            conclusion = json.str("conclusion"),
+            startedAt = json.str("started_at"),
+            completedAt = json.str("completed_at"),
+            htmlUrl = safeGitHubUrl(json.str("html_url")),
+            failedSteps = failedSteps,
+        )
+    }
+
     private fun parseRelease(json: Map<String, Any?>?): GhRelease? {
         if (json == null) return null
         return GhRelease(
@@ -1241,15 +1447,9 @@ class GitHubWork(
     private suspend fun request(method: String, path: String, body: Any? = null): Any? =
         requestWithHeaders(method, path, body).body
 
-    private suspend fun requestWithHeaders(
-        method: String,
-        path: String,
-        body: Any? = null,
-        accept: String = "application/vnd.github+json",
-    ): GitHubHttpResult {
-        // Pass-5 M2: credential pin — see GitHubClient.
+    private suspend fun currentCredential(): String {
         val pin = currentCoroutineContext()[GitHubCredentialPin]
-        val token = pin?.let {
+        return pin?.let {
             if (!it.isCurrent()) {
                 throw GitHubException(
                     401,
@@ -1260,6 +1460,15 @@ class GitHubWork(
             it.token
         } ?: tokenProvider()?.takeIf { it.isNotBlank() }
             ?: throw GitHubException(401, "GitHub is not connected (no token stored)")
+    }
+
+    private suspend fun requestWithHeaders(
+        method: String,
+        path: String,
+        body: Any? = null,
+        accept: String = "application/vnd.github+json",
+    ): GitHubHttpResult {
+        val token = currentCredential()
         return gitHubApiRequest(
             http, baseUrl, token, method, path, body, accept,
         )
@@ -1308,13 +1517,100 @@ class GitHubWork(
 
     companion object {
         private const val MAX_WRITE_BYTES = 512_000
+        private const val MAX_JOB_LOG_BYTES = 512 * 1024
         const val MAX_ZIPBALL_BYTES = 25 * 1024 * 1024
         private const val MAX_ISSUE_PAGES = 5
         private const val MAX_PAGE = 1_000_000
+        private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
+        private val FAILED_CONCLUSIONS = setOf("failure", "timed_out", "action_required")
         private val OWNER_OR_REPO = Regex("[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?")
         private val REPO = Regex("\\.?[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?")
         private val REPO_NAME = Regex("[A-Za-z0-9_.-]{1,100}")
         private val VALID_STATES = setOf("open", "closed", "all")
+        private val ANSI_RE = Regex("""\u001B\[[0-9;?]*[ -/]*[@-~]""")
+        private val ERROR_LINE_RE = Regex(
+            """##\[error\]|error\s+TS\d+|SyntaxError|TypeError|ReferenceError|\bERR!|\bFAIL\b|\bERROR\b|\bException\b|Build failed|exit code""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private fun readLogBodyCapped(response: okhttp3.Response): String {
+            val stream = response.body?.byteStream() ?: return ""
+            val out = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            var remaining = MAX_JOB_LOG_BYTES
+            stream.use { input ->
+                while (remaining > 0) {
+                    val read = input.read(buffer, 0, minOf(buffer.size, remaining))
+                    if (read < 0) break
+                    out.write(buffer, 0, read)
+                    remaining -= read
+                }
+            }
+            return out.toString(Charsets.UTF_8.name())
+        }
+
+        internal fun validateLogRedirectUrl(location: String, apiBaseUrl: String): String {
+            val resolved = runCatching { URI(apiBaseUrl).resolve(location) }.getOrNull()
+                ?: throw GitHubException(0, "Invalid GitHub job log redirect URL")
+            val scheme = resolved.scheme?.lowercase()
+            val host = resolved.host?.lowercase().orEmpty()
+            val userInfo = resolved.userInfo
+            if (host.isBlank() || !userInfo.isNullOrEmpty()) {
+                throw GitHubException(0, "Unsafe GitHub job log redirect host")
+            }
+            val apiUri = runCatching { URI(apiBaseUrl) }.getOrNull()
+            val sameTestOrigin = apiUri != null &&
+                apiUri.scheme.equals(scheme, ignoreCase = true) &&
+                apiUri.host.equals(host, ignoreCase = true) &&
+                apiUri.port == resolved.port
+            if (!sameTestOrigin) {
+                if (scheme != "https" || isPrivateOrLoopbackHost(host)) {
+                    throw GitHubException(0, "Blocked unsafe GitHub job log redirect target")
+                }
+            }
+            return resolved.toASCIIString()
+        }
+
+        private fun isPrivateOrLoopbackHost(host: String): Boolean {
+            val h = host.trim('[', ']').lowercase()
+            if (h == "localhost" || h == "::1" || h.startsWith("fe80:") ||
+                h.startsWith("fc") || h.startsWith("fd")
+            ) {
+                return true
+            }
+            if (h.startsWith("127.") || h.startsWith("10.") || h.startsWith("192.168.") ||
+                h.startsWith("169.254.") || h == "0.0.0.0"
+            ) {
+                return true
+            }
+            val octets = h.split('.')
+            if (octets.size == 4 && octets[0] == "172") {
+                val second = octets[1].toIntOrNull()
+                if (second != null && second in 16..31) return true
+            }
+            return false
+        }
+
+        internal fun extractRelevantLogLines(raw: String, maxChars: Int = 6_000): String {
+            val clean = ANSI_RE.replace(raw, "").replace("\r\n", "\n").replace('\r', '\n')
+            val lines = clean.split('\n').map { it.trimEnd() }.filter { it.isNotEmpty() }
+            if (lines.isEmpty()) return ""
+            val tailStart = (lines.size - 80).coerceAtLeast(0)
+            val kept = ArrayList<String>(96)
+            for (i in lines.indices) {
+                val line = lines[i]
+                if (i >= tailStart || ERROR_LINE_RE.containsMatchIn(line)) {
+                    kept.add(line)
+                }
+            }
+            val joined = kept.joinToString("\n")
+            val trimmed = if (joined.length > maxChars) {
+                "...(truncated)\n" + joined.takeLast((maxChars - 16).coerceAtLeast(100))
+            } else {
+                joined
+            }
+            return redactSecrets(trimmed)
+        }
     }
 }
 

@@ -39,7 +39,7 @@ enum class ActionHistoryStepStatus {
 }
 
 /** Colour family for a detail box; the holder maps it to palette. */
-enum class ActionHistoryBoxTone { INPUT, THINKING, RESULT, ERROR }
+enum class ActionHistoryBoxTone { INPUT, THINKING, RESULT, DIFF, ERROR }
 
 /** One labelled detail box under a step (body already scrubbed). */
 data class ActionHistoryBox(
@@ -162,6 +162,7 @@ object ActionHistory {
     const val INPUT_LABEL: String = "INPUT / PARAMETERS"
     const val THINKING_LABEL: String = "THINKING PROCESS & PLAN"
     const val RESULT_LABEL: String = "RESULT"
+    const val DIFF_LABEL: String = "CODE DIFF"
     const val ERROR_LABEL: String = "ERROR"
     const val THINKING_TITLE: String = "Model thinking & plan"
 
@@ -447,12 +448,14 @@ object ActionHistory {
         val inputBox = box(INPUT_LABEL, inputRaw, ActionHistoryBoxTone.INPUT)
         val errorBox = box(ERROR_LABEL, errorRaw, ActionHistoryBoxTone.ERROR)
             ?.takeIf { it.body != inputBox?.body }
+        val diffBox = box(DIFF_LABEL, item.diffSummary, ActionHistoryBoxTone.DIFF)
         // Dedupe by scrubbed body across ALL boxes: the same text
         // arriving as arguments + result, or result + error, is
         // painted once — under INPUT, else ERROR (a failure must
         // not be relabelled a result), else RESULT.
         val boxes = listOfNotNull(
             inputBox,
+            diffBox,
             box(RESULT_LABEL, resultRaw, ActionHistoryBoxTone.RESULT)
                 ?.takeIf {
                     it.body != inputBox?.body && it.body != errorBox?.body

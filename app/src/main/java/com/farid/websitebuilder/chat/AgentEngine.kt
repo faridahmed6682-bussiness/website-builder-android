@@ -410,6 +410,8 @@ data class TurnRequest(
      * See BrowserTurnPolicy.intentFor.
      */
     val browserIntentText: String? = null,
+    /** Optional in-memory JPEG data URLs (e.g. preview screenshots). */
+    val imageDataUrls: List<String> = emptyList(),
 )
 
 /**
@@ -454,6 +456,8 @@ data class TurnResult(
     /** Set when the turn paused on ask_question with no answer yet. */
     val pendingQuestion: String? = null,
     val pendingOptions: List<String> = emptyList(),
+    /** Pre-turn version snapshot id when files mutated during the turn. */
+    val checkpointId: String? = null,
 )
 
 /** Last turn checkpoint, for resume-after-process-death offers. */
@@ -989,6 +993,7 @@ class AgentEngine(
         fun deadlineExceeded(): Boolean =
             System.currentTimeMillis() - startedAt >= config.maxTurnDurationMs
 
+        val mutationState = TurnMutationState()
         try {
             emit(
                 AgentEvent(
@@ -1598,6 +1603,7 @@ class AgentEngine(
                             "\n[Message truncated for the model at " +
                             "$MAX_USER_WIRE_CHARS chars.]"
                     },
+                    imageDataUrls = request.imageDataUrls.take(3),
                 ),
             )
 
@@ -2128,6 +2134,7 @@ class AgentEngine(
                         usedKeyless = usedKeyless,
                         trainsOnPrompts = trainsOnPrompts,
                         startedAt = startedAt, emit = ::emit,
+                        checkpointId = mutationState.effectiveCheckpointId,
                     )
                     }
                     val truncatedFinish = handleTruncatedRound()
@@ -2339,6 +2346,7 @@ class AgentEngine(
                         usedKeyless = usedKeyless,
                         trainsOnPrompts = trainsOnPrompts,
                         startedAt = startedAt, emit = ::emit,
+                        checkpointId = mutationState.effectiveCheckpointId,
                     )
                     }
                     val finalFinish = handleFinalRound()
@@ -2798,6 +2806,7 @@ class AgentEngine(
                             verifyRound = failingVerifyRounds + 1,
                             mcpTools = mcpTools,
                             mcpSnapshot = mcpSnapshot,
+                            mutationState = mutationState,
                         )
                         executed.add(record.toolCall)
                         executedCallCount++
@@ -3053,6 +3062,7 @@ class AgentEngine(
                                 pendingQuestion = record.pendingQuestion,
                                 pendingOptions = record.pendingOptions,
                                 clearCheckpoint = false,
+                                checkpointId = mutationState.effectiveCheckpointId,
                             )
                         }
                         if (record.stopTurnReason != null) {
@@ -3082,6 +3092,7 @@ class AgentEngine(
                                 usedKeyless = usedKeyless,
                                 trainsOnPrompts = trainsOnPrompts,
                                 startedAt = startedAt, emit = ::emit,
+                                checkpointId = mutationState.effectiveCheckpointId,
                             )
                         }
                     }
@@ -3127,6 +3138,7 @@ class AgentEngine(
                                 usedKeyless = usedKeyless,
                                 trainsOnPrompts = trainsOnPrompts,
                                 startedAt = startedAt, emit = ::emit,
+                                checkpointId = mutationState.effectiveCheckpointId,
                             )
                         }
                         val continuation =
@@ -3220,6 +3232,7 @@ class AgentEngine(
                 usedKeyless = usedKeyless,
                 trainsOnPrompts = trainsOnPrompts,
                 startedAt = startedAt, emit = ::emit,
+                checkpointId = mutationState.effectiveCheckpointId,
             )
         } catch (e: CancellationException) {
             saveCheckpoint(
@@ -3249,6 +3262,7 @@ class AgentEngine(
                             model = model,
                             toolCalls = executed.toList(),
                             isError = true,
+                            checkpointId = mutationState.effectiveCheckpointId,
                             durationMs = System.currentTimeMillis() - startedAt,
                         ),
                     )
@@ -3288,6 +3302,7 @@ class AgentEngine(
                             model = model,
                             toolCalls = executed.toList(),
                             isError = true,
+                            checkpointId = mutationState.effectiveCheckpointId,
                             durationMs = System.currentTimeMillis() - startedAt,
                         ),
                     )
@@ -3324,6 +3339,7 @@ class AgentEngine(
                 trainsOnPrompts = trainsOnPrompts,
                 isError = true,
                 pendingQuestion = null,
+                checkpointId = mutationState.effectiveCheckpointId,
             )
         } finally {
             if (runningFlagSet) {
@@ -3355,6 +3371,7 @@ class AgentEngine(
         pendingQuestion: String? = null,
         pendingOptions: List<String> = emptyList(),
         clearCheckpoint: Boolean = true,
+        checkpointId: String? = null,
     ): TurnResult {
         // Persisted/final text is secret-scanned: streamed deltas are
         // already on screen, but storage and history replay must not
@@ -3384,6 +3401,7 @@ class AgentEngine(
                         model = model,
                         toolCalls = executed.toList(),
                         isError = incomplete,
+                        checkpointId = checkpointId,
                         durationMs = System.currentTimeMillis() - startedAt,
                     ),
                 )
@@ -3417,7 +3435,7 @@ class AgentEngine(
                 safeText, persist = request.persist,
             )
         }
-        emit(AgentEvent.done(request.sessionId, turnId))
+        emit(AgentEvent.done(request.sessionId, turnId, checkpointId = checkpointId))
         return TurnResult(
             turnId = turnId,
             text = safeText,
@@ -3431,6 +3449,7 @@ class AgentEngine(
             isError = incomplete,
             pendingQuestion = pendingQuestion,
             pendingOptions = pendingOptions,
+            checkpointId = checkpointId,
         )
     }
 
@@ -3612,6 +3631,7 @@ class AgentEngine(
         mcpTools: List<McpAdvertisedTool> = emptyList(),
         /** The turn's MCP snapshot (uid + original words + tools). */
         mcpSnapshot: McpSnapshot? = null,
+        mutationState: TurnMutationState? = null,
     ): ToolOutcome {
         // Site-name aliases (ExtraBuildTools.ALIASES) canonicalise
         // BEFORE the allowlist gate below: the advertised set only
@@ -3660,6 +3680,8 @@ class AgentEngine(
         var refundAttempt = false
         var cancellation: CancellationException? = null
         var stopTurnReason: String? = null
+        var diffTargetPath = ""
+        var diffBeforeText = ""
         fun remainingTurnMs(): Long = config.maxTurnDurationMs -
             (System.currentTimeMillis() - turnStartedAtMs)
         val rawResultText: String = try {
@@ -4024,6 +4046,30 @@ class AgentEngine(
             if (isPrivateRead(call.name, mcpTools)) {
                 privateDataRead.set(true)
             }
+            if (mutationState != null && !mutationState.checkpointAttempted &&
+                isProjectFileMutationTool(call.name)
+            ) {
+                mutationState.checkpointAttempted = true
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        projectVersions?.invoke(request.sessionId)
+                            ?.createCheckpoint(
+                                "Before: " + request.userText
+                                    .replace('\n', ' ').trim().take(40),
+                            )
+                            ?.version?.id?.takeIf { it.isNotBlank() }
+                    }.getOrNull()
+                }?.let { mutationState.checkpointId = it }
+            }
+            if (call.name in DIFF_CAPABLE_TOOLS) {
+                val pathArg = args.optString("path")
+                if (pathArg.isNotBlank() && !ProjectFiles.isSecretPath(pathArg)) {
+                    diffTargetPath = pathArg
+                    diffBeforeText = withContext(Dispatchers.IO) {
+                        readPlainTextForDiff(pathArg)
+                    }.orEmpty()
+                }
+            }
             val dispatched = withTimeoutOrNull(effectiveTimeoutMs) {
                 dispatchTool(
                     request, turnId, call, args, questionsAsked, emit,
@@ -4143,24 +4189,45 @@ class AgentEngine(
             ),
             resultCap,
         )
+        val succeeded = !failed && !declined && cancellation == null
+        if (succeeded && isProjectFileMutationTool(call.name) &&
+            !rawResultText.startsWith("UNCHANGED:")
+        ) {
+            mutationState?.mutatedFiles = true
+        }
+        val computedDiff = if (succeeded &&
+            call.name in DIFF_CAPABLE_TOOLS &&
+            diffTargetPath.isNotBlank()
+        ) {
+            val afterText = if (call.name == ToolDefs.DELETE_FILE) {
+                ""
+            } else {
+                withContext(Dispatchers.IO) {
+                    readPlainTextForDiff(diffTargetPath)
+                }.orEmpty()
+            }
+            CodeDiff.compute(diffTargetPath, diffBeforeText, afterText).unified
+        } else {
+            ""
+        }
+        val storedMap = LinkedHashMap<String, Any?>().apply {
+            // Stored copy is fenced INSIDE the stored cap:
+            // truncating the already-fenced wire text to
+            // MAX_STORED_RESULT_CHARS cut the closing
+            // fence marker off, so history replay carried
+            // an unclosed UNTRUSTED block.
+            put("result", storedToolResultText(call.name, rawResultText))
+            if (computedDiff.isNotBlank()) {
+                put("diff", computedDiff)
+            }
+        }
         val finished = running.copy(
             status = when {
                 cancellation != null || declined -> ToolCallStatus.CANCELLED
                 failed -> ToolCallStatus.FAILED
                 else -> ToolCallStatus.SUCCEEDED
             },
-            resultJson = Json.stringify(
-                mapOf(
-                    // Stored copy is fenced INSIDE the stored cap:
-                    // truncating the already-fenced wire text to
-                    // MAX_STORED_RESULT_CHARS cut the closing
-                    // fence marker off, so history replay carried
-                    // an unclosed UNTRUSTED block.
-                    "result" to storedToolResultText(
-                        call.name, rawResultText,
-                    ),
-                ),
-            ),
+            resultJson = Json.stringify(storedMap),
             finishedAtMs = System.currentTimeMillis(),
         )
         if (!failed && !declined && cancellation == null &&
@@ -4182,6 +4249,42 @@ class AgentEngine(
             confirmationOutcome = confirmationOutcome,
             refundAttempt = refundAttempt,
         )
+    }
+
+    private class TurnMutationState {
+        var checkpointAttempted: Boolean = false
+        var checkpointId: String? = null
+        var mutatedFiles: Boolean = false
+        val effectiveCheckpointId: String?
+            get() = checkpointId?.takeIf { mutatedFiles }
+    }
+
+    private fun isProjectFileMutationTool(name: String): Boolean = name in setOf(
+        ToolDefs.WRITE_FILE,
+        ToolDefs.EDIT_FILE,
+        ToolDefs.APPEND_FILE,
+        ToolDefs.DELETE_FILE,
+        ExtraBuildTools.MULTI_REPLACE,
+        ExtraBuildTools.MOVE_FILE,
+        ExtraBuildTools.DELETE_DIR,
+        ToolDefs.GITHUB_IMPORT,
+        ExtraBuildTools.GENERATE_IMAGE,
+        ToolDefs.DELEGATE_SLICES,
+    )
+
+    private fun readPlainTextForDiff(path: String): String? {
+        if (path.isBlank() || ProjectFiles.isSecretPath(path)) return null
+        return runCatching {
+            val resolved = files.resolve(path)
+            if (resolved.isFile &&
+                !Files.isSymbolicLink(resolved.toPath()) &&
+                resolved.length() <= CodeDiff.MAX_SOURCE_CHARS
+            ) {
+                resolved.readText(Charsets.UTF_8)
+            } else {
+                null
+            }
+        }.getOrNull()
     }
 
     /**
@@ -6010,6 +6113,14 @@ class AgentEngine(
 
         const val CHECKPOINT_PREFS = "agent_turn_checkpoint"
 
+        private val DIFF_CAPABLE_TOOLS = setOf(
+            ToolDefs.WRITE_FILE,
+            ToolDefs.EDIT_FILE,
+            ToolDefs.APPEND_FILE,
+            ToolDefs.DELETE_FILE,
+            ExtraBuildTools.MULTI_REPLACE,
+        )
+
         private const val CASUAL_SYSTEM_PROMPT =
             "You are the website-builder agent running on the " +
                 "user's phone. Reply in the user's language " +
@@ -7573,6 +7684,8 @@ object AgentToolPolicy {
         "category", "context", "detail", "label", "id", "direction",
         "key", "tag", "target_commitish", "repoUrl",
         "chat_id", "to",
+        // Service deploy log identifiers.
+        "service_id", "project_id", "deployment_id", "site_id", "deploy_id",
     )
     private val BOOLEAN_FIELDS = setOf(
         "recursive", "is_regex", "replace_all", "submit",
@@ -7597,6 +7710,10 @@ object AgentToolPolicy {
         // append_file precondition: a file a write could have
         // produced is at most MAX_WRITE_BYTES.
         "expected_bytes" to 0..ProjectFiles.MAX_WRITE_BYTES,
+    )
+    private val LONG_BOUNDS: Map<String, LongRange> = mapOf(
+        "run_id" to 1L..Long.MAX_VALUE,
+        "job_id" to 1L..Long.MAX_VALUE,
     )
     private val STRING_CAPS: Map<String, Int> = mapOf(
         "path" to 512, "query" to 500, "url" to 2_048, "ref" to 128,
@@ -7623,6 +7740,8 @@ object AgentToolPolicy {
         "id" to 64, "key" to 32, "tag" to 255,
         "target_commitish" to 255, "repoUrl" to 512,
         "chat_id" to 128, "to" to 32,
+        "service_id" to 128, "project_id" to 128,
+        "deployment_id" to 128, "site_id" to 128, "deploy_id" to 128,
     )
     /** Identifying fields that must never carry control chars. */
     private val NO_CONTROL_FIELDS = setOf(
@@ -7632,6 +7751,7 @@ object AgentToolPolicy {
         "document_id_or_url", "spreadsheet_id_or_url", "range",
         "aspect_ratio", "id", "key", "tag", "target_commitish",
         "chat_id", "to",
+        "service_id", "project_id", "deployment_id", "site_id", "deploy_id",
     )
     private const val MAX_PAYLOAD_CHARS = 2_000_000
     /** GitHub handler caps, mirrored so validation fails early (M10). */
@@ -7689,6 +7809,7 @@ object AgentToolPolicy {
         ToolDefs.GITHUB_CREATE_DRAFT_PR to
             listOf("owner", "repo", "title", "head"),
         ToolDefs.GITHUB_ACTIONS_RUNS to listOf("owner", "repo"),
+        ToolDefs.GITHUB_ACTIONS_LOGS to listOf("owner", "repo", "run_id"),
         ToolDefs.GITHUB_LIST_RELEASES to listOf("owner", "repo"),
         ToolDefs.BROWSE_PRESS_KEY to listOf("key"),
         ToolDefs.BROWSE_FIND to listOf("text"),
@@ -7702,6 +7823,7 @@ object AgentToolPolicy {
         ToolDefs.DOCS_CREATE to listOf("title"),
         ToolDefs.GOOGLE_DOCS_READ to listOf("document_id_or_url"),
         ToolDefs.GOOGLE_SHEETS_READ to listOf("spreadsheet_id_or_url"),
+        ToolDefs.RENDER_SERVICE_LOGS to listOf("service_id"),
         ToolDefs.WHATSAPP_READ_MESSAGES to listOf("chat_id"),
         // chat_id OR to is enforced in the when below.
         ToolDefs.WHATSAPP_SEND to listOf("message"),
@@ -7873,6 +7995,15 @@ object AgentToolPolicy {
                             "${bounds.first} and ${bounds.last}."
                     }
                 }
+                key in LONG_BOUNDS -> {
+                    val number = value.asLongOrNull()
+                        ?: return "Argument $key for $name must be a positive integer."
+                    val bounds = LONG_BOUNDS.getValue(key)
+                    if (number !in bounds) {
+                        return "Argument $key for $name must be between " +
+                            "${bounds.first} and ${bounds.last}."
+                    }
+                }
             }
         }
         when (name) {
@@ -7909,6 +8040,27 @@ object AgentToolPolicy {
                 ) {
                     return "Argument per_page for $name must be " +
                         "between 1 and 50."
+                }
+            }
+            ToolDefs.RENDER_SERVICE_LOGS, ToolDefs.VERCEL_DEPLOY_LOGS -> {
+                val limit = args["limit"]?.asIntOrNull()
+                if (args.entries.containsKey("limit") &&
+                    (limit == null || limit !in 1..100)
+                ) {
+                    return "Argument limit for $name must be between 1 and 100."
+                }
+            }
+            ToolDefs.NETLIFY_DEPLOY_LOGS -> {
+                val limit = args["limit"]?.asIntOrNull()
+                if (args.entries.containsKey("limit") &&
+                    (limit == null || limit !in 1..50)
+                ) {
+                    return "Argument limit for $name must be between 1 and 50."
+                }
+                if (args.optString("deploy_id").isBlank() &&
+                    args.optString("site_id").isBlank()
+                ) {
+                    return "netlify_deploy_logs needs deploy_id or site_id."
                 }
             }
             ToolDefs.WHATSAPP_SEND -> {

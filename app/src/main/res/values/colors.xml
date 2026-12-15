@@ -131,5 +131,11 @@
     <color name="ic_launcher_background">#0B1120</color>
     <color name="ic_launcher_foreground">#E0E7FF</color>
     <color name="ic_launcher_accent">#818CF8</color>
+    <!-- Code diff highlights (light mode, WCAG AA contrast) -->
+    <color name="diff_add_bg">#DCFCE7</color>
+    <color name="diff_add_text">#14532D</color>
+    <color name="diff_del_bg">#FFE4E6</color>
+    <color name="diff_del_text">#881337</color>
+    <color name="diff_hunk_text">#3730A3</color>
 
 </resources>

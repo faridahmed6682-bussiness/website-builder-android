@@ -1134,6 +1134,8 @@ class Router(
                         var skipCandidate = false
                         var sendTools = tools
                         var toolsDropped = false
+                        var sendMessages = messages
+                        var imageRetryUsed = false
                         // At most two sends per key: the second only if
                         // the first 400s specifically about tool support
                         // (retry bare, same key).
@@ -1189,7 +1191,7 @@ class Router(
                                     model = model,
                                     request = ChatRequest(
                                         model = model,
-                                        messages = messages,
+                                        messages = sendMessages,
                                         tools = sendTools,
                                         toolChoice = toolChoice,
                                         maxTokens = maxTokens,
@@ -1421,6 +1423,33 @@ class Router(
                                     }
                                     // No budget: fall through and
                                     // record the failure normally.
+                                }
+                                if (e.mentionsImage && !imageRetryUsed &&
+                                    !emitted &&
+                                    sendMessages.any {
+                                        it.imageDataUrls.isNotEmpty()
+                                    } &&
+                                    attempts < candidateAttemptCap &&
+                                    deadline - clock() >=
+                                    MIN_RETRY_REMAINING_MS
+                                ) {
+                                    val retryNow = clock()
+                                    val retryReserved = if (key != null) {
+                                        tryReserve(provider, key, retryNow)
+                                    } else {
+                                        tryReserveLaneRetry(provider, retryNow)
+                                    }
+                                    if (retryReserved) {
+                                        reservedAtMs = retryNow
+                                        imageRetryUsed = true
+                                        sendMessages = sendMessages.map { msg ->
+                                            if (msg.imageDataUrls.isEmpty()) msg
+                                            else msg.copy(
+                                                imageDataUrls = emptyList(),
+                                            )
+                                        }
+                                        continue
+                                    }
                                 }
                                 if (e.mentionsTools && sendTools.isNotEmpty() &&
                                     // Site-free upstream_bad_request

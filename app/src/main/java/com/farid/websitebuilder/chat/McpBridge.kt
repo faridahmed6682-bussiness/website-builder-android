@@ -881,8 +881,11 @@ class SiteMcpToolHandler(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (currentUid() == uid) {
-                val stale = cachedFor(uid)
+            val activeUid = currentUid()
+            if (activeUid != null &&
+                (activeUid == uid || e is SiteClient.SiteMcpException)
+            ) {
+                val stale = cachedFor(activeUid)
                 McpBridgeStatus.update(
                     McpBridgeStatus.Snapshot(
                         toolCount = stale?.tools?.size ?: 0,

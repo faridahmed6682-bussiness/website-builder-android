@@ -2,9 +2,12 @@ package com.farid.websitebuilder.ui
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
+import android.util.Base64
 import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
@@ -62,6 +65,17 @@ class PreviewFragment : Fragment() {
     private var emptyView: TextView? = null
     private var btnPhone: Button? = null
     private var btnDesktop: Button? = null
+    private var btnPreviewFixTop: Button? = null
+    private var errorBanner: LinearLayout? = null
+    private var tvErrorSummary: TextView? = null
+    private var btnPreviewFix: Button? = null
+    private var lastHealthReport: PreviewHealthReport? = null
+
+    /**
+     * 1-tap "Fix with the assistant" callback wired by MainActivity:
+     * receives the assembled diagnostic prompt and optional JPEG data URL.
+     */
+    var onFixWithAssistantListener: ((promptText: String, imageDataUrl: String?) -> Unit)? = null
 
     // @Volatile: shouldInterceptRequest reads this on a background thread.
     @Volatile
@@ -136,6 +150,10 @@ class PreviewFragment : Fragment() {
         emptyView = view.findViewById(R.id.tvPreviewEmpty)
         btnPhone = view.findViewById(R.id.btnPhone)
         btnDesktop = view.findViewById(R.id.btnDesktop)
+        btnPreviewFixTop = view.findViewById(R.id.btnPreviewFixTop)
+        errorBanner = view.findViewById(R.id.llPreviewErrorBanner)
+        tvErrorSummary = view.findViewById(R.id.tvPreviewErrorSummary)
+        btnPreviewFix = view.findViewById(R.id.btnPreviewFix)
 
         if (savedInstanceState != null) {
             desktopMode = savedInstanceState.getBoolean(STATE_DESKTOP, desktopMode)
@@ -163,6 +181,8 @@ class PreviewFragment : Fragment() {
             previewHost()?.let { swClearSuppressedHosts.remove(it) }
             loadPreview()
         }
+        btnPreviewFixTop?.setOnClickListener { triggerFixWithAssistant() }
+        btnPreviewFix?.setOnClickListener { triggerFixWithAssistant() }
 
         updateToggleUi()
         loadPreview()
@@ -205,6 +225,11 @@ class PreviewFragment : Fragment() {
         emptyView = null
         btnPhone = null
         btnDesktop = null
+        btnPreviewFixTop = null
+        errorBanner = null
+        tvErrorSummary = null
+        btnPreviewFix = null
+        lastHealthReport = null
         super.onDestroyView()
     }
 
@@ -452,6 +477,9 @@ class PreviewFragment : Fragment() {
                     projectKey = projectKey(),
                 )
                 Log.i(PREVIEW_LOG_TAG, entry.format())
+                if (entry.level == "error") {
+                    view?.post { refreshHealthFromConsole() }
+                }
                 return true
             }
         }
@@ -693,6 +721,7 @@ class PreviewFragment : Fragment() {
                             "$description. Tap the reload button " +
                             "above to try again."
                     showEmpty(true)
+                    refreshHealthFromConsole()
                 } else {
                     PreviewConsoleLog.add(
                         "warn",
@@ -725,6 +754,7 @@ class PreviewFragment : Fragment() {
                             "missing — tap reload after the agent " +
                             "fixes it."
                     showEmpty(true)
+                    refreshHealthFromConsole()
                 } else {
                     PreviewConsoleLog.add(
                         "info",
@@ -790,6 +820,7 @@ class PreviewFragment : Fragment() {
                             )
                         }
                     }
+                    refreshHealthFromConsole()
                 }
                 // Pass-4 L3: finishing is not surviving — a page that
                 // loads then OOMs the renderer from JS must still
@@ -799,6 +830,14 @@ class PreviewFragment : Fragment() {
                 view?.postDelayed({
                     if (token == pageFinishToken) rendererDeaths = 0
                 }, RENDERER_SURVIVE_MS)
+                // Run DOM health inspection after initial client render settles.
+                if (url?.contains(SW_CLEAR_PATH) != true) {
+                    view?.postDelayed({
+                        if (token == pageFinishToken && webView === view && isAdded) {
+                            runDomHealthProbe(view)
+                        }
+                    }, DOM_HEALTH_DELAY_MS)
+                }
                 // Pass-5 M2 backstop: loadPreview() normally runs
                 // the host-verified SW clear BEFORE the project page
                 // loads. If a page still finished uncleared (e.g.
@@ -880,6 +919,7 @@ class PreviewFragment : Fragment() {
         // that add/remove the entry switch modes correctly.
         reactEntry = if (root != null) detectReactEntry(root, index) else null
         updateInternetLabel()
+        updateErrorBanner(null)
         // Re-validate at load time: index.html could have been swapped
         // for a symlink out of the project since it was resolved.
         // A React project may preview from its entry even before
@@ -912,6 +952,7 @@ class PreviewFragment : Fragment() {
                         "does not exist yet. Ask the agent to " +
                         "create it, then tap reload."
                 showEmpty(true)
+                refreshHealthFromConsole()
                 web.loadUrl("about:blank")
                 return
             }
@@ -1454,6 +1495,97 @@ class PreviewFragment : Fragment() {
     private fun showEmpty(show: Boolean) {
         emptyView?.visibility = if (show) View.VISIBLE else View.GONE
         webView?.visibility = if (show) View.GONE else View.VISIBLE
+        btnPreviewFixTop?.visibility =
+            if (show && lastHealthReport?.hasIssues != true) View.GONE else View.VISIBLE
+    }
+
+    private fun currentErrorLines(): List<String> =
+        PreviewConsoleLog.verifyEntries(projectKey(), limit = 20)
+            .filter { it.startsWith("error:", ignoreCase = true) }
+
+    private fun refreshHealthFromConsole() {
+        val errs = currentErrorLines()
+        val prev = lastHealthReport
+        val updated = if (prev != null) {
+            prev.copy(consoleErrors = errs)
+        } else {
+            PreviewHealthReport(consoleErrors = errs)
+        }
+        updateErrorBanner(updated)
+    }
+
+    private fun runDomHealthProbe(web: WebView?) {
+        if (web == null || !isAdded) return
+        val errs = currentErrorLines()
+        runCatching {
+            web.evaluateJavascript(PreviewHealthReport.DOM_HEALTH_PROBE_JS) { raw ->
+                if (!isAdded) return@evaluateJavascript
+                val report = PreviewHealthReport.parseProbeResult(raw, currentErrorLines())
+                updateErrorBanner(report)
+            }
+        }.onFailure {
+            updateErrorBanner(PreviewHealthReport(consoleErrors = errs))
+        }
+    }
+
+    private fun updateErrorBanner(report: PreviewHealthReport?) {
+        lastHealthReport = report
+        val showBanner = report != null && report.hasIssues
+        errorBanner?.visibility = if (showBanner) View.VISIBLE else View.GONE
+        if (showBanner && report != null) {
+            tvErrorSummary?.text = report.shortBannerText()
+            btnPreviewFixTop?.visibility = View.VISIBLE
+        }
+    }
+
+    private fun triggerFixWithAssistant() {
+        val listener = onFixWithAssistantListener ?: return
+        val web = webView
+        val screenshot = capturePreviewScreenshotDataUrl(web)
+        if (web != null && web.visibility == View.VISIBLE && web.width > 0 && web.height > 0) {
+            runCatching {
+                web.evaluateJavascript(PreviewHealthReport.DOM_HEALTH_PROBE_JS) { raw ->
+                    val report = PreviewHealthReport.parseProbeResult(raw, currentErrorLines())
+                    listener(report.buildFixPrompt(hasScreenshot = screenshot != null), screenshot)
+                }
+            }.onFailure {
+                val report = lastHealthReport ?: PreviewHealthReport(consoleErrors = currentErrorLines())
+                listener(report.buildFixPrompt(hasScreenshot = screenshot != null), screenshot)
+            }
+        } else {
+            val report = lastHealthReport ?: PreviewHealthReport(consoleErrors = currentErrorLines())
+            listener(report.buildFixPrompt(hasScreenshot = screenshot != null), screenshot)
+        }
+    }
+
+    private fun capturePreviewScreenshotDataUrl(web: WebView?): String? {
+        if (web == null || web.visibility != View.VISIBLE) return null
+        val w = web.width
+        val h = web.height
+        if (w <= 0 || h <= 0) return null
+        return runCatching {
+            val maxEdge = 960f
+            val scale = minOf(1f, maxEdge / maxOf(w, h).toFloat())
+            val outW = (w * scale).toInt().coerceAtLeast(1)
+            val outH = (h * scale).toInt().coerceAtLeast(1)
+            val bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(bitmap)
+                canvas.scale(scale, scale)
+                web.draw(canvas)
+                val out = ByteArrayOutputStream()
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 75, out)
+                var bytes = out.toByteArray()
+                if (bytes.size > 220_000) {
+                    out.reset()
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 55, out)
+                    bytes = out.toByteArray()
+                }
+                "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
+            } finally {
+                bitmap.recycle()
+            }
+        }.getOrNull()
     }
 
     private fun toast(message: String) {
@@ -1602,6 +1734,7 @@ class PreviewFragment : Fragment() {
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        private const val DOM_HEALTH_DELAY_MS = 700L
 
         fun newInstance(projectDir: String? = null): PreviewFragment =
             PreviewFragment().apply {

@@ -1057,6 +1057,7 @@ class GitHubToolWiringTest {
                 "github_list_pull_requests",
                 "github_create_draft_pull_request",
                 "github_actions_runs",
+                "github_actions_logs",
                 "github_list_releases",
                 "github_code_search",
                 "github_release",

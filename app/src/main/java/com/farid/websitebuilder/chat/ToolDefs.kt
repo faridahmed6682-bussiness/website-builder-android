@@ -80,6 +80,7 @@ object ToolDefs {
     const val GITHUB_LIST_PULL_REQUESTS = "github_list_pull_requests"
     const val GITHUB_CREATE_DRAFT_PR = "github_create_draft_pull_request"
     const val GITHUB_ACTIONS_RUNS = "github_actions_runs"
+    const val GITHUB_ACTIONS_LOGS = "github_actions_logs"
     const val GITHUB_LIST_RELEASES = "github_list_releases"
     const val GITHUB_CODE_SEARCH = "github_code_search"
     // Site name: creates a release (no asset upload in the app).
@@ -119,8 +120,11 @@ object ToolDefs {
     const val GOOGLE_SHEETS_READ = "google_sheets_read"
     const val FIREBASE_LIST_PROJECTS = "firebase_list_projects"
     const val RENDER_LIST_SERVICES = "render_list_services"
+    const val RENDER_SERVICE_LOGS = "render_service_logs"
     const val VERCEL_LIST_PROJECTS = "vercel_list_projects"
+    const val VERCEL_DEPLOY_LOGS = "vercel_deploy_logs"
     const val NETLIFY_LIST_SITES = "netlify_list_sites"
+    const val NETLIFY_DEPLOY_LOGS = "netlify_deploy_logs"
     const val SUPABASE_LIST_PROJECTS = "supabase_list_projects"
 
     // WhatsApp connector tools (connectors/WhatsAppTools.kt owns
@@ -170,7 +174,7 @@ object ToolDefs {
         GITHUB_WRITE_FILE, GITHUB_CREATE_BRANCH, GITHUB_PUSH_FILES,
         GITHUB_LIST_ISSUES, GITHUB_CREATE_ISSUE, GITHUB_COMMENT_ISSUE,
         GITHUB_LIST_PULL_REQUESTS, GITHUB_CREATE_DRAFT_PR,
-        GITHUB_ACTIONS_RUNS, GITHUB_LIST_RELEASES,
+        GITHUB_ACTIONS_RUNS, GITHUB_ACTIONS_LOGS, GITHUB_LIST_RELEASES,
         GITHUB_CODE_SEARCH, GITHUB_RELEASE, GITHUB_IMPORT,
     )
 
@@ -179,8 +183,10 @@ object ToolDefs {
         GMAIL_LIST_RECENT, GMAIL_READ_MESSAGE,
         GOOGLE_CALENDAR_LIST_UPCOMING, GOOGLE_DRIVE_LIST_FILES,
         GOOGLE_DOCS_READ, GOOGLE_SHEETS_READ,
-        FIREBASE_LIST_PROJECTS, RENDER_LIST_SERVICES,
-        VERCEL_LIST_PROJECTS, NETLIFY_LIST_SITES,
+        FIREBASE_LIST_PROJECTS,
+        RENDER_LIST_SERVICES, RENDER_SERVICE_LOGS,
+        VERCEL_LIST_PROJECTS, VERCEL_DEPLOY_LOGS,
+        NETLIFY_LIST_SITES, NETLIFY_DEPLOY_LOGS,
         SUPABASE_LIST_PROJECTS,
     )
 
@@ -270,8 +276,8 @@ object ToolDefs {
 
     val GITHUB_READ_TOOLS: Set<String> = setOf(
         GITHUB_LIST_REPOS, GITHUB_READ_FILE, GITHUB_LIST_ISSUES,
-        GITHUB_LIST_PULL_REQUESTS, GITHUB_ACTIONS_RUNS, GITHUB_LIST_RELEASES,
-        GITHUB_CODE_SEARCH,
+        GITHUB_LIST_PULL_REQUESTS, GITHUB_ACTIONS_RUNS, GITHUB_ACTIONS_LOGS,
+        GITHUB_LIST_RELEASES, GITHUB_CODE_SEARCH,
     )
 
     /** GitHub tools that change remote state (no card: owner order). */
@@ -780,6 +786,7 @@ object ToolDefs {
         GITHUB_LIST_PULL_REQUESTS to setOf("owner", "repo", "state", "per_page"),
         GITHUB_CREATE_DRAFT_PR to setOf("owner", "repo", "title", "head", "base", "body"),
         GITHUB_ACTIONS_RUNS to setOf("owner", "repo", "branch", "status", "per_page"),
+        GITHUB_ACTIONS_LOGS to setOf("owner", "repo", "run_id", "job_id"),
         GITHUB_LIST_RELEASES to setOf("owner", "repo", "per_page"),
         GITHUB_CODE_SEARCH to setOf("query", "repo", "per_page"),
         GITHUB_RELEASE to setOf(
@@ -803,8 +810,11 @@ object ToolDefs {
         ),
         FIREBASE_LIST_PROJECTS to emptySet(),
         RENDER_LIST_SERVICES to emptySet(),
+        RENDER_SERVICE_LOGS to setOf("service_id", "limit"),
         VERCEL_LIST_PROJECTS to emptySet(),
+        VERCEL_DEPLOY_LOGS to setOf("project_id", "deployment_id", "limit"),
         NETLIFY_LIST_SITES to emptySet(),
+        NETLIFY_DEPLOY_LOGS to setOf("site_id", "deploy_id", "limit"),
         SUPABASE_LIST_PROJECTS to emptySet(),
         WHATSAPP_LIST_CHATS to setOf("max_results"),
         WHATSAPP_READ_MESSAGES to setOf("chat_id", "max_results"),
@@ -1393,8 +1403,7 @@ object ToolDefs {
         tool(
             GITHUB_ACTIONS_RUNS,
             "List recent GitHub Actions workflow runs (CI status), " +
-                "newest first. Read-only: runs cannot be started, " +
-                "cancelled or re-run from here.",
+                "newest first. Returns run_id for github_actions_logs. Read-only.",
             props(
                 "owner" to str("Repo owner login.", 100),
                 "repo" to str("Repo name.", 100),
@@ -1403,6 +1412,18 @@ object ToolDefs {
                 "per_page" to int("Runs per page, max 100. Default 20.", 1, 100),
             ),
             required = listOf("owner", "repo"),
+        ),
+        tool(
+            GITHUB_ACTIONS_LOGS,
+            "Fetch failed steps, check annotations, and error log excerpt for a " +
+                "GitHub Actions workflow run (get run_id from github_actions_runs). Read-only.",
+            props(
+                "owner" to str("Repo owner login.", 100),
+                "repo" to str("Repo name.", 100),
+                "run_id" to int("Workflow run ID (from github_actions_runs).", 1),
+                "job_id" to int("Optional job ID; defaults to the first failed job.", 1),
+            ),
+            required = listOf("owner", "repo", "run_id"),
         ),
         tool(
             GITHUB_LIST_RELEASES,
