@@ -70,6 +70,10 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') && secrets.ANDROID_KEY_PASSWORD || '' }}
         run: |
           set -euo pipefail
+          # Tee exact output (incl. ::error lines) so the failure
+          # summary can quote non-Gradle failures verbatim (L).
+          exec > >(tee -a /tmp/config-step.log) 2>&1
+          trap 'exec 1>&- 2>&-; wait' EXIT
           # versionCode = run_number*100 + run_attempt: attempt > 99
           # would collide with the next run's versionCode range.
           # Fail loudly instead; dispatch a fresh run from main.
@@ -128,6 +132,8 @@ jobs:
           EXPECTED_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
         run: |
           set -euo pipefail
+          exec > >(tee -a /tmp/config-step.log) 2>&1
+          trap 'exec 1>&- 2>&-; wait' EXIT
           # Malformed OAuth ID fails the Gradle build in every mode;
           # name it here, early, with where to fix it. (Value never
           # printed.) Repo variables live at: GitHub repo -> Settings
@@ -166,7 +172,26 @@ jobs:
       - name: Failure summary (config job)
         if: failure()
         run: |
-          { echo "## ❌ FAILED: job config (see step above for the failing step)"; echo ""; echo "Commit: $GITHUB_SHA · Run: $GITHUB_RUN_NUMBER"; } >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "## ❌ FAILED: job config (see step above for the failing step)"
+            echo ""
+            echo "Commit: $GITHUB_SHA · Run: $GITHUB_RUN_NUMBER"
+            for log in /tmp/config-step.log; do
+              if [ -f "$log" ]; then
+                echo ""
+                echo "### Exact error lines from $log"
+                echo '````'
+                grep -E '^e: |ERROR:|error:|Error:|Manifest merger|Exception|Caused by:|FAILED|FAILURE:|What went wrong|::error|Refusing|does not match|not found|failed|Warning:' "$log" | head -60 || true
+                echo '````'
+                echo "### Head + tail of $log"
+                echo '````'
+                head -30 "$log" || true
+                echo "... [snip] ..."
+                tail -50 "$log" || true
+                echo '````'
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
 
 
   # Test job (M2/M3): unit tests execute repo/dependency code, so
@@ -216,7 +241,7 @@ jobs:
           gradle ":app:test${VARIANT}UnitTest" --stacktrace > /tmp/gradle-test.log 2>&1
           code=$?
           tail -100 /tmp/gradle-test.log
-          grep -E '^e: |error:|FAILED|What went wrong|AAPT|attribute|not found' /tmp/gradle-test.log | head -80 | while IFS= read -r line; do echo "::error::$(esc "$line")"; done
+          grep -E '^e: |ERROR:|error:|Error:|Manifest merger|Exception|Caused by:|FAILED|FAILURE:|What went wrong|::error|Refusing|does not match|not found|failed|AAPT|attribute' /tmp/gradle-test.log | head -80 | while IFS= read -r line; do echo "::error::$(esc "$line")"; done
           for f in app/build/test-results/test${VARIANT}UnitTest/*.xml; do [ -f "$f" ] && grep -o '<failure message="[^"]*"' "$f" | head -20 | while IFS= read -r line; do echo "::error::$(esc "$line")"; done; done
           if [ "$code" -ne 0 ]; then
             {
@@ -224,7 +249,7 @@ jobs:
               echo ""
               echo "### Exact error lines (file:line)"
               echo '````'
-              grep -E '^e: |^w: .*error|error:|AAPT|attribute|not found' /tmp/gradle-test.log | head -80 || true
+              grep -E '^e: |ERROR:|error:|Error:|Manifest merger|Exception|Caused by:|FAILED|FAILURE:|What went wrong|::error|Refusing|does not match|not found|failed|AAPT|attribute' /tmp/gradle-test.log | head -80 || true
               echo '````'
               echo "### Failing tests"
               echo '````'
@@ -251,6 +276,12 @@ jobs:
               echo '````'
               grep -A 12 'What went wrong' /tmp/gradle-test.log | head -30 || true
               echo '````'
+              echo "### Log head + tail"
+              echo '````'
+              head -30 /tmp/gradle-test.log || true
+              echo "... [snip] ..."
+              tail -50 /tmp/gradle-test.log || true
+              echo '````'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
           exit $code
@@ -273,13 +304,21 @@ jobs:
             echo "## ❌ FAILED: job test (see step above for the failing step)"
             echo ""
             echo "Commit: $GITHUB_SHA · Run: $GITHUB_RUN_NUMBER"
-            if [ -f /tmp/gradle-test.log ]; then
-              echo ""
-              echo "### Key lines from /tmp/gradle-test.log"
-              echo '````'
-              grep -E '^e: |error:|FAILED|What went wrong' /tmp/gradle-test.log | head -60 || true
-              echo '````'
-            fi
+            for log in /tmp/gradle-test.log; do
+              if [ -f "$log" ]; then
+                echo ""
+                echo "### Exact error lines from $log"
+                echo '````'
+                grep -E '^e: |ERROR:|error:|Error:|Manifest merger|Exception|Caused by:|FAILED|FAILURE:|What went wrong|::error|Refusing|does not match|not found|failed|Warning:' "$log" | head -60 || true
+                echo '````'
+                echo "### Head + tail of $log"
+                echo '````'
+                head -30 "$log" || true
+                echo "... [snip] ..."
+                tail -50 "$log" || true
+                echo '````'
+              fi
+            done
           } >> "$GITHUB_STEP_SUMMARY"
 
   # Lint job (M3): lintRelease (FGS-type / exported / permission
@@ -326,8 +365,8 @@ jobs:
           tail -60 /tmp/gradle-lint.log
           if [ "$code" -ne 0 ]; then
             echo "::warning title=Lint::lintRelease reported problems (exit $code). Non-blocking for now; see the lint-report artifact. FLIP CONDITION (tracked here): after the first green main run whose lintRelease exits 0, or once every finding is triaged/fixed, remove continue-on-error from this step so lint blocks publish; do not leave it non-blocking past that point."
-            grep -E 'Error:|Warning:' /tmp/gradle-lint.log | head -40 | while IFS= read -r line; do echo "::warning::$(esc "$line")"; done
-            { echo "## Lint (non-blocking)"; echo "lintRelease exit $code; report in lint-report artifact. Flip condition: first green main run with lintRelease exit 0 (or all findings triaged) -> remove continue-on-error from the lint step."; echo ""; echo "### Exact lint error lines"; echo '````'; grep -E 'Error:|Warning:' /tmp/gradle-lint.log | head -60 || true; echo '````'; } >> "$GITHUB_STEP_SUMMARY"
+            grep -E '^e: |ERROR:|error:|Error:|Manifest merger|Exception|Caused by:|FAILED|FAILURE:|What went wrong|::error|Refusing|does not match|not found|failed|Warning:' /tmp/gradle-lint.log | head -40 | while IFS= read -r line; do echo "::warning::$(esc "$line")"; done
+            { echo "## Lint (non-blocking)"; echo "lintRelease exit $code; report in lint-report artifact. Flip condition: first green main run with lintRelease exit 0 (or all findings triaged) -> remove continue-on-error from the lint step."; echo ""; echo "### Exact lint error lines"; echo '````'; grep -E '^e: |ERROR:|error:|Error:|Manifest merger|Exception|Caused by:|FAILED|FAILURE:|What went wrong|::error|Refusing|does not match|not found|failed|Warning:' /tmp/gradle-lint.log | head -60 || true; echo '````'; echo '### Log head + tail'; echo '````'; head -30 /tmp/gradle-lint.log || true; echo '... [snip] ...'; tail -50 /tmp/gradle-lint.log || true; echo '````'; } >> "$GITHUB_STEP_SUMMARY"
           else
             echo "::notice title=Lint::lintRelease clean. Flip condition candidate met: if this is a green main run, remove continue-on-error from the lint step in the next change so lint blocks publish."
             { echo "## Lint (non-blocking, clean)"; echo "lintRelease exit 0. Flip condition candidate met on a green main run: remove continue-on-error from the lint step so lint blocks publish."; } >> "$GITHUB_STEP_SUMMARY"
@@ -355,13 +394,21 @@ jobs:
             echo "## ❌ FAILED: job lint (see step above for the failing step)"
             echo ""
             echo "Commit: $GITHUB_SHA · Run: $GITHUB_RUN_NUMBER"
-            if [ -f /tmp/gradle-lint.log ]; then
-              echo ""
-              echo "### Key lines from /tmp/gradle-lint.log"
-              echo '````'
-              grep -E 'Error:|Warning:|FAILED|What went wrong' /tmp/gradle-lint.log | head -60 || true
-              echo '````'
-            fi
+            for log in /tmp/gradle-lint.log; do
+              if [ -f "$log" ]; then
+                echo ""
+                echo "### Exact error lines from $log"
+                echo '````'
+                grep -E '^e: |ERROR:|error:|Error:|Manifest merger|Exception|Caused by:|FAILED|FAILURE:|What went wrong|::error|Refusing|does not match|not found|failed|Warning:' "$log" | head -60 || true
+                echo '````'
+                echo "### Head + tail of $log"
+                echo '````'
+                head -30 "$log" || true
+                echo "... [snip] ..."
+                tail -50 "$log" || true
+                echo '````'
+              fi
+            done
           } >> "$GITHUB_STEP_SUMMARY"
 
   # Build job: assemble + verify + bundle ONLY, on a fresh runner
@@ -407,12 +454,21 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
+          # L: this job decodes the pinned keystore; it must never
+          # WRITE the shared Gradle cache (a poisoned/exfiltrating
+          # cache entry saved from the signing job would reach
+          # every later run). Read-only like test/lint; tradeoff
+          # accepted: cache is never populated by this workflow,
+          # builds may run colder.
+          cache-read-only: true
       # Nothing but checkout/setup has run in this job; a dirty
       # tracked tree here means something modified sources before
       # the keystore lands -- fail instead of signing it (M2).
       - name: Verify clean workspace before keystore decode
         run: |
           set -euo pipefail
+          exec > >(tee -a /tmp/build-step.log) 2>&1
+          trap 'exec 1>&- 2>&-; wait' EXIT
           if ! git diff --quiet || ! git diff --cached --quiet; then
             echo "::error title=Signing::Tracked files are modified before keystore decode; refusing to sign a modified tree."
             git status --porcelain
@@ -433,6 +489,8 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') && secrets.ANDROID_KEY_PASSWORD || '' }}
         run: |
           set -euo pipefail
+          exec > >(tee -a /tmp/build-step.log) 2>&1
+          trap 'exec 1>&- 2>&-; wait' EXIT
           if [ "${ANDROID_SIGNING_MODE:-}" != "pinned" ]; then
             echo "Ephemeral signing; no keystore to decode."
             exit 0
@@ -505,19 +563,24 @@ jobs:
           gradle :app:assembleRelease --stacktrace > /tmp/gradle-build.log 2>&1
           code=$?
           tail -60 /tmp/gradle-build.log
-          grep -E '^e: |error:|FAILED|What went wrong' /tmp/gradle-build.log | head -80 | while IFS= read -r line; do echo "::error::$(esc "$line")"; done
+          grep -E '^e: |ERROR:|error:|Error:|Manifest merger|Exception|Caused by:|FAILED|FAILURE:|What went wrong|::error|Refusing|does not match|not found|failed' /tmp/gradle-build.log | head -80 | while IFS= read -r line; do echo "::error::$(esc "$line")"; done
           if [ "$code" -ne 0 ]; then
             {
               echo "## ❌ FAILED: job build — step Build release APK, exit $code"
               echo ""
               echo "### Exact error lines (file:line)"
               echo '````'
-              grep -E '^e: |error:|AAPT|attribute|not found' /tmp/gradle-build.log | head -80 || true
+              grep -E '^e: |ERROR:|error:|Error:|Manifest merger|Exception|Caused by:|FAILED|FAILURE:|What went wrong|::error|Refusing|does not match|not found|failed|AAPT|attribute' /tmp/gradle-build.log | head -80 || true
               echo '````'
               echo "### Gradle failure tail"
               echo '````'
               grep -A 12 'What went wrong' /tmp/gradle-build.log | head -30 || true
-              tail -30 /tmp/gradle-build.log || true
+              echo '````'
+              echo "### Log head + tail"
+              echo '````'
+              head -30 /tmp/gradle-build.log || true
+              echo "... [snip] ..."
+              tail -50 /tmp/gradle-build.log || true
               echo '````'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -526,6 +589,8 @@ jobs:
       - name: Collect release APK
         run: |
           set -euo pipefail
+          exec > >(tee -a /tmp/build-step.log) 2>&1
+          trap 'exec 1>&- 2>&-; wait' EXIT
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk dist/website-builder-release.apk
           cd dist && sha256sum website-builder-release.apk > SHA256SUMS.txt && ls -la
@@ -537,10 +602,19 @@ jobs:
             mib=$(awk -v b="$bytes" 'BEGIN { printf "%.2f", b / 1048576 }')
             echo "| website-builder-release.apk | $bytes | $mib |"
             echo ""
+            echo "Size gate (L): warn above 7 MiB, fail above 8 MiB (8388608 bytes)."
             echo "ABI: arm64-v8a (64-bit ARM) only."
             echo "Commit: $GITHUB_SHA"
           } | tee APK_SIZES.txt >> "$GITHUB_STEP_SUMMARY"
           cat APK_SIZES.txt
+          bytes=$(stat -c %s website-builder-release.apk)
+          if [ "$bytes" -gt 8388608 ]; then
+            echo "::error title=APK size::Release APK is $bytes bytes, above the 8 MiB (8388608 byte) limit. Refusing to publish; trim dependencies/resources or raise the gate deliberately in the workflow."
+            { echo "## ❌ FAILED: job build — step Collect release APK"; echo '````'; echo "APK size $bytes bytes exceeds 8 MiB limit (8388608)."; echo '````'; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          elif [ "$bytes" -gt 7340032 ]; then
+            echo "::warning title=APK size::Release APK is $bytes bytes, above 7 MiB and approaching the 8 MiB fail gate."
+          fi
 
       # Fail-closed verification: every tool's exit status is
       # checked and its output asserted before it is grepped, so a
@@ -553,6 +627,8 @@ jobs:
           # tee'd to a log for the failure summary; without it a
           # verifier failure would be masked by tee's exit 0.
           set -euo pipefail
+          exec > >(tee -a /tmp/build-step.log) 2>&1
+          trap 'exec 1>&- 2>&-; wait' EXIT
           sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           if [ -z "$sdk" ] || [ ! -d "$sdk" ]; then
             echo "::error title=Signing::Android SDK directory not found (ANDROID_HOME/ANDROID_SDK_ROOT unset or missing); cannot verify the APK."
@@ -759,8 +835,45 @@ jobs:
           }
           for perm in sorted(required_perms - permissions):
               errors.append(f"required permission {perm} missing from packaged manifest")
+          # L allowlist: any permission beyond our own + the known
+          # library contributions below FAILS, so a dependency
+          # silently adding a permission cannot ship unreviewed.
+          # To accept a new one: review it, then add it here with
+          # a comment naming the library that contributes it.
+          allowed_perms = required_perms | {
+              # WorkManager / Firebase / Play services connectivity.
+              "android.permission.ACCESS_NETWORK_STATE",
+              # Firebase Cloud Messaging push delivery.
+              "com.google.android.c2dm.permission.RECEIVE",
+              # androidx.core dynamic-receiver guard (app-defined).
+              "com.farid.websitebuilder.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+          }
+          for perm in sorted(permissions - allowed_perms):
+              errors.append(f"permission {perm} is not in the packaged-manifest allowlist (new library permission? review, then allowlist it in the workflow verifier)")
+          print("Packaged-manifest permissions: " + (", ".join(sorted(permissions)) or "(none)"))
           exported_true = sorted(name(el) for el in components if exported(el) == "true")
           print("Packaged-manifest exported=true components: " + (", ".join(exported_true) or "(none)"))
+          # L allowlist: exported=true beyond this list FAILS,
+          # unless the component is guarded by an
+          # android:permission (listed separately for review).
+          # Unguarded exported additions are reachable by any app
+          # and must never ship unreviewed; to accept one, review
+          # it, then add it here naming the contributing library.
+          allowed_exported = {
+              # Our launcher + OAuth redirect activity.
+              "com.farid.websitebuilder.ui.MainActivity",
+              # Firebase Auth OAuth / reCAPTCHA redirect activities.
+              "com.google.firebase.auth.internal.GenericIdpActivity",
+              "com.google.firebase.auth.internal.RecaptchaActivity",
+          }
+          guarded = sorted(
+              name(el) for el in components
+              if exported(el) == "true" and el["attrs"].get("android:permission")
+          )
+          print("Packaged-manifest exported=true but permission-guarded: " + (", ".join(guarded) or "(none)"))
+          for comp in exported_true:
+              if comp not in allowed_exported and comp not in guarded:
+                  errors.append(f"exported component {comp} is not in the packaged-manifest allowlist and has no android:permission guard (new exported surface? review, then allowlist it in the workflow verifier)")
           if errors:
               for e in errors:
                   print(f"::error title=Manifest::{e}. Refusing to publish.")
@@ -783,6 +896,8 @@ jobs:
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: |
           set -euo pipefail
+          exec > >(tee -a /tmp/build-step.log) 2>&1
+          trap 'exec 1>&- 2>&-; wait' EXIT
           case "${ANDROID_SIGNING_MODE:-}" in
             pinned|ephemeral) ;;
             *) echo "::error title=Publish::Unknown signing mode '${ANDROID_SIGNING_MODE:-unset}'; refusing to prepare a publish bundle."; exit 1 ;;
@@ -862,12 +977,18 @@ jobs:
             echo "## ❌ FAILED: job build (see step above for the failing step)"
             echo ""
             echo "Commit: $GITHUB_SHA · Run: $GITHUB_RUN_NUMBER"
-            for log in /tmp/keystore-decode.err /tmp/keytool.err /tmp/gradle-build.log /tmp/apksigner.txt /tmp/badging.txt /tmp/manifest-verify.log app/build/packaged-manifest.txt; do
+            for log in /tmp/build-step.log /tmp/keystore-decode.err /tmp/keytool.err /tmp/gradle-build.log /tmp/apksigner.txt /tmp/badging.txt /tmp/manifest-verify.log; do
               if [ -f "$log" ]; then
                 echo ""
-                echo "### Key lines from $log"
+                echo "### Exact error lines from $log"
                 echo '````'
-                grep -E '^e: |error:|FAILED|What went wrong|aapt2|apksigner|Refusing|missing|Unexpected|does not match|not found|failed' "$log" | head -60 || true
+                grep -E '^e: |ERROR:|error:|Error:|Manifest merger|Exception|Caused by:|FAILED|FAILURE:|What went wrong|::error|Refusing|does not match|not found|failed|Warning:' "$log" | head -60 || true
+                echo '````'
+                echo "### Head + tail of $log"
+                echo '````'
+                head -30 "$log" || true
+                echo "... [snip] ..."
+                tail -50 "$log" || true
                 echo '````'
               fi
             done
@@ -922,6 +1043,8 @@ jobs:
           EXPECTED_SIGNING_MODE: ${{ needs.config.outputs.signing_mode }}
         run: |
           set -euo pipefail
+          exec > >(tee -a /tmp/publish-step.log) 2>&1
+          trap 'exec 1>&- 2>&-; wait' EXIT
           # Identity is re-derived here, not trusted from the
           # artifact: tag/title/version from the run number, mode
           # and cert fingerprints validated against strict formats.
@@ -940,6 +1063,11 @@ jobs:
           for asset in dist/website-builder-release.apk dist/SHA256SUMS.txt dist/APK_SIZES.txt; do
             [ -s "$asset" ] || { echo "::error title=Publish::Publish bundle is missing $asset; refusing to publish."; exit 1; }
           done
+          apk_bytes=$(stat -c %s dist/website-builder-release.apk)
+          if [ "$apk_bytes" -gt 8388608 ]; then
+            echo "::error title=APK size::Publish bundle APK is $apk_bytes bytes, above the 8 MiB (8388608 byte) limit. Refusing to publish."
+            exit 1
+          fi
           # M1: bind the bundle's claims to the APK itself before
           # any gh call. The meta file is only a claim: mode must
           # equal the config job's decision for this run, the APK
@@ -1173,12 +1301,18 @@ jobs:
             echo "## ❌ FAILED: job publish (see step above for the failing step)"
             echo ""
             echo "Commit: $GITHUB_SHA · Run: $GITHUB_RUN_NUMBER · Tag: v1.0.$GITHUB_RUN_NUMBER"
-            for log in /tmp/gh-create.out /tmp/gh-release.err /tmp/gh-tag.err /tmp/gh-higher.err /tmp/publish-apksigner.txt dist/publish-meta.txt; do
+            for log in /tmp/publish-step.log /tmp/gh-create.out /tmp/gh-release.err /tmp/gh-tag.err /tmp/gh-higher.err /tmp/publish-apksigner.txt dist/publish-meta.txt; do
               if [ -f "$log" ]; then
                 echo ""
-                echo "### $log"
+                echo "### Exact error lines from $log"
                 echo '````'
-                head -60 "$log" || true
+                grep -E '^e: |ERROR:|error:|Error:|Manifest merger|Exception|Caused by:|FAILED|FAILURE:|What went wrong|::error|Refusing|does not match|not found|failed|Warning:' "$log" | head -60 || true
+                echo '````'
+                echo "### Head + tail of $log"
+                echo '````'
+                head -30 "$log" || true
+                echo "... [snip] ..."
+                tail -50 "$log" || true
                 echo '````'
               fi
             done

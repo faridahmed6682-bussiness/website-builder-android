@@ -13,8 +13,12 @@
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+    <!-- Exact loopback hosts only (L): includeSubdomains="false" so
+         *.localhost names cannot inherit the cleartext exception;
+         the localhost system connects to the exact origin+port the
+         owner approved, nothing broader. -->
     <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="true">localhost</domain>
+        <domain includeSubdomains="false">localhost</domain>
         <domain includeSubdomains="false">127.0.0.1</domain>
         <domain includeSubdomains="false">::1</domain>
     </domain-config>
