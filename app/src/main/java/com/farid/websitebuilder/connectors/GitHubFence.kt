@@ -1702,11 +1702,16 @@ fun requireNotSecretPath(path: String) {
     }
 }
 
-/** Refuse a write whose content carries token-shaped secret material. */
+/**
+ * Refuse a write/send whose content carries token-shaped secret
+ * material. Shared by GitHub writes and whatsapp_send: no tool
+ * may carry credentials out, whatever the destination.
+ */
 fun requireNoSecretMaterial(text: String, what: String) {
     require(!containsSecretMaterial(text)) {
         "Refused: $what contains what looks like a real token/key. " +
-            "Never post credentials to GitHub; remove the secret and retry."
+            "Never send or post credentials through a tool; " +
+            "remove the secret and retry."
     }
 }
 

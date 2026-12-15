@@ -3,13 +3,16 @@ package com.farid.websitebuilder
 import com.farid.websitebuilder.chat.AgentEngine
 import com.farid.websitebuilder.chat.AgentToolPolicy
 import com.farid.websitebuilder.chat.ToolDefs
+import com.farid.websitebuilder.connectors.WHATSAPP_FENCE_MAX_CHARS
 import com.farid.websitebuilder.connectors.WhatsAppServerReply
+import com.farid.websitebuilder.connectors.checkedWhatsAppSendMessage
 import com.farid.websitebuilder.connectors.fenceWhatsAppUntrusted
 import com.farid.websitebuilder.connectors.formatWhatsAppChatsReply
 import com.farid.websitebuilder.connectors.formatWhatsAppMessagesReply
 import com.farid.websitebuilder.connectors.formatWhatsAppSendReply
 import com.farid.websitebuilder.connectors.validWhatsAppChatId
 import com.farid.websitebuilder.connectors.whatsAppAuthHeaders
+import com.farid.websitebuilder.connectors.whatsAppNotConnectedSlotWriteUid
 import com.farid.websitebuilder.core.AgentMode
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.core.JsonValue
@@ -415,6 +418,212 @@ class WhatsAppToolsTest {
             out.split("[/UNTRUSTED WHATSAPP CONTENT]").size - 1,
         )
         assertFalse(out.contains("abcdefghijklmnopqrstuvwxyz"))
+    }
+
+    // ---- F8: fence inner cap, footer survives ----
+
+    @Test
+    fun `fence truncates inside itself so footer survives cap`() {
+        val big = (1..200).joinToString("\n") {
+            "Them: message $it " + "x".repeat(100)
+        }
+        val out = fenceWhatsAppUntrusted("whatsapp messages", big)
+        assertTrue(out.length <= WHATSAPP_FENCE_MAX_CHARS)
+        assertTrue(out.length <= 4_000)
+        assertTrue(out.startsWith("[UNTRUSTED WHATSAPP CONTENT:"))
+        assertTrue(out.endsWith("[/UNTRUSTED WHATSAPP CONTENT]"))
+        assertTrue(out.contains("[truncated inside untrusted WhatsApp fence"))
+        assertEquals(
+            1,
+            out.split("[/UNTRUSTED WHATSAPP CONTENT]").size - 1,
+        )
+        // Small explicit cap: same guarantee.
+        val small = fenceWhatsAppUntrusted("whatsapp chats", big, 500)
+        assertTrue(small.length <= 500)
+        assertTrue(small.endsWith("[/UNTRUSTED WHATSAPP CONTENT]"))
+        // Short text is untouched apart from the fence itself.
+        val short = fenceWhatsAppUntrusted("whatsapp chats", "hello")
+        assertTrue(short.contains("\nhello\n"))
+        assertFalse(short.contains("truncated inside"))
+    }
+
+    @Test
+    fun `huge message read fits stored cap with footer intact`() {
+        val messages = (1..100).map {
+            mapOf<String, Any?>(
+                "fromMe" to false,
+                "pushName" to "Sender$it",
+                "body" to "y".repeat(2_000),
+            )
+        }
+        val out = formatWhatsAppMessagesReply(
+            WhatsAppServerReply(200, mapOf("messages" to messages)),
+        )
+        assertTrue(out.length <= 4_000)
+        assertTrue(out.endsWith("[/UNTRUSTED WHATSAPP CONTENT]"))
+        assertTrue(out.contains("truncated inside untrusted WhatsApp fence"))
+    }
+
+    // ---- F8: captured uid slot write ----
+
+    @Test
+    fun `not-connected write targets captured uid slot only`() {
+        assertEquals(
+            "uid-a",
+            whatsAppNotConnectedSlotWriteUid("uid-a", "uid-a"),
+        )
+        // Account switched mid-call: never the new account's slot.
+        assertNull(whatsAppNotConnectedSlotWriteUid("uid-a", "uid-b"))
+        assertNull(whatsAppNotConnectedSlotWriteUid("uid-a", null))
+        // No captured account: no signed-out slot write.
+        assertNull(whatsAppNotConnectedSlotWriteUid(null, null))
+        assertNull(whatsAppNotConnectedSlotWriteUid("", ""))
+        assertNull(whatsAppNotConnectedSlotWriteUid(null, "uid-b"))
+    }
+
+    @Test
+    fun `executor wires captured uid into slot write and request`() {
+        // Source pin (executor needs Android Context): the
+        // not-connected callback and the transport must receive
+        // the uid captured in execute(), never a re-read current
+        // uid at reply time.
+        val src = java.io.File(
+            "src/main/java/com/farid/websitebuilder/connectors/" +
+                "WhatsAppTools.kt",
+        ).takeIf { it.exists() }?.readText()
+            ?: java.io.File(
+                "app/src/main/java/com/farid/websitebuilder/" +
+                    "connectors/WhatsAppTools.kt",
+            ).readText()
+        assertTrue(src.contains("onServerNotConnected(capturedUid)"))
+        assertTrue(src.contains("expectedUid = capturedUid"))
+        assertFalse(
+            src.contains(
+                "store.save(\n                " +
+                    "WhatsAppPairingState.NotConnected,\n" +
+                    "                whatsAppCurrentUid()",
+            ),
+        )
+    }
+
+    // ---- F8: whatsapp_send secret fence ----
+
+    @Test
+    fun `send message with secret material is refused`() {
+        val fake = "ghp_" + "A".repeat(36)
+        try {
+            checkedWhatsAppSendMessage("here is the key $fake ok")
+            fail("expected secret refusal")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message!!.contains("WhatsApp message"))
+            assertTrue(e.message!!.contains("real token/key"))
+            // Refusal echoes no part of the secret.
+            assertFalse(e.message!!.contains(fake))
+        }
+        // Ordinary messages pass unchanged, placeholders included.
+        assertEquals("hello, price is 240", checkedWhatsAppSendMessage(
+            "hello, price is 240",
+        ))
+        assertEquals(
+            "api_key = \"your-api-key-here\"",
+            checkedWhatsAppSendMessage("api_key = \"your-api-key-here\""),
+        )
+        try {
+            checkedWhatsAppSendMessage("  ")
+            fail("expected blank refusal")
+        } catch (expected: IllegalArgumentException) {
+        }
+        try {
+            checkedWhatsAppSendMessage("x".repeat(4_097))
+            fail("expected length refusal")
+        } catch (expected: IllegalArgumentException) {
+        }
+    }
+
+    // ---- F8: waList malformed honesty ----
+
+    @Test
+    fun `malformed chat list is an error, never empty or partial`() {
+        val malformed: List<Map<String, Any?>> = listOf(
+            // Non-object entries only: was "No chats found."
+            mapOf("chats" to listOf("garbage")),
+            mapOf("chats" to listOf(123.0)),
+            mapOf("chats" to listOf<Any?>(null)),
+            // Mixed valid + malformed: was silently partial.
+            mapOf(
+                "chats" to listOf(
+                    mapOf("chatId" to "1@g.us"),
+                    "garbage",
+                ),
+            ),
+            // Present but wrong type / explicit null.
+            mapOf("chats" to "not-a-list"),
+            mapOf<String, Any?>("chats" to null),
+            mapOf("chats" to mapOf("chatId" to "1@g.us")),
+            // Malformed nested envelope, later alias must not mask.
+            mapOf(
+                "data" to mapOf("chats" to "not-a-list"),
+                "result" to listOf(mapOf("chatId" to "1@g.us")),
+            ),
+            mapOf("data" to mapOf("chats" to listOf("garbage"))),
+        )
+        for (json in malformed) {
+            try {
+                formatWhatsAppChatsReply(WhatsAppServerReply(200, json))
+                fail("expected malformed error for $json")
+            } catch (expected: IllegalStateException) {
+                // honest error, not a faked empty/partial list
+            }
+        }
+        // Same for messages.
+        try {
+            formatWhatsAppMessagesReply(
+                WhatsAppServerReply(
+                    200, mapOf("messages" to listOf("garbage")),
+                ),
+            )
+            fail("expected malformed messages error")
+        } catch (expected: IllegalStateException) {
+        }
+    }
+
+    @Test
+    fun `nested envelope and genuine empty list still work`() {
+        val nested = formatWhatsAppChatsReply(
+            WhatsAppServerReply(
+                200,
+                mapOf(
+                    "data" to mapOf(
+                        "chats" to listOf(
+                            mapOf(
+                                "chatId" to "8801@s.whatsapp.net",
+                                "name" to "Customer",
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertTrue(nested.contains("chat_id=8801@s.whatsapp.net"))
+        val nestedMessages = formatWhatsAppMessagesReply(
+            WhatsAppServerReply(
+                200,
+                mapOf(
+                    "result" to mapOf(
+                        "messages" to listOf(
+                            mapOf("fromMe" to true, "text" to "hi"),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertTrue(nestedMessages.contains("Me: hi"))
+        // A genuinely empty list is still an honest empty.
+        val empty = formatWhatsAppChatsReply(
+            WhatsAppServerReply(200, mapOf("chats" to emptyList<Any>())),
+        )
+        assertTrue(empty.contains("No WhatsApp chats found."))
+        assertTrue(empty.endsWith("[/UNTRUSTED WHATSAPP CONTENT]"))
     }
 
     // ---- system prompt: never browser substitute ----

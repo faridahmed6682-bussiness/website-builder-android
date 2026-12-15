@@ -441,8 +441,10 @@ internal data class WhatsAppServerReply(
  * with a plain-words message when the call must not / could
  * not be made; HTTP error replies are returned, not thrown, so
  * callers can map 404 (endpoint absent) / 401 / not-connected
- * honestly. [capturedUid] is the account the call was checked
- * under; a switch mid-call discards the reply.
+ * honestly. [request]'s expectedUid is the account the call
+ * was checked under; a switch before/mid-call discards the
+ * reply (and, for a send, prevents it going out under the
+ * wrong account at all).
  */
 internal class WhatsAppAuthedClient(
     private val context: Context,
@@ -461,8 +463,20 @@ internal class WhatsAppAuthedClient(
         method: String,
         path: String,
         jsonBody: String?,
+        expectedUid: String? = null,
     ): WhatsAppServerReply {
         val uid = whatsAppCurrentUid()
+        if (expectedUid != null && !whatsAppUidMatches(expectedUid, uid)) {
+            // Checked as one account, signed in as another by
+            // dispatch time: no network call under either —
+            // the reply (or a send) would belong to an account
+            // whose Connected record was never verified.
+            throw WhatsAppServerException(
+                "The signed-in account changed during the " +
+                    "WhatsApp request, so its result was " +
+                    "discarded. Try again.",
+            )
+        }
         if (whatsAppSignInRequired(uid)) {
             throw WhatsAppServerException(
                 "Sign in first, then connect WhatsApp.",
