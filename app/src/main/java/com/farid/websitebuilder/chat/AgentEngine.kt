@@ -7677,7 +7677,7 @@ object AgentToolPolicy {
             return if (count != null && count > MAX_SLICES) {
                 "omo_coordinate subAgents has $count entries " +
                     "(max $MAX_SLICES); nothing was run and no " +
-                    "slices were synthesised. Re-issue " +
+                    "slices were synthesised; re-issue " +
                     "delegate_slices with $MIN_SLICES-$MAX_SLICES " +
                     "explicit slices (every coder/tester slice " +
                     "needs assigned files, coder write sets " +

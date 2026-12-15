@@ -1597,11 +1597,13 @@ enum class EngineKind { TYPED, LIVE }
 
 /**
  * Running engines per session, kind-tagged (audit M1/M2). Register
- * and unregister are atomic per session ([ConcurrentHashMap]
- * computeIfAbsent/compute): the previous getOrPut + remove-if-empty
- * shape could lose a concurrently registered engine, making it
- * invisible to Stop. Generic over the engine type so the registry
- * is unit-testable without constructing an AgentEngine.
+ * and unregister are atomic per session (both [ConcurrentHashMap]
+ * compute, so they serialise on the session bin): a
+ * computeIfAbsent-then-put register could put into an inner map a
+ * concurrent unregister had just emptied and detached, losing the
+ * registration and making the engine invisible to Stop. Generic
+ * over the engine type so the registry is unit-testable without
+ * constructing an AgentEngine.
  */
 internal class ActiveEngineRegistry<T>(
     private val isRunning: (T) -> Boolean,
@@ -1611,8 +1613,11 @@ internal class ActiveEngineRegistry<T>(
         ConcurrentHashMap<String, ConcurrentHashMap<T, EngineKind>>()
 
     fun register(sessionId: String, engine: T, kind: EngineKind) {
-        bySession.computeIfAbsent(sessionId) { ConcurrentHashMap() }
-            .put(engine, kind)
+        bySession.compute(sessionId) { _, engines ->
+            (engines ?: ConcurrentHashMap()).apply {
+                put(engine, kind)
+            }
+        }
     }
 
     fun unregister(sessionId: String, engine: T) {

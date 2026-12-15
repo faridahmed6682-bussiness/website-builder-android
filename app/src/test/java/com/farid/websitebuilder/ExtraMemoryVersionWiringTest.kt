@@ -67,6 +67,10 @@ class ExtraMemoryVersionWiringTest {
         includeGitHub = true,
         includeAskQuestion = true,
         googleToolNames = ToolDefs.GOOGLE_TOOLS,
+        // WhatsApp is connected-only: ALL_TOOL_NAMES (which
+        // includes whatsapp_*) is reached only with the flag
+        // the engine derives from handler availability.
+        includeWhatsApp = true,
         includeSkills = true,
         includeMemoryTools = memory,
         includeVersionTools = versions,
@@ -131,6 +135,9 @@ class ExtraMemoryVersionWiringTest {
                 includeAskQuestion = true,
                 allowedNames = names,
                 googleTools = googleDefs,
+                // Matching allowed(): connected WhatsApp schemas
+                // on the wire exactly when the names are allowed.
+                includeWhatsApp = true,
                 includeSkills = true,
                 includeMemoryTools = true,
                 includeVersionTools = true,

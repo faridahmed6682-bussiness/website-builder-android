@@ -658,6 +658,10 @@ class SkillsTest {
             includeWebSearch = true, includeGitHub = true,
             includeAskQuestion = true,
             googleToolNames = ToolDefs.GOOGLE_TOOLS,
+            // WhatsApp is connected-only: ALL_TOOL_NAMES (which
+            // includes whatsapp_*) is reached only with the flag
+            // the engine derives from handler availability.
+            includeWhatsApp = true,
             includeSkills = true,
             includeMemoryTools = true,
             includeVersionTools = true,
