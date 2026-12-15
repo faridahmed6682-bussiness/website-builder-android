@@ -4,12 +4,23 @@ import com.farid.websitebuilder.chat.GoalEntry
 import com.farid.websitebuilder.chat.GoalStatus
 import com.farid.websitebuilder.chat.LessonEntry
 import com.farid.websitebuilder.chat.MemoryEntry
+import com.farid.websitebuilder.chat.MemorySync
 import com.farid.websitebuilder.chat.MemorySyncCodec
+import com.farid.websitebuilder.chat.MemorySyncConflict
 import com.farid.websitebuilder.chat.MemorySyncData
+import com.farid.websitebuilder.chat.MemorySyncEngine
+import com.farid.websitebuilder.chat.MemorySyncOutcome
 import com.farid.websitebuilder.chat.MemoryToolStore
 import com.farid.websitebuilder.chat.ReminderStatus
+import com.farid.websitebuilder.chat.summary
+import com.farid.websitebuilder.chat.uidHash
 import java.io.File
 import java.nio.file.Files
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -339,13 +350,23 @@ class MemorySyncTest {
         val futureSchema = MemorySyncCodec.encodeMemory(
             uid, memory("mem-future", "future", ownerHash = owner),
         ) + ("schemaVersion" to 99)
+        val futureDocId =
+            MemorySyncCodec.docId("memory", "mem-future")
         val decoded = MemorySyncCodec.decodeAll(
-            listOf(good, foreignDoc, wrongHash, malformed, futureSchema),
+            listOf(
+                "doc-good" to good,
+                "doc-foreign" to foreignDoc,
+                "doc-wrong-hash" to wrongHash,
+                "doc-malformed" to malformed,
+                futureDocId to futureSchema,
+            ),
             uid = uid, ownerHash = owner,
         )
         assertEquals(listOf("mem-1"), decoded.data.memories.map { it.id })
         assertTrue(decoded.data.lessons.isEmpty())
-        assertEquals(4, decoded.droppedCount)
+        // Future-schema is protected, not dropped-as-foreign.
+        assertEquals(3, decoded.droppedCount)
+        assertEquals(setOf(futureDocId), decoded.protectedDocIds)
     }
 
     @Test
@@ -364,7 +385,10 @@ class MemorySyncTest {
                 ),
             ),
         )
-        val decoded = MemorySyncCodec.decodeAll(docs, uid, owner)
+        val decoded = MemorySyncCodec.decodeAll(
+            docs.mapIndexed { index, doc -> "doc-$index" to doc },
+            uid, owner,
+        )
         assertEquals(0, decoded.droppedCount)
         assertEquals(memory(ownerHash = owner), decoded.data.memories.single())
         assertEquals(
@@ -474,5 +498,294 @@ class MemorySyncTest {
         // Signed out exports nothing.
         currentOwner = null
         assertTrue(store.exportForSync().memories.isEmpty())
+    }
+
+    // ----------------------------------------------------- engine rounds
+
+    private fun engineStore(dir: File, hash: String): MemoryToolStore {
+        var ids = 0
+        return MemoryToolStore(
+            dir = dir,
+            clock = { now },
+            idGen = { prefix -> "$prefix-${++ids}" },
+            currentOwnerHash = { hash },
+        )
+    }
+
+    @Test
+    fun mutationDuringFetchSurvivesImportAndIsPushed() = runBlocking {
+        val uid = "uid-123"
+        val hash = uidHash(uid)
+        val store = engineStore(tempDir(), hash)
+        store.saveMemory("before fetch fact")
+        val pushed = mutableListOf<Pair<String, Map<String, Any?>>>()
+        val outcome = MemorySyncEngine.run(
+            store = store, uid = uid, ownerHash = hash,
+            clock = { now }, stillOwner = { true },
+            fetch = {
+                // A tool save lands while the cloud fetch is in
+                // flight: the round must re-export/re-merge at
+                // import, not replace this row away.
+                store.saveMemory("during fetch fact")
+                val remote = memory(
+                    "mem-remote", "remote fact", ownerHash = hash,
+                )
+                listOf(
+                    MemorySyncCodec.docId("memory", remote.id) to
+                        MemorySyncCodec.encodeMemory(uid, remote),
+                )
+            },
+            push = { diff -> pushed += diff; false },
+        )
+        assertTrue(outcome is MemorySyncOutcome.Synced)
+        assertEquals(
+            setOf("before fetch fact", "during fetch fact", "remote fact"),
+            store.readMemories().map { it.text }.toSet(),
+        )
+        // Both local rows pushed; the identical remote row is not.
+        assertEquals(
+            setOf("before fetch fact", "during fetch fact"),
+            pushed.map { it.second["text"] }.toSet(),
+        )
+        assertEquals(1, (outcome as MemorySyncOutcome.Synced).pulledCount)
+    }
+
+    @Test
+    fun concurrentRoundsAreSerialisedOnOneMutex() = runBlocking {
+        val uid = "uid-123"
+        val hash = uidHash(uid)
+        val store = engineStore(tempDir(), hash)
+        val events = mutableListOf<String>()
+        var active = 0
+        var maxActive = 0
+        val firstEntered = CompletableDeferred<Unit>()
+        val releaseFirst = CompletableDeferred<Unit>()
+        suspend fun round(name: String): MemorySyncOutcome =
+            MemorySyncEngine.run(
+                store = store, uid = uid, ownerHash = hash,
+                clock = { now }, stillOwner = { true },
+                fetch = {
+                    active++
+                    maxActive = maxOf(maxActive, active)
+                    events += "$name-fetch"
+                    if (name == "first") {
+                        firstEntered.complete(Unit)
+                        releaseFirst.await()
+                    }
+                    active--
+                    emptyList()
+                },
+                push = { false },
+            )
+        val first = async { round("first") }
+        withTimeout(5_000) { firstEntered.await() }
+        val second = async { round("second") }
+        delay(150)
+        // Second round has not entered its fetch while the first
+        // round is still in flight.
+        assertEquals(listOf("first-fetch"), events)
+        releaseFirst.complete(Unit)
+        assertTrue(first.await() is MemorySyncOutcome.Synced)
+        assertTrue(second.await() is MemorySyncOutcome.Synced)
+        assertEquals(listOf("first-fetch", "second-fetch"), events)
+        assertEquals(1, maxActive)
+    }
+
+    @Test
+    fun futureSchemaDocIsNeverPushedOver() = runBlocking {
+        val uid = "uid-123"
+        val hash = uidHash(uid)
+        val store = engineStore(tempDir(), hash)
+        store.saveMemory("local version")
+        val localId = store.readMemories().single().id
+        val futureDocId = MemorySyncCodec.docId("memory", localId)
+        val futureDoc = MemorySyncCodec.encodeMemory(
+            uid,
+            memory(localId, "future version", ownerHash = hash),
+        ) + ("schemaVersion" to 99)
+        var pushCalled = false
+        val outcome = MemorySyncEngine.run(
+            store = store, uid = uid, ownerHash = hash,
+            clock = { now }, stillOwner = { true },
+            fetch = { listOf(futureDocId to futureDoc) },
+            push = { pushCalled = true; false },
+        )
+        // Local row kept, nothing uploaded over the future doc.
+        assertFalse(pushCalled)
+        assertEquals(
+            listOf("local version"),
+            store.readMemories().map { it.text },
+        )
+        val synced = outcome as MemorySyncOutcome.Synced
+        assertEquals(0, synced.pushedCount)
+        assertEquals(1, synced.protectedFutureCount)
+        assertEquals(0, synced.droppedForeignCount)
+
+        // Codec level: exclusion is by doc id, other rows still push.
+        val other = memory("mem-other", "other fact", ownerHash = hash)
+        val diff = MemorySyncCodec.pushDiff(
+            merged = MemorySyncData(
+                memories = listOf(
+                    memory(localId, "local version", ownerHash = hash),
+                    other,
+                ),
+            ),
+            remote = MemorySyncData(),
+            uid = uid,
+            excludeDocIds = setOf(futureDocId),
+        )
+        assertEquals(
+            listOf(MemorySyncCodec.docId("memory", "mem-other")),
+            diff.map { it.first },
+        )
+    }
+
+    @Test
+    fun overCapFetchFailsClosedWithoutImportOrPush() = runBlocking {
+        val uid = "uid-123"
+        val hash = uidHash(uid)
+        val store = engineStore(tempDir(), hash)
+        store.saveMemory("local fact")
+        var pushCalled = false
+        val remoteDocs = (1..3).map { i ->
+            val row = memory("mem-r$i", "remote $i", ownerHash = hash)
+            MemorySyncCodec.docId("memory", row.id) to
+                MemorySyncCodec.encodeMemory(uid, row)
+        }
+        val outcome = MemorySyncEngine.run(
+            store = store, uid = uid, ownerHash = hash,
+            clock = { now }, stillOwner = { true },
+            maxFetchDocs = 2,
+            fetch = { remoteDocs },
+            push = { pushCalled = true; false },
+        )
+        assertTrue(outcome is MemorySyncOutcome.Failed)
+        assertFalse(pushCalled)
+        // Truncated view never merged: local exactly as before.
+        assertEquals(
+            listOf("local fact"),
+            store.readMemories().map { it.text },
+        )
+        // The production cap leaves headroom over the row caps.
+        assertTrue(
+            MemorySync.MAX_FETCH_DOCS >
+                MemoryToolStore.MAX_MEMORIES +
+                MemoryToolStore.MAX_LESSONS +
+                MemoryToolStore.MAX_GOALS,
+        )
+    }
+
+    @Test
+    fun accountChangeDuringFetchAppliesNothing() = runBlocking {
+        val uid = "uid-123"
+        val hash = uidHash(uid)
+        val store = engineStore(tempDir(), hash)
+        store.saveMemory("local fact")
+        var stillOwner = true
+        var pushCalled = false
+        val remote = memory("mem-remote", "remote", ownerHash = hash)
+        val outcome = MemorySyncEngine.run(
+            store = store, uid = uid, ownerHash = hash,
+            clock = { now }, stillOwner = { stillOwner },
+            fetch = {
+                stillOwner = false
+                listOf(
+                    MemorySyncCodec.docId("memory", remote.id) to
+                        MemorySyncCodec.encodeMemory(uid, remote),
+                )
+            },
+            push = { pushCalled = true; false },
+        )
+        assertTrue(outcome is MemorySyncOutcome.Unavailable)
+        assertFalse(pushCalled)
+        assertEquals(
+            listOf("local fact"),
+            store.readMemories().map { it.text },
+        )
+    }
+
+    @Test
+    fun syncNeverClaimsOrUploadsLegacyUnownedRows() = runBlocking {
+        val dir = tempDir()
+        dir.mkdirs()
+        val file = File(dir, MemoryToolStore.FILE_NAME)
+        file.writeText(
+            """{"version":1,
+              "memories":[{"id":"mem-legacy","text":"legacy fact",
+                "createdAtMs":1,"updatedAtMs":2}],
+              "lessons":[],"goals":[],"reminders":[]}
+            """.trimIndent(),
+            Charsets.UTF_8,
+        )
+        val uid = "uid-123"
+        val hash = uidHash(uid)
+        var currentOwner: String? = hash
+        var ids = 0
+        val store = MemoryToolStore(
+            dir = dir,
+            clock = { now },
+            idGen = { prefix -> "$prefix-${++ids}" },
+            currentOwnerHash = { currentOwner },
+        )
+        // Export alone must not claim (or stamp the file).
+        assertTrue(store.exportForSync().memories.isEmpty())
+        assertFalse(file.readText(Charsets.UTF_8).contains(hash))
+
+        val pushed = mutableListOf<Pair<String, Map<String, Any?>>>()
+        val outcome = MemorySyncEngine.run(
+            store = store, uid = uid, ownerHash = hash,
+            clock = { now }, stillOwner = { true },
+            fetch = { emptyList() },
+            push = { diff -> pushed += diff; false },
+        )
+        assertTrue(outcome is MemorySyncOutcome.Synced)
+        assertTrue(pushed.isEmpty())
+        assertFalse(file.readText(Charsets.UTF_8).contains(hash))
+
+        // Import preserves the still-unclaimed legacy row instead
+        // of claiming-then-deleting it.
+        store.importMergedForSync(
+            MemorySyncData(
+                memories = listOf(
+                    memory("mem-remote", "remote fact", ownerHash = hash),
+                ),
+            ),
+        )
+        assertEquals(
+            listOf("remote fact"),
+            store.exportForSync().memories.map { it.text },
+        )
+        // Proof it stayed unclaimed through sync+import: another
+        // account's first interactive read is what claims it.
+        currentOwner = foreign
+        assertEquals(
+            listOf("legacy fact"),
+            store.readMemories().map { it.text },
+        )
+    }
+
+    @Test
+    fun outcomeSummaryAndLastOutcomeAreContentFree() {
+        val outcome = MemorySyncOutcome.Synced(
+            pushedCount = 2,
+            pulledCount = 1,
+            conflicts = listOf(
+                MemorySyncConflict(
+                    kind = "memory",
+                    entryId = "mem-secret-id",
+                    kept = "local",
+                    reason = "equal updatedAtMs, different content",
+                ),
+            ),
+            droppedSecretCount = 1,
+            droppedForeignCount = 3,
+            protectedFutureCount = 1,
+        )
+        val summary = outcome.summary()
+        assertTrue(summary.contains("pushed=2"))
+        assertTrue(summary.contains("protectedFuture=1"))
+        assertFalse(summary.contains("mem-secret-id"))
+        MemorySync.publishOutcome(outcome)
+        assertEquals(outcome, MemorySync.lastOutcome.value)
     }
 }

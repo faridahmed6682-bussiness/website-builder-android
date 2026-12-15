@@ -1,6 +1,7 @@
 package com.farid.websitebuilder.chat
 
 import android.content.Context
+import android.util.Log
 import com.google.android.gms.tasks.Task
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
@@ -10,9 +11,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -56,6 +63,24 @@ import kotlin.coroutines.resumeWithException
  * memoryTools/`; if the deployed rules enumerate subcollections
  * (chats/keyPools/…) without this one, every call here fails
  * gracefully and memory stays local-only until the rules gain it.
+ *
+ * Rounds are serialised on one process-wide mutex (every caller
+ * builds a fresh [MemorySync], so an instance lock would not
+ * serialise anything): the restore round, a debounced mutation
+ * round and a sign-in round can never interleave fetch/import/
+ * push. The local side is re-exported and re-merged atomically
+ * at import time ([MemoryToolStore.mergeAndImportForSync]), so a
+ * memory saved during the cloud fetch survives the round and is
+ * pushed by it. The fetch is capped ([MemorySync.MAX_FETCH_DOCS],
+ * queried at cap+1): an over-cap collection fails the round
+ * closed — no partial merge, no push — rather than merging a
+ * truncated view (which could also overwrite a future-schema
+ * doc the truncated fetch never saw). A future-schema doc is
+ * never decoded, imported or overwritten: its doc id is
+ * protected from the push diff. Sync never claims unowned
+ * legacy rows (see [MemoryToolStore.exportForSync]). Every
+ * round's outcome is logged (counts/reason only, never content)
+ * and published on [MemorySync.lastOutcome] for any UI surface.
  */
 
 /** Syncable slice of [MemoryToolStore] (no reminders, no settings). */
@@ -102,6 +127,8 @@ sealed interface MemorySyncOutcome {
         val conflicts: List<MemorySyncConflict>,
         val droppedSecretCount: Int,
         val droppedForeignCount: Int,
+        /** Future-schema cloud docs left untouched (never pushed over). */
+        val protectedFutureCount: Int = 0,
     ) : MemorySyncOutcome
 
     /**
@@ -109,12 +136,35 @@ sealed interface MemorySyncOutcome {
      * within the timeout; it lands when connectivity returns. The
      * local merge already applied.
      */
-    data class Queued(val pushedCount: Int) : MemorySyncOutcome
+    data class Queued(
+        val pushedCount: Int,
+        val protectedFutureCount: Int = 0,
+    ) : MemorySyncOutcome
 
     /** Sync cannot run: Firebase unconfigured, signed out, account switched. */
     data class Unavailable(val reason: String) : MemorySyncOutcome
 
     data class Failed(val message: String) : MemorySyncOutcome
+}
+
+/**
+ * One-line, content-free outcome summary for the log / a minimal
+ * UI status line: counts and the plain reason only, never entry
+ * text, ids or the uid.
+ */
+fun MemorySyncOutcome.summary(): String = when (this) {
+    is MemorySyncOutcome.Synced ->
+        "memory sync synced pushed=$pushedCount pulled=$pulledCount " +
+            "conflicts=${conflicts.size} " +
+            "droppedSecret=$droppedSecretCount " +
+            "droppedForeign=$droppedForeignCount " +
+            "protectedFuture=$protectedFutureCount"
+    is MemorySyncOutcome.Queued ->
+        "memory sync queued pushed=$pushedCount " +
+            "protectedFuture=$protectedFutureCount"
+    is MemorySyncOutcome.Unavailable ->
+        "memory sync unavailable: $reason"
+    is MemorySyncOutcome.Failed -> "memory sync failed: $message"
 }
 
 class MemorySync(
@@ -126,14 +176,31 @@ class MemorySync(
     private val appContext: Context = context.applicationContext
 
     /**
-     * One local-first round: read local, fetch cloud, merge
-     * ([MemorySyncCodec.merge]), apply locally, push only the rows
-     * the cloud does not already hold identically. The account is
-     * re-checked after the fetch and again before the push, so an
-     * account switch mid-round never applies or uploads one
-     * account's memory under another.
+     * One local-first round, serialised process-wide by
+     * [MemorySyncEngine]'s mutex: fetch cloud (capped), then
+     * re-export + re-merge + import atomically against the
+     * CURRENT local rows, then push only the rows the cloud does
+     * not already hold identically (never over a future-schema
+     * doc). The account is re-checked when the round actually
+     * starts (it may have queued behind another round), after
+     * the fetch and again before the push, so an account switch
+     * mid-round never applies or uploads one account's memory
+     * under another. Every outcome is logged and published on
+     * [lastOutcome]; cancellation is the only throw.
      */
     suspend fun syncNow(): MemorySyncOutcome {
+        val outcome = try {
+            syncNowInner()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            MemorySyncOutcome.Failed(plainMessage(e))
+        }
+        publishOutcome(outcome)
+        return outcome
+    }
+
+    private suspend fun syncNowInner(): MemorySyncOutcome {
         if (FirebaseApp.getApps(appContext).isEmpty()) {
             runCatching { FirebaseApp.initializeApp(appContext) }
         }
@@ -145,13 +212,6 @@ class MemorySync(
         }
         val uid = cleanUid()
             ?: return MemorySyncOutcome.Unavailable("Not signed in.")
-        val ownerHash = uidHash(uid)
-        val local = runCatching { store.exportForSync(ownerHash) }
-            .getOrElse {
-                return MemorySyncOutcome.Failed(
-                    "Local memory could not be read for sync.",
-                )
-            }
         val ref = runCatching {
             FirebaseFirestore.getInstance()
                 .collection("nexus_users").document(uid)
@@ -161,104 +221,47 @@ class MemorySync(
                 "Cloud memory is unavailable.",
             )
         }
-        val snapshot = try {
-            withTimeoutOrNull(TIMEOUT_MS) { ref.get().awaitMemoryTask() }
-        } catch (e: Exception) {
-            return MemorySyncOutcome.Failed(plainMessage(e))
-        } ?: return MemorySyncOutcome.Failed(
-            "Cloud memory fetch timed out; local memory is unchanged.",
-        )
-        if (cleanUid() != uid) {
-            return MemorySyncOutcome.Unavailable(
-                "Account changed during sync; nothing was applied.",
-            )
-        }
-        val decoded = MemorySyncCodec.decodeAll(
-            snapshot.documents.mapNotNull { it.data },
+        return MemorySyncEngine.run(
+            store = store,
             uid = uid,
-            ownerHash = ownerHash,
-        )
-        val result = MemorySyncCodec.merge(
-            local = local,
-            remote = decoded.data,
-            ownerHash = ownerHash,
-            nowMs = clock(),
-        )
-        val stored = runCatching {
-            store.importMergedForSync(result.merged, ownerHash)
-        }.getOrElse {
-            return MemorySyncOutcome.Failed(
-                "Merged memory could not be saved locally.",
-            )
-        }
-        val pulled = countNewOrChanged(local, stored)
-        val toPush = MemorySyncCodec.pushDiff(
-            merged = stored,
-            remote = decoded.data,
-            uid = uid,
-        )
-        if (toPush.isEmpty()) {
-            return MemorySyncOutcome.Synced(
-                pushedCount = 0,
-                pulledCount = pulled,
-                conflicts = result.conflicts,
-                droppedSecretCount = result.droppedSecretCount,
-                droppedForeignCount = result.droppedForeignCount +
-                    decoded.droppedCount,
-            )
-        }
-        if (cleanUid() != uid) {
-            return MemorySyncOutcome.Unavailable(
-                "Account changed during sync; local merge kept, " +
-                    "nothing was uploaded.",
-            )
-        }
-        val db = FirebaseFirestore.getInstance()
-        var queued = false
-        try {
-            for (chunk in toPush.chunked(MAX_BATCH_WRITES)) {
-                val batch = db.batch()
-                for ((docId, fields) in chunk) {
-                    batch.set(ref.document(docId), fields)
+            ownerHash = uidHash(uid),
+            clock = clock,
+            stillOwner = { cleanUid() == uid },
+            fetch = {
+                // Cap+1 so an over-cap collection is detected and
+                // the round fails closed instead of merging a
+                // truncated view (see file doc).
+                val snapshot = withTimeoutOrNull(TIMEOUT_MS) {
+                    ref.limit((MAX_FETCH_DOCS + 1).toLong())
+                        .get().awaitMemoryTask()
+                } ?: throw MemorySyncFetchTimeout()
+                snapshot.documents.map { doc ->
+                    val fields: Map<String, Any?> =
+                        doc.data ?: emptyMap()
+                    doc.id to fields
                 }
-                val committed = withTimeoutOrNull(TIMEOUT_MS) {
-                    batch.commit().awaitMemoryTask()
+            },
+            push = { toPush ->
+                val db = FirebaseFirestore.getInstance()
+                var queued = false
+                for (chunk in toPush.chunked(MAX_BATCH_WRITES)) {
+                    val batch = db.batch()
+                    for ((docId, fields) in chunk) {
+                        batch.set(ref.document(docId), fields)
+                    }
+                    val committed = withTimeoutOrNull(TIMEOUT_MS) {
+                        batch.commit().awaitMemoryTask()
+                    }
+                    if (committed == null) {
+                        // Offline queue holds the write; later
+                        // batches are still handed over so
+                        // nothing is lost.
+                        queued = true
+                    }
                 }
-                if (committed == null) {
-                    // Offline queue holds the write; later batches
-                    // are still handed over so nothing is lost.
-                    queued = true
-                }
-            }
-        } catch (e: Exception) {
-            return MemorySyncOutcome.Failed(plainMessage(e))
-        }
-        return if (queued) {
-            MemorySyncOutcome.Queued(pushedCount = toPush.size)
-        } else {
-            MemorySyncOutcome.Synced(
-                pushedCount = toPush.size,
-                pulledCount = pulled,
-                conflicts = result.conflicts,
-                droppedSecretCount = result.droppedSecretCount,
-                droppedForeignCount = result.droppedForeignCount +
-                    decoded.droppedCount,
-            )
-        }
-    }
-
-    private fun countNewOrChanged(
-        before: MemorySyncData,
-        after: MemorySyncData,
-    ): Int {
-        var count = 0
-        val beforeMemories = before.memories.associateBy { it.id }
-        count += after.memories.count { beforeMemories[it.id] != it }
-        val beforeLessons = before.lessons.associateBy { it.id }
-        count += after.lessons.count { beforeLessons[it.id] != it }
-        val beforeGoals = before.goals.associateBy { it.id }
-        count += after.goals.count { beforeGoals[it.id] != it }
-        return count
+                queued
+            },
+        )
     }
 
     private fun cleanUid(): String? =
@@ -268,9 +271,45 @@ class MemorySync(
     companion object {
         const val COLLECTION = "memoryTools"
         const val SCHEMA_VERSION = 1
+
+        /**
+         * Fetch cap: the per-owner caps total 1,200 rows; 2,000
+         * leaves room for dedupe-loser / capped-out cloud docs
+         * (never deleted) while bounding one round's read. The
+         * query asks for cap+1 and an over-cap result fails the
+         * round closed (no partial merge/push).
+         */
+        const val MAX_FETCH_DOCS = 2_000
+
+        private const val TAG = "MemorySync"
         private const val TIMEOUT_MS = 15_000L
         private const val DEBOUNCE_MS = 2_000L
         private const val MAX_BATCH_WRITES = 400
+
+        private val _lastOutcome =
+            MutableStateFlow<MemorySyncOutcome?>(null)
+
+        /**
+         * Most recent round's outcome, for a minimal UI status
+         * surface (counts/reason only — see [summary]). Null
+         * until the first round finishes this process.
+         */
+        val lastOutcome: StateFlow<MemorySyncOutcome?> =
+            _lastOutcome.asStateFlow()
+
+        internal fun publishOutcome(outcome: MemorySyncOutcome) {
+            _lastOutcome.value = outcome
+            // Log is a stub on the JVM unit-test classpath; the
+            // outcome must surface there via lastOutcome anyway.
+            runCatching {
+                when (outcome) {
+                    is MemorySyncOutcome.Failed,
+                    is MemorySyncOutcome.Unavailable,
+                    -> Log.w(TAG, outcome.summary())
+                    else -> Log.i(TAG, outcome.summary())
+                }
+            }
+        }
 
         private val scope =
             CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -287,7 +326,14 @@ class MemorySync(
                 pendingJob?.cancel()
                 pendingJob = scope.launch {
                     delay(DEBOUNCE_MS)
-                    runCatching { MemorySync(appContext).syncNow() }
+                    try {
+                        MemorySync(appContext).syncNow()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // syncNow already reports outcomes; this is
+                        // only a last-resort guard for the scope.
+                    }
                 }
             }
         }
@@ -296,6 +342,185 @@ class MemorySync(
             runCatching {
                 FirebaseAuth.getInstance().currentUser?.uid
             }.getOrNull()
+    }
+}
+
+/** Fetch exceeded its timeout; mapped to a plain Failed outcome. */
+internal class MemorySyncFetchTimeout : Exception(
+    "Cloud memory fetch timed out; local memory is unchanged.",
+)
+
+/**
+ * The serialised round itself, with fetch/push injected so the
+ * race cases (mutation during fetch, concurrent rounds, over-cap
+ * fetch, future-schema protection) are JVM-unit-testable without
+ * Firebase. One process-wide [Mutex]: rounds never interleave,
+ * whichever [MemorySync] instance or trigger started them. A
+ * round that queued behind another re-checks the account before
+ * fetching, so it cannot run for a stale uid.
+ */
+internal object MemorySyncEngine {
+
+    private val mutex = Mutex()
+
+    /**
+     * [fetch] returns (docId, fields) pairs, at most
+     * [maxFetchDocs] + 1 of them (the +1 detects over-cap);
+     * [push] writes the diff and returns true when Firestore's
+     * offline queue holds it unacknowledged. Both may throw;
+     * failures become [MemorySyncOutcome.Failed], cancellation
+     * propagates.
+     */
+    suspend fun run(
+        store: MemoryToolStore,
+        uid: String,
+        ownerHash: String,
+        clock: () -> Long,
+        stillOwner: () -> Boolean,
+        maxFetchDocs: Int = MemorySync.MAX_FETCH_DOCS,
+        fetch: suspend () -> List<Pair<String, Map<String, Any?>>>,
+        push: suspend (List<Pair<String, Map<String, Any?>>>) -> Boolean,
+    ): MemorySyncOutcome = mutex.withLock {
+        runLocked(
+            store, uid, ownerHash, clock, stillOwner,
+            maxFetchDocs, fetch, push,
+        )
+    }
+
+    private suspend fun runLocked(
+        store: MemoryToolStore,
+        uid: String,
+        ownerHash: String,
+        clock: () -> Long,
+        stillOwner: () -> Boolean,
+        maxFetchDocs: Int,
+        fetch: suspend () -> List<Pair<String, Map<String, Any?>>>,
+        push: suspend (List<Pair<String, Map<String, Any?>>>) -> Boolean,
+    ): MemorySyncOutcome {
+        if (!stillOwner()) {
+            return MemorySyncOutcome.Unavailable(
+                "Account changed during sync; nothing was applied.",
+            )
+        }
+        val docs = try {
+            fetch()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return MemorySyncOutcome.Failed(plainMessage(e))
+        }
+        if (docs.size > maxFetchDocs) {
+            // Truncated view: merging/pushing from it could drop
+            // unseen rows' protection (e.g. overwrite a future-
+            // schema doc beyond the cap). Fail closed, untouched.
+            return MemorySyncOutcome.Failed(
+                "Cloud memory has more than $maxFetchDocs entries; " +
+                    "sync paused, local memory is unchanged.",
+            )
+        }
+        if (!stillOwner()) {
+            return MemorySyncOutcome.Unavailable(
+                "Account changed during sync; nothing was applied.",
+            )
+        }
+        val decoded = MemorySyncCodec.decodeAll(
+            docs,
+            uid = uid,
+            ownerHash = ownerHash,
+        )
+        // Re-export + re-merge + import atomically under the
+        // store lock: rows saved during the fetch are in the
+        // fresh local export, so the import cannot lose them.
+        var result: MemorySyncMergeResult? = null
+        var freshLocal: MemorySyncData? = null
+        val stored = try {
+            store.mergeAndImportForSync(ownerHash) { local ->
+                freshLocal = local
+                val merged = MemorySyncCodec.merge(
+                    local = local,
+                    remote = decoded.data,
+                    ownerHash = ownerHash,
+                    nowMs = clock(),
+                )
+                result = merged
+                merged.merged
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return MemorySyncOutcome.Failed(
+                "Merged memory could not be saved locally.",
+            )
+        }
+        val mergeResult = result
+            ?: return MemorySyncOutcome.Failed(
+                "Merged memory could not be saved locally.",
+            )
+        val pulled = countNewOrChanged(
+            freshLocal ?: MemorySyncData(),
+            stored,
+        )
+        val toPush = MemorySyncCodec.pushDiff(
+            merged = stored,
+            remote = decoded.data,
+            uid = uid,
+            excludeDocIds = decoded.protectedDocIds,
+        )
+        val protectedCount = decoded.protectedDocIds.size
+        if (toPush.isEmpty()) {
+            return MemorySyncOutcome.Synced(
+                pushedCount = 0,
+                pulledCount = pulled,
+                conflicts = mergeResult.conflicts,
+                droppedSecretCount = mergeResult.droppedSecretCount,
+                droppedForeignCount = mergeResult.droppedForeignCount +
+                    decoded.droppedCount,
+                protectedFutureCount = protectedCount,
+            )
+        }
+        if (!stillOwner()) {
+            return MemorySyncOutcome.Unavailable(
+                "Account changed during sync; local merge kept, " +
+                    "nothing was uploaded.",
+            )
+        }
+        val queued = try {
+            push(toPush)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return MemorySyncOutcome.Failed(plainMessage(e))
+        }
+        return if (queued) {
+            MemorySyncOutcome.Queued(
+                pushedCount = toPush.size,
+                protectedFutureCount = protectedCount,
+            )
+        } else {
+            MemorySyncOutcome.Synced(
+                pushedCount = toPush.size,
+                pulledCount = pulled,
+                conflicts = mergeResult.conflicts,
+                droppedSecretCount = mergeResult.droppedSecretCount,
+                droppedForeignCount = mergeResult.droppedForeignCount +
+                    decoded.droppedCount,
+                protectedFutureCount = protectedCount,
+            )
+        }
+    }
+
+    private fun countNewOrChanged(
+        before: MemorySyncData,
+        after: MemorySyncData,
+    ): Int {
+        var count = 0
+        val beforeMemories = before.memories.associateBy { it.id }
+        count += after.memories.count { beforeMemories[it.id] != it }
+        val beforeLessons = before.lessons.associateBy { it.id }
+        count += after.lessons.count { beforeLessons[it.id] != it }
+        val beforeGoals = before.goals.associateBy { it.id }
+        count += after.goals.count { beforeGoals[it.id] != it }
+        return count
     }
 }
 
@@ -394,11 +619,15 @@ object MemorySyncCodec {
      * are never deleted (no tombstones — see file doc). Every row
      * is re-fenced here, so a secret-shaped or foreign row can
      * never be encoded for upload even if merge is bypassed.
+     * [excludeDocIds] (future-schema docs decode dropped) are
+     * never written over, even when a local row shares the id:
+     * this build must not downgrade a newer build's doc.
      */
     fun pushDiff(
         merged: MemorySyncData,
         remote: MemorySyncData,
         uid: String,
+        excludeDocIds: Set<String> = emptySet(),
     ): List<Pair<String, Map<String, Any?>>> {
         val ownerHash = uidHash(uid)
         val out = mutableListOf<Pair<String, Map<String, Any?>>>()
@@ -409,9 +638,9 @@ object MemorySyncCodec {
             ) {
                 continue
             }
-            if (remoteMemories[entry.id] != entry) {
-                out += docId(KIND_MEMORY, entry.id) to
-                    encodeMemory(uid, entry)
+            val id = docId(KIND_MEMORY, entry.id)
+            if (id !in excludeDocIds && remoteMemories[entry.id] != entry) {
+                out += id to encodeMemory(uid, entry)
             }
         }
         val remoteLessons = remote.lessons.associateBy { it.id }
@@ -421,9 +650,9 @@ object MemorySyncCodec {
             ) {
                 continue
             }
-            if (remoteLessons[entry.id] != entry) {
-                out += docId(KIND_LESSON, entry.id) to
-                    encodeLesson(uid, entry)
+            val id = docId(KIND_LESSON, entry.id)
+            if (id !in excludeDocIds && remoteLessons[entry.id] != entry) {
+                out += id to encodeLesson(uid, entry)
             }
         }
         val remoteGoals = remote.goals.associateBy { it.id }
@@ -433,9 +662,9 @@ object MemorySyncCodec {
             ) {
                 continue
             }
-            if (remoteGoals[entry.id] != entry) {
-                out += docId(KIND_GOAL, entry.id) to
-                    encodeGoal(uid, entry)
+            val id = docId(KIND_GOAL, entry.id)
+            if (id !in excludeDocIds && remoteGoals[entry.id] != entry) {
+                out += id to encodeGoal(uid, entry)
             }
         }
         return out
@@ -443,36 +672,49 @@ object MemorySyncCodec {
 
     // -------------------------------------------------------------- decode
 
-    data class Decoded(val data: MemorySyncData, val droppedCount: Int)
+    data class Decoded(
+        val data: MemorySyncData,
+        val droppedCount: Int,
+        /**
+         * Doc ids of future-schema docs: not decoded, not counted
+         * as dropped, and excluded from the push diff so this
+         * build never overwrites a newer build's doc.
+         */
+        val protectedDocIds: Set<String> = emptySet(),
+    )
 
     /**
-     * Decode cloud docs. A doc stamped for another uid (or with a
-     * mismatched owner hash) reads as not-found, exactly like
-     * [ChatSync]; malformed/unknown-kind docs are dropped and
-     * counted, never guessed at. Secret-shaped rows survive decode
-     * only so [merge] can fence and count them in one place.
+     * Decode cloud docs ((docId, fields) pairs). A doc stamped
+     * for another uid (or with a mismatched owner hash) reads as
+     * not-found, exactly like [ChatSync]; malformed/unknown-kind
+     * docs are dropped and counted, never guessed at.
+     * Secret-shaped rows survive decode only so [merge] can fence
+     * and count them in one place.
      */
     fun decodeAll(
-        docs: List<Map<String, Any?>>,
+        docs: List<Pair<String, Map<String, Any?>>>,
         uid: String,
         ownerHash: String,
     ): Decoded {
         val memories = mutableListOf<MemoryEntry>()
         val lessons = mutableListOf<LessonEntry>()
         val goals = mutableListOf<GoalEntry>()
+        val protectedDocIds = mutableSetOf<String>()
         var dropped = 0
-        for (data in docs) {
-            if (data["ownerUid"] != uid ||
-                data["ownerUidHash"] != ownerHash
-            ) {
-                dropped++
-                continue
-            }
+        for ((docId, data) in docs) {
             // A newer schema than this build understands is left
-            // alone, never mangled by a best-effort decode.
+            // completely alone — checked before the owner stamp,
+            // whose meaning a future schema may have changed, and
+            // protected from the push diff by doc id.
             val schema = (data["schemaVersion"] as? Number)
                 ?.toInt() ?: MemorySync.SCHEMA_VERSION
             if (schema > MemorySync.SCHEMA_VERSION) {
+                if (docId.isNotBlank()) protectedDocIds += docId
+                continue
+            }
+            if (data["ownerUid"] != uid ||
+                data["ownerUidHash"] != ownerHash
+            ) {
                 dropped++
                 continue
             }
@@ -552,6 +794,7 @@ object MemorySyncCodec {
         return Decoded(
             MemorySyncData(memories, lessons, goals),
             dropped,
+            protectedDocIds,
         )
     }
 

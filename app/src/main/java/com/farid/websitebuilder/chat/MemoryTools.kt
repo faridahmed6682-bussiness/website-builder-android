@@ -705,23 +705,60 @@ class MemoryToolStore(
      * syncable: pending/fired/delivered state is device-local
      * scheduling truth, and syncing it would double-fire on two
      * devices. Signed out exports nothing.
+     *
+     * Legacy gate: sync NEVER claims unowned legacy rows. A
+     * background round at process start / sign-in must not stamp
+     * pre-account rows for whichever account happens to sign in
+     * first and upload them to that account's cloud; claiming
+     * stays with the interactive paths (read/save/context), after
+     * which the rows are stamped and sync normally.
      */
     fun exportForSync(ownerUidHash: String? = null): MemorySyncData =
         synchronized(LOCK) {
             val owner = resolveOwner(ownerUidHash)
-            if (owner.isBlank()) return@synchronized MemorySyncData()
-            val doc = loadForOwnerLocked(owner)
-            MemorySyncData(
-                memories = doc.memories.filter { it.ownerUidHash == owner },
-                lessons = doc.lessons.filter { it.ownerUidHash == owner },
-                goals = doc.goals.filter { it.ownerUidHash == owner },
-            )
+            if (owner.isBlank()) {
+                MemorySyncData()
+            } else {
+                exportForSyncLocked(owner)
+            }
         }
+
+    /** LOCK held; non-claiming (see [exportForSync] legacy gate). */
+    private fun exportForSyncLocked(owner: String): MemorySyncData {
+        val doc = loadLocked()
+        return MemorySyncData(
+            memories = doc.memories.filter { it.ownerUidHash == owner },
+            lessons = doc.lessons.filter { it.ownerUidHash == owner },
+            goals = doc.goals.filter { it.ownerUidHash == owner },
+        )
+    }
+
+    /**
+     * Atomically re-export this owner's CURRENT rows, run [merge]
+     * on them, and import the result — all under the store LOCK.
+     * This is the sync round's apply step: a memory saved while
+     * the cloud fetch was in flight (or at any point before the
+     * import) is in the re-export and therefore in the merge, so
+     * the import can never replace it away; a save that lands
+     * after this call simply applies on top and its mutation hook
+     * schedules the next round. [merge] must be pure and bounded
+     * (the codec merge is: capped rows, no I/O) — it runs with
+     * tool saves briefly waiting on the same lock. Returns what
+     * was actually stored.
+     */
+    fun mergeAndImportForSync(
+        ownerUidHash: String? = null,
+        merge: (MemorySyncData) -> MemorySyncData,
+    ): MemorySyncData = synchronized(LOCK) {
+        val owner = requireOwner(ownerUidHash)
+        importMergedLocked(merge(exportForSyncLocked(owner)), owner)
+    }
 
     /**
      * Replace ONLY [ownerUidHash]'s memories/lessons/goals with the
-     * merged sync result, atomically. Other owners' rows and every
-     * reminder ride along untouched. Defence in depth, independent
+     * merged sync result, atomically. Other owners' rows, still-
+     * unclaimed legacy rows and every reminder ride along
+     * untouched. Defence in depth, independent
      * of the caller's merge: foreign/unstamped rows, secret-shaped
      * rows and blank rows are dropped, stamps are clamped to now
      * (a future stamp must not win every later merge), duplicate
@@ -732,7 +769,14 @@ class MemoryToolStore(
         data: MemorySyncData,
         ownerUidHash: String? = null,
     ): MemorySyncData = synchronized(LOCK) {
-        val owner = requireOwner(ownerUidHash)
+        importMergedLocked(data, requireOwner(ownerUidHash))
+    }
+
+    /** LOCK held; non-claiming, like [exportForSyncLocked]. */
+    private fun importMergedLocked(
+        data: MemorySyncData,
+        owner: String,
+    ): MemorySyncData {
         val now = clock()
         fun secretFree(vararg fields: String): Boolean =
             fields.all { field ->
@@ -803,7 +847,10 @@ class MemoryToolStore(
                     .thenByDescending { it.updatedAtMs },
             )
             .take(maxGoals)
-        val doc = loadForOwnerLocked(owner)
+        // Non-claiming load: other owners' rows AND still-unclaimed
+        // legacy rows (blank stamp, != owner) ride along untouched
+        // — sync must neither claim nor delete them.
+        val doc = loadLocked()
         val merged = Doc(
             memories = (doc.memories.filter { it.ownerUidHash != owner } +
                 memories).toMutableList(),
@@ -814,7 +861,7 @@ class MemoryToolStore(
             reminders = doc.reminders,
         )
         writeLocked(merged)
-        MemorySyncData(memories, lessons, goals)
+        return MemorySyncData(memories, lessons, goals)
     }
 
     /**
