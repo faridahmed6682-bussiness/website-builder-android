@@ -845,7 +845,7 @@ class BuildVerifyAuditFixDTest {
     }
 
     @Test
-    fun `oversized overlay warns instead of silently passing`() {
+    fun `oversized overlay fails instead of silently passing`() {
         val project = ProjectFiles(File(tmp.root, "project"))
         project.write(
             "index.html",
@@ -863,8 +863,22 @@ class BuildVerifyAuditFixDTest {
             it.code == "OVERLAY_NOT_CHECKED"
         }
         assertTrue(report.findings.toString(), finding != null)
-        assertEquals(BuildSeverity.WARNING, finding!!.severity)
+        assertEquals(BuildSeverity.ERROR, finding!!.severity)
         assertEquals("app.js", finding.path)
+        // Unchecked staged code must not PASS: ok/summary/
+        // toolResult/repairPrompt all fail coherently.
+        assertFalse(report.ok)
+        assertTrue(report.summary(), "FAIL" in report.summary())
+        val toolResult = BuildVerify.toolResult(report, 1)
+        assertTrue(toolResult, "FAIL" in toolResult)
+        assertTrue(toolResult, "OVERLAY_NOT_CHECKED" in toolResult)
+        assertTrue(
+            toolResult,
+            "Do not claim done while errors remain." in toolResult,
+        )
+        assertTrue(
+            BuildVerify.repairPrompt(report, 1) != null,
+        )
     }
 
     @Test
@@ -992,7 +1006,7 @@ class BuildVerifyWave3DTest {
     }
 
     @Test
-    fun `named oversized overlay path warns and drops stale copy`() {
+    fun `named oversized overlay path fails and drops stale copy`() {
         val project = ProjectFiles(File(tmp.root, "project"))
         project.write(
             "index.html",
@@ -1007,13 +1021,14 @@ class BuildVerifyWave3DTest {
             ),
             overlayNotCheckedPaths = setOf("app.js", ".env"),
         )
-        val warnings = report.findings.filter {
+        val findings = report.findings.filter {
             it.code == "OVERLAY_NOT_CHECKED"
         }
         // Exactly once (both reports dedupe); secret path never
         // named; stale app.js not counted as checked.
-        assertEquals(report.findings.toString(), 1, warnings.size)
-        assertEquals("app.js", warnings[0].path)
+        assertEquals(report.findings.toString(), 1, findings.size)
+        assertEquals("app.js", findings[0].path)
+        assertFalse(report.ok)
         assertEquals(1, report.filesChecked)
     }
 }

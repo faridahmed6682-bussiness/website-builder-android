@@ -250,10 +250,10 @@ object BuildVerify {
         /**
          * Staged paths whose contents the caller could not
          * forward (over the read cap): named, not read, so the
-         * check warns OVERLAY_NOT_CHECKED and drops the stale
+         * check fails with OVERLAY_NOT_CHECKED and drops the stale
          * on-disk copy instead of passing it as the staged one.
          * Dropping the path entirely (the old Wiring cap) made
-         * this warning unreachable from the slice tool.
+         * this error unreachable from the slice tool.
          */
         overlayNotCheckedPaths: Set<String> = emptySet(),
     ): BuildReport {
@@ -299,7 +299,7 @@ object BuildVerify {
             contents[path] = text
             totalBytes += info.sizeBytes
         }
-        val overlayWarnings = ArrayList<BuildFinding>()
+        val overlayFindings = ArrayList<BuildFinding>()
         val notChecked = LinkedHashSet<String>()
         for ((rawPath, text) in overlayContents) {
             val path = normalize(rawPath) ?: continue
@@ -322,15 +322,18 @@ object BuildVerify {
             // Silently dropping an oversized staged file
             // checked the STALE on-disk version (or nothing)
             // and reported PASS for code never looked at.
-            // Warn, keep the path known so imports still
-            // resolve, and drop the stale contents. A path
-            // named here wins over any forwarded copy, and
-            // warns exactly once however it was reported.
+            // ERROR, not WARNING: unchecked staged code must
+            // never yield ok=true / PASS (summary, toolResult
+            // and repairPrompt all key off report.ok). Keep
+            // the path known so imports still resolve, and
+            // drop the stale contents. A path named here wins
+            // over any forwarded copy, and errors exactly once
+            // however it was reported.
             contents.remove(path)
             known.add(path)
-            overlayWarnings.add(
+            overlayFindings.add(
                 BuildFinding(
-                    BuildSeverity.WARNING,
+                    BuildSeverity.ERROR,
                     "OVERLAY_NOT_CHECKED", path, null,
                     "Staged $path is over " +
                         "${MAX_READ_BYTES / 1024} KB, so its " +
@@ -343,10 +346,10 @@ object BuildVerify {
         val base = verify(
             contents, known, consoleEntries, listed.truncated,
         )
-        if (overlayWarnings.isEmpty()) return base
+        if (overlayFindings.isEmpty()) return base
         return report(
             base.kind, base.filesChecked,
-            base.findings + overlayWarnings,
+            base.findings + overlayFindings,
         )
     }
 
