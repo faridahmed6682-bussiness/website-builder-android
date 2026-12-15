@@ -42,19 +42,23 @@ object ModelCatalog {
     )
 
     private fun freeChoices(): List<ModelChoice> =
-        // Dedupe by lane identity: the CHAT chain ends with
-        // direct local copies of server lanes (proxy-independent
-        // fallback for routing), but the selector shows each
-        // lane once — the server row, which comes first.
+        // Server rows first (site chat ranking), then the direct
+        // local copies the CHAT chain ends with (UncloseAI /
+        // Pollinations / AI Horde / Kilo x2). The direct rows are
+        // listed on purpose, labelled direct: deduping them away
+        // by lane identity made a direct lane unpinnable, so a
+        // Kilo pin could only ever reach the site proxy and died
+        // with it even though the direct endpoint was healthy.
         Providers.freeChain(TaskClass.CHAT)
-            .distinctBy { Providers.laneIdentity(it) }
+            .distinctBy { it.providerId to it.model }
             .map { ref ->
             val provider = Providers.byId(ref.providerId)
+            val direct = ref.providerId != Providers.SITE_FREE.id
             val notes = mutableListOf(
-                if (ref.providerId == Providers.SITE_FREE.id) {
-                    "Server free lane · site order fallback"
+                if (direct) {
+                    "Direct free lane · bypasses site proxy"
                 } else {
-                    "Free lane"
+                    "Server free lane · site order fallback"
                 },
             )
             if (ref.model.isBlank()) notes += "model auto-discovered"
@@ -73,13 +77,16 @@ object ModelCatalog {
             if (provider?.supportsTools == false || !ref.supportsTools) {
                 notes += "chat only, no tools"
             }
+            val baseTitle = Providers.serverFreeLanes
+                .firstOrNull { "free:${it.first}" == ref.model }
+                ?.second
+                ?: Providers.modelLabel(ref.providerId, ref.model)
             ModelChoice(
                 ref = ref,
                 kind = ModelChoiceKind.FREE,
-                title = Providers.serverFreeLanes
-                    .firstOrNull { "free:${it.first}" == ref.model }
-                    ?.second
-                    ?: Providers.modelLabel(ref.providerId, ref.model),
+                // Direct rows share a lane name with their server
+                // row; the suffix keeps the two pins distinct.
+                title = if (direct) "$baseTitle · direct" else baseTitle,
                 detail = notes.joinToString(" · "),
             )
         }

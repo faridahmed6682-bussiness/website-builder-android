@@ -201,12 +201,14 @@ private class Harness(
 }
 
 /**
- * Park the site-free proxy lane (all 24 server free lanes) so a
- * test about local Kilo's own parking/pacing reaches Kilo, which
- * is now demoted behind the server lanes in the free chain.
+ * Park the site-free proxy provider (all 24 server free lanes)
+ * so a test about local Kilo's own parking/pacing reaches Kilo,
+ * which is now demoted behind the server lanes in the free
+ * chain. Lane parks are per free:<lane> now; only the provider
+ * park (proxy fault) blocks every server lane at once.
  */
 private fun parkSiteFree(harness: Harness) {
-    harness.cooldowns.entry("lane:${Providers.SITE_FREE.id}")
+    harness.cooldowns.entry("provider:${Providers.SITE_FREE.id}")
         .cooldownUntilMs = NOW + HOUR
 }
 
@@ -3002,7 +3004,7 @@ class RouterPass4Test {
     fun `empty discovery catalog is short cached not one hour`() {
         val harness = Harness()
         for (lane in listOf(
-            "lane:site-free", "lane:kilo", "lane:pollinations",
+            "provider:site-free", "lane:kilo", "lane:pollinations",
         )) {
             harness.cooldowns.entry(lane).cooldownUntilMs = NOW + HOUR
         }
@@ -3032,7 +3034,7 @@ class RouterPass4Test {
     fun `discovery skipped while lane parked and uses unparked key`() {
         val harness = Harness()
         for (lane in listOf(
-            "lane:site-free", "lane:kilo", "lane:uncloseai",
+            "provider:site-free", "lane:kilo", "lane:uncloseai",
             "lane:pollinations", "lane:aihorde",
         )) {
             harness.cooldowns.entry(lane).cooldownUntilMs = NOW + HOUR
@@ -3324,7 +3326,7 @@ class RouterPass5Test {
         // pin Kilo explicitly and park everything ahead of the
         // Pollinations fallback.
         for (lane in listOf(
-            "lane:site-free", "lane:uncloseai", "lane:aihorde",
+            "provider:site-free", "lane:uncloseai", "lane:aihorde",
         )) {
             harness.cooldowns.entry(lane).cooldownUntilMs = NOW + HOUR
         }

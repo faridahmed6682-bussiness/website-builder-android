@@ -98,12 +98,14 @@ class RoutingSliceGTest {
         assertEquals(
             serverLanes, Providers.serverFreeLanes.map { it.first },
         )
-        // Chat-only server lanes: no native tool calling. The
-        // discovery lanes nara/longcat/nscale/publicai/morph are
-        // fenced chat-only on the site (tools unverified).
+        // Chat-only server lanes: no native tool calling.
+        // BazaarLink is chat-only on the site; the discovery
+        // lanes nara/longcat/nscale/publicai/morph are fenced
+        // chat-only there (tools unverified).
         val chatOnly = setOf(
-            "uncloseai", "pollinations", "aihorde", "nara", "sealion",
-            "longcat", "nscale", "publicai", "bytez", "morph",
+            "bazaarlink", "uncloseai", "pollinations", "aihorde",
+            "nara", "sealion", "longcat", "nscale", "publicai",
+            "bytez", "morph",
         )
         assertEquals(chatOnly, Providers.chatOnlyServerLanes)
 

@@ -85,6 +85,16 @@ data class ChatRequest(
     val temperature: Double? = null,
     /** low | medium | high | xhigh (xhigh is capped to high, R8 §2). */
     val reasoningEffort: String? = null,
+    /**
+     * Thought-signature repair retry (Router, once, after a 400
+     * naming thought_signature): stored signatures are NOT echoed
+     * — Gemini gets the bypass sentinel on the first call of each
+     * assistant message and no google payload on siblings, every
+     * other provider gets no extra_content at all. A real but
+     * invalid/mismatched signature otherwise 400s every candidate
+     * the history is replayed to, identically, forever.
+     */
+    val repairThoughtSignatures: Boolean = false,
 )
 
 data class Usage(
@@ -192,6 +202,19 @@ class ApiException(
             TOOL_MARKERS.any { body.contains(it, ignoreCase = true) }
 
     /**
+     * Thought-signature-shaped 400: the echoed (or missing)
+     * google.thought_signature was rejected. History-shaped, not
+     * key/model/lane-shaped — Router retries once with signatures
+     * stripped/sentinel ([ChatRequest.repairThoughtSignatures])
+     * instead of walking every candidate into the same 400.
+     */
+    val mentionsThoughtSignature: Boolean
+        get() = httpStatus == 400 &&
+            THOUGHT_SIGNATURE_MARKERS.any {
+                body.contains(it, ignoreCase = true)
+            }
+
+    /**
      * Invalid/expired key reported as 400/403, not 401 (M9).
      * Unrecognised, it read as a request fault: the candidate was
      * skipped, healthy keys on the same model were never tried,
@@ -225,6 +248,10 @@ class ApiException(
             "doesn't support tool", "does not support tool",
             "function calling is unsupported",
             "unknown field: parallel_tool_calls",
+        )
+        val THOUGHT_SIGNATURE_MARKERS = listOf(
+            "thought_signature", "thoughtsignature",
+            "thought signature",
         )
         val INVALID_KEY_MARKERS = listOf(
             "api_key_invalid", "api key not valid", "invalid api key",
@@ -672,7 +699,35 @@ class OpenAiCompatClient(
     }
 
     /**
-     * extra_content to send for [tc]. Real signatures echo verbatim.
+     * [extra] without the google payload / bare thought signature:
+     * only Gemini validates (or understands) that shape, and strict
+     * non-Gemini lanes 400 on the unknown google field or try to
+     * validate a signature they never issued. Other opaque keys
+     * echo verbatim; nothing left means no extra_content at all.
+     */
+    private fun strippedGoogleExtra(
+        extra: Map<*, *>?,
+    ): MiniJson.Raw? {
+        if (extra == null) return null
+        val kept = LinkedHashMap<String, Any?>()
+        extra.forEach { (k, v) ->
+            if (k is String && k != "google" &&
+                k != "thought_signature" && k != "thoughtSignature"
+            ) {
+                kept[k] = v
+            }
+        }
+        if (kept.isEmpty()) return null
+        return MiniJson.Raw(
+            MiniJson.stringify(kept, includeNulls = true),
+        )
+    }
+
+    /**
+     * extra_content to send for [tc]. Real signatures echo verbatim
+     * to Gemini only; non-Gemini lanes get the google payload
+     * stripped ([strippedGoogleExtra]), and a [repair] retry echoes
+     * no stored signature at all (sentinel/stripped, see below).
      * When [injectSentinel] (Gemini, and the FIRST call of this
      * assistant message has no google.thought_signature — history
      * produced by another
@@ -686,8 +741,33 @@ class OpenAiCompatClient(
     private fun extraContentFor(
         tc: ToolCall,
         injectSentinel: Boolean,
+        repair: Boolean = false,
+        isFirst: Boolean = false,
     ): MiniJson.Raw? {
         val extra = extraContentMap(tc)
+        if (repair) {
+            // One-shot repair after a thought_signature 400: the
+            // stored echo is suspect, so none of it rides again.
+            // Gemini still needs the first part signed — sentinel
+            // only, siblings stripped; non-Gemini gets nothing.
+            if (provider.id != Providers.GEMINI.id) return null
+            if (!isFirst) return strippedGoogleExtra(extra)
+            return MiniJson.Raw(
+                MiniJson.stringify(
+                    mapOf(
+                        "google" to mapOf(
+                            "thought_signature" to
+                                THOUGHT_SIGNATURE_SENTINEL,
+                        ),
+                    ),
+                ),
+            )
+        }
+        if (provider.id != Providers.GEMINI.id) {
+            // Never send google extra_content to a non-Gemini lane
+            // (see strippedGoogleExtra), sentinel included.
+            return strippedGoogleExtra(extra)
+        }
         if (!injectSentinel) {
             if (extra == null) return null
             // Normalise a camelCase thoughtSignature (some lanes)
@@ -698,9 +778,7 @@ class OpenAiCompatClient(
                 ?.takeIf { it.isNotBlank() }
             val snake = (google?.get("thought_signature") as? String)
                 ?.takeIf { it.isNotBlank() }
-            if (provider.id != Providers.GEMINI.id ||
-                camel == null || snake != null
-            ) {
+            if (camel == null || snake != null) {
                 return MiniJson.Raw(
                     MiniJson.stringify(extra, includeNulls = true),
                 )
@@ -794,7 +872,11 @@ class OpenAiCompatClient(
                                 "extra_content" to extraContentFor(
                                     tc,
                                     injectSentinel = injectSentinel &&
-                                        index == 0,
+                                        index == 0 &&
+                                        !request.repairThoughtSignatures,
+                                    repair =
+                                        request.repairThoughtSignatures,
+                                    isFirst = index == 0,
                                 ),
                             )
                         },

@@ -38,33 +38,50 @@ class ModelSelectorTest {
         assertEquals(refs.size, refs.distinct().size)
 
         val free = choices.filter { it.kind == ModelChoiceKind.FREE }
-        // Selector dedupes by lane identity: the CHAT chain's
-        // direct local fallback copies (UncloseAI/Pollinations/
-        // AI Horde/Kilo at the end, for routing when the site
-        // proxy is dead) do not show as duplicate rows.
+        // Selector lists the CHAT chain whole: the 24 server
+        // lanes, then the direct local copies (UncloseAI/
+        // Pollinations/AI Horde/Kilo x2) as labelled direct rows
+        // so a direct lane is pinnable past a dead site proxy.
         assertEquals(
-            Providers.freeChain(TaskClass.CHAT)
-                .distinctBy { Providers.laneIdentity(it) },
+            Providers.freeChain(TaskClass.CHAT),
             free.map { it.ref },
-        )
-        assertTrue(
-            Providers.freeChain(TaskClass.CHAT).size > free.size,
         )
         // All 24 server free providers shown once each, site
         // chat ranking: Agnes third, caution lanes
-        // nara/tokenharbor/xkiro last, Kilo demoted.
-        assertEquals(24, free.size)
+        // nara/tokenharbor/xkiro last among server rows, Kilo
+        // demoted; direct rows follow.
+        assertEquals(29, free.size)
         assertEquals("free:zai", free.first().ref?.model)
         assertEquals("free:agnes", free[2].ref?.model)
         assertEquals(
             listOf("free:nara", "free:tokenharbor", "free:xkiro"),
-            free.takeLast(3).map { it.ref?.model },
+            free.subList(21, 24).map { it.ref?.model },
         )
-        assertTrue(free.all { it.ref?.providerId == Providers.SITE_FREE.id })
+        assertTrue(
+            free.take(24).all {
+                it.ref?.providerId == Providers.SITE_FREE.id
+            },
+        )
+        val direct = free.drop(24)
+        assertEquals(
+            listOf(
+                Providers.UNCLOSEAI.id, Providers.POLLINATIONS.id,
+                Providers.AI_HORDE.id, Providers.KILO.id,
+                Providers.KILO.id,
+            ),
+            direct.map { it.ref?.providerId },
+        )
+        assertTrue(direct.all { it.title.endsWith("· direct") })
+        assertTrue(
+            direct.all { it.detail.contains("bypasses site proxy") },
+        )
         // Caution + chat-only lanes are labelled in the selector.
         val agnes = free.first { it.ref?.model == "free:agnes" }
         assertTrue(agnes.detail.contains("caution lane"))
-        for (lane in listOf("nara", "longcat", "nscale", "publicai", "morph")) {
+        for (lane in listOf(
+            "bazaarlink", "nara", "longcat", "nscale", "publicai",
+            "morph",
+        )) {
             val row = free.first { it.ref?.model == "free:$lane" }
             assertEquals(lane, false, row.ref?.supportsTools)
             assertTrue(lane, row.detail.contains("chat only, no tools"))
@@ -122,10 +139,9 @@ class ModelSelectorTest {
 
     @Test
     fun chatPinOnlyForFreeAndOwnRows() {
-        // Server-lane pins are the free pins: the local Kilo/AI
-        // Horde copies live in the chat chain only as routing
-        // fallback and are deduped out of the selector by lane
-        // identity, so a stored local pin routes as Auto (stale).
+        // Server-lane pins resolve to the proxy; direct local
+        // pins resolve to the direct endpoint (pinnable past a
+        // dead proxy, not stale/Auto).
         val kilo = ModelCatalog.chatPin(Providers.SITE_FREE.id, "free:kilo")
         assertEquals(Providers.SITE_FREE.id, kilo?.providerId)
         assertEquals("free:kilo", kilo?.model)
@@ -133,8 +149,19 @@ class ModelSelectorTest {
         assertEquals(Providers.SITE_FREE.id, horde?.providerId)
         assertEquals("free:aihorde", horde?.model)
         assertEquals(false, horde?.supportsTools)
-        assertNull(ModelCatalog.chatPin(Providers.KILO.id, "kilo-auto/free"))
-        assertNull(ModelCatalog.chatPin(Providers.AI_HORDE.id, ""))
+        val directKilo = ModelCatalog.chatPin(
+            Providers.KILO.id, "kilo-auto/free",
+        )
+        assertEquals(Providers.KILO.id, directKilo?.providerId)
+        assertEquals("kilo-auto/free", directKilo?.model)
+        assertEquals(true, directKilo?.supportsTools)
+        val directHorde = ModelCatalog.chatPin(Providers.AI_HORDE.id, "")
+        assertEquals(Providers.AI_HORDE.id, directHorde?.providerId)
+        assertEquals(false, directHorde?.supportsTools)
+        assertTrue(
+            ModelCatalog.headerLabel(Providers.KILO.id, "kilo-auto/free")
+                .endsWith("· direct"),
+        )
 
         val hydrogen = ModelCatalog.chatPin(
             Providers.GEMINI.id, "gemini-4-hydrogen",

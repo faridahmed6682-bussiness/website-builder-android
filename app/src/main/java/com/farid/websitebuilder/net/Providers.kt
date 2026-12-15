@@ -266,13 +266,16 @@ object Providers {
     /**
      * Chat-only server lanes (site fence = chat): no native tool
      * calling, so they never enter a tool/coding/planning chain
-     * and Router skips them on tool turns. nara/longcat/nscale/
-     * publicai/morph are discovery lanes whose tools are
-     * unverified on the site — fenced chat-only there, so here.
+     * and Router skips them on tool turns. BazaarLink is chat-only
+     * on the site (no tool calling) despite its mid-registry
+     * priority; nara/longcat/nscale/publicai/morph are discovery
+     * lanes whose tools are unverified on the site — fenced
+     * chat-only there, so here.
      */
     val chatOnlyServerLanes: Set<String> = setOf(
-        "uncloseai", "pollinations", "aihorde", "nara", "sealion",
-        "longcat", "nscale", "publicai", "bytez", "morph",
+        "bazaarlink", "uncloseai", "pollinations", "aihorde",
+        "nara", "sealion", "longcat", "nscale", "publicai",
+        "bytez", "morph",
     )
 
     /**
@@ -439,9 +442,10 @@ object Providers {
      * the same lanes as free:uncloseai etc. but a different
      * endpoint, so a dead site proxy (see the SITE_FREE flag
      * above) must not leave casual chat with no keyless lane at
-     * all. Dedupe is by lane identity in the model selector
-     * ([laneIdentity] / ModelCatalog), so the duplicates never
-     * show as two rows there; routing keeps both endpoints.
+     * all. The model selector lists both endpoints (server row
+     * plus a labelled direct row, see [laneIdentity] /
+     * ModelCatalog) so a direct lane can be pinned past a dead
+     * proxy; routing keeps both endpoints either way.
      */
     fun freeChain(task: TaskClass): List<ModelRef> {
         fun serverRef(lane: String) = ModelRef(
@@ -476,12 +480,14 @@ object Providers {
     }
 
     /**
-     * Lane identity for selector dedupe: a server lane
-     * (`free:kilo` via the site proxy) and its direct local copy
-     * (Kilo provider) are ONE lane to the user, so the header
-     * selector shows it once (the server row, first in the CHAT
-     * chain) even though routing keeps both endpoints as
-     * fallback. Non-lane refs identify by provider+model.
+     * Lane identity: a server lane (`free:kilo` via the site
+     * proxy) and its direct local copy (Kilo provider) are the
+     * same upstream lane on two endpoints. Routing keeps both as
+     * fallback and the header selector now lists both (server row
+     * plus a labelled direct row) so a direct lane is pinnable
+     * when the proxy is dead; this identity is how the two rows
+     * are recognised as one lane. Non-lane refs identify by
+     * provider+model.
      */
     fun laneIdentity(ref: ModelRef): String = when {
         ref.providerId == SITE_FREE.id &&

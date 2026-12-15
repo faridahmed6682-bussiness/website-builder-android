@@ -27,6 +27,12 @@ import kotlinx.coroutines.withTimeoutOrNull
  *    max(65 s, Retry-After) capped at 1 h — other models on the same
  *    key stay usable. Account-wide faults park the provider instead:
  *    402 (credits) 1 h, Groq/OpenRouter daily 429 to midnight;
+ *  - site-free is 24 upstream lanes behind one proxy provider id:
+ *    lane faults (401/403/402/429/daily/5xx/stall) park/skip only
+ *    that free:<lane>, never all 24; only a proxy-shaped 404/400
+ *    (endpoint missing / request rejected by the proxy itself)
+ *    parks the provider, briefly, so the turn does not walk all
+ *    24 lanes into the same dead endpoint;
  *  - transport/5xx faults never park the key (M1): 5xx parks the model
  *    30 s and skips the candidate's other keys (pass-3 H1: a
  *    model/provider-shaped failure must not walk every key);
@@ -583,8 +589,10 @@ class Router(
         // Pass-5 M4: a keyless lane that stalls (idle kill) or 5xxes
         // is lane-shaped, not model-shaped: its remaining models
         // (Kilo's second) must not burn another idle period / hit
-        // the same gateway fault this turn.
-        val laneFaultProviders = mutableSetOf<String>()
+        // the same gateway fault this turn. Fault ids are
+        // lane-scoped for site-free (one free:<lane> faulting must
+        // not skip the other 23 server lanes this turn).
+        val laneFaultIds = mutableSetOf<String>()
         fun transportAborted(): Boolean =
             transportFailedProviders.size >= MAX_TRANSPORT_PROVIDERS
         val healthSkippedIndices = mutableListOf<Int>()
@@ -612,6 +620,11 @@ class Router(
         // below): repeated across groups it is model-shaped.
         val gemini403GroupsByModel =
             mutableMapOf<String, MutableSet<String>>()
+        // A thought_signature 400 proves the stored history echo
+        // is rejected; once a repaired (stripped/sentinel) retry
+        // is owed, every later candidate this turn sends repaired
+        // first instead of re-earning the same 400 per candidate.
+        var thoughtRepairLatched = false
         /**
          * Could [candidate] plausibly send right now? The reserve
          * only holds attempts for providers that could actually
@@ -634,7 +647,9 @@ class Router(
                 return false
             }
             if (provider.id in transportFailedProviders) return false
-            if (provider.id in laneFaultProviders) return false
+            if (laneFaultId(provider, candidate.model) in laneFaultIds) {
+                return false
+            }
             val now = clock()
             if (cooldowns.isParked(providerParkId(provider.id), now)) {
                 return false
@@ -647,6 +662,15 @@ class Router(
                 return false
             }
             if (provider.keyless) {
+                // Lane-scoped park (site-free: this free:<lane>
+                // only; other keyless: the lane). A parked lane
+                // must not hold an attempt reserve.
+                if (cooldowns.isParked(
+                        laneStateId(provider, candidate.model), now,
+                    )
+                ) {
+                    return false
+                }
                 if (candidate.model.isBlank()) {
                     if (cooldowns.isParked(laneId(provider.id), now)) {
                         return false
@@ -855,7 +879,11 @@ class Router(
                     minOf(boundedMaxAttempts, 1),
                 ).coerceAtMost(boundedMaxAttempts)
                 if (provider.id in transportFailedProviders) continue
-                if (provider.id in laneFaultProviders) continue
+                if (laneFaultId(provider, candidate.model) in
+                    laneFaultIds
+                ) {
+                    continue
+                }
                 // Account-wide park (402 / Groq-OpenRouter daily quota).
                 if (cooldowns.isParked(providerParkId(provider.id), clock())) continue
                 // Discovery lanes carry a blank model until resolved:
@@ -961,7 +989,12 @@ class Router(
                     ) break
                     if (transportAborted()) break
                     val attemptStartMs = clock()
-                    val stateId = key?.id ?: laneId(provider.id)
+                    // Site-free state is per free:<lane>: parking
+                    // lane:site-free parked all 24 server lanes for
+                    // one lane's 429/401. Other keyless lanes keep
+                    // the plain lane id (their models share a lane).
+                    val stateId = key?.id
+                        ?: laneStateId(provider, model)
                     if (cooldowns.isParked(
                             modelParkId(provider.id, model),
                             attemptStartMs,
@@ -1000,6 +1033,13 @@ class Router(
                         // the first 400s specifically about tool support
                         // (retry bare, same key).
                         var toolRetryUsed = false
+                        // Thought-signature repair: at most one
+                        // stripped/sentinel retry per attempt, and
+                        // none when this attempt already sent
+                        // repaired (latched by an earlier candidate).
+                        var repairThoughtSignatures =
+                            thoughtRepairLatched
+                        var thoughtRetryUsed = repairThoughtSignatures
                         while (true) {
                             attempts++
                             attemptedProviders.add(provider.id)
@@ -1051,6 +1091,8 @@ class Router(
                                             } else {
                                                 null
                                             },
+                                        repairThoughtSignatures =
+                                            repairThoughtSignatures,
                                     ),
                                     apiKey = key?.secret,
                                     idleMs = idleMs,
@@ -1162,6 +1204,39 @@ class Router(
                                     skipCandidate = false
                                     notifyCooldownsChanged()
                                     break // next key, same candidate
+                                }
+                                if (e.mentionsThoughtSignature &&
+                                    !thoughtRetryUsed && !emitted &&
+                                    messages.any {
+                                        it.toolCalls.isNotEmpty()
+                                    } &&
+                                    attempts < candidateAttemptCap &&
+                                    deadline - clock() >=
+                                    MIN_RETRY_REMAINING_MS
+                                ) {
+                                    // History-shaped 400: retry the
+                                    // SAME candidate/key once with
+                                    // signatures stripped (sentinel
+                                    // on Gemini's first call), latch
+                                    // repair for later candidates,
+                                    // and park nothing — the key/lane
+                                    // is innocent. Re-reserve like
+                                    // the bare-tools retry below.
+                                    val retryNow = clock()
+                                    val retryReserved = if (key != null) {
+                                        tryReserve(provider, key, retryNow)
+                                    } else {
+                                        tryReserveLaneRetry(provider, retryNow)
+                                    }
+                                    if (retryReserved) {
+                                        reservedAtMs = retryNow
+                                        thoughtRetryUsed = true
+                                        repairThoughtSignatures = true
+                                        thoughtRepairLatched = true
+                                        continue
+                                    }
+                                    // No budget: fall through and
+                                    // record the failure normally.
                                 }
                                 if (e.mentionsTools && sendTools.isNotEmpty() &&
                                     !toolRetryUsed && !emitted &&
@@ -1282,7 +1357,9 @@ class Router(
                                     transportFailedProviders.add(provider.id)
                                 }
                                 // Pass-5 M4: keyless stall/5xx/408
-                                // skips the lane's other models.
+                                // skips the lane's other models —
+                                // lane-scoped for site-free, so the
+                                // other 23 server lanes still run.
                                 if (provider.keyless &&
                                     !syntheticEmptyReply &&
                                     ((e.isLocalDeadline &&
@@ -1290,7 +1367,9 @@ class Router(
                                         e.httpStatus == 408 ||
                                         (e.httpStatus ?: 0) >= 500)
                                 ) {
-                                    laneFaultProviders.add(provider.id)
+                                    laneFaultIds.add(
+                                        laneFaultId(provider, model),
+                                    )
                                 }
                                 // A reasoning-only/empty reply falls
                                 // back even if reasoning was shown
@@ -2084,6 +2163,20 @@ class Router(
     ) {
 
         when {
+            isSiteFreeProxyFault(provider, error) -> {
+                // Proxy-shaped 404/400: the site endpoint itself
+                // is missing/rejecting, so every free:<lane> would
+                // fail identically. Park the PROVIDER briefly and
+                // let the candidate loop's provider-park check
+                // skip the remaining 23 lanes this turn (and the
+                // next minute), instead of walking all 24 and
+                // model-parking each for an hour. Short, because
+                // a redeploy can fix the endpoint at any moment.
+                park(
+                    providerParkId(provider.id),
+                    now + PROXY_FAULT_PARK_MS,
+                )
+            }
             error.httpStatus == 401 || error.isInvalidKey -> {
                 if (provider.keyless) park(stateId, now + KEYLESS_AUTH_PARK_MS)
                 else cooldowns.withEntry(stateId) {
@@ -2162,9 +2255,19 @@ class Router(
                 }
             }
             error.httpStatus == 402 -> {
-                // Credits are account-wide (M2): park the provider,
-                // not each key in turn.
-                park(providerParkId(provider.id), now + 60 * 60_000L)
+                if (provider.id == Providers.SITE_FREE.id) {
+                    // One upstream lane out of credit is not all
+                    // 24: park only this free:<lane> (stateId is
+                    // lane-scoped for site-free).
+                    park(stateId, now + 60 * 60_000L)
+                } else {
+                    // Credits are account-wide (M2): park the
+                    // provider, not each key in turn.
+                    park(
+                        providerParkId(provider.id),
+                        now + 60 * 60_000L,
+                    )
+                }
             }
             error.isModelFault -> {
                 // Park the resolved model, not candidate.model (blank
@@ -2205,6 +2308,47 @@ class Router(
     }
 
     private fun laneId(providerId: String) = "lane:$providerId"
+
+    /**
+     * Park/pacing state id for a keyless candidate. Site-free
+     * candidates are 24 distinct upstream lanes behind one
+     * provider id, so their state is per free:<lane>
+     * (`lane:site-free:zai`); every other keyless provider is a
+     * single lane whose models share `lane:<provider>` (Kilo's
+     * second model must not be sent into the first's 429).
+     */
+    private fun laneStateId(provider: ProviderConfig, model: String): String =
+        if (provider.id == Providers.SITE_FREE.id &&
+            model.startsWith("free:")
+        ) {
+            "lane:${provider.id}:" + model.removePrefix("free:")
+        } else {
+            laneId(provider.id)
+        }
+
+    /**
+     * This-turn lane-fault identity, same scoping as [laneStateId]:
+     * a site-free lane fault skips only that free:<lane> this
+     * turn; a direct keyless fault skips the whole lane.
+     */
+    private fun laneFaultId(provider: ProviderConfig, model: String): String =
+        laneStateId(provider, model)
+
+    /**
+     * Proxy-shaped site-free failure: 404/400 from the site proxy
+     * endpoint itself, which every free:<lane> shares. Thought-
+     * signature and tool-support 400s are history/lane-shaped
+     * (repaired / bare-retried, other lanes may accept), so they
+     * never park the provider.
+     */
+    private fun isSiteFreeProxyFault(
+        provider: ProviderConfig,
+        error: ApiException,
+    ): Boolean =
+        provider.id == Providers.SITE_FREE.id &&
+            (error.httpStatus == 404 || error.httpStatus == 400) &&
+            !error.mentionsThoughtSignature &&
+            !error.mentionsTools
     private fun modelParkId(providerId: String, model: String) =
         "model:$providerId:$model"
     private fun providerParkId(providerId: String) = "provider:$providerId"
@@ -2222,6 +2366,10 @@ class Router(
         )
         private const val RPM_PER_KEY = 15
         private const val LANE_5XX_PARK_MS = 30_000L
+        // Site proxy 404/400 provider park: long enough to stop
+        // the 24-lane walk and the next turn's, short enough that
+        // a redeployed endpoint is retried within a minute.
+        private const val PROXY_FAULT_PARK_MS = 60_000L
         private const val MODEL_FAULT_PARK_MS = 60 * 60_000L
         private const val KEYLESS_AUTH_PARK_MS = 15 * 60_000L
         private const val KEYLESS_429_MIN_MS = 5 * 60_000L
