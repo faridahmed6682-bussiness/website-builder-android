@@ -713,28 +713,21 @@ class App : Application() {
         // execute, not duplicate-return its incomplete row. The
         // service supplies it from the migrated build
         // checkpoint; when no build checkpoint existed (casual
-        // turn), derive it from a stored incomplete/error
-        // assistant row for this job. A clean Done row derives
-        // nothing, so a duplicate delivery still returns it.
+        // turn), derive it from the stored assistant rows for
+        // this job — but ONLY when the highest-attempt row is
+        // error/incomplete. A clean Done at/after the last
+        // incomplete attempt derives no fresh continuation, so
+        // a duplicate delivery returns the clean row instead of
+        // re-executing finished side effects (derivedResumeTurnId
+        // hands back the clean attempt's own id for that return).
         val storedMessages = sessionStore.messages(sessionId)
-        val continuationId = job.continuationId ?: run {
-            val incompleteRows = storedMessages.filter { message ->
-                message.role == MessageRole.ASSISTANT &&
-                    message.isError &&
-                    AgentToolPolicy.isSameTurnFamily(
-                        message.id.removePrefix("assistant-"),
-                        job.jobId,
-                    )
-            }
-            if (incompleteRows.isEmpty()) {
-                null
-            } else {
-                AgentToolPolicy.nextContinuationTurnId(
-                    job.jobId,
-                    storedMessages.map { it.id },
-                )
-            }
-        }
+        val continuationId = job.continuationId ?:
+            AgentToolPolicy.derivedResumeTurnId(
+                job.jobId,
+                storedMessages
+                    .filter { it.role == MessageRole.ASSISTANT }
+                    .map { it.id to it.isError },
+            )
         val result = try {
             engine.runTurn(
                 TurnRequest(

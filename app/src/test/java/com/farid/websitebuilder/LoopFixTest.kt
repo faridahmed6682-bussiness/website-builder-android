@@ -2,6 +2,12 @@ package com.farid.websitebuilder
 
 import android.content.SharedPreferences
 import com.farid.websitebuilder.agents.AgentRole
+import com.farid.websitebuilder.agents.DelegateRequest
+import com.farid.websitebuilder.agents.SliceContext
+import com.farid.websitebuilder.agents.SliceResult
+import com.farid.websitebuilder.agents.SliceSpec
+import com.farid.websitebuilder.agents.SliceStatus
+import com.farid.websitebuilder.agents.StopReason
 import com.farid.websitebuilder.agents.isToolAllowed
 import com.farid.websitebuilder.chat.AgentEngine
 import com.farid.websitebuilder.chat.AgentEngineConfig
@@ -13,14 +19,17 @@ import com.farid.websitebuilder.chat.SessionStore
 import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.chat.TurnRequest
 import com.farid.websitebuilder.core.AgentMode
+import com.farid.websitebuilder.core.ChatMessage
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.core.MessageRole
+import com.farid.websitebuilder.core.Wiring
 import com.farid.websitebuilder.net.KeyEntry
 import com.farid.websitebuilder.net.KeySource
 import com.farid.websitebuilder.net.OpenAiCompatClient
 import com.farid.websitebuilder.net.Providers
 import com.farid.websitebuilder.net.Router
 import com.farid.websitebuilder.net.TaskClass
+import com.farid.websitebuilder.net.ToolCall as WireToolCall
 import com.farid.websitebuilder.ui.WorkingPanelData
 import java.io.File
 import java.io.IOException
@@ -701,6 +710,404 @@ class LoopFixTest {
                 ),
             ),
         )
+    }
+
+    // ------------------------------------------------ loop2 fixes
+
+    @Test
+    fun appendCreatedEmptyDistinguishedFromDuplicate() {
+        val dir = Files.createTempDirectory("loop2-append").toFile()
+        try {
+            val files = ProjectFiles(dir)
+            // Empty first chunk CREATES the empty file: progress,
+            // not an already-applied duplicate.
+            val created = files.append("empty.txt", "", 0)
+            assertTrue(created.created)
+            assertFalse(created.alreadyApplied)
+            assertEquals(0, created.appendedBytes)
+            assertTrue(File(dir, "empty.txt").isFile)
+            assertEquals(0L, File(dir, "empty.txt").length())
+
+            // Same call again on the now-existing empty file is
+            // the duplicate/no-op.
+            val duplicate = files.append("empty.txt", "", 0)
+            assertFalse(duplicate.created)
+            assertTrue(duplicate.alreadyApplied)
+
+            // Empty chunk at the tail of a non-empty file: no-op.
+            files.write("full.txt", "data\n")
+            val tail = files.append("full.txt", "", 5)
+            assertFalse(tail.created)
+            assertTrue(tail.alreadyApplied)
+
+            // Growing appends report created only for a new file.
+            val grown = files.append("new.txt", "x\n", 0)
+            assertTrue(grown.created)
+            assertFalse(grown.alreadyApplied)
+            val more = files.append("new.txt", "y\n", 2)
+            assertFalse(more.created)
+            assertFalse(more.alreadyApplied)
+
+            // stats is capped like contentHash: a planted file
+            // past MAX_WRITE_BYTES is never hashed whole.
+            File(dir, "huge.bin").writeBytes(
+                ByteArray(ProjectFiles.MAX_WRITE_BYTES + 1),
+            )
+            assertNull(files.stats("huge.bin"))
+            assertNull(files.contentHash("huge.bin"))
+            assertNotNull(files.stats("full.txt"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun coderStagingEmptyAndSeededAppendMerge() {
+        val dir = Files.createTempDirectory("loop2-stage").toFile()
+        try {
+            val project = ProjectFiles(File(dir, "project"))
+            project.write("seeded.txt", "seed\n")
+            project.write("dup.txt", "chunk\n")
+            val stagingRoot = File(dir, "staging")
+            val spec = SliceSpec(
+                id = "coder-1",
+                role = AgentRole.CODER,
+                title = "empty and seeded",
+                files = listOf("empty.txt", "seeded.txt", "dup.txt"),
+                prompt = "write the assigned files",
+            )
+            val context = SliceContext(
+                request = DelegateRequest(
+                    goal = "goal", slices = listOf(spec),
+                ),
+                slice = spec,
+                systemPrompt = "",
+                stagingDir = File(stagingRoot, spec.id),
+                attempt = 1,
+                progress = { _, _, _, _, _, _, _, _ -> },
+            )
+            val stage = ProjectFiles(File(stagingRoot, spec.id))
+            val written = LinkedHashSet<String>()
+            fun append(path: String, content: String, expected: Int) =
+                runBlocking {
+                    Wiring.executeSliceTool(
+                        context,
+                        WireToolCall(
+                            id = "c-$path",
+                            name = ToolDefs.APPEND_FILE,
+                            argumentsJson = Json.stringify(
+                                mapOf(
+                                    "path" to path,
+                                    "content" to content,
+                                    "expected_bytes" to expected,
+                                ),
+                            ),
+                        ),
+                        project, stage, written,
+                    )
+                }
+            // Empty-only assigned file: created in staging and
+            // marked written, so the merger merges it.
+            val emptyResult = append("empty.txt", "", 0)
+            assertTrue(emptyResult.contains("Created empty"))
+            assertTrue("empty.txt" in written)
+            // Seeded copy + empty chunk (already-applied): the
+            // seed this call planted is marked written too.
+            append("seeded.txt", "", 5)
+            assertTrue("seeded.txt" in written)
+            // Seeded copy + duplicate chunk (already-applied):
+            // same marking, consistently.
+            append("dup.txt", "chunk\n", 0)
+            assertTrue("dup.txt" in written)
+
+            val outcome = runBlocking {
+                Wiring.sliceMerger(
+                    project, stagingRoot,
+                    mapOf(
+                        "empty.txt" to null,
+                        "seeded.txt" to
+                            AgentToolPolicy.hashText("seed\n"),
+                        "dup.txt" to
+                            AgentToolPolicy.hashText("chunk\n"),
+                    ),
+                ).merge(
+                    spec,
+                    SliceResult(
+                        id = spec.id,
+                        role = AgentRole.CODER,
+                        status = SliceStatus.DONE,
+                        stopReason = StopReason.COMPLETED,
+                        filesWritten = written.toList(),
+                    ),
+                )
+            }
+            assertEquals(
+                setOf("empty.txt", "seeded.txt", "dup.txt"),
+                outcome.applied.toSet(),
+            )
+            assertTrue(outcome.heldBack.isEmpty())
+            val mergedEmpty = File(dir, "project/empty.txt")
+            assertTrue(mergedEmpty.isFile)
+            assertEquals(0L, mergedEmpty.length())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun oscillationClearedByInterveningEdit() {
+        val script = ConcurrentLinkedQueue<String>()
+        fun write(id: String, content: String) = sseTool(
+            id, ToolDefs.WRITE_FILE,
+            Json.stringify(
+                mapOf("path" to "a.txt", "content" to content),
+            ),
+        )
+        script.add(write("c1", "A\n"))
+        script.add(write("c2", "B\n"))
+        script.add(write("c3", "A\n")) // A-B-A revert runs
+        // Intervening edit progress clears the oscillation
+        // history, so flipping back to B now runs instead of
+        // being blocked as A-B-A-B.
+        script.add(
+            sseTool(
+                "c4", ToolDefs.EDIT_FILE,
+                Json.stringify(
+                    mapOf(
+                        "path" to "a.txt",
+                        "old_text" to "A\n",
+                        "new_text" to "A edited\n",
+                    ),
+                ),
+            ),
+        )
+        script.add(write("c5", "B\n"))
+        script.add(sseText("Back to B after the edit."))
+        val bodies = ArrayList<String>()
+        val dir = Files.createTempDirectory("loop2-osc").toFile()
+        try {
+            val result = runBlocking {
+                engine(script, bodies, dir).runTurn(
+                    TurnRequest(
+                        sessionId = "s-osc-edit",
+                        userText = "flip, edit, flip back",
+                        persist = false,
+                    ),
+                )
+            }
+            assertEquals("stop", result.finishReason)
+            assertEquals("B\n", File(dir, "a.txt").readText())
+            assertTrue(script.isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun derivedResumeTurnIdHighestAttemptDecides() {
+        fun rows(vararg entries: Pair<String, Boolean>) =
+            entries.toList()
+        // No rows / clean base: derive nothing (base id runs,
+        // duplicate returns the clean base row).
+        assertNull(
+            AgentToolPolicy.derivedResumeTurnId("job-1", rows()),
+        )
+        assertNull(
+            AgentToolPolicy.derivedResumeTurnId(
+                "job-1", rows("assistant-job-1" to false),
+            ),
+        )
+        // Highest attempt incomplete: fresh continuation.
+        assertEquals(
+            "job-1-r1",
+            AgentToolPolicy.derivedResumeTurnId(
+                "job-1", rows("assistant-job-1" to true),
+            ),
+        )
+        assertEquals(
+            "job-1-r3",
+            AgentToolPolicy.derivedResumeTurnId(
+                "job-1",
+                rows(
+                    "assistant-job-1" to true,
+                    "assistant-job-1-r1" to false,
+                    "assistant-job-1-r2" to true,
+                ),
+            ),
+        )
+        // Clean Done after the incomplete attempt: NO fresh
+        // continuation (no re-execute); the clean attempt's own
+        // id returns its row as the duplicate.
+        assertEquals(
+            "job-1-r1",
+            AgentToolPolicy.derivedResumeTurnId(
+                "job-1",
+                rows(
+                    "assistant-job-1" to true,
+                    "assistant-job-1-r1" to false,
+                ),
+            ),
+        )
+        // Other jobs' rows never count.
+        assertNull(
+            AgentToolPolicy.derivedResumeTurnId(
+                "job-1", rows("assistant-job-2" to true),
+            ),
+        )
+    }
+
+    @Test
+    fun cleanAfterIncompleteDuplicateDoesNotReexecute() {
+        val dir = Files.createTempDirectory("loop2-dedupe").toFile()
+        try {
+            val store = SessionStore(File(dir, "chat"))
+            store.appendMessage(
+                ChatMessage(
+                    id = "user-job-7",
+                    sessionId = "s-dedupe",
+                    role = MessageRole.USER,
+                    content = "write the whole page",
+                ),
+            )
+            store.appendMessage(
+                ChatMessage(
+                    id = "assistant-job-7",
+                    sessionId = "s-dedupe",
+                    role = MessageRole.ASSISTANT,
+                    content = "Work paused incomplete",
+                    isError = true,
+                ),
+            )
+            store.appendMessage(
+                ChatMessage(
+                    id = "assistant-job-7-r1",
+                    sessionId = "s-dedupe",
+                    role = MessageRole.ASSISTANT,
+                    content = "Finished cleanly.",
+                    isError = false,
+                ),
+            )
+            val derived = AgentToolPolicy.derivedResumeTurnId(
+                "job-7",
+                store.messages("s-dedupe")
+                    .filter { it.role == MessageRole.ASSISTANT }
+                    .map { it.id to it.isError },
+            )
+            assertEquals("job-7-r1", derived)
+            // Duplicate delivery under the derived id returns the
+            // clean row; the empty script proves nothing ran.
+            val script = ConcurrentLinkedQueue<String>()
+            val bodies = ArrayList<String>()
+            val result = runBlocking {
+                AgentEngine(
+                    router = scriptedRouter(script, bodies),
+                    files = ProjectFiles(File(dir, "project")),
+                    sessions = store,
+                    checkpointPrefs = FakePrefs(),
+                    config = AgentEngineConfig(
+                        allowKeyless = false,
+                        taskClass = TaskClass.CHAT,
+                    ),
+                ).runTurn(
+                    TurnRequest(
+                        sessionId = "s-dedupe",
+                        userText = "write the whole page",
+                        history = store.messages("s-dedupe"),
+                        persist = true,
+                        clientTurnId = derived,
+                    ),
+                )
+            }
+            assertEquals("duplicate", result.finishReason)
+            assertFalse(result.isError)
+            assertEquals("Finished cleanly.", result.text)
+            assertTrue(bodies.isEmpty())
+            assertEquals(
+                1,
+                store.messages("s-dedupe")
+                    .count { it.role == MessageRole.USER },
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resumeUserBubbleBeyondWindowNotDuplicated() {
+        val dir = Files.createTempDirectory("loop2-window").toFile()
+        try {
+            val store = SessionStore(File(dir, "chat"))
+            store.appendMessage(
+                ChatMessage(
+                    id = "user-job-8",
+                    sessionId = "s-window",
+                    role = MessageRole.USER,
+                    content = "write the whole page",
+                ),
+            )
+            store.appendMessage(
+                ChatMessage(
+                    id = "assistant-job-8",
+                    sessionId = "s-window",
+                    role = MessageRole.ASSISTANT,
+                    content = "Work paused incomplete",
+                    isError = true,
+                ),
+            )
+            // 39 intervening messages: the 40-message window App
+            // passes holds assistant-job-8 but NOT user-job-8.
+            repeat(39) { i ->
+                store.appendMessage(
+                    ChatMessage(
+                        id = "filler-$i",
+                        sessionId = "s-window",
+                        role = MessageRole.ASSISTANT,
+                        content = "filler $i",
+                    ),
+                )
+            }
+            val window = store.messages("s-window").takeLast(40)
+            assertTrue(window.any { it.id == "assistant-job-8" })
+            assertFalse(window.any { it.id == "user-job-8" })
+
+            val script = ConcurrentLinkedQueue<String>()
+            script.add(sseText("Finished on resume."))
+            val result = runBlocking {
+                AgentEngine(
+                    router = scriptedRouter(script, ArrayList()),
+                    files = ProjectFiles(File(dir, "project")),
+                    sessions = store,
+                    checkpointPrefs = FakePrefs(),
+                    config = AgentEngineConfig(
+                        allowKeyless = false,
+                        taskClass = TaskClass.CHAT,
+                    ),
+                ).runTurn(
+                    TurnRequest(
+                        sessionId = "s-window",
+                        userText = "write the whole page",
+                        history = window,
+                        persist = true,
+                        clientTurnId = "job-8-r1",
+                    ),
+                )
+            }
+            assertEquals("stop", result.finishReason)
+            val messages = store.messages("s-window")
+            // No user-job-8-r1 bubble stacked on the base row
+            // that merely fell out of the window.
+            assertEquals(
+                listOf("user-job-8"),
+                messages.filter { it.role == MessageRole.USER }
+                    .map { it.id },
+            )
+            assertTrue(
+                messages.any { it.id == "assistant-job-8-r1" },
+            )
+            assertTrue(script.isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     // ------------------------------------------------ harness

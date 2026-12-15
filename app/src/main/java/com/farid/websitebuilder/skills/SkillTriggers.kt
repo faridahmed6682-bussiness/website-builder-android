@@ -233,8 +233,8 @@ class FrontendDesignGate {
 
     /**
      * Block message for one write call, or null when it may run.
-     * Covers local `write_file`/`edit_file` and the GitHub write
-     * tools (same path argument shape).
+     * Covers local `write_file`/`append_file`/`edit_file` and
+     * the GitHub write tools (same path argument shape).
      */
     fun checkWrite(toolName: String, path: String): String? {
         if (frontendDesignRead) return null

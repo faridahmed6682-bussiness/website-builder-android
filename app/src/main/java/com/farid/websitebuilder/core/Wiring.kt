@@ -3984,7 +3984,9 @@ object Wiring {
         return seededHere
     }
 
-    private suspend fun executeSliceTool(
+    // Internal (not private) so LoopFixTest can drive the staged
+    // append/write paths directly without a full delegate batch.
+    internal suspend fun executeSliceTool(
         context: SliceContext,
         call: WireToolCall,
         project: ProjectFiles,
@@ -4286,7 +4288,16 @@ object Wiring {
                     "${result.stats.sizeBytes} bytes, " +
                         "${result.stats.lineCount} lines, " +
                         "sha256 " + result.stats.sha256.take(12)
-                if (!result.alreadyApplied) {
+                // Mark written whenever this call brought the
+                // staged file into being — a growing chunk, an
+                // empty chunk CREATING an empty assigned file,
+                // or a seed planted here whose chunk then proved
+                // already-applied (empty/duplicate). The merger
+                // only merges written paths, so an unmarked
+                // created/seeded file silently never merged.
+                if (!result.alreadyApplied || result.created ||
+                    seededHere
+                ) {
                     written.add(canonical)
                 }
                 context.reportProgress(
@@ -4294,7 +4305,13 @@ object Wiring {
                     currentTool = call.name,
                     filesDone = written.size,
                 )
-                if (result.alreadyApplied) {
+                if (result.created && result.appendedBytes == 0) {
+                    "Created empty $canonical ($statsText) in " +
+                        "staging; it merges into the project " +
+                        "when the slice finishes. Next " +
+                        "append_file chunk uses " +
+                        "expected_bytes=${result.info.sizeBytes}."
+                } else if (result.alreadyApplied) {
                     "UNCHANGED: this append_file chunk for " +
                         "$canonical was already applied " +
                         "(idempotent duplicate; $statsText) " +
@@ -4457,7 +4474,8 @@ object Wiring {
      * (atomic, sandbox-checked); cancellation is honoured between
      * files, never mid-file.
      */
-    private fun sliceMerger(
+    // Internal for the same direct staging-merge tests.
+    internal fun sliceMerger(
         project: ProjectFiles,
         stagingRoot: File,
         baseHashes: Map<String, String?>,

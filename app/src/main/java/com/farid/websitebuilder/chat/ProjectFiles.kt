@@ -44,13 +44,18 @@ data class ProjectFileStats(
 /**
  * Result of [ProjectFiles.append]: the file after the call plus
  * whether this exact chunk had already landed (idempotent retry —
- * nothing was appended twice).
+ * nothing was appended twice). [created] distinguishes a call
+ * that brought the file into existence — including an empty
+ * first chunk creating an empty file, which is real progress,
+ * not an already-applied duplicate — from one that appended
+ * to (or no-oped on) a file that already existed.
  */
 data class ProjectAppendResult(
     val info: ProjectFileInfo,
     val stats: ProjectFileStats,
     val appendedBytes: Int,
     val alreadyApplied: Boolean,
+    val created: Boolean = false,
 )
 
 data class SearchMatch(
@@ -539,9 +544,12 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
 
     /**
      * Size, line count and SHA-256 of [path], or null when it is
-     * missing / a folder / secret-shaped. Tool results carry these
-     * so the model can see exactly what landed (and chain the next
-     * append chunk's expected_bytes) without re-reading the file.
+     * missing / a folder / secret-shaped / larger than a write
+     * could have produced (capped like [contentHash], so a huge
+     * planted file is never hashed whole for a tool result).
+     * Tool results carry these so the model can see exactly what
+     * landed (and chain the next append chunk's expected_bytes)
+     * without re-reading the file.
      */
     fun stats(path: String): ProjectFileStats? = synchronized(lock) {
         val file = runCatching { resolve(path) }.getOrNull()
@@ -553,7 +561,9 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
         ) {
             return null
         }
-        if (!file.isFile) return null
+        if (!file.isFile || file.length() > MAX_WRITE_BYTES) {
+            return null
+        }
         runCatching {
             val digest = java.security.MessageDigest
                 .getInstance("SHA-256")
@@ -565,8 +575,9 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
                 while (true) {
                     val read = input.read(buffer)
                     if (read < 0) break
-                    digest.update(buffer, 0, read)
                     size += read
+                    if (size > MAX_WRITE_BYTES) return null
+                    digest.update(buffer, 0, read)
                     for (i in 0 until read) {
                         if (buffer[i] == '\n'.code.toByte()) newlines++
                     }
@@ -683,10 +694,16 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
             )
         }
         if (chunkBytes.isEmpty()) {
-            // Empty chunk at the right offset: a no-op success so
-            // a model that sends a final empty chunk is not
-            // punished; it reports the current stats.
-            val info = if (file.isFile) {
+            // Empty chunk at the right offset on an EXISTING
+            // file: a no-op success so a model that sends a
+            // final empty chunk is not punished; it reports the
+            // current stats as already-applied. On an ABSENT
+            // file the same call CREATES the empty file: that
+            // is progress (a coder slice's empty-only assigned
+            // file must merge), never a duplicate — distinguish
+            // it via created + alreadyApplied=false.
+            val existed = file.isFile
+            val info = if (existed) {
                 infoOf(file)
             } else {
                 write(path, "")
@@ -695,9 +712,11 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
                 info = info,
                 stats = statsOfBytes(relative(file), existing),
                 appendedBytes = 0,
-                alreadyApplied = true,
+                alreadyApplied = existed,
+                created = !existed,
             )
         }
+        val existed = file.isFile
         val existingText = decodeUtf8Strict(existing, path)
         val info = write(path, existingText + content)
         ProjectAppendResult(
@@ -707,6 +726,7 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
             ),
             appendedBytes = chunkBytes.size,
             alreadyApplied = false,
+            created = !existed,
         )
     }
 

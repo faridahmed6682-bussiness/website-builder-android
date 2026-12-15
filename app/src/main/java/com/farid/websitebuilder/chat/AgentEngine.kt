@@ -984,12 +984,22 @@ class AgentEngine(
             // turn's rows actually exist; a first-time id that
             // merely ends in -r1 is an ordinary turn.
             var continuationBaseId: String? = null
+            // Stored user-row ids for this turn family, including
+            // rows beyond the supplied history window; the
+            // persist step below consults this before appending
+            // a user bubble (a resume must not stack user-<jobId-rN>
+            // when user-<jobId> merely fell out of the window).
+            var storedUserRowIds: Set<String> = emptySet()
             if (clientTurnId != null) {
                 // Store lookup beyond the supplied window (M3c):
                 // App passes only the last 40 messages, so a resume
                 // after 40+ intervening messages re-executed side
                 // effects. Merge this turn's stored rows from the
-                // store when the window misses them.
+                // store when the window misses them. A
+                // continuation candidate ALWAYS merges: the
+                // window may hold assistant-<base> while
+                // user-<base> fell out of it, and trusting the
+                // window then stacked a duplicate user bubble.
                 val baseCandidate =
                     AgentToolPolicy.baseTurnId(clientTurnId)
                         .takeIf { it != clientTurnId }
@@ -1002,16 +1012,27 @@ class AgentEngine(
                     }
                 }
                 val idempotencyHistory =
-                    if (request.history.any { it.id in wantedIds }) {
+                    if (baseCandidate == null &&
+                        request.history.any { it.id in wantedIds }
+                    ) {
                         request.history
                     } else {
+                        val historyIds =
+                            request.history.map { it.id }.toSet()
                         val storedRows = runCatching {
                             sessions?.messages(request.sessionId)
                                 .orEmpty()
-                                .filter { it.id in wantedIds }
+                                .filter {
+                                    it.id in wantedIds &&
+                                        it.id !in historyIds
+                                }
                         }.getOrDefault(emptyList())
                         request.history + storedRows
                     }
+                storedUserRowIds = idempotencyHistory
+                    .map { it.id }
+                    .filter { it.startsWith("user-") }
+                    .toSet()
                 if (baseCandidate != null &&
                     idempotencyHistory.any {
                         it.id == "user-$baseCandidate" ||
@@ -1107,14 +1128,18 @@ class AgentEngine(
                 val userMessageId = clientTurnId?.let { "user-$it" }
                 val alreadyPersisted = userMessageId != null &&
                     (request.history.any { it.id == userMessageId } ||
+                        userMessageId in storedUserRowIds ||
                         // Continuation of an earlier attempt: the
                         // original user row already stands for
                         // this ask; appending it again would stack
-                        // a duplicate user bubble per resume.
+                        // a duplicate user bubble per resume. The
+                        // base row may sit beyond the 40-message
+                        // history window, so the store rows merged
+                        // above count too, not just the window.
                         continuationBaseId?.let { base ->
                             request.history.any {
                                 it.id == "user-$base"
-                            }
+                            } || "user-$base" in storedUserRowIds
                         } == true)
                 if (!alreadyPersisted) {
                     runCatching {
@@ -1566,7 +1591,10 @@ class AgentEngine(
             // Per-path hashes of successful write_file payloads,
             // for the oscillation guard: A-B-A (one revert) is
             // legitimate disk progress, flipping straight back
-            // to B (A-B-A-B) is a loop, not progress.
+            // to B (A-B-A-B) is a loop, not progress. Any
+            // intervening file progress (edit/append/delete/
+            // other-file write/...) clears it — see the
+            // progress accounting after executeTool.
             val writeHashHistory =
                 HashMap<String, MutableList<String>>()
             // Plan-first gate state (parity I): satisfied by plan
@@ -2721,10 +2749,40 @@ class AgentEngine(
                             if (writePayloadHash != null &&
                                 writePathKey != null
                             ) {
+                                // Progress on ANOTHER file breaks
+                                // any A-B-A pattern elsewhere: the
+                                // model did intervening work, so a
+                                // later flip back is not the bare
+                                // oscillation the guard blocks.
+                                writeHashHistory.keys.retainAll(
+                                    setOf(writePathKey),
+                                )
                                 writeHashHistory
                                     .getOrPut(writePathKey) {
                                         ArrayList()
                                     }.add(writePayloadHash)
+                            } else if (
+                                ExtraBuildTools.canonical(
+                                    call.name,
+                                ) in SITE_MUTATION_TOOLS ||
+                                call.name ==
+                                ToolDefs.GITHUB_WRITE_FILE ||
+                                call.name ==
+                                ToolDefs.GITHUB_PUSH_FILES ||
+                                call.name ==
+                                ExtraBuildTools.GENERATE_IMAGE
+                            ) {
+                                // Intervening file progress via
+                                // edit/append/delete/move/
+                                // multi_replace/delegate/import
+                                // (or an image asset): A-B-A, edit,
+                                // then B is legitimate work after
+                                // the file changed by other means,
+                                // not oscillation. Clear the
+                                // history so B runs; a bare
+                                // A-B-A-B with nothing between
+                                // still blocks above.
+                                writeHashHistory.clear()
                             }
                         }
                         if (call.name in PLAN_STEP_TOOLS) {
@@ -4860,7 +4918,14 @@ class AgentEngine(
                             "(the file's current size in bytes).",
                     ),
             )
-            if (result.alreadyApplied) {
+            if (result.created && result.appendedBytes == 0) {
+                // Empty first chunk creating the file: progress,
+                // not an already-applied duplicate.
+                "Created empty ${result.info.path} " +
+                    "(${statsText(result.stats, result.info)}). " +
+                    "Next append_file chunk uses " +
+                    "expected_bytes=${result.info.sizeBytes}."
+            } else if (result.alreadyApplied) {
                 "UNCHANGED: this append_file chunk for " +
                     "${result.info.path} was already applied " +
                     "(idempotent duplicate; " +
@@ -6232,13 +6297,6 @@ class AgentEngine(
         )
 
         /**
-         * Calls refused once the repair cap is spent: verify
-         * itself, every plan-gated write, coder delegation, and
-         * github_import — an import rewrites the project
-         * wholesale, so it must not evade the cap that blocks
-         * the equivalent write_file calls. Aliases canonicalise.
-         */
-        /**
          * Escalating system note after a no-progress round.
          * Round 1 nudges; rounds 2-3 are loop continuations
          * (strategy change, identical calls stay blocked);
@@ -6292,6 +6350,13 @@ class AgentEngine(
                 "summary of what is done and what remains.]"
         }
 
+        /**
+         * Calls refused once the repair cap is spent: verify
+         * itself, every plan-gated write, coder delegation, and
+         * github_import — an import rewrites the project
+         * wholesale, so it must not evade the cap that blocks
+         * the equivalent write_file calls. Aliases canonicalise.
+         */
         fun isRepairCapBlocked(name: String): Boolean {
             val canonical = ExtraBuildTools.canonical(name)
             return canonical in ToolDefs.VERIFY_TOOLS ||
@@ -7116,6 +7181,53 @@ object AgentToolPolicy {
             }
         }
         return continuationTurnId(base, highest + 1)
+    }
+
+    /**
+     * Turn id a resume / duplicate delivery of [jobId] must run
+     * under, derived from its stored assistant rows
+     * (`assistant-<turnId>` id to isError, in stored order), or
+     * null to run under the base [jobId] itself. A fresh
+     * continuation (`jobId-rN`) is derived ONLY when the
+     * highest-attempt row is error/incomplete: an earlier
+     * incomplete attempt superseded by a clean Done at a later
+     * attempt derives no continuation, so a duplicate delivery
+     * cannot re-execute side effects the clean attempt already
+     * finished. In that clean case the clean attempt's own id
+     * is returned (when it is a continuation) so the duplicate
+     * returns that clean row instead of the superseded
+     * incomplete one; a clean base row / no rows derive null.
+     */
+    fun derivedResumeTurnId(
+        jobId: String,
+        assistantRows: List<Pair<String, Boolean>>,
+    ): String? {
+        val family = assistantRows.filter { (id, _) ->
+            id.startsWith("assistant-") &&
+                isSameTurnFamily(
+                    id.removePrefix("assistant-"), jobId,
+                )
+        }
+        if (family.isEmpty()) return null
+        val highestAttempt = family.maxOf { (id, _) ->
+            continuationAttempt(id.removePrefix("assistant-"))
+        }
+        // Last stored row at the highest attempt decides: a
+        // clean row at/after the last incomplete one wins.
+        val highestIsError = family.last { (id, _) ->
+            continuationAttempt(
+                id.removePrefix("assistant-"),
+            ) == highestAttempt
+        }.second
+        return when {
+            highestIsError -> nextContinuationTurnId(
+                jobId, family.map { it.first },
+            )
+            highestAttempt > 0 -> continuationTurnId(
+                baseTurnId(jobId), highestAttempt,
+            )
+            else -> null
+        }
     }
 
     /**
