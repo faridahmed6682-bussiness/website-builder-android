@@ -26,6 +26,9 @@ import com.farid.websitebuilder.usage.UsageStore
 import com.farid.websitebuilder.usage.UsageTotals
 import com.farid.websitebuilder.usage.aggregateUsage
 import com.farid.websitebuilder.usage.decodeUsageAttribution
+import com.farid.websitebuilder.usage.normalizeOwnerScope
+import com.farid.websitebuilder.usage.sanitizeUsageId
+import com.farid.websitebuilder.usage.usageReportIsPartial
 import java.io.IOException
 import java.lang.reflect.Proxy
 import java.time.Instant
@@ -192,9 +195,10 @@ class UsageTokensS10Test {
             "zai" to "free:zai",
             decodeUsageAttribution("site-free", "free:zai", null),
         )
-        // A bogus lane id stays attributed to the proxy.
+        // A bogus lane id stays attributed to the proxy, and
+        // the model is restricted to the safe charset.
         assertEquals(
-            "site-free" to "free:Not A Lane!",
+            "site-free" to "free:Not-A-Lane",
             decodeUsageAttribution(
                 "site-free", "free:Not A Lane!", null,
             ),
@@ -317,7 +321,7 @@ class UsageTokensS10Test {
     }
 
     @Test
-    fun `store prunes old days and survives a corrupt blob`() {
+    fun `store prunes old days`() {
         val prefs = MemoryPrefs()
         val store = UsageStore { prefs }
         store.record(attempt(atMs = now - 30L * 24 * 3600 * 1000))
@@ -336,16 +340,45 @@ class UsageTokensS10Test {
             store.loadToday(now - 30L * 24 * 3600 * 1000)
                 .buckets.isEmpty(),
         )
+    }
 
-        prefs.edit()
-            .putString(UsageStore.KEY_BUCKETS, "{corrupt")
-            .commit()
-        val corrupt = store.loadToday(now)
-        assertFalse(corrupt.loadFailed)
-        assertTrue(corrupt.buckets.isEmpty())
-        // Recording over a corrupt blob starts fresh.
+    @Test
+    fun `corrupt blob is unknown and never overwritten`() {
+        val prefs = MemoryPrefs()
+        val store = UsageStore { prefs }
         store.record(attempt())
-        assertEquals(1, store.loadToday(now).buckets.size)
+        val variants = listOf(
+            "{corrupt",
+            "",
+            // Unknown future version: preserve, do not downgrade.
+            "{\"v\":99,\"buckets\":[]}",
+            // One malformed row poisons the blob, not just itself.
+            "{\"v\":2,\"buckets\":[{\"day\":\"nope\"}]," +
+                "\"dropped\":[]}",
+            // Inconsistent counters are corrupt, not clamped away.
+            "{\"v\":2,\"buckets\":[{\"day\":\"2026-01-15\"," +
+                "\"owner\":\"\",\"provider\":\"gemini\"," +
+                "\"model\":\"m\",\"key\":null,\"attempts\":1," +
+                "\"reported\":2,\"partial\":0,\"failed\":0," +
+                "\"prompt\":1,\"completion\":1,\"total\":2," +
+                "\"lastAt\":1}],\"dropped\":[]}",
+        )
+        for (blob in variants) {
+            prefs.edit()
+                .putString(UsageStore.KEY_BUCKETS, blob)
+                .commit()
+            val snapshot = store.loadToday(now)
+            assertTrue(snapshot.loadFailed)
+            assertTrue(snapshot.corrupt)
+            assertTrue(snapshot.buckets.isEmpty())
+            assertFalse(snapshot.isComplete)
+            // Recording must not overwrite the corrupt blob.
+            store.record(attempt())
+            assertEquals(
+                blob,
+                prefs.getString(UsageStore.KEY_BUCKETS, null),
+            )
+        }
     }
 
     @Test
@@ -412,6 +445,206 @@ class UsageTokensS10Test {
         )
         assertEquals(3L, aggregation.byKey.single().totals.attempts)
         assertNull(UsageTotals().coveragePercent)
+    }
+
+    // ------------------------------------------------- F10 hardening
+
+    @Test
+    fun `buckets are account scoped and quarantined on switch`() {
+        val prefs = MemoryPrefs()
+        var owner: String? = "alice-uid"
+        val store = UsageStore(ownerScopeProvider = { owner }) { prefs }
+        store.record(attempt())
+        // The raw scope/uid is never persisted, only its hash.
+        val raw = prefs.getString(UsageStore.KEY_BUCKETS, null)!!
+        assertFalse(raw.contains("alice"))
+        assertEquals(
+            normalizeOwnerScope("alice-uid"),
+            store.loadToday(now).buckets.single().ownerHash,
+        )
+
+        // Another account sees none of Alice's usage; it is
+        // quarantined, not merged or deleted.
+        owner = "bob-uid"
+        val bobEmpty = store.loadToday(now)
+        assertTrue(bobEmpty.buckets.isEmpty())
+        assertEquals(1, bobEmpty.quarantinedBuckets)
+        // Same provider/model/key under Bob is a separate bucket.
+        store.record(attempt(usage = Usage(1, 1, 2)))
+        assertEquals(
+            2L,
+            aggregateUsage(store.loadToday(now).buckets)
+                .total.totalTokens,
+        )
+        // Alice's bucket is restored intact on her return.
+        owner = "alice-uid"
+        val alice = store.loadToday(now)
+        assertEquals(125L, alice.buckets.single().totalTokens)
+        assertEquals(1, alice.quarantinedBuckets)
+        // Signed out is its own scope too.
+        owner = ""
+        assertTrue(store.loadToday(now).buckets.isEmpty())
+        assertEquals(2, store.loadToday(now).quarantinedBuckets)
+    }
+
+    @Test
+    fun `unresolvable account scope records nothing and reads unknown`() {
+        val prefs = MemoryPrefs()
+        val store = UsageStore(ownerScopeProvider = { null }) { prefs }
+        store.record(attempt())
+        assertNull(prefs.getString(UsageStore.KEY_BUCKETS, null))
+        val snapshot = store.loadToday(now)
+        assertTrue(snapshot.loadFailed)
+        assertFalse(snapshot.corrupt)
+        assertTrue(snapshot.buckets.isEmpty())
+    }
+
+    @Test
+    fun `legacy v1 buckets quarantine from signed-in accounts`() {
+        val prefs = MemoryPrefs()
+        // A v1 blob: no owner, no partial count.
+        prefs.edit().putString(
+            UsageStore.KEY_BUCKETS,
+            "{\"v\":1,\"buckets\":[{\"day\":\"2026-01-15\"," +
+                "\"provider\":\"gemini\",\"model\":\"m\"," +
+                "\"key\":\"key-1\",\"attempts\":2,\"reported\":2," +
+                "\"failed\":0,\"prompt\":100,\"completion\":25," +
+                "\"total\":125,\"lastAt\":1}]}",
+        ).commit()
+        // Signed out: visible, but reported attempts count as
+        // partial (v1 never recorded completeness) — a floor.
+        val signedOut = UsageStore { prefs }.loadToday(now)
+        assertEquals(1, signedOut.buckets.size)
+        val totals = aggregateUsage(signedOut.buckets).total
+        assertEquals(2L, totals.partialAttempts)
+        assertFalse(totals.isComplete)
+        assertFalse(signedOut.isComplete)
+        // Signed in: never claimed by an account it may not
+        // belong to.
+        val signedIn = UsageStore(
+            ownerScopeProvider = { "alice-uid" },
+        ) { prefs }.loadToday(now)
+        assertTrue(signedIn.buckets.isEmpty())
+        assertEquals(1, signedIn.quarantinedBuckets)
+    }
+
+    @Test
+    fun `partial token reports break completeness`() {
+        assertTrue(usageReportIsPartial(Usage(100, null, null)))
+        assertTrue(usageReportIsPartial(Usage(null, 25, 125)))
+        assertTrue(usageReportIsPartial(Usage(100, 25, 200)))
+        assertTrue(usageReportIsPartial(Usage(100, 25, 50)))
+        assertFalse(usageReportIsPartial(Usage(100, 25, 125)))
+        assertFalse(usageReportIsPartial(Usage(100, 25, null)))
+        assertFalse(usageReportIsPartial(Usage(0, 0, 0)))
+        assertFalse(usageReportIsPartial(null))
+
+        val prefs = MemoryPrefs()
+        val store = UsageStore { prefs }
+        store.record(attempt(usage = Usage(100, null, null)))
+        // A reported total below the parts never understates.
+        store.record(attempt(usage = Usage(100, 25, 50)))
+        val snapshot = store.loadToday(now)
+        val totals = aggregateUsage(snapshot.buckets).total
+        assertEquals(2L, totals.reportedAttempts)
+        assertEquals(2L, totals.partialAttempts)
+        assertEquals(225L, totals.totalTokens)
+        assertEquals(100, totals.coveragePercent)
+        assertEquals(0, totals.completeCoveragePercent)
+        assertFalse(totals.isComplete)
+        assertFalse(snapshot.isComplete)
+    }
+
+    @Test
+    fun `bucket cap evicts oldest and surfaces dropped attempts`() {
+        val prefs = MemoryPrefs()
+        val store = UsageStore(maxBuckets = 3) { prefs }
+        // Oldest bucket carries two attempts.
+        store.record(attempt(model = "m-old", atMs = now))
+        store.record(attempt(model = "m-old", atMs = now + 1))
+        store.record(attempt(model = "m-mid", atMs = now + 2))
+        store.record(attempt(model = "m-new", atMs = now + 3))
+        // The cap is full: a fourth model evicts the oldest
+        // bucket instead of silently dropping the new attempt.
+        store.record(attempt(model = "m-fourth", atMs = now + 4))
+        val snapshot = store.loadToday(now)
+        assertEquals(
+            setOf("m-mid", "m-new", "m-fourth"),
+            snapshot.buckets.map { it.model }.toSet(),
+        )
+        assertEquals(2L, snapshot.droppedAttempts)
+        assertFalse(snapshot.droppedUnknown)
+        assertFalse(snapshot.isComplete)
+        // The dropped tally persists across instances and
+        // reaches the dashboard report.
+        val report = buildUsageReport(
+            statuses = emptyList(),
+            health = HealthSnapshot(),
+            nowMs = now,
+            tokenUsage = UsageStore(maxBuckets = 3) { prefs }
+                .loadToday(now),
+        )
+        assertEquals(2L, report.tokenDroppedAttempts)
+        assertFalse(report.tokenCorrupt)
+        // Updating an existing bucket at the cap evicts nothing.
+        store.record(attempt(model = "m-fourth", atMs = now + 5))
+        assertEquals(2L, store.loadToday(now).droppedAttempts)
+        assertEquals(3, store.loadToday(now).buckets.size)
+    }
+
+    @Test
+    fun `cap eviction prefers quarantined rows and tallies per account`() {
+        val prefs = MemoryPrefs()
+        var owner: String? = "alice-uid"
+        val store = UsageStore(
+            ownerScopeProvider = { owner },
+            maxBuckets = 2,
+        ) { prefs }
+        store.record(attempt(model = "m-a1", atMs = now))
+        store.record(attempt(model = "m-a2", atMs = now + 1))
+        // Bob's first bucket evicts Alice's oldest (quarantined
+        // rows go before today's current-account rows).
+        owner = "bob-uid"
+        store.record(attempt(model = "m-b1", atMs = now + 2))
+        val bob = store.loadToday(now)
+        assertEquals(listOf("m-b1"), bob.buckets.map { it.model })
+        assertEquals(0L, bob.droppedAttempts)
+        // The loss is tallied under Alice's scope, surfaced
+        // when she returns — not leaked into Bob's dashboard.
+        owner = "alice-uid"
+        val alice = store.loadToday(now)
+        assertEquals(listOf("m-a2"), alice.buckets.map { it.model })
+        assertEquals(1L, alice.droppedAttempts)
+    }
+
+    @Test
+    fun `model charset strips bidi controls and spaces`() {
+        assertEquals(
+            "gemini-evil-model",
+            sanitizeUsageId("gemini\u202Eevil\u200B model", 256),
+        )
+        assertEquals(
+            "meta-llama/llama-3.3-70b:free",
+            sanitizeUsageId("meta-llama/llama-3.3-70b:free", 256),
+        )
+        assertEquals(
+            "gemini" to "bad-model-name",
+            decodeUsageAttribution(
+                "gemini", "bad\u0007 model\tname", null,
+            ),
+        )
+        val prefs = MemoryPrefs()
+        val store = UsageStore { prefs }
+        store.record(
+            attempt(model = "evil\u202Emodel name", keyId = "k\u200B1"),
+        )
+        val bucket = store.loadToday(now).buckets.single()
+        assertEquals("evil-model-name", bucket.model)
+        assertEquals("k-1", bucket.keyId)
+        assertEquals(
+            "(model not reported)",
+            usageModelLabel("gemini", "\u202E\u200B"),
+        )
     }
 
     // --------------------------------------------------- Router seam
@@ -662,10 +895,13 @@ class UsageTokensS10Test {
                 totalTokens = 1234,
             ),
         )
-        assertTrue(complete.contains("1,234 tokens today"))
-        assertTrue(complete.contains("2/2 attempts"))
+        assertTrue(complete.contains("1,234 recorded-chat tokens today"))
+        assertTrue(complete.contains("2/2 recorded chat attempts"))
         assertTrue(complete.contains("100% coverage"))
-        assertFalse(complete.contains("floor"))
+        // Even complete recorded-chat coverage is a floor for
+        // all usage: non-chat sends are not recorded.
+        assertTrue(complete.contains("floor"))
+        assertTrue(complete.contains("non-chat"))
 
         val partial = usageTokenLine(
             UsageTotals(
@@ -674,8 +910,20 @@ class UsageTokensS10Test {
                 totalTokens = 125,
             ),
         )
-        assertTrue(partial.contains("8/10 attempts"))
+        assertTrue(partial.contains("8/10 recorded chat attempts"))
         assertTrue(partial.contains("80% coverage"))
         assertTrue(partial.contains("floor"))
+
+        // Full coverage with partial reports is still a floor.
+        val partialReports = usageTokenLine(
+            UsageTotals(
+                attempts = 2, reportedAttempts = 2,
+                partialAttempts = 1,
+                promptTokens = 100, completionTokens = 0,
+                totalTokens = 100,
+            ),
+        )
+        assertTrue(partialReports.contains("partial token counts"))
+        assertTrue(partialReports.contains("floor"))
     }
 }

@@ -33,6 +33,7 @@ import com.farid.websitebuilder.usage.UsageSnapshot
 import com.farid.websitebuilder.usage.UsageStore
 import com.farid.websitebuilder.usage.UsageTotals
 import com.farid.websitebuilder.usage.aggregateUsage
+import com.farid.websitebuilder.usage.sanitizeUsageId
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -52,12 +53,20 @@ import java.util.concurrent.Executors
  *    Groq 1,000/day and OpenRouter 50/day shared across all keys
  *    of the provider. Custom/Jina keys have no
  *    assumed budget, so their remaining count is unknown.
- *  - Token usage today (slice S10) comes from the encrypted
- *    usage store the Router records every attempt into:
- *    per provider (site-free decoded to its upstream lane),
- *    per model and per key, with a coverage figure
- *    (attempts that reported tokens / attempts made). Below
- *    100% coverage the totals are a floor, labelled as such.
+ *  - Token usage today (slice S10, hardened in F10) comes from
+ *    the encrypted usage store the Router records every chat
+ *    attempt into: per provider (site-free decoded to its
+ *    upstream lane), per model and per key, scoped to the
+ *    current account (another account's buckets quarantine,
+ *    never merge or show), with a coverage figure (recorded
+ *    chat attempts that reported tokens / recorded chat
+ *    attempts made). Only chat attempts are recorded — health
+ *    probes, discovery and live-call turns are not — so the
+ *    totals are always a floor for all usage and are labelled
+ *    "recorded chat attempts" as such; below 100% coverage,
+ *    with partial token reports, or with attempts dropped at
+ *    the storage cap, they are a floor even for chat usage. A
+ *    corrupt usage blob reads Unknown and is left untouched.
  *  - Remaining tokens are still "Unknown": no provider
  *    reports a remaining-token figure to the app, and a
  *    remainder is never invented from the usage totals. The
@@ -152,6 +161,15 @@ internal data class UsageReport(
     val tokenUsage: UsageAggregation? = null,
     /** The encrypted usage store could not be read: tokens unknown. */
     val tokenLoadFailed: Boolean = false,
+    /** The stored usage blob is corrupt (left untouched). */
+    val tokenCorrupt: Boolean = false,
+    /**
+     * Recorded chat attempts today evicted at the storage cap;
+     * their tokens are missing, so totals are a floor.
+     */
+    val tokenDroppedAttempts: Long = 0L,
+    /** Dropped attempts may exist beyond the surviving tally. */
+    val tokenDroppedUnknown: Boolean = false,
 )
 
 /**
@@ -205,25 +223,43 @@ internal fun formatUsageCount(value: Long): String =
 
 /**
  * One totals row as a dashboard line, e.g.
- * "12,300 tokens today (10,000 in / 2,300 out) • reported by
- * 8/10 attempts (80% coverage — totals are a floor)".
- * Remaining tokens are never part of this line: they are
- * Unknown and labelled separately. Pure; unit-tested.
+ * "12,300 recorded-chat tokens today (10,000 in / 2,300 out) •
+ * reported by 8/10 recorded chat attempts (80% coverage —
+ * totals are a floor)". Only Router chat attempts are recorded,
+ * so even at 100% coverage the line stays a floor for all
+ * usage (health probes, discovery and live-call turns are not
+ * recorded) and says so. Remaining tokens are never part of
+ * this line: they are Unknown and labelled separately.
+ * Pure; unit-tested.
  */
 internal fun usageTokenLine(totals: UsageTotals): String {
-    val base = "${formatUsageCount(totals.totalTokens)} tokens today " +
+    val base = "${formatUsageCount(totals.totalTokens)} " +
+        "recorded-chat tokens today " +
         "(${formatUsageCount(totals.promptTokens)} in / " +
         "${formatUsageCount(totals.completionTokens)} out)"
-    val coverage = totals.coveragePercent ?: return base
+    val coverage = totals.coveragePercent
+        ?: return "$base — a floor for all usage: only chat " +
+            "attempts are recorded, and none are recorded yet"
     val reported = "reported by " +
         "${formatUsageCount(totals.reportedAttempts)}/" +
-        "${formatUsageCount(totals.attempts)} attempts " +
-        "($coverage% coverage"
-    return if (totals.isComplete) {
-        "$base • $reported)"
+        "${formatUsageCount(totals.attempts)} recorded chat " +
+        "attempts ($coverage% coverage"
+    val partial = if (totals.partialAttempts > 0L) {
+        "; ${formatUsageCount(totals.partialAttempts)} reported " +
+            "only partial token counts"
     } else {
-        "$base • $reported — totals are a floor, some attempts " +
-            "reported no tokens)"
+        ""
+    }
+    return when {
+        totals.isComplete ->
+            "$base • $reported of recorded chat attempts — " +
+                "still a floor for all usage: health checks " +
+                "and other non-chat sends are not recorded)"
+        totals.unreportedAttempts > 0L ->
+            "$base • $reported$partial — totals are a floor, " +
+                "some recorded chat attempts reported no tokens)"
+        else ->
+            "$base • $reported$partial — totals are a floor)"
     }
 }
 
@@ -236,7 +272,8 @@ internal fun usageProviderLabel(providerId: String): String =
     Providers.byId(providerId)?.displayName
         ?: Providers.serverFreeLanes
             .firstOrNull { it.first == providerId }?.second
-        ?: providerId
+        // Raw fallback ids are untrusted text: safe charset only.
+        ?: sanitizeUsageId(providerId, 64).ifBlank { "unknown" }
 
 /**
  * Display name for a recorded model row. A site-free row whose
@@ -244,13 +281,18 @@ internal fun usageProviderLabel(providerId: String): String =
  * labelled with the lane name; a blank model is honestly
  * "(model not reported)". Pure.
  */
-internal fun usageModelLabel(providerId: String, model: String): String =
-    when {
-        model.isBlank() -> "(model not reported)"
-        model.startsWith("free:") ->
-            Providers.modelLabel(Providers.SITE_FREE.id, model)
-        else -> Providers.modelLabel(providerId, model)
+internal fun usageModelLabel(providerId: String, model: String): String {
+    // Stored models are already charset-restricted; sanitise
+    // again so a hand-built or legacy row cannot smuggle bidi
+    // or control characters into the dashboard.
+    val safeModel = sanitizeUsageId(model, 256)
+    return when {
+        safeModel.isBlank() -> "(model not reported)"
+        safeModel.startsWith("free:") ->
+            Providers.modelLabel(Providers.SITE_FREE.id, safeModel)
+        else -> Providers.modelLabel(providerId, safeModel)
     }
+}
 
 /**
  * Pure aggregation over the existing stores' snapshots, mirroring
@@ -443,6 +485,9 @@ internal fun buildUsageReport(
         ).coerceAtLeast(0L),
         tokenUsage = tokenAggregation,
         tokenLoadFailed = tokenUsage?.loadFailed == true,
+        tokenCorrupt = tokenUsage?.corrupt == true,
+        tokenDroppedAttempts = tokenUsage?.droppedAttempts ?: 0L,
+        tokenDroppedUnknown = tokenUsage?.droppedUnknown == true,
     )
 }
 
@@ -551,10 +596,15 @@ private class UsageDialog(private val context: Context) {
             label(
                 "Requests and tokens are counted for today " +
                     "(Pacific day — daily limits reset at midnight " +
-                    "Pacific). Remaining requests are estimates " +
-                    "from the daily limits the app assumes; " +
-                    "remaining tokens are Unknown — no provider " +
-                    "reports them to the app.",
+                    "Pacific), for the current account only. " +
+                    "Token totals cover recorded chat attempts " +
+                    "only — health checks, model discovery and " +
+                    "live-call turns are not recorded — so they " +
+                    "are a floor for all usage. Remaining " +
+                    "requests are estimates from the daily " +
+                    "limits the app assumes; remaining tokens " +
+                    "are Unknown — no provider reports them " +
+                    "to the app.",
                 13f,
                 textSecondary,
             ),
@@ -601,8 +651,8 @@ private class UsageDialog(private val context: Context) {
                 label(
                     "No API keys saved yet — add keys from the Keys " +
                         "screen. Until then, free lanes are used; " +
-                        "their recorded tokens show below and their " +
-                        "remaining quota is unknown.",
+                        "their recorded chat tokens show below and " +
+                        "their remaining quota is unknown.",
                     14f,
                     textPrimary,
                 ),
@@ -720,7 +770,7 @@ private class UsageDialog(private val context: Context) {
         // ---- Tokens by provider / model ---------------------------
         content.addView(
             label(
-                "Tokens today by provider and model",
+                "Recorded chat tokens today by provider and model",
                 15f, textPrimary, bold = true,
             ),
             matchWrap(topDp = 18),
@@ -741,15 +791,35 @@ private class UsageDialog(private val context: Context) {
         )
     }
 
-    private fun totalTokenLine(report: UsageReport): String = when {
-        report.tokenLoadFailed ->
-            "Tokens today: Unknown (usage history could not " +
-                "be read)"
-        report.tokenUsage == null ->
-            "Tokens today: Unknown (not loaded)"
-        report.tokenUsage.total.attempts == 0L ->
-            "Tokens today: none recorded yet"
-        else -> usageTokenLine(report.tokenUsage.total)
+    private fun totalTokenLine(report: UsageReport): String {
+        val droppedNote = when {
+            report.tokenDroppedAttempts > 0L ->
+                " • ${formatUsageCount(report.tokenDroppedAttempts)} " +
+                    "recorded chat attempt(s) were evicted at " +
+                    "the storage cap, so totals are a floor"
+            report.tokenDroppedUnknown ->
+                " • some earlier recorded chat attempts may " +
+                    "have been dropped at the storage cap, so " +
+                    "totals are a floor"
+            else -> ""
+        }
+        return when {
+            report.tokenCorrupt ->
+                "Recorded chat tokens today: Unknown (the " +
+                    "recorded usage history is corrupt and was " +
+                    "left untouched)"
+            report.tokenLoadFailed ->
+                "Recorded chat tokens today: Unknown (usage " +
+                    "history could not be read)"
+            report.tokenUsage == null ->
+                "Recorded chat tokens today: Unknown (not loaded)"
+            report.tokenUsage.total.attempts == 0L ->
+                "Recorded chat tokens today: none recorded " +
+                    "yet — a floor for all usage, non-chat " +
+                    "sends are not recorded$droppedNote"
+            else -> usageTokenLine(report.tokenUsage.total) +
+                droppedNote
+        }
     }
 
     /**
@@ -758,6 +828,11 @@ private class UsageDialog(private val context: Context) {
      * rotating models cannot flood the dialog).
      */
     private fun tokenSectionText(report: UsageReport): String {
+        if (report.tokenCorrupt) {
+            return "Unknown — the recorded usage history is " +
+                "corrupt and was left untouched. Remaining " +
+                "tokens: Unknown."
+        }
         if (report.tokenLoadFailed) {
             return "Unknown — the recorded usage history could " +
                 "not be read. Remaining tokens: Unknown."
@@ -766,9 +841,11 @@ private class UsageDialog(private val context: Context) {
             ?: return "Unknown — token usage was not loaded. " +
                 "Remaining tokens: Unknown."
         if (aggregation.byProvider.isEmpty()) {
-            return "No attempts recorded yet today. Tokens are " +
-                "recorded as the app makes requests; remaining " +
-                "tokens stay Unknown."
+            return "No chat attempts recorded yet today. " +
+                "Tokens are recorded as the app makes chat " +
+                "requests and are a floor for all usage; " +
+                "remaining tokens stay Unknown." +
+                droppedNote(report)
         }
         return buildString {
             for (providerRow in aggregation.byProvider) {
@@ -798,7 +875,22 @@ private class UsageDialog(private val context: Context) {
                 }
             }
             append("Remaining tokens: Unknown for every provider.")
+            append(droppedNote(report))
         }.trimEnd()
+    }
+
+    /** Storage-cap loss note for the token sections. */
+    private fun droppedNote(report: UsageReport): String = when {
+        report.tokenDroppedAttempts > 0L ->
+            "\n${formatUsageCount(report.tokenDroppedAttempts)} " +
+                "recorded chat attempt(s) were evicted at the " +
+                "storage cap; their tokens are missing, so " +
+                "these totals are a floor."
+        report.tokenDroppedUnknown ->
+            "\nSome earlier recorded chat attempts may have " +
+                "been dropped at the storage cap, so these " +
+                "totals are a floor."
+        else -> ""
     }
 
     private fun keyCard(row: UsageKeyRow, nowMs: Long): View {
@@ -819,13 +911,15 @@ private class UsageDialog(private val context: Context) {
         }
         val tokenLine = when {
             key.provider == KeyProvider.JINA ->
-                "Tokens today: not recorded (reader key, " +
-                    "not a model key)  •  Remaining: Unknown"
+                "Recorded chat tokens today: not recorded " +
+                    "(reader key, not a model key)  •  " +
+                    "Remaining: Unknown"
             row.tokens != null ->
                 usageTokenLine(row.tokens) +
                     "  •  Remaining tokens: Unknown"
             else ->
-                "Tokens today: none recorded yet on this key" +
+                "Recorded chat tokens today: none recorded " +
+                    "yet on this key — a floor for all usage" +
                     "  •  Remaining tokens: Unknown"
         }
         val lines = mutableListOf(
@@ -902,9 +996,9 @@ private class UsageDialog(private val context: Context) {
 
     private fun freeLaneLine(report: UsageReport): String {
         if (report.freeLanes.isEmpty()) {
-            return "Not checked yet. Recorded free-lane tokens " +
-                "show above; remaining quota: Unknown — free " +
-                "lanes report no per-user quota."
+            return "Not checked yet. Recorded free-lane chat " +
+                "tokens show above; remaining quota: Unknown " +
+                "— free lanes report no per-user quota."
         }
         val ok = report.freeLanes.count { it.status == HealthStatus.OK }
         val limited = report.freeLanes.count {
@@ -920,8 +1014,9 @@ private class UsageDialog(private val context: Context) {
             ?.let { " Last check: ${formatTime(it)}." } ?: ""
         return "${report.freeLanes.size} lane(s): $ok OK, " +
             "$limited rate-limited, $problems with problems.$checked " +
-            "Recorded free-lane tokens show above; remaining " +
-            "quota: Unknown — free lanes report no per-user quota."
+            "Recorded free-lane chat tokens show above; " +
+            "remaining quota: Unknown — free lanes report " +
+            "no per-user quota."
     }
 
     // ------------------------------------------------------------ views
