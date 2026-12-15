@@ -226,7 +226,8 @@ class GitHubFenceTest {
         )) {
             assertFalse("expected plain path: $path", isExecutableConfigPath(path))
         }
-        // Per-flag granularity for the confirmation card (pass-3 H1).
+        // Per-flag granularity for the fence flags (pass-3 H1;
+        // internal confirm_* flags, not a user card).
         assertEquals(
             listOf("package.json"),
             executableConfigPathsIn(listOf("src/App.tsx", "package.json")),
@@ -420,7 +421,8 @@ class GitHubFenceTest {
     /** Pass-3 H4: PR diff fence (secret, rename, 300-cap). */
     @Test
     fun pullRequestDiffFence() {
-        // Plain diff passes; executable needs confirmation.
+        // Plain diff passes; executable needs the internal
+        // confirm_executable_config fence flag (no user card).
         requirePullRequestDiffAllowed(
             listOf(GitHubChangedFile("src/App.tsx")),
             confirmExecutableConfig = false,
@@ -454,7 +456,7 @@ class GitHubFenceTest {
                 assertTrue(expected.message!!.contains("secret"))
             }
         }
-        // At the compare cap the diff is unknown: confirmation required.
+        // At the compare cap the diff is unknown: fence flag required.
         val big = (1..300).map { GitHubChangedFile("src/file$it.kt") }
         try {
             requirePullRequestDiffAllowed(big, confirmExecutableConfig = false)
@@ -1325,7 +1327,7 @@ class GitHubPass4Test {
         )) {
             assertTrue(parseCompareChangedFiles(bad).unknownDiff)
         }
-        // Unknown diff needs confirmation; secret still refused.
+        // Unknown diff needs the fence flag; secret still refused.
         try {
             requirePullRequestDiffAllowed(
                 ok.files,

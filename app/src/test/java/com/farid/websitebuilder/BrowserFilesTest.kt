@@ -715,7 +715,8 @@ class BrowserFilesTest {
             // Note: delete-keyboard / cancellation-policy tokenise to
             // delete/cancellation; only exact tokens count, and
             // "cancellation" is not one. "delete" in a product slug does
-            // match by design (fail towards confirming).
+            // match by design (fail towards classifying the link
+            // state-changing, never towards a card).
             if ("delete-keyboard" in url) continue
             assertFalse(url, BrowserController.looksStateChanging(url))
         }

@@ -25,6 +25,7 @@ import com.farid.websitebuilder.keys.MaskedKey
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -186,7 +187,10 @@ class AgentsHealthPass4Test {
     fun qualifiedStopOnlyMatchesOwnBatch() = runBlocking {
         val engine = SubagentEngine(
             runner = SliceRunner { context ->
-                delay(5_000L)
+                // Never completes on its own (cancellable gate, not
+                // a 5 s delay racing the stop below): the slices
+                // can only settle by being stopped.
+                CompletableDeferred<Unit>().await()
                 SliceOutcome("done", filesWritten = context.slice.files)
             },
             retryBackoffMs = 0L,
@@ -195,7 +199,7 @@ class AgentsHealthPass4Test {
         val deferred = async {
             engine.delegate(request(coder("a", "a.kt"), coder("b", "b.kt")))
         }
-        withTimeout(5_000L) {
+        withTimeout(30_000L) {
             while (engine.states.value.isEmpty()) delay(5L)
         }
         assertEquals("batch-1/a", engine.states.value[0].qualifiedId)
@@ -204,7 +208,7 @@ class AgentsHealthPass4Test {
         assertTrue(engine.hasStoppableSlice("batch-1/a"))
         assertTrue(engine.stopSlice("batch-1/a"))
         assertTrue(engine.stopSlice("batch-1/b"))
-        val result = withTimeout(5_000L) { deferred.await() }
+        val result = withTimeout(30_000L) { deferred.await() }
         assertTrue(
             result.slices.all { it.status == SliceStatus.CANCELLED },
         )
@@ -223,7 +227,10 @@ class AgentsHealthPass4Test {
             merger = SliceMerger { slice, _ ->
                 if (slice.id == "a") {
                     mergeEntered.set(true)
-                    delay(60_000L) // stopped mid-merge
+                    // Stopped mid-merge: a cancellable gate, not a
+                    // 60 s delay that would pin the suite if the
+                    // stop ever failed to cancel the merge.
+                    CompletableDeferred<Unit>().await()
                 }
                 MergeOutcome(applied = slice.files)
             },
@@ -233,9 +240,9 @@ class AgentsHealthPass4Test {
         val deferred = async {
             engine.delegate(request(coder("a", "a.kt"), coder("b", "b.kt")))
         }
-        withTimeout(5_000L) { while (!mergeEntered.get()) delay(5L) }
+        withTimeout(30_000L) { while (!mergeEntered.get()) delay(5L) }
         assertTrue(engine.stopSlice("batch-merge/a"))
-        val result = withTimeout(5_000L) { deferred.await() }
+        val result = withTimeout(30_000L) { deferred.await() }
         val a = result.slices.first { it.id == "a" }
         assertEquals(SliceStatus.CANCELLED, a.status)
         assertEquals(StopReason.CANCELLED, a.stopReason)

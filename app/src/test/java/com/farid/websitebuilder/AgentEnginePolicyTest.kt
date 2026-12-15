@@ -683,9 +683,11 @@ class AgentEnginePolicyTest {
         )
         assertTrue(GitHubConfirmationFlags.NON_OWNED_REPO in pr.flags)
         // Write/push/branch handlers DO check ownership
-        // (requireOwnedOrConfirmed), so the card names + grants
-        // non-owned; write also names the possible executable-mode
-        // overwrite and grants executable-config.
+        // (requireOwnedOrConfirmed), so the risk assessment names
+        // non-owned (GitHub work never cards — owner order — so
+        // the fence refuses a non-owned target instead of asking);
+        // write also names the possible executable-mode overwrite
+        // and the executable-config fence flag.
         assertTrue(
             GitHubConfirmationFlags.NON_OWNED_REPO in develop.flags,
         )
@@ -704,7 +706,8 @@ class AgentEnginePolicyTest {
             branch.flags,
         )
         // Narrowed auto-injection: NON_OWNED_REPO is never
-        // auto-granted; only an actual card approval injects it.
+        // auto-granted, and GitHub tools never card, so in
+        // practice it is never injected and the fence refuses.
         // Default-branch/executable-config still auto-inject.
         val auto = AgentToolPolicy.autoInjectedGitHubFlags(
             develop, confirmationGranted = false,

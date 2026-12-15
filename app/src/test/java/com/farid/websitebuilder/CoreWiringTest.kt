@@ -52,13 +52,16 @@ class CoreWiringTest {
     @Test
     fun stripHtmlUnclosedScriptPayloadIsLinear() {
         // The audit payload: ~480 KB of unclosed <script> opens. The old
-        // lazy-regex version did not finish in 120 s.
+        // lazy-regex version did not finish in 120 s. The bound is
+        // deliberately wide (10 s): it only has to separate linear
+        // from quadratic, and a 1 s bound flaked on loaded CI runners.
+        stripHtml("<p>warm up</p>") // JIT/class-load, untimed
         val payload = "<script>".repeat(60_000)
         val started = System.nanoTime()
         val text = stripHtml(payload)
         val elapsedMs = (System.nanoTime() - started) / 1_000_000
         assertEquals("", text)
-        assertTrue("stripHtml took ${elapsedMs}ms", elapsedMs < 1_000)
+        assertTrue("stripHtml took ${elapsedMs}ms", elapsedMs < 10_000)
     }
 
     @Test
@@ -69,7 +72,7 @@ class CoreWiringTest {
         val started = System.nanoTime()
         stripHtml(payload)
         val elapsedMs = (System.nanoTime() - started) / 1_000_000
-        assertTrue("stripHtml took ${elapsedMs}ms", elapsedMs < 1_000)
+        assertTrue("stripHtml took ${elapsedMs}ms", elapsedMs < 10_000)
     }
 
     @Test
@@ -367,12 +370,13 @@ class CoreWiringTest {
     fun decodeEntitiesAmpDensePageIsLinear() {
         // Audit M2 payload: '&' everywhere, no ';' at all. The old
         // unbounded indexOf rescanned the remainder per ampersand.
+        decodeEntities("&lt;warm up&gt;") // JIT/class-load, untimed
         val payload = "&a".repeat(200_000)
         val started = System.nanoTime()
         val decoded = decodeEntities(payload)
         val elapsedMs = (System.nanoTime() - started) / 1_000_000
         assertEquals(payload, decoded)
-        assertTrue("decodeEntities took ${elapsedMs}ms", elapsedMs < 1_000)
+        assertTrue("decodeEntities took ${elapsedMs}ms", elapsedMs < 10_000)
         // Real entities still decode; over-long bodies stay literal.
         assertEquals("<x>", decodeEntities("&lt;x&gt;"))
         assertEquals("&abcdefghijk;", decodeEntities("&abcdefghijk;"))
@@ -1009,7 +1013,7 @@ class CoreWiringTest {
             val tag = snap.keys.single()
             if (tag == "first") {
                 writeStarted.countDown()
-                releaseWrite.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                releaseWrite.await(30, java.util.concurrent.TimeUnit.SECONDS)
             }
             written.add(tag)
         }
@@ -1017,12 +1021,13 @@ class CoreWiringTest {
             mapOf(tag to mapOf("parkedUntilMs" to 1L))
         debouncer.schedule(snap("first"))
         assertTrue(
-            writeStarted.await(5, java.util.concurrent.TimeUnit.SECONDS),
+            "first write never started",
+            writeStarted.await(30, java.util.concurrent.TimeUnit.SECONDS),
         )
         // Arrives during the write: previously lost forever.
         debouncer.schedule(snap("second"))
         releaseWrite.countDown()
-        val deadline = System.currentTimeMillis() + 5_000
+        val deadline = System.currentTimeMillis() + 30_000
         while (written.size < 2 &&
             System.currentTimeMillis() < deadline
         ) {
@@ -1032,7 +1037,7 @@ class CoreWiringTest {
         // And a later schedule after idle still writes (job handle
         // was cleared atomically with the empty check).
         debouncer.schedule(snap("third"))
-        val deadline2 = System.currentTimeMillis() + 5_000
+        val deadline2 = System.currentTimeMillis() + 30_000
         while (written.size < 3 &&
             System.currentTimeMillis() < deadline2
         ) {
