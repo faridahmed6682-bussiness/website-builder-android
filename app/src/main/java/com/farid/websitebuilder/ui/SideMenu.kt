@@ -610,14 +610,10 @@ class SideMenuView(
     private val COLOR_TERTIARY_CONTAINER: Int =
         themeColor(R.color.tertiary_container)
     private val COLOR_SURFACE: Int = themeColor(R.color.surface)
-    private val COLOR_SURFACE_CONTAINER_LOW: Int =
-        themeColor(R.color.surface_container_low)
     private val COLOR_SURFACE_CONTAINER: Int =
         themeColor(R.color.surface_container)
     private val COLOR_SURFACE_CONTAINER_HIGH: Int =
         themeColor(R.color.surface_container_high)
-    private val COLOR_OUTLINE_VARIANT: Int =
-        themeColor(R.color.outline_variant)
     private val COLOR_DIVIDER: Int = themeColor(R.color.divider)
     private val COLOR_TEXT_PRIMARY: Int = themeColor(R.color.text_primary)
     private val COLOR_TEXT_SECONDARY: Int =
@@ -696,11 +692,7 @@ class SideMenuView(
         val searchRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundedStroked(
-                COLOR_SURFACE_CONTAINER_LOW,
-                COLOR_OUTLINE_VARIANT,
-                radiusDp = 14,
-            )
+            background = rounded(COLOR_SURFACE_CONTAINER, radiusDp = 12)
             setPaddingRelative(dp(12), 0, dp(4), 0)
             minimumHeight = dp(48)
         }
@@ -873,25 +865,12 @@ class SideMenuView(
         val settingsRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = StateListDrawable().apply {
-                addState(
-                    intArrayOf(android.R.attr.state_pressed),
-                    rounded(COLOR_SURFACE_CONTAINER_HIGH, radiusDp = 12),
-                )
-                addState(
-                    intArrayOf(),
-                    roundedStroked(
-                        COLOR_SURFACE_CONTAINER_LOW,
-                        COLOR_OUTLINE_VARIANT,
-                        radiusDp = 12,
-                    ),
-                )
-            }
+            background = pressedBackground(radiusDp = 12)
             isClickable = true
             isFocusable = true
             contentDescription = "Settings"
             minimumHeight = dp(48)
-            setPaddingRelative(dp(12), 0, dp(12), 0)
+            setPaddingRelative(dp(10), 0, dp(10), 0)
             setOnClickListener {
                 val hook = callbacks.onSettings
                 if (hook != null) {
@@ -1820,11 +1799,7 @@ class SideMenuView(
             minimumHeight = dp(56)
             setPaddingRelative(dp(8), dp(6), dp(8), dp(6))
             background = if (selected) {
-                roundedStroked(
-                    COLOR_PRIMARY_CONTAINER,
-                    COLOR_PRIMARY,
-                    radiusDp = 12,
-                )
+                rounded(COLOR_SURFACE_CONTAINER_HIGH, radiusDp = 12)
             } else {
                 pressedBackground(radiusDp = 12)
             }
@@ -1841,12 +1816,7 @@ class SideMenuView(
         )
         val texts = LinearLayout(context).apply { orientation = VERTICAL }
         texts.addView(
-            label(
-                title,
-                14f,
-                titleColor ?: if (selected) COLOR_ON_PRIMARY_CONTAINER else COLOR_TEXT_PRIMARY,
-                bold = selected,
-            )
+            label(title, 14f, titleColor ?: COLOR_TEXT_PRIMARY, bold = selected)
         )
         texts.addView(label(subtitle, 11f, COLOR_TEXT_SECONDARY))
         row.addView(
@@ -1965,17 +1935,6 @@ class SideMenuView(
             cornerRadius = dp(radiusDp).toFloat()
             setColor(color)
         }
-
-    private fun roundedStroked(
-        color: Int,
-        strokeColor: Int,
-        radiusDp: Int,
-    ): GradientDrawable = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        cornerRadius = dp(radiusDp).toFloat()
-        setColor(color)
-        setStroke(dp(1), strokeColor)
-    }
 
     private fun pressedBackground(radiusDp: Int): StateListDrawable =
         StateListDrawable().apply {

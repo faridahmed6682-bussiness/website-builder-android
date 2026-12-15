@@ -368,14 +368,13 @@ class CallPanel private constructor(
             // Rounded-top sheet: chat remains visible above the panel.
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(color(R.color.surface), color(R.color.surface_container)),
+                intArrayOf(color(R.color.surface), color(R.color.primary_container)),
             ).apply {
                 cornerRadii = floatArrayOf(
                     dp(24).toFloat(), dp(24).toFloat(),
                     dp(24).toFloat(), dp(24).toFloat(),
                     0f, 0f, 0f, 0f,
                 )
-                setStroke(dp(1), color(R.color.outline_variant))
             }
             elevation = dp(12).toFloat()
             // Keep taps from falling through to the chat below.
@@ -492,17 +491,15 @@ class CallPanel private constructor(
         // Big tap-to-talk button
         tapButton = Button(activity).apply {
             textSize = 15f
-            typeface = Typeface.DEFAULT_BOLD
-            isAllCaps = false
             minWidth = 0
             minimumWidth = 0
-            setTextColor(color(R.color.on_primary))
-            background = rounded(color(R.color.primary), 24)
+            setTextColor(color(R.color.on_primary_container))
+            background = rounded(color(R.color.primary_container), 28)
             setOnClickListener { onTapToTalk() }
         }
         root.addView(tapButton, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(48),
-        ).apply { topMargin = dp(10); bottomMargin = dp(10) })
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(40),
+        ).apply { topMargin = dp(8); bottomMargin = dp(8) })
 
         // Mute | Speaker | End call
         val controls = LinearLayout(activity).apply {
@@ -550,14 +547,11 @@ class CallPanel private constructor(
     ): Triple<Button, TextView, LinearLayout> {
         val button = Button(activity).apply {
             text = glyph
-            textSize = 22f
+            textSize = 24f
             minWidth = 0
             minimumWidth = 0
             setPadding(0, 0, 0, 0)
-            background = ovalStroked(
-                color(R.color.surface_container_high),
-                color(R.color.outline_variant),
-            )
+            background = oval(color(R.color.surface_container_high))
             contentDescription = label
             setOnClickListener { onClick() }
         }
@@ -571,7 +565,7 @@ class CallPanel private constructor(
         val column = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            addView(button, LinearLayout.LayoutParams(dp(52), dp(52)))
+            addView(button, LinearLayout.LayoutParams(dp(48), dp(48)))
             addView(labelView, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -710,15 +704,11 @@ class CallPanel private constructor(
         }
 
         muteButton.text = if (state.muted) "🔇" else "🎤"
-        muteButton.background = ovalStroked(
+        muteButton.background = oval(
             color(
                 if (state.muted) R.color.primary_container
                 else R.color.surface_container_high
-            ),
-            color(
-                if (state.muted) R.color.primary
-                else R.color.outline_variant
-            ),
+            )
         )
         muteLabel.text = activity.getString(
             if (state.muted) R.string.call_unmute else R.string.call_mute
@@ -727,15 +717,11 @@ class CallPanel private constructor(
 
         val speakerOn = isSpeakerOn()
         speakerButton.text = if (speakerOn) "🔊" else "🔈"
-        speakerButton.background = ovalStroked(
+        speakerButton.background = oval(
             color(
                 if (speakerOn) R.color.primary_container
                 else R.color.surface_container_high
-            ),
-            color(
-                if (speakerOn) R.color.primary
-                else R.color.outline_variant
-            ),
+            )
         )
         speakerButton.contentDescription = activity.getString(
             if (speakerOn) R.string.call_speaker_on else R.string.call_speaker_off
@@ -1051,13 +1037,6 @@ class CallPanel private constructor(
         GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(fill)
-        }
-
-    private fun ovalStroked(fill: Int, stroke: Int): GradientDrawable =
-        GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(fill)
-            setStroke(dp(1), stroke)
         }
 
     private fun rounded(fill: Int, radiusDp: Int): GradientDrawable =

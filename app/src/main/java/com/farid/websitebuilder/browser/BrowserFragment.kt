@@ -616,91 +616,29 @@ class BrowserFragment : Fragment() {
             )
         }
 
-        val density = context.resources.displayMetrics.density
-        fun bdp(v: Int): Int = (v * density).toInt()
-        fun navDrawable(): android.graphics.drawable.GradientDrawable =
-            android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                cornerRadius = 12f * density
-                setColor(androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.surface_container))
-                setStroke(
-                    bdp(1).coerceAtLeast(1),
-                    androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.outline_variant),
-                )
-            }
-        fun actionPill(fillRes: Int, strokeRes: Int? = null): android.graphics.drawable.GradientDrawable =
-            android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                cornerRadius = 12f * density
-                setColor(androidx.core.content.ContextCompat.getColor(context, fillRes))
-                if (strokeRes != null) {
-                    setStroke(
-                        bdp(1).coerceAtLeast(1),
-                        androidx.core.content.ContextCompat.getColor(context, strokeRes),
-                    )
-                }
-            }
-
         // ---- toolbar: back / forward / reload / address / go
         val toolbar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.surface))
-            setPadding(bdp(8), bdp(8), bdp(8), bdp(8))
         }
         backButton = Button(context).apply {
             text = "‹"
-            textSize = 18f
-            isAllCaps = false
-            setPadding(0, 0, 0, 0)
-            minWidth = 0
-            minimumWidth = 0
-            setTextColor(androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.text_primary))
-            background = navDrawable()
             contentDescription = "Back"
             setOnClickListener { controller?.backUser(); refreshNavButtons() }
         }
         forwardButton = Button(context).apply {
             text = "›"
-            textSize = 18f
-            isAllCaps = false
-            setPadding(0, 0, 0, 0)
-            minWidth = 0
-            minimumWidth = 0
-            setTextColor(androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.text_primary))
-            background = navDrawable()
             contentDescription = "Forward"
             setOnClickListener { controller?.forwardUser(); refreshNavButtons() }
         }
         val reloadButton = Button(context).apply {
             text = "↻"
-            textSize = 17f
-            isAllCaps = false
-            setPadding(0, 0, 0, 0)
-            minWidth = 0
-            minimumWidth = 0
-            setTextColor(androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.text_primary))
-            background = navDrawable()
             contentDescription = "Reload"
             setOnClickListener { controller?.reloadUser() }
         }
         addressBar = EditText(context).apply {
             hint = "Address or search (DuckDuckGo)"
-            textSize = 14f
             isSingleLine = true
-            minHeight = bdp(48)
-            setPadding(bdp(14), bdp(10), bdp(14), bdp(10))
-            setTextColor(androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.text_primary))
-            setHintTextColor(androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.text_hint))
-            background = android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                cornerRadius = 22f * density
-                setColor(androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.surface_container_low))
-                setStroke(
-                    bdp(1).coerceAtLeast(1),
-                    androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.outline_variant),
-                )
-            }
             imeOptions = EditorInfo.IME_ACTION_GO
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI or
@@ -716,58 +654,28 @@ class BrowserFragment : Fragment() {
         }
         val goButton = Button(context).apply {
             text = "Go"
-            textSize = 13f
-            isAllCaps = false
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            minWidth = 0
-            minimumWidth = 0
-            setPadding(bdp(14), 0, bdp(14), 0)
-            setTextColor(androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.on_primary))
-            background = android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                cornerRadius = 22f * density
-                setColor(androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.primary))
-            }
             setOnClickListener { goToAddress() }
         }
-        val navBtnLp = { rightGap: Int ->
-            LinearLayout.LayoutParams(bdp(48), bdp(48)).apply { marginEnd = rightGap }
-        }
-        toolbar.addView(backButton, navBtnLp(bdp(4)))
-        toolbar.addView(forwardButton, navBtnLp(bdp(4)))
-        toolbar.addView(reloadButton, navBtnLp(bdp(6)))
+        toolbar.addView(backButton)
+        toolbar.addView(forwardButton)
+        toolbar.addView(reloadButton)
         toolbar.addView(
             addressBar,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
         )
-        toolbar.addView(
-            goButton,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, bdp(48)).apply {
-                marginStart = bdp(6)
-            },
-        )
+        toolbar.addView(goButton)
         root.addView(toolbar)
-
-        root.addView(
-            View(context).apply {
-                setBackgroundColor(androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.divider))
-            },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, bdp(1).coerceAtLeast(1)),
-        )
 
         progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
             isIndeterminate = false
             max = 100
-            progressTintList = android.content.res.ColorStateList.valueOf(
-                androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.primary),
-            )
             visibility = View.GONE
         }
         root.addView(
             progressBar,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                bdp(3).coerceAtLeast(2),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
             ),
         )
 
@@ -779,93 +687,58 @@ class BrowserFragment : Fragment() {
         // shrunk so large font scales cannot clip them either).
         val takeoverSection = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(bdp(12), bdp(10), bdp(12), bdp(10))
-            background = android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                cornerRadius = 14f * density
-                setColor(androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.surface_container_low))
-                setStroke(
-                    bdp(1).coerceAtLeast(1),
-                    androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.outline_variant),
-                )
-            }
         }
         takeoverNote = TextView(context).apply {
             text = NOTE_AGENT_DRIVING
-            textSize = 12f
-            setTextColor(androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.text_secondary))
         }
-        val buttonPadH = bdp(8)
+        val buttonPadH = (8 * context.resources.displayMetrics.density).toInt()
         takeoverButton = Button(context).apply {
             text = "Take over"
-            textSize = 13f
-            isAllCaps = false
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
             minWidth = 0
             minimumWidth = 0
-            setPadding(buttonPadH, 0, buttonPadH, 0)
-            setTextColor(androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.on_primary))
-            background = actionPill(com.farid.websitebuilder.R.color.primary)
+            setPadding(buttonPadH, paddingTop, buttonPadH, paddingBottom)
             setOnClickListener { toggleTakeover() }
         }
         val cookiesButton = Button(context).apply {
             text = "Cookies"
-            textSize = 13f
-            isAllCaps = false
             contentDescription = "Saved sign-ins: import cookies.txt or clear them"
             minWidth = 0
             minimumWidth = 0
-            setPadding(buttonPadH, 0, buttonPadH, 0)
-            setTextColor(androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.on_secondary_container))
-            background = actionPill(
-                com.farid.websitebuilder.R.color.secondary_container,
-                com.farid.websitebuilder.R.color.btn_tonal_stroke,
-            )
+            setPadding(buttonPadH, paddingTop, buttonPadH, paddingBottom)
             setOnClickListener { showCookiesMenu() }
         }
         val sitesButton = Button(context).apply {
             text = "Sites"
-            textSize = 13f
-            isAllCaps = false
             contentDescription =
                 "Always-allowed sites and approvals history"
             minWidth = 0
             minimumWidth = 0
-            setPadding(buttonPadH, 0, buttonPadH, 0)
-            setTextColor(androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.on_secondary_container))
-            background = actionPill(
-                com.farid.websitebuilder.R.color.secondary_container,
-                com.farid.websitebuilder.R.color.btn_tonal_stroke,
-            )
+            setPadding(buttonPadH, paddingTop, buttonPadH, paddingBottom)
             setOnClickListener { showAllowedSitesMenu() }
         }
         val takeoverButtons = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        fun takeoverBtnParams(marginEndDp: Int = 6) = LinearLayout.LayoutParams(
-            0,
-            bdp(48),
-            1f,
-        ).apply { marginEnd = bdp(marginEndDp) }
-        takeoverButtons.addView(takeoverButton, takeoverBtnParams(6))
-        takeoverButtons.addView(sitesButton, takeoverBtnParams(6))
-        takeoverButtons.addView(cookiesButton, takeoverBtnParams(0))
+        val buttonParams = {
+            LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f,
+            )
+        }
+        takeoverButtons.addView(takeoverButton, buttonParams())
+        takeoverButtons.addView(sitesButton, buttonParams())
+        takeoverButtons.addView(cookiesButton, buttonParams())
         takeoverSection.addView(
             takeoverNote,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = bdp(8) },
+            ),
         )
         takeoverSection.addView(takeoverButtons)
-        root.addView(
-            takeoverSection,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { setMargins(bdp(10), bdp(8), bdp(10), bdp(4)) },
-        )
+        root.addView(takeoverSection)
         // Honest residual (audit M12): WebSocket/WebRTC traffic does not
         // pass the request gate, so a public page may still attempt
         // local-network connections the browser cannot see or block.
@@ -874,8 +747,6 @@ class BrowserFragment : Fragment() {
                 text = "Note: websites may still try local-network connections " +
                     "(WebSocket) that this browser cannot see or block."
                 textSize = 11f
-                setTextColor(androidx.core.content.ContextCompat.getColor(context, com.farid.websitebuilder.R.color.text_hint))
-                setPadding(bdp(12), bdp(2), bdp(12), bdp(6))
             }
         )
 
@@ -1251,15 +1122,6 @@ class BrowserFragment : Fragment() {
         val paused = controller?.paused == true
         takeoverButton?.text = if (paused) "Give back" else "Take over"
         takeoverNote?.text = if (paused) NOTE_USER_DRIVING else NOTE_AGENT_DRIVING
-        val ctx = context ?: return
-        val bg = takeoverButton?.background as? android.graphics.drawable.GradientDrawable
-        if (paused) {
-            bg?.setColor(androidx.core.content.ContextCompat.getColor(ctx, com.farid.websitebuilder.R.color.warning_container))
-            takeoverButton?.setTextColor(androidx.core.content.ContextCompat.getColor(ctx, com.farid.websitebuilder.R.color.on_warning_container))
-        } else {
-            bg?.setColor(androidx.core.content.ContextCompat.getColor(ctx, com.farid.websitebuilder.R.color.primary))
-            takeoverButton?.setTextColor(androidx.core.content.ContextCompat.getColor(ctx, com.farid.websitebuilder.R.color.on_primary))
-        }
     }
 
     private fun takeoverPrefs() =

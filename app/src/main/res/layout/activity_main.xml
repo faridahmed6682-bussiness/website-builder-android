@@ -19,8 +19,7 @@
         <!-- Top bar -->
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="@dimen/toolbar_height"
-            android:background="@color/surface"
+            android:layout_height="56dp"
             android:gravity="center_vertical"
             android:orientation="horizontal"
             android:paddingStart="6dp"
@@ -99,20 +98,17 @@
             <TextView
                 android:id="@+id/tvStatus"
                 android:layout_width="wrap_content"
-                android:maxWidth="96dp"
+                android:maxWidth="88dp"
                 android:minWidth="48dp"
                 android:layout_height="wrap_content"
                 android:minHeight="48dp"
-                android:layout_marginEnd="2dp"
-                android:background="@drawable/bg_pill_badge"
                 android:gravity="center"
-                android:paddingStart="10dp"
-                android:paddingEnd="10dp"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
                 android:ellipsize="end"
                 android:maxLines="1"
                 android:textColor="@color/text_secondary"
-                android:textSize="11sp"
-                android:textStyle="bold" />
+                android:textSize="11sp" />
 
             <!-- Only live-call entry: icon only, no large button/panel. Tap starts
                  the call and opens ui/CallPanel; during a call, tap reopens
@@ -145,20 +141,14 @@
             android:layout_width="match_parent"
             android:layout_height="48dp"
             android:background="@color/surface"
+            android:elevation="1dp"
             app:tabGravity="start"
-            app:tabIndicator="@drawable/bg_tab_indicator"
             app:tabIndicatorColor="@color/primary"
-            app:tabIndicatorFullWidth="false"
-            app:tabIndicatorHeight="3dp"
+            app:tabIndicatorHeight="2dp"
             app:tabMode="scrollable"
             app:tabRippleColor="@color/ripple"
             app:tabSelectedTextColor="@color/primary"
             app:tabTextColor="@color/text_secondary" />
-
-        <View
-            android:layout_width="match_parent"
-            android:layout_height="1dp"
-            android:background="@color/divider" />
 
         <FrameLayout
             android:layout_width="match_parent"
@@ -179,207 +169,35 @@
                     android:paddingTop="8dp"
                     android:paddingBottom="8dp" />
 
-                <ScrollView
+                <LinearLayout
                     android:id="@+id/emptyChat"
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
-                    android:clipToPadding="false"
-                    android:fillViewport="true">
+                    android:gravity="center"
+                    android:orientation="vertical"
+                    android:padding="28dp">
 
-                    <LinearLayout
-                        android:layout_width="match_parent"
+                    <TextView
+                        android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:gravity="center_horizontal"
-                        android:orientation="vertical"
-                        android:paddingStart="20dp"
-                        android:paddingEnd="20dp"
-                        android:paddingTop="28dp"
-                        android:paddingBottom="24dp">
+                        android:gravity="center"
+                        android:text="@string/empty_title"
+                        android:textColor="@color/text_primary"
+                        android:textSize="20sp"
+                        android:textStyle="bold" />
 
-                        <ImageView
-                            android:layout_width="48dp"
-                            android:layout_height="48dp"
-                            android:background="@drawable/bg_pill_badge"
-                            android:contentDescription="@string/app_name"
-                            android:padding="11dp"
-                            android:src="@drawable/ic_sparkle" />
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="12dp"
-                            android:background="@drawable/bg_pill_badge"
-                            android:letterSpacing="0.06"
-                            android:paddingStart="10dp"
-                            android:paddingEnd="10dp"
-                            android:paddingTop="4dp"
-                            android:paddingBottom="4dp"
-                            android:text="@string/empty_badge"
-                            android:textColor="@color/primary"
-                            android:textSize="11sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="12dp"
-                            android:gravity="center"
-                            android:text="@string/empty_title"
-                            android:textColor="@color/text_primary"
-                            android:textSize="22sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="8dp"
-                            android:fontFamily="sans-serif"
-                            android:gravity="center"
-                            android:includeFontPadding="true"
-                            android:lineSpacingMultiplier="1.35"
-                            android:text="@string/empty_body"
-                            android:textColor="@color/text_secondary"
-                            android:textSize="14sp" />
-
-                        <!-- Starter Prompt Card 1 -->
-                        <LinearLayout
-                            android:id="@+id/cardStarter1"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="20dp"
-                            android:background="@drawable/bg_starter_card"
-                            android:clickable="true"
-                            android:focusable="true"
-                            android:gravity="center_vertical"
-                            android:minHeight="48dp"
-                            android:orientation="horizontal"
-                            android:padding="14dp">
-
-                            <LinearLayout
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:orientation="vertical">
-
-                                <TextView
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:text="@string/starter_1_title"
-                                    android:textColor="@color/text_primary"
-                                    android:textSize="14sp"
-                                    android:textStyle="bold" />
-
-                                <TextView
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:layout_marginTop="2dp"
-                                    android:text="@string/starter_1_desc"
-                                    android:textColor="@color/text_secondary"
-                                    android:textSize="12sp" />
-                            </LinearLayout>
-
-                            <ImageView
-                                android:layout_width="20dp"
-                                android:layout_height="20dp"
-                                android:layout_marginStart="10dp"
-                                android:importantForAccessibility="no"
-                                android:src="@drawable/ic_arrow_forward"
-                                app:tint="@color/primary" />
-                        </LinearLayout>
-
-                        <!-- Starter Prompt Card 2 -->
-                        <LinearLayout
-                            android:id="@+id/cardStarter2"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="10dp"
-                            android:background="@drawable/bg_starter_card"
-                            android:clickable="true"
-                            android:focusable="true"
-                            android:gravity="center_vertical"
-                            android:minHeight="48dp"
-                            android:orientation="horizontal"
-                            android:padding="14dp">
-
-                            <LinearLayout
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:orientation="vertical">
-
-                                <TextView
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:text="@string/starter_2_title"
-                                    android:textColor="@color/text_primary"
-                                    android:textSize="14sp"
-                                    android:textStyle="bold" />
-
-                                <TextView
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:layout_marginTop="2dp"
-                                    android:text="@string/starter_2_desc"
-                                    android:textColor="@color/text_secondary"
-                                    android:textSize="12sp" />
-                            </LinearLayout>
-
-                            <ImageView
-                                android:layout_width="20dp"
-                                android:layout_height="20dp"
-                                android:layout_marginStart="10dp"
-                                android:importantForAccessibility="no"
-                                android:src="@drawable/ic_arrow_forward"
-                                app:tint="@color/primary" />
-                        </LinearLayout>
-
-                        <!-- Starter Prompt Card 3 -->
-                        <LinearLayout
-                            android:id="@+id/cardStarter3"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="10dp"
-                            android:background="@drawable/bg_starter_card"
-                            android:clickable="true"
-                            android:focusable="true"
-                            android:gravity="center_vertical"
-                            android:minHeight="48dp"
-                            android:orientation="horizontal"
-                            android:padding="14dp">
-
-                            <LinearLayout
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:orientation="vertical">
-
-                                <TextView
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:text="@string/starter_3_title"
-                                    android:textColor="@color/text_primary"
-                                    android:textSize="14sp"
-                                    android:textStyle="bold" />
-
-                                <TextView
-                                    android:layout_width="match_parent"
-                                    android:layout_height="wrap_content"
-                                    android:layout_marginTop="2dp"
-                                    android:text="@string/starter_3_desc"
-                                    android:textColor="@color/text_secondary"
-                                    android:textSize="12sp" />
-                            </LinearLayout>
-
-                            <ImageView
-                                android:layout_width="20dp"
-                                android:layout_height="20dp"
-                                android:layout_marginStart="10dp"
-                                android:importantForAccessibility="no"
-                                android:src="@drawable/ic_arrow_forward"
-                                app:tint="@color/primary" />
-                        </LinearLayout>
-                    </LinearLayout>
-                </ScrollView>
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:gravity="center"
+                        android:fontFamily="sans-serif"
+                        android:includeFontPadding="true"
+                        android:lineSpacingMultiplier="1.35"
+                        android:text="@string/empty_body"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="15sp" />
+                </LinearLayout>
 
                 <!-- In-chat browser card: when the agent browses, this
                      compact card overlays the top of the chat instead
@@ -434,7 +252,7 @@
                             android:contentDescription="@string/browser_card_close"
                             android:padding="12dp"
                             android:scaleType="centerInside"
-                            android:src="@drawable/ic_close"
+                            android:src="@android:drawable/ic_menu_close_clear_cancel"
                             app:tint="@color/text_secondary" />
                     </LinearLayout>
 
@@ -751,17 +569,11 @@
                 android:layout_width="wrap_content"
                 android:layout_height="48dp"
                 android:layout_marginStart="8dp"
-                android:minWidth="76dp"
-                android:paddingStart="14dp"
-                android:paddingEnd="14dp"
+                android:minWidth="72dp"
                 android:ellipsize="end"
                 android:maxLines="1"
                 android:text="@string/send"
-                android:textSize="14sp"
-                app:icon="@drawable/ic_send"
-                app:iconGravity="textEnd"
-                app:iconPadding="6dp"
-                app:iconSize="16dp" />
+                android:textSize="14sp" />
         </LinearLayout>
     </LinearLayout>
 

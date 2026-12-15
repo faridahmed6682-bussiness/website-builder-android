@@ -1637,22 +1637,18 @@ class ChatAdapter(
                     val button = Button(ctx).apply {
                         text = option
                         textSize = 15f
-                        setTypeface(typeface, Typeface.BOLD)
                         isAllCaps = false
                         isEnabled = isLatest
                         alpha = if (isLatest) 1f else 0.45f
                         minHeight = dp(ctx, 48)
                         maxWidth = (ctx.resources.displayMetrics.widthPixels * 0.78f).toInt()
                         setTextColor(ContextCompat.getColor(ctx, R.color.on_primary_container))
-                        setPadding(dp(ctx, 16), dp(ctx, 10), dp(ctx, 16), dp(ctx, 10))
-                        background = roundedStroke(
-                            ctx, R.color.primary_container,
-                            R.color.primary, radiusDp = 20f,
-                        )
+                        setPadding(dp(ctx, 16), dp(ctx, 8), dp(ctx, 16), dp(ctx, 8))
+                        background = rounded(ctx, R.color.primary_container, radiusDp = 20f)
                         layoutParams = LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.MATCH_PARENT,
                             LinearLayout.LayoutParams.WRAP_CONTENT,
-                        ).apply { topMargin = dp(ctx, 8) }
+                        ).apply { topMargin = dp(ctx, 6) }
                         if (isLatest) {
                             // This item's own session, never the
                             // adapter's current binding (H2).

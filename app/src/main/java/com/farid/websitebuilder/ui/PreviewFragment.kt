@@ -1384,22 +1384,18 @@ class PreviewFragment : Fragment() {
         val container = rootView as? LinearLayout ?: return
         val density = resources.displayMetrics.density
         val label = TextView(requireContext()).apply {
-            textSize = 12f
+            textSize = 11f
             setTextColor(
                 ContextCompat.getColor(requireContext(), R.color.text_secondary),
             )
-            background = android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                cornerRadius = 12f * density
-                setColor(ContextCompat.getColor(requireContext(), R.color.surface_container_low))
-                setStroke(
-                    (1 * density).toInt().coerceAtLeast(1),
-                    ContextCompat.getColor(requireContext(), R.color.outline_variant),
-                )
-            }
+            setBackgroundColor(
+                ContextCompat.getColor(
+                    requireContext(), R.color.surface_container,
+                ),
+            )
             setPadding(
-                (14 * density).toInt(), (8 * density).toInt(),
-                (14 * density).toInt(), (8 * density).toInt(),
+                (12 * density).toInt(), (4 * density).toInt(),
+                (12 * density).toInt(), (4 * density).toInt(),
             )
             // Pass-5 L2: security-relevant toggle gets a 48dp
             // touch target, not ~24dp of 11sp text.
@@ -1428,15 +1424,11 @@ class PreviewFragment : Fragment() {
         updateInternetLabel()
         container.addView(
             label,
-            2.coerceAtMost(container.childCount),
+            1.coerceAtMost(container.childCount),
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                val h = (12 * density).toInt()
-                val v = (8 * density).toInt()
-                setMargins(h, v, h, (4 * density).toInt())
-            },
+            ),
         )
     }
 
@@ -1457,24 +1449,6 @@ class PreviewFragment : Fragment() {
             internet
         }
         internetLabel?.contentDescription = internetLabel?.text
-        val ctx = context ?: return
-        val bg = internetLabel?.background as? android.graphics.drawable.GradientDrawable
-        val density = resources.displayMetrics.density
-        if (internetAllowed) {
-            bg?.setColor(ContextCompat.getColor(ctx, R.color.secondary_container))
-            bg?.setStroke(
-                (1 * density).toInt().coerceAtLeast(1),
-                ContextCompat.getColor(ctx, R.color.secondary),
-            )
-            internetLabel?.setTextColor(ContextCompat.getColor(ctx, R.color.on_secondary_container))
-        } else {
-            bg?.setColor(ContextCompat.getColor(ctx, R.color.surface_container_low))
-            bg?.setStroke(
-                (1 * density).toInt().coerceAtLeast(1),
-                ContextCompat.getColor(ctx, R.color.outline_variant),
-            )
-            internetLabel?.setTextColor(ContextCompat.getColor(ctx, R.color.text_secondary))
-        }
     }
 
     private fun showEmpty(show: Boolean) {

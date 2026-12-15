@@ -16,7 +16,6 @@ import android.widget.EditText
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import com.farid.websitebuilder.R
 import java.io.File
@@ -164,9 +163,6 @@ class FilesFragment : Fragment() {
         listView?.adapter = adapter
         listView?.setOnItemClickListener { _, _, position, _ ->
             rows.getOrNull(position)?.let { onRowClicked(it) }
-        }
-        view.findViewById<Button>(R.id.btnFilesGitHub)?.setOnClickListener {
-            activity?.let { act -> GitHubSyncUi.showFromHost(act) }
         }
         view.findViewById<Button>(R.id.btnRefresh).setOnClickListener { refresh() }
         view.findViewById<Button>(R.id.btnCollapseAll).setOnClickListener {
@@ -522,9 +518,9 @@ class FilesFragment : Fragment() {
             val row = rows[position]
             val textView = (convertView as? TextView) ?: TextView(parent.context).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                textSize = 14f
-                val density = resources.displayMetrics.density
-                minHeight = (48 * density).toInt()
+                setTextAppearance(android.R.style.TextAppearance_Medium)
+                val pad = (12 * resources.displayMetrics.density).toInt()
+                setPadding(pad, pad, pad, pad)
                 background = context.obtainStyledAttributes(
                     intArrayOf(android.R.attr.selectableItemBackground)
                 ).let { attrs ->
@@ -536,30 +532,12 @@ class FilesFragment : Fragment() {
             textView.maxLines = 1
             textView.ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
             val density = textView.resources.displayMetrics.density
-            val basePadH = (14 * density).toInt()
-            val basePadV = (10 * density).toInt()
+            val basePad = (12 * density).toInt()
             // Cap indent so deep trees still fit a 360dp screen.
             val indentDepth = row.depth.coerceAtMost(6)
             textView.setPadding(
-                basePadH + (indentDepth * 20 * density).toInt(),
-                basePadV, basePadH, basePadV
-            )
-            val ctx = textView.context
-            textView.setTypeface(
-                null,
-                if (row.isDirectory) android.graphics.Typeface.BOLD
-                else android.graphics.Typeface.NORMAL,
-            )
-            textView.setTextColor(
-                ContextCompat.getColor(
-                    ctx,
-                    when {
-                        row.isTruncationNote -> R.color.text_hint
-                        row.isDirectory -> R.color.primary
-                        row.isProtected -> R.color.warning
-                        else -> R.color.text_primary
-                    },
-                ),
+                basePad + (indentDepth * 24 * density).toInt(),
+                basePad, basePad, basePad
             )
             textView.text = when {
                 row.isTruncationNote -> "… " + row.name
@@ -568,10 +546,10 @@ class FilesFragment : Fragment() {
                 row.isProtected ->
                     // Shown so the user knows it exists, marked
                     // protected: tapping explains, never opens.
-                    "🔒 " + row.name + "  ·  " + formatSize(row.sizeBytes) +
-                        " · protected"
+                    "• " + row.name + "  (" + formatSize(row.sizeBytes) +
+                        ") — protected"
                 else ->
-                    "• " + row.name + "  ·  " + formatSize(row.sizeBytes)
+                    "• " + row.name + "  (" + formatSize(row.sizeBytes) + ")"
             }
             return textView
         }
