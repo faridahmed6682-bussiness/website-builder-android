@@ -167,10 +167,10 @@ class SkillsTest {
             assertTrue(body.contains("google-gemini/gemini-skills"))
             assertTrue(body.contains("Apache License 2.0"))
             assertTrue(
-                body.contains("mcp_geminiDocs_gemini_search_docs"),
+                body.contains("mcp_gemini_docs_gemini_search_docs"),
             )
             assertTrue(
-                body.contains("mcp_geminiDocs_gemini_get_doc"),
+                body.contains("mcp_gemini_docs_gemini_get_doc"),
             )
         }
         val ids = metas.map { it.id }.toSet()

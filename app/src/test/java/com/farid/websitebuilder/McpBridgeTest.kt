@@ -137,51 +137,51 @@ class McpBridgeTest {
     }
 
     @Test
-    fun geminiDocsIsReadOnlyAndAdvertisable() {
+    fun geminiDocumentationIsReadOnlyAndAdvertisable() {
         // Site worker serves the Gemini API docs MCP
         // (https://gemini-api-docs-mcp.dev) as server
-        // `geminiDocs`; both tools are reads, card-free, and
+        // `gemini-docs`; both tools are reads, card-free, and
         // anything else upstream stays unclassified.
         for (tool in listOf("gemini_search_docs", "gemini_get_doc")) {
             assertEquals(
                 McpToolClass.READ,
-                McpClassification.classify("geminiDocs", tool),
+                McpClassification.classify("gemini-docs", tool),
             )
             assertTrue(
-                McpClassification.isAdvertisable("geminiDocs", tool),
+                McpClassification.isAdvertisable("gemini-docs", tool),
             )
             assertEquals(
-                "geminiDocs" to tool,
+                "gemini-docs" to tool,
                 McpClassification.resolveDeclarationName(
-                    McpDeclarations.modelName("geminiDocs", tool),
+                    McpDeclarations.modelName("gemini-docs", tool),
                 ),
             )
         }
         assertEquals(
-            "mcp_geminiDocs_gemini_search_docs",
+            "mcp_gemini_docs_gemini_search_docs",
             McpDeclarations.modelName(
-                "geminiDocs", "gemini_search_docs",
+                "gemini-docs", "gemini_search_docs",
             ),
         )
         assertEquals(
             McpToolClass.UNCLASSIFIED,
             McpClassification.classify(
-                "geminiDocs", "gemini_delete_doc",
+                "gemini-docs", "gemini_delete_doc",
             ),
         )
         // Advertised == dispatchable through convert(), and an
         // unclassified sibling declaration is dropped.
         val converted = McpDeclarations.convert(
             listOf(
-                decl("geminiDocs", "gemini_search_docs"),
-                decl("geminiDocs", "gemini_get_doc"),
-                decl("geminiDocs", "gemini_delete_doc"),
+                decl("gemini-docs", "gemini_search_docs"),
+                decl("gemini-docs", "gemini_get_doc"),
+                decl("gemini-docs", "gemini_delete_doc"),
             ),
         )
         assertEquals(
             listOf(
-                "mcp_geminiDocs_gemini_search_docs",
-                "mcp_geminiDocs_gemini_get_doc",
+                "mcp_gemini_docs_gemini_search_docs",
+                "mcp_gemini_docs_gemini_get_doc",
             ),
             converted.map { it.name },
         )
@@ -834,7 +834,7 @@ class McpBridgeTest {
             .map { it.serverId }.toSet()
         for (id in listOf(
             "stripe", "sentry", "search-console", "railway",
-            "geminiDocs",
+            "gemini-docs",
         )) {
             assertTrue("$id missing", id in serverIds)
         }

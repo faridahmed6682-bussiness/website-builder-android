@@ -6,7 +6,7 @@ triggers: gemini live api, gemini live, live api dev, gemini live voice, realtim
 
 # Gemini Live API development
 
-Adapted as a concise local summary of the `gemini-live-api-dev` skill from [google-gemini/gemini-skills](https://github.com/google-gemini/gemini-skills) (Apache License 2.0). The upstream body is not bundled verbatim; for current model names, parameters and limits, check the live Gemini API documentation first with the Docs MCP tools `mcp_geminiDocs_gemini_search_docs` (search) and `mcp_geminiDocs_gemini_get_doc` (read one page) when they are advertised this turn, instead of trusting memory — model ids and quotas change faster than this bundle.
+Adapted as a concise local summary of the `gemini-live-api-dev` skill from [google-gemini/gemini-skills](https://github.com/google-gemini/gemini-skills) (Apache License 2.0). The upstream body is not bundled verbatim; for current model names, parameters and limits, check the live Gemini API documentation first with the Docs MCP tools `mcp_gemini_docs_gemini_search_docs` (search) and `mcp_gemini_docs_gemini_get_doc` (read one page) when they are advertised this turn, instead of trusting memory — model ids and quotas change faster than this bundle.
 
 ## When to use
 
@@ -18,8 +18,8 @@ integration.
 ## Workflow
 
 1. Verify before coding: search the current docs with
-   `mcp_geminiDocs_gemini_search_docs`, then read the exact page
-   with `mcp_geminiDocs_gemini_get_doc`. Confirm the Live model
+   `mcp_gemini_docs_gemini_search_docs`, then read the exact page
+   with `mcp_gemini_docs_gemini_get_doc`. Confirm the Live model
    id, transport, audio formats/sample rates and session limits
    — these change between model generations.
 2. Auth: a long-lived API key must never ship in a mobile/web

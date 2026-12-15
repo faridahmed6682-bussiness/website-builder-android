@@ -284,7 +284,7 @@ object McpClassification {
             // Read-only by design: no write tools exist to
             // classify, and any future upstream tool stays
             // UNCLASSIFIED until added here deliberately.
-            serverId = "geminiDocs",
+            serverId = "gemini-docs",
             readTools = setOf(
                 "gemini_search_docs", "gemini_get_doc",
             ),

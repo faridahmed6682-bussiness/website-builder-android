@@ -6,7 +6,7 @@ triggers: gemini api dev, gemini api development, build with gemini api, gemini 
 
 # Gemini API development
 
-Adapted as a concise local summary of the `gemini-api-dev` skill from [google-gemini/gemini-skills](https://github.com/google-gemini/gemini-skills) (Apache License 2.0). The upstream body is not bundled verbatim; for current model names, parameters and limits, check the live Gemini API documentation first with the Docs MCP tools `mcp_geminiDocs_gemini_search_docs` (search) and `mcp_geminiDocs_gemini_get_doc` (read one page) when they are advertised this turn, instead of trusting memory — model ids and quotas change faster than this bundle.
+Adapted as a concise local summary of the `gemini-api-dev` skill from [google-gemini/gemini-skills](https://github.com/google-gemini/gemini-skills) (Apache License 2.0). The upstream body is not bundled verbatim; for current model names, parameters and limits, check the live Gemini API documentation first with the Docs MCP tools `mcp_gemini_docs_gemini_search_docs` (search) and `mcp_gemini_docs_gemini_get_doc` (read one page) when they are advertised this turn, instead of trusting memory — model ids and quotas change faster than this bundle.
 
 ## When to use
 
@@ -18,8 +18,8 @@ migrating older Gemini integration code to the current SDK.
 ## Workflow
 
 1. Verify before coding: search the current docs with
-   `mcp_geminiDocs_gemini_search_docs`, then read the exact page
-   with `mcp_geminiDocs_gemini_get_doc`. Confirm the model id,
+   `mcp_gemini_docs_gemini_search_docs`, then read the exact page
+   with `mcp_gemini_docs_gemini_get_doc`. Confirm the model id,
    SDK package/method names and any parameter you are about to
    use. Never invent a model name from memory.
 2. Use the official Google GenAI SDK for the project's language
