@@ -87,8 +87,8 @@ class FilesFragment : Fragment() {
     // conflict check, or a stashed draft whose baseline was dropped
     // to cap memory): a save then conflicts against any readable
     // disk content, but a still-missing disk version lets the
-    // deliberate second Save tap overwrite/recreate instead of
-    // conflicting forever (wave-3 M save trap).
+    // Bengali conflict card's positive button re-baseline and
+    // recreate instead of conflicting forever (wave-3 M).
     private var originalContent: String? = null
     private var editorDraft: String? = null
     private var loadingEditor = false
@@ -684,27 +684,27 @@ class FilesFragment : Fragment() {
                     editingFile?.canonicalPath == file.canonicalPath
                 if (conflict) {
                     // Nothing was written; the draft stays on screen.
-                    // Re-baseline onto the disk version — including
-                    // null (deleted / non-UTF-8 / oversize) — so a
-                    // second, deliberate Save tap is the overwrite /
-                    // recreate decision instead of conflicting
-                    // forever against a baseline that no longer
-                    // exists on disk (wave-3 M save trap).
+                    // Overwriting/recreating is destructive, so the
+                    // decision is a Bengali card, never an English
+                    // toast arming a repeat Save tap: the baseline
+                    // is NOT touched here. Only the dialog's
+                    // positive Bengali button re-baselines onto the
+                    // disk version (including null: deleted /
+                    // non-UTF-8 / oversize) and re-saves; cancel /
+                    // dismiss keeps the old baseline, so the next
+                    // Save tap conflicts and asks again instead of
+                    // silently overwriting (wave-3 M save trap,
+                    // Bengali destructive-card rule). A normal,
+                    // non-conflicting save stays cardless.
                     if (stillOpen) {
-                        originalContent = conflictDisk
+                        showSaveConflictDialog(file, content, conflictDisk)
+                    } else {
+                        // Editor closed/switched mid-save: no card
+                        // for a file that is not open, and no
+                        // re-baseline — the stashed draft keeps its
+                        // old baseline and asks on its next save.
+                        toast("The file changed on disk — it was not saved.")
                     }
-                    toast(
-                        if (conflictDisk == null) {
-                            "The file was deleted or became " +
-                                "unreadable on disk — it was not " +
-                                "saved. Tap Save again to recreate " +
-                                "it from your draft, or close."
-                        } else {
-                            "The file changed on disk while you were " +
-                                "editing — it was not saved. Tap Save " +
-                                "again to overwrite, or close to reload."
-                        },
-                    )
                     rebuildRows()
                 } else if (ok) {
                     if (stillOpen) originalContent = content
@@ -733,6 +733,104 @@ class FilesFragment : Fragment() {
                 updateSaveEnabled()
             }
         }.start()
+    }
+
+    /**
+     * Bengali destructive card for a save conflict: the disk
+     * version moved under the open editor and nothing was
+     * written. Positive = overwrite (or recreate, when the disk
+     * version is gone/unreadable) with the draft; negative =
+     * cancel and keep editing the draft against the old baseline;
+     * neutral = throw the draft away and reload the disk version
+     * (or close, when there is no disk version to reload). The
+     * baseline moves only inside these explicit choices — never
+     * on conflict detection, cancel, or dismiss.
+     */
+    private fun showSaveConflictDialog(
+        file: File,
+        content: String,
+        conflictDisk: String?,
+    ) {
+        val ctx = context ?: return
+        val activity = ctx as? android.app.Activity
+        if (activity != null &&
+            (activity.isFinishing || activity.isDestroyed)
+        ) {
+            // No card can be shown; baseline stays put, so the
+            // next Save tap conflicts and asks again.
+            return
+        }
+        // The editor may have been closed/switched (chat switch)
+        // while the card was up: only act on the still-open same
+        // file with the same draft the card was shown for.
+        fun stillSameDraft(): Boolean =
+            editingFile?.canonicalPath == file.canonicalPath &&
+                editor?.text?.toString() == content
+        AlertDialog.Builder(ctx)
+            .setTitle(
+                if (conflictDisk == null) {
+                    "ফাইলটি ডিস্কে নেই"
+                } else {
+                    "ফাইলটি ডিস্কে বদলে গেছে"
+                },
+            )
+            .setMessage(
+                if (conflictDisk == null) {
+                    "ফাইলটি ডিস্ক থেকে ডিলিট হয়ে গেছে বা পড়া " +
+                        "যাচ্ছে না, তাই সেভ করা হয়নি। আপনার " +
+                        "ড্রাফ্ট দিয়ে ফাইলটি আবার তৈরি করবেন? " +
+                        "বাতিল করলে ড্রাফ্ট এখানেই থাকবে; বন্ধ " +
+                        "করলে ড্রাফ্ট ফেলে দেওয়া হবে।"
+                } else {
+                    "আপনি এডিট করার সময় ফাইলটি ডিস্কে বদলে " +
+                        "গেছে, তাই সেভ করা হয়নি। আপনার ড্রাফ্ট " +
+                        "দিয়ে ডিস্কের নতুন লেখাটি ওভাররাইট " +
+                        "করবেন? ওভাররাইট করলে ডিস্কের লেখাটি " +
+                        "মুছে যাবে। বাতিল করলে আপনার ড্রাফ্ট " +
+                        "এখানেই থাকবে; রিলোড করলে ড্রাফ্ট ফেলে " +
+                        "ডিস্কের লেখাটি আসবে।"
+                },
+            )
+            .setPositiveButton(
+                if (conflictDisk == null) {
+                    "হ্যাঁ, আবার তৈরি করুন"
+                } else {
+                    "হ্যাঁ, ওভাররাইট করুন"
+                },
+            ) { _, _ ->
+                if (stillSameDraft()) {
+                    // The explicit Bengali decision: re-baseline
+                    // onto the disk version the card described,
+                    // then save. writeAtomically re-checks, so a
+                    // disk change since the card conflicts and
+                    // asks again instead of being overwritten.
+                    originalContent = conflictDisk
+                    saveEditingFile()
+                }
+            }
+            .setNegativeButton("না, বাতিল করুন", null)
+            .setNeutralButton(
+                if (conflictDisk == null) {
+                    "বন্ধ করুন"
+                } else {
+                    "ডিস্কেরটি রিলোড করুন"
+                },
+            ) { _, _ ->
+                if (stillSameDraft()) {
+                    if (conflictDisk == null) {
+                        closeEditor()
+                    } else {
+                        originalContent = conflictDisk
+                        draftStash.remove(file.canonicalPath)
+                        loadingEditor = true
+                        editor?.setText(conflictDisk)
+                        editor?.setSelection(0)
+                        loadingEditor = false
+                        updateSaveEnabled()
+                    }
+                }
+            }
+            .show()
     }
 
     /** Disk no longer matches the editor baseline; nothing written. */
@@ -765,8 +863,9 @@ class FilesFragment : Fragment() {
         // Conflict check (slice M): the file must still hold exactly
         // what the editor opened. A deleted / non-UTF-8 / oversize
         // disk version reads as null and also conflicts — unless the
-        // baseline is already null (the user was told and tapped
-        // Save again), which is the overwrite/recreate decision.
+        // baseline is already null, which only the Bengali conflict
+        // card's positive button (or a dropped stash baseline) sets:
+        // that explicit choice is the overwrite/recreate decision.
         // The read bound is MAX_SAVE_BYTES, not the smaller edit
         // bound (wave-3 M): the editor may legitimately save a file
         // grown past MAX_EDIT_BYTES up to MAX_SAVE_BYTES, and
@@ -786,7 +885,7 @@ class FilesFragment : Fragment() {
             throw IllegalStateException("target is not a file")
         }
         if (!parent.isDirectory) {
-            // Second-tap recreate after the folder was deleted too.
+            // Card-approved recreate after the folder was deleted too.
             // Parent/target canonical paths were checked inside the
             // root above; re-check after creating so a swapped
             // symlink component is never written through.
@@ -1231,15 +1330,16 @@ internal fun stashAfterSave(
  * Pure; unit-tested. [currentDisk] is the save-bound strict-UTF-8
  * re-read of the file at save time (null when deleted / non-UTF-8
  * / oversize); [baseline] is the content the editor opened, or
- * null when no readable disk version is known (already warned
- * once, or a restored stash whose baseline was dropped). Any
+ * null when no readable disk version is known (the Bengali
+ * conflict card was approved, or a restored stash whose baseline
+ * was dropped). Any
  * difference means someone else (the agent) rewrote the file
  * under the open editor and the save must not silently win.
  * Null-vs-null is NOT a conflict: the file is still missing/
- * unreadable exactly as the user was told, so the deliberate
- * second Save tap overwrites/recreates instead of trapping.
- * Readable-disk-vs-null-baseline IS a conflict: warn first, then
- * the re-baselined second tap overwrites.
+ * unreadable exactly as the Bengali card described, so the
+ * card-approved re-save recreates instead of trapping.
+ * Readable-disk-vs-null-baseline IS a conflict: the Bengali card
+ * asks first, and only its positive button re-baselines.
  */
 internal fun filesSaveConflict(
     currentDisk: String?,

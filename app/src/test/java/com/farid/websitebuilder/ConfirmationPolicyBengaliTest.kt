@@ -237,6 +237,14 @@ class ConfirmationPolicyBengaliTest {
         val files = source("ui/FilesFragment.kt")
         assertTrue(files.contains("সেভ না করা পরিবর্তন ডিলিট করবেন?"))
         assertFalse(files.contains("Unsaved changes"))
+        // Save-conflict overwrite/recreate is destructive: it is
+        // decided on a Bengali card, never an English toast
+        // arming a repeat Save tap.
+        assertTrue(files.contains("ফাইলটি ডিস্কে বদলে গেছে"))
+        assertTrue(files.contains("হ্যাঁ, ওভাররাইট করুন"))
+        assertTrue(files.contains("হ্যাঁ, আবার তৈরি করুন"))
+        assertTrue(files.contains("না, বাতিল করুন"))
+        assertFalse(files.contains("Tap Save again"))
 
         val working = source("ui/WorkingPanel.kt")
         assertTrue(working.contains("সব সাব-টাস্ক বন্ধ করবেন?"))

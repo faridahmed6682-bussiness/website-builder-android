@@ -19,8 +19,9 @@ import org.junit.Test
  * Wave-3 M blockers:
  *  - FilesFragment save trap: save-time re-read bounded by
  *    MAX_SAVE_BYTES (not the smaller edit bound), and a null disk
- *    version re-baselines so the deliberate second Save tap
- *    overwrites/recreates instead of conflicting forever.
+ *    version re-baselines only via the Bengali conflict card's
+ *    positive button, so the approved re-save overwrites/
+ *    recreates instead of conflicting forever.
  *  - Draft stash restores its stash-time baseline, so a disk
  *    change made while stashed still conflicts on save.
  *  - AvatarStore: import lock separated from the cache; peek/load
@@ -80,16 +81,16 @@ class Wave3MBlockersTest {
         assertFalse(write.contains("readTextBounded(target)"))
     }
 
-    // ---- Save trap: null-disk second-tap overwrite/recreate -------
+    // ---- Save trap: null-disk card-approved recreate ------------
 
     @Test
-    fun `null disk conflicts once then second tap recreates`() {
+    fun `null disk conflicts once then card approval recreates`() {
         // Opened against real content; file deleted under the editor:
         // first save conflicts and warns.
         assertTrue(filesSaveConflict(null, "opened"))
-        // Conflict handler re-baselines onto null, so the deliberate
-        // second tap against the still-missing file is the
-        // recreate decision, not another conflict.
+        // The Bengali card's positive button re-baselines onto
+        // null, so the approved re-save against the still-missing
+        // file is the recreate decision, not another conflict.
         assertFalse(filesSaveConflict(null, null))
         // But if a readable file reappears meanwhile, it conflicts
         // again rather than being silently overwritten.
@@ -100,12 +101,38 @@ class Wave3MBlockersTest {
     }
 
     @Test
-    fun `conflict handler re-baselines even when disk is null`() {
+    fun `conflict re-baselines only via Bengali card positive button`() {
         val source = source("ui/FilesFragment.kt")
         // The old guard (`conflictDisk != null`) is what made the
         // null-disk trap permanent.
         assertFalse(source.contains("stillOpen && conflictDisk != null"))
-        assertTrue(source.contains("originalContent = conflictDisk"))
+        // No English toast arming a repeat Save tap: overwrite /
+        // recreate is decided on the Bengali card.
+        assertFalse(source.contains("Tap Save again"))
+        assertTrue(source.contains("showSaveConflictDialog"))
+        assertTrue(source.contains("হ্যাঁ, ওভাররাইট করুন"))
+        assertTrue(source.contains("হ্যাঁ, আবার তৈরি করুন"))
+        assertTrue(source.contains("না, বাতিল করুন"))
+        assertTrue(source.contains("ডিস্কেরটি রিলোড করুন"))
+        // Conflict detection itself must not move the baseline:
+        // the handler only shows the card (or toasts when the
+        // editor is no longer open).
+        val handler = source.substringAfter("if (conflict) {")
+            .substringBefore("} else if (ok) {")
+        assertFalse(handler.contains("originalContent ="))
+        // The first re-baseline sits inside the positive-button
+        // handler, after the Bengali overwrite label, and the
+        // approved choice re-saves immediately.
+        val dialog = source.substringAfter(
+            "private fun showSaveConflictDialog(",
+        )
+        val positive = dialog.indexOf("হ্যাঁ, ওভাররাইট করুন")
+        val rebaseline = dialog.indexOf("originalContent = conflictDisk")
+        assertTrue(positive >= 0 && rebaseline > positive)
+        assertTrue(
+            dialog.substring(rebaseline)
+                .contains("saveEditingFile()"),
+        )
     }
 
     // ---- Draft stash baseline restore -----------------------------
