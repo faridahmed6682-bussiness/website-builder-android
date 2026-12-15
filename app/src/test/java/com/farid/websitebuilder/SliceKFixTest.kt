@@ -26,6 +26,7 @@ import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -110,15 +111,21 @@ class SliceKFixTest {
 
     @Test
     fun stopQueuedSliceNeverRuns() = runBlocking {
-        val aEntered = AtomicBoolean(false)
-        val bRan = AtomicBoolean(false)
+        // Which slice wins the single permit is NOT slice order:
+        // both are dispatched to Dispatchers.IO and either can
+        // acquire first (CI release variant: b ran to DONE before
+        // a entered, so stopSlice(b) correctly returned false for
+        // a terminal slice and this test failed). So whichever
+        // slice enters first holds the permit; the other is the
+        // queued slice under test, identified from who entered.
+        val enteredId = AtomicReference<String?>(null)
+        val queuedRan = AtomicBoolean(false)
         val engine = SubagentEngine(
             runner = SliceRunner { context ->
-                if (context.slice.id == "a") {
-                    aEntered.set(true)
+                if (enteredId.compareAndSet(null, context.slice.id)) {
                     delay(60_000L)
                 } else {
-                    bRan.set(true)
+                    queuedRan.set(true)
                 }
                 SliceOutcome(
                     "done", filesWritten = context.slice.files,
@@ -137,15 +144,19 @@ class SliceKFixTest {
                 ),
             )
         }
-        withTimeout(5_000L) { while (!aEntered.get()) delay(5L) }
-        // b is registered but queued on the semaphore.
-        assertTrue(engine.stopSlice("batch-k-stop/b"))
-        assertTrue(engine.stopSlice("batch-k-stop/a"))
+        withTimeout(5_000L) { while (enteredId.get() == null) delay(5L) }
+        val runningId = enteredId.get()!!
+        val queuedId = if (runningId == "a") "b" else "a"
+        // The queued slice is registered but blocked on the
+        // semaphore: the running slice holds the only permit
+        // inside delay(), so the queued runner cannot have run.
+        assertTrue(engine.stopSlice("batch-k-stop/$queuedId"))
+        assertTrue(engine.stopSlice("batch-k-stop/$runningId"))
         val result = withTimeout(5_000L) { deferred.await() }
-        assertFalse(bRan.get())
+        assertFalse(queuedRan.get())
         assertEquals(
             SliceStatus.CANCELLED,
-            result.slices.first { it.id == "b" }.status,
+            result.slices.first { it.id == queuedId }.status,
         )
     }
 
