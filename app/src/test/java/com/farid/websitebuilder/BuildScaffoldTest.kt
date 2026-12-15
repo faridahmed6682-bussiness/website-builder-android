@@ -679,3 +679,115 @@ class BuildScaffoldBuildFixTest {
         )
     }
 }
+
+/** Audit slice D: vite.config alone is not a React scaffold. */
+class BuildScaffoldAuditFixDTest {
+
+    private fun tempProject(): ProjectFiles {
+        val dir = Files.createTempDirectory("wba-scaffold-fix-d")
+            .toFile()
+        dir.deleteOnExit()
+        return ProjectFiles(dir)
+    }
+
+    @Test
+    fun `vanilla vite js project is html not react`() {
+        val files = tempProject()
+        files.write(
+            "index.html",
+            "<!DOCTYPE html><html><head><title>V</title></head>" +
+                "<body><div id=\"app\"></div>" +
+                "<script type=\"module\" src=\"/src/main.js\">" +
+                "</script></body></html>\n",
+        )
+        files.write(
+            "package.json",
+            """{"name":"vanilla","scripts":{"dev":"vite"},""" +
+                """"devDependencies":{"vite":"^8.0.0"}}""",
+        )
+        files.write(
+            "vite.config.js",
+            "import { defineConfig } from 'vite';\n" +
+                "export default defineConfig({});\n",
+        )
+        files.write("src/main.js", "console.log('hi');\n")
+        assertEquals(
+            BuildScaffold.BuildStack.HTML,
+            BuildScaffold.diskStack(files),
+        )
+        // A build ask must not React-scaffold over it.
+        val prepared = BuildScaffold.prepare(
+            files, "build a shop website", AgentMode.CODER,
+            null, "sess-vanilla",
+        )!!
+        assertEquals(
+            BuildScaffold.BuildStack.HTML, prepared.stack,
+        )
+        assertFalse(files.exists("src/main.tsx"))
+        assertTrue(
+            File(files.root, "package.json").readText()
+                .contains("\"vanilla\""),
+        )
+    }
+
+    @Test
+    fun `vite config alone pins neither stack`() {
+        val files = tempProject()
+        files.write(
+            "vite.config.ts",
+            "import { defineConfig } from 'vite';\n" +
+                "export default defineConfig({});\n",
+        )
+        assertNull(BuildScaffold.diskStack(files))
+    }
+
+    @Test
+    fun `react dep plugin or main tsx still pin react`() {
+        val byDep = tempProject()
+        byDep.write("index.html", "<html>mine</html>\n")
+        byDep.write(
+            "package.json",
+            """{"dependencies":{"react":"^19.0.1"}}""",
+        )
+        assertEquals(
+            BuildScaffold.BuildStack.REACT,
+            BuildScaffold.diskStack(byDep),
+        )
+
+        val byPlugin = tempProject()
+        byPlugin.write("index.html", "<html>mine</html>\n")
+        byPlugin.write(
+            "vite.config.js",
+            "import react from '@vitejs/plugin-react';\n" +
+                "export default { plugins: [react()] };\n",
+        )
+        assertEquals(
+            BuildScaffold.BuildStack.REACT,
+            BuildScaffold.diskStack(byPlugin),
+        )
+
+        val byEntry = tempProject()
+        byEntry.write("index.html", "<html>mine</html>\n")
+        byEntry.write(
+            "src/main.tsx",
+            "import { createRoot } from 'react-dom/client';\n",
+        )
+        assertEquals(
+            BuildScaffold.BuildStack.REACT,
+            BuildScaffold.diskStack(byEntry),
+        )
+
+        // A script NAMED react is not a react dependency.
+        val scriptOnly = tempProject()
+        scriptOnly.write("index.html", "<html>mine</html>\n")
+        scriptOnly.write(
+            "package.json",
+            """{"scripts":{"react":"vite"},"devDependencies":""" +
+                """{"vite":"^8.0.0"}}""",
+        )
+        assertEquals(
+            BuildScaffold.BuildStack.HTML,
+            BuildScaffold.diskStack(scriptOnly),
+        )
+    }
+}

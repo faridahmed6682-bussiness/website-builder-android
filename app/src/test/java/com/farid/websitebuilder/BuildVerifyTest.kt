@@ -704,3 +704,214 @@ class BuildVerifyBuildFixTest {
         )
     }
 }
+
+/** Audit slice D: vanilla Vite, braced default, Tailwind, CSS. */
+class BuildVerifyAuditFixDTest {
+
+    @get:Rule
+    val tmp = TemporaryFolder()
+
+    private fun vanillaVite(): MutableMap<String, String> =
+        mutableMapOf(
+            "index.html" to """
+                <!DOCTYPE html>
+                <html lang="en">
+                <head><title>Vanilla</title></head>
+                <body>
+                  <div id="app"></div>
+                  <script type="module" src="/src/main.js"></script>
+                </body>
+                </html>
+            """.trimIndent(),
+            "package.json" to """
+                {"name":"vanilla","private":true,"type":"module",
+                 "scripts":{"dev":"vite","build":"vite build"},
+                 "devDependencies":{"vite":"^8.0.0"}}
+            """.trimIndent(),
+            "vite.config.js" to """
+                import { defineConfig } from 'vite';
+                export default defineConfig({});
+            """.trimIndent(),
+            "src/main.js" to """
+                import './style.css';
+                document.querySelector('#app').textContent = 'hi';
+            """.trimIndent(),
+            "src/style.css" to "body { margin: 0; }\n",
+        )
+
+    @Test
+    fun `vanilla vite js is not react`() {
+        val report = BuildVerify.verify(vanillaVite())
+        assertEquals("plain-html", report.kind)
+        assertTrue(report.findings.toString(), report.ok)
+        val codes = report.findings.map { it.code }
+        assertFalse("DEPENDENCY_MISSING" in codes)
+        assertFalse("ROOT_DIV_MISSING" in codes)
+    }
+
+    @Test
+    fun `vite config alone does not make a react scaffold`() {
+        // Config + plain index, no react dep/plugin/main.tsx.
+        val files = vanillaVite().apply {
+            remove("src/main.js")
+            remove("src/style.css")
+            this["index.html"] = this["index.html"]!!
+                .replace(
+                    """<script type="module" src="/src/main.js"></script>""",
+                    "",
+                )
+        }
+        val report = BuildVerify.verify(files)
+        assertEquals("plain-html", report.kind)
+        assertTrue(report.findings.toString(), report.ok)
+    }
+
+    @Test
+    fun `export braced as default satisfies default import`() {
+        val files = vanillaVite().apply {
+            this["src/widget.js"] = """
+                function Widget() { return 1; }
+                export { Widget as default };
+            """.trimIndent()
+            this["src/main.js"] =
+                "import Widget from './widget';\n" +
+                    "import './style.css';\nconsole.log(Widget);\n"
+        }
+        val codes = BuildVerify.verify(files).findings.map { it.code }
+        assertFalse(codes.toString(), "DEFAULT_EXPORT_MISSING" in codes)
+
+        // Re-export spelling counts too.
+        files["src/widget.js"] =
+            "export { default } from './inner';\n"
+        files["src/inner.js"] = "export default 1;\n"
+        val codes2 = BuildVerify.verify(files).findings.map { it.code }
+        assertFalse(codes2.toString(), "DEFAULT_EXPORT_MISSING" in codes2)
+    }
+
+    @Test
+    fun `plain html tailwind utilities without cdn is an error`() {
+        val plain = mapOf(
+            "index.html" to """
+                <!DOCTYPE html>
+                <html><head><title>Shop</title></head>
+                <body><main class="mx-auto p-4 bg-gray-50">
+                <h1 class="text-xl font-bold">Shop</h1>
+                </main></body></html>
+            """.trimIndent(),
+        )
+        val report = BuildVerify.verify(plain)
+        assertEquals("plain-html", report.kind)
+        assertFalse(report.ok)
+        assertTrue(
+            report.errors.any { it.code == "TAILWIND_NOT_SET_UP" },
+        )
+
+        val withCdn = mapOf(
+            "index.html" to plain["index.html"]!!.replace(
+                "</head>",
+                "<script src=\"https://cdn.tailwindcss.com\">" +
+                    "</script></head>",
+            ),
+        )
+        val cdnReport = BuildVerify.verify(withCdn)
+        assertTrue(
+            cdnReport.findings.toString(),
+            cdnReport.findings.none {
+                it.code == "TAILWIND_NOT_SET_UP"
+            },
+        )
+    }
+
+    @Test
+    fun `tailwind config without css stylesheet is an error`() {
+        val files = vanillaVite().apply {
+            this["index.html"] = this["index.html"]!!.replace(
+                """<div id="app"></div>""",
+                """<div id="app" class="mx-auto p-4"></div>""",
+            )
+            this["tailwind.config.js"] = """
+                export default {
+                  content: ['./index.html', './src/**/*.js'],
+                };
+            """.trimIndent()
+            // style.css carries no @tailwind directives.
+        }
+        val report = BuildVerify.verify(files)
+        assertFalse(report.ok)
+        val finding = report.findings.first {
+            it.code == "CSS_FILE_MISSING"
+        }
+        assertEquals(BuildSeverity.ERROR, finding.severity)
+    }
+
+    @Test
+    fun `oversized overlay warns instead of silently passing`() {
+        val project = ProjectFiles(File(tmp.root, "project"))
+        project.write(
+            "index.html",
+            "<!DOCTYPE html>\n<html><head><title>S</title></head>" +
+                "<body><h1>Shop</h1></body></html>\n",
+        )
+        project.write("app.js", "console.log('old');\n")
+        val report = BuildVerify.verifyProject(
+            project,
+            overlayContents = mapOf(
+                "app.js" to "x".repeat(600_000),
+            ),
+        )
+        val finding = report.findings.firstOrNull {
+            it.code == "OVERLAY_NOT_CHECKED"
+        }
+        assertTrue(report.findings.toString(), finding != null)
+        assertEquals(BuildSeverity.WARNING, finding!!.severity)
+        assertEquals("app.js", finding.path)
+    }
+
+    @Test
+    fun `commented css import is masked, use and forward resolve`() {
+        val files = mapOf(
+            "index.html" to """
+                <!DOCTYPE html>
+                <html><head><title>Shop</title>
+                <link rel="stylesheet" href="style.css" /></head>
+                <body><h1>Shop</h1></body></html>
+            """.trimIndent(),
+            "style.css" to """
+                /* @import "./missing-old.css"; */
+                body { margin: 0; }
+            """.trimIndent(),
+            "src/main.scss" to """
+                // @use './missing-old' as *;
+                @use './vars' as *;
+                @forward './theme';
+                body { color: red; }
+            """.trimIndent(),
+            "src/_vars.scss" to "\$brand: red;\n",
+            "src/theme/_index.scss" to ".theme { color: blue; }\n",
+        )
+        val codes = BuildVerify.verify(files).findings.map { it.code }
+        assertFalse(codes.toString(), "IMPORT_UNRESOLVED" in codes)
+    }
+
+    @Test
+    fun `unresolved scss use and forward are errors`() {
+        val files = mapOf(
+            "index.html" to """
+                <!DOCTYPE html>
+                <html><head><title>Shop</title></head>
+                <body><h1>Shop</h1></body></html>
+            """.trimIndent(),
+            "src/main.scss" to """
+                @use './nope' as *;
+                @forward './alsono';
+                body { color: red; }
+            """.trimIndent(),
+        )
+        val unresolved = BuildVerify.verify(files).errors.filter {
+            it.code == "IMPORT_UNRESOLVED"
+        }
+        assertEquals(2, unresolved.size)
+        assertTrue(unresolved[0].message.contains("@use"))
+        assertTrue(unresolved[1].message.contains("@forward"))
+    }
+}

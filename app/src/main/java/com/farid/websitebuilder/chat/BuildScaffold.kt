@@ -147,12 +147,42 @@ object BuildScaffold {
         fun signal(path: String): Boolean =
             files.exists(path) &&
                 !readRaw(files, path).isNullOrBlank()
-        val reactSignal = signal("vite.config.ts") ||
-            signal("vite.config.js") ||
-            signal("src/main.tsx") ||
-            signal("src/App.tsx") ||
-            readRaw(files, "package.json")
-                ?.contains("\"react\"") == true
+        // A vite.config.* alone is NOT a React project: the
+        // vanilla Vite JS/TS template ships one (plus
+        // src/main.js) with no react anywhere, and treating
+        // the config as the signal React-scaffolded over a
+        // working vanilla site. React needs a real signal: a
+        // tsx/jsx entry or App, an actual react dependency
+        // (parsed — a script named "react" is not a dep), or
+        // the React plugin wired in a vite config.
+        val vitePluginReact = listOf(
+            "vite.config.ts", "vite.config.js", "vite.config.mjs",
+            "vite.config.cjs", "vite.config.mts", "vite.config.cts",
+        ).any { path ->
+            readRaw(files, path)?.let { text ->
+                Regex(
+                    """(?:from|import|require\()\s*['"]""" +
+                        """@vitejs/plugin-react(?:-swc)?['"]""",
+                ).containsMatchIn(text)
+            } == true
+        }
+        val reactDep = run {
+            val root = Json.parseOrNull(
+                readRaw(files, "package.json"),
+            ) as? JsonValue.Obj
+            listOf(
+                "dependencies", "devDependencies",
+                "peerDependencies", "optionalDependencies",
+            ).any { field ->
+                val deps = root?.entries?.get(field)
+                    as? JsonValue.Obj
+                deps?.entries?.containsKey("react") == true ||
+                    deps?.entries?.containsKey("react-dom") == true
+            }
+        }
+        val reactSignal = vitePluginReact || reactDep ||
+            signal("src/main.tsx") || signal("src/main.jsx") ||
+            signal("src/App.tsx") || signal("src/App.jsx")
         if (reactSignal) return BuildStack.REACT
         // A blank index.html is an interrupted-build placeholder,
         // not a plain-HTML project: treating it as HTML blocked

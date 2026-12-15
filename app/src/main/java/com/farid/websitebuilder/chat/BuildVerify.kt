@@ -289,14 +289,44 @@ object BuildVerify {
             contents[path] = text
             totalBytes += info.sizeBytes
         }
+        val overlayWarnings = ArrayList<BuildFinding>()
         for ((rawPath, text) in overlayContents) {
             val path = normalize(rawPath) ?: continue
             if (isSkipped(path) || ProjectFiles.isSecretPath(path)) continue
-            if (text.length > MAX_READ_BYTES) continue
+            if (text.toByteArray(Charsets.UTF_8).size >
+                MAX_READ_BYTES
+            ) {
+                // Silently dropping an oversized staged file
+                // checked the STALE on-disk version (or nothing)
+                // and reported PASS for code never looked at.
+                // Warn, keep the path known so imports still
+                // resolve, and drop the stale contents.
+                contents.remove(path)
+                known.add(path)
+                overlayWarnings.add(
+                    BuildFinding(
+                        BuildSeverity.WARNING,
+                        "OVERLAY_NOT_CHECKED", path, null,
+                        "Staged $path is over " +
+                            "${MAX_READ_BYTES / 1024} KB, so its " +
+                            "staged contents were not checked.",
+                        "Split $path into smaller files so the " +
+                            "whole staged change fits the check.",
+                    ),
+                )
+                continue
+            }
             contents[path] = text
             known.add(path)
         }
-        return verify(contents, known, consoleEntries, listed.truncated)
+        val base = verify(
+            contents, known, consoleEntries, listed.truncated,
+        )
+        if (overlayWarnings.isEmpty()) return base
+        return report(
+            base.kind, base.filesChecked,
+            base.findings + overlayWarnings,
+        )
     }
 
     /** Tool-result text for the model, with the repair-loop verdict. */
@@ -521,21 +551,56 @@ object BuildVerify {
         known: Set<String>,
     ): String {
         if (known.isEmpty()) return "empty"
-        val pkgText = contents["package.json"].orEmpty()
         val hasReactCode = known.any {
             val ext = it.substringAfterLast('.', "").lowercase()
             ext == "tsx" || ext == "jsx"
         }
-        val hasSrcEntry = ENTRY_CANDIDATES.any { it in known }
-        if (hasReactCode || hasSrcEntry) return "react"
+        if (hasReactCode) return "react"
+        // A src/main.js entry or a vite.config.* alone is NOT
+        // React: the vanilla Vite JS/TS template has both, with
+        // no react dep, no plugin and no root div, and calling
+        // it react demanded the whole React scaffold from a
+        // working vanilla site. React needs a real signal: code
+        // importing react/react-dom, or the React Vite plugin
+        // wired in a config. (main.tsx/main.jsx are covered by
+        // the tsx/jsx check above.)
+        val importsReact = contents.any { (path, text) ->
+            path.substringAfterLast('.', "").lowercase() in
+                CODE_EXTS &&
+                importsOf(path, text).any {
+                    packageNameOf(it.specifier) in
+                        setOf("react", "react-dom")
+                }
+        }
+        if (importsReact) return "react"
+        val vitePluginReact = contents.any { (path, text) ->
+            Regex(
+                """(^|/)vite\.config\.(js|ts|mjs|cjs|mts|cts)$""",
+            ).containsMatchIn(path) &&
+                Regex(
+                    """(?:from|import|require\()\s*['"]""" +
+                        """@vitejs/plugin-react(?:-swc)?['"]""",
+                ).containsMatchIn(text)
+        }
+        if (vitePluginReact) return "react"
         // A standalone index.html is a plain site even when a
         // package.json happens to mention react (tooling/widget
         // dep, a script named "react"): demanding the React
         // scaffold there was a false-positive error cascade.
         if ("index.html" in known) return "plain-html"
-        if ("\"react\"" in pkgText || "'react'" in pkgText) {
-            return "react"
+        // No entry document: an actual react dependency (parsed,
+        // not a substring a script name could fake) is the only
+        // remaining React signal.
+        val deps = HashSet<String>()
+        val root = Json.parseOrNull(contents["package.json"])
+            ?.asObject()
+        for (field in listOf(
+            "dependencies", "devDependencies", "peerDependencies",
+            "optionalDependencies",
+        )) {
+            root?.get(field)?.asObject()?.keys?.let { deps.addAll(it) }
         }
+        if ("react" in deps || "react-dom" in deps) return "react"
         return "unknown"
     }
 
@@ -1043,9 +1108,57 @@ object BuildVerify {
     private val DYNAMIC_IMPORT_REGEX = Regex(
         """\b(?:import|require)\s*\(\s*['"]([^'"]+)['"]\s*\)""",
     )
+    // @import plus the SCSS module rules: an unresolved
+    // @use/@forward breaks the Sass build exactly like an
+    // unresolved @import, but neither was checked at all.
+    // Group 1 = at-rule, group 2 = specifier.
     private val CSS_IMPORT_REGEX = Regex(
-        """@import\s+(?:url\(\s*)?['"]([^'"]+)['"]""",
+        """@(import|use|forward)\s+(?:url\(\s*)?['"]([^'"]+)['"]""",
     )
+
+    /**
+     * Blank CSS/SCSS comments in place (length/newlines kept,
+     * string contents untouched so specifiers survive): a
+     * commented-out `@import "./old.css";` is not an import,
+     * and scanning raw text reported it unresolved. `//` is a
+     * comment only in SCSS — in plain CSS it is part of
+     * url(http://…) values.
+     */
+    private fun maskCssComments(text: String, scss: Boolean): String {
+        val out = text.toCharArray()
+        var i = 0
+        var quote = '\u0000'
+        while (i < text.length) {
+            val c = text[i]
+            val next = if (i + 1 < text.length) text[i + 1] else '\u0000'
+            when {
+                quote != '\u0000' -> {
+                    if (c == '\\') i++
+                    else if (c == quote || c == '\n') quote = '\u0000'
+                    i++
+                }
+                c == '\'' || c == '"' -> { quote = c; i++ }
+                c == '/' && next == '*' -> {
+                    val end = text.indexOf("*/", i + 2)
+                    val stop = if (end < 0) text.length else end + 2
+                    for (j in i until stop) {
+                        if (out[j] != '\n') out[j] = ' '
+                    }
+                    i = stop
+                }
+                scss && c == '/' && next == '/' -> {
+                    var j = i
+                    while (j < text.length && text[j] != '\n') {
+                        out[j] = ' '
+                        j++
+                    }
+                    i = j
+                }
+                else -> i++
+            }
+        }
+        return String(out)
+    }
 
     private fun importsOf(path: String, text: String): List<ImportRef> {
         val masked = maskCode(text)
@@ -1156,10 +1269,17 @@ object BuildVerify {
         ).findAll(masked)) {
             named.add(m.groupValues[1])
         }
+        // `export { App as default }` / `export { default } from
+        // './App'` IS the default export, just spelled without
+        // the `export default` keyword pair: counting only that
+        // pair reported DEFAULT_EXPORT_MISSING for a file whose
+        // default import resolves fine.
+        var bracedDefault = false
         for (m in Regex("""\bexport\s*\{([^}]*)\}""").findAll(masked)) {
             for (part in m.groupValues[1].split(',')) {
                 val name = part.trim().removePrefix("type ").trim()
                     .substringAfter(" as ").trim()
+                if (name == "default") bracedDefault = true
                 if (Regex("""^[A-Za-z_$][\w$]*$""").matches(name)) {
                     named.add(name)
                 }
@@ -1173,7 +1293,7 @@ object BuildVerify {
             // TS `export = Foo` is the default export.
             Regex("""\bexport\s*=""").containsMatchIn(masked)
         return Exports(
-            hasDefault = commonJs ||
+            hasDefault = commonJs || bracedDefault ||
                 Regex("""\bexport\s+default\b""")
                     .containsMatchIn(masked),
             named = named,
@@ -1256,6 +1376,12 @@ object BuildVerify {
                 val index = "$clean/index$ext"
                 if (index in known) return index
             }
+            // SCSS module directory: @use './theme' ->
+            // theme/_index.scss (the partial spelling).
+            for (ext in listOf(".scss", ".sass", ".css")) {
+                val index = "$clean/_index$ext"
+                if (index in known) return index
+            }
         }
         return null
     }
@@ -1279,8 +1405,10 @@ object BuildVerify {
         for ((path, text) in contents.toSortedMap()) {
             val ext = path.substringAfterLast('.', "").lowercase()
             if (ext == "css" || ext == "scss") {
-                for (m in CSS_IMPORT_REGEX.findAll(text)) {
-                    val spec = m.groupValues[1]
+                val live = maskCssComments(text, scss = ext == "scss")
+                for (m in CSS_IMPORT_REGEX.findAll(live)) {
+                    val rule = m.groupValues[1]
+                    val spec = m.groupValues[2]
                     if (spec.startsWith("http") || spec.startsWith("data:")) {
                         continue
                     }
@@ -1292,7 +1420,7 @@ object BuildVerify {
                         add(
                             BuildSeverity.ERROR, "IMPORT_UNRESOLVED",
                             path, lineAt(text, m.range.first),
-                            "@import \"$spec\" does not resolve to a file.",
+                            "@$rule \"$spec\" does not resolve to a file.",
                             "Create the imported stylesheet or fix the path.",
                         )
                     }
@@ -1622,8 +1750,15 @@ object BuildVerify {
             )
         }
         checkBalance(path, mask.text, add)
+        // `export { x as default }` counts too: pairing it with
+        // an `export default` is the same duplicate-default
+        // syntax error, spelled the other way.
         val defaultExports = Regex("""\bexport\s+default\b""")
-            .findAll(mask.text).count()
+            .findAll(mask.text).count() +
+            Regex("""\bexport\s*\{[^}]*\bas\s+default\b[^}]*\}""")
+                .findAll(mask.text).count() +
+            Regex("""\bexport\s*\{\s*default\s*\}\s*from\b""")
+                .findAll(mask.text).count()
         if (defaultExports > 1) {
             add(
                 BuildSeverity.ERROR, "DUPLICATE_DEFAULT_EXPORT", path,
@@ -2056,7 +2191,11 @@ object BuildVerify {
             }
         }
 
-        if (utilityFile != null && !pipeline && kind == "react") {
+        // Plain-HTML counts too: utility classes in index.html
+        // with no CDN script (and no build pipeline) render
+        // unstyled exactly like the React case, but the
+        // react-only gate let it PASS.
+        if (utilityFile != null && !pipeline) {
             add(
                 BuildSeverity.ERROR, "TAILWIND_NOT_SET_UP", utilityFile,
                 null,
@@ -2069,7 +2208,9 @@ object BuildVerify {
                 "Set up Tailwind: add tailwindcss (+ " +
                     "@tailwindcss/vite for v4, or postcss + " +
                     "tailwind.config for v3), put the directives in " +
-                    "src/index.css, and import it from the entry.",
+                    "the stylesheet and load it — or, for a plain " +
+                    "HTML page, add the Tailwind Play CDN script " +
+                    "to index.html.",
             )
         }
         if (directivesCss.isNotEmpty() && configFile == null &&
@@ -2156,9 +2297,13 @@ object BuildVerify {
             while (queue.isNotEmpty()) {
                 val cssPath = queue.removeFirst()
                 val cssText = contents[cssPath] ?: continue
-                for (m in CSS_IMPORT_REGEX.findAll(cssText)) {
+                val liveCss = maskCssComments(
+                    cssText,
+                    scss = cssPath.endsWith(".scss", ignoreCase = true),
+                )
+                for (m in CSS_IMPORT_REGEX.findAll(liveCss)) {
                     enqueue(
-                        resolveSpecifier(cssPath, m.groupValues[1], known),
+                        resolveSpecifier(cssPath, m.groupValues[2], known),
                     )
                 }
             }
@@ -2185,18 +2330,25 @@ object BuildVerify {
                 )
             }
         }
-        if (kind == "react" && tailwindCss.isEmpty() && !cdn &&
+        // Config/plugin without any Tailwind stylesheet is an
+        // ERROR, not a warning: pipeline=true suppressed
+        // TAILWIND_NOT_SET_UP, so a config-only setup passed
+        // the repair loop while generating zero utilities.
+        // Plain-HTML included for the same reason.
+        if (tailwindCss.isEmpty() && !cdn &&
             utilityFile != null && pipeline
         ) {
             add(
-                BuildSeverity.WARNING, "CSS_FILE_MISSING", "src/index.css",
+                BuildSeverity.ERROR, "CSS_FILE_MISSING", "src/index.css",
                 null,
                 "Utility classes are used and a Tailwind config/" +
                     "plugin exists, but no stylesheet carries the " +
                     "@tailwind directives or @import \"tailwindcss\"; " +
                     "no utilities will be generated.",
-                "Create src/index.css with the Tailwind directives " +
-                    "and import it from the entry.",
+                "Create the Tailwind stylesheet (e.g. " +
+                    "src/index.css with the directives, or " +
+                    "@import \"tailwindcss\" for v4) and load it " +
+                    "from the entry/index.html.",
             )
         }
     }
