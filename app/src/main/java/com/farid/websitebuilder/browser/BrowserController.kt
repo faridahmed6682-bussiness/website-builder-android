@@ -103,8 +103,13 @@ import kotlinx.coroutines.withTimeoutOrNull
  *   once, still fingerprint-checked at dispatch so a swapped
  *   target aborts; downloads proceed under the size cap and
  *   per-hop scheme/host/DNS/private validation, with no card
- *   before or after a redirect. The file picker itself is the
- *   user's choice, with no card in front of it. Sensitive
+ *   before or after a redirect. One refusal is not a card:
+ *   an executable / active-content download
+ *   ([isExecutableDownload]: apk/exe/html/svg/zip/...) is
+ *   refused outright with a Bengali message, at request time
+ *   and again if a redirect lands on such a name/type — a page
+ *   must not silently drop a runnable file into Downloads.
+ *   The file picker itself is the user's choice, with no card in front of it. Sensitive
  *   fields (password/OTP/payment/secret) are still never typed
  *   into — that is a refusal, not a card.
  * - Sensitive fields are never typed into: password/OTP/payment/secret
@@ -1217,6 +1222,10 @@ class BrowserController(initialWebView: WebView) {
             val fileName = sanitizeDownloadFileName(
                 URLUtil.guessFileName(url, contentDisposition, safeMimeType)
             )
+            if (isExecutableDownload(fileName, safeMimeType)) {
+                onError?.invoke(executableDownloadRefusal(fileName))
+                return@launch
+            }
             // No download card (owner order): proceed at once.
             // The refusals above (session, malformed/non-http(s),
             // private/cleartext not user-opened) plus the slot,
@@ -1390,6 +1399,13 @@ class BrowserController(initialWebView: WebView) {
                     ?.let { URLUtil.guessFileName(current, it, effectiveMime) }
                     ?.let { sanitizeDownloadFileName(it) }
                 val finalName = dispositionName?.takeIf { it.isNotBlank() } ?: fileName
+                // A redirect may land on a runnable name/type the
+                // first hop did not show; refuse before saving.
+                if (isExecutableDownload(finalName, effectiveMime)) {
+                    throw IllegalStateException(
+                        executableDownloadRefusal(finalName)
+                    )
+                }
                 // No download-changed card (owner order): a
                 // redirect to a different host/name/type still
                 // saves, under the per-hop scheme/host/DNS/private
@@ -3443,7 +3459,7 @@ class BrowserController(initialWebView: WebView) {
          * typed text) is never rescanned.
          */
         internal fun fillTemplate(template: String, values: Map<String, String>): String =
-            Regex("__REF__|__FP__|__TEXT__|__SUBMIT__").replace(template) { match ->
+            Regex("__REF__|__FP__|__TEXT__|__SUBMIT__|__KEY__").replace(template) { match ->
                 values[match.value] ?: match.value
             }
 
@@ -3738,6 +3754,39 @@ class BrowserController(initialWebView: WebView) {
                 mime == "application/x-sh"
         }
 
+
+        /** Bengali refusal shown when an executable download is blocked. */
+        internal fun executableDownloadRefusal(fileName: String): String =
+            "ডাউনলোড বন্ধ করা হয়েছে: \u201C$fileName\u201D চালানো যায় এমন " +
+                "(executable) ফাইল, তাই নিরাপত্তার জন্য এটি নামানো হয়নি।"
+
+        /**
+         * Default browse_screenshot destination: a dot-folder in
+         * the project, never `public/` — a screenshot of a
+         * signed-in page must not land in the folder that gets
+         * served/published with the site.
+         */
+        internal fun defaultScreenshotPath(nowMs: Long): String =
+            ".browser-screenshots/browser-screenshot-$nowMs.png"
+
+        /**
+         * Why [path] may not receive a screenshot, or null. Any
+         * `public` path segment is refused (root `public/` and
+         * nested served folders alike, any case/separator), so
+         * the model cannot route a signed-in page capture into
+         * published assets even by naming the path itself.
+         */
+        internal fun screenshotPathRefusal(path: String): String? {
+            val segments = path.trim().replace('\\', '/').lowercase()
+                .split('/')
+                .filter { it.isNotEmpty() && it != "." }
+            if ("public" !in segments) return null
+            return "Refusing to save a screenshot into public/ " +
+                "($path): that folder is served/published with " +
+                "the site, and the page may show signed-in " +
+                "content. Use a non-public path such as " +
+                ".browser-screenshots/shot.png."
+        }
 
         // ------------------------------------------------------ sensitive fields / clicks
 
@@ -4685,7 +4734,8 @@ class BrowserController(initialWebView: WebView) {
         }
 
         // ---------------------------------------------------------- fixed JS
-        // Fixed expressions only. Arguments arrive via __REF__/__TEXT__/__SUBMIT__
+        // Fixed expressions only. Arguments arrive via
+        // __REF__/__FP__/__TEXT__/__SUBMIT__/__KEY__
         // placeholders replaced with quoteJs(...) output. No model-supplied JS,
         // no bridge object. Password values are never read.
 

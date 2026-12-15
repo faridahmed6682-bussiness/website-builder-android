@@ -1,7 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Audit A5: cleartext is refused everywhere except loopback (local dev
      server on the phone itself). System trust anchors only: no user-added
-     CA can MITM provider/site traffic carrying keys and tokens. -->
+     CA can MITM provider/site traffic carrying keys and tokens.
+     Cleartext loopback spellings covered here are exactly: localhost
+     (and its subdomains, which resolve to loopback), 127.0.0.1 and ::1.
+     Other loopback forms the browser gate recognises (the rest of
+     127.0.0.0/8, ::ffff:127.x) have no NSC entry and stay cleartext-
+     blocked by this config; use localhost, 127.0.0.1 or [::1]. -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
@@ -11,5 +16,6 @@
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="true">localhost</domain>
         <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">::1</domain>
     </domain-config>
 </network-security-config>

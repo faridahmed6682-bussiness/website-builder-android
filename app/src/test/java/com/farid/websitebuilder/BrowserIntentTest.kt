@@ -215,6 +215,51 @@ class BrowserIntentTest {
     }
 
     @Test
+    fun negatedBrowserAskWithAdverbsNeverBrowses() {
+        // Adverbs between negator and verb (EN), between verb and
+        // না / না and খুলে (Bengali), and romanised khulo na must
+        // not slip past the negation gate and open the browser.
+        for (prompt in listOf(
+            "don't ever open the browser",
+            "do not please open the browser",
+            "never automatically open the browser",
+            "don't just browse youtube",
+            "do not ever check github in the browser",
+            "ব্রাউজার খুলো এখন না",
+            "ব্রাউজার চালু করো এখন না",
+            "ব্রাউজারে চেক এখন করো না",
+            "ব্রাউজার এখনই না খুলে PR বানাও",
+            "ব্রাউজার না এখন খুলে PR বানাও",
+            "browser khulo na",
+            "browser ekhon khulo na",
+        )) {
+            assertNull(prompt, Providers.detectBrowserIntent(prompt))
+        }
+        // "না হলে" (otherwise) is not a negation of the open ask.
+        for (prompt in listOf(
+            "ব্রাউজার খোলো, না হলে আমি নিজে খুলবো",
+            "ব্রাউজার খোলো আর না হলে আমি নিজে খুলবো",
+            "please open the browser now",
+        )) {
+            assertNotNull(prompt, Providers.detectBrowserIntent(prompt))
+        }
+    }
+
+    @Test
+    fun longSoleBrowserAskStaysRestrictedBrowserTurn() {
+        // >20 words of pure browsing detail is not mixed coding
+        // work: tools stay narrowed to browse_* and tier CHEAP.
+        val prompt = "ব্রাউজার খোলো তারপর youtube এ গিয়ে আমার " +
+            "পছন্দের গানটা খুঁজে বের করে চালিয়ে দাও আর পেজটা " +
+            "ভালো করে দেখে আমাকে বলো সেখানে কী কী আছে"
+        assertTrue(prompt.split(" ").size > 20)
+        val intent = Providers.detectBrowserIntent(prompt)
+        assertNotNull(intent)
+        assertTrue(intent!!.restrictTools)
+        assertEquals(TaskClass.CHEAP, Providers.classifyPrompt(prompt))
+    }
+
+    @Test
     fun mixedBrowserAndCodingKeepsFullToolsetAndCodingTier() {
         val prompt = "ব্রাউজার খোলো, তারপর একটা ওয়েবসাইট বানাও"
         val intent = Providers.detectBrowserIntent(prompt)

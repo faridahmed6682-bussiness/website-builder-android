@@ -637,6 +637,47 @@ class BrowserFilesTest {
             ),
         )
         assertEquals("ref=\"e1\" fp=\"x__TEXT__y\" text=\"__REF__\"", filled)
+        // browse_press_key: __KEY__ must actually substitute —
+        // it was missing from the placeholder regex, so the JS
+        // ran with a literal __KEY__ and every press failed.
+        val press = BrowserController.fillTemplate(
+            BrowserController.JS_PRESS_KEY,
+            mapOf("__KEY__" to BrowserController.quoteJs("Enter")),
+        )
+        assertTrue(press.contains("var key=\"Enter\";"))
+        assertFalse(press.contains("__KEY__"))
+    }
+
+    @Test
+    fun `screenshot default is non-public and public paths refuse`() {
+        val def = BrowserController.defaultScreenshotPath(123L)
+        assertEquals(".browser-screenshots/browser-screenshot-123.png", def)
+        assertNull(BrowserController.screenshotPathRefusal(def))
+        for (path in listOf(
+            "public/shot.png",
+            "./public/shot.png",
+            "PUBLIC/shot.png",
+            "app/public/shot.png",
+            "public\\shot.png",
+        )) {
+            assertTrue(
+                path,
+                BrowserController.screenshotPathRefusal(path) != null,
+            )
+        }
+        assertNull(
+            BrowserController.screenshotPathRefusal(
+                "screenshots/publicity.png",
+            ),
+        )
+    }
+
+    @Test
+    fun `executable download refusal is Bengali and names the file`() {
+        val msg = BrowserController.executableDownloadRefusal("app.apk")
+        assertTrue(msg.contains("app.apk"))
+        assertTrue(msg.contains("ডাউনলোড বন্ধ"))
+        assertTrue(BrowserController.isExecutableDownload("app.apk", null))
     }
 
     @Test
