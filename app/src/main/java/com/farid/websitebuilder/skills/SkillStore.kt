@@ -323,15 +323,44 @@ class SkillStore(
         /** Hard cap on `list_skills` lines, query or not. */
         const val MAX_LISTED = 25
 
-        fun fromContext(context: Context): SkillStore {
-            val assets = context.applicationContext.assets
-            return SkillStore { path ->
-                runCatching {
-                    assets.open(path).bufferedReader(Charsets.UTF_8)
-                        .use { it.readText() }
-                }.getOrNull()
+        /**
+         * The one process-wide store (slice K). Every caller
+         * (engine, slice loop, App) used to build its own, so
+         * the 600+ row catalog was re-read and re-parsed per
+         * turn/slice instead of once. Assets are APK-fixed for
+         * the life of the process, so sharing is exact; the
+         * lambda captures only the AssetManager, never a
+         * Context. The core-only fallback inside the store is
+         * still uncached, so a transient read failure retries.
+         */
+        @Volatile
+        private var shared: SkillStore? = null
+
+        internal fun sharedStore(
+            create: () -> SkillStore,
+        ): SkillStore {
+            shared?.let { return it }
+            return synchronized(this) {
+                shared ?: create().also { shared = it }
             }
         }
+
+        /** Test seam: drop the shared store between cases. */
+        internal fun resetSharedForTest() {
+            synchronized(this) { shared = null }
+        }
+
+        fun fromContext(context: Context): SkillStore =
+            sharedStore {
+                val assets = context.applicationContext.assets
+                SkillStore { path ->
+                    runCatching {
+                        assets.open(path)
+                            .bufferedReader(Charsets.UTF_8)
+                            .use { it.readText() }
+                    }.getOrNull()
+                }
+            }
     }
 }
 

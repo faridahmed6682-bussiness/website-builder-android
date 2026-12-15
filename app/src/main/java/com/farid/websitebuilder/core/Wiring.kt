@@ -29,6 +29,7 @@ import com.farid.websitebuilder.agents.TransientSliceException
 import com.farid.websitebuilder.agents.accountUsageRound
 import com.farid.websitebuilder.agents.validateDelegateRequest
 import com.farid.websitebuilder.agents.canonicalisePath
+import com.farid.websitebuilder.agents.saturatingAddTokens
 import com.farid.websitebuilder.bg.ToolConfirmationNotification
 import com.farid.websitebuilder.browser.BrowserController
 import com.farid.websitebuilder.chat.AgentEngine
@@ -82,6 +83,7 @@ import com.farid.websitebuilder.net.PartialStreamException
 import com.farid.websitebuilder.net.Providers
 import com.farid.websitebuilder.net.Router
 import com.farid.websitebuilder.net.TaskClass
+import com.farid.websitebuilder.skills.FrontendDesignGate
 import com.farid.websitebuilder.skills.SkillStore
 import com.farid.websitebuilder.ui.PreviewConsoleLog
 import android.graphics.Bitmap
@@ -3008,11 +3010,18 @@ object Wiring {
             for (slice in request.slices) {
                 if (!slice.role.writesAllowed) continue
                 for (file in slice.files) {
+                    currentCoroutineContext().ensureActive()
                     val canonical = canonicalisePath(file) ?: continue
                     if (canonical !in hashes) {
-                        hashes[canonical] = runCatching {
+                        // Never runCatching here: it would swallow
+                        // cancellation and keep hashing after stop.
+                        hashes[canonical] = try {
                             hashFile(project.resolve(canonical))
-                        }.getOrNull()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            null
+                        }
                     }
                 }
             }
@@ -3327,6 +3336,15 @@ object Wiring {
             WireMessage.user(context.slice.prompt),
         )
         val written = LinkedHashSet<String>()
+        // Frontend-design gate for delegated coders (slice K):
+        // delegate_slices bypassed the coordinator gate (its
+        // args carry no single path), so each coder slice gates
+        // its own staged writes until IT reads frontend-design.
+        // No appContext = skills unavailable in this build, so
+        // the gate cannot be satisfied and stays open.
+        val frontendGate = FrontendDesignGate().apply {
+            if (appContext == null) markSkillRead("frontend-design")
+        }
         var tokensIn = 0
         var tokensOut = 0
         var trainsOnPrompts = false
@@ -3467,8 +3485,10 @@ object Wiring {
                 routed.result.usage?.totalTokens,
             )
             if (accounting.hasUsage) roundsWithUsage++
-            tokensIn += accounting.tokensIn
-            tokensOut += accounting.tokensOut
+            // Saturating (slice K): clamped per-round reports
+            // summed in Int could still wrap negative.
+            tokensIn = saturatingAddTokens(tokensIn, accounting.tokensIn)
+            tokensOut = saturatingAddTokens(tokensOut, accounting.tokensOut)
             trainsOnPrompts = trainsOnPrompts || routed.trainsOnPrompts
             // Label + spend into the slice state now: if it is
             // stopped/times out in a later round, both are already
@@ -3564,7 +3584,10 @@ object Wiring {
                     roundsWithUsage = roundsWithUsage,
                 )
                 val resultText = try {
-                    executeSliceTool(context, call, project, staging, written, appContext, preferFree)
+                    executeSliceTool(
+                        context, call, project, staging, written,
+                        appContext, preferFree, frontendGate,
+                    )
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -3631,6 +3654,7 @@ object Wiring {
         written: MutableSet<String>,
         appContext: Context? = null,
         preferFree: Boolean = false,
+        frontendGate: FrontendDesignGate = FrontendDesignGate(),
     ): String {
         // Canonicalise site aliases BEFORE the role allowlist:
         // `multi_replace_file_content` is the coder's
@@ -3810,6 +3834,9 @@ object Wiring {
                         "write_file path \"$rawPath\" is outside this " +
                             "slice's assigned files ${context.slice.files}.",
                     )
+                frontendGate.checkWrite(call.name, canonical)?.let {
+                    throw IllegalArgumentException(it)
+                }
                 val content = args["content"]?.asStringOrNull()
                     ?: throw IllegalArgumentException(
                         "write_file needs string content.",
@@ -3909,6 +3936,9 @@ object Wiring {
                             "this slice's assigned files " +
                             "${context.slice.files}.",
                     )
+                frontendGate.checkWrite(call.name, canonical)?.let {
+                    throw IllegalArgumentException(it)
+                }
                 val stage = staging ?: throw IllegalStateException(
                     "No staging area for this slice; cannot edit.",
                 )
@@ -4061,9 +4091,15 @@ object Wiring {
                 val ctx = appContext ?: throw IllegalArgumentException(
                     "Bundled skills are not available in this build.",
                 )
-                com.farid.websitebuilder.skills.SkillTools.execute(
-                    SkillStore.fromContext(ctx), call.name, args,
-                )
+                val result = com.farid.websitebuilder.skills
+                    .SkillTools.execute(
+                        SkillStore.fromContext(ctx), call.name, args,
+                    )
+                // Only a successful read satisfies the gate.
+                if (call.name == ToolDefs.READ_SKILL) {
+                    frontendGate.markSkillRead(args.optString("name"))
+                }
+                result
             }
             else -> throw IllegalArgumentException(
                 "Tool ${call.name} is not available to subagents.",
@@ -4114,17 +4150,28 @@ object Wiring {
                 heldBack.add(canonical)
                 continue
             }
-            val currentHash = runCatching {
+            // Cancellation propagates (slice K): runCatching
+            // swallowed it, so a stopped merge kept hashing and
+            // writing. Only real read failures hold back.
+            val currentHash = try {
                 withContext(Dispatchers.IO) {
                     hashFile(project.resolve(canonical))
                 }
-            }.getOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
             val baseHash = baseHashes[canonical]
             // Unreadable staged file: hold it back, never throw out
             // of the merger and lose the other slices' merges.
-            val stagedHash = runCatching {
+            val stagedHash = try {
                 withContext(Dispatchers.IO) { hashFile(stagedFile) }
-            }.getOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
             if (stagedHash == null) {
                 heldBack.add(canonical)
                 continue
@@ -4144,6 +4191,15 @@ object Wiring {
                     // failure holds this file back instead of
                     // aborting the whole merge.
                     val merged = try {
+                        // Capped staged read (slice K): staged
+                        // writes are <=2MB by construction, but a
+                        // grown/tampered staging file must not be
+                        // read whole into memory at merge.
+                        if (stagedFile.length() > MAX_HASH_FILE_BYTES) {
+                            throw IOException(
+                                "staged file too large to merge",
+                            )
+                        }
                         val content = withContext(Dispatchers.IO) {
                             stagedFile.readText(Charsets.UTF_8)
                         }
@@ -4153,11 +4209,15 @@ object Wiring {
                         // edit would be silently overwritten. The
                         // ProjectFiles lock is not exposed, so this
                         // cannot fully close it.
-                        val recheckHash = runCatching {
+                        val recheckHash = try {
                             withContext(Dispatchers.IO) {
                                 hashFile(project.resolve(canonical))
                             }
-                        }.getOrNull()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            null
+                        }
                         if (recheckHash != currentHash &&
                             recheckHash != stagedHash
                         ) {
@@ -4245,15 +4305,46 @@ object Wiring {
             .mapNotNull { it.asStringOrNull() }
             .filter { it.isNotBlank() }
 
-    /** SHA-256 hex of [file], or null when absent/not a regular file. */
-    private fun hashFile(file: File): String? {
+    /**
+     * Hash cap (slice K): assigned workspace files can be huge
+     * (imports), and hashing one whole stalled delegate/merge
+     * with no cancellation point. Staged writes are <=2MB, so
+     * 4MB covers every legitimate merge comparison.
+     */
+    internal const val MAX_HASH_FILE_BYTES = 4L * 1024L * 1024L
+
+    /**
+     * SHA-256 hex of [file], or null when absent/not a regular
+     * file. Over [maxBytes] returns an oversize marker carrying
+     * length+mtime instead of a hash: it never equals null
+     * (absent) or a staged hash, equals itself only while the
+     * file is unchanged, so hold-back still fires on change.
+     * Cancellation is checked per chunk and propagates.
+     */
+    internal suspend fun hashFile(
+        file: File,
+        maxBytes: Long = MAX_HASH_FILE_BYTES,
+    ): String? {
         if (!file.isFile) return null
+        if (file.length() > maxBytes) {
+            return "oversize:" + file.length() + ":" +
+                file.lastModified()
+        }
         val digest = MessageDigest.getInstance("SHA-256")
+        var total = 0L
         file.inputStream().use { input ->
-            val buffer = ByteArray(8192)
+            val buffer = ByteArray(64 * 1024)
             while (true) {
+                currentCoroutineContext().ensureActive()
                 val read = input.read(buffer)
                 if (read < 0) break
+                total += read
+                // Grew past the cap mid-hash: same marker, never
+                // a partial hash that could compare equal.
+                if (total > maxBytes) {
+                    return "oversize:" + file.length() + ":" +
+                        file.lastModified()
+                }
                 digest.update(buffer, 0, read)
             }
         }
