@@ -233,6 +233,14 @@ class AuthManager(context: Context) {
         val listener = FirebaseAuth.AuthStateListener { auth ->
             val user = auth.currentUser
             if (user != null) {
+                // Stale fire: a newer account is already current.
+                // Acting on this snapshot would publish SignedIn
+                // for the wrong account and mark its scope block
+                // over the newer account's (see
+                // markScopePendingIfCurrent).
+                if (currentUser()?.uid != user.uid) {
+                    return@AuthStateListener
+                }
                 lastKnownUid = user.uid
                 if (user.uid == lastScopedUid && lastScopeBound &&
                     keyScopeBlockedHash() == null &&
@@ -256,11 +264,13 @@ class AuthManager(context: Context) {
                     // the owner's return. State publishes after
                     // scoping so UI never renders SignedIn over an
                     // unscoped pool.
-                    markKeyScopePending(user.uid)
-                    // Parity-wave H1: connectors fail closed in the
-                    // same instant — no window where the previous
-                    // account's tokens are usable/stampable.
-                    ConnectorStore.markScopePending(user.uid)
+                    if (!markScopePendingIfCurrent(user.uid)) {
+                        // Superseded before the mark landed: the
+                        // newer account's listener/scope owns the
+                        // pending block and the state publish.
+                        restoreTracker.finish(user.uid)
+                        return@AuthStateListener
+                    }
                     val generation = scopeGeneration.incrementAndGet()
                     val authUser = user.toAuthUser()
                     scopeExecutor.launch {
@@ -281,6 +291,11 @@ class AuthManager(context: Context) {
                     }
                 }
             } else {
+                // Stale signed-out fire after a newer sign-in:
+                // clearing the restore guard / bumping the
+                // generation / publishing SignedOut here would
+                // orphan the new account's in-flight scope.
+                if (currentUser() != null) return@AuthStateListener
                 restoreTracker.clear()
                 scopeGeneration.incrementAndGet()
                 _state.value = AuthState.SignedOut
@@ -322,6 +337,31 @@ class AuthManager(context: Context) {
             .onFailure { authListener = null }
         Unit
     }
+
+    /**
+     * Mark key + connector scope pending for [uid] ONLY if it is
+     * still the signed-in account, checked and marked atomically
+     * under [scopeLock] (the lock scoping clears the block
+     * under). A stale sign-in completion for account A landing
+     * after account B signed in and scoped used to mark A's
+     * pending block over B's cleared one; A's scope then failed
+     * as stale without clearing it, blocking B's key/connector
+     * use until the next refresh/sign-in. Returns false when
+     * [uid] is no longer current (nothing was marked).
+     */
+    private fun markScopePendingIfCurrent(uid: String): Boolean =
+        synchronized(scopeLock) {
+            if (!shouldMarkScopePending(currentUser()?.uid, uid)) {
+                false
+            } else {
+                markKeyScopePending(uid)
+                // Parity-wave H1: connectors fail closed in the
+                // same instant — no window where the previous
+                // account's tokens are usable/stampable.
+                ConnectorStore.markScopePending(uid)
+                true
+            }
+        }
 
     private fun initialState(): AuthState = when {
         !isConfigured -> AuthState.NotConfigured(NOT_CONFIGURED_REASON)
@@ -403,13 +443,21 @@ class AuthManager(context: Context) {
             val result = FirebaseAuth.getInstance().signInWithCredential(credential).awaitTask()
             val user = result.user
                 ?: throw IllegalStateException("Firebase sign-in returned no user.")
-            lastKnownUid = user.uid
             // H1: block key + connector use before the async scope
             // below, even if the auth listener has not fired (or
             // failed to register) — the previous account's tokens
-            // must not be usable in this session meanwhile.
-            markKeyScopePending(user.uid)
-            ConnectorStore.markScopePending(user.uid)
+            // must not be usable in this session meanwhile. The
+            // mark is current-guarded: a stale completion for an
+            // account a newer sign-in already superseded must not
+            // mark its pending block over the newer account's.
+            if (!markScopePendingIfCurrent(user.uid)) {
+                return Result.failure(
+                    IllegalStateException(
+                        "The signed-in account changed during sign-in.",
+                    ),
+                )
+            }
+            lastKnownUid = user.uid
             // Await scoping off-main and surface failure (M1/M6):
             // Firebase sign-in stands, but the caller is told keys
             // could not be scoped (key use stays blocked meanwhile).
@@ -646,19 +694,29 @@ class AuthManager(context: Context) {
         // see the user (bg BG-02): every sign-out path is safe,
         // not only the MainActivity caller.
         val signingOutUid = currentUser()?.uid
-        // Awaited with timeout while still signed in (audit H4):
-        // fire-and-forget lost the delete when auth flipped first.
-        // Failure keeps a pending-delete record the registrar
-        // retries at that account's next sign-in. Bound to the
-        // outgoing uid (pass-5 M3): if a different account signed
-        // in meanwhile, its device doc must not be unregistered.
-        runCatching {
-            PushTokenRegistrar.unregisterForSignOutAwait(
-                appContext,
-                expectedUid = signingOutUid,
-            )
-        }
         try {
+            // Awaited with timeout while still signed in (audit H4):
+            // fire-and-forget lost the delete when auth flipped first.
+            // Failure keeps a pending-delete record the registrar
+            // retries at that account's next sign-in. Bound to the
+            // outgoing uid (pass-5 M3): if a different account signed
+            // in meanwhile, its device doc must not be unregistered.
+            // Cancellation is NOT a failure to swallow: runCatching
+            // here ate it and sign-out ran to completion (pairing
+            // cleared, Firebase signed out) inside a coroutine the
+            // caller had already cancelled, which then reported
+            // success. Rethrow; the finally below still refreshes
+            // state to reality.
+            try {
+                PushTokenRegistrar.unregisterForSignOutAwait(
+                    appContext,
+                    expectedUid = signingOutUid,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Pending-delete record retries at next sign-in.
+            }
             // Pass-5 M3: pairing/session mutation serialized with
             // scoping under scopeLock and owner-guarded. The push
             // await above can take seconds; a sign-in completing in
@@ -793,9 +851,13 @@ class AuthManager(context: Context) {
         // generation here would extend the key-blocked window
         // and orphan the in-flight publisher.
         if (!restoreTracker.begin(user.uid)) return
+        if (!markScopePendingIfCurrent(user.uid)) {
+            // Superseded between the snapshot and the mark: the
+            // newer account owns the pending block/state.
+            restoreTracker.finish(user.uid)
+            return
+        }
         lastKnownUid = user.uid
-        markKeyScopePending(user.uid)
-        ConnectorStore.markScopePending(user.uid)
         val generation = scopeGeneration.incrementAndGet()
         scopeExecutor.launch {
             try {
@@ -967,3 +1029,16 @@ internal class AuthRestoreTracker {
         restoringUid = null
     }
 }
+
+/**
+ * Stale sign-in pending guard, extracted pure for unit tests:
+ * scope-pending may be marked only for the account that is
+ * still signed in. Marking for a superseded uid leaves its
+ * block in force over the newer account (its scope fails as
+ * stale without clearing), blocking the newer account's
+ * key/connector use.
+ */
+internal fun shouldMarkScopePending(
+    currentUid: String?,
+    signingInUid: String,
+): Boolean = currentUid != null && currentUid == signingInUid

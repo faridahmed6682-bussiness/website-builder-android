@@ -1074,6 +1074,11 @@ private class KeysPanel(
                     showStatus("Key not found. Reopen the list.")
                     return@launch
                 }
+                // Probe-start stamp: a verdict landing after a
+                // newer real-call verdict/re-enable is stale and
+                // the pool drops it instead of undoing the newer
+                // state.
+                val testStartedMs = System.currentTimeMillis()
                 val result = KeyTester.test(key.provider, value)
                 val code = result.code
                 // Deleted while testing: record no verdict (L9).
@@ -1109,6 +1114,7 @@ private class KeysPanel(
                                 key.id,
                                 429,
                                 retryAfterSec = 3_600L,
+                                callStartedMs = testStartedMs,
                             )
                         }
                         showStatus(
@@ -1119,7 +1125,10 @@ private class KeysPanel(
                     }
                     code in 200..299 -> {
                         withContext(Dispatchers.IO) {
-                            pool.recordTestSuccess(key.id)
+                            pool.recordTestSuccess(
+                                key.id,
+                                callStartedMs = testStartedMs,
+                            )
                             // Pass-5 M4: test success must NOT clear
                             // Router quota parks — recordTestSuccess
                             // deliberately preserves an unexpired RPD
@@ -1137,7 +1146,10 @@ private class KeysPanel(
                         (key.provider == KeyProvider.GEMINI && code == 400 &&
                             KeyTester.isGeminiKeyInvalid(result.errorText)) -> {
                         withContext(Dispatchers.IO) {
-                            pool.recordFailure(key.id, 401)
+                            pool.recordFailure(
+                                key.id, 401,
+                                callStartedMs = testStartedMs,
+                            )
                         }
                         showStatus(
                             "❌ ${key.provider.displayName} ${key.masked} — " +
@@ -1154,6 +1166,7 @@ private class KeysPanel(
                                 key.id,
                                 code,
                                 errorText = result.errorText,
+                                callStartedMs = testStartedMs,
                             )
                         }
                         showStatus(
@@ -1174,6 +1187,7 @@ private class KeysPanel(
                                 code,
                                 retryAfterSec = result.retryAfterSec,
                                 errorText = result.errorText,
+                                callStartedMs = testStartedMs,
                             )
                         }
                         showStatus(

@@ -1305,7 +1305,10 @@ object Wiring {
     ): OpenAiCompatClient {
         val effective = if (provider.id == Providers.SITE_FREE.id) {
             val pairing = runCatching {
-                val uid = AuthManager(context).currentUser()?.uid
+                // Shared instance only: constructing an AuthManager
+                // here leaked a Firebase listener + IO executor on
+                // every site-free client build (never closed).
+                val uid = AuthManager.shared(context).currentUser()?.uid
                 if (uid == null) null else SiteClient(context).pairingIdFor(uid)
             }.getOrNull()
             if (pairing != null) {
