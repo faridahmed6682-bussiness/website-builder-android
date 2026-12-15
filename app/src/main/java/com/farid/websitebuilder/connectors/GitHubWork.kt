@@ -181,6 +181,13 @@ class GhImportBundle(
     val skippedExamples: List<String>,
     /** Sensitive/executable-config paths refused by the fence. */
     val skippedSensitive: Int = 0,
+    /**
+     * Scan aborted early at the entry-count or total-inflated
+     * cap (M2): entries past the abort point were NOT scanned,
+     * counted or inflated, so skip counts are a floor, not a
+     * census. Surfaced in [skippedExamples] too.
+     */
+    val truncated: Boolean = false,
 )
 
 private const val MAX_APK_BYTES = 500L * 1024 * 1024
@@ -1315,7 +1322,18 @@ class GitHubWork(
 internal const val MAX_IMPORT_FILES = 500
 internal const val MAX_IMPORT_FILE_BYTES = 2 * 1024 * 1024
 internal const val MAX_IMPORT_TOTAL_BYTES = 50L * 1024 * 1024
-private const val MAX_IMPORT_ENTRIES_SCANNED = 4_000
+internal const val MAX_IMPORT_ENTRIES_SCANNED = 4_000
+/**
+ * Total inflated bytes the scan may produce, kept + discarded
+ * (M2 zip-bomb cap). The kept caps alone did not bound work:
+ * every skipped/too-large/past-scan-cap entry was still fully
+ * inflated by ZipInputStream.nextEntry skipping it, so a 25 MB
+ * zipball of zeros could inflate to gigabytes. Past this
+ * budget the scan aborts truncated instead of inflating more.
+ */
+internal const val MAX_IMPORT_TOTAL_INFLATED_BYTES = 128L * 1024 * 1024
+/** Entry-name ceiling; longer names are unsafe-path skips. */
+private const val MAX_IMPORT_ENTRY_NAME_CHARS = 1_024
 
 /**
  * Extract a GitHub zipball in memory with the import fence:
@@ -1336,15 +1354,30 @@ private const val MAX_IMPORT_ENTRIES_SCANNED = 4_000
  * only up to min(per-file cap, remaining total cap); anything
  * past a cap is counted and its bytes are never retained, so
  * retained memory stays bounded by the caps themselves
- * (500 files / 50 MB) however hostile the zip. Entries past
- * the scan cap are likewise counted (as too-large/cap skips)
- * without reading their data, instead of silently vanishing.
+ * (500 files / 50 MB) however hostile the zip.
+ *
+ * Inflated-work cap (M2): discarded entries are inflated too —
+ * ZipInputStream.nextEntry silently inflates-and-skips whatever
+ * was not read, so counting entries without counting inflated
+ * bytes let a small zipball expand to gigabytes of CPU/alloc
+ * churn. Here every entry is either fully consumed by counted
+ * reads (kept or explicitly discarded) or the scan ABORTS:
+ * at [MAX_IMPORT_ENTRIES_SCANNED] entries or
+ * [MAX_IMPORT_TOTAL_INFLATED_BYTES] total inflated bytes the
+ * scan stops, [GhImportBundle.truncated] is set, and the rest
+ * of the archive is never inflated at all. Skip counts past
+ * the abort point are therefore a floor, stated in the bundle.
  * Path fences run on both the full entry name and the
  * root-stripped provisional path (union, fail closed), because
  * whether the single root folder is stripped is only known at
- * the end; kept files carry their full name until then.
+ * the end; kept files carry their full name until then. When
+ * truncated, the strip decision uses the scanned subset only.
  */
-internal fun parseGitHubZipball(bytes: ByteArray): GhImportBundle {
+internal fun parseGitHubZipball(
+    bytes: ByteArray,
+    maxEntriesScanned: Int = MAX_IMPORT_ENTRIES_SCANNED,
+    maxTotalInflatedBytes: Long = MAX_IMPORT_TOTAL_INFLATED_BYTES,
+): GhImportBundle {
     // Kept candidates only, already inside every cap.
     val kept = ArrayList<GhImportFile>()
     val seen = HashSet<String>()
@@ -1357,6 +1390,8 @@ internal fun parseGitHubZipball(bytes: ByteArray): GhImportBundle {
     var skippedUnsafe = 0
     var skippedSensitive = 0
     var totalKept = 0L
+    var totalInflated = 0L
+    var truncated = false
     val examples = ArrayList<String>()
     fun noteSkip(kind: String, path: String) {
         if (examples.size < 8) {
@@ -1364,95 +1399,170 @@ internal fun parseGitHubZipball(bytes: ByteArray): GhImportBundle {
         }
     }
     ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
-        while (true) {
+        // One scratch buffer for the whole scan (M2: no per-entry
+        // buffer allocation, kept streams presized below).
+        val buffer = ByteArray(64 * 1024)
+        // Consume the current entry's remaining bytes, counted
+        // against the inflated budget. False = budget exceeded:
+        // caller must abort the scan (never call nextEntry,
+        // which would inflate the remainder uncounted).
+        fun discardEntry(): Boolean {
+            if (totalInflated > maxTotalInflatedBytes) return false
+            while (true) {
+                val room = maxTotalInflatedBytes - totalInflated
+                val read = zip.read(
+                    buffer, 0,
+                    minOf(buffer.size.toLong(), room + 1).toInt(),
+                )
+                if (read < 0) return true
+                totalInflated += read
+                if (totalInflated > maxTotalInflatedBytes) return false
+            }
+        }
+        scan@ while (true) {
             val entry = zip.nextEntry ?: break
             val name = entry.name
-            if (entry.isDirectory || name.endsWith("/")) continue
-            if (++scanned > MAX_IMPORT_ENTRIES_SCANNED) {
-                // Past the scan cap: count it, never read or
-                // retain its data (nextEntry skips the bytes).
-                skippedTooLarge++
-                noteSkip("import scan cap reached", name)
+            if (entry.isDirectory || name.endsWith("/")) {
+                // Even a "directory" can carry hostile data.
+                if (!discardEntry()) {
+                    truncated = true
+                    noteSkip("import scan truncated (inflated cap)", name)
+                    break@scan
+                }
                 continue
             }
+            if (++scanned > maxEntriesScanned) {
+                // Abort at the scan cap (M2): counting the rest
+                // would mean inflating every remaining entry.
+                skippedTooLarge++
+                truncated = true
+                noteSkip("import scan truncated (entry cap)", name)
+                break@scan
+            }
             sawFile = true
+            if (name.length > MAX_IMPORT_ENTRY_NAME_CHARS) {
+                skippedUnsafe++
+                noteSkip("unsafe path (name too long)", name)
+                if (!discardEntry()) {
+                    truncated = true
+                    break@scan
+                }
+                continue
+            }
             roots.add(name.substringBefore('/'))
             if ('/' !in name.removeSuffix("/")) allHaveSlash = false
             // Provisional root-stripped path for fence checks;
             // the final strip decision happens after the scan.
             val path = name.substringAfter('/', name)
-            if (path.isBlank()) continue
+            if (path.isBlank()) {
+                if (!discardEntry()) {
+                    truncated = true
+                    break@scan
+                }
+                continue
+            }
             val segments = path.split('/')
             val fullSegments = name.split('/')
-            if ('\\' in name || name.startsWith("/") ||
-                fullSegments.any {
-                    it.isEmpty() || it == "." || it == ".." ||
-                        it.any { c -> c.code < 0x20 || c.code == 0x7f }
-                } || segments.first() == "__MACOSX" ||
-                fullSegments.first() == "__MACOSX"
-            ) {
-                skippedUnsafe++
-                noteSkip("unsafe path", path)
+            // Every skip below discards the entry's bytes through
+            // the counted discardEntry() — or aborts truncated —
+            // so no entry is ever inflated uncounted by nextEntry.
+            val skipKind: String? = when {
+                '\\' in name || name.startsWith("/") ||
+                    fullSegments.any {
+                        it.isEmpty() || it == "." || it == ".." ||
+                            it.any { c -> c.code < 0x20 || c.code == 0x7f }
+                    } || segments.first() == "__MACOSX" ||
+                    fullSegments.first() == "__MACOSX" -> "unsafe"
+                fullSegments.any { it == ".git" } ||
+                    isSecretRepoPath(path) || isSecretRepoPath(name) ->
+                    "secret"
+                // Sensitive/executable-config fence: an import must
+                // not plant CI workflows, scripts or build hooks
+                // the user never confirmed (website-build config
+                // stays, per requiresPathConfirmation). Env
+                // templates are exempt here: the content fence
+                // below decides (placeholder template kept, real
+                // values skipped as secret).
+                !isEnvTemplatePath(path) &&
+                    (ToolDefs.requiresPathConfirmation(path) ||
+                        ToolDefs.requiresPathConfirmation(name)) ->
+                    "sensitive"
+                // Duplicate key is the full name lowercased: with a
+                // single root that is equivalent to the stripped
+                // path, and without one the full name IS the path.
+                // Checked here (no reading a duplicate's data) but
+                // only recorded once a file is actually kept, so a
+                // too-large/secret first copy does not block a later
+                // importable copy of the same path.
+                name.lowercase() in seen -> "duplicate"
+                // Caps during scan: no room left = counted, unread
+                // (discarded counted, below).
+                kept.size >= MAX_IMPORT_FILES ||
+                    MAX_IMPORT_TOTAL_BYTES - totalKept <= 0L -> "cap"
+                else -> null
+            }
+            if (skipKind != null) {
+                when (skipKind) {
+                    "unsafe" -> {
+                        skippedUnsafe++
+                        noteSkip("unsafe path", path)
+                    }
+                    "secret" -> {
+                        skippedSecret++
+                        noteSkip("secret path", path)
+                    }
+                    "sensitive" -> {
+                        skippedSensitive++
+                        noteSkip("sensitive/executable-config path", path)
+                    }
+                    "duplicate" -> {
+                        skippedUnsafe++
+                        noteSkip("duplicate path", path)
+                    }
+                    else -> {
+                        skippedTooLarge++
+                        noteSkip("import cap reached", path)
+                    }
+                }
+                if (!discardEntry()) {
+                    truncated = true
+                    noteSkip("import scan truncated (inflated cap)", path)
+                    break@scan
+                }
                 continue
             }
-            if (fullSegments.any { it == ".git" } ||
-                isSecretRepoPath(path) || isSecretRepoPath(name)
-            ) {
-                skippedSecret++
-                noteSkip("secret path", path)
-                continue
-            }
-            // Sensitive/executable-config fence: an import must
-            // not plant CI workflows, scripts or build hooks
-            // the user never confirmed (website-build config
-            // stays, per requiresPathConfirmation). Env
-            // templates are exempt here: the content fence
-            // below decides (placeholder template kept, real
-            // values skipped as secret).
-            if (!isEnvTemplatePath(path) &&
-                (ToolDefs.requiresPathConfirmation(path) ||
-                    ToolDefs.requiresPathConfirmation(name))
-            ) {
-                skippedSensitive++
-                noteSkip("sensitive/executable-config path", path)
-                continue
-            }
-            // Duplicate key is the full name lowercased: with a
-            // single root that is equivalent to the stripped
-            // path, and without one the full name IS the path.
-            // Checked here (no reading a duplicate's data) but
-            // only recorded once a file is actually kept, so a
-            // too-large/secret first copy does not block a later
-            // importable copy of the same path.
-            if (name.lowercase() in seen) {
-                skippedUnsafe++
-                noteSkip("duplicate path", path)
-                continue
-            }
-            // Caps during scan: no room left = counted, unread.
+            // Read at most the smallest of the per-file cap, the
+            // remaining total-kept cap and the remaining inflated
+            // budget (+1 to detect overflow): an entry claiming a
+            // small size in its header can still inflate past it,
+            // and a file that fits the per-file cap but not the
+            // remaining total is a cap skip, with the remainder
+            // left for smaller files.
             val remainingTotal = MAX_IMPORT_TOTAL_BYTES - totalKept
-            if (kept.size >= MAX_IMPORT_FILES || remainingTotal <= 0L) {
-                skippedTooLarge++
-                noteSkip("import cap reached", path)
-                continue
-            }
-            // Read at most the smaller of the per-file cap and
-            // the remaining total cap (+1 to detect overflow):
-            // an entry claiming a small size in its header can
-            // still inflate past it, and a file that fits the
-            // per-file cap but not the remaining total is a cap
-            // skip, with the remainder left for smaller files.
+            val remainingInflated =
+                maxTotalInflatedBytes - totalInflated
             val readCap = minOf(
                 MAX_IMPORT_FILE_BYTES.toLong(), remainingTotal,
+                remainingInflated,
             )
-            val out = ByteArrayOutputStream()
-            val buffer = ByteArray(64 * 1024)
+            // Presize from the header size when it is sane, so
+            // growth copies of retained data are avoided (M2).
+            val out = ByteArrayOutputStream(
+                minOf(
+                    entry.size.coerceAtLeast(0L), readCap,
+                ).toInt().coerceAtLeast(32),
+            )
             var total = 0L
             var tooLarge = false
             while (true) {
-                val read = zip.read(buffer)
+                val room = maxTotalInflatedBytes - totalInflated
+                val read = zip.read(
+                    buffer, 0,
+                    minOf(buffer.size.toLong(), room + 1).toInt(),
+                )
                 if (read < 0) break
                 total += read
+                totalInflated += read
                 if (total > readCap) {
                     tooLarge = true
                     break
@@ -1462,6 +1572,13 @@ internal fun parseGitHubZipball(bytes: ByteArray): GhImportBundle {
             if (tooLarge) {
                 skippedTooLarge++
                 noteSkip("too large", path)
+                // The unread remainder is discarded counted, or
+                // the scan aborts — never inflated by nextEntry.
+                if (!discardEntry()) {
+                    truncated = true
+                    noteSkip("import scan truncated (inflated cap)", path)
+                    break@scan
+                }
                 continue
             }
             val data = out.toByteArray()
@@ -1498,6 +1615,7 @@ internal fun parseGitHubZipball(bytes: ByteArray): GhImportBundle {
         skippedUnsafe = skippedUnsafe,
         skippedExamples = examples,
         skippedSensitive = skippedSensitive,
+        truncated = truncated,
     )
 }
 

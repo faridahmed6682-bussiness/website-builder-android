@@ -655,15 +655,18 @@ class SliceAToolsTest {
         )
         assertEquals(1, capped.skippedTooLarge)
 
-        // File-count cap + scan cap: 4,005 entries keep the
-        // first 500; the rest are counted, including the 5
-        // past the 4,000-entry scan cap.
+        // File-count cap + scan cap (M2): 4,005 entries keep
+        // the first 500; entries up to the 4,000-entry scan cap
+        // are counted as cap skips, then the scan ABORTS
+        // truncated — the rest are never inflated or counted
+        // (counting them meant inflating every remaining entry).
         val many = (0 until 4_005).map { i ->
             "o-r-abc/f%04d.txt".format(i) to "x"
         }
         val bundle = parseGitHubZipball(zipOf(many))
         assertEquals(500, bundle.files.size)
-        assertEquals(4_005 - 500, bundle.skippedTooLarge)
+        assertEquals(4_000 - 500 + 1, bundle.skippedTooLarge)
+        assertTrue(bundle.truncated)
     }
 
     @Test

@@ -50,16 +50,74 @@ class LiveKeyLease(
 )
 
 /** How one connect attempt ended; decides whether its key may be reused. */
-/** SETUP_FAILED = explicit model/setup rejection (next model);
- *  TRANSIENT_FAILED = timeout/network/unknown (next key, same model). */
-enum class LiveConnectOutcome {
-    CONNECTED, KEY_REJECTED, SETUP_FAILED, TRANSIENT_FAILED
-}
+enum class LiveConnectOutcome { CONNECTED, KEY_REJECTED, SETUP_FAILED }
 
 /** Pure helpers (JVM-testable, no org.json). */
 object GeminiLiveProtocol {
     const val INPUT_RATE = 16000
     const val OUTPUT_RATE = 24000
+
+    // Memory caps (H2): every server-controlled size below was
+    // unbounded — one hostile/buggy frame could OOM the call.
+    /** Max chars in one server frame, checked BEFORE JSONObject
+     *  parsing. ~15 s of base64 audio at [OUTPUT_RATE] is ~1M
+     *  chars; real chunks are far smaller. */
+    const val MAX_MESSAGE_CHARS = 1_000_000
+    /** Per-turn transcript buffer cap (input and output each). */
+    const val MAX_TRANSCRIPT_CHARS = 16_000
+    /** modelTurn parts processed per frame; the rest are dropped. */
+    const val MAX_PARTS_PER_FRAME = 32
+    /** functionCalls executed per frame (only 2 tools exist);
+     *  excess calls get an honest refusal, then are dropped. */
+    const val MAX_FUNCTION_CALLS_PER_FRAME = 4
+    /** toolCallCancellation ids processed per frame. */
+    const val MAX_CANCELLATION_IDS_PER_FRAME = 64
+    /** Tool jobs running+queued on the serial tool mutex. */
+    const val MAX_QUEUED_TOOL_JOBS = 4
+    /** Queued+playing PCM ceiling: ~8 s at 24 kHz/16-bit/mono.
+     *  Chunks past it are dropped, never queued unbounded. */
+    const val MAX_QUEUED_PCM_BYTES = OUTPUT_RATE * 2 * 8
+    /** One part's base64 audio ceiling (~4 s); larger parts are
+     *  dropped before Base64.decode allocates for them. */
+    const val MAX_PCM_BASE64_CHARS = 256 * 1024
+
+    /**
+     * Append at most up to [cap] total chars (head kept, tail
+     * dropped). Returns false when the buffer was already full.
+     * Only the room-sized slice of [chunk] is copied, so a huge
+     * chunk inside a capped frame cannot blow the buffer, and
+     * the per-chunk `toString()` the listener needs stays
+     * bounded instead of quadratic in an unbounded transcript.
+     */
+    fun appendCapped(
+        buf: StringBuilder,
+        chunk: String,
+        cap: Int = MAX_TRANSCRIPT_CHARS,
+    ): Boolean {
+        val room = cap - buf.length
+        if (room <= 0 || chunk.isEmpty()) return false
+        buf.append(chunk, 0, minOf(room, chunk.length))
+        return true
+    }
+
+    /**
+     * Atomically reserve [amount] against [cap] on [counter];
+     * false (nothing reserved) when it would exceed the cap.
+     * Used for queued PCM bytes and queued tool jobs so racing
+     * OkHttp callback threads cannot overshoot either bound.
+     */
+    fun tryReserve(
+        counter: AtomicInteger,
+        amount: Int,
+        cap: Int,
+    ): Boolean {
+        if (amount <= 0 || amount > cap) return false
+        while (true) {
+            val cur = counter.get()
+            if (cur > cap - amount) return false
+            if (counter.compareAndSet(cur, cur + amount)) return true
+        }
+    }
 
     /** "models/gemini-3.8-live" and stray characters must not break setup. */
     fun normalizeModel(model: String): String =
@@ -131,31 +189,8 @@ object GeminiLiveProtocol {
             "api key" in r || "permission" in r || "unauthenticated" in r ||
                 "unauthorized" in r ->
                 LiveConnectOutcome.KEY_REJECTED to 403
-            // Only an EXPLICIT model/setup rejection breaks to the
-            // next model. A bare/generic close (network drop, server
-            // restart, goAway) says nothing about the model: treating
-            // it as SETUP_FAILED skipped every remaining key AND the
-            // model on a transient blip.
-            "invalid argument" in r || "invalid_argument" in r ||
-                "not found" in r || "not_found" in r ||
-                "unsupported" in r ->
-                LiveConnectOutcome.SETUP_FAILED to 0
-            else -> LiveConnectOutcome.TRANSIENT_FAILED to 0
+            else -> LiveConnectOutcome.SETUP_FAILED to 0
         }
-    }
-
-    /**
-     * Classify a transport failure (no setupComplete). Auth/quota
-     * HTTP codes burn the key; 400/404 are the explicit model/setup
-     * rejection; everything else — no response at all (code 0,
-     * DNS/socket/timeout), 5xx — is transient: next key, same model.
-     */
-    fun failureOutcome(code: Int): Pair<LiveConnectOutcome, Int> = when {
-        code == 401 || code == 403 || code == 429 ->
-            LiveConnectOutcome.KEY_REJECTED to code
-        code == 400 || code == 404 ->
-            LiveConnectOutcome.SETUP_FAILED to code
-        else -> LiveConnectOutcome.TRANSIENT_FAILED to code
     }
 
     /**
@@ -168,12 +203,7 @@ object GeminiLiveProtocol {
      * healthy keys for a perfectly good model. Auth/quota frames
      * are KEY_REJECTED with their code so the caller records the
      * failure and tries the NEXT KEY on the same model; anything
-     * else is classified below. Only an explicit model/setup
-     * rejection (400/404, INVALID_ARGUMENT, NOT_FOUND) is
-     * SETUP_FAILED (next model); anything else (500 INTERNAL,
-     * UNAVAILABLE, unknown) is TRANSIENT_FAILED — next key on the
-     * same model, because a server blip must not skip a working
-     * model.
+     * else (unknown model, bad setup) is SETUP_FAILED.
      */
     fun errorFrameOutcome(
         code: Int,
@@ -191,11 +221,7 @@ object GeminiLiveProtocol {
                 "unauthorized" in text ->
                 LiveConnectOutcome.KEY_REJECTED to
                     if (code == 401 || code == 403) code else 403
-            code == 400 || code == 404 ||
-                "invalid_argument" in text || "not_found" in text ||
-                "failed_precondition" in text ->
-                LiveConnectOutcome.SETUP_FAILED to 0
-            else -> LiveConnectOutcome.TRANSIENT_FAILED to 0
+            else -> LiveConnectOutcome.SETUP_FAILED to 0
         }
     }
 
@@ -273,6 +299,10 @@ class GeminiLiveClient(
     private val captureLock = Any()
     private val toolMutex = Mutex()
     private val toolJobsById = mutableMapOf<String, Job>()
+    /** Running+queued tool jobs (H2 cap, incl. empty-id calls). */
+    private val toolJobCount = AtomicInteger(0)
+    /** Queued+playing PCM bytes (H2 bounded playback queue). */
+    private val queuedPcmBytes = AtomicInteger(0)
     private val seenToolCallIds = LinkedHashSet<String>()
     private var recordJob: Job? = null
     private var recorder: AudioRecord? = null
@@ -330,14 +360,6 @@ class GeminiLiveClient(
                         }
                         lastError = "Gemini key rejected for $model"
                     }
-                    LiveConnectOutcome.TRANSIENT_FAILED -> {
-                        // Timeout/network/unknown: not the model's
-                        // fault and not the key's — try the NEXT
-                        // KEY on this same model (the lease is
-                        // already in excludedForModel, so rotation
-                        // moves on; it stays usable on later models).
-                        lastError = "connection failed for $model"
-                    }
                     LiveConnectOutcome.SETUP_FAILED -> {
                         lastError = "setup failed for $model"
                         // Model-level failure: do not burn the
@@ -375,8 +397,7 @@ class GeminiLiveClient(
                 if (current != null && current !== webSocket) return
                 activeSocket = webSocket
                 if (!webSocket.send(GeminiLiveProtocol.setupJson(model))) {
-                    // Socket already dead: transient, next key.
-                    done.complete(LiveConnectOutcome.TRANSIENT_FAILED to 0)
+                    done.complete(LiveConnectOutcome.SETUP_FAILED to 0)
                 }
             }
 
@@ -388,8 +409,13 @@ class GeminiLiveClient(
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                if (webSocket !== activeSocket) return
-                handleMessage(bytes.utf8(), done)
+                if (!socketClaim.isCurrent(webSocket)) return
+                // Size gate BEFORE utf8() copies the frame (H2).
+                if (bytes.size > GeminiLiveProtocol.MAX_MESSAGE_CHARS) {
+                    rejectOversizeMessage(done, webSocket)
+                    return
+                }
+                handleMessage(bytes.utf8(), done, webSocket)
             }
 
             override fun onFailure(
@@ -403,7 +429,13 @@ class GeminiLiveClient(
                 val wasActive = activeSocket === webSocket
                 if (wasActive) activeSocket = null
                 if (!done.isCompleted) {
-                    done.complete(GeminiLiveProtocol.failureOutcome(code))
+                    done.complete(
+                        if (code == 401 || code == 403 || code == 429) {
+                            LiveConnectOutcome.KEY_REJECTED to code
+                        } else {
+                            LiveConnectOutcome.SETUP_FAILED to code
+                        },
+                    )
                 } else if (!stopped.get() && wasActive) {
                     listener?.onError("Live connection lost — tap to restart.")
                 }
@@ -427,10 +459,8 @@ class GeminiLiveClient(
             // ignored instead of driving/erroring the next attempt.
             if (activeSocket === socket) activeSocket = null
             runCatching { socket.cancel() }
-            // A setup TIMEOUT is transient (slow network/server),
-            // never proof the model is bad: next key, same model.
-            done.complete(LiveConnectOutcome.TRANSIENT_FAILED to 0)
-            LiveConnectOutcome.TRANSIENT_FAILED to 0
+            done.complete(LiveConnectOutcome.SETUP_FAILED to 0)
+            LiveConnectOutcome.SETUP_FAILED to 0
         }
         if (outcome == LiveConnectOutcome.KEY_REJECTED && code != 0) {
             lease.recordFailure(code)
@@ -444,8 +474,14 @@ class GeminiLiveClient(
 
     private fun handleMessage(
         text: String,
-        setupDone: CompletableDeferred<Pair<LiveConnectOutcome, Int>>? = null,
+        sourceSocket: WebSocket? = null,
     ) {
+        // Frame-size gate BEFORE JSONObject parses it (H2): an
+        // oversized frame is never parsed, retained or mirrored.
+        if (text.length > GeminiLiveProtocol.MAX_MESSAGE_CHARS) {
+            rejectOversizeMessage(setupDone, null)
+            return
+        }
         val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
         if (obj.has("setupComplete")) {
             setupDone?.complete(LiveConnectOutcome.CONNECTED to 0)
@@ -505,25 +541,41 @@ class GeminiLiveClient(
             }
             sc.optJSONObject("inputTranscription")?.optString("text")
                 ?.takeIf { it.isNotBlank() }?.let {
-                    inputBuf.append(it)
-                    listener?.onTranscript(inputBuf.toString(), false)
+                    // Capped append (H2): past the cap the head is
+                    // kept and further chunks dropped, so neither
+                    // the buffer nor the per-chunk toString() copy
+                    // grows without bound over a long turn.
+                    if (GeminiLiveProtocol.appendCapped(inputBuf, it)) {
+                        listener?.onTranscript(inputBuf.toString(), false)
+                    }
                 }
             sc.optJSONObject("outputTranscription")?.optString("text")
                 ?.takeIf { it.isNotBlank() }?.let {
-                    outputBuf.append(it)
-                    listener?.onSpokenReply(outputBuf.toString())
+                    if (GeminiLiveProtocol.appendCapped(outputBuf, it)) {
+                        listener?.onSpokenReply(outputBuf.toString())
+                    }
                 }
             val parts = sc.optJSONObject("modelTurn")?.optJSONArray("parts")
             if (parts != null) {
                 var hasAudio = false
-                for (i in 0 until parts.length()) {
+                // Parts per frame capped (H2); excess parts in the
+                // same frame are dropped, not decoded/queued.
+                val partCount = minOf(
+                    parts.length(),
+                    GeminiLiveProtocol.MAX_PARTS_PER_FRAME,
+                )
+                for (i in 0 until partCount) {
                     val inline = parts.optJSONObject(i)
                         ?.optJSONObject("inlineData") ?: continue
                     val data = inline.optString("data")
-                    if (data.isNotBlank()) {
-                        hasAudio = true
+                    if (data.isNotBlank() &&
+                        data.length <=
+                        GeminiLiveProtocol.MAX_PCM_BASE64_CHARS
+                    ) {
                         runCatching { Base64.decode(data, Base64.DEFAULT) }
-                            .getOrNull()?.let { playPcm(it) }
+                            .getOrNull()?.let {
+                                if (playPcm(it)) hasAudio = true
+                            }
                     }
                 }
                 if (hasAudio) listener?.onPhase(LiveCallPhase.SPEAKING)
@@ -546,12 +598,27 @@ class GeminiLiveClient(
             }
         }
         obj.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
-            for (i in 0 until calls.length()) {
+            // Calls per frame capped (H2): only the first few run;
+            // a bounded number of excess calls get an honest
+            // refusal so the model is not left waiting on them,
+            // and anything beyond that is dropped unread.
+            val callCap = GeminiLiveProtocol.MAX_FUNCTION_CALLS_PER_FRAME
+            for (i in callCap until minOf(calls.length(), callCap * 2)) {
+                val excess = calls.optJSONObject(i) ?: continue
+                sendToolResponse(
+                    excess.optString("id").take(200),
+                    excess.optString("name").take(200),
+                    "Too many tool calls in one message — dropped.",
+                )
+            }
+            for (i in 0 until minOf(calls.length(), callCap)) {
                 val call = calls.optJSONObject(i) ?: continue
-                val id = call.optString("id")
-                val name = call.optString("name")
+                val id = call.optString("id").take(200)
+                val name = call.optString("name").take(200)
                 val request = call.optJSONObject("args")?.optString("request")
-                    ?.takeIf { it.isNotBlank() } ?: inputBuf.toString()
+                    ?.takeIf { it.isNotBlank() }
+                    ?.take(GeminiLiveProtocol.MAX_TRANSCRIPT_CHARS)
+                    ?: inputBuf.toString()
                 // A resent functionCall must not run the agent twice.
                 val duplicate = id.isNotEmpty() && synchronized(seenToolCallIds) {
                     val seen = !seenToolCallIds.add(id)
@@ -564,8 +631,12 @@ class GeminiLiveClient(
             }
         }
         obj.optJSONObject("toolCallCancellation")?.optJSONArray("ids")?.let { ids ->
-            for (i in 0 until ids.length()) {
-                val id = ids.optString(i)
+            val idCount = minOf(
+                ids.length(),
+                GeminiLiveProtocol.MAX_CANCELLATION_IDS_PER_FRAME,
+            )
+            for (i in 0 until idCount) {
+                val id = ids.optString(i).take(200)
                 synchronized(toolJobsById) { toolJobsById.remove(id) }?.cancel()
             }
         }
@@ -577,15 +648,9 @@ class GeminiLiveClient(
             // open, so the call sat dead-but-connected until the
             // server eventually closed it. No IDLE phase: the
             // fallback owns the phase from here.
-            if (setupDone != null && !setupDone.isCompleted) {
-                // Pre-setup goAway: complete the setup wait NOW
-                // (transient — next key/model retry) instead of
-                // leaving connectOnce parked until the socket close
-                // callback or the full setup timeout.
-                setupDone.complete(
-                    LiveConnectOutcome.TRANSIENT_FAILED to 0
-                )
-            } else if (!stopped.get()) {
+            if (!stopped.get() &&
+                (setupDone == null || setupDone.isCompleted)
+            ) {
                 listener?.onError(
                     "Live session ending — continuing in tap-to-talk mode."
                 )
@@ -594,6 +659,39 @@ class GeminiLiveClient(
             activeSocket = null
             runCatching { socket?.close(1000, "goAway") }
         }
+    }
+
+    /**
+     * Oversized server frame (H2): pre-setup it fails the attempt
+     * as transient (next key/model); post-setup the session is
+     * closed honestly (1009) so the call falls back instead of
+     * sitting on a peer that sends unbounded frames. Only the
+     * source socket is invalidated — a delayed oversized frame
+     * from a dead attempt must not close a newer session.
+     */
+    private fun rejectOversizeMessage(
+        setupDone: CompletableDeferred<Pair<LiveConnectOutcome, Int>>?,
+        sourceSocket: WebSocket?,
+    ) {
+        if (setupDone != null && !setupDone.isCompleted) {
+            setupDone.complete(LiveConnectOutcome.TRANSIENT_FAILED to 0)
+            return
+        }
+        if (stopped.get()) return
+        val socket = if (sourceSocket != null) {
+            if (activeSocket !== sourceSocket) return
+            activeSocket = null
+            sourceSocket
+        } else {
+            val current = activeSocket
+            activeSocket = null
+            current
+        }
+        listener?.onError(
+            "Live session sent an oversized message — " +
+                "continuing in tap-to-talk mode."
+        )
+        runCatching { socket?.close(1009, "message too big") }
     }
 
     private fun sendToolResponse(id: String, name: String, result: String): Boolean =
@@ -621,6 +719,21 @@ class GeminiLiveClient(
                 listener?.onPhase(LiveCallPhase.LISTENING)
                 return
             }
+        }
+        // Queued-job cap (H2): tool jobs serialize on toolMutex,
+        // so unbounded calls queued unbounded coroutines (each
+        // retaining its request) behind one long build. Past the
+        // cap the call is refused honestly, never queued.
+        if (!GeminiLiveProtocol.tryReserve(
+                toolJobCount, 1,
+                GeminiLiveProtocol.MAX_QUEUED_TOOL_JOBS,
+            )
+        ) {
+            sendToolResponse(
+                id, name,
+                "Too many tasks already queued — try again shortly.",
+            )
+            return
         }
         listener?.onPhase(LiveCallPhase.THINKING)
         listener?.onCallStatus("Live call", "Working on it…")
@@ -678,7 +791,12 @@ class GeminiLiveClient(
         }
         if (id.isNotEmpty()) {
             synchronized(toolJobsById) { toolJobsById[id] = job }
-            job.invokeOnCompletion {
+        }
+        // Always release the queue reservation (H2), even for
+        // empty-id calls and jobs cancelled before they start.
+        job.invokeOnCompletion {
+            toolJobCount.decrementAndGet()
+            if (id.isNotEmpty()) {
                 synchronized(toolJobsById) {
                     if (toolJobsById[id] === job) toolJobsById.remove(id)
                 }
@@ -887,10 +1005,25 @@ class GeminiLiveClient(
         t
     }
 
-    private fun playPcm(pcm: ByteArray) {
-        if (suspended || stopped.get()) return
+    /**
+     * Queue one PCM chunk on the bounded playback queue (H2).
+     * The old code launched one coroutine per chunk with no
+     * bound: a fast/hostile server queued unbounded heap while
+     * AudioTrack.write drained in real time. Past
+     * [GeminiLiveProtocol.MAX_QUEUED_PCM_BYTES] (~8 s) the chunk
+     * is dropped (returns false) instead of queued.
+     */
+    private fun playPcm(pcm: ByteArray): Boolean {
+        if (suspended || stopped.get()) return false
+        if (!GeminiLiveProtocol.tryReserve(
+                queuedPcmBytes, pcm.size,
+                GeminiLiveProtocol.MAX_QUEUED_PCM_BYTES,
+            )
+        ) {
+            return false
+        }
         val generation = playbackGeneration.get()
-        playbackScope.launch {
+        val job = playbackScope.launch {
             // Queued chunks from before an interrupt/suspend/stop are
             // dropped, not played after the flush.
             if (generation != playbackGeneration.get() ||
@@ -900,6 +1033,12 @@ class GeminiLiveClient(
             }
             runCatching { ensureTrack().write(pcm, 0, pcm.size) }
         }
+        // Release the reservation on completion — including a job
+        // cancelled before its body ever ran.
+        job.invokeOnCompletion {
+            queuedPcmBytes.addAndGet(-pcm.size)
+        }
+        return true
     }
 
     private fun flushPlayback() {
