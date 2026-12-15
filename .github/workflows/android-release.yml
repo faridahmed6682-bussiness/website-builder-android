@@ -350,7 +350,7 @@ jobs:
         with:
           gradle-version: '8.11.1'
           cache-read-only: true
-      - name: Lint release variant (non-blocking)
+      - name: Lint vital release variant (non-blocking, fast)
         continue-on-error: true
         env:
           GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
@@ -359,7 +359,7 @@ jobs:
           esc() { printf '%s' "$1" | sed 's/%/%25/g; s/\r/%0D/g'; }
           GOOGLE_OAUTH_CLIENT_ID=$(printf '%s' "${GOOGLE_OAUTH_CLIENT_ID:-}" | tr -d '[:space:]'); export GOOGLE_OAUTH_CLIENT_ID
           # Stream Gradle output so a long lint analysis does not look hung.
-          gradle --console=plain :app:lintRelease 2>&1 | tee /tmp/gradle-lint.log
+          gradle --console=plain :app:lintVitalRelease 2>&1 | tee /tmp/gradle-lint.log
           code=${PIPESTATUS[0]}
           tail -60 /tmp/gradle-lint.log
           if [ "$code" -ne 0 ]; then
