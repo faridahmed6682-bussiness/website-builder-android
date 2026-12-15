@@ -198,11 +198,34 @@ internal data class GitHubInstallationsPage(
 )
 
 /**
+ * Exact integer value of a JSON number, or null for anything else
+ * (string/bool/null, a fraction like 7.5, or out of Long range).
+ * Truncating 7.5 to 7 would bless a malformed id/total as real.
+ */
+internal fun Any?.exactLongOrNull(): Long? = when (this) {
+    is Int, is Long, is Short, is Byte -> (this as Number).toLong()
+    is Double -> takeIf {
+        it.isFinite() && it % 1.0 == 0.0 &&
+            it >= -9223372036854775808.0 && it < 9223372036854775808.0
+    }?.toLong()
+    is Float -> takeIf {
+        it.isFinite() && it % 1.0f == 0.0f &&
+            it >= -9223372036854775808.0f && it < 9223372036854775808.0f
+    }?.toLong()
+    else -> null
+}
+
+/**
  * Parse one `/user/installations` body. Null when the shape is not
  * the documented `{total_count, installations:[…]}` object at all
- * (unknown, never "no installation"). Entries that are not objects
- * set [GitHubInstallationsPage.malformed] instead of being silently
- * dropped — a dropped entry could be the one usable installation.
+ * (unknown, never "no installation"). An entry counts only when it
+ * is well-formed: a positive integer `id` and a `suspended_at`
+ * that is null/absent (usable) or a non-blank string (suspended).
+ * Anything else — `{}`, a missing/zero/string/fractional id, a
+ * non-string or blank `suspended_at` — is excluded and sets
+ * [GitHubInstallationsPage.malformed], so it can never be read as
+ * a usable installation. `total_count` is kept only as an exact
+ * non-negative integer; missing/invalid stays null (unknown).
  * Pure; unit-tested.
  */
 internal fun parseGitHubInstallationsPage(
@@ -214,26 +237,28 @@ internal fun parseGitHubInstallationsPage(
     val installations = mutableListOf<GitHubAppInstallation>()
     for (item in raw) {
         val entry = item.asObjectOrNull()
-        if (entry == null) {
+        val id = entry?.get("id").exactLongOrNull()
+        val suspendedAt = entry?.get("suspended_at")
+        if (entry == null || id == null || id <= 0 ||
+            (suspendedAt != null &&
+                (suspendedAt !is String || suspendedAt.isBlank()))
+        ) {
             malformed = true
             continue
         }
-        val suspendedAt = entry["suspended_at"]
-        if (suspendedAt != null && suspendedAt !is String) {
-            malformed = true
-        }
         installations += GitHubAppInstallation(
-            id = entry.long("id") ?: 0L,
+            id = id,
             appId = entry.long("app_id"),
             appSlug = entry.str("app_slug")
                 ?.takeIf { it.isNotBlank() && it.length <= 100 },
             accountLogin = entry.obj("account")?.str("login")
                 ?.takeIf { isValidGitHubLogin(it) },
-            suspended = (suspendedAt as? String)?.isNotBlank() == true,
+            suspended = suspendedAt is String,
         )
     }
     return GitHubInstallationsPage(
-        totalCount = obj.long("total_count")?.toInt(),
+        totalCount = obj["total_count"].exactLongOrNull()
+            ?.takeIf { it in 0..Int.MAX_VALUE.toLong() }?.toInt(),
         installations = installations,
         malformed = malformed,
     )
@@ -241,10 +266,13 @@ internal fun parseGitHubInstallationsPage(
 
 /**
  * Installation decision from the pages actually read. Pure;
- * unit-tested. Only a complete, readable, empty-or-all-suspended
- * answer is [GitHubInstallationState.NOT_INSTALLED]: malformed
- * entries, unread pages, or a `total_count` claiming installations
- * the list does not show are [GitHubInstallationState.UNKNOWN].
+ * unit-tested. A well-formed usable installation (positive id, not
+ * suspended) proves [GitHubInstallationState.INSTALLED] outright.
+ * Only a complete, readable, empty-or-all-suspended answer whose
+ * `total_count` exactly matches the installations read is
+ * [GitHubInstallationState.NOT_INSTALLED]: malformed entries,
+ * unread pages, a missing/invalid `total_count`, or any
+ * `total_count` mismatch are [GitHubInstallationState.UNKNOWN].
  */
 internal fun gitHubInstallationState(
     installations: List<GitHubAppInstallation>,
@@ -252,10 +280,11 @@ internal fun gitHubInstallationState(
     malformed: Boolean,
     hasMorePages: Boolean,
 ): GitHubInstallationState = when {
-    installations.any { !it.suspended } ->
+    installations.any { it.id > 0 && !it.suspended } ->
         GitHubInstallationState.INSTALLED
     malformed || hasMorePages -> GitHubInstallationState.UNKNOWN
-    installations.isEmpty() && (totalCount ?: 0) > 0 ->
+    installations.any { it.id <= 0 } -> GitHubInstallationState.UNKNOWN
+    totalCount == null || totalCount != installations.size ->
         GitHubInstallationState.UNKNOWN
     else -> GitHubInstallationState.NOT_INSTALLED
 }
@@ -370,7 +399,7 @@ class GitHubClient(
                 ?: return GitHubInstallationState.UNKNOWN
             seen += parsed.installations
             malformed = malformed || parsed.malformed
-            if (seen.any { !it.suspended }) {
+            if (seen.any { it.id > 0 && !it.suspended }) {
                 return GitHubInstallationState.INSTALLED
             }
             if (!result.hasNextPage) {

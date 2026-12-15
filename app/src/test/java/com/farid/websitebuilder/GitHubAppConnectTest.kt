@@ -1,6 +1,7 @@
 package com.farid.websitebuilder
 
 import com.farid.websitebuilder.connectors.ConnectorStatus
+import com.farid.websitebuilder.connectors.GitHubAppInstallation
 import com.farid.websitebuilder.connectors.GitHubClient
 import com.farid.websitebuilder.connectors.GitHubException
 import com.farid.websitebuilder.connectors.GitHubInstallationState
@@ -176,6 +177,105 @@ class GitHubAppConnectTest {
     }
 
     @Test
+    fun malformedEntriesNeverCountAsInstalled() {
+        // A usable installation needs a positive integer id and a
+        // null-or-string suspended_at. Every other shape is
+        // malformed: UNKNOWN, never INSTALLED (fail-open) and
+        // never NOT_INSTALLED either.
+        val bodies = listOf(
+            """{"total_count":1,"installations":[{}]}""",
+            """{"total_count":1,"installations":[{"id":0,""" +
+                """"suspended_at":null}]}""",
+            """{"total_count":1,"installations":[{"id":-3,""" +
+                """"suspended_at":null}]}""",
+            """{"total_count":1,"installations":[{"id":"7",""" +
+                """"suspended_at":null}]}""",
+            """{"total_count":1,"installations":[{"id":7.5,""" +
+                """"suspended_at":null}]}""",
+            """{"total_count":1,"installations":[{"id":7,""" +
+                """"suspended_at":123}]}""",
+            """{"total_count":1,"installations":[{"id":7,""" +
+                """"suspended_at":true}]}""",
+            """{"total_count":1,"installations":[{"id":7,""" +
+                """"suspended_at":{}}]}""",
+            """{"total_count":1,"installations":[{"id":7,""" +
+                """"suspended_at":[]}]}""",
+            """{"total_count":1,"installations":[{"id":7,""" +
+                """"suspended_at":""}]}""",
+            """{"total_count":1,"installations":[{"id":7,""" +
+                """"suspended_at":"  "}]}""",
+        )
+        for (body in bodies) {
+            val http = fakeHttp { Triple(200, body, emptyMap()) }
+            assertEquals(body, GitHubInstallationState.UNKNOWN,
+                installationState(http))
+        }
+        // Parse level: malformed entries are excluded + flagged.
+        val page = parseGitHubInstallationsPage(
+            mapOf(
+                "total_count" to 2,
+                "installations" to listOf(
+                    emptyMap<String, Any?>(),
+                    mapOf("id" to 7, "suspended_at" to 123),
+                ),
+            ),
+        )
+        assertEquals(0, page?.installations?.size)
+        assertTrue(page?.malformed ?: false)
+        // But one well-formed usable entry still proves INSTALLED
+        // alongside a malformed sibling / missing total_count.
+        val usable = fakeHttp {
+            Triple(
+                200,
+                """{"total_count":2,"installations":[{},""" +
+                    """{"id":7,"suspended_at":null}]}""",
+                emptyMap(),
+            )
+        }
+        assertEquals(
+            GitHubInstallationState.INSTALLED,
+            installationState(usable),
+        )
+        val usableNoTotal = fakeHttp {
+            Triple(
+                200,
+                """{"installations":[{"id":7,""" +
+                    """"suspended_at":null}]}""",
+                emptyMap(),
+            )
+        }
+        assertEquals(
+            GitHubInstallationState.INSTALLED,
+            installationState(usableNoTotal),
+        )
+    }
+
+    @Test
+    fun missingOrMismatchedTotalCountIsUnknownNotAbsent() {
+        val suspended = """{"id":7,""" +
+            """"suspended_at":"2026-12-15T00:00:00Z"}"""
+        val bodies = listOf(
+            // Missing total_count proves nothing, empty or not.
+            """{"installations":[]}""",
+            """{"installations":[$suspended]}""",
+            // Suspended-only but total_count disagrees either way:
+            // an unread installation could be the usable one.
+            """{"total_count":2,"installations":[$suspended]}""",
+            """{"total_count":0,"installations":[$suspended]}""",
+            // Invalid total_count shapes are unknown, not zero.
+            """{"total_count":"0","installations":[]}""",
+            """{"total_count":-1,"installations":[]}""",
+            """{"total_count":0.5,"installations":[]}""",
+            """{"total_count":null,"installations":[]}""",
+        )
+        for (body in bodies) {
+            val http = fakeHttp { Triple(200, body, emptyMap()) }
+            assertEquals(body, GitHubInstallationState.UNKNOWN,
+                installationState(http))
+        }
+    }
+
+    @Test
     fun httpFailureThrowsForCallerToClassify() {
         val http = fakeHttp {
             Triple(500, """{"message":"boom"}""", emptyMap())
@@ -240,6 +340,58 @@ class GitHubAppConnectTest {
             gitHubInstallationState(
                 installations = emptyList(),
                 totalCount = 0,
+                malformed = false,
+                hasMorePages = false,
+            ),
+        )
+        // Missing total_count + empty is unknown, not absent.
+        assertEquals(
+            GitHubInstallationState.UNKNOWN,
+            gitHubInstallationState(
+                installations = emptyList(),
+                totalCount = null,
+                malformed = false,
+                hasMorePages = false,
+            ),
+        )
+        val suspendedOnly = listOf(
+            GitHubAppInstallation(
+                id = 7,
+                appId = null,
+                appSlug = null,
+                accountLogin = null,
+                suspended = true,
+            ),
+        )
+        // Suspended-only needs an exact total_count match.
+        for (total in listOf(null, 0, 2)) {
+            assertEquals(
+                GitHubInstallationState.UNKNOWN,
+                gitHubInstallationState(
+                    installations = suspendedOnly,
+                    totalCount = total,
+                    malformed = false,
+                    hasMorePages = false,
+                ),
+            )
+        }
+        assertEquals(
+            GitHubInstallationState.NOT_INSTALLED,
+            gitHubInstallationState(
+                installations = suspendedOnly,
+                totalCount = 1,
+                malformed = false,
+                hasMorePages = false,
+            ),
+        )
+        // A non-positive id never proves installed or absent.
+        assertEquals(
+            GitHubInstallationState.UNKNOWN,
+            gitHubInstallationState(
+                installations = listOf(
+                    suspendedOnly[0].copy(id = 0, suspended = false),
+                ),
+                totalCount = 1,
                 malformed = false,
                 hasMorePages = false,
             ),
