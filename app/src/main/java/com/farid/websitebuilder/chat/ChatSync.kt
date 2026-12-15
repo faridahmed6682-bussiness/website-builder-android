@@ -1794,49 +1794,57 @@ class ChatSync(
         chatId: String,
         keep: Int,
     ): Boolean {
-        // Bounded + projected (memory/OOM M1): never download the
-        // whole chunk collection (each doc up to ~700 KB) just to
-        // find stale indexes. Keepers are the lowest indexes /
-        // doc ids, so one window of keep + one batch, index field
-        // only, always reaches stale docs; repeat per batch.
-        val window = keep.coerceAtLeast(0) + MAX_BATCH_WRITES
+        // Bounded (memory/OOM M1): never download the whole chunk
+        // collection (each doc up to ~700 KB) just to find stale
+        // indexes. Query only the stale range, one batch at a
+        // time: first by the index field, then by zero-padded doc
+        // id (catches docs whose index field is missing). The
+        // Android Firestore SDK has no Query.select projection,
+        // so range queries are the bound. Repeat per batch.
+        val keepFrom = keep.coerceAtLeast(0)
         repeat(MAX_STALE_CHUNK_ROUNDS) {
-            val snapshot = runCatching {
+            val byIndex = runCatching {
                 withTimeoutOrNull(TIMEOUT_MS) {
                     chatRef(uid, chatId).collection(CHUNKS)
-                        .select("index")
-                        .orderBy(
-                            com.google.firebase.firestore.FieldPath
-                                .documentId(),
-                        )
-                        .limit(window.toLong())
+                        .whereGreaterThanOrEqualTo("index", keepFrom)
+                        .limit(MAX_BATCH_WRITES.toLong())
                         .get().awaitTask()
                 }
             }.getOrNull() ?: return false
-            val stale = snapshot.documents.filter { doc ->
-                val index = (doc.data?.get("index") as? Number)?.toInt()
-                    ?: ChatSyncCodec.chunkIndexOf(doc.id)
-                index == null || index >= keep
+            val stale = if (byIndex.documents.isNotEmpty()) {
+                byIndex.documents
+            } else {
+                val byId = runCatching {
+                    withTimeoutOrNull(TIMEOUT_MS) {
+                        chatRef(uid, chatId).collection(CHUNKS)
+                            .orderBy(
+                                com.google.firebase.firestore.FieldPath
+                                    .documentId(),
+                            )
+                            .startAt(ChatSyncCodec.chunkId(keepFrom))
+                            .limit(MAX_BATCH_WRITES.toLong())
+                            .get().awaitTask()
+                    }
+                }.getOrNull() ?: return false
+                byId.documents.filter { doc ->
+                    val index = (doc.data?.get("index") as? Number)
+                        ?.toInt()
+                        ?: ChatSyncCodec.chunkIndexOf(doc.id)
+                    index == null || index >= keep
+                }
             }
-            if (stale.isEmpty()) {
-                // Full window of keepers: stale docs may sit
-                // beyond it — report incomplete, next round retries.
-                return snapshot.documents.size < window
-            }
+            if (stale.isEmpty()) return true
             val batch = firestore().batch()
             stale.take(MAX_BATCH_WRITES).forEach {
                 batch.delete(it.reference)
             }
-            val committed = runCatching {
+            runCatching {
                 withTimeoutOrNull(TIMEOUT_MS) {
                     batch.commit().awaitTask()
                 }
             }.getOrNull() ?: return false
-            if (stale.size <= MAX_BATCH_WRITES &&
-                snapshot.documents.size < window
-            ) {
-                return true
-            }
+            // Loop again: the other range query may still hold
+            // stale docs; an empty round above returns true.
         }
         return false
     }
