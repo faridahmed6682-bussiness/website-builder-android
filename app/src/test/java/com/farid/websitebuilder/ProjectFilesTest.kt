@@ -319,4 +319,21 @@ class ProjectFilesBuildFixTest {
         assertEquals(1, capped.matches.size)
         assertTrue(capped.truncated)
     }
+
+    @Test
+    fun `planted temp symlink is never written through`() {
+        val files = project()
+        val victim = File(tmp.root, "victim.txt")
+        victim.writeText("victim")
+        // Old predictable temp name, pre-planted as a symlink.
+        symlink(
+            File(files.root, ".index.html.tmp-12345"), victim,
+        )
+        files.write("index.html", "<h1>new</h1>")
+        assertEquals("victim", victim.readText())
+        assertEquals(
+            "<h1>new</h1>", File(files.root, "index.html").readText(),
+        )
+    }
+
 }

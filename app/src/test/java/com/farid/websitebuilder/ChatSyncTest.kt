@@ -4,6 +4,7 @@ import com.farid.websitebuilder.chat.ChatActivitySummary
 import com.farid.websitebuilder.chat.ChatFileManifestEntry
 import com.farid.websitebuilder.chat.ChatMemoryNote
 import com.farid.websitebuilder.chat.ChatSnapshot
+import com.farid.websitebuilder.chat.ChatSync
 import com.farid.websitebuilder.chat.ChatSyncCodec
 import com.farid.websitebuilder.chat.ChatSyncLocalState
 import com.farid.websitebuilder.chat.ChatUiState
@@ -754,4 +755,146 @@ class ChatSyncTest {
         )
         assertFalse(post.retryDelete)
     }
+
+    @Test
+    fun conflictingOwnerStampsRefuseEveryAccount() {
+        // Slice J: any foreign stamp refuses — first-stamp-wins
+        // let a sidecar naming this account mask a foreign
+        // session/workspace stamp.
+        assertEquals("", ChatSync.resolveOwnerStamps(listOf("", "")))
+        assertEquals(
+            "hash-a",
+            ChatSync.resolveOwnerStamps(listOf("hash-a", "", "hash-a")),
+        )
+        val conflict = ChatSync.resolveOwnerStamps(
+            listOf("hash-a", "hash-a", "hash-b", ""),
+        )
+        assertTrue(conflict.isNotBlank())
+        assertFalse(conflict == "hash-a")
+        assertFalse(conflict == "hash-b")
+    }
+
+    @Test
+    fun truncatedPullPreservesToolCallsAndAttachmentUris() {
+        val localCall = ToolCall(
+            id = "tc-1", name = "write_file",
+            argumentsJson = "{\"path\":\"index.html\",\"content\":\"full\"}",
+            status = ToolCallStatus.SUCCEEDED,
+            resultJson = "{\"ok\":true,\"detail\":\"full result\"}",
+            summary = "wrote index.html",
+        )
+        val droppedCall = ToolCall(
+            id = "tc-0", name = "read_file",
+            argumentsJson = "{\"path\":\"a.txt\"}",
+            status = ToolCallStatus.SUCCEEDED,
+            resultJson = "{\"ok\":true}",
+        )
+        val local = listOf(
+            message("m-1", "full local text ".repeat(20)).copy(
+                toolCalls = listOf(droppedCall, localCall),
+                attachments = listOf(
+                    Attachment(
+                        id = "att-1", name = "photo.png",
+                        mimeType = "image/png",
+                        uri = "content://media/photo",
+                        sizeBytes = 1234L,
+                    ),
+                    Attachment(
+                        id = "att-2", name = "notes.txt",
+                        mimeType = "text/plain",
+                        uri = "content://media/notes",
+                        sizeBytes = 10L,
+                    ),
+                ),
+            ),
+        )
+        // Cloud copy: content truncated, tc-0 dropped by the cap,
+        // tc-1 JSON stubbed, attachment URIs blanked, att-2 dropped.
+        val pulled = listOf(
+            message("m-1", "full local text").copy(
+                toolCalls = listOf(
+                    localCall.copy(
+                        argumentsJson = ChatSyncCodec.TRUNCATED_JSON_STUB,
+                        resultJson = ChatSyncCodec.TRUNCATED_JSON_STUB,
+                        summary = "",
+                    ),
+                ),
+                attachments = listOf(
+                    Attachment(
+                        id = "att-1", name = "photo.png",
+                        mimeType = "image/png", uri = "",
+                        sizeBytes = 1234L,
+                    ),
+                ),
+            ),
+        )
+        val merged = ChatSyncCodec.mergePulledMessages(
+            local, pulled, cloudTruncated = true,
+        )
+        assertEquals(local[0].content, merged[0].content)
+        assertEquals(
+            listOf("tc-0", "tc-1"), merged[0].toolCalls.map { it.id },
+        )
+        assertEquals(
+            localCall.argumentsJson, merged[0].toolCalls[1].argumentsJson,
+        )
+        assertEquals(
+            localCall.resultJson, merged[0].toolCalls[1].resultJson,
+        )
+        assertEquals(
+            listOf("att-1", "att-2"), merged[0].attachments.map { it.id },
+        )
+        assertEquals("content://media/photo", merged[0].attachments[0].uri)
+        // Even an untruncated pull must not blank a local URI.
+        val untruncated = ChatSyncCodec.mergePulledMessages(
+            local, pulled, cloudTruncated = false,
+        )
+        assertEquals(
+            "content://media/photo", untruncated[0].attachments[0].uri,
+        )
+    }
+
+    @Test
+    fun truncatedNotesPullUnionsAndFlags() {
+        val localNote = ChatMemoryNote(
+            id = "n-local", text = "only local", updatedAtMs = 5,
+        )
+        val fullNote = ChatMemoryNote(
+            id = "n-1", text = "full note text ".repeat(10),
+            updatedAtMs = 5,
+        )
+        val pulledNote = fullNote.copy(text = "full note text")
+        val merged = ChatSyncCodec.mergeNotesDuringPull(
+            decision = listOf(localNote, fullNote),
+            current = listOf(localNote, fullNote),
+            pulled = listOf(pulledNote),
+            cloudTruncated = true,
+        )
+        assertEquals(
+            setOf("n-local", "n-1"), merged.map { it.id }.toSet(),
+        )
+        assertEquals(
+            fullNote.text, merged.first { it.id == "n-1" }.text,
+        )
+        // The encoder flags a capped notes slice in the main doc.
+        val snapshot = ChatSnapshot(
+            session = Session(id = "local-chat-1", updatedAtMs = 20),
+            memoryNotes = listOf(
+                ChatMemoryNote(
+                    id = "n-big", text = "x".repeat(20_000),
+                    updatedAtMs = 15,
+                ),
+            ),
+            updatedAtMs = 20,
+        )
+        val doc = ChatSyncCodec.mainDocToMap(
+            uid = "uid-1", snapshot = snapshot, chunkCount = 0,
+            contentHash = "", truncatedMessageCount = 0,
+            droppedOlderMessageCount = 0,
+        )
+        assertEquals(true, doc["memoryNotesTruncated"])
+        val restored = ChatSyncCodec.mainDocFromMap(doc, "uid-1")!!
+        assertTrue(restored.notesTruncated)
+    }
+
 }
