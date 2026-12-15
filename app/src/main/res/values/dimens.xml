@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Chat readability tokens (screenshot order: big clean text, rounded
+     bubbles, easy spacing). Message body 17sp so Bengali stays legible
+     at 360dp even before the system font-scale; line spacing is set as
+     a 1.35 multiplier in item_message.xml (not a dimen). Bubble width
+     is capped in ChatAdapter at 78% of screen width, so 16dp bubble
+     padding + 16dp row padding still fits 360dp with no overflow. -->
+<resources>
+    <dimen name="chat_message_text_size">17sp</dimen>
+    <dimen name="chat_meta_text_size">12sp</dimen>
+    <dimen name="chat_bubble_padding_horizontal">16dp</dimen>
+    <dimen name="chat_bubble_padding_vertical">12dp</dimen>
+    <dimen name="chat_bubble_radius">24dp</dimen>
+    <dimen name="chat_row_padding_horizontal">16dp</dimen>
+    <dimen name="chat_row_padding_vertical">7dp</dimen>
+    <dimen name="composer_text_size">16sp</dimen>
+    <dimen name="composer_radius">26dp</dimen>
+    <dimen name="composer_min_height">52dp</dimen>
+</resources>

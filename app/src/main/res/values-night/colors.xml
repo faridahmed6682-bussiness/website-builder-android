@@ -67,11 +67,14 @@
     <color name="on_info">#082F49</color>
     <color name="info_container">#0C4A6E</color>
     <color name="on_info_container">#E0F2FE</color>
-    <!-- Chat bubbles + call panel (panel itself uses surface_container) -->
-    <color name="bubble_user">#2E2A6E</color>
+    <!-- Chat bubbles + call panel (panel itself uses surface_container).
+         Dark equivalents of the light-grey / light-purple pair:
+         assistant slate-grey, user deep purple, both light text.
+         Contrast: assistant 13.35:1, user 9.64:1 (AA). -->
+    <color name="bubble_user">#3B3478</color>
     <color name="bubble_user_text">#EEF2FF</color>
-    <color name="bubble_assistant">#182740</color>
-    <color name="bubble_assistant_text">#E6EBF5</color>
+    <color name="bubble_assistant">#1E293B</color>
+    <color name="bubble_assistant_text">#F1F5F9</color>
     <color name="bubble_error">#4C0519</color>
     <color name="bubble_error_text">#FFE4E6</color>
     <color name="call_panel">#182740</color>

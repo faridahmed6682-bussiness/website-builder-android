@@ -67,10 +67,12 @@
     <color name="on_info">#FFFFFF</color>
     <color name="info_container">#E0F2FE</color>
     <color name="on_info_container">#0C4A6E</color>
-    <!-- Chat bubbles + call panel (panel itself uses surface_container) -->
-    <color name="bubble_user">#E0E7FF</color>
+    <!-- Chat bubbles + call panel (panel itself uses surface_container).
+         Screenshot order: assistant light-grey, user light-purple, both
+         dark text. Contrast: assistant 15.05:1, user 12.92:1 (AA). -->
+    <color name="bubble_user">#E9E4FC</color>
     <color name="bubble_user_text">#1E1B4B</color>
-    <color name="bubble_assistant">#FFFFFF</color>
+    <color name="bubble_assistant">#E8ECF1</color>
     <color name="bubble_assistant_text">#0F172A</color>
     <color name="bubble_error">#FFE4E6</color>
     <color name="bubble_error_text">#881337</color>

@@ -1615,7 +1615,9 @@ class ChatAdapter(
                 ChatItem.Role.ERROR -> R.color.bubble_error_text
                 else -> R.color.bubble_assistant_text
             }
-            bubble.background = rounded(ctx, bubbleColor, radiusDp = 16f)
+            // 24dp radius (values/dimens.xml chat_bubble_radius):
+            // screenshot order, big rounded bubbles.
+            bubble.background = rounded(ctx, bubbleColor, radiusDp = 24f)
             tvMessage.setTextColor(ContextCompat.getColor(ctx, textColor))
             // 360px স্ক্রিনে বাবল যেন পুরো প্রস্থ না নেয়।
             tvMessage.maxWidth = (ctx.resources.displayMetrics.widthPixels * 0.78f).toInt()
@@ -1634,14 +1636,15 @@ class ChatAdapter(
                 for (option in item.options) {
                     val button = Button(ctx).apply {
                         text = option
-                        textSize = 13f
+                        textSize = 15f
                         isAllCaps = false
                         isEnabled = isLatest
                         alpha = if (isLatest) 1f else 0.45f
                         minHeight = dp(ctx, 48)
                         maxWidth = (ctx.resources.displayMetrics.widthPixels * 0.78f).toInt()
                         setTextColor(ContextCompat.getColor(ctx, R.color.on_primary_container))
-                        background = rounded(ctx, R.color.primary_container, radiusDp = 12f)
+                        setPadding(dp(ctx, 16), dp(ctx, 8), dp(ctx, 16), dp(ctx, 8))
+                        background = rounded(ctx, R.color.primary_container, radiusDp = 20f)
                         layoutParams = LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.MATCH_PARENT,
                             LinearLayout.LayoutParams.WRAP_CONTENT,
