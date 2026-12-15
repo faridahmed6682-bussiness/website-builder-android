@@ -20,6 +20,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.farid.websitebuilder.R
 import com.farid.websitebuilder.agents.SliceState
 import com.farid.websitebuilder.agents.SliceStatus
+import com.farid.websitebuilder.core.SecretShapes
 import com.farid.websitebuilder.agents.StopReason
 
 /**
@@ -324,6 +325,10 @@ internal fun scrubActivityText(text: String): String {
         }
     }
     out = KNOWN_KEY_REGEX.replace(out, "•••")
+    // Gemini AQ.… + Jina jina_… (shared source, SecretShapes).
+    for (pattern in SecretShapes.ALL) {
+        out = pattern.replace(out, "•••")
+    }
     return out
 }
 

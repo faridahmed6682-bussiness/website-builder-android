@@ -23,6 +23,7 @@ import com.farid.websitebuilder.core.ChatMessage
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.core.JsonValue
 import com.farid.websitebuilder.core.MessageRole
+import com.farid.websitebuilder.core.SecretShapes
 import com.farid.websitebuilder.core.ToolCall
 import com.farid.websitebuilder.core.ToolCallStatus
 import com.farid.websitebuilder.net.ApiException
@@ -5911,7 +5912,8 @@ object AgentToolPolicy {
         Regex("""csk-[A-Za-z0-9_-]{16,}"""), // Cerebras
         Regex("""dop_v1_[A-Za-z0-9]{32,}"""), // DigitalOcean
         Regex("""shpat_[A-Za-z0-9]{16,}"""), // Shopify
-    )
+        // Gemini AQ.… + Jina jina_… (shared source, SecretShapes).
+    ) + SecretShapes.ALL
 
     private val SECRET_ASSIGNMENT = Regex(
         """(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret|password|passwd|pwd|private[_-]?key)\b['"]?(\s*[:=]\s*)(['"])[^'"]{6,}\3""",

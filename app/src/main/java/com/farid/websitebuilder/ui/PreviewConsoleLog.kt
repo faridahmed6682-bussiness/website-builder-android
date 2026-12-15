@@ -9,9 +9,11 @@ package com.farid.websitebuilder.ui
  * of a silent blank page. Pure Kotlin (JVM-testable); the fragment
  * also mirrors each line to android.util.Log.
  *
- * Page-reported lines are untrusted text: they are truncated and
- * only ever displayed/logged, never executed or treated as
- * instructions.
+ * Page-reported lines are untrusted text: they are truncated,
+ * secret-scrubbed (a previewed page can console.log a key it was
+ * handed; the fragment mirrors entries to Logcat and the agent
+ * reads them back), and only ever displayed/logged, never
+ * executed or treated as instructions.
  */
 internal object PreviewConsoleLog {
 
@@ -27,6 +29,14 @@ internal object PreviewConsoleLog {
      * bound. Anything longer is kept as a plain truncated line.
      */
     const val MAX_STRUCTURED_CHARS = 16_384
+
+    /**
+     * Extra chars kept past [MAX_MESSAGE_CHARS] while scrubbing,
+     * so a secret straddling the storage cap is matched whole
+     * instead of leaking its in-cap prefix; the stored message
+     * is then capped again.
+     */
+    private const val REDACT_SLACK_CHARS = 512
 
     data class Entry(
         val level: String,
@@ -67,7 +77,9 @@ internal object PreviewConsoleLog {
         val raw = message.orEmpty()
         val structured = parseStructured(raw)
         val fullText = structured?.second ?: raw
-        val text = fullText.take(MAX_MESSAGE_CHARS)
+        val text = scrubActivityText(
+            fullText.take(MAX_MESSAGE_CHARS + REDACT_SLACK_CHARS),
+        ).take(MAX_MESSAGE_CHARS)
         val entry = Entry(
             // Unsupported imports are stubbed and the site still
             // renders: a preview limitation, not a site error.
@@ -85,7 +97,9 @@ internal object PreviewConsoleLog {
                 normalizeLevel(structured?.first ?: level)
             },
             message = text,
-            source = source?.take(300),
+            // Source is page-supplied too (URL/path): scrub before
+            // it reaches Logcat via Entry.format().
+            source = source?.take(300)?.let { scrubActivityText(it) },
             line = line,
             atMs = atMs,
             projectKey = projectKey,
@@ -177,7 +191,11 @@ internal object PreviewConsoleLog {
             // and the unsupported-imports downgrade applies.
             val fullMessage = parseStructured(rawMessage)?.second
                 ?: rawMessage
-            val message = fullMessage.take(MAX_MESSAGE_CHARS)
+            // Scrubbed exactly as add() stores it, so the
+            // duplicate check below compares like with like.
+            val message = scrubActivityText(
+                fullMessage.take(MAX_MESSAGE_CHARS + REDACT_SLACK_CHARS),
+            ).take(MAX_MESSAGE_CHARS)
             val effectiveLevel = if (
                 isHostUnsupportedImportsMessage(fullMessage)
             ) {

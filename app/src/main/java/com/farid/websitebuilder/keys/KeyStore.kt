@@ -500,7 +500,11 @@ internal class MemoryPrefs : SharedPreferences {
  * testable on the JVM. No org.json anywhere in this slice.
  */
 /** One bulk-paste token plus its per-line Gmail/group label ("" = none). */
-internal data class BulkKeyEntry(val token: String, val group: String = "")
+internal data class BulkKeyEntry(val token: String, val group: String = "") {
+    /** The token must never ride a log line/exception via toString. */
+    override fun toString(): String =
+        "BulkKeyEntry(token=[redacted], group=$group)"
+}
 
 internal object KeyCodec {
     /**

@@ -362,6 +362,7 @@ internal fun secretMaterialInBytes(
  */
 private val TOKEN_HINT = Regex(
     "(?i)gh[pousr]_|github_pat_|glpat-|AKIA|ASIA|AIza|ya29\\.|" +
+        "AQ\\.|jina_|" +
         "sk-|[sr]k_live_|whsec_|SG\\.|npm_|pypi-|dckr_pat_|hf_|" +
         "xox[baprs]-|hooks\\.slack\\.com|discord|:AA|eyJ|Bearer|" +
         "gsk_|xai-|sq0(?:atp|csp)-|shpat_|lin_api_|Authorization|" +

@@ -3264,6 +3264,27 @@ object Wiring {
     }
 
     /**
+     * Slice tool result as it may go on the wire to the slice
+     * provider: secret-redacted ONCE here, at the caller, covering
+     * success and error text alike — the same invariant the main
+     * engine enforces before a result reaches its next provider
+     * round (AgentEngine). Capping alone let a file/page/issue
+     * containing a hardcoded key ride unredacted to whichever
+     * (possibly free/trains-on-prompts) lane ran the slice.
+     * Redaction scans [cap] + slack chars so a secret straddling
+     * the cap is matched whole, then the result is capped again.
+     * Pure; unit-tested.
+     */
+    internal fun sliceToolResultForWire(
+        resultText: String,
+        cap: Int,
+    ): String = AgentToolPolicy.redactSecrets(
+        resultText.take(cap + SLICE_RESULT_REDACT_SLACK_CHARS),
+    ).take(cap)
+
+    private const val SLICE_RESULT_REDACT_SLACK_CHARS = 512
+
+    /**
      * One subagent loop on [router] — the shared Router, or a
      * per-coder Router pinned to a distinct Gmail key group (see
      * [coderRouters]); either way sends lease/record keys through
@@ -3598,10 +3619,13 @@ object Wiring {
                         // Normalized above: non-blank, unique, and the
                         // exact id echoed in the assistant tool_calls.
                         call.id,
-                        // Skill playbooks whole (see
-                        // AgentEngine.toolResultCap); other slice
-                        // results keep the 16k cap.
-                        resultText.take(
+                        // Redacted once at this caller (success and
+                        // ERROR text alike) before the slice
+                        // provider sees it; skill playbooks whole
+                        // (see AgentEngine.toolResultCap), other
+                        // slice results keep the 16k cap.
+                        sliceToolResultForWire(
+                            resultText,
                             if (call.name == ToolDefs.READ_SKILL) {
                                 33_000
                             } else {

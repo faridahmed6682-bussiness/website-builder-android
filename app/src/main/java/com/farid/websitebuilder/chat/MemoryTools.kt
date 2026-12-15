@@ -20,6 +20,7 @@ import androidx.work.WorkerParameters
 import com.farid.websitebuilder.R
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.core.JsonValue
+import com.farid.websitebuilder.core.SecretShapes
 import com.farid.websitebuilder.net.ToolDef
 import java.io.File
 import java.nio.file.Files
@@ -971,7 +972,9 @@ class MemoryToolStore(
                     "[^\\s/'\"<>@]{4,}@[^\\s/'\"<>]+",
                 RegexOption.IGNORE_CASE,
             ),
-        )
+            // Gemini AQ.… + Jina jina_… (shared source,
+            // SecretShapes): durable memory must refuse both.
+        ) + SecretShapes.ALL
 
         private val SECRET_ASSIGNMENT = Regex(
             "(?i)\\b(?:api[_\\s-]?key|access[_\\s-]?token|" +

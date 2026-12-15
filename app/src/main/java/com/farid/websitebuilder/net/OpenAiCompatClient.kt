@@ -2169,7 +2169,7 @@ class OpenAiCompatClient(
         val KEY_SHAPE_REGEX = Regex(
             """(AIza[0-9A-Za-z_\-]{10,}|AQ\.[0-9A-Za-z_\-]{10,}|gsk_[0-9A-Za-z]{10,}|""" +
                 """sk-(or-v1-)?[0-9A-Za-z_\-]{10,}|gh[pousr]_[0-9A-Za-z]{10,}|""" +
-                """github_pat_[0-9A-Za-z_]{10,})""",
+                """github_pat_[0-9A-Za-z_]{10,}|jina_[0-9A-Za-z_-]{10,})""",
         )
     }
 }

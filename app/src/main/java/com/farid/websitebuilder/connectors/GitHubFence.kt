@@ -1,5 +1,7 @@
 package com.farid.websitebuilder.connectors
 
+import com.farid.websitebuilder.core.SecretShapes
+
 /**
  * Fencing for the agent-facing GitHub tools ([GitHubToolExecutor]) and for
  * the lower-level clients ([GitHubWork], [GitHubClient]), which enforce
@@ -1398,7 +1400,11 @@ private val SECRET_PATTERNS: List<Regex> = listOf(
             """[A-Za-z0-9_-]*\s*=\s*[A-Za-z0-9._~+/=-]{6,}""",
     ),
     Regex("""(?i)\bAccountKey\s*=\s*[A-Za-z0-9+/=]{20,}"""),
-)
+    // Gemini AQ.… + Jina jina_… (shared source, SecretShapes):
+    // containsSecretMaterial and redactSecrets both read this list,
+    // so writes carrying either shape are refused and reads of
+    // either shape are masked.
+) + SecretShapes.ALL
 
 /**
  * Private-key material (pass-4 H3): the WHOLE block — header, base64
