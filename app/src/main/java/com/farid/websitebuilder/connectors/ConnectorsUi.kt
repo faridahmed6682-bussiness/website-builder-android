@@ -987,7 +987,10 @@ internal fun statusLineBn(
     }
     !def.available -> "⏳ " + def.unavailableReasonBn
     needsConfig ->
-        "⚙ Configuration needed: enter an OAuth Client ID first, then you can sign in"
+        // Only reached when this build carries no built-in client
+        // (Google ids are derived from google-services.json at
+        // build time); a pasted id remains the recovery path.
+        "⚙ Configuration needed: this build has no built-in sign-in — enter an OAuth Client ID, or install a newer build"
     def.id == Connectors.GITHUB.id && gitHubClientIdSet ->
         "Not connected — connect with one-click GitHub sign-in"
     def.id == Connectors.GITHUB.id ->

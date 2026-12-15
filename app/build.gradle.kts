@@ -128,6 +128,61 @@ val googleOAuthClientId = (
     (project.findProperty("googleOAuthClientId") as? String)
         ?: System.getenv("GOOGLE_OAUTH_CLIENT_ID")
     )?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+// Built-in clients: Firebase already registered one Android OAuth
+// client per signing SHA-1 for this package, and google-services.json
+// (already in the repo) lists them as oauth_client client_type 1
+// with package_name + certificate_hash. Deriving the built-in
+// client ids from that file means Gmail/Calendar/Drive connect
+// with NO manual Client ID entry and NO CI repo variable — the
+// previous env-only default shipped "Configuration needed" cards
+// whenever vars.GOOGLE_OAUTH_CLIENT_ID was unset. An explicit
+// GOOGLE_OAUTH_CLIENT_ID / -PgoogleOAuthClientId still overrides
+// (single candidate, no cert hash). Client ids and cert hashes are
+// public identifiers, not secrets; values are never logged.
+val googleServicesAndroidClients: List<Pair<String, String>> =
+    if (hasGoogleServices) {
+        val text = file("google-services.json").readText()
+        Regex(
+            "\"client_id\"\\s*:\\s*\"([a-z0-9-]+\\.apps\\.googleusercontent\\.com)\"" +
+                "\\s*,\\s*\"client_type\"\\s*:\\s*1\\b" +
+                "[\\s\\S]*?\"package_name\"\\s*:\\s*\"com\\.farid\\.websitebuilder\"" +
+                "\\s*,\\s*\"certificate_hash\"\\s*:\\s*\"([0-9a-fA-F]{40})\"",
+        ).findAll(text)
+            .map { it.groupValues[1].lowercase() to it.groupValues[2].lowercase() }
+            .distinctBy { it.first }
+            .take(2)
+            .toList()
+    } else {
+        emptyList()
+    }
+// Effective built-in candidates (id to cert SHA-1): explicit
+// override first, else the Firebase-registered Android clients.
+val googleOAuthCandidates: List<Pair<String, String>> =
+    googleOAuthClientId?.let { listOf(it to "") }
+        ?: googleServicesAndroidClients
+fun googleRedirectSchemeFor(clientId: String): String {
+    val suffix = ".apps.googleusercontent.com"
+    val prefix = clientId.removeSuffix(suffix)
+    if (!clientId.endsWith(suffix) || prefix.isEmpty() ||
+        prefix == "replace-with-client-id-prefix" ||
+        !prefix.all { it in 'a'..'z' || it in '0'..'9' || it == '-' }
+    ) {
+        error(
+            "Built-in Google OAuth client ID is not well-formed " +
+                "(expected <prefix>.apps.googleusercontent.com); " +
+                "check GOOGLE_OAUTH_CLIENT_ID / app/google-services.json. " +
+                "Refusing to build an APK whose Google OAuth redirect " +
+                "can never be delivered."
+        )
+    }
+    return "com.googleusercontent.apps.$prefix"
+}
+val googleOAuthRedirectScheme2: String =
+    googleOAuthCandidates.getOrNull(1)?.let {
+        googleRedirectSchemeFor(it.first)
+    } ?: googleOAuthCandidates.firstOrNull()?.let {
+        googleRedirectSchemeFor(it.first)
+    } ?: "com.googleusercontent.apps.replace-with-client-id-prefix"
 val googleOAuthRedirectScheme: String = googleOAuthClientId?.let { clientId ->
     val suffix = ".apps.googleusercontent.com"
     val prefix = clientId.removeSuffix(suffix)
@@ -151,11 +206,14 @@ val googleOAuthRedirectScheme: String = googleOAuthClientId?.let { clientId ->
         )
     }
     "com.googleusercontent.apps.$prefix"
+} ?: googleServicesAndroidClients.firstOrNull()?.let {
+    googleRedirectSchemeFor(it.first)
 } ?: run {
     logger.warn(
-        "WARNING: GOOGLE_OAUTH_CLIENT_ID not set; Google connector " +
-            "redirect scheme uses a placeholder, so the Google OAuth " +
-            "browser redirect will not reach the app in this build."
+        "WARNING: no GOOGLE_OAUTH_CLIENT_ID and no Android oauth_client " +
+            "in app/google-services.json; Google connector redirect " +
+            "scheme uses a placeholder, so the Google OAuth browser " +
+            "redirect will not reach the app in this build."
     )
     "com.googleusercontent.apps.replace-with-client-id-prefix"
 }
@@ -183,16 +241,17 @@ if (requirePinnedSigning) {
                 "pinned release with mismatched Firebase config."
         )
     }
-    if (googleOAuthClientId == null) {
+    if (googleOAuthCandidates.isEmpty()) {
         error(
-            "ANDROID_REQUIRE_PINNED_SIGNING=true but " +
-                "GOOGLE_OAUTH_CLIENT_ID is not set. In CI, set repo " +
-                "variable GOOGLE_OAUTH_CLIENT_ID (Settings -> Secrets " +
-                "and variables -> Actions -> Variables) to the Android " +
-                "OAuth client ID, then re-run; this is a configuration " +
-                "gate, not a code failure. Refusing to build a pinned " +
-                "release whose Google OAuth redirect can never be " +
-                "delivered."
+            "ANDROID_REQUIRE_PINNED_SIGNING=true but no built-in Google " +
+                "OAuth client is available: GOOGLE_OAUTH_CLIENT_ID is " +
+                "unset and app/google-services.json has no Android " +
+                "oauth_client (client_type 1) for com.farid.websitebuilder. " +
+                "Add the pinned signing SHA-1 in Firebase (which creates " +
+                "the Android client), refresh google-services.json, or " +
+                "set repo variable GOOGLE_OAUTH_CLIENT_ID. Refusing to " +
+                "build a pinned release whose Google connector sign-in " +
+                "cannot return to the app."
         )
     }
 }
@@ -216,18 +275,36 @@ android {
         // above; placeholder default when no client ID is supplied).
         manifestPlaceholders["googleOAuthRedirectScheme"] =
             googleOAuthRedirectScheme
-        // S9: the same (public, not secret) client ID as a
-        // runtime default, so the user does not have to paste
-        // into the app the exact ID the build already used for
-        // the redirect scheme. A pasted ID in the app still
-        // overrides it (ConnectorConfig); empty when unset, in
-        // which case the paste path is the only one, as before.
-        // googleOAuthClientId is validated above to
-        // [a-z0-9.-] + the fixed suffix, so quoting is safe.
+        // Second Firebase-registered Android client (older signing
+        // key): its scheme is declared too, and the runtime picks
+        // the candidate matching this APK's signing SHA-1.
+        manifestPlaceholders["googleOAuthRedirectScheme2"] =
+            googleOAuthRedirectScheme2
+        // Built-in candidates as runtime defaults (id + registered
+        // cert SHA-1 each), so the user never pastes a Client ID:
+        // ConnectorConfig selects by this APK's signing SHA-1.
+        // A pasted ID in the app still overrides (recovery path).
+        // Candidate values are regex/validation-constrained to
+        // [a-z0-9.-] / hex above, so quoting is safe.
         buildConfigField(
             "String",
             "GOOGLE_OAUTH_CLIENT_ID",
-            "\"" + (googleOAuthClientId ?: "") + "\"",
+            "\"" + (googleOAuthCandidates.getOrNull(0)?.first ?: "") + "\"",
+        )
+        buildConfigField(
+            "String",
+            "GOOGLE_OAUTH_CERT_SHA1",
+            "\"" + (googleOAuthCandidates.getOrNull(0)?.second ?: "") + "\"",
+        )
+        buildConfigField(
+            "String",
+            "GOOGLE_OAUTH_CLIENT_ID_2",
+            "\"" + (googleOAuthCandidates.getOrNull(1)?.first ?: "") + "\"",
+        )
+        buildConfigField(
+            "String",
+            "GOOGLE_OAUTH_CERT_SHA1_2",
+            "\"" + (googleOAuthCandidates.getOrNull(1)?.second ?: "") + "\"",
         )
     }
 

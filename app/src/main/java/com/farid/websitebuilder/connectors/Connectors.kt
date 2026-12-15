@@ -186,6 +186,51 @@ internal fun resolveGoogleClientId(
     ?: buildDefault?.trim()?.takeIf { it.isNotEmpty() }?.lowercase()
 
 /**
+ * One built-in Android OAuth client baked into the build: the public
+ * client id plus the signing-certificate SHA-1 it was registered
+ * for in Firebase/Google Cloud (both public identifiers, neither a
+ * secret). Derived at build time from app/google-services.json
+ * oauth_client entries (client_type 1 = Android) — see
+ * app/build.gradle.kts — so Gmail/Calendar/Drive connect with no
+ * manual Client ID entry and no CI repo variable.
+ */
+internal data class BuiltInGoogleClient(
+    val clientId: String,
+    val certSha1: String,
+)
+
+/**
+ * Pick the built-in client registered for THIS APK's signing
+ * certificate. Firebase holds one Android client per registered
+ * SHA-1 (pinned release + older key), and each has a different
+ * reversed-id redirect scheme — the manifest declares both schemes
+ * and this selector chooses the one Google will accept for the
+ * installed build. Unknown signing cert (ephemeral debug key):
+ * fall back to the first candidate so Connect still attempts the
+ * real PKCE flow and Google's own error surfaces honestly, instead
+ * of a dead-end "enter a Client ID" card. Malformed candidates are
+ * skipped. Pure; unit-tested.
+ */
+internal fun selectBuiltInGoogleClientId(
+    candidates: List<BuiltInGoogleClient>,
+    signingCertSha1: String?,
+): String? {
+    val usable = candidates.filter {
+        googleRedirectScheme(it.clientId) != null
+    }
+    if (usable.isEmpty()) return null
+    val wanted = signingCertSha1
+        ?.replace(":", "")?.trim()?.lowercase()
+        ?.takeIf { it.isNotEmpty() }
+    if (wanted != null) {
+        usable.firstOrNull {
+            it.certSha1.replace(":", "").trim().lowercase() == wanted
+        }?.let { return it.clientId.trim().lowercase() }
+    }
+    return usable.first().clientId.trim().lowercase()
+}
+
+/**
  * Validate a client id BEFORE it is stored (pass-2 M5): a pasted client
  * *secret* must never land in plaintext prefs or a browser URL. Returns
  * an English error, or null when acceptable. Blank means "clear it" and

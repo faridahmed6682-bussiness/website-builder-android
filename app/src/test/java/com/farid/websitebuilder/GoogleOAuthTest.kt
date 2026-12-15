@@ -7,7 +7,9 @@ import com.farid.websitebuilder.connectors.excessGrantedScopes
 import com.farid.websitebuilder.connectors.fenceGoogleUntrusted
 import com.farid.websitebuilder.connectors.googleToolConnectorIds
 import com.farid.websitebuilder.connectors.legacyGoogleClientIdConflict
+import com.farid.websitebuilder.connectors.BuiltInGoogleClient
 import com.farid.websitebuilder.connectors.RefreshFailure
+import com.farid.websitebuilder.connectors.selectBuiltInGoogleClientId
 import com.farid.websitebuilder.connectors.accessTokenNeedsRefresh
 import com.farid.websitebuilder.connectors.classifyRefreshFailure
 import com.farid.websitebuilder.connectors.clientIdValidationErrorBn
@@ -35,6 +37,7 @@ import com.farid.websitebuilder.connectors.shouldRestorePreviousRefreshToken
 import com.farid.websitebuilder.connectors.GoogleResponseTooLargeException
 import com.farid.websitebuilder.connectors.stripHtmlToText
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -47,6 +50,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 /**
@@ -675,5 +679,130 @@ class GooglePass5Test {
                 "new-token", "a@example.com", "a@example.com",
             ),
         )
+    }
+}
+
+
+/**
+ * Built-in Google client (device-proof readiness): the APK derives
+ * its Android OAuth clients from google-services.json at build
+ * time and selects by signing SHA-1 at runtime, so Gmail/Calendar/
+ * Drive show Connect — never "enter an OAuth Client ID" — on a
+ * correctly signed build. Fake ids/hashes only.
+ */
+class GoogleBuiltInClientTest {
+
+    private val pinned = BuiltInGoogleClient(
+        "111111111111-pinnedclient.apps.googleusercontent.com",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    )
+    private val older = BuiltInGoogleClient(
+        "111111111111-olderclient.apps.googleusercontent.com",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    )
+
+    @Test
+    fun `signing sha1 selects its registered client`() {
+        assertEquals(
+            pinned.clientId,
+            selectBuiltInGoogleClientId(
+                listOf(pinned, older),
+                "AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:" +
+                    "AA:AA:AA:AA:AA:AA:AA:AA:AA:AA",
+            ),
+        )
+        assertEquals(
+            older.clientId,
+            selectBuiltInGoogleClientId(
+                listOf(pinned, older), older.certSha1.uppercase(),
+            ),
+        )
+    }
+
+    @Test
+    fun `unknown signing cert falls back to first candidate`() {
+        // Ephemeral debug key: Connect still attempts the real
+        // flow and Google's error surfaces, instead of a dead-end
+        // manual Client ID card.
+        assertEquals(
+            pinned.clientId,
+            selectBuiltInGoogleClientId(
+                listOf(pinned, older),
+                "cccccccccccccccccccccccccccccccccccccccc",
+            ),
+        )
+        assertEquals(
+            pinned.clientId,
+            selectBuiltInGoogleClientId(listOf(pinned, older), null),
+        )
+    }
+
+    @Test
+    fun `no usable candidate is honestly null`() {
+        assertNull(selectBuiltInGoogleClientId(emptyList(), null))
+        assertNull(
+            selectBuiltInGoogleClientId(
+                listOf(BuiltInGoogleClient("", ""), older.copy(clientId = "junk")),
+                null,
+            ),
+        )
+        // A malformed first candidate never shadows a usable one.
+        assertEquals(
+            older.clientId,
+            selectBuiltInGoogleClientId(
+                listOf(BuiltInGoogleClient("junk", ""), older), null,
+            ),
+        )
+    }
+
+    private fun source(relative: String): String {
+        var dir: File? = File("").absoluteFile
+        repeat(6) {
+            val current = dir ?: return@repeat
+            for (candidate in listOf(
+                File(current, relative),
+                File(current, "app/$relative"),
+            )) {
+                if (candidate.isFile) return candidate.readText()
+            }
+            dir = current.parentFile
+        }
+        fail("source not found: $relative")
+        return ""
+    }
+
+    @Test
+    fun `build derives built-in clients from google-services`() {
+        val gradle = source("build.gradle.kts")
+        assertTrue(gradle.contains("googleServicesAndroidClients"))
+        assertTrue(gradle.contains("certificate_hash"))
+        assertTrue(gradle.contains("GOOGLE_OAUTH_CLIENT_ID_2"))
+        assertTrue(gradle.contains("googleOAuthRedirectScheme2"))
+        // Pinned gate keys on candidates, not the repo variable.
+        assertTrue(gradle.contains("googleOAuthCandidates.isEmpty()"))
+        val manifest = source("src/main/AndroidManifest.xml")
+        assertTrue(manifest.contains("\${googleOAuthRedirectScheme}"))
+        assertTrue(manifest.contains("\${googleOAuthRedirectScheme2}"))
+        val config = source(
+            "src/main/java/com/farid/websitebuilder/connectors/" +
+                "ConnectorStore.kt",
+        )
+        assertTrue(config.contains("selectBuiltInGoogleClientId("))
+        assertTrue(config.contains("GET_SIGNING_CERTIFICATES"))
+    }
+
+    @Test
+    fun `google scopes stay read-only, no write widening`() {
+        // Device proof must not smuggle write scopes in: the
+        // consumers are read-only and excess-scope guards reject
+        // broader grants.
+        for (def in Connectors.ALL.filter { it.isGoogle }) {
+            assertFalse(
+                def.scopes.any {
+                    it.contains(".send") || it.contains("auth/calendar\"") ||
+                        it.endsWith("auth/drive")
+                },
+            )
+        }
     }
 }

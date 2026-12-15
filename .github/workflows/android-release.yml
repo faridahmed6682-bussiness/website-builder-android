@@ -152,9 +152,12 @@ jobs:
             # build job (this config job checks out nothing); the
             # pinned Gradle build also hard-fails without it.
             if [ -z "${GOOGLE_OAUTH_CLIENT_ID:-}" ]; then
-              echo "::error title=Google OAuth::vars.GOOGLE_OAUTH_CLIENT_ID is not set; it is mandatory for a pinned release. Set it in repo Settings -> Secrets and variables -> Actions -> Variables (name: GOOGLE_OAUTH_CLIENT_ID, value: the Android OAuth client ID ending .apps.googleusercontent.com), then re-run. Refusing to publish a pinned release whose Google connector sign-in cannot return to the app. This is a configuration gate, not a code failure."
-              { echo "## ❌ FAILED: job config — step Check pinned-release configuration"; echo '```'; echo "Pinned release but vars.GOOGLE_OAUTH_CLIENT_ID is not set (mandatory)."; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-              exit 1
+              # Not fatal any more: the build derives the built-in
+              # Android OAuth clients from app/google-services.json
+              # (Firebase-registered per signing SHA-1), and the
+              # pinned Gradle build hard-fails only if neither the
+              # variable nor a google-services Android client exists.
+              echo "::notice title=Google OAuth::vars.GOOGLE_OAUTH_CLIENT_ID is not set; using the built-in Android OAuth client(s) derived from app/google-services.json. No manual Client ID entry is needed in the app."
             fi
             # Cert pin is enforced at verify time (after decode prints
             # the SHA-256 to copy). Warn NOW so a red verify step is
@@ -167,7 +170,7 @@ jobs:
               exit 1
             fi
           elif [ -z "${GOOGLE_OAUTH_CLIENT_ID:-}" ]; then
-            echo "::warning title=Google OAuth::vars.GOOGLE_OAUTH_CLIENT_ID is empty; the APK builds with a placeholder redirect scheme, so Google connector sign-in cannot return to the app in this build. Set the repo variable (Settings -> Secrets and variables -> Actions -> Variables) to fix."
+            echo "::notice title=Google OAuth::vars.GOOGLE_OAUTH_CLIENT_ID is empty; using the built-in Android OAuth client(s) derived from app/google-services.json (runtime selects by signing SHA-1)."
           fi
       - name: Failure summary (config job)
         if: failure()
