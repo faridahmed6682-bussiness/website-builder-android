@@ -22,6 +22,8 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -818,20 +820,27 @@ class FilesFragment : Fragment() {
             if (filesSaveConflict(diskNow, baseline)) {
                 throw SaveConflictException(diskNow)
             }
-            if (!temp.renameTo(target)) {
-                // Rename can fail on some filesystems; fall back to
-                // direct write — but only if the target still
-                // resolves to itself and is not protected (a swap
-                // to a symlink at a secret must never be followed,
-                // pass-4 H1).
-                if (target.canonicalPath != target.path ||
-                    isProtectedEnvFile(target)
-                ) {
-                    throw IllegalStateException("protected target")
-                }
-                target.writeText(content, Charsets.UTF_8)
-                temp.delete()
+            // Publish by rename only. The old rename-failure
+            // fallback wrote straight into the live target
+            // (writeText truncates first, no fsync), so a crash
+            // or full disk mid-fallback destroyed the previous
+            // content and left a torn file. Files.move with
+            // REPLACE_EXISTING is the same atomic same-folder
+            // rename; if it fails it throws and the catch below
+            // removes the temp, leaving the target untouched.
+            // A target swapped to a symlink/protected path since
+            // the checks above is still refused, never followed
+            // (pass-4 H1).
+            if (target.canonicalPath != target.path ||
+                isProtectedEnvFile(target)
+            ) {
+                throw IllegalStateException("protected target")
             }
+            Files.move(
+                temp.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+            )
         } catch (e: Exception) {
             temp.delete()
             throw e

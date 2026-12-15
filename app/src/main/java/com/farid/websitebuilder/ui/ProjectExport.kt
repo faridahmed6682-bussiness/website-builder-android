@@ -39,6 +39,7 @@ import java.net.URI
 import java.net.URLEncoder
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.text.DateFormat
 import java.util.Base64
@@ -137,12 +138,23 @@ class ProjectExporter(private val projectRoot: File) {
         val tmp = File.createTempFile(".${dest.name}.tmp-", ".part", parent)
         try {
             val result = FileOutputStream(tmp).use { out ->
-                exportZipTo(out, includeSecrets, includeDist)
+                val exported = exportZipTo(out, includeSecrets, includeDist)
+                out.fd.sync()
+                exported
             }
-            if (!tmp.renameTo(dest)) {
-                tmp.copyTo(dest, overwrite = true)
-                tmp.delete()
-            }
+            // Publish by rename only. The old rename-failure
+            // fallback copyTo(overwrite = true) truncated an
+            // existing destination ZIP first, so a failure
+            // mid-copy destroyed the previous export and left a
+            // torn file. Files.move with REPLACE_EXISTING is the
+            // same atomic same-folder rename; if it fails it
+            // throws, the catch below removes the temp, and any
+            // previous destination stays byte-for-byte intact.
+            Files.move(
+                tmp.toPath(),
+                dest.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+            )
             return result.copy(zipBytes = dest.length())
         } catch (e: Exception) {
             tmp.delete()
@@ -690,7 +702,16 @@ object ProjectShare {
             }
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
+            // Check the publish actually landed: an unchecked
+            // update returning 0 left the entry IS_PENDING=1
+            // (invisible to other apps, reaped later) while the
+            // caller reported a successful Downloads publish.
+            // Throwing routes into the catch below, which
+            // deletes the pending entry and returns null so the
+            // caller fails honestly instead.
+            if (resolver.update(uri, values, null, null) == 0) {
+                throw IOException("could not publish ZIP to Downloads")
+            }
             uri
         } catch (e: Exception) {
             runCatching { resolver.delete(uri, null, null) }
