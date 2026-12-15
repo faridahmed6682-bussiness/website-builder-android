@@ -3,15 +3,90 @@ package com.farid.websitebuilder.chat
 import android.content.Context
 import com.farid.websitebuilder.core.Json
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
+import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.nio.channels.Channels
+import java.nio.channels.FileChannel
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
+import java.util.UUID
 
 /** Showable failure for snapshot / export / deploy tree work. */
 class ProjectTreeException(message: String) : Exception(message)
+
+/**
+ * A freshly created atomic-write temp file (slice J). The name is
+ * unguessable AND the file is opened CREATE_NEW + NOFOLLOW_LINKS:
+ * a pre-planted symlink (or any existing file) at the temp path is
+ * never followed/truncated — creation retries under a new name.
+ * The old predictable `.name.tmp-<nanoTime>` + FileOutputStream
+ * pattern followed a planted link and wrote through it.
+ */
+internal class TempFileNoFollow(
+    val file: File,
+    private val channel: FileChannel,
+) {
+    fun writeBytes(bytes: ByteArray) {
+        val buffer = ByteBuffer.wrap(bytes)
+        while (buffer.hasRemaining()) channel.write(buffer)
+        channel.force(true)
+    }
+
+    /** Streaming write; [force] before the stream closes the channel. */
+    fun outputStream(): OutputStream = Channels.newOutputStream(channel)
+
+    fun force() {
+        channel.force(true)
+    }
+
+    fun close() {
+        runCatching { channel.close() }
+    }
+}
+
+internal fun createTempFileNoFollow(
+    parent: File,
+    prefix: String,
+): TempFileNoFollow {
+    repeat(16) {
+        val tmp = File(parent, prefix + UUID.randomUUID())
+        try {
+            val channel = FileChannel.open(
+                tmp.toPath(),
+                StandardOpenOption.CREATE_NEW,
+                StandardOpenOption.WRITE,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+            return TempFileNoFollow(tmp, channel)
+        } catch (e: FileAlreadyExistsException) {
+            // Planted link/file at that name: never follow it.
+        }
+    }
+    throw IOException("Could not create a temp file in ${parent.name}")
+}
+
+/**
+ * Fresh staging directory under [parent], CREATE_NEW semantics via
+ * [Files.createDirectory]: a pre-planted symlink/dir at the name
+ * fails instead of being written through (slice J).
+ */
+internal fun createTempDirNoFollow(parent: File, prefix: String): File {
+    repeat(16) {
+        val dir = File(parent, prefix + UUID.randomUUID())
+        try {
+            Files.createDirectory(dir.toPath())
+            return dir
+        } catch (e: FileAlreadyExistsException) {
+            // Retry under a new unguessable name.
+        }
+    }
+    throw IOException("Could not create a staging folder in ${parent.name}")
+}
 
 /** One regular file found by [scanProjectTree]. */
 internal data class ProjectTreeEntry(
@@ -257,11 +332,12 @@ internal fun copyFileAtomic(source: File, dest: File, expectedBytes: Long) {
     if (!parent.exists() && !parent.mkdirs()) {
         throw ProjectTreeException("Could not create folder ${parent.name}")
     }
-    val tmp = File.createTempFile(".${dest.name}.tmp-", ".part", parent)
+    val temp = createTempFileNoFollow(parent, ".${dest.name}.tmp-")
+    val tmp = temp.file
     try {
         var copied = 0L
         source.inputStream().use { input ->
-            FileOutputStream(tmp).use { out ->
+            temp.outputStream().use { out ->
                 val buffer = ByteArray(64 * 1024)
                 while (true) {
                     val read = input.read(buffer)
@@ -270,7 +346,7 @@ internal fun copyFileAtomic(source: File, dest: File, expectedBytes: Long) {
                     copied += read
                 }
                 out.flush()
-                out.channel.force(true)
+                temp.force()
             }
         }
         if (copied != expectedBytes) {
@@ -288,6 +364,7 @@ internal fun copyFileAtomic(source: File, dest: File, expectedBytes: Long) {
         }
         fsyncDir(parent)
     } catch (e: Exception) {
+        temp.close()
         tmp.delete()
         if (e is ProjectTreeException) throw e
         throw ProjectTreeException("Copy failed for ${source.name}: ${e.message}")
@@ -591,7 +668,7 @@ class ProjectVersions(
             manifestHash = hash,
             includesSecrets = true,
         )
-        val tmpDir = File(versionsRoot, ".tmp-$id-${System.nanoTime()}")
+        val tmpDir = createTempDirNoFollow(versionsRoot, ".tmp-$id-")
         try {
             val filesDir = File(tmpDir, FILES_DIR)
             if (!filesDir.mkdirs()) {
@@ -726,11 +803,8 @@ class ProjectVersions(
         }
 
         // Stage + verify outside the project before touching it.
-        val stageDir = File(versionsRoot, ".restore-${System.nanoTime()}")
+        val stageDir = createTempDirNoFollow(versionsRoot, ".restore-")
         try {
-            if (!stageDir.mkdirs()) {
-                throw ProjectTreeException("Could not stage the restore.")
-            }
             for (entry in scan.entries) {
                 copyFileAtomic(
                     entry.file,
@@ -859,13 +933,13 @@ class ProjectVersions(
                 "includesSecrets" to version.includesSecrets,
             ),
         )
-        val tmp = File(file.parentFile, ".${file.name}.tmp-${System.nanoTime()}")
+        val temp = createTempFileNoFollow(
+            file.parentFile, ".${file.name}.tmp-",
+        )
+        val tmp = temp.file
         try {
-            FileOutputStream(tmp).use { out ->
-                out.write(json.toByteArray(Charsets.UTF_8))
-                out.flush()
-                out.channel.force(true)
-            }
+            temp.writeBytes(json.toByteArray(Charsets.UTF_8))
+            temp.close()
             if (!tmp.renameTo(file)) {
                 Files.move(
                     tmp.toPath(), file.toPath(),
@@ -874,6 +948,7 @@ class ProjectVersions(
             }
             file.parentFile?.let { fsyncDir(it) }
         } catch (e: IOException) {
+            temp.close()
             tmp.delete()
             throw ProjectTreeException("Could not write snapshot record: ${e.message}")
         }

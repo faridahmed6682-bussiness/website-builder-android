@@ -532,7 +532,13 @@ class MemoryToolsTest {
         file.writeText("{not json", Charsets.UTF_8)
 
         val recovered = store(dir)
-        assertEquals(0, recovered.memoryCount())
+        // Slice J: the committed .bak restores the last landed
+        // document instead of starting empty.
+        assertEquals(1, recovered.memoryCount())
+        assertEquals(
+            "before corruption",
+            recovered.readMemories().single().text,
+        )
         assertNotNull(recovered.recoveredCorruptFile)
         val quarantined = File(dir, recovered.recoveredCorruptFile!!)
         assertTrue(quarantined.isFile)
@@ -542,9 +548,9 @@ class MemoryToolsTest {
         recovered.saveMemory("after corruption")
         val ex = executor(recovered)
         val read = exec(ex, MemoryTools.READ_MEMORY)
-        assertEquals(1, read.optInt("count"))
+        assertEquals(2, read.optInt("count"))
         assertTrue(read.optString("warning").contains("quarantined"))
-        assertEquals(1, store(dir).memoryCount())
+        assertEquals(2, store(dir).memoryCount())
     }
 
     @Test
@@ -682,4 +688,64 @@ class MemoryToolsTest {
             1, withLessons["lessons"]!!.asArray()!!.items.size,
         )
     }
+
+    @Test
+    fun backupRestoreAndUncommittedBackupRefused() {
+        val dir = tempDir()
+        val s = store(dir)
+        s.saveMemory("committed fact")
+        // Primary deleted: committed .bak restores.
+        assertTrue(File(dir, MemoryToolStore.FILE_NAME).delete())
+        assertEquals(1, store(dir).memoryCount())
+        // Uncommitted .bak (gen marker mismatch) never restores:
+        // corrupt primary + tampered backup reads empty/quarantined.
+        File(dir, MemoryToolStore.FILE_NAME)
+            .writeText("{torn", Charsets.UTF_8)
+        File(dir, MemoryToolStore.FILE_NAME + ".bak").writeText(
+            "{\"version\":1,\"memories\":[{\"id\":\"m-x\"," +
+                "\"text\":\"uncommitted\",\"createdAtMs\":1," +
+                "\"updatedAtMs\":2}],\"lessons\":[],\"goals\":[]," +
+                "\"reminders\":[]}",
+            Charsets.UTF_8,
+        )
+        val recovered = store(dir)
+        assertEquals(0, recovered.memoryCount())
+        assertNotNull(recovered.recoveredCorruptFile)
+    }
+
+    @Test
+    fun broadenedSecretShapesAreRefused() {
+        val s = store(tempDir())
+        val fake = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4"
+        for (secret in listOf(
+            "github_pat_" + fake + "abcd",
+            "glpat-" + fake,
+            "AKIA" + "1234567890ABCDEF",
+            "sk_live_" + fake,
+            "gsk_" + fake + "abcd",
+            "hf_" + fake + "abcd",
+            "npm_" + fake + "abcd",
+            "xapp-1-" + fake,
+            "ya29." + fake,
+            "Bearer " + fake,
+            "postgres://user:s3cr3tpass@db.example.com/app",
+            "password: hunter2x",
+            "my password is hunter2x",
+            "api_key=" + fake,
+            "client_secret: " + fake,
+        )) {
+            try {
+                s.saveMemory(secret)
+                fail("secret-shaped memory must be refused: $secret")
+            } catch (expected: IllegalArgumentException) {
+                assertTrue(expected.message!!.contains("Refusing"))
+            }
+        }
+        assertEquals(0, s.memoryCount())
+        // Ordinary prose about secrets still saves.
+        s.saveMemory("password is required for the shop wifi")
+        s.saveMemory("API keys live in the Keys tab, never in chat")
+        assertEquals(2, s.memoryCount())
+    }
+
 }

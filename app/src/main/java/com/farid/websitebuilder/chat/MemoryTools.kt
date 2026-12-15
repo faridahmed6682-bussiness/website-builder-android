@@ -22,9 +22,9 @@ import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.core.JsonValue
 import com.farid.websitebuilder.net.ToolDef
 import java.io.File
-import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -550,7 +550,9 @@ class MemoryToolStore(
 
     private fun loadLocked(): Doc {
         val f = file
-        if (f.isFile && f.length() <= MAX_STORE_BYTES) {
+        if (f.isFile && !Files.isSymbolicLink(f.toPath()) &&
+            f.length() <= MAX_STORE_BYTES
+        ) {
             val text = runCatching { f.readText(Charsets.UTF_8) }
                 .getOrNull()
             val doc = text?.let { parseDoc(it) }
@@ -569,31 +571,77 @@ class MemoryToolStore(
                 return doc
             }
             // Unreadable/corrupt primary: a complete fsynced tmp
-            // from a killed write is newer truth than quarantining
-            // everything and starting empty.
+            // from a killed write is newer truth; failing that, the
+            // committed .bak (slice J) restores the last landed
+            // document instead of quarantining everything to empty.
             recoverTmpLocked()?.let { return it }
+            restoreBackupLocked()?.let { return it }
             quarantineLocked(f)
             return Doc()
         }
-        if (f.exists()) {
-            // Oversized (or a directory/symlink target that is not a
-            // regular file): never read unbounded into memory, and
+        if (f.exists() || Files.isSymbolicLink(f.toPath())) {
+            // Oversized, a directory, or a symlink (never followed):
+            // never read unbounded/through a link into memory, and
             // never silently start empty over it.
             recoverTmpLocked()?.let { return it }
-            if (f.isFile) quarantineLocked(f)
+            restoreBackupLocked()?.let { return it }
+            quarantineLocked(f)
             return Doc()
         }
-        // Main file absent: crash between tmp fsync and rename (or
-        // a rename that never landed) leaves a complete tmp.
-        return recoverTmpLocked() ?: Doc()
+        // Main file absent: crash between tmp fsync and rename, or
+        // a deleted primary with a committed .bak still present.
+        return recoverTmpLocked() ?: restoreBackupLocked() ?: Doc()
     }
+
+    /**
+     * Restore the committed `.bak` copy (slice J), mirroring the
+     * other stores: backup is written before the primary and the
+     * `.gen` hash marker last, so only a backup whose hash matches
+     * the marker may restore — an uncommitted newer backup (kill
+     * mid-write) never resurrects rows. No marker = legacy backup,
+     * allowed once. The corrupt primary is quarantined first.
+     */
+    private fun restoreBackupLocked(): Doc? {
+        val backup = File(dir, FILE_NAME + BACKUP_SUFFIX)
+        if (!backup.isFile || Files.isSymbolicLink(backup.toPath()) ||
+            backup.length() !in 1..MAX_STORE_BYTES
+        ) {
+            return null
+        }
+        val text = runCatching { backup.readText(Charsets.UTF_8) }
+            .getOrNull() ?: return null
+        val doc = parseDoc(text) ?: return null
+        val gen = File(dir, FILE_NAME + GEN_SUFFIX)
+        if (gen.exists() || Files.isSymbolicLink(gen.toPath())) {
+            if (!gen.isFile || Files.isSymbolicLink(gen.toPath())) {
+                return null
+            }
+            val committed = runCatching { gen.readText().trim() }
+                .getOrNull() ?: return null
+            if (committed != sha256Hex(text.toByteArray(Charsets.UTF_8))) {
+                return null
+            }
+        }
+        if (file.exists() || Files.isSymbolicLink(file.toPath())) {
+            quarantineLocked(file)
+        }
+        runCatching {
+            writeAtomicLocked(file, text.toByteArray(Charsets.UTF_8))
+        }
+        return doc
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
 
     /** Newest complete tmp write, promoted to the main file. */
     private fun recoverTmpLocked(): Doc? {
         val mainStamp = if (file.exists()) file.lastModified() else 0L
         val tmps = dir.listFiles()
             ?.filter {
-                it.isFile && it.name.startsWith("$FILE_NAME.tmp-") &&
+                it.isFile && !Files.isSymbolicLink(it.toPath()) &&
+                    it.name.startsWith("$FILE_NAME.tmp-") &&
                     it.length() in 1..MAX_STORE_BYTES &&
                     it.lastModified() >= mainStamp
             }
@@ -718,7 +766,7 @@ class MemoryToolStore(
         // rename over (destroy) the first quarantined copy.
         val aside = File(
             dir,
-            "$FILE_NAME.corrupt-${clock()}-${System.nanoTime()}",
+            "$FILE_NAME.corrupt-${clock()}-${UUID.randomUUID()}",
         )
         if (runCatching { f.renameTo(aside) }.getOrDefault(false)) {
             recoveredCorruptFile = aside.name
@@ -773,23 +821,36 @@ class MemoryToolStore(
                 },
             ),
         )
-        // Unique tmp (a fixed name let a second process truncate
-        // this write mid-flight) and move-replace WITHOUT deleting
-        // the original first: delete-then-rename left NO store at
-        // all when the second rename failed, and the orphaned tmp
-        // was ignored on load — total memory loss.
-        val tmp = File(
-            dir, "$FILE_NAME.tmp-${System.nanoTime()}",
+        // Backup, primary, .gen commit marker LAST (slice J,
+        // same discipline as the other stores): a corrupt primary
+        // restores the committed .bak instead of starting empty,
+        // and an uncommitted backup generation never restores.
+        // Every temp is CREATE_NEW + NOFOLLOW (slice J): a planted
+        // symlink at the temp path is never written through.
+        val bytes = payload.toByteArray(Charsets.UTF_8)
+        writeAtomicLocked(File(dir, FILE_NAME + BACKUP_SUFFIX), bytes)
+        writeAtomicLocked(file, bytes)
+        writeAtomicLocked(
+            File(dir, FILE_NAME + GEN_SUFFIX),
+            sha256Hex(bytes).toByteArray(Charsets.UTF_8),
         )
+    }
+
+    private fun writeAtomicLocked(target: File, bytes: ByteArray) {
+        dir.mkdirs()
+        val prefix = if (target.name == FILE_NAME) {
+            "$FILE_NAME.tmp-"
+        } else {
+            ".${target.name}.tmp-"
+        }
+        val temp = createTempFileNoFollow(dir, prefix)
+        val tmp = temp.file
         try {
-            FileOutputStream(tmp).use { out ->
-                out.write(payload.toByteArray(Charsets.UTF_8))
-                out.flush()
-                out.channel.force(true)
-            }
-            if (!tmp.renameTo(file)) {
+            temp.writeBytes(bytes)
+            temp.close()
+            if (!tmp.renameTo(target)) {
                 Files.move(
-                    tmp.toPath(), file.toPath(),
+                    tmp.toPath(), target.toPath(),
                     StandardCopyOption.REPLACE_EXISTING,
                 )
             }
@@ -800,6 +861,7 @@ class MemoryToolStore(
                 ).use { it.force(true) }
             }
         } catch (e: Exception) {
+            temp.close()
             tmp.delete()
             throw e
         }
@@ -826,6 +888,8 @@ class MemoryToolStore(
         const val MAX_CONTEXT_BLOCK_CHARS = 4_000
         private const val MAX_ID_CHARS = 500
         private const val MAX_QUARANTINE_FILES = 3
+        private const val BACKUP_SUFFIX = ".bak"
+        private const val GEN_SUFFIX = ".gen"
 
         /** Hard read cap; capped lists keep a legit doc far below. */
         private const val MAX_STORE_BYTES = 8L * 1024 * 1024
@@ -849,16 +913,103 @@ class MemoryToolStore(
             return clean
         }
 
+        // Slice J: broadened to the provider shapes the rest of
+        // the app already fences (AgentToolPolicy/GitHubFence) —
+        // durable memory is replayed into prompts, so any of these
+        // landing here is a credential stash. Assignment-shaped
+        // secrets (`password: …`, `api_key=…`) are judged by value
+        // below so ordinary prose about passwords still saves.
         private val SECRET_PATTERNS = listOf(
-            Regex("-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+            Regex(
+                "-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----",
+                RegexOption.IGNORE_CASE,
+            ),
             Regex("\\bsk-[A-Za-z0-9_-]{20,}\\b"),
             Regex("\\bAIza[A-Za-z0-9_-]{20,}\\b"),
             Regex("\\bgh[pousr]_[A-Za-z0-9]{20,}\\b"),
+            Regex("\\bgithub_pat_[A-Za-z0-9_]{20,}\\b"),
+            Regex("\\bglpat-[A-Za-z0-9_-]{16,}\\b"),
             Regex("\\bxox[baprs]-[A-Za-z0-9-]{10,}\\b"),
+            Regex("\\bxapp-[A-Za-z0-9-]{10,}\\b"),
+            Regex("hooks\\.slack\\.com/services/[A-Za-z0-9/]+"),
+            Regex("discord(?:app)?\\.com/api/webhooks/\\d+/[A-Za-z0-9_-]+"),
+            Regex("\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b"),
+            Regex("\\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}\\b"),
+            Regex("\\bwhsec_[A-Za-z0-9]{16,}\\b"),
+            Regex("\\bSG\\.[A-Za-z0-9_-]{16,}\\.[A-Za-z0-9_-]{16,}\\b"),
+            Regex("\\bnpm_[A-Za-z0-9]{20,}\\b"),
+            Regex("\\bpypi-[A-Za-z0-9_-]{20,}\\b"),
+            Regex("\\bdckr_pat_[A-Za-z0-9_-]{16,}\\b"),
+            Regex("\\bhf_[A-Za-z0-9]{20,}\\b"),
+            Regex("\\bgsk_[A-Za-z0-9]{20,}\\b"),
+            Regex("\\bxai-[A-Za-z0-9]{20,}\\b"),
+            Regex("\\bnvapi-[A-Za-z0-9_-]{20,}\\b"),
+            Regex("\\bpplx-[A-Za-z0-9]{20,}\\b"),
+            Regex("\\br8_[A-Za-z0-9]{20,}\\b"),
+            Regex("\\bsbp_[A-Za-z0-9_-]{16,}\\b"),
+            Regex("\\brnd_[A-Za-z0-9_-]{16,}\\b"),
+            Regex("\\bcsk-[A-Za-z0-9_-]{16,}\\b"),
+            Regex("\\bdop_v1_[A-Za-z0-9]{32,}\\b"),
+            Regex("\\bshpat_[A-Za-z0-9]{16,}\\b"),
+            Regex("\\blin_api_[A-Za-z0-9]{16,}\\b"),
+            Regex("\\bsq0(?:atp|csp)-[A-Za-z0-9_-]{16,}\\b"),
+            Regex("\\bya29\\.[A-Za-z0-9_-]{8,}(?:\\.[A-Za-z0-9_-]+)*"),
+            Regex("\\b\\d{8,10}:AA[A-Za-z0-9_-]{30,}\\b"),
+            Regex(
+                "\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}" +
+                    "\\.[A-Za-z0-9_-]{10,}\\b",
+            ),
+            Regex("(?i)\\bBearer\\s+[A-Za-z0-9._~+/=-]{16,}"),
+            Regex(
+                "(?i)\\bAuthorization\\s*:\\s*(?:Basic|Token|Digest|" +
+                    "OAuth|ApiKey|API-Key)\\s+[A-Za-z0-9._~+/=-]{8,}",
+            ),
+            Regex("(?i)\\bAccountKey\\s*=\\s*[A-Za-z0-9+/=]{20,}"),
+            // Credentialled URL with a real password part.
+            Regex(
+                "[a-z][a-z0-9+.-]*://[^\\s/'\"<>@]+:" +
+                    "[^\\s/'\"<>@]{4,}@[^\\s/'\"<>]+",
+                RegexOption.IGNORE_CASE,
+            ),
+        )
+
+        private val SECRET_ASSIGNMENT = Regex(
+            "(?i)\\b(?:api[_\\s-]?key|access[_\\s-]?token|" +
+                "refresh[_\\s-]?token|auth[_\\s-]?token|" +
+                "client[_\\s-]?secret|secret[_\\s-]?key|" +
+                "private[_\\s-]?key|password|passwd|passphrase|" +
+                "credentials?)\\b\\s*(?:is|:|=)\\s*" +
+                "(?:[\"']([^\"']{4,})[\"']|([^\\s,;]{4,}))",
+        )
+
+        private val SECRET_VALUE_STOPLIST = setOf(
+            "required", "optional", "true", "false", "null", "none",
+            "empty", "missing", "redacted", "example", "placeholder",
+            "changeme", "changed", "reset", "forgotten", "protected",
+            "encrypted", "stored", "saved", "needed", "unknown",
+            "your-password", "your_password", "your-api-key",
+            "your_api_key", "xxxx", "********",
         )
 
         internal fun refuseSecrets(text: String, what: String) {
-            require(SECRET_PATTERNS.none { it.containsMatchIn(text) }) {
+            val assignmentSecret = SECRET_ASSIGNMENT
+                .findAll(text).any { match ->
+                    val value = (match.groupValues[1]
+                        .ifBlank { match.groupValues[2] })
+                        .trim().trim('.', ')', ']', '}')
+                    val lower = value.lowercase()
+                    lower !in SECRET_VALUE_STOPLIST &&
+                        !lower.startsWith("your-") &&
+                        !lower.startsWith("your_") &&
+                        !lower.startsWith("<") &&
+                        !lower.startsWith("\${") &&
+                        !lower.contains("example") &&
+                        !lower.contains("placeholder")
+                }
+            require(
+                !assignmentSecret &&
+                    SECRET_PATTERNS.none { it.containsMatchIn(text) },
+            ) {
                 "Refusing to save a $what that looks like it contains " +
                     "an API key or private key. Secrets belong in the " +
                     "Keys tab / secure storage, never in memory."

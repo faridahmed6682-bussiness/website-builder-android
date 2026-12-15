@@ -18,7 +18,6 @@ import com.google.firebase.firestore.FirebaseFirestoreSettings
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.file.Files
@@ -227,6 +226,8 @@ data class ChatSnapshot(
     val workspaceUi: ChatUiState? = null,
     /** True when [fileManifest] hit its cap (pass 3 M7). */
     val fileManifestTruncated: Boolean = false,
+    /** True when the cloud notes slice hit its cap (slice J). */
+    val notesTruncated: Boolean = false,
     /** Unclamped cloud stamp (pass 5 H5 future-stamp repair). */
     val rawUpdatedAtMs: Long = updatedAtMs,
 )
@@ -353,17 +354,24 @@ class ChatSync(
         // failure returns a foreign sentinel, never "" = unowned,
         // so a corrupt owners/sidecar file cannot make every chat
         // adoptable/deletable by whoever is signed in.
+        // Slice J: EVERY stamp is consulted, not the first
+        // non-blank one. A sidecar naming the current account must
+        // not mask a session/workspace stamp naming another — any
+        // foreign stamp refuses, so conflicting stamps resolve to
+        // the foreign sentinel (owned by nobody, deletable by
+        // nobody) instead of whichever store was read first.
         val state = runCatching { localState.get(chatId) }
             .getOrElse { return FOREIGN_OWNER }
-        val sidecar = state.ownerUidHash.ifBlank {
-            state.pendingOwnerUidHash
-        }
-        if (sidecar.isNotBlank()) return sidecar
         val sessionOwner = runCatching { sessions.ownerHash(chatId) }
             .getOrElse { return FOREIGN_OWNER }
-        if (sessionOwner.isNotBlank()) return sessionOwner
-        return runCatching { workspaces.ownerHash(chatId) }
-            .getOrElse { FOREIGN_OWNER }
+        val workspaceOwner = runCatching { workspaces.ownerHash(chatId) }
+            .getOrElse { return FOREIGN_OWNER }
+        return resolveOwnerStamps(
+            listOf(
+                state.ownerUidHash, state.pendingOwnerUidHash,
+                sessionOwner, workspaceOwner,
+            ),
+        )
     }
 
     /**
@@ -374,10 +382,10 @@ class ChatSync(
      * an unfiltered list or a possibly-empty UI cache (H3/C1).
      */
     /**
-     * Owner hashes for many chats in a constant number of file
-     * parses (pass 5 M3): sidecar + owners read once, workspace
-     * markers only for ids still unresolved. Fail-closed: a corrupt
-     * store marks every unresolved id foreign.
+     * Owner hashes for many chats (pass 5 M3, slice J): sidecar +
+     * owners read once, workspace markers read for every id so a
+     * foreign stamp in any store refuses. Fail-closed: a corrupt
+     * store marks every id foreign.
      */
     fun ownerHashesOf(chatIds: Collection<String>): Map<String, String> {
         val sidecar = runCatching { localState.all() }.getOrNull()
@@ -385,25 +393,25 @@ class ChatSync(
         val sessionOwners = runCatching { sessions.ownersMap() }
             .getOrNull()
             ?: return chatIds.associateWith { FOREIGN_OWNER }
-        val unresolved = ArrayList<String>()
-        val out = HashMap<String, String>()
-        for (id in chatIds) {
+        // Slice J: workspace markers are read for EVERY id, not
+        // only unresolved ones — a marker naming another account
+        // must refuse even when sidecar/session agree on this one.
+        val workspaceOwners = runCatching {
+            workspaces.ownerHashes(chatIds)
+        }.getOrElse {
+            return chatIds.associateWith { FOREIGN_OWNER }
+        }
+        return chatIds.associateWith { id ->
             val entry = sidecar[id]
-            val owner = entry?.ownerUidHash?.ifBlank {
-                entry.pendingOwnerUidHash
-            }?.takeIf { it.isNotBlank() }
-                ?: sessionOwners[id]?.takeIf { it.isNotBlank() }
-            if (owner != null) out[id] = owner else unresolved.add(id)
+            resolveOwnerStamps(
+                listOf(
+                    entry?.ownerUidHash ?: "",
+                    entry?.pendingOwnerUidHash ?: "",
+                    sessionOwners[id] ?: "",
+                    workspaceOwners[id] ?: FOREIGN_OWNER,
+                ),
+            )
         }
-        if (unresolved.isNotEmpty()) {
-            val workspaceOwners = runCatching {
-                workspaces.ownerHashes(unresolved)
-            }.getOrElse {
-                unresolved.associateWith { FOREIGN_OWNER }
-            }
-            out.putAll(workspaceOwners)
-        }
-        return out
     }
 
     fun visibleSessions(): List<Session> {
@@ -1918,6 +1926,9 @@ class ChatSync(
             decision = decisionLocal?.memoryNotes,
             current = currentNotes,
             pulled = snapshot.memoryNotes,
+            // Slice J: a truncated cloud slice (messages or
+            // notes) unions with local notes, never drops them.
+            cloudTruncated = cloudTruncated || snapshot.notesTruncated,
         )
         // Activity/draft/checkpoint edits during the pull (H7/M8).
         val currentActivityLines = runCatching {
@@ -1941,6 +1952,21 @@ class ChatSync(
             decisionLocal?.workspaceUi != null &&
             localUi.updatedAtMs > decisionLocal.workspaceUi.updatedAtMs &&
             localUi.draft != (snapshot.workspaceUi?.draft ?: "")
+        // Slice J: preserve the local draft when it was edited
+        // during the pull, when the local UI slice is newer than
+        // the pulled one, or when the pulled draft is a truncated
+        // prefix of the full local draft. Previously the flag only
+        // marked a superset and restoreUiState then overwrote it.
+        val pulledUi = snapshot.workspaceUi
+        val preserveLocalDraft = localUi != null &&
+            localUi.draft.isNotEmpty() && pulledUi != null &&
+            localUi.draft != pulledUi.draft && (
+                draftEditedDuringPull ||
+                    localUi.updatedAtMs > pulledUi.updatedAtMs ||
+                    (pulledUi.draftTruncated &&
+                        localUi.draft.length > pulledUi.draft.length &&
+                        localUi.draft.startsWith(pulledUi.draft))
+                )
         val localCheckpointBefore = runCatching {
             workspaces.checkpoint(chatId)
         }.getOrNull()
@@ -1951,7 +1977,9 @@ class ChatSync(
                 decisionCheckpoint.updatedAtMs)
         val superset = merged != snapshot.messages ||
             mergedNotes != snapshot.memoryNotes ||
-            activityEditedDuringPull || draftEditedDuringPull
+            activityEditedDuringPull || draftEditedDuringPull ||
+            preserveLocalDraft ||
+            (pulledUi == null && !localUi?.draft.isNullOrEmpty())
         // Row stays at the CLOUD stamp until the workspace slice
         // lands (H7): a crash before that leaves the pending
         // marker matching and the next round re-pulls. The
@@ -1982,7 +2010,7 @@ class ChatSync(
                 snapshot.checkpoint.state
             },
         )
-        if (mergedNotes.isNotEmpty() || snapshot.workspaceUi != null ||
+        if (mergedNotes.isNotEmpty() || pulledUi != null ||
             pulledCheckpoint != null || workspaces.workspaceExists(chatId)
         ) {
             workspaces.withRevive(chatId) {
@@ -2000,8 +2028,21 @@ class ChatSync(
                     stampMs = if (superset) supersetStamp
                     else snapshot.updatedAtMs,
                 )
-                snapshot.workspaceUi?.let {
-                    workspaces.restoreUiState(chatId, it)
+                pulledUi?.let {
+                    val mergedUi = if (preserveLocalDraft && localUi != null) {
+                        it.copy(
+                            draft = localUi.draft,
+                            draftTruncated = localUi.draftTruncated,
+                            updatedAtMs = maxOf(
+                                it.updatedAtMs, localUi.updatedAtMs,
+                            ),
+                        )
+                    } else {
+                        it
+                    }
+                    workspaces.restoreUiState(
+                        chatId, mergedUi, force = preserveLocalDraft,
+                    )
                 }
                 when {
                     localCheckpointIsNew -> Unit
@@ -2274,6 +2315,21 @@ class ChatSync(
         /** Safety cap only; paging normally ends on a short page. */
         const val MAX_RESTORE_PAGES = 100
         private const val FOREIGN_OWNER = "foreign-or-corrupt-store"
+
+        /**
+         * One owner from every store's stamp: "" when never owned,
+         * the single agreed hash, or the foreign sentinel when
+         * stamps conflict (slice J — any foreign stamp refuses
+         * every account, never first-stamp-wins).
+         */
+        internal fun resolveOwnerStamps(stamps: List<String>): String {
+            val distinct = stamps.filter { it.isNotBlank() }.distinct()
+            return when (distinct.size) {
+                0 -> ""
+                1 -> distinct[0]
+                else -> FOREIGN_OWNER
+            }
+        }
         private const val SIGN_OUT_FLUSH_TIMEOUT_MS = 10_000L
         private const val FUTURE_STAMP_TOLERANCE_MS = 60_000L
         private const val MAX_STALE_CHUNK_ROUNDS = 20
@@ -2746,21 +2802,150 @@ object ChatSyncCodec {
         pulled: List<ChatMessage>,
         cloudTruncated: Boolean,
     ): List<ChatMessage> {
-        if (!cloudTruncated) return pulled
+        if (!cloudTruncated) {
+            // LWW wholesale, except fields the cloud copy never
+            // carries in full (slice J): attachment URIs are always
+            // blanked cloud-side and oversized tool JSON is stubbed,
+            // so a pull must not erase the local originals.
+            val localById = local.associateBy { it.id }
+            return pulled.map { message ->
+                preserveLocalMessageFields(
+                    localById[message.id], message, cloudTruncated = false,
+                )
+            }
+        }
         // Preserve local order (sorting by createdAt/id reordered
         // same-millisecond turns); pulled-only messages append in
-        // pulled order.
+        // pulled order. Same-id messages keep the fuller local
+        // content/tool calls/attachment URIs (slice J), not just
+        // whichever whole message happened to be longer.
         val byId = LinkedHashMap<String, ChatMessage>()
         for (message in local) byId[message.id] = message
         for (message in pulled) {
             val existing = byId[message.id]
-            byId[message.id] = when {
-                existing == null -> message
-                existing.content.length > message.content.length -> existing
-                else -> message
+            byId[message.id] = if (existing == null) {
+                message
+            } else {
+                preserveLocalMessageFields(
+                    existing, message, cloudTruncated = true,
+                )
             }
         }
         return byId.values.toList()
+    }
+
+    /**
+     * Pulled message enriched with local fields the cloud copy
+     * truncates or never carries (slice J): fuller content, tool
+     * calls whose arguments/results were stubbed or dropped by the
+     * per-message cap, and attachment URIs (always blank cloud-side).
+     */
+    private fun preserveLocalMessageFields(
+        local: ChatMessage?,
+        pulled: ChatMessage,
+        cloudTruncated: Boolean,
+    ): ChatMessage {
+        if (local == null) return pulled
+        val content = if (cloudTruncated &&
+            local.content.length > pulled.content.length
+        ) {
+            local.content
+        } else {
+            pulled.content
+        }
+        return pulled.copy(
+            content = content,
+            toolCalls = mergeToolCalls(
+                local.toolCalls, pulled.toolCalls, cloudTruncated,
+            ),
+            attachments = mergeAttachments(
+                local.attachments, pulled.attachments, cloudTruncated,
+            ),
+        )
+    }
+
+    private fun mergeToolCalls(
+        local: List<ToolCall>,
+        pulled: List<ToolCall>,
+        cloudTruncated: Boolean,
+    ): List<ToolCall> {
+        if (local.isEmpty()) return pulled
+        val localById = local.associateBy { it.id }
+        fun fuller(pulledCall: ToolCall): ToolCall {
+            val localCall = localById[pulledCall.id] ?: return pulledCall
+            fun json(pulledJson: String?, localJson: String?): String? =
+                when {
+                    pulledJson.isNullOrBlank() ||
+                        pulledJson == TRUNCATED_JSON_STUB ->
+                        localJson ?: pulledJson
+                    localJson != null &&
+                        localJson != TRUNCATED_JSON_STUB &&
+                        cloudTruncated &&
+                        localJson.length > pulledJson.length -> localJson
+                    else -> pulledJson
+                }
+            return pulledCall.copy(
+                argumentsJson = json(
+                    pulledCall.argumentsJson, localCall.argumentsJson,
+                ) ?: "{}",
+                resultJson = json(pulledCall.resultJson, localCall.resultJson),
+                summary = if (localCall.summary.length >
+                    pulledCall.summary.length
+                ) {
+                    localCall.summary
+                } else {
+                    pulledCall.summary
+                },
+                extraContentJson = pulledCall.extraContentJson
+                    ?: localCall.extraContentJson,
+                startedAtMs = if (pulledCall.startedAtMs > 0L) {
+                    pulledCall.startedAtMs
+                } else {
+                    localCall.startedAtMs
+                },
+                finishedAtMs = maxOf(
+                    pulledCall.finishedAtMs, localCall.finishedAtMs,
+                ),
+            )
+        }
+        val merged = pulled.map(::fuller)
+        if (!cloudTruncated) return merged
+        // Truncated cloud copy dropped calls past the cap
+        // (takeLast): local-only calls survive, in local order
+        // ahead of the pulled tail they preceded.
+        val pulledIds = pulled.map { it.id }.toSet()
+        val localOnly = local.filter { it.id !in pulledIds }
+        if (localOnly.isEmpty()) return merged
+        val localOrder = local.withIndex().associate { it.value.id to it.index }
+        return (localOnly + merged).sortedBy {
+            localOrder[it.id] ?: Int.MAX_VALUE
+        }
+    }
+
+    private fun mergeAttachments(
+        local: List<Attachment>,
+        pulled: List<Attachment>,
+        cloudTruncated: Boolean,
+    ): List<Attachment> {
+        if (local.isEmpty()) return pulled
+        val merged = pulled.map { attachment ->
+            if (attachment.uri.isNotBlank()) return@map attachment
+            // Id match first; a cloud-capped id falls back to the
+            // name+size+mime identity the encoder preserved.
+            val match = local.firstOrNull { it.id == attachment.id }
+                ?: local.firstOrNull {
+                    it.name == attachment.name &&
+                        it.sizeBytes == attachment.sizeBytes &&
+                        it.mimeType == attachment.mimeType &&
+                        it.uri.isNotBlank()
+                }
+            if (match == null) attachment
+            else attachment.copy(uri = match.uri)
+        }
+        if (!cloudTruncated) return merged
+        val pulledIds = pulled.map { it.id }.toSet()
+        val localOnly = local.filter { it.id !in pulledIds }
+        return merged + localOnly
     }
 
     /**
@@ -2796,7 +2981,10 @@ object ChatSyncCodec {
             val edited = local != null && local != before
             when {
                 edited -> out[id] = local
-                pulledMessage != null -> out[id] = pulledMessage
+                pulledMessage != null -> out[id] =
+                    preserveLocalMessageFields(
+                        local, pulledMessage, cloudTruncated,
+                    )
                 cloudTruncated && local != null -> out[id] = local
                 // Unchanged + absent from pulled = deleted in cloud.
             }
@@ -2809,7 +2997,11 @@ object ChatSyncCodec {
             val edited = local != null &&
                 decisionById[message.id] != null &&
                 local != decisionById[message.id]
-            out[message.id] = if (edited) local else message
+            out[message.id] = if (edited) {
+                local
+            } else {
+                preserveLocalMessageFields(local, message, cloudTruncated)
+            }
         }
         for (message in current) {
             if (message.id in out || message.id in pulledById) continue
@@ -2822,30 +3014,60 @@ object ChatSyncCodec {
         return out.values.toList()
     }
 
-    /** Notes version of [mergeDuringPull] (deletions honoured). */
+    /**
+     * Notes version of [mergeDuringPull] (deletions honoured).
+     * Slice J: a truncated cloud notes slice unions with local
+     * notes instead of dropping the ones the cap left out, and a
+     * same-id note whose cloud text is a truncated prefix of the
+     * local text keeps the full local text.
+     */
     fun mergeNotesDuringPull(
         decision: List<ChatMemoryNote>?,
         current: List<ChatMemoryNote>,
         pulled: List<ChatMemoryNote>,
+        cloudTruncated: Boolean = false,
     ): List<ChatMemoryNote> {
-        if (decision == null) return pulled
-        val decisionById = decision.associateBy { it.id }
+        if (decision == null && !cloudTruncated) return pulled
+        val decisionById = decision?.associateBy { it.id } ?: emptyMap()
         val currentById = current.associateBy { it.id }
-        val deletedDuringPull = decisionById.keys - currentById.keys
+        val deletedDuringPull = if (decision == null) {
+            emptySet()
+        } else {
+            decisionById.keys - currentById.keys
+        }
         val out = LinkedHashMap<String, ChatMemoryNote>()
         for (note in pulled) {
             if (note.id in deletedDuringPull) continue
             out[note.id] = note
         }
         for (note in current) {
+            if (note.id in deletedDuringPull) continue
             val before = decisionById[note.id]
-            if (before == null || note.updatedAtMs > before.updatedAtMs) {
-                val pulledNote = out[note.id]
-                if (pulledNote == null ||
-                    note.updatedAtMs >= pulledNote.updatedAtMs
+            val editedOrNew = before == null ||
+                note.updatedAtMs > before.updatedAtMs
+            if (!cloudTruncated && !editedOrNew) {
+                // Unchanged local note: only rescue a truncated
+                // cloud copy of it, never resurrect a cloud delete.
+                val pulledNote = out[note.id] ?: continue
+                if (note.text.length > pulledNote.text.length &&
+                    note.text.startsWith(pulledNote.text)
                 ) {
-                    out[note.id] = note
+                    out[note.id] = note.copy(
+                        pinned = note.pinned || pulledNote.pinned,
+                    )
                 }
+                continue
+            }
+            val pulledNote = out[note.id]
+            out[note.id] = when {
+                pulledNote == null -> note
+                note.updatedAtMs >= pulledNote.updatedAtMs -> note
+                note.text.length > pulledNote.text.length &&
+                    note.text.startsWith(pulledNote.text) ->
+                    note.copy(pinned = note.pinned || pulledNote.pinned)
+                else -> pulledNote.copy(
+                    pinned = note.pinned || pulledNote.pinned,
+                )
             }
         }
         return out.values.toList()
@@ -2868,6 +3090,8 @@ object ChatSyncCodec {
         droppedOlderMessageCount: Int,
     ): LinkedHashMap<String, Any> {
         val session = snapshot.session
+        val (notesJson, notesTruncated) =
+            encodeNotesCapped(snapshot.memoryNotes)
         val fields = linkedMapOf<String, Any?>(
             "ownerUid" to uid,
             "schemaVersion" to ChatSync.SCHEMA_VERSION,
@@ -2887,7 +3111,8 @@ object ChatSyncCodec {
             // File contents and attachment bytes never sync.
             "filesLocalOnly" to true,
             "activitySummaryJson" to encodeActivityCapped(snapshot.activity),
-            "memoryNotesJson" to encodeNotesCapped(snapshot.memoryNotes),
+            "memoryNotesJson" to notesJson,
+            "memoryNotesTruncated" to notesTruncated,
             "fileManifestJson" to encodeManifestCapped(snapshot.fileManifest),
             "fileManifestTruncated" to snapshot.fileManifestTruncated,
             // "" (not omission) so merge-write can clear a checkpoint.
@@ -2943,6 +3168,7 @@ object ChatSyncCodec {
         ) {
             return null
         }
+        val decodedNotes = decodeNotes(data["memoryNotesJson"] as? String)
         val session = Session(
             id = chatId,
             title = data.str("title").take(500),
@@ -2962,7 +3188,12 @@ object ChatSyncCodec {
                 ?.let { Json.parseObjectOrNull(it) }
                 ?.let { activityFromMap(it) }
                 ?: ChatActivitySummary(),
-            memoryNotes = decodeNotes(data["memoryNotesJson"] as? String),
+            memoryNotes = decodedNotes,
+            notesTruncated = data["memoryNotesTruncated"] as? Boolean
+                // Legacy doc without the flag: a full-cap notes
+                // slice may have dropped notes; union on pull
+                // (slice J) rather than silently losing local ones.
+                ?: (decodedNotes.size >= MAX_NOTES),
             checkpoint = (data["checkpointJson"] as? String)
                 ?.takeIf { it.isNotBlank() && utf8Bytes(it) <= 65_536 }
                 ?.let { Json.parseObjectOrNull(it) }
@@ -3074,9 +3305,17 @@ object ChatSyncCodec {
         }
     }
 
-    /** Newest notes first until the byte budget fills; order restored. */
-    private fun encodeNotesCapped(rawNotes: List<ChatMemoryNote>): String {
+    /**
+     * Newest notes first until the byte budget fills; order
+     * restored. Second value = the slice was truncated (slice J),
+     * so a pull unions instead of dropping local notes.
+     */
+    private fun encodeNotesCapped(
+        rawNotes: List<ChatMemoryNote>,
+    ): Pair<String, Boolean> {
         val notes = capPinnedNotes(rawNotes, MAX_NOTES) { it.pinned }
+        var truncated = notes.size < rawNotes.size ||
+            notes.any { it.text.length > MAX_NOTE_CHARS }
         val kept = mutableListOf<Pair<Int, Map<String, Any?>>>()
         var bytes = 2
         // Pinned notes fill the budget first: a pinned note dropped
@@ -3098,11 +3337,16 @@ object ChatSyncCodec {
             )
             val size = utf8Bytes(Json.stringify(map)) + 1
             // Skip an oversized note; older smaller notes still fit.
-            if (bytes + size > MAX_NOTES_JSON_BYTES) continue
+            if (bytes + size > MAX_NOTES_JSON_BYTES) {
+                truncated = true
+                continue
+            }
             kept += index to map
             bytes += size
         }
-        return Json.stringify(kept.sortedBy { it.first }.map { it.second })
+        return Json.stringify(
+            kept.sortedBy { it.first }.map { it.second },
+        ) to truncated
     }
 
     private fun decodeNotes(json: String?): List<ChatMemoryNote> {
@@ -3771,13 +4015,11 @@ internal class ChatSyncLocalState(private val dir: File) {
 
     private fun writeBytesAtomic(target: File, bytes: ByteArray) {
         if (!dir.exists()) dir.mkdirs()
-        val tmp = File(dir, ".${target.name}.tmp-${System.nanoTime()}")
+        val temp = createTempFileNoFollow(dir, ".${target.name}.tmp-")
+        val tmp = temp.file
         try {
-            FileOutputStream(tmp).use { out ->
-                out.write(bytes)
-                out.flush()
-                out.channel.force(true)
-            }
+            temp.writeBytes(bytes)
+            temp.close()
             if (!tmp.renameTo(target)) {
                 Files.move(
                     tmp.toPath(), target.toPath(),
@@ -3790,6 +4032,7 @@ internal class ChatSyncLocalState(private val dir: File) {
                 }
             }
         } catch (e: IOException) {
+            temp.close()
             tmp.delete()
             throw e
         }

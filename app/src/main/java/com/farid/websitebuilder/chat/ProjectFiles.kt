@@ -2,7 +2,6 @@ package com.farid.websitebuilder.chat
 
 import android.content.Context
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
@@ -433,15 +432,13 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
                     "delete files before writing more.",
             )
         }
-        val tmp = File(parent, ".${checked.name}.tmp-${System.nanoTime()}")
+        val temp = createTempFileNoFollow(parent, ".${checked.name}.tmp-")
+        val tmp = temp.file
         try {
             // fsync file + folder, same durability discipline as the
             // stores: rename alone can lose/tear on power loss (M9).
-            FileOutputStream(tmp).use { out ->
-                out.write(bytes)
-                out.flush()
-                out.channel.force(true)
-            }
+            temp.writeBytes(bytes)
+            temp.close()
             if (!tmp.renameTo(checked)) {
                 // Rename-over refused: move-replace, never truncate
                 // the live file in place (a crash would tear it).
@@ -452,6 +449,7 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
             }
             fsyncDir(parent)
         } catch (e: IOException) {
+            temp.close()
             tmp.delete()
             throw ProjectFileException("Write failed for $path: ${e.message}")
         }

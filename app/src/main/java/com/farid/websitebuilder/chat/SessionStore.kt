@@ -10,7 +10,6 @@ import com.farid.websitebuilder.core.Session
 import com.farid.websitebuilder.core.ToolCall
 import com.farid.websitebuilder.core.ToolCallStatus
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.file.Files
@@ -1932,13 +1931,11 @@ class SessionStore(private val dir: File) {
 
     private fun writeBytesAtomic(file: File, bytes: ByteArray) {
         if (!dir.exists()) dir.mkdirs()
-        val tmp = File(dir, ".${file.name}.tmp-${System.nanoTime()}")
+        val temp = createTempFileNoFollow(dir, ".${file.name}.tmp-")
+        val tmp = temp.file
         try {
-            FileOutputStream(tmp).use { out ->
-                out.write(bytes)
-                out.flush()
-                out.channel.force(true)
-            }
+            temp.writeBytes(bytes)
+            temp.close()
             if (!tmp.renameTo(file)) {
                 Files.move(
                     tmp.toPath(), file.toPath(),
@@ -1947,6 +1944,7 @@ class SessionStore(private val dir: File) {
             }
             fsyncDir(dir)
         } catch (e: IOException) {
+            temp.close()
             tmp.delete()
             throw e
         }

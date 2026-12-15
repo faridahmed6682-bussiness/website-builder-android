@@ -688,4 +688,105 @@ class ChatWorkspaceTest {
         } catch (expected: java.io.IOException) {
         }
     }
+
+    @Test
+    fun `applySnapshot pending marker reapply equal stamp`() {
+        val store = store()
+        val ws = store.ensureWorkspace("chat-pending")
+        val stamp = 1_700_000_000_000L
+        val snapshot = ChatWorkspaceSnapshot(
+            sessionId = "chat-pending",
+            updatedAtMs = stamp,
+            ui = ChatUiState(draft = "cloud draft", updatedAtMs = stamp),
+            memoryNotes = listOf(
+                com.farid.websitebuilder.chat.WorkspaceMemoryNote(
+                    id = "n1", sessionId = "chat-pending",
+                    text = "cloud note", updatedAtMs = stamp,
+                ),
+            ),
+        )
+        // Simulate a crash mid-apply: notes slice landed at the
+        // snapshot stamp (local now reads EQUAL), state/ui did
+        // not, pending marker remains.
+        store.replaceMemoryNotes(
+            "chat-pending", snapshot.memoryNotes, stampMs = stamp,
+        )
+        File(ws.metaDir, "apply-pending.json").writeText(
+            "{\"sessionId\":\"chat-pending\",\"updatedAtMs\":$stamp}",
+        )
+        assertEquals(
+            stamp,
+            ws.snapshot(includeFileManifest = false).updatedAtMs,
+        )
+        store.applySnapshot(snapshot)
+        assertEquals("cloud draft", store.uiState("chat-pending").draft)
+        assertFalse(File(ws.metaDir, "apply-pending.json").exists())
+        // A genuine local edit after a partial apply wins: the
+        // marker must not cement the stale snapshot over it.
+        val ws2 = store.ensureWorkspace("chat-pending-edit")
+        val snapshot2 = snapshot.copy(sessionId = "chat-pending-edit")
+        store.replaceMemoryNotes(
+            "chat-pending-edit",
+            snapshot2.memoryNotes.map {
+                it.copy(sessionId = "chat-pending-edit")
+            },
+            stampMs = stamp,
+        )
+        File(ws2.metaDir, "apply-pending.json").writeText(
+            "{\"sessionId\":\"chat-pending-edit\",\"updatedAtMs\":$stamp}",
+        )
+        store.patchUiState("chat-pending-edit", draft = "genuine edit")
+        store.applySnapshot(snapshot2)
+        assertEquals(
+            "genuine edit", store.uiState("chat-pending-edit").draft,
+        )
+    }
+
+    @Test
+    fun `deleteWorkspace legacy only on exact marker match`() {
+        val store = store()
+        store.ensureWorkspace("a/b")
+        val legacyMeta = File(
+            tmp.root,
+            "chat-workspaces/${ChatWorkspaceStore.legacyStemFor("a/b")}",
+        )
+        val legacyProject = File(
+            tmp.root,
+            "projects/${ChatWorkspaceStore.legacyStemFor("a/b")}",
+        )
+        legacyMeta.mkdirs()
+        legacyProject.mkdirs()
+        // Blank meta marker + no project marker: unproven legacy
+        // folders must survive this chat's delete (slice J).
+        File(legacyMeta, "workspace.json").writeText(
+            "{\"sessionId\":\"\"}",
+        )
+        File(legacyMeta, "state.json").writeText("{}")
+        File(legacyProject, "index.html").writeText("not proven ours")
+        assertTrue(store.deleteWorkspace("a/b"))
+        assertTrue(File(legacyMeta, "state.json").isFile)
+        assertTrue(File(legacyProject, "index.html").isFile)
+        // Exact marker match: legacy folders are deleted.
+        val exactMeta = File(
+            tmp.root,
+            "chat-workspaces/${ChatWorkspaceStore.legacyStemFor("c/d")}",
+        )
+        val exactProject = File(
+            tmp.root,
+            "projects/${ChatWorkspaceStore.legacyStemFor("c/d")}",
+        )
+        exactMeta.mkdirs()
+        exactProject.mkdirs()
+        File(exactMeta, "workspace.json").writeText(
+            "{\"sessionId\":\"c/d\"}",
+        )
+        File(exactProject, ".chat-workspace-owner.json").writeText(
+            "{\"sessionId\":\"c/d\"}",
+        )
+        File(exactProject, "index.html").writeText("ours")
+        assertTrue(store.deleteWorkspace("c/d"))
+        assertFalse(exactMeta.exists())
+        assertFalse(exactProject.exists())
+    }
+
 }

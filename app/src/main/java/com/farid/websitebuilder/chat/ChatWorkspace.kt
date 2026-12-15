@@ -4,7 +4,6 @@ import android.content.Context
 import com.farid.websitebuilder.core.AgentMode
 import com.farid.websitebuilder.core.Json
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.file.Files
@@ -1033,8 +1032,14 @@ class ChatWorkspaceStore(
                         } else {
                             projectMarkerOwner(dir)
                         }
+                        if (dir.path != current.path && owner != id) {
+                            // Legacy folder without an exact marker
+                            // match is not provably this chat's
+                            // (slice J): skip it, still prune.
+                            continue
+                        }
                         if (!owner.isNullOrBlank() && owner != id) {
-                            if (dir.path == current.path) finishable = false
+                            finishable = false
                             continue
                         }
                         val moved = moveToTrashLocked(root, dir)
@@ -1160,9 +1165,11 @@ class ChatWorkspaceStore(
             sweepStaleTrashLocked()
             // Marker ownership first (H5/H6, pass 5 H1): the CURRENT
             // stem folder naming another chat refuses the delete;
-            // a LEGACY folder proven another chat's is SKIPPED (it
-            // is that chat's live folder — throwing forever DoS'd
-            // this chat's delete and left its real folders behind).
+            // a LEGACY folder is deleted ONLY on an exact marker
+            // match (slice J) — absent/corrupt/blank/foreign marker
+            // is skipped, never deleted on the lossy legacy name
+            // alone (it may be another chat's live folder; throwing
+            // forever DoS'd this chat's delete).
             val skip = HashSet<String>()
             val currentMeta = currentStemDir(workspacesRoot, sessionId)
             for (dir in listOf(
@@ -1170,25 +1177,23 @@ class ChatWorkspaceStore(
             ).distinctBy { it.path }) {
                 if (Files.isSymbolicLink(dir.toPath())) continue
                 val markerFile = File(dir, MARKER_FILE)
-                if (!markerFile.isFile) continue
-                val markerOwner =
+                val markerOwner = if (markerFile.isFile) {
                     readJsonMapNoQuarantine(markerFile)?.str("sessionId")
+                } else {
+                    null
+                }
                 if (dir.path == currentMeta.path) {
-                    check(
-                        markerOwner != null &&
-                            (markerOwner.isBlank() ||
-                                markerOwner == sessionId),
-                    ) {
-                        "Workspace belongs to another chat; refusing to delete it."
+                    if (markerFile.isFile) {
+                        check(
+                            markerOwner != null &&
+                                (markerOwner.isBlank() ||
+                                    markerOwner == sessionId),
+                        ) {
+                            "Workspace belongs to another chat; refusing to delete it."
+                        }
                     }
-                } else if (markerOwner.isNullOrBlank() ||
-                    markerOwner != sessionId
-                ) {
-                    // Unproven legacy meta (corrupt/blank/foreign):
-                    // never delete what we cannot prove is ours.
-                    if (markerOwner == null || markerOwner.isNotBlank()) {
-                        skip.add(dir.path)
-                    }
+                } else if (markerOwner != sessionId) {
+                    skip.add(dir.path)
                 }
             }
             if (deleteProjectFiles) {
@@ -1207,9 +1212,9 @@ class ChatWorkspaceStore(
                         ) {
                             "Project folder belongs to another chat; refusing to delete it."
                         }
-                    } else if (!owner.isNullOrBlank() &&
-                        owner != sessionId
-                    ) {
+                    } else if (owner != sessionId) {
+                        // Legacy project: exact marker match only
+                        // (slice J), as with legacy meta above.
                         skip.add(dir.path)
                     }
                 }
@@ -1399,7 +1404,11 @@ class ChatWorkspaceStore(
      * not look like a fresh local edit). Tombstoned chats are the
      * caller's revive decision; this drops the write for them.
      */
-    fun restoreUiState(sessionId: String, ui: ChatUiState) {
+    fun restoreUiState(
+        sessionId: String,
+        ui: ChatUiState,
+        force: Boolean = false,
+    ) {
         synchronized(LOCK) {
             if (writeBlockedLocked(sessionId)) return
             val current = readStateLocked(sessionId)
@@ -1407,7 +1416,10 @@ class ChatWorkspaceStore(
             // pulled copy (H3/L5/H2) — including an EMPTY local
             // draft cleared on sign-out (pass 5 M4): the cleared
             // stamp is newer, so the cloud draft must not return.
-            if (current.ui.updatedAtMs > 0L &&
+            // [force] is the pull-merge path (slice J): the caller
+            // already preserved the local draft into [ui], so the
+            // remaining pulled fields may land at the merged stamp.
+            if (!force && current.ui.updatedAtMs > 0L &&
                 ui != current.ui &&
                 ui.updatedAtMs <= current.ui.updatedAtMs
             ) {
@@ -2176,7 +2188,24 @@ class ChatWorkspaceStore(
             val localEmpty = local.ui.draft.isEmpty() &&
                 local.memoryNotes.isEmpty() && local.activity.isEmpty() &&
                 local.subagents.isEmpty() && local.checkpoint == null
-            if (!localEmpty && snapshot.updatedAtMs <= local.updatedAtMs) {
+            // Slice J pending-apply marker: a crash after some
+            // slices landed (notes stamped at the snapshot stamp)
+            // makes local look EQUAL to the snapshot, and the
+            // equal-stamp guard below refused the re-apply forever,
+            // cementing a partial apply. A marker naming this exact
+            // stamp re-applies — unless the state file itself is
+            // newer, which means a genuine local edit landed after
+            // the partial apply and must win.
+            val pendingStamp = readApplyPendingLocked(snapshot.sessionId)
+            val stateStamp = runCatching {
+                readStateLocked(snapshot.sessionId).updatedAtMs
+            }.getOrDefault(Long.MAX_VALUE)
+            val pendingReapply = pendingStamp != null &&
+                pendingStamp == clampFutureStamp(snapshot.updatedAtMs) &&
+                stateStamp <= clampFutureStamp(snapshot.updatedAtMs)
+            if (!localEmpty && !pendingReapply &&
+                snapshot.updatedAtMs <= local.updatedAtMs
+            ) {
                 // Stale, equal-stamp, or stamp-0 legacy snapshot must
                 // not overwrite newer local state (pass 3 M5). An
                 // empty local workspace still accepts any snapshot.
@@ -2203,10 +2232,18 @@ class ChatWorkspaceStore(
                     rawCheckpoint.state
                 },
             )
-            // Slices first, state file LAST as the commit marker at
-            // the SNAPSHOT's stamp (not now): a crash mid-apply
-            // leaves the old stamp, so the snapshot re-applies
-            // instead of looking newest forever (M5).
+            // Pending marker FIRST (slice J), slices next, state
+            // file as the commit, marker cleared LAST: a crash
+            // anywhere leaves the marker, so the equal-stamp
+            // re-apply above completes the partial apply instead
+            // of refusing it forever.
+            writeJsonAtomic(
+                File(metaDir(snapshot.sessionId), APPLY_PENDING_FILE),
+                linkedMapOf<String, Any?>(
+                    "sessionId" to snapshot.sessionId,
+                    "updatedAtMs" to clampFutureStamp(snapshot.updatedAtMs),
+                ),
+            )
             writeActivityLocked(
                 snapshot.sessionId,
                 snapshot.activity.map { it.copy(status = staleStatus(it.status)) },
@@ -2241,6 +2278,14 @@ class ChatWorkspaceStore(
                 ),
                 stampMs = clampFutureStamp(snapshot.updatedAtMs),
             )
+            // Commit landed: clear the pending marker. Failure
+            // leaves it for an idempotent equal re-apply.
+            runCatching {
+                val marker = File(
+                    metaDir(snapshot.sessionId), APPLY_PENDING_FILE,
+                )
+                if (marker.delete()) fsyncDir(marker.parentFile)
+            }
             snapshot(snapshot.sessionId, includeFileManifest = false)
                 .copy(
                     files = snapshot.files,
@@ -2248,6 +2293,17 @@ class ChatWorkspaceStore(
                 )
             }
         }
+    }
+
+    /** Stamp of an interrupted [applySnapshot], or null (slice J). */
+    private fun readApplyPendingLocked(sessionId: String): Long? {
+        val lexical = stemDir(workspacesRoot, sessionId)
+        if (Files.isSymbolicLink(lexical.toPath())) return null
+        val marker = File(lexical, APPLY_PENDING_FILE)
+        if (!marker.isFile) return null
+        val map = readJsonMapNoQuarantine(marker) ?: return null
+        if (map.str("sessionId") != sessionId) return null
+        return map.longOrNull("updatedAtMs")
     }
 
     private fun staleStatus(status: String): String = when (status) {
@@ -2563,21 +2619,27 @@ class ChatWorkspaceStore(
                 val dest = File(target, rel)
                 if (dest.exists()) continue
                 dest.parentFile?.mkdirs()
-                val tmp = File(dest.parentFile, ".${dest.name}.tmp-${System.nanoTime()}")
+                val temp = createTempFileNoFollow(
+                    dest.parentFile, ".${dest.name}.tmp-",
+                )
+                val tmp = temp.file
                 try {
                     child.inputStream().use { input ->
-                        FileOutputStream(tmp).use { output ->
+                        temp.outputStream().use { output ->
                             input.copyTo(output)
-                            output.channel.force(true)
+                            output.flush()
+                            temp.force()
                         }
                     }
                     if (!tmp.renameTo(dest)) {
                         tmp.copyTo(dest, overwrite = false)
+                        temp.close()
                         tmp.delete()
                     }
                     files++
                     bytes += child.length()
                 } catch (e: IOException) {
+                    temp.close()
                     tmp.delete()
                 }
             }
@@ -2946,13 +3008,11 @@ class ChatWorkspaceStore(
     private fun writeBytesAtomic(file: File, bytes: ByteArray) {
         val parent = file.parentFile ?: throw IOException("No parent for $file")
         if (!parent.exists()) parent.mkdirs()
-        val tmp = File(parent, ".${file.name}.tmp-${System.nanoTime()}")
+        val temp = createTempFileNoFollow(parent, ".${file.name}.tmp-")
+        val tmp = temp.file
         try {
-            FileOutputStream(tmp).use { out ->
-                out.write(bytes)
-                out.flush()
-                out.channel.force(true)
-            }
+            temp.writeBytes(bytes)
+            temp.close()
             if (!tmp.renameTo(file)) {
                 // Rename-over refused: move-replace, never truncate
                 // the live file in place.
@@ -2963,6 +3023,7 @@ class ChatWorkspaceStore(
             }
             fsyncDir(parent)
         } catch (e: IOException) {
+            temp.close()
             tmp.delete()
             throw e
         }
@@ -3065,6 +3126,7 @@ class ChatWorkspaceStore(
     companion object {
         private const val MARKER_FILE = "workspace.json"
         private const val STATE_FILE = "state.json"
+        private const val APPLY_PENDING_FILE = "apply-pending.json"
         private const val ACTIVITY_FILE = "activity.json"
         private const val SUBAGENTS_FILE = "subagents.json"
         private const val MEMORY_FILE = "memory-notes.json"
