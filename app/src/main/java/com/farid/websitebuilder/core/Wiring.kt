@@ -1345,7 +1345,17 @@ object Wiring {
             AuthManager.shared(context).currentUser()?.uid != null
         }.getOrDefault(false)
 
-    /** Site-free client with account-scoped pairing header. */
+    /**
+     * Site-free client with account-scoped pairing header.
+     * Residual (documented, not implemented): no Firebase Bearer
+     * fallback when no pairing is registered for the account —
+     * the site accepts either credential, but AuthManager.idToken
+     * is suspending/expiring, so a fallback needs an async
+     * per-request token fetch (interceptor) scoped to the site
+     * host, not a header baked into this synchronous client
+     * build. Until then a signed-in account without a pairing
+     * 401s on site-free (provider-parked) and direct lanes serve.
+     */
     private fun siteFreeAwareClient(
         context: Context,
         provider: com.farid.websitebuilder.net.ProviderConfig,

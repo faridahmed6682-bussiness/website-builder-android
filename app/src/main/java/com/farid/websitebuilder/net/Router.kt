@@ -34,9 +34,14 @@ import kotlinx.coroutines.withTimeoutOrNull
  *    only that free:<lane>, never all 23. Proxy-wide faults park
  *    the PROVIDER, honouring Retry-After (no 5-minute floor):
  *    401 (pairing/token rejected — same for every lane), 429-busy
- *    (proxy concurrency cap), 503 (all lanes down/busy), and a
+ *    (proxy concurrency cap), 503 (all lanes down/busy), a
  *    404/400 whose BODY is proxy-shaped (route missing/rejecting),
- *    so the turn does not walk all 23 lanes into the same fault.
+ *    413 (payload too large for the proxy — same for every lane),
+ *    and any post-walk exhaustion error.code (FREE_TIER_* /
+ *    rate_limit_exceeded / upstream_error / upstream_bad_request:
+ *    the server already walked every lane, so re-asking per lane
+ *    repeats the full walk up to 23 times), so the turn does not
+ *    walk all 23 lanes into the same fault.
  *    A model / invalid / context-length 400/404 is an upstream
  *    lane fault and falls through to the next free:<lane>;
  *  - transport/5xx faults never park the key (M1): 5xx parks the model
@@ -1229,10 +1234,48 @@ class Router(
                                     success = true,
                                     responseModel = result.model,
                                 )
+                                // X-Free-Lane credit: the server
+                                // walk may serve a different lane
+                                // than the requested free:<lane>.
+                                // Credit the served lane (clear a
+                                // park predating this attempt, label
+                                // the result with it) instead of
+                                // the requested one. Client already
+                                // validated the header against the
+                                // registry; trains labelling stays
+                                // conservative (provider-level).
+                                val servedLane = result.servedLane
+                                    ?.takeIf {
+                                        provider.id ==
+                                            Providers.SITE_FREE.id
+                                    }
+                                if (servedLane != null &&
+                                    "free:$servedLane" != model
+                                ) {
+                                    val servedStateId =
+                                        laneStateId(
+                                            provider,
+                                            "free:$servedLane",
+                                        )
+                                    recordSuccess(
+                                        stateId = servedStateId,
+                                        quotaId = quotaParkId(
+                                            servedStateId,
+                                            provider.id,
+                                            "free:$servedLane",
+                                        ),
+                                        modelId = modelParkId(
+                                            provider.id,
+                                            "free:$servedLane",
+                                        ),
+                                        attemptStartMs = attemptStartMs,
+                                    )
+                                }
                                 return RoutedResult(
                                     result = result,
                                     providerId = provider.id,
-                                    model = model,
+                                    model = servedLane
+                                        ?.let { "free:$it" } ?: model,
                                     keyId = key?.id,
                                     attempts = attempts,
                                     usedKeylessLane = provider.keyless,
@@ -1334,6 +1377,17 @@ class Router(
                                     // record the failure normally.
                                 }
                                 if (e.mentionsTools && sendTools.isNotEmpty() &&
+                                    // Site-free upstream_bad_request
+                                    // is post-walk: every lane already
+                                    // rejected this shape, and its
+                                    // message names tool_choice, which
+                                    // would trigger a bare retry that
+                                    // repeats the whole server walk
+                                    // (and silently drops tools).
+                                    !(provider.id ==
+                                        Providers.SITE_FREE.id &&
+                                        e.errorCode ==
+                                        "upstream_bad_request") &&
                                     !toolRetryUsed && !emitted &&
                                     attempts < candidateAttemptCap &&
                                     deadline - clock() >=
@@ -2276,7 +2330,8 @@ class Router(
         when {
             isSiteFreeProviderFault(provider, error) -> {
                 // Proxy-wide fault (401 auth, 429-busy concurrency,
-                // 503 all-lanes-down): every free:<lane> would fail
+                // 503 all-lanes-down, 413, post-walk exhaustion
+                // codes): every free:<lane> would fail
                 // identically, so park the PROVIDER once and let
                 // the candidate loop skip the remaining lanes this
                 // turn — instead of walking 23 lanes and parking
@@ -2475,18 +2530,36 @@ class Router(
      * Proxy-wide site-free failure: 401 (auth rejected for the
      * pairing/token itself), 429-busy (proxy concurrency cap —
      * body says busy/concurrent; a plain lane 429 stays
-     * lane-scoped), or 503 (server reports all free lanes
-     * down/busy). Each fails identically on every free:<lane>,
-     * so recordFailurePark provider-parks instead of walking
-     * and parking all 23 lanes.
+     * lane-scoped), 503 (server reports all free lanes
+     * down/busy), 413 (payload too large for the proxy — the
+     * same body fails on every lane; direct lanes still serve),
+     * or a post-walk exhaustion error.code: FREE_TIER_* (caps /
+     * busy / disabled / upstream-down admission refusals),
+     * rate_limit_exceeded (429: every walked lane rate-limited),
+     * upstream_error (502: the walk failed), upstream_bad_request
+     * (400: every walked lane rejected the shape). Those codes
+     * are only sent AFTER the server walk, so treating them as
+     * one lane's fault re-ran the full walk per remaining lane
+     * (up to 23 walks). Status alone never proves exhaustion —
+     * a codeless lane 429/502/400 stays lane-scoped. Each
+     * provider fault fails identically on every free:<lane>, so
+     * recordFailurePark provider-parks instead of walking and
+     * parking all 23 lanes.
      */
     private fun isSiteFreeProviderFault(
         provider: ProviderConfig,
         error: ApiException,
     ): Boolean {
         if (provider.id != Providers.SITE_FREE.id) return false
+        val code = error.errorCode
+        if (code != null &&
+            (code.startsWith("FREE_TIER_") ||
+                code in SITE_FREE_EXHAUSTION_CODES)
+        ) {
+            return true
+        }
         return when (error.httpStatus) {
-            401, 503 -> true
+            401, 503, 413 -> true
             429 -> {
                 val body = error.body.lowercase()
                 SITE_FREE_BUSY_MARKERS.any { body.contains(it) }
@@ -2507,8 +2580,15 @@ class Router(
                 SITE_FREE_PROVIDER_PARK_MIN_MS, MAX_RETRY_AFTER_MS,
             )
         }
-        return when (error.httpStatus) {
-            401 -> SITE_FREE_AUTH_PARK_MS
+        return when {
+            error.httpStatus == 401 -> SITE_FREE_AUTH_PARK_MS
+            // Request-shaped (413 / upstream_bad_request): park
+            // only long enough to stop this turn's lane walk —
+            // the next, possibly smaller/fixed, request may
+            // legitimately use the proxy again at once.
+            error.httpStatus == 413 ||
+                error.errorCode == "upstream_bad_request" ->
+                SITE_FREE_PROVIDER_PARK_MIN_MS
             else -> SITE_FREE_BUSY_PARK_MS
         }
     }
@@ -2586,6 +2666,14 @@ class Router(
         private const val SITE_FREE_AUTH_PARK_MS = 60_000L
         private const val SITE_FREE_BUSY_PARK_MS = 30_000L
         private const val SITE_FREE_LANE_429_PARK_MS = 30_000L
+        // Post-walk exhaustion codes (freeProviders.ts
+        // FreeChatCompletionError): sent only after the server
+        // walked every eligible lane. FREE_TIER_* is matched by
+        // prefix in isSiteFreeProviderFault.
+        private val SITE_FREE_EXHAUSTION_CODES = setOf(
+            "rate_limit_exceeded", "upstream_error",
+            "upstream_bad_request",
+        )
         private val SITE_FREE_BUSY_MARKERS = listOf(
             "busy", "concurrent", "concurrency", "queue full",
             "in flight", "in-flight",

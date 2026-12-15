@@ -50,15 +50,18 @@ class ModelSelectorTest {
             free.map { it.ref },
         )
         // All 23 server free providers shown once each, site
-        // chat ranking: Agnes third, caution lanes
-        // nara/tokenharbor/xkiro last among server rows, Kilo
-        // demoted; direct rows follow.
+        // chat ranking: caution lanes nara/tokenharbor/xkiro/
+        // agnes (chatPriority 103-106) last among server rows,
+        // Kilo demoted to 85; direct rows follow.
         assertEquals(28, free.size)
         assertEquals("free:zai", free.first().ref?.model)
-        assertEquals("free:agnes", free[2].ref?.model)
+        assertEquals("free:sensenova", free[2].ref?.model)
         assertEquals(
-            listOf("free:nara", "free:tokenharbor", "free:xkiro"),
-            free.subList(20, 23).map { it.ref?.model },
+            listOf(
+                "free:nara", "free:tokenharbor", "free:xkiro",
+                "free:agnes",
+            ),
+            free.subList(19, 23).map { it.ref?.model },
         )
         assertTrue(
             free.take(23).all {

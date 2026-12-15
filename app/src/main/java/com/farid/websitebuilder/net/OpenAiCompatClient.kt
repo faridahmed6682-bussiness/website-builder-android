@@ -263,6 +263,17 @@ data class ChatResult(
     val finishReason: String?,
     val usage: Usage?,
     val model: String?,
+    /**
+     * Site-free only: the lane that actually served, from the
+     * proxy's X-Free-Lane header (validated against the registry;
+     * the server walk may land on a different lane than the
+     * requested free:<lane>). Null on every other provider and
+     * when the header is absent/invalid. Router credits this
+     * lane (label + success) instead of the requested one.
+     */
+    val servedLane: String? = null,
+    /** Site-free only: X-Free-Model (upstream model id), scrubbed. */
+    val servedModel: String? = null,
 )
 
 /**
@@ -320,6 +331,16 @@ class ApiException(
      * provider reported none.
      */
     val usage: Usage? = null,
+    /**
+     * Provider error code (`error.code`), retained verbatim when
+     * it is a short token-shaped string (site-free exhaustion
+     * codes FREE_TIER_* / rate_limit_exceeded / upstream_error /
+     * upstream_bad_request decide Router's provider park — the
+     * message alone cannot: a lane 429 and a post-walk 429 read
+     * alike). Null when absent, non-string, or not token-shaped;
+     * never an echoed credential (dropped if it contains the key).
+     */
+    val errorCode: String? = null,
 ) : Exception(
     buildString {
         append(providerId).append('/').append(model)
@@ -563,6 +584,11 @@ class OpenAiCompatClient(
                             readStream(
                                 body.source(), model, apiKey, callback, handle,
                                 response.header("Content-Type"),
+                            ).copy(
+                                servedLane = servedLaneFrom(response),
+                                servedModel = servedModelFrom(
+                                    response, apiKey,
+                                ),
                             ),
                         )
                     } catch (e: ApiException) {
@@ -1964,6 +1990,72 @@ class OpenAiCompatClient(
     }
 
     /**
+     * X-Free-Lane, trusted only from the site-free proxy and only
+     * when it names a registered server lane (a spoofed/unknown
+     * lane must not relabel the turn or clear another lane's park).
+     */
+    private fun servedLaneFrom(response: Response): String? {
+        if (provider.id != Providers.SITE_FREE.id) return null
+        val lane = response.header("X-Free-Lane")?.trim()
+            ?: return null
+        return lane.takeIf { candidate ->
+            Providers.serverFreeLanes.any { it.first == candidate }
+        }
+    }
+
+    /** X-Free-Model, site-free only, scrubbed + bounded. */
+    private fun servedModelFrom(
+        response: Response,
+        apiKey: String?,
+    ): String? {
+        if (provider.id != Providers.SITE_FREE.id) return null
+        val model = response.header("X-Free-Model")?.trim()
+            ?.takeIf { it.isNotEmpty() && it.length <= 200 }
+            ?.takeIf { it.none { c -> c.isISOControl() } }
+            ?: return null
+        return scrub(model, apiKey).takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * Retained `error.code`: short token-shaped strings only
+     * (letters/digits/underscore/dot/dash). Anything else — a
+     * sentence, a nested shape, an echoed key — is dropped, so
+     * the code is always safe to compare and to show.
+     */
+    private fun errorCodeFrom(
+        errMap: Map<*, *>?,
+        root: Map<*, *>? = null,
+        apiKey: String?,
+    ): String? {
+        val raw = (errMap?.get("code") as? String)
+            ?: (root?.get("code") as? String)
+            ?: return null
+        val code = raw.trim()
+        if (code.isEmpty() || code.length > 64) return null
+        if (!code.all { it.isLetterOrDigit() || it in "_.-" }) {
+            return null
+        }
+        if (!apiKey.isNullOrBlank() && code.contains(apiKey)) {
+            return null
+        }
+        return code
+    }
+
+    /** Numeric/string retry-after value, capped (see midStreamError). */
+    private fun retryAfterValue(value: Any?): Long? = when (value) {
+        is Number -> value.toDouble()
+            .takeIf { it.isFinite() && it >= 0 }
+            ?.let {
+                ceil(it).toLong()
+                    .coerceAtMost(MAX_RETRY_AFTER_SECONDS)
+            }
+        is String -> value.trim().toLongOrNull()
+            ?.takeIf { it >= 0 }
+            ?.coerceAtMost(MAX_RETRY_AFTER_SECONDS)
+        else -> null
+    }
+
+    /**
      * Build an [ApiException] from a mid-stream `error` value. The code
      * is not always a number: lanes send `"429"`, `"429 Too Many
      * Requests"`, or a status word (`RESOURCE_EXHAUSTED`,
@@ -2003,25 +2095,16 @@ class OpenAiCompatClient(
             metadata?.get("status"),
         ).firstNotNullOfOrNull { codeFrom(it) }
         val message = errorMessage(err) ?: "mid-stream error"
-        fun retryAfterFrom(value: Any?): Long? = when (value) {
-            // Cap before it rides in the exception (pass-3 L2): a
-            // huge/NaN provider number must not saturate to
-            // Long.MAX_VALUE.
-            is Number -> value.toDouble()
-                .takeIf { it.isFinite() && it >= 0 }
-                ?.let { ceil(it).toLong().coerceAtMost(MAX_RETRY_AFTER_SECONDS) }
-            is String -> value.trim().toLongOrNull()
-                ?.takeIf { it >= 0 }
-                ?.coerceAtMost(MAX_RETRY_AFTER_SECONDS)
-            else -> null
-        }
+        // Cap before it rides in the exception (pass-3 L2): a
+        // huge/NaN provider number must not saturate to
+        // Long.MAX_VALUE (retryAfterValue caps).
         val retryAfter = listOf(
             errMap?.get("retry_after_seconds"),
             errMap?.get("retry_after"),
             errMap?.get("retryAfter"),
             metadata?.get("retry_after_seconds"),
             metadata?.get("retry_after"),
-        ).firstNotNullOfOrNull { retryAfterFrom(it) }
+        ).firstNotNullOfOrNull { retryAfterValue(it) }
             ?: retryDelaySeconds(errMap)
         return ApiException(
             providerId = provider.id,
@@ -2035,6 +2118,9 @@ class OpenAiCompatClient(
                 usageSoFar,
                 errMap?.let { UsageParser.fromChunk(it) },
             ),
+            // e.g. the site proxy's mid-stream upstream_error:
+            // Router provider-parks on the code, not the prose.
+            errorCode = errorCodeFrom(errMap, apiKey = apiKey),
         )
     }
 
@@ -2074,8 +2160,10 @@ class OpenAiCompatClient(
         // (error may be a bare string, not always an object).
         var errMap: Map<*, *>? = null
         var envelopeUsage: Usage? = null
+        var rootMap: Map<*, *>? = null
         val message = try {
             val root = MiniJson.parse(raw) as? Map<*, *>
+            rootMap = root
             errMap = root?.get("error") as? Map<*, *>
             // An error envelope may still report consumed tokens.
             envelopeUsage = root?.let { UsageParser.fromChunk(it) }
@@ -2098,8 +2186,11 @@ class OpenAiCompatClient(
             retryAfterSeconds = parseRetryAfter(
                 response.header("Retry-After"),
                 response.header("Date"),
-            ) ?: retryDelaySeconds(errMap),
+            ) ?: retryAfterValue(errMap?.get("retryAfterSeconds"))
+                ?: retryAfterValue(errMap?.get("retry_after_seconds"))
+                ?: retryDelaySeconds(errMap),
             usage = envelopeUsage,
+            errorCode = errorCodeFrom(errMap, rootMap, apiKey),
         )
     }
 

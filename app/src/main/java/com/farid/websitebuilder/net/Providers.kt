@@ -225,13 +225,14 @@ object Providers {
 
     /**
      * Site registry order (freeProviders.ts priority = coding
-     * order): zai 10, freeai 20, agnes 30 (train caution — it
-     * sits third, NOT behind inferencenet), sensenova 35,
-     * requesty 40, sambanova 45, routeway 46, bazaarlink 47,
-     * novita 48, cloudflare 50, inferencenet 52, kilo 60,
-     * tokenharbor 61, xkiro 62, uncloseai 70, pollinations 80,
-     * aihorde 90, nara 96, sealion 97, longcat 98, nscale 99,
-     * publicai 100, bytez 101. Morph (102) is REMOVED: its
+     * order, re-verified against the site registry): zai 10,
+     * freeai 20, sensenova 35, requesty 40, sambanova 45,
+     * routeway 46, bazaarlink 47, novita 48, cloudflare 50,
+     * inferencenet 52, kilo 63, tokenharbor 64, xkiro 65,
+     * agnes 66 (train caution — behind every clean tool lane,
+     * NOT third), uncloseai 70, pollinations 80, aihorde 90,
+     * nara 96, sealion 97, longcat 98, nscale 99, publicai 100,
+     * bytez 101. Morph (102) is REMOVED: its
      * server key is billing-locked, so listing it as a free lane
      * was dishonest and every pin/Auto attempt on it could only
      * fail; a stored free:morph pin now reads as stale and
@@ -240,7 +241,6 @@ object Providers {
     val serverFreeLanes: List<Pair<String, String>> = listOf(
         "zai" to "Z.ai (free)",
         "freeai" to "FreeAI (free)",
-        "agnes" to "Agnes AI (free)",
         "sensenova" to "SenseNova (free)",
         "requesty" to "Requesty (free)",
         "sambanova" to "SambaNova (free)",
@@ -252,6 +252,7 @@ object Providers {
         "kilo" to "Kilo Gateway (free)",
         "tokenharbor" to "TokenHarbor (free)",
         "xkiro" to "xKiro (free)",
+        "agnes" to "Agnes AI (free)",
         "uncloseai" to "UncloseAI (free)",
         "pollinations" to "Pollinations (free)",
         "aihorde" to "AI Horde (free)",
@@ -264,12 +265,12 @@ object Providers {
     )
 
     /** Site registry priority per server lane (coding order). */
-    private val serverLanePriority: Map<String, Int> = mapOf(
-        "zai" to 10, "freeai" to 20, "agnes" to 30,
-        "sensenova" to 35, "requesty" to 40, "sambanova" to 45,
-        "routeway" to 46, "bazaarlink" to 47, "novita" to 48,
-        "cloudflare" to 50, "inferencenet" to 52, "kilo" to 60,
-        "tokenharbor" to 61, "xkiro" to 62, "uncloseai" to 70,
+    internal val serverLanePriority: Map<String, Int> = mapOf(
+        "zai" to 10, "freeai" to 20, "sensenova" to 35,
+        "requesty" to 40, "sambanova" to 45, "routeway" to 46,
+        "bazaarlink" to 47, "novita" to 48, "cloudflare" to 50,
+        "inferencenet" to 52, "kilo" to 63, "tokenharbor" to 64,
+        "xkiro" to 65, "agnes" to 66, "uncloseai" to 70,
         "pollinations" to 80, "aihorde" to 90, "nara" to 96,
         "sealion" to 97, "longcat" to 98, "nscale" to 99,
         "publicai" to 100, "bytez" to 101,
@@ -278,13 +279,14 @@ object Providers {
     /**
      * Site chatPriority overrides (freeProviders.ts): casual chat
      * ranks Kilo at 85 and pushes the caution lanes nara /
-     * tokenharbor / xkiro to 103–105, i.e. last for chat even
-     * though tokenharbor/xkiro are tool-capable coding lanes.
-     * Lanes absent here chat-rank at their registry priority.
+     * tokenharbor / xkiro / agnes to 103–106, i.e. last for chat
+     * even though tokenharbor/xkiro/agnes are tool-capable
+     * coding lanes. Lanes absent here chat-rank at their
+     * registry priority.
      */
-    private val serverLaneChatPriority: Map<String, Int> = mapOf(
+    internal val serverLaneChatPriority: Map<String, Int> = mapOf(
         "kilo" to 85, "nara" to 103, "tokenharbor" to 104,
-        "xkiro" to 105,
+        "xkiro" to 105, "agnes" to 106,
     )
 
     /**
@@ -306,7 +308,7 @@ object Providers {
      * Caution server lanes: may train on prompts / caution-labelled
      * on the site (agnes + kilo static train caution; tokenharbor,
      * xkiro, nara caution). Selector labels them; chat ranking
-     * puts nara/tokenharbor/xkiro last (see chatPriority above).
+     * puts nara/tokenharbor/xkiro/agnes last (chatPriority).
      */
     val cautionServerLanes: Set<String> = setOf(
         "agnes", "kilo", "tokenharbor", "xkiro", "nara",
@@ -459,8 +461,9 @@ object Providers {
      * Ranking follows the site: CODING/PLANNING and the CHEAP tool
      * loop walk the registry (coding) order; casual CHAT walks the
      * site chat ranking (chatPriority ?? priority), which demotes
-     * Kilo to 85 and puts the caution lanes nara/tokenharbor/xkiro
-     * last among the server lanes. The direct local keyless lanes
+     * Kilo to 85 and puts the caution lanes
+     * nara/tokenharbor/xkiro/agnes last among the server lanes.
+     * The direct local keyless lanes
      * (UncloseAI/Pollinations/AI Horde/Kilo) sit at the END of
      * both CHEAP and CHAT as proxy-independent fallback: they are
      * the same lanes as free:uncloseai etc. but a different

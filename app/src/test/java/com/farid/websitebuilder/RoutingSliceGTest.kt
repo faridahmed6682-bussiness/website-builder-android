@@ -84,14 +84,16 @@ class RoutingSliceGTest {
         // 23 server free lanes first, in site registry order,
         // reached through the site-free proxy (keys stay on
         // Render); local Kilo is demoted behind them.
-        // Registry (coding) order: agnes is priority 30, third —
-        // not behind inferencenet.
+        // Registry (coding) order, site priorities: kilo 63,
+        // tokenharbor 64, xkiro 65, agnes 66 (train caution,
+        // behind every clean tool lane — not third).
         val serverLanes = listOf(
-            "zai", "freeai", "agnes", "sensenova", "requesty",
+            "zai", "freeai", "sensenova", "requesty",
             "sambanova", "routeway", "bazaarlink", "novita",
             "cloudflare", "inferencenet", "kilo", "tokenharbor",
-            "xkiro", "uncloseai", "pollinations", "aihorde", "nara",
-            "sealion", "longcat", "nscale", "publicai", "bytez",
+            "xkiro", "agnes", "uncloseai", "pollinations",
+            "aihorde", "nara", "sealion", "longcat", "nscale",
+            "publicai", "bytez",
         )
         assertEquals(23, serverLanes.size)
         // Morph removed: billing-locked server key, not a free lane.
@@ -164,18 +166,18 @@ class RoutingSliceGTest {
         // CHAT: the 23 server lanes in site chat ranking —
         // chatPriority demotes Kilo to 85 (behind pollinations,
         // ahead of aihorde) and puts the caution lanes
-        // nara/tokenharbor/xkiro last among server lanes — then
+        // nara/tokenharbor/xkiro/agnes (103-106) last — then
         // the direct local lanes as proxy-independent fallback
         // (same lanes, different endpoint: a dead site proxy
         // must not leave casual chat keyless-dead). Selector
         // dedupe by lane identity is ModelSelectorTest's side.
         val chatLanes = listOf(
-            "zai", "freeai", "agnes", "sensenova", "requesty",
+            "zai", "freeai", "sensenova", "requesty",
             "sambanova", "routeway", "bazaarlink", "novita",
             "cloudflare", "inferencenet", "uncloseai",
             "pollinations", "kilo", "aihorde", "sealion",
             "longcat", "nscale", "publicai", "bytez",
-            "nara", "tokenharbor", "xkiro",
+            "nara", "tokenharbor", "xkiro", "agnes",
         )
         val chat = Providers.freeChain(TaskClass.CHAT)
         assertEquals(
@@ -201,8 +203,11 @@ class RoutingSliceGTest {
             chat.map { it.supportsTools },
         )
         assertEquals(
-            listOf("free:nara", "free:tokenharbor", "free:xkiro"),
-            chat.subList(chatLanes.size - 3, chatLanes.size)
+            listOf(
+                "free:nara", "free:tokenharbor", "free:xkiro",
+                "free:agnes",
+            ),
+            chat.subList(chatLanes.size - 4, chatLanes.size)
                 .map { it.model },
         )
         // Local Kilo is at the very end, behind every server lane.
@@ -215,7 +220,7 @@ class RoutingSliceGTest {
             chat.distinctBy { it.providerId to it.model }.size,
         )
         assertEquals("free:zai", chat.first().model)
-        assertEquals("free:agnes", chat[2].model)
+        assertEquals("free:sensenova", chat[2].model)
     }
 
     @Test
