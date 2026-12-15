@@ -578,8 +578,24 @@ class CallPanel private constructor(
 
     private fun onState(state: LiveCallUiState) {
         val wasInCall = lastState.inCall
+        val previousStartedAt = lastState.startedAtWallMs
         lastState = state
-        if (state.inCall && !wasInCall) {
+        // New call by startedAt (slice M), not only on a
+        // false->true edge: a call that ends and a new one that
+        // starts while the panel is backgrounded (STARTED-only
+        // collection conflates the gap) or that replaces the old
+        // call arrives as inCall=true with a different startedAt —
+        // it must still get auto-speaker, a cleared transcript and
+        // an un-minimized panel.
+        if (callPanelIsNewCall(
+                wasInCall, previousStartedAt,
+                state.inCall, state.startedAtWallMs,
+            )
+        ) {
+            if (minimizedForStartedAt != state.startedAtWallMs) {
+                minimizedForStartedAt = 0L
+                persistedMinimizedFor = 0L
+            }
             // Pass-5 L3: capture "genuinely new call" BEFORE the
             // auto-speaker block overwrites persistedStartedAt — the
             // old order made the transcript-clear check always false
@@ -1061,3 +1077,18 @@ class CallPanel private constructor(
         ): CallPanel = CallPanel(activity, onStartCall).also { it.install() }
     }
 }
+
+/**
+ * Whether the incoming state is a genuinely new call (slice M). Pure;
+ * unit-tested. A call is new when it is running and either no
+ * call was running before or its start time differs from the
+ * previous call's — the panel can miss the ended state entirely
+ * while backgrounded, so the false->true edge alone is not proof.
+ */
+internal fun callPanelIsNewCall(
+    previousInCall: Boolean,
+    previousStartedAtWallMs: Long,
+    inCall: Boolean,
+    startedAtWallMs: Long,
+): Boolean = inCall &&
+    (!previousInCall || startedAtWallMs != previousStartedAtWallMs)
