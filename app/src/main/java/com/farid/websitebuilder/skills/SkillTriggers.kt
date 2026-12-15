@@ -25,6 +25,14 @@ object SkillTriggers {
     const val MAX_INJECTED = 2
 
     /**
+     * Prompt chars scanned for triggers (slice K). Matching is
+     * O(metas x triggers x prompt) on the phone every turn, so a
+     * pasted megabyte prompt must not be scanned whole against
+     * 600+ skills; the request itself lives at the head.
+     */
+    const val MAX_TRIGGER_PROMPT_CHARS = 16_384
+
+    /**
      * Top [limit] skills whose triggers match [prompt], best first.
      * Scoring: naming the skill id itself is decisive; a multi-word
      * trigger phrase beats a single keyword. Matching is
@@ -41,7 +49,7 @@ object SkillTriggers {
         // Collapse whitespace (a phrase split by a newline or a
         // double space must still match) and unify apostrophes
         // (phone keyboards emit the curly form).
-        val haystack = prompt.lowercase()
+        val haystack = prompt.take(MAX_TRIGGER_PROMPT_CHARS).lowercase()
             .replace('\u2019', '\'').replace('\u2018', '\'')
             .replace(Regex("\\s+"), " ")
         return metas
@@ -165,7 +173,8 @@ object SkillTriggers {
             )
             for (meta in matches) {
                 append("- ").append(meta.id)
-                    .append(": ").append(meta.description).append('\n')
+                    .append(": ").append(meta.description.take(300))
+                    .append('\n')
             }
             if (matches.any { it.id == SkillCatalog.FRONTEND_DESIGN_ID }) {
                 append(
@@ -259,6 +268,12 @@ class FrontendDesignGate {
             "move",
             ToolDefs.GITHUB_WRITE_FILE,
             ToolDefs.GITHUB_PUSH_FILES,
+            // Delegated coder slices write frontend files too:
+            // a caller that extracts slice file lists must be
+            // able to gate the whole delegate_slices call, not
+            // only direct writes (slice K; the slice loop in
+            // Wiring also gates each staged write itself).
+            ToolDefs.DELEGATE_SLICES,
         )
 
         private val FRONTEND_EXTENSIONS: Set<String> = setOf(
@@ -296,6 +311,13 @@ class FrontendDesignGate {
                 extension == "mts" || extension == "mjs" ||
                 extension == "cts" || extension == "cjs"
             ) {
+                // Directly under src/ is the app entry/component
+                // layer (src/App.ts, src/main.js) even without a
+                // UI folder; deeper non-UI folders (src/lib/…)
+                // stay ungated.
+                if (segments.getOrNull(segments.size - 2) == "src") {
+                    return true
+                }
                 return segments.dropLast(1).any { it in UI_FOLDERS }
             }
             return false

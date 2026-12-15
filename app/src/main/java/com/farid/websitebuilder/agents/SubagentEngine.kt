@@ -7,6 +7,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -516,15 +517,40 @@ data class UsageRoundAccounting(
  * as input; no usable count ⇒ [UsageRoundAccounting.hasUsage]
  * false, so the engine floors the round.
  */
+/**
+ * Per-report token clamp (slice K): a provider/lane reporting
+ * Int.MAX_VALUE (or a runner summing rounds in Int until it wraps
+ * negative) must not overflow the batch ledger into a negative
+ * spend that bypasses the budget. No real round reports more
+ * than this; anything above is a broken/hostile report and is
+ * charged at the cap, which still blows any sane batch budget.
+ */
+const val MAX_REPORTED_TOKENS = 10_000_000
+
+/** Clamp one reported token count into [0, MAX_REPORTED_TOKENS]. */
+internal fun clampReportedTokens(value: Int): Int =
+    value.coerceIn(0, MAX_REPORTED_TOKENS)
+
+/** Saturating token addition via Long: never wraps negative. */
+internal fun saturatingAddTokens(a: Int, b: Int): Int =
+    (a.toLong() + b.toLong()).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+
+/** Saturating Long addition for budget projection. */
+internal fun saturatingAddLong(a: Long, b: Long): Long = when {
+    b > 0L && a > Long.MAX_VALUE - b -> Long.MAX_VALUE
+    b < 0L && a < Long.MIN_VALUE - b -> Long.MIN_VALUE
+    else -> a + b
+}
+
 fun accountUsageRound(
     promptTokens: Int?,
     completionTokens: Int?,
     totalTokens: Int?,
 ): UsageRoundAccounting {
-    val prompt = promptTokens?.coerceAtLeast(0)
-    val completion = completionTokens?.coerceAtLeast(0)
-    val total = totalTokens?.coerceAtLeast(0)
-    if ((prompt ?: 0) + (completion ?: 0) > 0) {
+    val prompt = promptTokens?.let { clampReportedTokens(it) }
+    val completion = completionTokens?.let { clampReportedTokens(it) }
+    val total = totalTokens?.let { clampReportedTokens(it) }
+    if ((prompt ?: 0).toLong() + (completion ?: 0).toLong() > 0L) {
         return UsageRoundAccounting(prompt ?: 0, completion ?: 0, true)
     }
     if ((total ?: 0) > 0) {
@@ -616,6 +642,9 @@ const val ESTIMATED_INPUT_TOKENS_PER_ROUND = 12_000
  */
 const val UNKNOWN_USAGE_FLOOR_TOKENS = ESTIMATED_INPUT_TOKENS_PER_ROUND
 
+/** Runner-reported round counts are clamped to this (slice K). */
+const val MAX_REPORTED_ROUNDS = 64
+
 /** Worst-case reservation for one slice: output + estimated input. */
 internal fun sliceTokenReservation(role: AgentRole): Long =
     role.maxRounds.toLong() *
@@ -637,7 +666,14 @@ internal fun retryExceedsBudget(
     budget: Long,
 ): Boolean {
     if (budget <= 0L) return false
-    val projected = ledger - reservation + actualSpent + reservation
+    // Saturating: a clamped-but-huge actualSpent must read as
+    // over budget, never wrap the projection negative.
+    val settled = saturatingAddLong(ledger, -reservation)
+        .coerceAtLeast(0L)
+    val projected = saturatingAddLong(
+        saturatingAddLong(settled, actualSpent.coerceAtLeast(0L)),
+        reservation.coerceAtLeast(0L),
+    )
     return projected > budget
 }
 
@@ -657,9 +693,14 @@ internal fun unknownUsageFloorTokens(
     if (roundsRun <= 0) {
         return if (reportedTotal == 0) UNKNOWN_USAGE_FLOOR_TOKENS else 0
     }
-    val missing = (roundsRun - roundsWithUsage.coerceIn(0, roundsRun))
+    // Rounds are runner-reported too: clamp before multiplying
+    // so a bogus Int.MAX_VALUE round count cannot overflow the
+    // floor negative (no role runs anywhere near this many).
+    val rounds = roundsRun.coerceAtMost(MAX_REPORTED_ROUNDS)
+    val missing = (rounds - roundsWithUsage.coerceIn(0, rounds))
         .coerceAtLeast(0)
-    return missing * UNKNOWN_USAGE_FLOOR_TOKENS
+    return (missing.toLong() * UNKNOWN_USAGE_FLOOR_TOKENS)
+        .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
 }
 
 /** Base delay before the single transient retry (+ up to 1 s jitter). */
@@ -1203,14 +1244,30 @@ class SubagentEngine(
                 val waveResults = supervisorScope {
                     val gate = Semaphore(permits = maxConcurrent)
                     val deferreds = runnable.map { slice ->
-                        async(dispatcher) {
+                        // LAZY + register + recheck (slice K): an
+                        // eager async could start (and pass the
+                        // stopped check in runSliceWithRetry)
+                        // before .also registered it, so a stopSlice
+                        // landing in that window found no job to
+                        // cancel and the slice ran in full. Register
+                        // first, then recheck the stop set: a stop
+                        // before registration is seen here, a stop
+                        // after it cancels the registered job.
+                        async(dispatcher, start = CoroutineStart.LAZY) {
                             gate.withPermit {
                                 runSliceWithRetry(
                                     normalised, slice,
                                     dependencyContextFor(slice, results),
                                 )
                             }
-                        }.also { activeJobs[slice.id] = it }
+                        }.also { deferred ->
+                            activeJobs[slice.id] = deferred
+                            if (slice.id in individuallyStopped) {
+                                deferred.cancel()
+                            } else {
+                                deferred.start()
+                            }
+                        }
                     }
                     // runSliceWithRetry returns a result for every outcome
                     // except whole-run cancel. But cancelling one slice's
@@ -1267,10 +1324,22 @@ class SubagentEngine(
                                 mutableListOf<String>(),
                             )
                         results[slice.id] = supervisorScope {
-                            val mergeDeferred = async(dispatcher) {
+                            // LAZY + register + recheck, as for
+                            // slices: an eager merge could apply
+                            // files before registration, so a stop
+                            // in that window merged anyway.
+                            val mergeDeferred = async(
+                                dispatcher,
+                                start = CoroutineStart.LAZY,
+                            ) {
                                 mergeOne(slice, result, appliedLedger)
                             }
                             activeJobs[slice.id] = mergeDeferred
+                            if (slice.id in individuallyStopped) {
+                                mergeDeferred.cancel()
+                            } else {
+                                mergeDeferred.start()
+                            }
                             try {
                                 mergeDeferred.await()
                             } catch (e: CancellationException) {
@@ -1538,7 +1607,7 @@ class SubagentEngine(
         if (reservation > 0L) {
             while (true) {
                 val used = batchTokensUsed.get()
-                if (used + reservation > batchTokenBudget) {
+                if (used > batchTokenBudget - reservation) {
                     return settleFailed(
                         slice, startedAt, attempt = 0,
                         status = SliceStatus.FAILED,
@@ -1563,13 +1632,18 @@ class SubagentEngine(
             val ledger = attemptLedgers[slice.id] ?: return
             val floor = if (reservation > 0L) {
                 unknownUsageFloorTokens(
-                    ledger.reportedIn + ledger.reportedOut,
+                    saturatingAddTokens(
+                        ledger.reportedIn, ledger.reportedOut,
+                    ),
                     ledger.roundsRun, ledger.roundsWithUsage,
                 )
             } else {
                 0
             }
-            tokensInTotal = maxOf(tokensInTotal, ledger.totalIn + floor)
+            tokensInTotal = maxOf(
+                tokensInTotal,
+                saturatingAddTokens(ledger.totalIn, floor),
+            )
             tokensOutTotal = maxOf(tokensOutTotal, ledger.totalOut)
         }
         try {
@@ -1638,30 +1712,36 @@ class SubagentEngine(
                                         val prev = attemptLedgers[slice.id]
                                         val reportedIn = maxOf(
                                             prev?.reportedIn ?: 0,
-                                            (progIn ?: 0).coerceAtLeast(0),
+                                            clampReportedTokens(progIn ?: 0),
                                         )
                                         val reportedOut = maxOf(
                                             prev?.reportedOut ?: 0,
-                                            (progOut ?: 0).coerceAtLeast(0),
+                                            clampReportedTokens(progOut ?: 0),
                                         )
                                         attemptLedgers[slice.id] =
                                             AttemptLedger(
-                                                totalIn = attemptBaseIn +
-                                                    reportedIn,
-                                                totalOut = attemptBaseOut +
-                                                    reportedOut,
+                                                totalIn = saturatingAddTokens(
+                                                    attemptBaseIn, reportedIn,
+                                                ),
+                                                totalOut = saturatingAddTokens(
+                                                    attemptBaseOut, reportedOut,
+                                                ),
                                                 reportedIn = reportedIn,
                                                 reportedOut = reportedOut,
                                                 roundsRun = maxOf(
                                                     prev?.roundsRun ?: 0,
-                                                    (progRounds ?: 0)
-                                                        .coerceAtLeast(0),
+                                                    (progRounds ?: 0).coerceIn(
+                                                        0, MAX_REPORTED_ROUNDS,
+                                                    ),
                                                 ),
                                                 roundsWithUsage = maxOf(
                                                     prev?.roundsWithUsage
                                                         ?: 0,
                                                     (progRoundsUsage ?: 0)
-                                                        .coerceAtLeast(0),
+                                                        .coerceIn(
+                                                            0,
+                                                            MAX_REPORTED_ROUNDS,
+                                                        ),
                                                 ),
                                             )
                                     }
@@ -1674,15 +1754,21 @@ class SubagentEngine(
                                                 state.trainsOnPrompts || trains,
                                             tokensIn = maxOf(
                                                 state.tokensIn,
-                                                attemptBaseIn +
-                                                    (progIn ?: 0)
-                                                        .coerceAtLeast(0),
+                                                saturatingAddTokens(
+                                                    attemptBaseIn,
+                                                    clampReportedTokens(
+                                                        progIn ?: 0,
+                                                    ),
+                                                ),
                                             ),
                                             tokensOut = maxOf(
                                                 state.tokensOut,
-                                                attemptBaseOut +
-                                                    (progOut ?: 0)
-                                                        .coerceAtLeast(0),
+                                                saturatingAddTokens(
+                                                    attemptBaseOut,
+                                                    clampReportedTokens(
+                                                        progOut ?: 0,
+                                                    ),
+                                                ),
                                             ),
                                         )
                                     }
@@ -1690,15 +1776,25 @@ class SubagentEngine(
                             ),
                         )
                     }
-                    val reportedIn = outcome.tokensIn.coerceAtLeast(0)
-                    val reportedOut = outcome.tokensOut.coerceAtLeast(0)
-                    tokensInTotal += reportedIn
-                    tokensOutTotal += reportedOut
+                    val reportedIn = clampReportedTokens(outcome.tokensIn)
+                    val reportedOut = clampReportedTokens(outcome.tokensOut)
+                    tokensInTotal = saturatingAddTokens(
+                        tokensInTotal, reportedIn,
+                    )
+                    tokensOutTotal = saturatingAddTokens(
+                        tokensOutTotal, reportedOut,
+                    )
                     if (reservation > 0L) {
                         // Per-round floor for usage-less rounds (M-6).
-                        tokensInTotal += unknownUsageFloorTokens(
-                            reportedIn + reportedOut,
-                            outcome.roundsRun, outcome.roundsWithUsage,
+                        tokensInTotal = saturatingAddTokens(
+                            tokensInTotal,
+                            unknownUsageFloorTokens(
+                                saturatingAddTokens(
+                                    reportedIn, reportedOut,
+                                ),
+                                outcome.roundsRun,
+                                outcome.roundsWithUsage,
+                            ),
                         )
                     }
                     incorporateLedger()
@@ -1840,7 +1936,8 @@ class SubagentEngine(
                     emit(
                         DelegateEventKind.SLICE_DONE, slice,
                         "files_written=" + written.size +
-                            " tokens=" + (tokensInTotal + tokensOutTotal),
+                            " tokens=" + (tokensInTotal.toLong() +
+                            tokensOutTotal.toLong()),
                     )
                     return SliceResult(
                         id = slice.id,
@@ -1899,14 +1996,23 @@ class SubagentEngine(
                     }
                     throw e // whole-run cancel: propagate, never swallow
                 } catch (e: TransientSliceException) {
-                    val transientIn = e.tokensIn.coerceAtLeast(0)
-                    val transientOut = e.tokensOut.coerceAtLeast(0)
-                    tokensInTotal += transientIn
-                    tokensOutTotal += transientOut
+                    val transientIn = clampReportedTokens(e.tokensIn)
+                    val transientOut = clampReportedTokens(e.tokensOut)
+                    tokensInTotal = saturatingAddTokens(
+                        tokensInTotal, transientIn,
+                    )
+                    tokensOutTotal = saturatingAddTokens(
+                        tokensOutTotal, transientOut,
+                    )
                     if (reservation > 0L) {
-                        tokensInTotal += unknownUsageFloorTokens(
-                            transientIn + transientOut,
-                            e.roundsRun, e.roundsWithUsage,
+                        tokensInTotal = saturatingAddTokens(
+                            tokensInTotal,
+                            unknownUsageFloorTokens(
+                                saturatingAddTokens(
+                                    transientIn, transientOut,
+                                ),
+                                e.roundsRun, e.roundsWithUsage,
+                            ),
                         )
                     }
                     incorporateLedger()
@@ -1974,13 +2080,21 @@ class SubagentEngine(
                     delay(backoffMs)
                 } catch (e: SliceFailureException) {
                     // Non-retryable failure carrying spend + label (M-4).
-                    tokensInTotal += e.tokensIn.coerceAtLeast(0)
-                    tokensOutTotal += e.tokensOut.coerceAtLeast(0)
+                    val failureIn = clampReportedTokens(e.tokensIn)
+                    val failureOut = clampReportedTokens(e.tokensOut)
+                    tokensInTotal = saturatingAddTokens(
+                        tokensInTotal, failureIn,
+                    )
+                    tokensOutTotal = saturatingAddTokens(
+                        tokensOutTotal, failureOut,
+                    )
                     if (reservation > 0L) {
-                        tokensInTotal += unknownUsageFloorTokens(
-                            e.tokensIn.coerceAtLeast(0) +
-                                e.tokensOut.coerceAtLeast(0),
-                            e.roundsRun, e.roundsWithUsage,
+                        tokensInTotal = saturatingAddTokens(
+                            tokensInTotal,
+                            unknownUsageFloorTokens(
+                                saturatingAddTokens(failureIn, failureOut),
+                                e.roundsRun, e.roundsWithUsage,
+                            ),
                         )
                     }
                     incorporateLedger()
@@ -2053,7 +2167,9 @@ class SubagentEngine(
         val ledger = attemptLedgers.remove(slice.id)
         val floor = if (ledger != null && batchTokenBudget > 0L) {
             unknownUsageFloorTokens(
-                ledger.reportedIn + ledger.reportedOut,
+                saturatingAddTokens(
+                    ledger.reportedIn, ledger.reportedOut,
+                ),
                 ledger.roundsRun, ledger.roundsWithUsage,
             )
         } else {
@@ -2061,7 +2177,7 @@ class SubagentEngine(
         }
         val tokensIn = maxOf(
             state?.tokensIn ?: 0,
-            (ledger?.totalIn ?: 0) + floor,
+            saturatingAddTokens(ledger?.totalIn ?: 0, floor),
         )
         val tokensOut = maxOf(
             state?.tokensOut ?: 0,
