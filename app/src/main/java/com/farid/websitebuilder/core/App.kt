@@ -31,6 +31,7 @@ import com.farid.websitebuilder.chat.AgentToolPolicy
 import com.farid.websitebuilder.chat.BuildScaffold
 import com.farid.websitebuilder.chat.ChatSync
 import com.farid.websitebuilder.chat.ChatWorkspaceStore
+import com.farid.websitebuilder.chat.MemorySync
 import com.farid.websitebuilder.chat.SessionStore
 import com.farid.websitebuilder.chat.TurnRequest
 import com.farid.websitebuilder.keys.KeyPool
@@ -190,6 +191,10 @@ class App : Application() {
                 // Push local-only chats/tombstones the restore could
                 // not cover (ChatSync hook: restore, then syncAll).
                 runCatching { chatSync.scheduleSyncAll() }
+                // Cross-chat memory (memories/lessons/goals) sync,
+                // same restore moments as chats: process start and
+                // sign-in. Local-first; signed-out it no-ops.
+                runCatching { MemorySync(this@App).syncNow() }
                 runCatching { broadcastSessionsChanged() }
                 synchronized(restoreLock) {
                     if (!restoreRerun) {

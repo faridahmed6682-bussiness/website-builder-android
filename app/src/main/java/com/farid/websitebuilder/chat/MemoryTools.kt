@@ -697,6 +697,126 @@ class MemoryToolStore(
             sb.toString().trimEnd().take(maxChars.coerceAtLeast(0))
         }
 
+    // ------------------------------------------------------------ sync seam
+
+    /**
+     * All syncable rows (memories/lessons/goals) for [ownerUidHash],
+     * uncapped by the read limit. Reminders are deliberately NOT
+     * syncable: pending/fired/delivered state is device-local
+     * scheduling truth, and syncing it would double-fire on two
+     * devices. Signed out exports nothing.
+     */
+    fun exportForSync(ownerUidHash: String? = null): MemorySyncData =
+        synchronized(LOCK) {
+            val owner = resolveOwner(ownerUidHash)
+            if (owner.isBlank()) return@synchronized MemorySyncData()
+            val doc = loadForOwnerLocked(owner)
+            MemorySyncData(
+                memories = doc.memories.filter { it.ownerUidHash == owner },
+                lessons = doc.lessons.filter { it.ownerUidHash == owner },
+                goals = doc.goals.filter { it.ownerUidHash == owner },
+            )
+        }
+
+    /**
+     * Replace ONLY [ownerUidHash]'s memories/lessons/goals with the
+     * merged sync result, atomically. Other owners' rows and every
+     * reminder ride along untouched. Defence in depth, independent
+     * of the caller's merge: foreign/unstamped rows, secret-shaped
+     * rows and blank rows are dropped, stamps are clamped to now
+     * (a future stamp must not win every later merge), duplicate
+     * ids keep the newest, and the per-owner caps re-apply.
+     * Returns what was actually stored.
+     */
+    fun importMergedForSync(
+        data: MemorySyncData,
+        ownerUidHash: String? = null,
+    ): MemorySyncData = synchronized(LOCK) {
+        val owner = requireOwner(ownerUidHash)
+        val now = clock()
+        fun secretFree(vararg fields: String): Boolean =
+            fields.all { field ->
+                field.isBlank() || runCatching {
+                    refuseSecrets(field, "memory")
+                }.isSuccess
+            }
+        fun stamp(ms: Long): Long = ms.coerceIn(0L, now)
+        val memories = data.memories
+            .filter { it.ownerUidHash == owner && it.id.isNotBlank() }
+            .map {
+                it.copy(
+                    text = it.text.trim().take(MAX_MEMORY_CHARS),
+                    category = it.category.trim().take(MAX_CATEGORY_CHARS),
+                    createdAtMs = stamp(it.createdAtMs),
+                    updatedAtMs = stamp(it.updatedAtMs),
+                )
+            }
+            .filter {
+                it.text.isNotBlank() &&
+                    secretFree(it.id, it.text, it.category)
+            }
+            .groupBy { it.id }.values
+            .map { rows -> rows.maxByOrNull { it.updatedAtMs }!! }
+            .sortedWith(
+                compareByDescending<MemoryEntry> { it.pinned }
+                    .thenByDescending { it.updatedAtMs },
+            )
+            .take(maxMemories)
+            .sortedBy { it.createdAtMs }
+        val lessons = data.lessons
+            .filter { it.ownerUidHash == owner && it.id.isNotBlank() }
+            .map {
+                it.copy(
+                    text = it.text.trim().take(MAX_LESSON_CHARS),
+                    context = it.context.trim().take(MAX_CONTEXT_CHARS),
+                    createdAtMs = stamp(it.createdAtMs),
+                    updatedAtMs = stamp(it.updatedAtMs),
+                )
+            }
+            .filter {
+                it.text.isNotBlank() &&
+                    secretFree(it.id, it.text, it.context)
+            }
+            .groupBy { it.id }.values
+            .map { rows -> rows.maxByOrNull { it.updatedAtMs }!! }
+            .sortedByDescending { it.updatedAtMs }
+            .take(maxLessons)
+            .sortedBy { it.createdAtMs }
+        val goals = data.goals
+            .filter { it.ownerUidHash == owner && it.id.isNotBlank() }
+            .map {
+                it.copy(
+                    title = it.title.trim().take(MAX_GOAL_TITLE_CHARS),
+                    detail = it.detail.trim().take(MAX_GOAL_DETAIL_CHARS),
+                    createdAtMs = stamp(it.createdAtMs),
+                    updatedAtMs = stamp(it.updatedAtMs),
+                )
+            }
+            .filter {
+                it.title.isNotBlank() &&
+                    secretFree(it.id, it.title, it.detail)
+            }
+            .groupBy { it.id }.values
+            .map { rows -> rows.maxByOrNull { it.updatedAtMs }!! }
+            .sortedWith(
+                compareBy<GoalEntry> { it.status.ordinal }
+                    .thenByDescending { it.updatedAtMs },
+            )
+            .take(maxGoals)
+        val doc = loadForOwnerLocked(owner)
+        val merged = Doc(
+            memories = (doc.memories.filter { it.ownerUidHash != owner } +
+                memories).toMutableList(),
+            lessons = (doc.lessons.filter { it.ownerUidHash != owner } +
+                lessons).toMutableList(),
+            goals = (doc.goals.filter { it.ownerUidHash != owner } +
+                goals).toMutableList(),
+            reminders = doc.reminders,
+        )
+        writeLocked(merged)
+        MemorySyncData(memories, lessons, goals)
+    }
+
     /**
      * Ids are 8 hex chars of a UUID; at hundreds of rows a collision
      * is plausible and a duplicate id breaks cancel/update-by-id
@@ -1564,6 +1684,13 @@ class MemoryToolExecutor(
      * passes the Firebase-backed resolver.
      */
     private val currentOwnerHash: () -> String? = { null },
+    /**
+     * Fired after a successful syncable mutation (memory/lesson/
+     * goal save) so wiring can debounce a cloud sync. Local save
+     * already landed; a throwing hook never fails the tool.
+     * Reminders do not fire it — they are device-local.
+     */
+    private val onSyncableMutation: () -> Unit = {},
 ) {
     /**
      * Effective owner: explicit [explicit] wins ("" = the turn was
@@ -1601,7 +1728,7 @@ class MemoryToolExecutor(
                     "reminders.",
             )
         }
-        return when (toolName) {
+        val result = when (toolName) {
             MemoryTools.SAVE_MEMORY -> saveMemory(args, owner)
             MemoryTools.READ_MEMORY -> readMemory(args, owner)
             MemoryTools.SAVE_LESSON -> saveLesson(args, owner)
@@ -1615,6 +1742,13 @@ class MemoryToolExecutor(
                 "Unknown memory tool: $toolName",
             )
         }
+        if (toolName == MemoryTools.SAVE_MEMORY ||
+            toolName == MemoryTools.SAVE_LESSON ||
+            toolName == MemoryTools.SAVE_GOAL
+        ) {
+            runCatching { onSyncableMutation() }
+        }
+        return result
     }
 
     /**
@@ -1979,6 +2113,7 @@ object MemoryTools {
             store = MemoryToolStore(appContext),
             scheduler = WorkManagerReminderScheduler(appContext),
             currentOwnerHash = { ChatSync.currentOwnerHashOrNull() },
+            onSyncableMutation = { MemorySync.schedule(appContext) },
         )
         runCatching { executor.reschedulePending() }
         return executor
