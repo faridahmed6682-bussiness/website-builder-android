@@ -658,7 +658,10 @@ object Notifications {
          * dismissing that transient foreground notification must never
          * clear a live checkpoint.
          */
-        clearCheckpointOnDismiss: Boolean = true
+        clearCheckpointOnDismiss: Boolean = true,
+        /** Incomplete-finish variant: what paused and why. */
+        title: String = "Work paused",
+        body: String = "Tap to resume"
     ): Notification {
         // The clearCheckpointOnDismiss=false variant IS the
         // ResumeCheckWorker FGS notification (its only caller), so
@@ -678,8 +681,9 @@ object Notifications {
             .setSmallIcon(R.drawable.ic_stat_notification)
             .setLargeIcon(AvatarStore.notificationLargeIcon(context, name = name))
             .setSubText(name)
-            .setContentTitle("Work paused")
-            .setContentText("Tap to resume")
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setAutoCancel(true)
             // Avatar/name stay off the lock screen (audit A5): the
             // public version is the generic prompt only.

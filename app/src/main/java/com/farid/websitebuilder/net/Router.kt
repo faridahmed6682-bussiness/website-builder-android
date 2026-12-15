@@ -2644,7 +2644,8 @@ class Router(
         // the only native-tool free lane on every turn that merely
         // offered skill loading.
         private val PRIVATE_TOOL_NAMES = setOf(
-            "read_file", "write_file", "edit_file", "list_files",
+            "read_file", "write_file", "append_file", "edit_file",
+            "list_files",
             "search_files", "delete_file", "delegate_slices",
         )
         private const val RPM_PER_KEY = 15

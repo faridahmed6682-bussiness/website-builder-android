@@ -906,7 +906,9 @@ class SessionStore(private val dir: File) {
             val state = readBuildStateLocked(sessionId)
             val current = state.checkpoint ?: return
             if (!turnId.isNullOrBlank() && current.turnId.isNotBlank() &&
-                current.turnId != turnId
+                !AgentToolPolicy.isSameTurnFamily(
+                    current.turnId, turnId,
+                )
             ) {
                 return
             }
@@ -962,7 +964,8 @@ class SessionStore(private val dir: File) {
         val state = readBuildStateLocked(sessionId)
         val now = System.currentTimeMillis()
         val base = state.checkpoint?.takeIf {
-            it.turnId.isBlank() || turnId.isBlank() || it.turnId == turnId
+            it.turnId.isBlank() || turnId.isBlank() ||
+                AgentToolPolicy.isSameTurnFamily(it.turnId, turnId)
         } ?: BuildCheckpoint(
             sessionId = sessionId, turnId = turnId,
             createdAtMs = now, updatedAtMs = now,
@@ -976,7 +979,18 @@ class SessionStore(private val dir: File) {
             else -> base.phase
         }
         val updated = base.copy(
-            turnId = turnId.ifBlank { base.turnId },
+            // Keep the more specific continuation id: a progress
+            // note under the base job id must not downgrade a
+            // migrated jobId-rN checkpoint back to jobId.
+            turnId = when {
+                turnId.isBlank() -> base.turnId
+                AgentToolPolicy.continuationAttempt(base.turnId) >
+                    AgentToolPolicy.continuationAttempt(turnId) &&
+                    AgentToolPolicy.isSameTurnFamily(
+                        base.turnId, turnId,
+                    ) -> base.turnId
+                else -> turnId
+            },
             phase = phase,
             filesWritten = if (type == BuildEventType.FILE_WRITTEN &&
                 detail.isNotBlank()
@@ -1040,12 +1054,21 @@ class SessionStore(private val dir: File) {
         // A clean DONE checkpoint is not resurrected as interrupted
         // by a late failure note for an older turn.
         if (base.phase == BuildPhase.DONE && turnId.isNotBlank() &&
-            base.turnId.isNotBlank() && base.turnId != turnId
+            base.turnId.isNotBlank() &&
+            !AgentToolPolicy.isSameTurnFamily(base.turnId, turnId)
         ) {
             return base
         }
         val updated = base.copy(
-            turnId = turnId.ifBlank { base.turnId },
+            turnId = when {
+                turnId.isBlank() -> base.turnId
+                AgentToolPolicy.continuationAttempt(base.turnId) >
+                    AgentToolPolicy.continuationAttempt(turnId) &&
+                    AgentToolPolicy.isSameTurnFamily(
+                        base.turnId, turnId,
+                    ) -> base.turnId
+                else -> turnId
+            },
             phase = if (streamEof) {
                 BuildPhase.STREAM_EOF
             } else {
@@ -1106,14 +1129,30 @@ class SessionStore(private val dir: File) {
             return null
         }
         if (!turnId.isNullOrBlank() && current.turnId.isNotBlank() &&
-            current.turnId != turnId
+            !AgentToolPolicy.isSameTurnFamily(
+                current.turnId, turnId,
+            )
         ) {
             return null
         }
         val now = System.currentTimeMillis()
+        val resumeCount = current.resumeCount + 1
         val updated = current.copy(
+            // Migrate the checkpoint to this resume's
+            // continuation identity (jobId-rN): the resumed
+            // turn runs under it, so its incomplete predecessor
+            // row cannot make it a duplicate, and later guards
+            // match by turn family.
+            turnId = if (turnId.isNullOrBlank()) {
+                current.turnId
+            } else {
+                AgentToolPolicy.continuationTurnId(
+                    AgentToolPolicy.baseTurnId(turnId),
+                    resumeCount,
+                )
+            },
             phase = BuildPhase.RESUMING,
-            resumeCount = current.resumeCount + 1,
+            resumeCount = resumeCount,
             updatedAtMs = now,
         ).normalized(now)
         writeBuildStateLocked(
@@ -1144,7 +1183,9 @@ class SessionStore(private val dir: File) {
             val state = readBuildStateLocked(sessionId)
             val current = state.checkpoint ?: return
             if (turnId.isNotBlank() && current.turnId.isNotBlank() &&
-                current.turnId != turnId
+                !AgentToolPolicy.isSameTurnFamily(
+                    current.turnId, turnId,
+                )
             ) {
                 return
             }
@@ -1215,8 +1256,14 @@ class SessionStore(private val dir: File) {
         }
         val now = System.currentTimeMillis()
         val turnId = turnIdOf(message)
+        // Continuation attempts (jobId-rN) are the same build:
+        // files/skills/resumeCount carry over and the checkpoint
+        // turnId migrates to the continuation id.
         val sameTurn = existing != null &&
-            (existing.turnId.isBlank() || existing.turnId == turnId)
+            (existing.turnId.isBlank() ||
+                AgentToolPolicy.isSameTurnFamily(
+                    existing.turnId, turnId,
+                ))
         val files = ArrayList(existing?.filesWritten ?: emptyList())
         val skills = ArrayList(existing?.skillsLoaded ?: emptyList())
         var events = state.events
@@ -1240,7 +1287,7 @@ class SessionStore(private val dir: File) {
                 // site alias logs as OMO exactly like canonical.
                 "delegate_slices", "omo_coordinate" ->
                     log(BuildEventType.OMO, call.summary)
-                "write_file", "edit_file" -> {
+                "write_file", "append_file", "edit_file" -> {
                     val path = args?.optString("path", "")?.trim().orEmpty()
                     if (path.isNotBlank() &&
                         call.status == ToolCallStatus.SUCCEEDED

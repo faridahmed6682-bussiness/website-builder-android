@@ -37,6 +37,12 @@ object AgentTools {
     const val WRITE_FILE = "write_file"
 
     /**
+     * Chunked append to the slice's staging area only (coder):
+     * expected_bytes precondition, idempotent duplicate chunk.
+     */
+    const val APPEND_FILE = "append_file"
+
+    /**
      * Deterministic build check (chat/BuildVerify.kt), read-only:
      * returns findings (paths/lines), never file contents, and
      * never reads secret files. Tester/reviewer only.
@@ -74,7 +80,8 @@ object AgentTools {
         "read_secrets",
         "read_keys",
         // The coordinator's other mutating file tools: a coder writes via
-        // staged `write_file` only, never edits/deletes in place.
+        // staged `write_file`/`append_file` only, never edits/deletes
+        // in place.
         "edit_file",
         "delete_file",
         // Extra-build mutations/external + private-state tools:
@@ -182,6 +189,7 @@ enum class AgentRole(
             AgentTools.LIST_FILES,
             AgentTools.GREP,
             AgentTools.WRITE_FILE,
+            AgentTools.APPEND_FILE,
             AgentTools.READ_SKILL,
             AgentTools.LIST_SKILLS,
             // Staged assigned-file edits only (Wiring seeds the
@@ -325,7 +333,15 @@ fun systemPromptFor(
             delete any other file; if you need a change outside your set, say
             so in your summary instead of doing it. No placeholders, no TODO
             stubs, no truncated files. If a file already exists, keep what the
-            contracts require and rewrite the rest cleanly. If you inspect
+            contracts require and rewrite the rest cleanly. Keep one
+            write_file/append_file call to about 12,000 chars: build a
+            bigger file in chunks (write_file the first chunk, then
+            append_file each next chunk with expected_bytes = the
+            file's current size from the last result; resending the
+            exact last chunk is an idempotent no-op). Split any file
+            over about 300 lines into components/modules instead of
+            one giant file, and never rewrite a file with identical
+            content — that makes no progress. If you inspect
             your assigned files and they already satisfy the slice, write
             nothing and start your summary with a line containing exactly
             NO_CHANGE_NEEDED, then say what you verified — that settles as

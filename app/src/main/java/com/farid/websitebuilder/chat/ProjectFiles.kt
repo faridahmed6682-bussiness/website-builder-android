@@ -32,6 +32,27 @@ data class ProjectSearchResult(
     val truncated: Boolean,
 )
 
+/** Size / line count / content hash of one project file. */
+data class ProjectFileStats(
+    val path: String,
+    val sizeBytes: Long,
+    val lineCount: Int,
+    /** Full lowercase SHA-256 hex of the file bytes. */
+    val sha256: String,
+)
+
+/**
+ * Result of [ProjectFiles.append]: the file after the call plus
+ * whether this exact chunk had already landed (idempotent retry —
+ * nothing was appended twice).
+ */
+data class ProjectAppendResult(
+    val info: ProjectFileInfo,
+    val stats: ProjectFileStats,
+    val appendedBytes: Int,
+    val alreadyApplied: Boolean,
+)
+
 data class SearchMatch(
     val path: String,
     /** 1-based. */
@@ -330,14 +351,17 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
      * race): length check then readBytes() could read unbounded
      * if the file grew between check and read. Null = too large.
      */
-    private fun readBytesCapped(file: File): ByteArray? {
+    private fun readBytesCapped(
+        file: File,
+        capBytes: Int = MAX_READ_BYTES,
+    ): ByteArray? {
         val out = java.io.ByteArrayOutputStream()
         file.inputStream().use { input ->
             val buffer = ByteArray(64 * 1024)
             while (true) {
                 val read = input.read(buffer)
                 if (read < 0) break
-                if (out.size() + read > MAX_READ_BYTES) return null
+                if (out.size() + read > capBytes) return null
                 out.write(buffer, 0, read)
             }
         }
@@ -418,6 +442,17 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
         ) {
             throwIfSecret(path, checked)
         }
+        // Identical rewrite short-circuit: the file already holds
+        // exactly these bytes, so renaming a copy over it would
+        // only churn mtime and read as progress when nothing
+        // changed. All secret/symlink/.git guards above have
+        // already run, so this never blesses a secret target.
+        if (checked.isFile && checked.length() == bytes.size.toLong()) {
+            val current = readBytesCapped(checked, MAX_WRITE_BYTES)
+            if (current != null && current.contentEquals(bytes)) {
+                return infoOf(checked)
+            }
+        }
         // Total-project quota (M9): unbounded 2 MB files must not
         // fill the phone. Replacing a file only pays the growth.
         val existingBytes = if (checked.isFile) checked.length() else 0L
@@ -459,6 +494,251 @@ class ProjectFiles(rootDir: File, createRoot: Boolean = true) {
                 (total - existingBytes + bytes.size) to at
         }
         infoOf(checked)
+    }
+
+    /**
+     * SHA-256 hex of [path]'s current bytes, or null when the file
+     * is missing, a folder, secret-shaped, or larger than a write
+     * could have produced. Never an existence/content oracle for
+     * secret files: those read as null exactly like a missing file,
+     * and the caller's write then hits the normal secret refusal.
+     * The loop guard compares this against a write_file payload
+     * hash: equal means the write is a no-op, different means the
+     * write is real disk progress (an A-B-A revert included).
+     */
+    fun contentHash(path: String): String? = synchronized(lock) {
+        val file = runCatching { resolve(path) }.getOrNull()
+            ?: return null
+        val rawSegments = runCatching { segmentsOf(path) }.getOrNull()
+            ?: return null
+        if (isSecretSegments(rawSegments) ||
+            isSecretSegments(relative(file).split('/'))
+        ) {
+            return null
+        }
+        if (!file.isFile || file.length() > MAX_WRITE_BYTES) {
+            return null
+        }
+        runCatching {
+            val digest = java.security.MessageDigest
+                .getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    total += read
+                    if (total > MAX_WRITE_BYTES) return null
+                    digest.update(buffer, 0, read)
+                }
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        }.getOrNull()
+    }
+
+    /**
+     * Size, line count and SHA-256 of [path], or null when it is
+     * missing / a folder / secret-shaped. Tool results carry these
+     * so the model can see exactly what landed (and chain the next
+     * append chunk's expected_bytes) without re-reading the file.
+     */
+    fun stats(path: String): ProjectFileStats? = synchronized(lock) {
+        val file = runCatching { resolve(path) }.getOrNull()
+            ?: return null
+        val rawSegments = runCatching { segmentsOf(path) }.getOrNull()
+            ?: return null
+        if (isSecretSegments(rawSegments) ||
+            isSecretSegments(relative(file).split('/'))
+        ) {
+            return null
+        }
+        if (!file.isFile) return null
+        runCatching {
+            val digest = java.security.MessageDigest
+                .getInstance("SHA-256")
+            var size = 0L
+            var newlines = 0L
+            var lastByte = -1
+            file.inputStream().use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    digest.update(buffer, 0, read)
+                    size += read
+                    for (i in 0 until read) {
+                        if (buffer[i] == '\n'.code.toByte()) newlines++
+                    }
+                    if (read > 0) lastByte = buffer[read - 1].toInt()
+                }
+            }
+            ProjectFileStats(
+                path = relative(file),
+                sizeBytes = size,
+                lineCount = lineCountOf(size, newlines, lastByte),
+                sha256 = digest.digest()
+                    .joinToString("") { "%02x".format(it) },
+            )
+        }.getOrNull()
+    }
+
+    /**
+     * Append one chunk to [path] (creating it when absent and
+     * [expectedBytes] is 0), for building a large file in pieces
+     * instead of one giant write_file the model then rewrites
+     * whole. [expectedBytes] is a precondition: the file's current
+     * size must equal it, so chunks land strictly in order and a
+     * lost/duplicated round is caught instead of corrupting the
+     * file. The one exception is an exact duplicate of the last
+     * chunk (current size == expected + chunk size and the tail
+     * matches): that is an idempotent retry of a chunk that
+     * already landed, reported as already-applied with nothing
+     * appended twice. The result is written atomically through
+     * [write] (temp file + rename), so every secret / symlink /
+     * .git / quota guard of a normal write applies; secret files
+     * are refused outright here (appending to one, or creating
+     * one in chunks, is never legitimate — a first `.env` goes
+     * through write_file). The whole file stays within
+     * [MAX_WRITE_BYTES]: past that, split into components/files.
+     */
+    fun append(
+        path: String,
+        content: String,
+        expectedBytes: Long,
+    ): ProjectAppendResult = synchronized(lock) {
+        requireLiveRoot()
+        if (expectedBytes < 0L) {
+            throw ProjectFileException(
+                "expected_bytes must be 0 or more, got $expectedBytes.",
+            )
+        }
+        val chunkBytes = content.toByteArray(Charsets.UTF_8)
+        if (chunkBytes.size > MAX_WRITE_BYTES) {
+            throw ProjectFileException(
+                "Chunk is ${chunkBytes.size} bytes " +
+                    "(limit $MAX_WRITE_BYTES); send smaller chunks " +
+                    "(about 12,000 chars per append_file call).",
+            )
+        }
+        val file = resolve(path)
+        throwIfGitPath(path, file)
+        throwIfSymlinkToSecret(path)
+        throwIfSymlinkComponent(path)
+        // Before the exists check (no existence oracle), and with
+        // no new-secret allowance: see the doc above.
+        throwIfSecret(path, file)
+        if (file.isDirectory) throw ProjectFileException("$path is a folder.")
+        val currentBytes = if (file.isFile) file.length() else 0L
+        if (currentBytes > MAX_WRITE_BYTES) {
+            throw ProjectFileException(
+                "$path is already $currentBytes bytes " +
+                    "(limit $MAX_WRITE_BYTES); split it into " +
+                    "smaller files/components instead of appending.",
+            )
+        }
+        val existing = if (file.isFile) {
+            readBytesCapped(file, MAX_WRITE_BYTES)
+                ?: throw ProjectFileException(
+                    "$path grew past the append limit " +
+                        "($MAX_WRITE_BYTES bytes).",
+                )
+        } else {
+            ByteArray(0)
+        }
+        // Idempotent duplicate chunk: this exact chunk is already
+        // the file's tail at exactly the expected offset.
+        if (chunkBytes.isNotEmpty() &&
+            currentBytes == expectedBytes + chunkBytes.size &&
+            existing.copyOfRange(
+                expectedBytes.toInt(), existing.size,
+            ).contentEquals(chunkBytes)
+        ) {
+            val stats = statsOfBytes(relative(file), existing)
+            return ProjectAppendResult(
+                info = infoOf(file),
+                stats = stats,
+                appendedBytes = 0,
+                alreadyApplied = true,
+            )
+        }
+        if (currentBytes != expectedBytes) {
+            throw ProjectFileException(
+                "append_file expected_bytes mismatch for $path: " +
+                    "the file is currently $currentBytes bytes, " +
+                    "but expected_bytes was $expectedBytes, so " +
+                    "nothing was appended. Chunks must land in " +
+                    "order: if your last chunk already landed, do " +
+                    "not resend it; send the NEXT chunk with " +
+                    "expected_bytes=$currentBytes. If unsure what " +
+                    "is in the file, read_file it first.",
+            )
+        }
+        if (currentBytes + chunkBytes.size > MAX_WRITE_BYTES) {
+            throw ProjectFileException(
+                "Appending ${chunkBytes.size} bytes would make " +
+                    "$path ${currentBytes + chunkBytes.size} bytes " +
+                    "(limit $MAX_WRITE_BYTES); split the rest " +
+                    "into another file/component.",
+            )
+        }
+        if (chunkBytes.isEmpty()) {
+            // Empty chunk at the right offset: a no-op success so
+            // a model that sends a final empty chunk is not
+            // punished; it reports the current stats.
+            val info = if (file.isFile) {
+                infoOf(file)
+            } else {
+                write(path, "")
+            }
+            return ProjectAppendResult(
+                info = info,
+                stats = statsOfBytes(relative(file), existing),
+                appendedBytes = 0,
+                alreadyApplied = true,
+            )
+        }
+        val existingText = decodeUtf8Strict(existing, path)
+        val info = write(path, existingText + content)
+        ProjectAppendResult(
+            info = info,
+            stats = statsOfBytes(
+                info.path, existing + chunkBytes,
+            ),
+            appendedBytes = chunkBytes.size,
+            alreadyApplied = false,
+        )
+    }
+
+    private fun statsOfBytes(
+        path: String,
+        bytes: ByteArray,
+    ): ProjectFileStats {
+        val digest = java.security.MessageDigest
+            .getInstance("SHA-256").digest(bytes)
+        var newlines = 0L
+        for (byte in bytes) {
+            if (byte == '\n'.code.toByte()) newlines++
+        }
+        return ProjectFileStats(
+            path = path,
+            sizeBytes = bytes.size.toLong(),
+            lineCount = lineCountOf(
+                bytes.size.toLong(), newlines,
+                if (bytes.isEmpty()) -1 else bytes.last().toInt(),
+            ),
+            sha256 = digest.joinToString("") { "%02x".format(it) },
+        )
+    }
+
+    private fun lineCountOf(
+        sizeBytes: Long,
+        newlines: Long,
+        lastByte: Int,
+    ): Int = when {
+        sizeBytes == 0L -> 0
+        lastByte == '\n'.code -> newlines.toInt()
+        else -> (newlines + 1).toInt()
     }
 
     /**

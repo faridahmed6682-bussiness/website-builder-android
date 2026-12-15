@@ -286,6 +286,7 @@ object WorkingPanelData {
      */
     fun toolLabelBn(toolName: String): String = when (toolName.trim().lowercase()) {
         "write_file" -> "Write file"
+        "append_file" -> "Append file"
         "edit_file" -> "Edit file"
         "read_file" -> "Read file"
         "list_files" -> "List files"

@@ -16,6 +16,7 @@ import androidx.annotation.Keep
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.farid.websitebuilder.R
+import com.farid.websitebuilder.chat.AgentToolPolicy
 import com.farid.websitebuilder.chat.BuildEventType
 import com.farid.websitebuilder.chat.BuildPhase
 import com.farid.websitebuilder.chat.SessionStore
@@ -63,7 +64,18 @@ data class AgentJob(
      * and passed through to the turn's system prompt. Null on a
      * fresh job. In-memory only — see class doc.
      */
-    val resumePrompt: String? = null
+    val resumePrompt: String? = null,
+    /**
+     * Continuation turn identity for a resumed job
+     * (`jobId-rN`, set by the service from the build
+     * checkpoint's migrated turnId). The runner uses it as the
+     * turn's idempotency key so the original attempt's
+     * incomplete row cannot make the resume a duplicate that
+     * never executes. In-memory only, like [resumePrompt]:
+     * never written to checkpoint/queue/intent — a later
+     * process re-derives it from the checkpoint resume count.
+     */
+    val continuationId: String? = null
 )
 
 sealed interface AgentTurnOutcome {
@@ -71,6 +83,18 @@ sealed interface AgentTurnOutcome {
     /** The turn paused for a user decision; surfaced as a high-priority alert. */
     data class NeedsInput(val question: String) : AgentTurnOutcome
     data class Failed(val message: String) : AgentTurnOutcome
+
+    /**
+     * The turn stopped incomplete (loop_detected / max_rounds /
+     * deadline_exceeded / truncated / tool_timeout): work so
+     * far is saved, the checkpoint + pending turn are retained
+     * interrupted, and a resume notification is posted. Never
+     * reported as Done.
+     */
+    data class Incomplete(
+        val message: String,
+        val finishReason: String = "",
+    ) : AgentTurnOutcome
 }
 
 /**
@@ -1277,7 +1301,7 @@ object BuildProgressClassifier {
             "delegate_slices", "omo_coordinate" -> listOf(
                 Note(BuildEventType.OMO, rest),
             )
-            "write_file", "edit_file" -> {
+            "write_file", "append_file", "edit_file" -> {
                 val path = rest.substringBefore(' ')
                 if (path.isBlank()) {
                     emptyList()
@@ -2211,10 +2235,16 @@ class AgentWorkService : Service() {
         // left the model restarting blind from history.
         lastBuildNoteKey = ""
         var resumePrompt: String? = null
+        var continuationId: String? = null
         job.chatId?.takeIf { it.isNotBlank() }?.let { chatId ->
             runCatching {
                 buildStore.beginBuildResume(chatId, job.jobId)?.let { cp ->
                     resumePrompt = cp.resumePrompt()
+                    // Checkpoint turnId migrated to jobId-rN by
+                    // beginBuildResume: run under that identity.
+                    continuationId = cp.turnId.takeIf {
+                        it.isNotBlank() && it != job.jobId
+                    }
                     logBuildEvent(
                         chatId, job.jobId,
                         BuildEventType.CHECKPOINT_RESUME,
@@ -2226,10 +2256,15 @@ class AgentWorkService : Service() {
                 }
             }
         }
-        val runJob = if (resumePrompt.isNullOrBlank()) {
+        val runJob = if (resumePrompt.isNullOrBlank() &&
+            continuationId == null
+        ) {
             job
         } else {
-            job.copy(resumePrompt = resumePrompt)
+            job.copy(
+                resumePrompt = resumePrompt,
+                continuationId = continuationId,
+            )
         }
         publishStateLocked(true, job.jobId, job.chatId, job.label)
         acquireWakeLock()
@@ -2377,7 +2412,9 @@ class AgentWorkService : Service() {
                     is AgentTurnOutcome.NeedsInput -> {
                         buildStore.buildCheckpoint(chatId)?.let { cp ->
                             if (cp.turnId.isBlank() ||
-                                cp.turnId == job.jobId
+                                AgentToolPolicy.isSameTurnFamily(
+                                    cp.turnId, job.jobId,
+                                )
                             ) {
                                 buildStore.saveBuildCheckpoint(
                                     cp.copy(
@@ -2390,6 +2427,27 @@ class AgentWorkService : Service() {
                             chatId, job.jobId,
                             BuildEventType.CHECKPOINT_SAVED,
                             BuildPhase.QUESTION_PENDING.wire,
+                        )
+                    }
+                    is AgentTurnOutcome.Incomplete -> {
+                        // Incomplete finish: checkpoint stays
+                        // resumable interrupted, never DONE.
+                        buildStore.markBuildInterrupted(
+                            chatId, job.jobId,
+                            streamEof = false,
+                            errorMessage = outcome.message,
+                        )
+                        logBuildEvent(
+                            chatId, job.jobId,
+                            BuildEventType.ERROR,
+                            outcome.finishReason.ifBlank {
+                                outcome.message
+                            },
+                        )
+                        logBuildEvent(
+                            chatId, job.jobId,
+                            BuildEventType.CHECKPOINT_SAVED,
+                            BuildPhase.INTERRUPTED.wire,
                         )
                     }
                     is AgentTurnOutcome.Failed -> {
@@ -2508,6 +2566,37 @@ class AgentWorkService : Service() {
                     getString(R.string.notif_agent_failed_title), outcome.message,
                     clearCheckpointOnDismiss = true,
                     checkpointUpdatedAtMs = now
+                )
+            }
+            is AgentTurnOutcome.Incomplete -> {
+                // Checkpoint retained STATE_INTERRUPTED (slot or
+                // deferred behind the queue, exactly like
+                // Failed) and a resume notification — tapping
+                // it re-runs the job under a continuation
+                // identity. PendingTurn is likewise retained by
+                // the runner (App does not clear it here).
+                val now = System.currentTimeMillis()
+                if (hasQueued) {
+                    addDeferredCappedLocked(
+                        AgentCheckpoint.QueuedJob(
+                            job, AgentCheckpoint.STATE_INTERRUPTED, now
+                        )
+                    )
+                    AgentCheckpoint.saveWithQueue(
+                        this, job, AgentCheckpoint.STATE_INTERRUPTED,
+                        queueEntriesLocked(), now
+                    )
+                } else {
+                    AgentCheckpoint.saveWithQueue(
+                        this, job, AgentCheckpoint.STATE_INTERRUPTED,
+                        deferredJobs.toList(), now
+                    )
+                }
+                Notifications.resumeNotification(
+                    this, job.jobId, job.chatId,
+                    checkpointUpdatedAtMs = now,
+                    title = "Work incomplete — tap to resume",
+                    body = outcome.message,
                 )
             }
         }

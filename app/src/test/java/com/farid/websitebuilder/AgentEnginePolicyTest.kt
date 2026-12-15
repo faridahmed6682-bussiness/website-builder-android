@@ -1788,9 +1788,10 @@ class AgentEnginePolicyTest {
     fun blockedOnlyRoundsStopInsteadOfBurningModelRounds() {
         val script = ConcurrentLinkedQueue<String>()
         script.add(sseTool("c1", ToolDefs.LIST_FILES, "{}"))
-        // Turn cap is 1: every later call is blocked. Three
-        // blocked-only rounds end the turn; no fifth model call.
-        for (i in 2..4) {
+        // Turn cap is 1: every later call is blocked. Four
+        // consecutive no-progress rounds end the turn (nudges /
+        // loop continuations first); no sixth model call.
+        for (i in 2..5) {
             script.add(
                 sseTool(
                     "c$i", ToolDefs.WRITE_FILE,
@@ -1824,8 +1825,9 @@ class AgentEnginePolicyTest {
                 )
             }
             assertEquals("loop_detected", result.finishReason)
-            assertEquals(4, result.rounds)
-            assertEquals(4, bodies.size)
+            assertEquals(5, result.rounds)
+            assertEquals(5, bodies.size)
+            assertTrue(result.isError)
             assertTrue(script.isEmpty())
             assertFalse(File(dir, "f2.txt").exists())
         } finally {

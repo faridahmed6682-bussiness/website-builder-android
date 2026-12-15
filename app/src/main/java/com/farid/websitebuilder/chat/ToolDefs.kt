@@ -38,6 +38,7 @@ object ToolDefs {
 
     const val READ_FILE = "read_file"
     const val WRITE_FILE = "write_file"
+    const val APPEND_FILE = "append_file"
     const val EDIT_FILE = "edit_file"
     const val LIST_FILES = "list_files"
     const val SEARCH_FILES = "search_files"
@@ -140,7 +141,8 @@ object ToolDefs {
 
     /** Tools [AgentEngine] executes itself against the project sandbox. */
     val LOCAL_FILE_TOOLS: Set<String> = setOf(
-        READ_FILE, WRITE_FILE, EDIT_FILE, LIST_FILES, SEARCH_FILES, DELETE_FILE,
+        READ_FILE, WRITE_FILE, APPEND_FILE, EDIT_FILE, LIST_FILES,
+        SEARCH_FILES, DELETE_FILE,
     )
 
     /**
@@ -226,7 +228,8 @@ object ToolDefs {
 
     /** Every real tool name. */
     val ALL_TOOL_NAMES: Set<String> = setOf(
-        READ_FILE, WRITE_FILE, EDIT_FILE, LIST_FILES, SEARCH_FILES, DELETE_FILE,
+        READ_FILE, WRITE_FILE, APPEND_FILE, EDIT_FILE, LIST_FILES,
+        SEARCH_FILES, DELETE_FILE,
         BROWSE_NAVIGATE, BROWSE_SNAPSHOT, BROWSE_READ_TEXT, BROWSE_CLICK,
         BROWSE_TYPE, BROWSE_BACK, BROWSE_FORWARD, BROWSE_RELOAD,
         BROWSE_SCROLL, BROWSE_PRESS_KEY, BROWSE_FIND, BROWSE_HOVER,
@@ -273,7 +276,8 @@ object ToolDefs {
      * second identical call instead of letting it run twice).
      */
     val SIDE_EFFECTING_TOOLS: Set<String> = setOf(
-        WRITE_FILE, EDIT_FILE, DELETE_FILE, DELEGATE_SLICES, ASK_QUESTION,
+        WRITE_FILE, APPEND_FILE, EDIT_FILE, DELETE_FILE,
+        DELEGATE_SLICES, ASK_QUESTION,
         BROWSE_CLICK, BROWSE_TYPE, BROWSE_NAVIGATE, BROWSE_BACK,
         BROWSE_FORWARD, BROWSE_RELOAD, BROWSE_PRESS_KEY,
         BROWSE_HOVER, BROWSE_SCREENSHOT, WEB_FETCH,
@@ -360,7 +364,12 @@ object ToolDefs {
             AgentMode.CODER, AgentMode.GENERAL -> {
                 names.addAll(READ_ONLY_FILE_TOOLS)
                 names.addAll(VERIFY_TOOLS)
-                names.addAll(setOf(WRITE_FILE, EDIT_FILE, DELETE_FILE))
+                names.addAll(
+                    setOf(
+                        WRITE_FILE, APPEND_FILE, EDIT_FILE,
+                        DELETE_FILE,
+                    ),
+                )
                 if (includeBrowser) names.addAll(BROWSER_TOOLS)
                 if (includeGitHub) names.addAll(GITHUB_TOOLS)
                 names.addAll(googleNames)
@@ -710,6 +719,7 @@ object ToolDefs {
     val ARG_KEYS: Map<String, Set<String>> = mapOf(
         READ_FILE to setOf("path", "offset", "limit"),
         WRITE_FILE to setOf("path", "content"),
+        APPEND_FILE to setOf("path", "content", "expected_bytes"),
         EDIT_FILE to setOf("path", "old_text", "new_text", "replace_all"),
         LIST_FILES to setOf("path", "recursive"),
         SEARCH_FILES to setOf("query", "path", "is_regex", "max_results"),
@@ -922,12 +932,55 @@ object ToolDefs {
             WRITE_FILE,
             "Create or overwrite a whole text file in the project, creating " +
                 "parent folders as needed. Prefer edit_file for small changes " +
-                "to an existing file.",
+                "to an existing file. Keep one call to about 12,000 chars: " +
+                "for a bigger file, write the first chunk with write_file, " +
+                "then add the rest with append_file chunks (each about " +
+                "12,000 chars, expected_bytes = the file's current size " +
+                "from the last result). A file over about 300 lines should " +
+                "be split into components/modules instead of one giant " +
+                "file (e.g. a thin src/App.tsx importing src/components/*). " +
+                "Rewriting a file with identical content is a no-op and " +
+                "makes no progress — never resend the same write_file.",
             props(
                 "path" to str("Project-relative file path.", 512),
-                "content" to str("Complete new file content.", 2_000_000),
+                "content" to str(
+                    "Complete new file content (about 12,000 chars " +
+                        "max per call; chunk bigger files with " +
+                        "append_file).",
+                    2_000_000,
+                ),
             ),
             required = listOf("path", "content"),
+        ),
+        tool(
+            APPEND_FILE,
+            "Append one chunk to a project text file (creating it when " +
+                "expected_bytes is 0 and it does not exist yet). Use this " +
+                "to build a large file in pieces: write_file the first " +
+                "chunk (about 12,000 chars), then append_file each next " +
+                "chunk of about 12,000 chars. expected_bytes MUST equal " +
+                "the file's current size in bytes (every write/append " +
+                "result reports it) — chunks land strictly in order, a " +
+                "mismatch appends nothing and reports the real size, and " +
+                "resending the exact last chunk is an idempotent no-op, " +
+                "never a double append. Split files over about 300 " +
+                "lines into components instead of appending forever.",
+            props(
+                "path" to str("Project-relative file path.", 512),
+                "content" to str(
+                    "The next chunk only (about 12,000 chars), " +
+                        "not the whole file again.",
+                    2_000_000,
+                ),
+                "expected_bytes" to int(
+                    "The file's current size in bytes before this " +
+                        "chunk (0 for a new file; afterwards the " +
+                        "size reported by the last write/append " +
+                        "result).",
+                    0, 2_097_152,
+                ),
+            ),
+            required = listOf("path", "content", "expected_bytes"),
         ),
         tool(
             EDIT_FILE,

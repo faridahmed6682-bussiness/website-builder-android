@@ -778,7 +778,16 @@ object BuildScaffold {
                     "src/App.tsx, src/index.css, " +
                     "src/vite-env.d.ts. Replace src/App.tsx " +
                     "with the real UI and add components/pages " +
-                    "under src/ as needed.\n\n",
+                    "under src/ as needed. Keep src/App.tsx " +
+                    "thin: split anything over about 300 " +
+                    "lines into src/components/* (or pages/*) " +
+                    "instead of one giant App.tsx. One " +
+                    "write_file/append_file call carries " +
+                    "about 12,000 chars: write the first " +
+                    "chunk, then append_file the rest with " +
+                    "expected_bytes = the file's current " +
+                    "size from the last result; never rewrite " +
+                    "a whole file with identical content.\n\n",
             )
             append("PARTS:\n")
             append(
@@ -787,8 +796,9 @@ object BuildScaffold {
                     "src/main.tsx, src/index.css (done by app)\n",
             )
             append(
-                "2. App UI — files: src/App.tsx (plus " +
-                    "src/components/*, src/pages/* as planned)\n",
+                "2. App UI — files: src/App.tsx (thin; plus " +
+                    "src/components/*, src/pages/* as planned; " +
+                    "no file over about 300 lines)\n",
             )
         } else {
             append(
@@ -822,7 +832,13 @@ object BuildScaffold {
                     .append(path).append('\n')
             }
             append("\n## Build\n")
-            append("- [ ] Implement the requested UI in src/App.tsx\n")
+            append(
+                "- [ ] Implement the requested UI in " +
+                    "src/App.tsx + src/components/* " +
+                    "(thin App.tsx, no file over about " +
+                    "300 lines; chunk large writes with " +
+                    "append_file + expected_bytes)\n",
+            )
             append("- [ ] Verify imports/exports resolve\n")
         } else {
             append("## Build\n")
@@ -1005,6 +1021,21 @@ object BuildScaffold {
                 append("\nPersisted plan:\n").append(excerpt)
                     .append('\n')
             }
+            append(
+                "\nFile size discipline: one write_file / " +
+                    "append_file call carries about 12,000 " +
+                    "chars. Build a bigger file in chunks — " +
+                    "write_file the first chunk, then " +
+                    "append_file each next chunk with " +
+                    "expected_bytes = the file's current " +
+                    "size (results report bytes/lines/sha256). " +
+                    "Split any file over about 300 lines " +
+                    "into components (thin src/App.tsx " +
+                    "importing src/components/*); never " +
+                    "rewrite a whole file with identical " +
+                    "content — that is a no-op with no " +
+                    "progress.",
+            )
             append(preloadBlock(loaded))
             val namedOnly = skillIds.filter { id ->
                 loaded.none { it.meta.id == id }

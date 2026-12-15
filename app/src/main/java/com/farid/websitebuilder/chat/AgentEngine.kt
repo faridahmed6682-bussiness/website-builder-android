@@ -417,6 +417,14 @@ data class TurnResult(
      * round fell back to a non-training provider.
      */
     val trainsOnPrompts: Boolean = false,
+    /**
+     * True when the persisted assistant row is an error/incomplete
+     * row (error, or an incomplete finish: loop_detected /
+     * max_rounds / deadline_exceeded / truncated / tool_timeout,
+     * including a duplicate return of such a row). Callers must
+     * not report these as Done or clear the resume checkpoint.
+     */
+    val isError: Boolean = false,
     /** Set when the turn paused on ask_question with no answer yet. */
     val pendingQuestion: String? = null,
     val pendingOptions: List<String> = emptyList(),
@@ -656,8 +664,12 @@ class AgentEngine(
             // the hashed slot is cleared.
             if (prefs.getString(cpPrefix(sessionId) + "session_id", null) ==
                 sessionId &&
-                prefs.getString(cpPrefix(sessionId) + "turn_id", null) ==
-                turnId
+                AgentToolPolicy.isSameTurnFamily(
+                    prefs.getString(
+                        cpPrefix(sessionId) + "turn_id", null,
+                    ) ?: "",
+                    turnId,
+                )
             ) {
                 for (suffix in CP_SUFFIXES) {
                     editor.remove(cpPrefix(sessionId) + suffix)
@@ -676,7 +688,10 @@ class AgentEngine(
         // turn's finish must not erase a newer turn's checkpoint.
         runCatching {
             val store = workspaceStore ?: return@runCatching
-            if (store.checkpoint(sessionId)?.turnId == turnId) {
+            val storedTurnId = store.checkpoint(sessionId)?.turnId
+            if (storedTurnId != null &&
+                AgentToolPolicy.isSameTurnFamily(storedTurnId, turnId)
+            ) {
                 store.markTurnFinished(sessionId)
             }
         }
@@ -961,32 +976,56 @@ class AgentEngine(
             // an error row with NO tool calls (provider failed
             // before anything ran) may retry for real.
             val clientTurnId = request.clientTurnId?.takeIf { it.isNotBlank() }
+            // Resume continuation identity (jobId-rN): a resumed
+            // job re-runs under a fresh continuation id so the
+            // incomplete assistant row of the original attempt
+            // does not make this a duplicate that never executes.
+            // It only counts as a continuation when the base
+            // turn's rows actually exist; a first-time id that
+            // merely ends in -r1 is an ordinary turn.
+            var continuationBaseId: String? = null
             if (clientTurnId != null) {
                 // Store lookup beyond the supplied window (M3c):
                 // App passes only the last 40 messages, so a resume
                 // after 40+ intervening messages re-executed side
                 // effects. Merge this turn's stored rows from the
                 // store when the window misses them.
+                val baseCandidate =
+                    AgentToolPolicy.baseTurnId(clientTurnId)
+                        .takeIf { it != clientTurnId }
+                val wantedIds = buildSet {
+                    add("user-$clientTurnId")
+                    add("assistant-$clientTurnId")
+                    if (baseCandidate != null) {
+                        add("user-$baseCandidate")
+                        add("assistant-$baseCandidate")
+                    }
+                }
                 val idempotencyHistory =
-                    if (request.history.any {
-                            it.id == "user-$clientTurnId" ||
-                                it.id == "assistant-$clientTurnId"
-                        }
-                    ) {
+                    if (request.history.any { it.id in wantedIds }) {
                         request.history
                     } else {
                         val storedRows = runCatching {
                             sessions?.messages(request.sessionId)
                                 .orEmpty()
-                                .filter {
-                                    it.id == "user-$clientTurnId" ||
-                                        it.id == "assistant-$clientTurnId"
-                                }
+                                .filter { it.id in wantedIds }
                         }.getOrDefault(emptyList())
                         request.history + storedRows
                     }
+                if (baseCandidate != null &&
+                    idempotencyHistory.any {
+                        it.id == "user-$baseCandidate" ||
+                            it.id == "assistant-$baseCandidate"
+                    }
+                ) {
+                    continuationBaseId = baseCandidate
+                }
                 val storedUser = idempotencyHistory.lastOrNull {
                     it.id == "user-$clientTurnId"
+                } ?: continuationBaseId?.let { base ->
+                    idempotencyHistory.lastOrNull {
+                        it.id == "user-$base"
+                    }
                 }
                 val promptMismatch = storedUser != null && (
                     (storedUser.sessionId.isNotBlank() &&
@@ -1001,6 +1040,7 @@ class AgentEngine(
                     return TurnResult(
                         turnId = turnId, text = message, rounds = 0,
                         toolCalls = emptyList(), finishReason = "error",
+                        isError = true,
                     )
                 }
                 val done = idempotencyHistory.lastOrNull {
@@ -1039,8 +1079,10 @@ class AgentEngine(
                     }
                     // Finished duplicate: a stale checkpoint for
                     // this turn must not offer a resume (L1).
-                    // Question-pending keeps its checkpoint.
-                    if (pending == null) {
+                    // Question-pending keeps its checkpoint, and
+                    // so does an incomplete/error row: its resume
+                    // is still owed (under a continuation id).
+                    if (pending == null && !done.isError) {
                         clearCheckpointFor(request.sessionId, turnId)
                     }
                     emit(AgentEvent.done(request.sessionId, turnId))
@@ -1055,6 +1097,7 @@ class AgentEngine(
                             "duplicate"
                         },
                         model = done.model,
+                        isError = done.isError,
                         pendingQuestion = pending,
                         pendingOptions = pendingOptions,
                     )
@@ -1063,7 +1106,16 @@ class AgentEngine(
             if (request.persist) {
                 val userMessageId = clientTurnId?.let { "user-$it" }
                 val alreadyPersisted = userMessageId != null &&
-                    request.history.any { it.id == userMessageId }
+                    (request.history.any { it.id == userMessageId } ||
+                        // Continuation of an earlier attempt: the
+                        // original user row already stands for
+                        // this ask; appending it again would stack
+                        // a duplicate user bubble per resume.
+                        continuationBaseId?.let { base ->
+                            request.history.any {
+                                it.id == "user-$base"
+                            }
+                        } == true)
                 if (!alreadyPersisted) {
                     runCatching {
                         sessions?.appendMessage(
@@ -1151,6 +1203,28 @@ class AgentEngine(
             // returns a cheap execution loop to the coding chain.
             var escalatedToCoding = false
             var pendingEscalationNote: String? = null
+            // Escalate the rest of the turn to the coding chain
+            // (Hydrogen first) once; shared by the 3-failure path
+            // and loop continuations. PLANNING turns (already
+            // Hydrogen every round) and free-lane turns cannot
+            // escalate — claiming a switch that cannot happen
+            // would be dishonest, so they get the note only. A
+            // CODING turn's execution rounds run CHEAP (net H2),
+            // so it escalates like CHEAP/CHAT.
+            fun escalateTierOnce(): Boolean {
+                val escalate = !casualDirect &&
+                    !config.preferFree && !escalatedToCoding &&
+                    effectiveTaskClass in setOf(
+                        TaskClass.CHEAP, TaskClass.CHAT,
+                        TaskClass.CODING,
+                    )
+                if (escalate) {
+                    escalatedToCoding = true
+                    effectiveTaskClass = TaskClass.CODING
+                    effectiveExplicitModel = null
+                }
+                return escalate
+            }
 
             // Mode gates the toolset (audit C2) and handler presence
             // gates each group (audit M8): advertised == dispatchable.
@@ -1435,7 +1509,10 @@ class AgentEngine(
                 request.history.filterIndexed { index, message ->
                     val isStoredPrompt = message.role ==
                         MessageRole.USER &&
-                        message.id == "user-$clientTurnId"
+                        (message.id == "user-$clientTurnId" ||
+                            (continuationBaseId != null &&
+                                message.id ==
+                                "user-$continuationBaseId"))
                     val isTrailingEcho = index ==
                         request.history.lastIndex &&
                         message.role == MessageRole.USER &&
@@ -1473,15 +1550,25 @@ class AgentEngine(
             val unavailableSignatureCounts = HashMap<String, Int>()
             val failedSignatureCounts = HashMap<String, Int>()
             val callSignatureResults = HashMap<String, String>()
-            var blockedDuplicateCount = 0
-            // Consecutive rounds where EVERY call was blocked
-            // without running (turn cap, repair cap, duplicates):
-            // the model gets the blocked results and a chance to
-            // summarise, but three such rounds in a row means it
-            // will not, and each extra round burns a full model
-            // call up to maxRounds. Plan-first blocks alone can
-            // never reach this (their own cap lets writes run).
-            var blockedOnlyRounds = 0
+            // Progress-aware loop state. A round makes progress
+            // when at least one call actually ran and succeeded
+            // with an effect (a growing append chunk, a changed
+            // write, a read, a verify...). Identical-write
+            // no-ops, already-applied append chunks, blocked
+            // duplicates and failed calls are not progress, but
+            // they only count against the turn when the WHOLE
+            // round made none — batch duplicates beside real
+            // work never kill the turn. Stop only after
+            // MAX_NO_PROGRESS_ROUNDS consecutive such rounds,
+            // with escalating nudges / loop continuations first.
+            var noProgressRounds = 0
+            var loopContinuationsUsed = 0
+            // Per-path hashes of successful write_file payloads,
+            // for the oscillation guard: A-B-A (one revert) is
+            // legitimate disk progress, flipping straight back
+            // to B (A-B-A-B) is a loop, not progress.
+            val writeHashHistory =
+                HashMap<String, MutableList<String>>()
             // Plan-first gate state (parity I): satisfied by plan
             // text or a plan step that has actually run;
             // blocks are capped so a model that never plans still
@@ -1901,7 +1988,12 @@ class AgentEngine(
                                         "what you already said — and " +
                                         "finish the remaining work, " +
                                         "issuing any tool calls still " +
-                                        "needed.]"
+                                        "needed. Keep each file call " +
+                                        "to about 12,000 chars: use " +
+                                        "append_file chunks with " +
+                                        "expected_bytes for a large " +
+                                        "file instead of one giant " +
+                                        "write_file.]"
                                 } else {
                                     val names = result.toolCalls
                                         .take(config.maxToolCallsPerRound)
@@ -1923,8 +2015,15 @@ class AgentEngine(
                                         " were NOT run — their " +
                                         "arguments may be incomplete. " +
                                         "Re-issue them complete, in " +
-                                        "smaller pieces (split large " +
-                                        "file writes), then continue.]"
+                                        "smaller pieces: about " +
+                                        "12,000 chars per call, " +
+                                        "write_file the first chunk " +
+                                        "then append_file the rest " +
+                                        "with expected_bytes = the " +
+                                        "file's current size; split " +
+                                        "files over about 300 lines " +
+                                        "into components. Then " +
+                                        "continue.]"
                                 },
                             ),
                         )
@@ -2265,8 +2364,7 @@ class AgentEngine(
                 // as CANCELLED, so persisted history never silently
                 // drops calls the model issued.
                 var nextUnrecorded = 0
-                var batchBlockedCount = 0
-                var batchExecutedCount = 0
+                var batchProgressCount = 0
                 try {
                     for ((index, call) in calls.withIndex()) {
                         nextUnrecorded = index
@@ -2280,7 +2378,6 @@ class AgentEngine(
                             // Blocked calls count toward the turn
                             // cap too (H4/M6): they are not free.
                             executedCallCount++
-                            batchBlockedCount++
                             recordSkippedCalls(
                                 calls, index, reason, executed,
                                 onlyIndex = index,
@@ -2291,6 +2388,56 @@ class AgentEngine(
                                     call.id,
                                     truncateToolResult(
                                         reason, config.maxToolResultChars,
+                                    ),
+                                ),
+                            )
+                            nextUnrecorded = index + 1
+                        }
+
+                        // Record a no-op call (identical write_file
+                        // already on disk): SUCCEEDED with an
+                        // informative result, not executed, and
+                        // not progress — the model learns the file
+                        // already holds exactly this and must
+                        // change strategy instead of resending it.
+                        fun recordNoOp(reason: String) {
+                            executedCallCount++
+                            val now = System.currentTimeMillis()
+                            executed.add(
+                                ToolCall(
+                                    id = call.id,
+                                    name = originalCalls[index].name
+                                        .ifBlank { call.name }
+                                        .take(MAX_STORED_NAME_CHARS),
+                                    argumentsJson =
+                                        redactArgumentsForStorage(
+                                            call.name,
+                                            call.argumentsJson,
+                                        ),
+                                    status = ToolCallStatus.SUCCEEDED,
+                                    resultJson = Json.stringify(
+                                        mapOf(
+                                            "result" to
+                                                AgentToolPolicy
+                                                    .redactSecrets(
+                                                        reason,
+                                                    ),
+                                        ),
+                                    ),
+                                    summary = summaryFor(
+                                        call.name,
+                                        call.argumentsJson,
+                                    ),
+                                    startedAtMs = now,
+                                    finishedAtMs = now,
+                                ),
+                            )
+                            wire.add(
+                                WireMessage.toolResult(
+                                    call.id,
+                                    truncateToolResult(
+                                        reason,
+                                        config.maxToolResultChars,
                                     ),
                                 ),
                             )
@@ -2357,13 +2504,134 @@ class AgentEngine(
                         // Loop guard on the CANONICAL signature
                         // (sorted keys), counted across the whole
                         // turn, not just consecutively: whitespace /
-                        // key-order jitter and A-B-A-B alternation no
-                        // longer evade it. A repeated side-effecting
-                        // call is blocked before its second run;
-                        // read-only calls get one extra repeat.
+                        // key-order jitter no longer evades it. A
+                        // repeated side-effecting call is blocked
+                        // before its second run; read-only calls
+                        // get one extra repeat. write_file is
+                        // progress-aware (below): a payload that
+                        // differs from what is on disk is real
+                        // progress even if that exact payload ran
+                        // earlier (A-B-A revert), and a payload
+                        // identical to disk is an informative
+                        // no-op, never a turn-killing duplicate.
                         val signature = AgentToolPolicy.loopSignature(
                             call.name, call.argumentsJson,
                         )
+                        var writePayloadHash: String? = null
+                        var writePathKey: String? = null
+                        if (call.name == ToolDefs.WRITE_FILE) {
+                            val writeArgs = Json
+                                .parseOrNull(call.argumentsJson)
+                                ?.asObject()
+                            val writePath =
+                                writeArgs?.optString("path").orEmpty()
+                            val writeContent = writeArgs
+                                ?.get("content")?.asStringOrNull()
+                            if (writePath.isNotBlank() &&
+                                writeContent != null
+                            ) {
+                                writePayloadHash =
+                                    AgentToolPolicy.hashText(
+                                        writeContent,
+                                    )
+                                writePathKey = AgentToolPolicy
+                                    .canonicalLoopPath(writePath)
+                                val diskHash = withContext(
+                                    Dispatchers.IO,
+                                ) {
+                                    runCatching {
+                                        files.contentHash(writePath)
+                                    }.getOrNull()
+                                }
+                                if (diskHash == writePayloadHash) {
+                                    val stats = withContext(
+                                        Dispatchers.IO,
+                                    ) {
+                                        runCatching {
+                                            files.stats(writePath)
+                                        }.getOrNull()
+                                    }
+                                    recordNoOp(
+                                        "UNCHANGED: $writePath " +
+                                            "already contains " +
+                                            "exactly this content" +
+                                            if (stats != null) {
+                                                " (${stats.sizeBytes} " +
+                                                    "bytes, " +
+                                                    "${stats.lineCount} " +
+                                                    "lines, sha256 " +
+                                                    stats.sha256
+                                                        .take(12) +
+                                                    ")"
+                                            } else {
+                                                ""
+                                            } +
+                                            "; write_file was not " +
+                                            "re-run and made no " +
+                                            "progress. Do not " +
+                                            "resend it — append " +
+                                            "the next chunk with " +
+                                            "append_file " +
+                                            "(expected_bytes=" +
+                                            "${stats?.sizeBytes ?: 0}" +
+                                            "), edit a different " +
+                                            "part, split into " +
+                                            "components, " +
+                                            "verify_build, or " +
+                                            "finish with a summary.",
+                                    )
+                                    continue
+                                }
+                                // Oscillation guard: A-B-A is one
+                                // legitimate revert; flipping
+                                // straight back (A-B-A-B) is a
+                                // loop. Block it as no-progress
+                                // (nudges/continuations follow);
+                                // a different payload, or the
+                                // same payload after other work
+                                // changed the file, still runs.
+                                val history =
+                                    writeHashHistory[writePathKey]
+                                        .orEmpty()
+                                if (history.size >= 3 &&
+                                    writePayloadHash ==
+                                    history[history.size - 2] &&
+                                    history.last() !=
+                                    writePayloadHash &&
+                                    history[history.size - 3] ==
+                                    history.last()
+                                ) {
+                                    recordBlocked(
+                                        "ERROR: write_file for " +
+                                            "$writePath blocked: " +
+                                            "this file keeps " +
+                                            "flipping between two " +
+                                            "versions (oscillation) " +
+                                            "with no progress. " +
+                                            "Keep the current " +
+                                            "version and change " +
+                                            "strategy: read the " +
+                                            "file, edit/append " +
+                                            "only the part that " +
+                                            "must change, split " +
+                                            "into components, " +
+                                            "verify_build, or " +
+                                            "finish with a summary.",
+                                    )
+                                    continue
+                                }
+                                // Disk progress: the payload
+                                // differs from disk, so this
+                                // exact call running earlier
+                                // (or failing earlier) must not
+                                // block it now. A declined call
+                                // stays declined.
+                                callSignatureCounts.remove(signature)
+                                failedSignatureCounts.remove(signature)
+                                unavailableSignatureCounts
+                                    .remove(signature)
+                            }
+                        }
                         // Attempt budgets (pass-5 H1, refining
                         // pass-4 M2): success keeps its limit;
                         // DECLINED consumes the attempt (1 per
@@ -2378,6 +2646,16 @@ class AgentEngine(
                         // success clears failed/unavailable counts.
                         val successCount = callSignatureCounts[signature] ?: 0
                         val repeatLimit = when {
+                            // append_file is precondition-guarded
+                            // and idempotent: re-issuing the exact
+                            // last chunk safely reports
+                            // already-applied (no progress), and
+                            // the same chunk after the file
+                            // changed back is real work. The
+                            // no-progress round guard bounds a
+                            // model that keeps resending it.
+                            call.name == ToolDefs.APPEND_FILE ->
+                                Int.MAX_VALUE
                             isSideEffecting(call.name, mcpTools) -> 1
                             // Re-checking after a fix is the repair
                             // loop, not a loop: the max-3 gate
@@ -2393,7 +2671,11 @@ class AgentEngine(
                                 (unavailableSignatureCounts[signature] ?: 0) >= 2 ||
                                 (failedSignatureCounts[signature] ?: 0) >= 3
                         if (attemptExhausted) {
-                            blockedDuplicateCount++
+                            // Blocked duplicates never kill the
+                            // turn by themselves (batch duplicates
+                            // beside real work are harmless); they
+                            // only feed the no-progress round
+                            // guard after the batch.
                             recordBlocked(
                                 "ERROR: identical ${call.name} call " +
                                     "already ran, was declined, or " +
@@ -2402,35 +2684,6 @@ class AgentEngine(
                                     "again. Change the arguments or " +
                                     "finish with a summary.",
                             )
-                            if (blockedDuplicateCount >= MAX_BLOCKED_DUPLICATES) {
-                                recordSkippedCalls(
-                                    calls, index + 1,
-                                    "Skipped: turn stopped because tool " +
-                                        "calls kept repeating without progress.",
-                                    executed,
-                                    originalNames =
-                                        originalCalls.map { it.name },
-                                )
-                                nextUnrecorded = calls.size
-                                recordExcess()
-                                val note = "\n\n[Stopped: tool calls kept " +
-                                    "repeating without progress.]"
-                                appendVisible(note)
-                                emit(
-                                    AgentEvent.textDelta(
-                                        request.sessionId, turnId, note,
-                                    ),
-                                )
-                                return finish(
-                                    request, turnId, snapshotVisible(), round,
-                                    executed,
-                                    finishReason = "loop_detected",
-                                    providerId = providerId, model = model,
-                                    usedKeyless = usedKeyless,
-                                    trainsOnPrompts = trainsOnPrompts,
-                                    startedAt = startedAt, emit = ::emit,
-                                )
-                            }
                             continue
                         }
 
@@ -2454,18 +2707,32 @@ class AgentEngine(
                         )
                         executed.add(record.toolCall)
                         executedCallCount++
-                        batchExecutedCount++
+                        // Progress = ran, succeeded, and had an
+                        // effect. UNCHANGED results (identical
+                        // write race, already-applied append
+                        // chunk) explicitly made none.
+                        if (record.toolCall.status ==
+                            ToolCallStatus.SUCCEEDED &&
+                            !record.resultText.startsWith(
+                                "UNCHANGED:",
+                            )
+                        ) {
+                            batchProgressCount++
+                            if (writePayloadHash != null &&
+                                writePathKey != null
+                            ) {
+                                writeHashHistory
+                                    .getOrPut(writePathKey) {
+                                        ArrayList()
+                                    }.add(writePayloadHash)
+                            }
+                        }
                         if (call.name in PLAN_STEP_TOOLS) {
                             planCompleted = true
                         }
                         if (record.toolCall.status ==
                             ToolCallStatus.SUCCEEDED
                         ) {
-                            // Progress resets the blocked-duplicate
-                            // count (pass-4 M2): two blocked calls
-                            // anywhere in a long turn must not end
-                            // it when real work happened between.
-                            blockedDuplicateCount = 0
                             callSignatureCounts[signature] =
                                 (callSignatureCounts[signature] ?: 0) + 1
                             // Success refunds failed/unavailable
@@ -2570,17 +2837,8 @@ class AgentEngine(
                             !escalationNoted
                         ) {
                             escalationNoted = true
-                            val escalateTier = !casualDirect &&
-                                !config.preferFree &&
-                                !escalatedToCoding &&
-                                effectiveTaskClass in setOf(
-                                    TaskClass.CHEAP, TaskClass.CHAT,
-                                    TaskClass.CODING,
-                                )
+                            val escalateTier = escalateTierOnce()
                             if (escalateTier) {
-                                escalatedToCoding = true
-                                effectiveTaskClass = TaskClass.CODING
-                                effectiveExplicitModel = null
                                 emit(
                                     AgentEvent.status(
                                         request.sessionId, turnId,
@@ -2704,22 +2962,32 @@ class AgentEngine(
                         }
                     }
                     recordExcess()
-                    // Blocked-only rounds (turn/repair cap): the
-                    // blocked results are on the wire, so the
-                    // model had its chance to summarise instead.
-                    // Three in a row ends the turn rather than
-                    // burning model rounds to maxRounds.
-                    if (batchBlockedCount > 0 &&
-                        batchExecutedCount == 0
-                    ) {
-                        blockedOnlyRounds++
-                        if (blockedOnlyRounds >=
-                            MAX_BLOCKED_ONLY_ROUNDS
+                    // Progress-aware loop guard, counted in
+                    // ROUNDS not calls: a round with any real
+                    // progress resets the count, however many
+                    // duplicates were blocked beside it. A round
+                    // with none (only blocked duplicates,
+                    // identical-write no-ops, already-applied
+                    // chunks, failures, or cap blocks) escalates:
+                    // round 1 a nudge, rounds 2-3 the two in-turn
+                    // loop continuations (strategy note + tier
+                    // escalation; identical calls stay blocked),
+                    // and only the 4th consecutive no-progress
+                    // round stops the turn as loop_detected.
+                    if (batchProgressCount > 0) {
+                        noProgressRounds = 0
+                    } else {
+                        noProgressRounds++
+                        if (noProgressRounds >=
+                            MAX_NO_PROGRESS_ROUNDS
                         ) {
                             val note = "\n\n[Stopped: tool calls " +
-                                "kept being blocked without " +
-                                "running (turn or repair limit). " +
-                                "Send another message to continue.]"
+                                "kept repeating without " +
+                                "progress for " +
+                                "$MAX_NO_PROGRESS_ROUNDS rounds " +
+                                "in a row. The work so far is " +
+                                "saved — send another message " +
+                                "to continue.]"
                             appendVisible(note)
                             emit(
                                 AgentEvent.textDelta(
@@ -2737,8 +3005,37 @@ class AgentEngine(
                                 startedAt = startedAt, emit = ::emit,
                             )
                         }
-                    } else if (batchExecutedCount > 0) {
-                        blockedOnlyRounds = 0
+                        val continuation =
+                            noProgressRounds >= 2 &&
+                                loopContinuationsUsed <
+                                MAX_LOOP_CONTINUATIONS
+                        if (continuation) {
+                            loopContinuationsUsed++
+                        }
+                        val escalated = if (continuation) {
+                            escalateTierOnce()
+                        } else {
+                            false
+                        }
+                        if (escalated) {
+                            emit(
+                                AgentEvent.status(
+                                    request.sessionId, turnId,
+                                    "Loop detected — continuing " +
+                                        "with a stronger model " +
+                                        "and a new strategy",
+                                ),
+                            )
+                        }
+                        wire.add(
+                            WireMessage.user(
+                                loopNudgeNote(
+                                    noProgressRounds,
+                                    continuation,
+                                    escalated,
+                                ),
+                            ),
+                        )
                     }
                     pendingEscalationNote?.let { note ->
                         pendingEscalationNote = null
@@ -2897,6 +3194,7 @@ class AgentEngine(
                 model = model,
                 usedKeylessLane = usedKeyless,
                 trainsOnPrompts = trainsOnPrompts,
+                isError = true,
                 pendingQuestion = null,
             )
         } finally {
@@ -2935,6 +3233,12 @@ class AgentEngine(
         // keep a token the model echoed.
         val safeText = AgentToolPolicy.redactSecrets(text)
             .take(config.maxVisibleTextChars)
+        // Incomplete finishes (loop / rounds / deadline /
+        // truncation / tool timeout) are NOT done: the row is an
+        // error row and the checkpoint is retained interrupted
+        // so the work can resume under a continuation identity
+        // instead of reading as a clean completion.
+        val incomplete = finishReason in INCOMPLETE_FINISH_REASONS
         var persisted = true
         if (request.persist) {
             // Guarded: a storage failure must not turn a successful
@@ -2951,6 +3255,7 @@ class AgentEngine(
                         content = safeText,
                         model = model,
                         toolCalls = executed.toList(),
+                        isError = incomplete,
                         durationMs = System.currentTimeMillis() - startedAt,
                     ),
                 )
@@ -2964,7 +3269,13 @@ class AgentEngine(
                 )
             }
         }
-        if (clearCheckpoint && persisted) {
+        if (incomplete) {
+            saveCheckpoint(
+                request.sessionId, turnId, rounds,
+                STATE_INTERRUPTED, safeText,
+                persist = request.persist,
+            )
+        } else if (clearCheckpoint && persisted) {
             // Only this turn's checkpoint, in every store.
             clearCheckpointFor(request.sessionId, turnId)
         } else if (clearCheckpoint && sessions == null) {
@@ -2989,6 +3300,7 @@ class AgentEngine(
             model = model,
             usedKeylessLane = usedKeyless,
             trainsOnPrompts = trainsOnPrompts,
+            isError = incomplete,
             pendingQuestion = pendingQuestion,
             pendingOptions = pendingOptions,
         )
@@ -3352,8 +3664,8 @@ class AgentEngine(
             // pre-authorisation bookkeeping below.
             val lexicalTargetPaths: List<String> =
                 when (ExtraBuildTools.canonical(call.name)) {
-                    ToolDefs.WRITE_FILE, ToolDefs.EDIT_FILE,
-                    ToolDefs.DELETE_FILE,
+                    ToolDefs.WRITE_FILE, ToolDefs.APPEND_FILE,
+                    ToolDefs.EDIT_FILE, ToolDefs.DELETE_FILE,
                     ExtraBuildTools.MULTI_REPLACE,
                     ExtraBuildTools.DELETE_DIR,
                     ToolDefs.GITHUB_IMPORT,
@@ -3401,7 +3713,10 @@ class AgentEngine(
                 args.optString("new_text").length
             val preAuthorized = request.preAuthorizedProjectEdits &&
                 !sensitiveTarget &&
-                call.name in setOf(ToolDefs.EDIT_FILE, ToolDefs.WRITE_FILE) &&
+                call.name in setOf(
+                    ToolDefs.EDIT_FILE, ToolDefs.WRITE_FILE,
+                    ToolDefs.APPEND_FILE,
+                ) &&
                 preAuthorizedEditsUsed.get() < MAX_PREAUTHORIZED_EDITS &&
                 preAuthorizedCharsUsed.get() + preAuthPayloadChars <=
                 MAX_PREAUTHORIZED_CHARS
@@ -3882,6 +4197,13 @@ class AgentEngine(
                 } else {
                     "।"
                 }
+            ToolDefs.APPEND_FILE ->
+                "Append chunk to " + field("path") + canonicalNote +
+                    " (expected_bytes=" +
+                    (args["expected_bytes"]?.asLongOrNull()?.toString()
+                        ?: "?") +
+                    ", " + payloadInfo("content") + "): " +
+                    payloadPreview("content")
             ToolDefs.WRITE_FILE ->
                 (if (writeTargetExists) {
                     "Overwrite existing file "
@@ -4498,12 +4820,62 @@ class AgentEngine(
             limit = args.strictInt("limit", ProjectFiles.DEFAULT_READ_LINES),
         )
         ToolDefs.WRITE_FILE -> {
-            val info = files.write(
+            val path = args.requireString("path")
+            val content = args["content"]?.asStringOrNull()
+                ?: throw ProjectFileException("write_file needs string content.")
+            // Identical content already on disk: say so plainly
+            // instead of claiming a fresh write (the loop guard
+            // normally catches this before dispatch; this covers
+            // races and direct dispatch).
+            val payloadHash = AgentToolPolicy.hashText(content)
+            val unchanged = files.contentHash(path) == payloadHash
+            val info = files.write(path = path, content = content)
+            val stats = files.stats(info.path)
+            if (unchanged) {
+                "UNCHANGED: ${info.path} already contains exactly " +
+                    "this content (${statsText(stats, info)}); " +
+                    "nothing was rewritten and no progress was " +
+                    "made. Do not resend this write_file — append " +
+                    "the next chunk with append_file " +
+                    "(expected_bytes=${info.sizeBytes}), edit a " +
+                    "different part, split into components, " +
+                    "verify_build, or finish."
+            } else {
+                "Wrote ${info.path} (${statsText(stats, info)}). " +
+                    "Next append_file chunk for this file uses " +
+                    "expected_bytes=${info.sizeBytes}."
+            }
+        }
+        ToolDefs.APPEND_FILE -> {
+            val result = files.append(
                 path = args.requireString("path"),
                 content = args["content"]?.asStringOrNull()
-                    ?: throw ProjectFileException("write_file needs string content."),
+                    ?: throw ProjectFileException(
+                        "append_file needs string content.",
+                    ),
+                expectedBytes = args["expected_bytes"]
+                    ?.asLongOrNull()
+                    ?: throw ProjectFileException(
+                        "append_file needs integer expected_bytes " +
+                            "(the file's current size in bytes).",
+                    ),
             )
-            "Wrote ${info.path} (${info.sizeBytes} bytes)."
+            if (result.alreadyApplied) {
+                "UNCHANGED: this append_file chunk for " +
+                    "${result.info.path} was already applied " +
+                    "(idempotent duplicate; " +
+                    "${statsText(result.stats, result.info)}); " +
+                    "nothing was appended twice and no progress " +
+                    "was made. Send the NEXT chunk with " +
+                    "expected_bytes=${result.info.sizeBytes}, " +
+                    "or finish/verify."
+            } else {
+                "Appended ${result.appendedBytes} bytes to " +
+                    "${result.info.path} " +
+                    "(${statsText(result.stats, result.info)}). " +
+                    "Next append_file chunk uses " +
+                    "expected_bytes=${result.info.sizeBytes}."
+            }
         }
         ToolDefs.EDIT_FILE -> {
             val info = files.edit(
@@ -4513,7 +4885,8 @@ class AgentEngine(
                     ?: throw ProjectFileException("edit_file needs string new_text."),
                 replaceAll = args.strictBoolean("replace_all", false),
             )
-            "Edited ${info.path} (${info.sizeBytes} bytes)."
+            "Edited ${info.path} " +
+                "(${statsText(files.stats(info.path), info)})."
         }
         ToolDefs.LIST_FILES -> {
             val result = files.listWithTruncation(
@@ -4574,6 +4947,23 @@ class AgentEngine(
             "Deleted $deleted."
         }
         else -> throw ProjectFileException("Unknown file tool: $name")
+    }
+
+    /**
+     * "N bytes, L lines, sha256 <12-hex prefix>" for a write /
+     * append / edit result, so the model sees exactly what is on
+     * disk now (and the next chunk's expected_bytes) without a
+     * re-read. Falls back to the byte size alone if stats could
+     * not be read back.
+     */
+    private fun statsText(
+        stats: ProjectFileStats?,
+        info: ProjectFileInfo,
+    ): String = if (stats == null) {
+        "${info.sizeBytes} bytes"
+    } else {
+        "${stats.sizeBytes} bytes, ${stats.lineCount} lines, " +
+            "sha256 ${stats.sha256.take(12)}"
     }
 
     private fun JsonValue.Obj.requireString(key: String): String =
@@ -4776,7 +5166,8 @@ class AgentEngine(
     private fun summaryFor(name: String, argumentsJson: String): String {
         val args = Json.parseOrNull(argumentsJson)?.asObject()
         val detail = when (name) {
-            ToolDefs.READ_FILE, ToolDefs.WRITE_FILE, ToolDefs.EDIT_FILE,
+            ToolDefs.READ_FILE, ToolDefs.WRITE_FILE,
+            ToolDefs.APPEND_FILE, ToolDefs.EDIT_FILE,
             ToolDefs.DELETE_FILE, ToolDefs.LIST_FILES,
             ExtraBuildTools.ANALYZE_PROJECT,
             ExtraBuildTools.MULTI_REPLACE,
@@ -5273,7 +5664,28 @@ class AgentEngine(
         private const val MAX_IDENTICAL_CALLS = 3
         /** Stored tool name/id cap (pass-4 M3). */
         private const val MAX_STORED_NAME_CHARS = 128
-        private const val MAX_BLOCKED_DUPLICATES = 2
+        /**
+         * Consecutive no-progress rounds before the turn stops
+         * as loop_detected. Rounds, not calls: a batch with one
+         * progressing call and several blocked duplicates is
+         * progress, and identical-write no-ops / blocked
+         * duplicates only count when the whole round made none.
+         * Rounds 1-3 get escalating nudges (2 and 3 are the two
+         * in-turn loop continuations: strategy note + tier
+         * escalation); the 4th stops.
+         */
+        private const val MAX_NO_PROGRESS_ROUNDS = 4
+        /** In-turn loop continuations before the stop (above). */
+        private const val MAX_LOOP_CONTINUATIONS = 2
+        /**
+         * Finish reasons that mean the work is incomplete, not
+         * done: error row, checkpoint retained interrupted,
+         * resume offered, never reported as Done.
+         */
+        val INCOMPLETE_FINISH_REASONS: Set<String> = setOf(
+            "loop_detected", "max_rounds", "deadline_exceeded",
+            "truncated", "tool_timeout",
+        )
         /**
          * Alias of [ToolDefs.OVERWRITE_APPROVED_ARG] (the
          * screenshot sink was its first user; move/github_import
@@ -5281,8 +5693,6 @@ class AgentEngine(
          */
         const val SCREENSHOT_OVERWRITE_APPROVED_ARG: String =
             ToolDefs.OVERWRITE_APPROVED_ARG
-        /** Blocked-only rounds before the turn stops itself. */
-        private const val MAX_BLOCKED_ONLY_ROUNDS = 3
         private const val MAX_QUESTIONS_PER_TURN = 3
         private const val MAX_USER_WIRE_CHARS = 32_000
         /** Checkpoint resume block cap on the wire (audit B2). */
@@ -5770,7 +6180,8 @@ class AgentEngine(
 
         /** First writes gated until a plan step ran. */
         val PLAN_GATED_WRITE_TOOLS: Set<String> = setOf(
-            ToolDefs.WRITE_FILE, ToolDefs.EDIT_FILE,
+            ToolDefs.WRITE_FILE, ToolDefs.APPEND_FILE,
+            ToolDefs.EDIT_FILE,
             ToolDefs.DELETE_FILE,
             ExtraBuildTools.MULTI_REPLACE,
             ExtraBuildTools.MOVE_FILE,
@@ -5790,7 +6201,8 @@ class AgentEngine(
          * for site-shaped paths ([isSiteMutation]).
          */
         val SITE_MUTATION_TOOLS: Set<String> = setOf(
-            ToolDefs.WRITE_FILE, ToolDefs.EDIT_FILE,
+            ToolDefs.WRITE_FILE, ToolDefs.APPEND_FILE,
+            ToolDefs.EDIT_FILE,
             ToolDefs.DELETE_FILE, ToolDefs.DELEGATE_SLICES,
             ToolDefs.GITHUB_IMPORT,
             ExtraBuildTools.MULTI_REPLACE,
@@ -5826,6 +6238,60 @@ class AgentEngine(
          * wholesale, so it must not evade the cap that blocks
          * the equivalent write_file calls. Aliases canonicalise.
          */
+        /**
+         * Escalating system note after a no-progress round.
+         * Round 1 nudges; rounds 2-3 are loop continuations
+         * (strategy change, identical calls stay blocked);
+         * the note always names the concrete alternatives —
+         * append_file chunks with expected_bytes, splitting
+         * over-300-line files into components, editing a
+         * different part, verifying, or finishing honestly.
+         */
+        fun loopNudgeNote(
+            noProgressRounds: Int,
+            continuation: Boolean,
+            escalatedTier: Boolean,
+        ): String {
+            val head = when {
+                continuation && noProgressRounds >= 3 ->
+                    "[System note: FINAL loop continuation " +
+                        "($noProgressRounds rounds with no " +
+                        "progress). Identical calls stay " +
+                        "blocked. One more no-progress round " +
+                        "stops this turn as incomplete."
+                continuation ->
+                    "[System note: loop continuation " +
+                        "($noProgressRounds rounds with no " +
+                        "progress) — the turn continues in " +
+                        "place instead of stopping, but " +
+                        "identical calls stay blocked."
+                else ->
+                    "[System note: that round made no " +
+                        "progress (blocked duplicate, " +
+                        "identical rewrite, already-applied " +
+                        "chunk, or failure)."
+            }
+            val tier = if (escalatedTier) {
+                " This turn was escalated to a stronger " +
+                    "model for the remaining rounds."
+            } else {
+                ""
+            }
+            return head + tier +
+                " Change strategy now: do NOT resend the " +
+                "same call. If a file is already written, " +
+                "append the NEXT chunk with append_file " +
+                "(about 12,000 chars, expected_bytes = the " +
+                "file's current size from the last result) " +
+                "instead of rewriting it whole; split any " +
+                "file over about 300 lines into components " +
+                "(thin src/App.tsx importing " +
+                "src/components/*); or read the current " +
+                "file, edit a different part, run " +
+                "verify_build, or finish with an honest " +
+                "summary of what is done and what remains.]"
+        }
+
         fun isRepairCapBlocked(name: String): Boolean {
             val canonical = ExtraBuildTools.canonical(name)
             return canonical in ToolDefs.VERIFY_TOOLS ||
@@ -6109,6 +6575,19 @@ class AgentEngine(
               tools are offered, use them for durable facts, goals
               and reminders the user asks to keep — never secrets.
               After writing, re-read the key files to verify your work.
+            - File size discipline: one write_file / append_file call
+              carries about 12,000 chars at most. Build a bigger file
+              in chunks — write_file the first chunk, then append_file
+              each next chunk with expected_bytes set to the file's
+              current size (every write/append result reports bytes,
+              lines and a sha256 prefix). A file over about 300 lines
+              must be split into components/modules (a thin
+              src/App.tsx importing src/components/*), never one
+              giant file rewritten whole. Rewriting a file with
+              identical content is a no-op that makes no progress;
+              if a result says UNCHANGED, change strategy (append
+              the next chunk, edit a different part, split, verify)
+              instead of resending the same call.
             - There is no shell or bundler build on the device. After
               writing/editing site files call verify_build (alias
               run_check) before claiming done; it is a static check
@@ -6585,6 +7064,60 @@ object AgentToolPolicy {
             .digest(text.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
 
+    // -------------------------------------- resume continuation ids
+
+    private val CONTINUATION_SUFFIX = Regex("^(.+)-r([1-9][0-9]*)\$")
+
+    /**
+     * Continuation identity for resume attempt [attempt] of job
+     * [jobId]: `jobId-rN`. A resumed job runs under this fresh
+     * turn id so the original attempt's incomplete assistant row
+     * cannot make it a duplicate that never executes, while the
+     * base id still ties it to the same job/checkpoint family.
+     */
+    fun continuationTurnId(jobId: String, attempt: Int): String =
+        "$jobId-r${attempt.coerceAtLeast(1)}"
+
+    /** [turnId] without one `-rN` continuation suffix. */
+    fun baseTurnId(turnId: String): String =
+        CONTINUATION_SUFFIX.matchEntire(turnId)
+            ?.groupValues?.get(1) ?: turnId
+
+    /** Resume attempt number of [turnId] (0 = original attempt). */
+    fun continuationAttempt(turnId: String): Int =
+        CONTINUATION_SUFFIX.matchEntire(turnId)
+            ?.groupValues?.get(2)?.toIntOrNull() ?: 0
+
+    /**
+     * True when [a] and [b] name the same job's attempts: the
+     * base id and/or its `-rN` continuations. Checkpoint guards
+     * use this so a continuation turn migrates the checkpoint
+     * instead of orphaning it under the original id.
+     */
+    fun isSameTurnFamily(a: String, b: String): Boolean =
+        a.isNotBlank() && b.isNotBlank() &&
+            baseTurnId(a) == baseTurnId(b)
+
+    /**
+     * Next continuation id for [jobId] given the assistant row
+     * ids already stored (`assistant-<turnId>`): one past the
+     * highest attempt seen, so each resume executes fresh.
+     */
+    fun nextContinuationTurnId(
+        jobId: String,
+        assistantRowIds: Collection<String>,
+    ): String {
+        val base = baseTurnId(jobId)
+        var highest = continuationAttempt(jobId)
+        for (id in assistantRowIds) {
+            val turnId = id.removePrefix("assistant-")
+            if (isSameTurnFamily(turnId, base)) {
+                highest = maxOf(highest, continuationAttempt(turnId))
+            }
+        }
+        return continuationTurnId(base, highest + 1)
+    }
+
     /**
      * Loop-guard signature resistant to value jitter (M6):
      * strings are whitespace-normalised, title-like fields are
@@ -6821,6 +7354,9 @@ object AgentToolPolicy {
         "pages" to 1..5,
         "max_chars" to 200..20_000,
         "max_rows" to 1..500,
+        // append_file precondition: a file a write could have
+        // produced is at most MAX_WRITE_BYTES.
+        "expected_bytes" to 0..ProjectFiles.MAX_WRITE_BYTES,
     )
     private val STRING_CAPS: Map<String, Int> = mapOf(
         "path" to 512, "query" to 500, "url" to 2_048, "ref" to 128,
@@ -6890,6 +7426,8 @@ object AgentToolPolicy {
     private val REQUIRED_FIELDS: Map<String, List<String>> = mapOf(
         ToolDefs.READ_FILE to listOf("path"),
         ToolDefs.WRITE_FILE to listOf("path", "content"),
+        ToolDefs.APPEND_FILE to
+            listOf("path", "content", "expected_bytes"),
         ToolDefs.EDIT_FILE to listOf("path", "old_text", "new_text"),
         ToolDefs.SEARCH_FILES to listOf("query"),
         ToolDefs.DELETE_FILE to listOf("path"),

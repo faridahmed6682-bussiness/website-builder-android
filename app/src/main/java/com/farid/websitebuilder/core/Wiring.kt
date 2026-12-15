@@ -3859,6 +3859,131 @@ object Wiring {
         return overlay to notChecked
     }
 
+    /**
+     * Seed the staged copy of an assigned file from the project
+     * (raw bytes, capped) when this slice has not written it
+     * yet, for staged edits/appends. Returns true when this
+     * call planted the seed (a failed edit/append then removes
+     * it, so no stale copy leaks into kept staging or merges).
+     * Secret-seed refusal BEFORE any copy: seeding used raw
+     * File IO that bypassed ProjectFiles' secret fence, so an
+     * assigned `.env`/key file (or an innocent symlink to one)
+     * was copied into staging and only then refused — leaving
+     * secret bytes in the staging tree, readable via the
+     * staged read path. Refuse the path outright instead.
+     */
+    private suspend fun seedStagedCopy(
+        project: ProjectFiles,
+        stage: ProjectFiles,
+        canonical: String,
+        toolName: String,
+    ): Boolean {
+        if (ProjectFiles.isSecretPath(canonical) ||
+            ToolDefs.isSecretPath(canonical)
+        ) {
+            throw IllegalArgumentException(
+                "Access to secret files (.env, key and " +
+                    "credentials files) is not allowed: " +
+                    canonical,
+            )
+        }
+        var seededHere = false
+        withContext(Dispatchers.IO) {
+            if (!stage.exists(canonical)) {
+                if (hasSymlinkComponent(project.root, canonical) ||
+                    hasSymlinkComponent(stage.root, canonical)
+                ) {
+                    throw IllegalArgumentException(
+                        "$toolName path \"$canonical\" " +
+                            "goes through a symlink, which " +
+                            "is not allowed for editing.",
+                    )
+                }
+                val source = project.resolve(canonical)
+                // Canonical target may be a secret file
+                // behind an innocent name (symlink race /
+                // case variant): refuse before reading it.
+                if (ProjectFiles.isSecretPath(
+                        project.relative(source),
+                    )
+                ) {
+                    throw IllegalArgumentException(
+                        "Access to secret files (.env, key " +
+                            "and credentials files) is not " +
+                            "allowed: $canonical",
+                    )
+                }
+                if (!source.isFile) {
+                    throw IllegalArgumentException(
+                        "No such file: $canonical",
+                    )
+                }
+                val cap = 2L * 1024L * 1024L
+                if (source.length() > cap) {
+                    throw IllegalArgumentException(
+                        "$canonical is too large to edit " +
+                            "in a slice; use write_file.",
+                    )
+                }
+                val dest = stage.resolve(canonical)
+                if (ProjectFiles.isSecretPath(
+                        stage.relative(dest),
+                    )
+                ) {
+                    throw IllegalArgumentException(
+                        "Access to secret files (.env, key " +
+                            "and credentials files) is not " +
+                            "allowed: $canonical",
+                    )
+                }
+                dest.parentFile?.mkdirs()
+                // Re-check after mkdirs: a parent that
+                // appeared as a symlink meanwhile must not
+                // redirect the seed copy.
+                if (hasSymlinkComponent(stage.root, canonical)) {
+                    throw IllegalArgumentException(
+                        "$toolName path \"$canonical\" " +
+                            "goes through a symlink, which " +
+                            "is not allowed for editing.",
+                    )
+                }
+                try {
+                    // Capped copy: the length check above
+                    // races a growing file, so enforce the
+                    // cap while copying, not just before.
+                    source.inputStream().use { input ->
+                        dest.outputStream().use { output ->
+                            val buffer = ByteArray(64 * 1024)
+                            var copied = 0L
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                copied += read
+                                if (copied > cap) {
+                                    throw IllegalArgumentException(
+                                        "$canonical is too " +
+                                            "large to edit in " +
+                                            "a slice; use " +
+                                            "write_file.",
+                                    )
+                                }
+                                output.write(buffer, 0, read)
+                            }
+                        }
+                    }
+                } catch (e: Throwable) {
+                    // No partial seed left behind: it would
+                    // be treated as the staged copy by the
+                    // next edit/append/read.
+                    runCatching { dest.delete() }
+                    throw e
+                }
+                seededHere = true
+            }
+        }
+        return seededHere
+    }
+
     private suspend fun executeSliceTool(
         context: SliceContext,
         call: WireToolCall,
@@ -4057,8 +4182,22 @@ object Wiring {
                 val stage = staging ?: throw IllegalStateException(
                     "No staging area for this slice; cannot write.",
                 )
+                val unchanged = withContext(Dispatchers.IO) {
+                    stage.contentHash(canonical) ==
+                        AgentToolPolicy.hashText(content)
+                }
                 val info = withContext(Dispatchers.IO) {
                     stage.write(canonical, content)
+                }
+                val stats = withContext(Dispatchers.IO) {
+                    stage.stats(canonical)
+                }
+                val statsText = if (stats == null) {
+                    "${info.sizeBytes} bytes"
+                } else {
+                    "${stats.sizeBytes} bytes, " +
+                        "${stats.lineCount} lines, sha256 " +
+                        stats.sha256.take(12)
                 }
                 written.add(canonical)
                 context.reportProgress(
@@ -4066,8 +4205,112 @@ object Wiring {
                     currentTool = call.name,
                     filesDone = written.size,
                 )
-                "Wrote $canonical (${info.sizeBytes} bytes) to staging; " +
-                    "it merges into the project when the slice finishes."
+                if (unchanged) {
+                    "UNCHANGED: $canonical already contains " +
+                        "exactly this content in staging " +
+                        "($statsText); nothing was rewritten " +
+                        "and no progress was made. Do not " +
+                        "resend it — append the next chunk " +
+                        "with append_file (expected_bytes=" +
+                        "${info.sizeBytes}), edit a different " +
+                        "part, or finish."
+                } else {
+                    "Wrote $canonical ($statsText) to staging; " +
+                        "it merges into the project when the " +
+                        "slice finishes. Next append_file " +
+                        "chunk uses expected_bytes=" +
+                        "${info.sizeBytes}."
+                }
+            }
+            ToolDefs.APPEND_FILE -> {
+                // Coder only, staged assigned file only, like
+                // write_file. When this slice has not staged the
+                // file yet but it exists in the project, seed
+                // the staged copy first (same secret/symlink
+                // guards as multi_replace) so expected_bytes
+                // is checked against the real current size;
+                // a brand-new file starts empty in staging.
+                val rawPath = args.requireString("path")
+                val canonical = context.allowedWritePath(rawPath)
+                    ?: throw IllegalArgumentException(
+                        "append_file path \"$rawPath\" is outside " +
+                            "this slice's assigned files " +
+                            "${context.slice.files}.",
+                    )
+                frontendGate.checkWrite(call.name, canonical)?.let {
+                    throw IllegalArgumentException(it)
+                }
+                val content = args["content"]?.asStringOrNull()
+                    ?: throw IllegalArgumentException(
+                        "append_file needs string content.",
+                    )
+                val expectedBytes = args["expected_bytes"]
+                    ?.asLongOrNull()
+                    ?: throw IllegalArgumentException(
+                        "append_file needs integer " +
+                            "expected_bytes (the file's current " +
+                            "size in bytes).",
+                    )
+                val stage = staging ?: throw IllegalStateException(
+                    "No staging area for this slice; cannot append.",
+                )
+                var seededHere = false
+                if (canonical !in written &&
+                    withContext(Dispatchers.IO) {
+                        !stage.exists(canonical) &&
+                            project.exists(canonical)
+                    }
+                ) {
+                    seededHere = seedStagedCopy(
+                        project, stage, canonical, call.name,
+                    )
+                }
+                val result = try {
+                    withContext(Dispatchers.IO) {
+                        stage.append(
+                            canonical, content, expectedBytes,
+                        )
+                    }
+                } catch (e: Throwable) {
+                    // A failed append merges nothing; remove a
+                    // seed planted by this call so a stale copy
+                    // cannot leak into kept staging.
+                    if (seededHere && canonical !in written) {
+                        runCatching {
+                            stage.resolve(canonical).delete()
+                        }
+                    }
+                    throw e
+                }
+                val statsText =
+                    "${result.stats.sizeBytes} bytes, " +
+                        "${result.stats.lineCount} lines, " +
+                        "sha256 " + result.stats.sha256.take(12)
+                if (!result.alreadyApplied) {
+                    written.add(canonical)
+                }
+                context.reportProgress(
+                    detail = "Appended: $canonical",
+                    currentTool = call.name,
+                    filesDone = written.size,
+                )
+                if (result.alreadyApplied) {
+                    "UNCHANGED: this append_file chunk for " +
+                        "$canonical was already applied " +
+                        "(idempotent duplicate; $statsText) " +
+                        "in staging; nothing was appended " +
+                        "twice and no progress was made. " +
+                        "Send the NEXT chunk with " +
+                        "expected_bytes=${result.info.sizeBytes}" +
+                        ", or finish."
+                } else {
+                    "Appended ${result.appendedBytes} bytes " +
+                        "to $canonical ($statsText) in " +
+                        "staging; it merges into the project " +
+                        "when the slice finishes. Next " +
+                        "append_file chunk uses " +
+                        "expected_bytes=${result.info.sizeBytes}."
+                }
             }
             ToolDefs.RUN_CHECK -> withContext(Dispatchers.IO) {
                 // Tester/reviewer build check: read-only, findings
@@ -4139,117 +4382,9 @@ object Wiring {
                 val stage = staging ?: throw IllegalStateException(
                     "No staging area for this slice; cannot edit.",
                 )
-                // Secret-seed refusal, BEFORE any copy: seeding
-                // used raw File IO that bypassed ProjectFiles'
-                // secret fence, so an assigned `.env`/key file (or
-                // an innocent symlink to one) was copied into
-                // staging and only then refused by ExtraBuildTools
-                // — leaving secret bytes in the staging tree, and
-                // under an innocent name readable via the staged
-                // read path. Refuse the path outright instead.
-                if (ProjectFiles.isSecretPath(canonical) ||
-                    ToolDefs.isSecretPath(canonical)
-                ) {
-                    throw IllegalArgumentException(
-                        "Access to secret files (.env, key and " +
-                            "credentials files) is not allowed: " +
-                            canonical,
-                    )
-                }
-                var seededHere = false
-                withContext(Dispatchers.IO) {
-                    if (!stage.exists(canonical)) {
-                        if (hasSymlinkComponent(project.root, canonical) ||
-                            hasSymlinkComponent(stage.root, canonical)
-                        ) {
-                            throw IllegalArgumentException(
-                                "multi_replace path \"$canonical\" " +
-                                    "goes through a symlink, which " +
-                                    "is not allowed for editing.",
-                            )
-                        }
-                        val source = project.resolve(canonical)
-                        // Canonical target may be a secret file
-                        // behind an innocent name (symlink race /
-                        // case variant): refuse before reading it.
-                        if (ProjectFiles.isSecretPath(
-                                project.relative(source),
-                            )
-                        ) {
-                            throw IllegalArgumentException(
-                                "Access to secret files (.env, key " +
-                                    "and credentials files) is not " +
-                                    "allowed: $canonical",
-                            )
-                        }
-                        if (!source.isFile) {
-                            throw IllegalArgumentException(
-                                "No such file: $canonical",
-                            )
-                        }
-                        val cap = 2L * 1024L * 1024L
-                        if (source.length() > cap) {
-                            throw IllegalArgumentException(
-                                "$canonical is too large to edit " +
-                                    "in a slice; use write_file.",
-                            )
-                        }
-                        val dest = stage.resolve(canonical)
-                        if (ProjectFiles.isSecretPath(
-                                stage.relative(dest),
-                            )
-                        ) {
-                            throw IllegalArgumentException(
-                                "Access to secret files (.env, key " +
-                                    "and credentials files) is not " +
-                                    "allowed: $canonical",
-                            )
-                        }
-                        dest.parentFile?.mkdirs()
-                        // Re-check after mkdirs: a parent that
-                        // appeared as a symlink meanwhile must not
-                        // redirect the seed copy.
-                        if (hasSymlinkComponent(stage.root, canonical)) {
-                            throw IllegalArgumentException(
-                                "multi_replace path \"$canonical\" " +
-                                    "goes through a symlink, which " +
-                                    "is not allowed for editing.",
-                            )
-                        }
-                        try {
-                            // Capped copy: the length check above
-                            // races a growing file, so enforce the
-                            // cap while copying, not just before.
-                            source.inputStream().use { input ->
-                                dest.outputStream().use { output ->
-                                    val buffer = ByteArray(64 * 1024)
-                                    var copied = 0L
-                                    while (true) {
-                                        val read = input.read(buffer)
-                                        if (read < 0) break
-                                        copied += read
-                                        if (copied > cap) {
-                                            throw IllegalArgumentException(
-                                                "$canonical is too " +
-                                                    "large to edit in " +
-                                                    "a slice; use " +
-                                                    "write_file.",
-                                            )
-                                        }
-                                        output.write(buffer, 0, read)
-                                    }
-                                }
-                            }
-                        } catch (e: Throwable) {
-                            // No partial seed left behind: it would
-                            // be treated as the staged copy by the
-                            // next multi_replace/read.
-                            runCatching { dest.delete() }
-                            throw e
-                        }
-                        seededHere = true
-                    }
-                }
+                val seededHere = seedStagedCopy(
+                    project, stage, canonical, call.name,
+                )
                 val effectiveArgs = JsonValue.Obj(
                     LinkedHashMap(args.entries).apply {
                         put("path", JsonValue.Str(canonical))
@@ -4279,8 +4414,18 @@ object Wiring {
                     currentTool = call.name,
                     filesDone = written.size,
                 )
-                "$result (in staging; it merges into the project " +
-                    "when the slice finishes.)"
+                val stats = withContext(Dispatchers.IO) {
+                    stage.stats(canonical)
+                }
+                val statsText = if (stats != null) {
+                    " File is now ${stats.sizeBytes} bytes, " +
+                        "${stats.lineCount} lines, sha256 " +
+                        stats.sha256.take(12) + "."
+                } else {
+                    ""
+                }
+                "$result$statsText (in staging; it merges " +
+                    "into the project when the slice finishes.)"
             }
             ToolDefs.WEB_SEARCH, ToolDefs.WEB_FETCH ->
                 webSearchHandler(appContext, preferFree).execute(call.name, args)

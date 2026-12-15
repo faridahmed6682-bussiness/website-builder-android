@@ -257,6 +257,7 @@ class FrontendDesignGate {
     companion object {
         private val WRITE_TOOLS: Set<String> = setOf(
             ToolDefs.WRITE_FILE,
+            ToolDefs.APPEND_FILE,
             ToolDefs.EDIT_FILE,
             // Extra build writes land frontend files too; the
             // engine passes move_file's destination as the path.

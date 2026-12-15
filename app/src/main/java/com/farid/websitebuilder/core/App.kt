@@ -709,21 +709,50 @@ class App : Application() {
             broadcastAgentEvent(sessionId, type = "done")
             return AgentTurnOutcome.Failed(message)
         }
+        // Continuation identity (jobId-rN): a resumed job must
+        // execute, not duplicate-return its incomplete row. The
+        // service supplies it from the migrated build
+        // checkpoint; when no build checkpoint existed (casual
+        // turn), derive it from a stored incomplete/error
+        // assistant row for this job. A clean Done row derives
+        // nothing, so a duplicate delivery still returns it.
+        val storedMessages = sessionStore.messages(sessionId)
+        val continuationId = job.continuationId ?: run {
+            val incompleteRows = storedMessages.filter { message ->
+                message.role == MessageRole.ASSISTANT &&
+                    message.isError &&
+                    AgentToolPolicy.isSameTurnFamily(
+                        message.id.removePrefix("assistant-"),
+                        job.jobId,
+                    )
+            }
+            if (incompleteRows.isEmpty()) {
+                null
+            } else {
+                AgentToolPolicy.nextContinuationTurnId(
+                    job.jobId,
+                    storedMessages.map { it.id },
+                )
+            }
+        }
         val result = try {
             engine.runTurn(
                 TurnRequest(
                     sessionId = sessionId,
                     userText = pending.text,
-                    history = sessionStore.messages(sessionId).takeLast(40),
+                    history = storedMessages.takeLast(40),
                     mode = mode,
                     systemPrompt = systemPromptWithScaffold(
                         mode, scaffoldSuffix,
                     ),
                     persist = true,
-                    // Job id as idempotency key: a resume re-run of
-                    // this job returns the finished reply instead of
-                    // re-executing side effects.
-                    clientTurnId = job.jobId,
+                    // Job id as idempotency key: a duplicate
+                    // delivery returns the finished reply instead
+                    // of re-executing side effects. A resume runs
+                    // under its continuation id (jobId-rN) so it
+                    // executes fresh instead of duplicate-
+                    // returning the incomplete attempt.
+                    clientTurnId = continuationId ?: job.jobId,
                     preAuthorizedProjectEdits =
                         pending.preAuthorizedProjectEdits,
                     // Audit B2: checkpoint continuation computed
@@ -783,6 +812,33 @@ class App : Application() {
                 )
                 broadcastAgentEvent(sessionId, type = "done")
                 AgentTurnOutcome.Failed(capChars(message, 300))
+            }
+            result.finishReason in
+                AgentEngine.INCOMPLETE_FINISH_REASONS ||
+                (result.finishReason == "duplicate" &&
+                    result.isError) -> {
+                // Incomplete finish (loop / rounds / deadline /
+                // truncation / tool timeout): NOT Done. The
+                // PendingTurn and checkpoint are retained so
+                // the resume notification can re-run this job
+                // under a continuation identity; clearing
+                // either here would lose the work.
+                val message = result.text.trim().ifBlank {
+                    "Work paused incomplete — tap resume to " +
+                        "continue."
+                }
+                broadcastAgentEvent(
+                    sessionId, type = "error", text = message,
+                    trainsOnPrompts = result.trainsOnPrompts,
+                )
+                broadcastAgentEvent(sessionId, type = "done")
+                if (result.toolCalls.isNotEmpty()) {
+                    broadcastPreviewRefresh()
+                }
+                AgentTurnOutcome.Incomplete(
+                    capChars(message, 300),
+                    finishReason = result.finishReason,
+                )
             }
             else -> {
                 // Done: the persisted turn has served its purpose. Failed
@@ -953,7 +1009,11 @@ class App : Application() {
                     }
                 }
             }
-            val isError = result.finishReason == "error" &&
+            val isError = (result.finishReason == "error" ||
+                result.finishReason in
+                AgentEngine.INCOMPLETE_FINISH_REASONS ||
+                (result.finishReason == "duplicate" &&
+                    result.isError)) &&
                 result.pendingQuestion == null
             if (!isError && result.pendingQuestion == null) {
                 runCatching { chatSync.clearCheckpoint(sessionId) }
