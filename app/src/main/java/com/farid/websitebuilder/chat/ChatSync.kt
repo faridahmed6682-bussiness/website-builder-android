@@ -2772,11 +2772,17 @@ object ChatSyncCodec {
         var keepFrom = messages.size
         while (keepFrom > 0) {
             val m = messages[keepFrom - 1]
-            val approx = m.content.length.toLong() * 2L + 512L +
+            // Estimate the real UTF-8/JSON-escaped size, not
+            // length * 2: that doubled ASCII content, so a history
+            // well inside MAX_CHUNKS * MAX_CHUNK_BYTES still lost
+            // its oldest messages here. The pack-and-drop pass
+            // below enforces the cap on exact encoded bytes, so
+            // this estimate only needs to be close, not padded.
+            val approx = approxJsonBytes(m.content) + 512L +
                 m.toolCalls.sumOf {
-                    it.argumentsJson.length.toLong() +
-                        (it.resultJson?.length?.toLong() ?: 0L) +
-                        it.summary.length.toLong()
+                    approxJsonBytes(it.argumentsJson) +
+                        approxJsonBytes(it.resultJson ?: "") +
+                        approxJsonBytes(it.summary)
                 }
             if (approxTotal + approx > budget && keepFrom < messages.size) {
                 break
@@ -3880,6 +3886,27 @@ object ChatSyncCodec {
 
     private fun utf8Bytes(text: String): Int =
         text.toByteArray(Charsets.UTF_8).size
+
+    /**
+     * Allocation-free estimate of [text]'s size as a JSON string
+     * value in UTF-8 bytes: 1/2/3 bytes per char by range (a
+     * surrogate pair counts 2 + 2 = 4), plus the extra byte(s)
+     * JSON escaping adds for quotes, backslashes and controls.
+     */
+    private fun approxJsonBytes(text: String): Long {
+        var bytes = 0L
+        for (c in text) {
+            bytes += when {
+                c == '"' || c == '\\' -> 2L
+                c < ' ' -> 6L
+                c < '\u0080' -> 1L
+                c < '\u0800' -> 2L
+                c.isSurrogate() -> 2L
+                else -> 3L
+            }
+        }
+        return bytes
+    }
 
     private fun Map<String, Any?>.str(key: String): String =
         this[key] as? String ?: ""
