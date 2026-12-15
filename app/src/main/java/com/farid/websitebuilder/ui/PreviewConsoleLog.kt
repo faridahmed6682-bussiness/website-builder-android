@@ -162,6 +162,33 @@ internal object PreviewConsoleLog {
             .toList()
 
     /**
+     * Error-only lines for one project, de-duplicated, oldest
+     * first — the 1-tap Fix context. Warnings never trigger the
+     * Fix bar (a warning is not a broken preview), and the
+     * host-unsupported-imports downgrade is honoured exactly as
+     * in [verifyEntries].
+     */
+    @Synchronized
+    fun errorLines(projectKey: String?, limit: Int = 5): List<String> =
+        entries.asSequence()
+            .filter { it.projectKey == projectKey }
+            .filter { it.level == "error" }
+            .filter { !isHostUnsupportedImportsMessage(it.message) }
+            .map { entry ->
+                val where = if (entry.source.isNullOrBlank()) {
+                    ""
+                } else {
+                    " (${entry.source}" +
+                        (if (entry.line > 0) ":${entry.line}" else "") +
+                        ")"
+                }
+                "${entry.message}$where"
+            }
+            .distinct()
+            .take(limit.coerceIn(0, MAX_ENTRIES))
+            .toList()
+
+    /**
      * Merge lines read back from the in-page capture hook
      * (`window.__wbConsole`, `"error: msg"` shape). Lines the
      * WebView already delivered via onConsoleMessage are not

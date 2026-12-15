@@ -230,6 +230,11 @@
     <string name="preview_desktop_short">Desktop</string>
     <string name="preview_reload_short">Reload</string>
     <string name="preview_no_index">No index.html found to preview. Build a project first.</string>
+    <string name="preview_fix_short">Fix</string>
+    <string name="preview_fix_cd">Fix this preview error with the assistant</string>
+    <string name="preview_fix_dismiss">Dismiss preview error</string>
+    <string name="preview_error_bar">Preview error</string>
+    <string name="preview_error_dismiss_glyph" translatable="false">✕</string>
 
     <!-- Decorative glyphs / timer placeholder used by layouts. Kept here
          so no layout hardcodes text (HardcodedText); not translatable and

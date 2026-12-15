@@ -76,6 +76,24 @@ class PreviewFragment : Fragment() {
      * receives the assembled diagnostic prompt and optional JPEG data URL.
      */
     var onFixWithAssistantListener: ((promptText: String, imageDataUrl: String?) -> Unit)? = null
+    private var errorBar: View? = null
+    private var tvPreviewError: TextView? = null
+
+    /**
+     * 1-tap Fix host hook: MainActivity switches to the chat tab
+     * and sends the prompt as a normal user turn. Set on fragment
+     * creation AND on restore (the fragment outlives the activity
+     * instance that first created it).
+     */
+    var onFixRequested: ((String) -> Unit)? = null
+
+    // Signature of the error set the user dismissed; the bar stays
+    // hidden for exactly that set and returns for any new error.
+    private var dismissedFixSignature: String? = null
+
+    // Load-level failure (HTTP main frame / renderer give-up) that
+    // may have no console error line; included in the Fix context.
+    private var loadErrorText: String? = null
 
     // @Volatile: shouldInterceptRequest reads this on a background thread.
     @Volatile
@@ -154,6 +172,15 @@ class PreviewFragment : Fragment() {
         errorBanner = view.findViewById(R.id.llPreviewErrorBanner)
         tvErrorSummary = view.findViewById(R.id.tvPreviewErrorSummary)
         btnPreviewFix = view.findViewById(R.id.btnPreviewFix)
+        errorBar = view.findViewById(R.id.previewErrorBar)
+        tvPreviewError = view.findViewById(R.id.tvPreviewError)
+        view.findViewById<Button>(R.id.btnPreviewFixBar)
+            .setOnClickListener { requestFix() }
+        view.findViewById<Button>(R.id.btnPreviewErrorDismiss)
+            .setOnClickListener {
+                dismissedFixSignature = fixSignature(currentFixErrors())
+                refreshFixBar()
+            }
 
         if (savedInstanceState != null) {
             desktopMode = savedInstanceState.getBoolean(STATE_DESKTOP, desktopMode)
@@ -177,6 +204,7 @@ class PreviewFragment : Fragment() {
             // Manual reload is the way out of the renderer-crash
             // give-up state, so it resets the death counter.
             rendererDeaths = 0
+            loadErrorText = null
             // Manual reload also retries a failed SW clear.
             previewHost()?.let { swClearSuppressedHosts.remove(it) }
             loadPreview()
@@ -230,6 +258,8 @@ class PreviewFragment : Fragment() {
         tvErrorSummary = null
         btnPreviewFix = null
         lastHealthReport = null
+        errorBar = null
+        tvPreviewError = null
         super.onDestroyView()
     }
 
@@ -252,7 +282,11 @@ class PreviewFragment : Fragment() {
             emptyView?.text =
                 "The preview keeps closing — the site may be " +
                     "too heavy. Try the reload button above."
+            loadErrorText =
+                "preview renderer keeps closing (possible " +
+                    "crash/OOM in the generated site)"
             showEmpty(true)
+            refreshFixBar()
             return
         }
         // A rewrite is a new OFF load: retry a failed SW clear.
@@ -362,6 +396,11 @@ class PreviewFragment : Fragment() {
         hasProjectDirOverride = true
         projectDirOverride = path
         rendererDeaths = 0
+        loadErrorText = null
+        dismissedFixSignature = null
+        // projectDir still names the outgoing chat until refresh()
+        // re-resolves it; hide now so its errors never flash here.
+        errorBar?.visibility = View.GONE
         val web = webView
         if (context == null || web == null) return
         val generation = ++switchGeneration
@@ -478,7 +517,10 @@ class PreviewFragment : Fragment() {
                 )
                 Log.i(PREVIEW_LOG_TAG, entry.format())
                 if (entry.level == "error") {
-                    view?.post { refreshHealthFromConsole() }
+                    view?.post {
+                        refreshHealthFromConsole()
+                        refreshFixBar()
+                    }
                 }
                 return true
             }
@@ -722,6 +764,7 @@ class PreviewFragment : Fragment() {
                             "above to try again."
                     showEmpty(true)
                     refreshHealthFromConsole()
+                    refreshFixBar()
                 } else {
                     PreviewConsoleLog.add(
                         "warn",
@@ -753,8 +796,11 @@ class PreviewFragment : Fragment() {
                             "(HTTP $status). The entry file may be " +
                             "missing — tap reload after the agent " +
                             "fixes it."
+                    loadErrorText =
+                        "preview page HTTP $status: $url"
                     showEmpty(true)
                     refreshHealthFromConsole()
+                    refreshFixBar()
                 } else {
                     PreviewConsoleLog.add(
                         "info",
@@ -826,6 +872,7 @@ class PreviewFragment : Fragment() {
                 // loads then OOMs the renderer from JS must still
                 // count toward the give-up limit. Reset only if this
                 // page is still the latest finish after a delay.
+                refreshFixBar()
                 val token = ++pageFinishToken
                 view?.postDelayed({
                     if (token == pageFinishToken) rendererDeaths = 0
@@ -877,7 +924,11 @@ class PreviewFragment : Fragment() {
                     emptyView?.text =
                         "The preview keeps closing — the site may be " +
                             "too heavy. Try the reload button above."
+                    loadErrorText =
+                        "preview renderer keeps closing (possible " +
+                            "crash/OOM in the generated site)"
                     showEmpty(true)
+                    refreshFixBar()
                     toast("The preview can't be loaded.")
                 } else {
                     toast("Reloading the preview…")
@@ -953,6 +1004,7 @@ class PreviewFragment : Fragment() {
                         "create it, then tap reload."
                 showEmpty(true)
                 refreshHealthFromConsole()
+                refreshFixBar()
                 web.loadUrl("about:blank")
                 return
             }
@@ -1008,6 +1060,9 @@ class PreviewFragment : Fragment() {
         // verify_build must not fail on errors from the previous
         // build of the site (fixed since) or another chat's page.
         PreviewConsoleLog.beginLoad(root.canonicalPath)
+        loadErrorText = null
+        dismissedFixSignature = null
+        refreshFixBar()
         val entry = reactEntry
         if (entry != null) {
             PreviewConsoleLog.add(
@@ -1586,6 +1641,51 @@ class PreviewFragment : Fragment() {
                 bitmap.recycle()
             }
         }.getOrNull()
+    }
+
+    /** Current fixable errors: console errors for this project
+     * plus any load-level failure, de-duplicated. */
+    private fun currentFixErrors(): List<String> =
+        (PreviewConsoleLog.errorLines(projectKey()) +
+            listOfNotNull(loadErrorText)).distinct()
+
+    private fun fixSignature(errors: List<String>): String =
+        errors.joinToString("\n")
+
+    /**
+     * 1-tap Fix bar visibility: shown only while this project has
+     * errors the user has not dismissed. Called from every error
+     * source (console, page finish, load failures) and every load
+     * (a fresh load clears the log, so a fixed site hides it).
+     */
+    private fun refreshFixBar() {
+        val bar = errorBar ?: return
+        val errors = currentFixErrors()
+        val show = errors.isNotEmpty() &&
+            fixSignature(errors) != dismissedFixSignature
+        bar.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) {
+            tvPreviewError?.text =
+                "Preview error: " + errors.last()
+            tvPreviewError?.contentDescription = tvPreviewError?.text
+        }
+    }
+
+    /** Fix tap: build the untrusted-wrapped prompt from the
+     * CURRENT errors and hand it to the host as a chat turn. */
+    private fun requestFix() {
+        val prompt = PreviewFixPrompt.build(currentFixErrors())
+        if (prompt == null) {
+            refreshFixBar()
+            return
+        }
+        val host = onFixRequested
+        if (host == null) {
+            toast("Open the chat tab and ask the agent to fix " +
+                "the preview error.")
+            return
+        }
+        host(prompt)
     }
 
     private fun toast(message: String) {

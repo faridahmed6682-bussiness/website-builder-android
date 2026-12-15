@@ -2755,6 +2755,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * 1-tap Preview Fix host hook: jump to the chat tab and send
+     * the fragment's untrusted-wrapped error prompt as a normal
+     * user turn (sendUserText guards busy/queue exactly like a
+     * typed send).
+     */
+    private fun wirePreviewFix(fragment: PreviewFragment) {
+        fragment.onFixRequested = { prompt ->
+            tabLayout.getTabAt(TAB_CHAT)?.select()
+            sendUserText(prompt)
+        }
+    }
+
+    /**
      * Header model selector: Auto (default) plus every available
      * model — free lanes, own-key Gemini/Groq/OpenRouter and the
      * live-call models (net/ModelCatalog). Picking one pins it as
@@ -2990,9 +3003,73 @@ class MainActivity : AppCompatActivity() {
                 list.setSelection(0)
             }
         })
+        // Strong-model pin quick row: one tap pins own-key
+        // Hydrogen (tried first on every turn, Auto fallback
+        // behind it); Auto clears the pin. Hidden only if
+        // Hydrogen ever leaves the own-key catalog.
+        val strongRef = ModelCatalog.strongPinRef()
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(16), dp(4), dp(16), dp(4))
+            visibility = if (strongRef == null) {
+                View.GONE
+            } else {
+                View.VISIBLE
+            }
+        }
+        if (strongRef != null) {
+            val strongPinned = ModelCatalog.isStrongPinned(
+                prefs.pinnedModelProvider, prefs.pinnedModelId,
+            )
+            val autoPinned = prefs.pinnedModelProvider.isBlank()
+            fun quickButton(
+                label: String,
+                selected: Boolean,
+                onTap: () -> Unit,
+            ): android.widget.Button =
+                android.widget.Button(this).apply {
+                    text = if (selected) "✓ $label" else label
+                    textSize = 13f
+                    minHeight = dp(48)
+                    layoutParams = LinearLayout.LayoutParams(
+                        0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        1f,
+                    )
+                    setOnClickListener { onTap() }
+                }
+            quickRow.addView(
+                quickButton(
+                    "★ Hydrogen pin", strongPinned,
+                ) {
+                    prefs.setPinnedModel(
+                        strongRef.providerId, strongRef.model,
+                    )
+                    refreshModelLabel()
+                    dialog.dismiss()
+                    toast(
+                        "Strong model pinned: Hydrogen is " +
+                            "tried first on every message, " +
+                            "with Auto fallback if it fails.",
+                    )
+                },
+            )
+            quickRow.addView(
+                quickButton("Auto", autoPinned) {
+                    prefs.setPinnedModel(null, null)
+                    refreshModelLabel()
+                    dialog.dismiss()
+                    toast(
+                        "Model: Auto — best available " +
+                            "for each message.",
+                    )
+                },
+            )
+        }
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(note)
+            addView(quickRow)
             addView(search)
             addView(empty)
             addView(list)
@@ -4979,6 +5056,7 @@ class MainActivity : AppCompatActivity() {
                 val fragment = PreviewFragment.newInstance(
                     projectPathCache[currentSessionId],
                 )
+                wirePreviewFix(fragment)
                 previewFragment = fragment
                 attachPreviewFixListener(fragment)
                 supportFragmentManager.beginTransaction()
@@ -5213,6 +5291,7 @@ class MainActivity : AppCompatActivity() {
                 is PreviewFragment -> {
                     previewFragment = fragment
                     attachPreviewFixListener(fragment)
+                    wirePreviewFix(fragment)
                 }
                 is BrowserFragment -> {
                     browserFragment = fragment

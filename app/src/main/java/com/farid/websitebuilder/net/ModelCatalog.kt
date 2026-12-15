@@ -226,6 +226,24 @@ object ModelCatalog {
         return listOf(pinned) + chain.filter { it != pinned }
     }
 
+    /** Strong-model pin target: own-key Gemini 4 Hydrogen. */
+    const val STRONG_PIN_MODEL = "gemini-4-hydrogen"
+
+    /**
+     * The strong pin as a routing ref, taken from the own-key
+     * catalog rows so the quick pin can never name a model the
+     * selector/routing does not know. Null only if Hydrogen ever
+     * leaves the own-key chains (then the quick row hides).
+     */
+    fun strongPinRef(): ModelRef? = ownChoices()
+        .firstOrNull { it.ref?.model == STRONG_PIN_MODEL }?.ref
+
+    /** True when the stored pin IS the strong pin. */
+    fun isStrongPinned(providerId: String, model: String): Boolean {
+        val ref = strongPinRef() ?: return false
+        return providerId == ref.providerId && model == ref.model
+    }
+
     /**
      * Live-API (audio) model id: never a chat candidate, whatever
      * lane or discovery catalog offered it.

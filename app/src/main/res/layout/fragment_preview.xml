@@ -77,6 +77,55 @@
             android:visibility="gone" />
     </LinearLayout>
 
+    <!-- 1-tap Fix bar: shown only while the current project has
+         preview errors (PreviewFragment.refreshFixBar). -->
+    <LinearLayout
+        android:id="@+id/previewErrorBar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@color/error_container"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="12dp"
+        android:paddingEnd="4dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/tvPreviewError"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="2"
+            android:text="@string/preview_error_bar"
+            android:textColor="@color/on_error_container"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/btnPreviewFixBar"
+            style="@style/Widget.WebsiteBuilder.Button.Danger"
+            android:layout_width="wrap_content"
+            android:layout_height="48dp"
+            android:contentDescription="@string/preview_fix_cd"
+            android:minHeight="48dp"
+            android:minWidth="48dp"
+            android:paddingStart="14dp"
+            android:paddingEnd="14dp"
+            android:text="@string/preview_fix_short" />
+
+        <Button
+            android:id="@+id/btnPreviewErrorDismiss"
+            style="@style/Widget.WebsiteBuilder.Button.DangerTonal"
+            android:layout_width="wrap_content"
+            android:layout_height="48dp"
+            android:contentDescription="@string/preview_fix_dismiss"
+            android:minHeight="48dp"
+            android:minWidth="48dp"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="@string/preview_error_dismiss_glyph" />
+    </LinearLayout>
+
     <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
