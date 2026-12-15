@@ -187,13 +187,22 @@ object HealthClassifier {
 
     fun isDailyQuota(httpStatus: Int?, retryAfterSec: Long?, errorSnippet: String?): Boolean {
         if (httpStatus != 429) return false
-        // A concrete Retry-After decides alone: small means per-minute
-        // whatever the body mentions; over an hour means daily-scale.
-        if (retryAfterSec != null) return retryAfterSec > 3600
-        val text = errorSnippet ?: return false
-        if (PER_MINUTE_MARKERS.any { text.contains(it, ignoreCase = true) }) {
+        // Per-minute veto FIRST (mirrors KeyPoolRules.isDailyLimit):
+        // this verdict reaches the pool as explicitDaily, overriding
+        // the pool's own veto, so a long Retry-After beside a
+        // GenerateRequestsPerMinute body must not park an RPM key
+        // to Pacific midnight. The RPM park still honours the wait.
+        val text = errorSnippet
+        if (text != null &&
+            PER_MINUTE_MARKERS.any { text.contains(it, ignoreCase = true) }
+        ) {
             return false
         }
+        // A concrete Retry-After then decides alone: small means
+        // per-minute whatever the body mentions; over an hour
+        // means daily-scale.
+        if (retryAfterSec != null) return retryAfterSec > 3600
+        if (text == null) return false
         return DAILY_MARKERS.any { text.contains(it, ignoreCase = true) }
     }
 

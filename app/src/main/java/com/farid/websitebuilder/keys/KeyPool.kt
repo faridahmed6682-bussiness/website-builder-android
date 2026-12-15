@@ -576,9 +576,14 @@ internal object KeyPoolRules {
                 KeyProvider.OPENROUTER -> OPENROUTER_DAILY_BUDGET_SHARED
                 else -> return false
             }
-            return statuses
-                .filter { it.key.provider == provider }
-                .sumOf { it.usesToday.coerceAtLeast(0) } >= budget
+            val own = statuses.filter { it.key.provider == provider }
+            // Corrupt state: that key's usesToday is unknown, so
+            // the shared budget cannot be verified and acquire
+            // refuses EVERY key of the provider — counting the
+            // healthy neighbours usable here promised leases
+            // acquire would never grant.
+            if (own.any { it.corruptState }) return true
+            return own.sumOf { it.usesToday.coerceAtLeast(0) } >= budget
         }
         return statuses
             .groupBy {
@@ -589,7 +594,12 @@ internal object KeyPoolRules {
                 val provider = providerAndGroup.first
                 fun effectivelyDisabled(status: KeyStatus): Boolean =
                     status.key.disabled ||
-                        status.limitKind == KeyLimitKind.DISABLED
+                        status.limitKind == KeyLimitKind.DISABLED ||
+                        // Corrupt state is withheld exactly like a
+                        // disable (acquire excludes it from the
+                        // Gemini group budget): it must not lend
+                        // remaining-today headroom either.
+                        status.corruptState
                 // Gemini group budget exactly as acquire computes
                 // it: enabled keys only, uses and size alike.
                 val enabled = keys.filter { !effectivelyDisabled(it) }
@@ -1140,14 +1150,17 @@ class KeyPool internal constructor(
         val state = stateLocked(id, bucket)
         // Explicit user action: also the recovery path for a
         // corrupt row, and stamped so a late verdict from a call
-        // started before the re-enable cannot undo it.
+        // started before the re-enable cannot undo it. Stamp
+        // `now`, never maxOf with a stored stamp: inheriting a
+        // future verdictSetMs would keep every later verdict
+        // stale and defeat the recovery just performed.
         val saved = saveLocked(
             id,
             state.copy(
                 cooldownUntilMs = 0L,
                 limitKind = KeyLimitKind.NONE,
                 parkSetMs = 0L,
-                verdictSetMs = maxOf(now, state.verdictSetMs),
+                verdictSetMs = now,
                 corrupt = false,
             ),
             durable = true,
@@ -1195,7 +1208,10 @@ class KeyPool internal constructor(
                 // Preserved RPD park keeps its set stamp; a cleared
                 // park has none (pass-5 M7).
                 parkSetMs = if (until > 0L) state.parkSetMs else 0L,
-                verdictSetMs = maxOf(now, state.verdictSetMs),
+                // Stamp `now`, not maxOf with the stored stamp:
+                // a future verdictSetMs must not be inherited by
+                // the recovery (see reEnable / stateLocked).
+                verdictSetMs = now,
                 // Explicit test success is a recovery path for a
                 // corrupt row (the key just proved itself alive).
                 corrupt = false,
@@ -1282,12 +1298,24 @@ class KeyPool internal constructor(
         }
         val parsed = KeyPoolRules.parseStateLine(line)
             ?: return corrupt()
-        // New Pacific day: daily counters reset; an RPD park whose
-        // expiry has passed is simply over (checked against now).
-        return if (parsed.dayBucket != currentBucket) {
-            parsed.copy(usesToday = 0, dayBucket = currentBucket)
+        // A verdict stamp in the future (clock skew / corrupt
+        // row) is untrustworthy ordering evidence: left in place
+        // it made every real verdict stale — recordTestSuccess
+        // refused to revive, and reEnable's maxOf(now, future)
+        // re-stamped the future, defeating recovery until that
+        // date. Clamp it to no stamp; the park/disable state
+        // itself is untouched and stays fail-closed.
+        val sane = if (parsed.verdictSetMs > nowMs()) {
+            parsed.copy(verdictSetMs = 0L)
         } else {
             parsed
+        }
+        // New Pacific day: daily counters reset; an RPD park whose
+        // expiry has passed is simply over (checked against now).
+        return if (sane.dayBucket != currentBucket) {
+            sane.copy(usesToday = 0, dayBucket = currentBucket)
+        } else {
+            sane
         }
     }
 

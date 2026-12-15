@@ -1283,10 +1283,18 @@ class KeyStore internal constructor(
         var restoreSkipped = 0
         val activeValues = HashSet<String>()
         // Active rows by value (name to row as it will be stored),
-        // so a quarantined duplicate dropped in pass 2 can pass
-        // its disabled verdict to the surviving active copy.
+        // so a quarantined row's disabled verdict can be passed
+        // to every surviving active copy of the same value.
         val activeRowsByValue =
             HashMap<String, MutableList<Pair<String, StoredKey>>>()
+        // Values carrying a disabled verdict in ANY quarantined
+        // row — this account's, another account's, or one just
+        // quarantined in pass 1. The add path inherits globally
+        // (quarantinedDisabledValuesLocked); scope used to
+        // inherit only from this account's dropped duplicate,
+        // so re-scoping after a manual re-enable resurrected a
+        // value another account's quarantined row proved dead.
+        val quarantinedDisabledValues = HashSet<String>()
         val providerCounts = HashMap<KeyProvider, Int>()
         fun countActive(name: String, key: StoredKey) {
             activeValues += key.value
@@ -1320,6 +1328,9 @@ class KeyStore internal constructor(
                         "q:${key.ownerUidHash}:$id",
                         KeyCodec.encode(key),
                     )
+                    if (key.disabled) {
+                        quarantinedDisabledValues += key.value
+                    }
                     quarantined++
                 }
             }
@@ -1339,33 +1350,24 @@ class KeyStore internal constructor(
                 corruptDropped++
                 continue
             }
+            if (key.disabled) {
+                quarantinedDisabledValues += key.value
+            }
             if (!name.startsWith(myQuarantine)) {
+                // Another account's row stays quarantined — only
+                // its disabled verdict (collected above) is
+                // inherited by active copies below; the row
+                // itself is never dropped for being a duplicate.
                 quarantinedRows += name to key
                 continue
             }
             when {
                 key.value in activeValues -> {
                     // Duplicate: the active copy wins and this
-                    // quarantined copy is dropped — but a disabled
-                    // verdict on the dropped copy (401/leaked while
-                    // quarantined) must be inherited by the active
-                    // copy, or dropping the duplicate resurrects a
-                    // dead key enabled.
-                    if (key.disabled) {
-                        val rows = activeRowsByValue[key.value]
-                            .orEmpty()
-                        rows.forEachIndexed { index, (rowName, row) ->
-                            if (!row.disabled) {
-                                val disabledRow =
-                                    row.copy(disabled = true)
-                                editor.putString(
-                                    rowName,
-                                    KeyCodec.encode(disabledRow),
-                                )
-                                rows[index] = rowName to disabledRow
-                            }
-                        }
-                    }
+                    // quarantined copy is dropped. A disabled
+                    // verdict on it is inherited in the sweep
+                    // below, or dropping the duplicate would
+                    // resurrect a dead key enabled.
                     editor.remove(name)
                 }
                 (providerCounts[key.provider] ?: 0) >=
@@ -1382,6 +1384,25 @@ class KeyStore internal constructor(
                     )
                     countActive(prefKey(id), restoredKey)
                     restored++
+                }
+            }
+        }
+        // Disabled-verdict sweep, after every restore so map
+        // iteration order cannot let a restored/claimed copy
+        // escape: any active row whose value a quarantined row
+        // (any owner, incl. just-quarantined) carries disabled
+        // is disabled in place. Quarantined rows themselves are
+        // untouched here.
+        for (value in quarantinedDisabledValues) {
+            val rows = activeRowsByValue[value] ?: continue
+            rows.forEachIndexed { index, (rowName, row) ->
+                if (!row.disabled) {
+                    val disabledRow = row.copy(disabled = true)
+                    editor.putString(
+                        rowName,
+                        KeyCodec.encode(disabledRow),
+                    )
+                    rows[index] = rowName to disabledRow
                 }
             }
         }

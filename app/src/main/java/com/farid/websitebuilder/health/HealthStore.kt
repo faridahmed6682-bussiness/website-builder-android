@@ -56,10 +56,13 @@ class HealthStore internal constructor(
 
     /**
      * Persist [snapshot] and prime the gate. With
-     * [persist] = false only the in-memory gate takes the
-     * verdicts and the stored snapshot is left untouched — the
-     * load-failed path, where this run merged from an empty
-     * base and writing it would erase the stored snapshot.
+     * [persist] = false the stored snapshot is left untouched
+     * and the probed verdicts are MERGED into the gate's held
+     * snapshot — the load-failed path, where this run merged
+     * from an empty base: writing it would erase the stored
+     * snapshot, and swapping it into the gate wholesale erased
+     * lane skips the gate already held for lanes this run did
+     * not probe.
      */
     fun save(snapshot: HealthSnapshot, persist: Boolean = true) {
         synchronized(LOCK) {
@@ -76,8 +79,10 @@ class HealthStore internal constructor(
                         )
                         .apply()
                 }
+                HealthGate.update(snapshot)
+            } else {
+                HealthGate.merge(snapshot)
             }
-            HealthGate.update(snapshot)
         }
     }
 
@@ -146,6 +151,38 @@ object HealthGate {
         if (nextStamp >= heldStamp) {
             snapshot = next
         }
+    }
+
+    /**
+     * Merge a partial run's probed entries into the held
+     * snapshot (load-failed path: the run merged from an empty
+     * base, so [next] holds only what it probed). Held entries
+     * the run did not probe — lane skips above all — survive;
+     * a probed entry replaces the held one only when it is at
+     * least as fresh, so an unstamped local-failure UNKNOWN
+     * cannot clear a held skip. Stamps only move forward.
+     */
+    @Synchronized
+    internal fun merge(next: HealthSnapshot) {
+        val byId = LinkedHashMap<String, HealthEntry>()
+        snapshot.entries.forEach { byId[it.id] = it }
+        for (entry in next.entries) {
+            val held = byId[entry.id]
+            if (held == null || entry.checkedAtMs >= held.checkedAtMs) {
+                byId[entry.id] = entry
+            }
+        }
+        snapshot = HealthSnapshot(
+            entries = byId.values.toList(),
+            checkedAtMs = maxOf(snapshot.checkedAtMs, next.checkedAtMs),
+            lastRunAtMs = maxOf(snapshot.lastRunAtMs, next.lastRunAtMs),
+        )
+    }
+
+    /** Test isolation: the gate is process-wide. */
+    @Synchronized
+    internal fun clearForTest() {
+        snapshot = HealthSnapshot()
     }
 
     /** True while [providerId]'s keyless lane is health-skipped. */
