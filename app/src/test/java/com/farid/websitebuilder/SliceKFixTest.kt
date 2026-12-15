@@ -75,14 +75,23 @@ class SliceKFixTest {
 
     @Test
     fun hugeReportedUsageDoesNotWrapOrBypassBudget() = runBlocking {
+        // Barrier: both slices must be inside the runner before
+        // either reports, else the first slice's huge usage can
+        // budget-block the second (tokens 0) depending on timing.
+        val entered = AtomicInteger(0)
         val engine = SubagentEngine(
             runner = SliceRunner { context ->
+                entered.incrementAndGet()
+                withTimeout(5_000L) {
+                    while (entered.get() < 2) delay(5L)
+                }
                 SliceOutcome(
                     "done", filesWritten = context.slice.files,
                     tokensIn = Int.MAX_VALUE, tokensOut = Int.MAX_VALUE,
                     roundsRun = Int.MAX_VALUE, roundsWithUsage = 0,
                 )
             },
+            maxConcurrent = 2,
             retryBackoffMs = 0L,
             batchId = "batch-k-tokens",
         )
