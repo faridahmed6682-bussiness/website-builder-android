@@ -1305,6 +1305,17 @@ class AgentWorkService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var turnJob: Job? = null
+    /**
+     * Cancelled turn whose queue-advance is deferred until it has
+     * actually finished (join-before-advance). Guarded by
+     * [stateLock]; identity-compared in the completion handler so
+     * a global stop / timeout / destroy that superseded the
+     * deferred advance makes the handler a no-op. While set, new
+     * starts queue behind it instead of running concurrently with
+     * the dying runner. Join checks use isCompleted, not
+     * isActive: a cancelling Job already reports isActive=false.
+     */
+    private var advanceAfterStopJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     @Volatile private var currentJob: AgentJob? = null
     /**
@@ -1630,21 +1641,18 @@ class AgentWorkService : Service() {
                 !runningIsNewer
             ) {
                 generation++
-                turnJob?.cancel()
+                val cancelled = turnJob
+                cancelled?.cancel()
                 turnJob = null
                 currentJob = null
                 stopWakeLockRenewal()
                 stopTurnWatchdog()
-                releaseWakeLock()
                 PendingTurnStore.clearForJobAsync(
                     this, jobId, running.chatId, running.sendId
                 )
-                if (!advanceQueueLocked()) {
-                    drainDeferredToCheckpointLocked(clearSlotIfEmpty = true)
-                    resetStateIfCurrent()
-                    stopForegroundCompat()
-                    stopSelf(latestStartId)
-                }
+                // Join before advance: next job starts only once
+                // the dismissed runner has actually finished.
+                advanceOrStopAfterJoinLocked(cancelled)
                 return@synchronized
             }
             if (removed.isNotEmpty()) {
@@ -1666,6 +1674,58 @@ class AgentWorkService : Service() {
                 )
             }
         }
+    }
+
+    /**
+     * Join-before-advance: a cancelled runner may still be
+     * unwinding (tool cleanup, file writes, a non-cooperative
+     * call) after cancel() returns. Advancing the queue at once
+     * ran the next job concurrently with that dying turn on the
+     * same engine/files. Defer the advance until the cancelled
+     * job completes. Never block-join here: callers hold
+     * [stateLock] (often on the main thread) and the runner's
+     * finish() needs that lock — a blocking join would deadlock.
+     * Caller holds [stateLock]; currentJob/turnJob already cleared.
+     */
+    private fun advanceOrStopAfterJoinLocked(cancelled: Job?) {
+        if (cancelled == null || cancelled.isCompleted) {
+            advanceOrStopLocked()
+            return
+        }
+        advanceAfterStopJob = cancelled
+        // The stopped job is no longer running; publish idle with
+        // the queue as-is until the advance starts the next turn
+        // (or drains and stops). Wake lock stays held across the
+        // join so cleanup can finish; advanceOrStopLocked
+        // releases it if the queue drains.
+        resetStateIfCurrent()
+        cancelled.invokeOnCompletion {
+            synchronized(stateLock) {
+                // Superseded (global stop / timeout / destroy
+                // cleared the token): that path owns the queue
+                // and the stop decision now.
+                if (advanceAfterStopJob !== cancelled) {
+                    return@synchronized
+                }
+                advanceAfterStopJob = null
+                // A newer turn somehow owns the queue; its finish
+                // tail advances it.
+                if (turnJob?.isActive == true || currentJob != null) {
+                    return@synchronized
+                }
+                advanceOrStopLocked()
+            }
+        }
+    }
+
+    /** Advance the queue, or drain deferred + stop. Caller holds [stateLock]. */
+    private fun advanceOrStopLocked() {
+        if (advanceQueueLocked()) return
+        drainDeferredToCheckpointLocked(clearSlotIfEmpty = true)
+        releaseWakeLock()
+        resetStateIfCurrent()
+        stopForegroundCompat()
+        stopSelf(latestStartId)
     }
 
     /**
@@ -1926,7 +1986,13 @@ class AgentWorkService : Service() {
                 // system kills it. While a turn runs, keep showing THAT
                 // job, not the newly queued one.
                 val shown = currentJob ?: job
-                if (turnJob?.isActive == true) {
+                // A cancelled turn still joining before its queue
+                // advance counts as running: queue behind it, never
+                // run concurrently with the dying runner. The
+                // deferred advance starts this job once it lands.
+                if (turnJob?.isActive == true ||
+                    advanceAfterStopJob?.isCompleted == false
+                ) {
                     // P3-BG-04: a turn is already running under the
                     // primary promotion. Refresh with the primary type
                     // ONLY — running the fallback chain here could
@@ -2017,7 +2083,9 @@ class AgentWorkService : Service() {
                 // turn, promote before stopping so a future
                 // startForegroundService sender's contract is honoured
                 // instead of stopping unpromoted.
-                if (turnJob?.isActive == true) {
+                if (turnJob?.isActive == true ||
+                    advanceAfterStopJob?.isCompleted == false
+                ) {
                     val mayContinue = refreshRunningPromotionLocked(
                         currentJob,
                         currentJob?.label ?: getString(R.string.agent_working)
@@ -2472,6 +2540,8 @@ class AgentWorkService : Service() {
             return
         }
         generation++ // a late outcome from the cancelled runner is ignored
+        // Global stop supersedes any deferred join-advance.
+        advanceAfterStopJob = null
         turnJob?.cancel()
         turnJob = null
         val queuedJobs = synchronized(pendingJobs) {
@@ -2579,7 +2649,12 @@ class AgentWorkService : Service() {
         } else {
             persistQueueLocked()
         }
-        if (turnJob?.isActive == true) {
+        if (turnJob?.isActive == true ||
+            advanceAfterStopJob?.isCompleted == false
+        ) {
+            // Turn running, or a cancelled turn still joining
+            // before its deferred advance: stopping the service
+            // here would strand that advance on a destroyed scope.
             refreshQueueStateLocked()
         } else {
             currentJob = null
@@ -2601,7 +2676,8 @@ class AgentWorkService : Service() {
      */
     private fun stopRunningChatLocked(chatId: String) {
         generation++ // cancelled runner's late outcome is ignored
-        turnJob?.cancel()
+        val cancelled = turnJob
+        cancelled?.cancel()
         turnJob = null
         val stoppedJob = currentJob
         currentJob = null
@@ -2622,16 +2698,12 @@ class AgentWorkService : Service() {
         runCatching { buildStore.clearBuildCheckpoint(chatId) }
         stopWakeLockRenewal()
         stopTurnWatchdog()
-        releaseWakeLock()
-        // Advance like the finish tail: next queued job runs now;
-        // promotion-refused jobs defer with a resume prompt.
-        if (advanceQueueLocked()) return
-        // Nothing queued: oldest deferred becomes the checkpoint
-        // again, or everything is gone and the slot clears.
-        drainDeferredToCheckpointLocked(clearSlotIfEmpty = true)
-        resetStateIfCurrent()
-        stopForegroundCompat()
-        stopSelf(latestStartId)
+        // Advance like the finish tail, but only after the
+        // cancelled runner has actually finished (join): cancel()
+        // alone let the next job run concurrently with the dying
+        // turn. Promotion-refused jobs defer with a resume prompt;
+        // nothing queued drains deferred / clears the slot.
+        advanceOrStopAfterJoinLocked(cancelled)
     }
 
     /**
@@ -2660,6 +2732,9 @@ class AgentWorkService : Service() {
     private fun handleTimeoutLocked() {
         val job = currentJob
         generation++
+        // Timeout supersedes any deferred join-advance: its
+        // handler must not drain/clear the timeout checkpoint.
+        advanceAfterStopJob = null
         turnJob?.cancel()
         turnJob = null
         // BG-05: queued jobs are not dropped — they stay persisted
@@ -2722,6 +2797,7 @@ class AgentWorkService : Service() {
     override fun onDestroy() {
         synchronized(stateLock) {
             generation++ // a finish() tail still in flight must not stop/restart anything
+            advanceAfterStopJob = null // no advance on a destroyed scope
             // Destroyed mid-turn (app kill path): leave the build
             // checkpoint interrupted/resumable, not mid-phase.
             val dyingJob = currentJob

@@ -254,7 +254,6 @@ class LiveCall(
     private var lastPartialText: String = ""
     private var finalizing = false
     private var recognizerSessionSeq = 0
-    private var zeroPartialErrors = 0
 
     private val bengali: Locale = Locale.forLanguageTag("bn-BD")
 
@@ -1726,25 +1725,17 @@ class LiveCall(
                 finalizing = finalizing, error = error,
             )
             if (resolved != null) {
-                finalizing = false; lastPartialText = ""; zeroPartialErrors = 0
+                finalizing = false; lastPartialText = ""
                 handleFinalTranscript(resolved)
                 return
             }
             finalizing = false
-            if (lastPartialText.isBlank()) zeroPartialErrors++ else zeroPartialErrors = 0
             lastPartialText = ""
-            // Missing bn pack often surfaces as NO_MATCH/CLIENT, not
-            // LANGUAGE_*: advance chain after repeated zero-partial.
-            if (zeroPartialErrors >= 2) {
-                val chain = VoiceCommands.recognitionLanguageChain(
-                    Locale.getDefault().toLanguageTag(),
-                )
-                if (recognitionLanguageIndex < chain.lastIndex) {
-                    recognitionLanguageIndex++
-                    zeroPartialErrors = 0
-                    consecutiveErrors = 0
-                }
-            }
+            // The language chain advances ONLY on LANGUAGE_* errors
+            // (see VoiceCommands.shouldAdvanceRecognitionLanguage,
+            // applied in onRecognitionError). Repeated zero-partial
+            // silence/network/busy errors used to advance it too,
+            // walking the call off bn-BD with no way back.
             onRecognitionError(error)
         }
 

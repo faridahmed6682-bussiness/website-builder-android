@@ -779,6 +779,52 @@ object VoiceCommands {
             .filter { it.isNotBlank() }
             .distinctBy { it.lowercase() }
 
+    /**
+     * Only a LANGUAGE_* recognizer error may advance the language
+     * chain. Silence (NO_MATCH/SPEECH_TIMEOUT), network, busy and
+     * client errors say nothing about the language pack: advancing
+     * on repeated zero-partial errors of ANY kind walked the call
+     * off bn-BD after two silent seconds (or a network blip) and
+     * never came back, so Bengali speech stopped being understood
+     * for the rest of the call. Codes: ERROR_LANGUAGE_NOT_SUPPORTED
+     * = 12, ERROR_LANGUAGE_UNAVAILABLE = 13.
+     */
+    fun shouldAdvanceRecognitionLanguage(error: Int): Boolean =
+        error == 12 || error == 13
+
+    // AudioManager mode values (kept as ints: this file is pure).
+    // MODE_NORMAL = 0, MODE_RINGTONE = 1, MODE_IN_CALL = 2,
+    // MODE_IN_COMMUNICATION = 3.
+
+    /** True while a GSM/telephony call owns the audio mode. */
+    fun isTelephonyAudioMode(mode: Int): Boolean = mode == 1 || mode == 2
+
+    /**
+     * Setting MODE_IN_COMMUNICATION is safe only when telephony
+     * does not own the mode: overwriting MODE_IN_CALL/MODE_RINGTONE
+     * stomped a live/ringing GSM call's routing (and the later
+     * restore then stomped it again). When unsafe the caller must
+     * leave the mode alone (focus will be denied/delayed and the
+     * call ends honestly / suspends) and must not restore either.
+     */
+    fun shouldSetCommunicationMode(currentMode: Int): Boolean =
+        !isTelephonyAudioMode(currentMode)
+
+    /**
+     * Restore the previous mode only if we set it AND the mode is
+     * still exactly what we set (MODE_IN_COMMUNICATION). If it has
+     * moved since — a GSM call took MODE_IN_CALL/RINGTONE, or the
+     * system/another app already reset it — someone else owns the
+     * mode now and restoring our stale previous value would stomp
+     * them. Already back at [previousMode] needs no write either.
+     */
+    fun shouldRestoreAudioMode(
+        modeSetByUs: Boolean,
+        currentMode: Int,
+        previousMode: Int,
+    ): Boolean =
+        modeSetByUs && currentMode == 3 && currentMode != previousMode
+
     /** How long MainActivity waits for the service to confirm a call
      *  start (inCall=true) before treating the optimistic UI state as
      *  a failed start. Past the system's ~5 s FGS promotion deadline:

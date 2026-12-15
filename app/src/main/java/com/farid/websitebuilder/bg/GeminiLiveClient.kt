@@ -130,6 +130,49 @@ object GeminiLiveProtocol {
             else -> LiveConnectOutcome.SETUP_FAILED to 0
         }
     }
+
+    /**
+     * Classify a server `error` frame (pre-setup). The old code
+     * completed every error frame as SETUP_FAILED to 0, discarding
+     * the code/status/message: a quota/auth rejection was never
+     * recorded against the key (recordFailure), the dead key stayed
+     * in rotation, and — once SETUP_FAILED breaks to the next model
+     * immediately — one quota-dead key would skip the remaining
+     * healthy keys for a perfectly good model. Auth/quota frames
+     * are KEY_REJECTED with their code so the caller records the
+     * failure and tries the NEXT KEY on the same model; anything
+     * else (unknown model, bad setup) is SETUP_FAILED.
+     */
+    fun errorFrameOutcome(
+        code: Int,
+        status: String?,
+        message: String?,
+    ): Pair<LiveConnectOutcome, Int> {
+        val text = "${status.orEmpty()} ${message.orEmpty()}".lowercase()
+        return when {
+            code == 429 || "resource_exhausted" in text ||
+                "quota" in text || "rate limit" in text ->
+                LiveConnectOutcome.KEY_REJECTED to 429
+            code == 401 || code == 403 ||
+                "permission_denied" in text || "unauthenticated" in text ||
+                "api key" in text || "permission" in text ||
+                "unauthorized" in text ->
+                LiveConnectOutcome.KEY_REJECTED to
+                    if (code == 401 || code == 403) code else 403
+            else -> LiveConnectOutcome.SETUP_FAILED to 0
+        }
+    }
+
+    /**
+     * A setup failure is about the MODEL (missing/unsupported/bad
+     * setup), not the key: retrying the remaining keys against the
+     * same model only delays the working fallback model by up to
+     * MAX_KEYS_PER_MODEL setup timeouts. Break to the next model
+     * immediately; the keys stay usable there. KEY_REJECTED is the
+     * opposite: same model, next key.
+     */
+    fun breakToNextModelImmediately(outcome: LiveConnectOutcome): Boolean =
+        outcome == LiveConnectOutcome.SETUP_FAILED
 }
 
 /**
@@ -178,6 +221,9 @@ class GeminiLiveClient(
         .build()
 
     @Volatile private var activeSocket: WebSocket? = null
+    /** Lease of the CONNECTED session, for recording a post-setup
+     *  quota/auth error frame against its key (cleared once used). */
+    @Volatile private var connectedLease: LiveKeyLease? = null
     @Volatile private var listener: LiveCallListener? = null
     @Volatile private var muted = false
     @Volatile private var suspended = false
@@ -225,6 +271,7 @@ class GeminiLiveClient(
                 }
                 when (val outcome = connectOnce(model, lease)) {
                     LiveConnectOutcome.CONNECTED -> {
+                        connectedLease = lease
                         lease.recordSuccess()
                         listener.onCallStatus("Live call", "Connected · $model")
                         listener.onPhase(LiveCallPhase.LISTENING)
@@ -247,8 +294,17 @@ class GeminiLiveClient(
                         }
                         lastError = "Gemini key rejected for $model"
                     }
-                    LiveConnectOutcome.SETUP_FAILED ->
+                    LiveConnectOutcome.SETUP_FAILED -> {
                         lastError = "setup failed for $model"
+                        // Model-level failure: do not burn the
+                        // remaining keys (and setup timeouts) on
+                        // this model — next model immediately.
+                        if (GeminiLiveProtocol
+                                .breakToNextModelImmediately(outcome)
+                        ) {
+                            break
+                        }
+                    }
                 }
             }
         }
@@ -355,10 +411,42 @@ class GeminiLiveClient(
             return
         }
         if (obj.has("error")) {
+            // Classify + record: quota/auth frames complete as
+            // KEY_REJECTED with their code, so connectOnce records
+            // the failure against the lease and start() tries the
+            // next key on this model instead of breaking models.
+            val err = obj.optJSONObject("error")
+            val outcome = GeminiLiveProtocol.errorFrameOutcome(
+                code = err?.optInt("code", 0) ?: 0,
+                status = err?.optString("status"),
+                message = err?.optString("message")
+                    ?: obj.optString("error"),
+            )
             if (setupDone != null && !setupDone.isCompleted) {
-                setupDone.complete(LiveConnectOutcome.SETUP_FAILED to 0)
+                setupDone.complete(outcome)
             } else if (!stopped.get()) {
-                listener?.onError("Live session error — tap to restart if it stops.")
+                if (outcome.first == LiveConnectOutcome.KEY_REJECTED) {
+                    // Post-setup quota/auth death: record it
+                    // against the connected key (cooldown) and
+                    // close now so start() throws and the call
+                    // falls back instead of sitting on a dead
+                    // session. Once only: lease cleared first.
+                    val lease = connectedLease
+                    connectedLease = null
+                    if (outcome.second != 0) {
+                        runCatching { lease?.recordFailure(outcome.second) }
+                    }
+                    listener?.onError(
+                        "Live session error — continuing in tap-to-talk mode."
+                    )
+                    val socket = activeSocket
+                    activeSocket = null
+                    runCatching { socket?.close(1011, "live error") }
+                } else {
+                    listener?.onError(
+                        "Live session error — tap to restart if it stops."
+                    )
+                }
             }
             return
         }
@@ -441,8 +529,23 @@ class GeminiLiveClient(
             }
         }
         if (obj.has("goAway")) {
-            listener?.onError("Live session ending — tap to restart if it stops.")
-            listener?.onPhase(LiveCallPhase.IDLE)
+            // The server is ending this session. Close the socket
+            // and clear activeSocket NOW so start()'s wait loop
+            // exits and LiveCall falls back (tap-to-talk) at once;
+            // the old code only painted IDLE and left the socket
+            // open, so the call sat dead-but-connected until the
+            // server eventually closed it. No IDLE phase: the
+            // fallback owns the phase from here.
+            if (!stopped.get() &&
+                (setupDone == null || setupDone.isCompleted)
+            ) {
+                listener?.onError(
+                    "Live session ending — continuing in tap-to-talk mode."
+                )
+            }
+            val socket = activeSocket
+            activeSocket = null
+            runCatching { socket?.close(1000, "goAway") }
         }
     }
 
@@ -799,6 +902,7 @@ class GeminiLiveClient(
 
     override suspend fun stop() {
         stopped.set(true)
+        connectedLease = null
         shutdownCaptureAndPlayback()
         runCatching { activeSocket?.close(1000, "end") }
         activeSocket = null
