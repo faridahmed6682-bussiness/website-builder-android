@@ -35,7 +35,7 @@ enum class ToolCallStatus {
     CANCELLED,
 }
 
-/** Connection state of an external connector (direct REST; MCP not yet wired). */
+/** Connection state of an external connector (direct REST, or site MCP bridge for MCP servers). */
 enum class ConnectorStatus {
     DISCONNECTED,
     CONNECTING,
@@ -208,8 +208,11 @@ data class AgentEvent(
 }
 
 /**
- * State of one external connector (direct REST; MCP not yet wired)
- * as shown in the Keys screen.
+ * State of one external connector as shown in the Keys/Connectors
+ * screen. Honesty label: [viaSiteMcp] distinguishes a connector
+ * reached through the site's MCP bridge (tools run on the site,
+ * credentials stay server-side) from a direct on-device REST
+ * connector — the UI must never present one as the other.
  * Holds no credentials: secrets live in encrypted storage / on the server,
  * never in this model.
  */
@@ -224,7 +227,17 @@ data class ConnectorState(
     /** Last status/error line to show under the connector name. */
     val message: String = "",
     val lastCheckedAtMs: Long = 0L,
+    /** True when this connector runs via the site MCP bridge. */
+    val viaSiteMcp: Boolean = false,
 ) {
+    /** Plain-words transport label for the UI (honesty, S7). */
+    val transportLabelBn: String
+        get() = if (viaSiteMcp) {
+            "সাইটের MCP দিয়ে চলে (টুল সাইটে চলে)"
+        } else {
+            "সরাসরি এই ফোন থেকে চলে"
+        }
+
     /** A DISABLED connector is never enabled, whatever was stored. */
     val isEnabled: Boolean get() = enabled && status != ConnectorStatus.DISABLED
 

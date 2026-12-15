@@ -522,6 +522,12 @@ class AgentEngine(
      * delete stay menu-only, never model-run.
      */
     private val projectVersions: ((String) -> ProjectVersions?)? = null,
+    /**
+     * Site MCP bridge tools (`mcp_*`, chat/McpBridge.kt); null =
+     * not advertised. CODER/GENERAL only, refreshed once per turn
+     * before advertising; dispatch re-checks the advertised set.
+     */
+    private val mcp: McpToolHandler? = null,
 ) {
 
     /** Signed-in account's owner hash, or null signed out. */
@@ -802,7 +808,8 @@ class AgentEngine(
         val privateDataRead = AtomicBoolean(
             request.history.any { message ->
                 message.toolCalls.any {
-                    it.name in ToolDefs.PRIVATE_READ_TOOLS &&
+                    (it.name in ToolDefs.PRIVATE_READ_TOOLS ||
+                        McpDeclarations.isMcpName(it.name)) &&
                         (!it.resultJson.isNullOrBlank() ||
                             it.status == ToolCallStatus.SUCCEEDED)
                 }
@@ -1138,6 +1145,30 @@ class AgentEngine(
             // model never plans around a dead connector. Same for
             // Google: schemas exist only for connected connectors,
             // and only those exact names are dispatchable.
+            // MCP bridge (S7): refresh declarations once, before
+            // advertising, CODER/GENERAL only (never IMAGE/SEARCH,
+            // never casual-direct). Refresh never throws for a site
+            // failure; an empty snapshot simply advertises nothing.
+            // The snapshot is fixed for the turn, so advertised ==
+            // dispatchable even if the cache refreshes mid-turn.
+            val mcpTools: List<McpAdvertisedTool> =
+                if (casualDirect || mcp == null ||
+                    (request.mode != AgentMode.CODER &&
+                        request.mode != AgentMode.GENERAL)
+                ) {
+                    emptyList()
+                } else {
+                    try {
+                        mcp.refresh()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Refresh already reports honestly via
+                        // McpBridgeStatus; advertise what is cached.
+                    }
+                    runCatching { mcp.advertised() }
+                        .getOrDefault(emptyList())
+                }
             val googleToolDefs = runCatching {
                 google?.toolDefs().orEmpty()
             }.getOrDefault(emptyList())
@@ -1169,6 +1200,7 @@ class AgentEngine(
                     includeSkills = skillStore != null,
                     includeMemoryTools = memoryTools != null,
                     includeVersionTools = projectVersions != null,
+                    mcpToolNames = mcpTools.map { it.name }.toSet(),
                 )
             }
             // Sole browser ask: browse_* (+ ask_question) only —
@@ -1201,6 +1233,7 @@ class AgentEngine(
                     includeSkills = skillStore != null,
                     includeMemoryTools = memoryTools != null,
                     includeVersionTools = projectVersions != null,
+                    mcpTools = mcpTools.map { it.def },
                 )
             }
             // Forced first call (B1): round 1 advertises ONLY the
@@ -2326,7 +2359,7 @@ class AgentEngine(
                         // success clears failed/unavailable counts.
                         val successCount = callSignatureCounts[signature] ?: 0
                         val repeatLimit = when {
-                            call.name in ToolDefs.SIDE_EFFECTING_TOOLS -> 1
+                            isSideEffecting(call.name, mcpTools) -> 1
                             // Re-checking after a fix is the repair
                             // loop, not a loop: the max-3 gate
                             // above bounds it, even for identical
@@ -2397,6 +2430,7 @@ class AgentEngine(
                                 preAuthorizedCharsUsed,
                             frontendGate = frontendGate,
                             verifyRound = failingVerifyRounds + 1,
+                            mcpTools = mcpTools,
                         )
                         executed.add(record.toolCall)
                         executedCallCount++
@@ -2556,7 +2590,7 @@ class AgentEngine(
                         // re-reading a file whose content changed is
                         // not a loop. Side-effecting repeats stay
                         // blocked regardless of result.
-                        if (call.name !in ToolDefs.SIDE_EFFECTING_TOOLS &&
+                        if (!isSideEffecting(call.name, mcpTools) &&
                             record.toolCall.status ==
                             ToolCallStatus.SUCCEEDED
                         ) {
@@ -3114,6 +3148,8 @@ class AgentEngine(
         frontendGate: FrontendDesignGate? = null,
         /** Engine-counted repair round for verify tools (1-3). */
         verifyRound: Int = 1,
+        /** MCP tools advertised this turn (S7 snapshot). */
+        mcpTools: List<McpAdvertisedTool> = emptyList(),
     ): ToolOutcome {
         // Site-name aliases (ExtraBuildTools.ALIASES) canonicalise
         // BEFORE the allowlist gate below: the advertised set only
@@ -3212,7 +3248,15 @@ class AgentEngine(
             ) {
                 args.entries.remove(ToolDefs.OVERWRITE_APPROVED_ARG)
             }
-            AgentToolPolicy.validateArguments(call.name, args)?.let {
+            AgentToolPolicy.validateArguments(
+                call.name, args,
+                dynamicArgKeys = mcpTools.associate {
+                    it.name to it.argKeys
+                },
+                dynamicRequiredKeys = mcpTools.associate {
+                    it.name to it.requiredKeys
+                },
+            )?.let {
                 throw ProjectFileException(it)
             }
             // Frontend-design gate (slice H): refuse the first
@@ -3351,11 +3395,19 @@ class AgentEngine(
             val budgetCharsBefore =
                 ToolDefs.exfilBudgetCharsBefore(outboundChars.get())
             var confirmationGranted = false
-            if (!preAuthorized && ToolDefs.requiresConfirmation(
-                    call.name, args, writeTargetExists,
-                    privateDataRead = privateDataRead.get(),
-                    outboundCharsBefore = budgetCharsBefore,
-                )
+            // Destructive-only card (owner order): built-ins via
+            // ToolDefs.requiresConfirmation, MCP via its local
+            // classification — READ/WRITE MCP tools never card.
+            val mcpDestructive = mcpTools.any {
+                it.name == call.name &&
+                    it.toolClass == McpToolClass.DESTRUCTIVE
+            }
+            if (!preAuthorized && (mcpDestructive ||
+                    ToolDefs.requiresConfirmation(
+                        call.name, args, writeTargetExists,
+                        privateDataRead = privateDataRead.get(),
+                        outboundCharsBefore = budgetCharsBefore,
+                    ))
             ) {
                 val handler = confirmation
                 val confirmationRequest = ToolConfirmationRequest(
@@ -3365,7 +3417,7 @@ class AgentEngine(
                     summary = running.summary,
                     detail = confirmationDetail(
                         call.name, args, writeTargetExists,
-                        canonicalTargetPath,
+                        canonicalTargetPath, mcpTools,
                     ),
                     argumentsJson = running.argumentsJson,
                     spoken = request.spoken,
@@ -3490,7 +3542,7 @@ class AgentEngine(
             // Tool deadline capped at remaining turn time (M2):
             // a delegate started near the cap cannot overrun it.
             val effectiveTimeoutMs = minOf(
-                toolTimeoutMs(call.name), remainingTurnMs(),
+                toolTimeoutMs(call.name, mcpTools), remainingTurnMs(),
             )
             if (effectiveTimeoutMs <= 0L) {
                 throw ProjectFileException(
@@ -3504,13 +3556,13 @@ class AgentEngine(
             // context. The persisted seed is still stamped on
             // success below; a failed call's stored result seeds
             // the next turn from history either way.
-            if (call.name in ToolDefs.PRIVATE_READ_TOOLS) {
+            if (isPrivateRead(call.name, mcpTools)) {
                 privateDataRead.set(true)
             }
             val dispatched = withTimeoutOrNull(effectiveTimeoutMs) {
                 dispatchTool(
                     request, turnId, call, args, questionsAsked, emit,
-                    confirmationGranted, verifyRound,
+                    confirmationGranted, verifyRound, mcpTools,
                 ) { question, options ->
                     pendingQuestion = question
                     pendingOptions = options
@@ -3541,7 +3593,7 @@ class AgentEngine(
                     // may still hold the project/browser lock, so
                     // later tools would queue behind it and burn
                     // their own timeouts. Stop the turn instead.
-                    if (call.name in ToolDefs.SIDE_EFFECTING_TOOLS ||
+                    if (isSideEffecting(call.name, mcpTools) ||
                         call.name in setOf(
                             ToolDefs.SEARCH_FILES,
                             ToolDefs.BROWSE_SNAPSHOT,
@@ -3570,7 +3622,7 @@ class AgentEngine(
                 // its blocking work may still be running exactly
                 // as in the engine-timeout path, so later calls
                 // must not race it.
-                if (call.name in ToolDefs.SIDE_EFFECTING_TOOLS ||
+                if (isSideEffecting(call.name, mcpTools) ||
                     call.name in setOf(
                         ToolDefs.SEARCH_FILES,
                         ToolDefs.BROWSE_SNAPSHOT,
@@ -3642,7 +3694,7 @@ class AgentEngine(
             finishedAtMs = System.currentTimeMillis(),
         )
         if (!failed && !declined && cancellation == null &&
-            call.name in ToolDefs.PRIVATE_READ_TOOLS
+            isPrivateRead(call.name, mcpTools)
         ) {
             privateDataRead.set(true)
             onExfilStateChanged(true)
@@ -3662,8 +3714,38 @@ class AgentEngine(
         )
     }
 
+    /**
+     * Side-effecting incl. dynamic MCP write/destructive tools: a
+     * repeated identical MCP write is loop-blocked and a timed-out
+     * one stops the turn (it may still be running server-side).
+     * MCP reads repeat like other reads.
+     */
+    private fun isSideEffecting(
+        name: String,
+        mcpTools: List<McpAdvertisedTool>,
+    ): Boolean = name in ToolDefs.SIDE_EFFECTING_TOOLS ||
+        mcpTools.any {
+            it.name == name && it.toolClass != McpToolClass.READ
+        }
+
+    /** Private-read incl. MCP reads (external account data). */
+    private fun isPrivateRead(
+        name: String,
+        mcpTools: List<McpAdvertisedTool>,
+    ): Boolean = name in ToolDefs.PRIVATE_READ_TOOLS ||
+        mcpTools.any { it.name == name }
+
     /** Per-tool deadline: short for local/browser, long for delegate. */
-    private fun toolTimeoutMs(name: String): Long = when (name) {
+    private fun toolTimeoutMs(
+        name: String,
+        mcpTools: List<McpAdvertisedTool> = emptyList(),
+    ): Long = when {
+        // Site MCP call client caps at 75 s; deadline clears it.
+        mcpTools.any { it.name == name } -> 90_000L
+        else -> toolTimeoutMsStatic(name)
+    }
+
+    private fun toolTimeoutMsStatic(name: String): Long = when (name) {
         // Pollinations generation is slow; its HTTP client caps
         // at 130 s, so the tool deadline must clear that.
         ExtraBuildTools.GENERATE_IMAGE -> 150_000L
@@ -3726,6 +3808,7 @@ class AgentEngine(
         args: JsonValue.Obj,
         writeTargetExists: Boolean,
         canonicalTargetPath: String? = null,
+        mcpTools: List<McpAdvertisedTool> = emptyList(),
     ): String {
         // Aliased spellings (move) detail like the canonical tool.
         @Suppress("NAME_SHADOWING")
@@ -4073,7 +4156,37 @@ class AgentEngine(
                         .coerceAtLeast(0),
                 )
             }
-            else -> name
+            else -> {
+                val mcpTool = mcpTools.firstOrNull { it.name == name }
+                if (mcpTool == null) {
+                    name
+                } else {
+                    // Destructive MCP card, Bengali like every
+                    // delete card. Argument values are previewed
+                    // capped + control-stripped; the whole detail
+                    // is secret-redacted below.
+                    val argPreview = args.entries.entries
+                        .take(12)
+                        .joinToString(", ") { (key, value) ->
+                            val text = value.asStringOrNull()
+                                ?: Json.stringify(value)
+                            AgentToolPolicy.cardField(key, 64) +
+                                "=" + AgentToolPolicy.cardField(
+                                    text, 120,
+                                )
+                        }
+                    "এই ধ্বংসাত্মক MCP কাজটি করা হবে: " +
+                        mcpTool.serverId + " সার্ভারের " +
+                        mcpTool.toolName + " টুল" +
+                        if (argPreview.isBlank()) {
+                            "।"
+                        } else {
+                            " (" + argPreview + ")।"
+                        } +
+                        " এটি ফেরানো নাও যেতে পারে — নিশ্চিত " +
+                        "হলেই অনুমতি দিন।"
+                }
+            }
         }
         return AgentToolPolicy.redactSecrets(detail)
             .take(CARD_DETAIL_MAX_CHARS)
@@ -4088,6 +4201,7 @@ class AgentEngine(
         emit: (AgentEvent) -> Unit,
         confirmationGranted: Boolean = false,
         verifyRound: Int = 1,
+        mcpTools: List<McpAdvertisedTool> = emptyList(),
         onPendingQuestion: (String, List<String>) -> Unit,
     ): String = when (call.name) {
         in ToolDefs.VERIFY_TOOLS -> withContext(Dispatchers.IO) {
@@ -4337,7 +4451,27 @@ class AgentEngine(
                     "Say so honestly; do not invent search results. " +
                     "browse_navigate can open a known URL.",
             )
-        else -> throw ProjectFileException("Unknown tool: ${call.name}")
+        else -> {
+            // MCP dispatch (S7): only names advertised this turn
+            // (the executeTool allowlist already enforced that;
+            // re-checked here so dispatch alone can never run an
+            // unadvertised mcp_* name). Handler re-checks too.
+            if (McpDeclarations.isMcpName(call.name) &&
+                mcpTools.any { it.name == call.name }
+            ) {
+                mcp?.execute(call.name, args)
+                    ?: throw ProjectFileException(
+                        "MCP tools are not available right now. " +
+                            "Tell the user to sign in and enable " +
+                            "MCP servers on the site (Keys → MCP " +
+                            "Servers). Never ask for a token in chat.",
+                    )
+            } else {
+                throw ProjectFileException(
+                    "Unknown tool: ${call.name}",
+                )
+            }
+        }
     }
 
     /** Local file tools; runs on IO. Throws showable [ProjectFileException]. */
@@ -6784,12 +6918,24 @@ object AgentToolPolicy {
      * `recursive:"true"` must not quietly become false on a delete).
      * Returns the error message, or null when valid.
      */
-    fun validateArguments(rawName: String, args: JsonValue.Obj): String? {
+    fun validateArguments(
+        rawName: String,
+        args: JsonValue.Obj,
+        /**
+         * Dynamic ARG_KEYS for tools advertised this turn whose
+         * schemas are not static (MCP declarations, S7). A name
+         * present here validates against exactly these keys; a
+         * name in neither map is unknown, fail-closed.
+         */
+        dynamicArgKeys: Map<String, Set<String>> = emptyMap(),
+        dynamicRequiredKeys: Map<String, Set<String>> = emptyMap(),
+    ): String? {
         // Site aliases validate as their canonical tool.
         val name = ExtraBuildTools.canonical(rawName)
         // Unknown names are invalid here too (pass-4 L2), not
         // silently valid if dispatch order ever changes.
         val allowed = ToolDefs.ARG_KEYS[name]
+            ?: dynamicArgKeys[name]
             ?: return "Unknown tool: $rawName."
         // A surviving `subAgents` key means omo_coordinate
         // translation refused it (malformed, or over the slice
@@ -6826,7 +6972,8 @@ object AgentToolPolicy {
                     "Allowed: ${allowed.sorted().joinToString(", ")}."
             }
         }
-        for (required in REQUIRED_FIELDS[name].orEmpty()) {
+        for (required in REQUIRED_FIELDS[name].orEmpty() +
+            dynamicRequiredKeys[name].orEmpty()) {
             val value = args.entries[required]
                 ?: return "Missing required argument '$required' for $name."
             if (required !in BLANK_OK_FIELDS &&
@@ -6834,6 +6981,20 @@ object AgentToolPolicy {
             ) {
                 return "Argument '$required' for $name must not be blank."
             }
+        }
+        if (name in dynamicArgKeys) {
+            // Dynamic (MCP) schema: keys + required above are the
+            // contract; the static field-name type/cap tables below
+            // describe built-in tools and would misfire on MCP
+            // arguments that reuse a name with another type. Total
+            // size is capped here and again in the handler.
+            val total = Json.stringify(args).length
+            if (total > SiteMcpToolHandler.MAX_ARGS_JSON_CHARS) {
+                return "Arguments for $name are too large " +
+                    "($total chars, max " +
+                    "${SiteMcpToolHandler.MAX_ARGS_JSON_CHARS})."
+            }
+            return null
         }
         args.entries["max_results"]?.let { value ->
             val number = value.asIntOrNull()

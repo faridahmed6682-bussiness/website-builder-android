@@ -345,6 +345,13 @@ object ToolDefs {
         includeExtraBuildTools: Boolean = true,
         includeMemoryTools: Boolean = false,
         includeVersionTools: Boolean = false,
+        /**
+         * MCP tool names advertised this turn (chat/McpBridge
+         * converted declarations). CODER/GENERAL only, like the
+         * Google tools: IMAGE/SEARCH never see them, whatever the
+         * caller passes. Only `mcp_*` names pass.
+         */
+        mcpToolNames: Set<String> = emptySet(),
     ): Set<String> {
         val googleNames = googleToolNames intersect GOOGLE_TOOLS
         val names = LinkedHashSet<String>()
@@ -383,6 +390,7 @@ object ToolDefs {
         if (mode == AgentMode.CODER || mode == AgentMode.GENERAL) {
             if (includeMemoryTools) names.addAll(MEMORY_TOOLS)
             if (includeVersionTools) names.addAll(VERSION_TOOLS)
+            names.addAll(mcpToolNames.filter { it.startsWith("mcp_") })
         }
         if (includeAskQuestion) names.add(ASK_QUESTION)
         if (includeWebSearch) {
@@ -790,6 +798,13 @@ object ToolDefs {
         includeExtraBuildTools: Boolean = true,
         includeMemoryTools: Boolean = false,
         includeVersionTools: Boolean = false,
+        /**
+         * MCP schemas for this turn (chat/McpBridge). The caller
+         * (engine) mode-gates via [allowedNames]; here only
+         * `mcp_*` names pass and duplicates drop, so a stray
+         * schema can never shadow a built-in tool.
+         */
+        mcpTools: List<ToolDef> = emptyList(),
     ): List<ToolDef> = buildList {
         addAll(fileTools())
         if (includeBrowser) addAll(browserTools())
@@ -811,6 +826,10 @@ object ToolDefs {
         if (includeExtraBuildTools) addAll(ExtraBuildTools.toolDefs())
         if (includeMemoryTools) addAll(MemoryTools.toolDefs())
         if (includeVersionTools) addAll(versionTools())
+        addAll(
+            mcpTools.filter { it.name.startsWith("mcp_") }
+                .distinctBy { it.name },
+        )
     }.filter { allowedNames == null || it.name in allowedNames }
 
     /**

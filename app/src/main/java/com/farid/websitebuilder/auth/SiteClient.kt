@@ -19,7 +19,9 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -174,7 +176,28 @@ class SiteClient internal constructor(
     private val prefsProvider: () -> SharedPreferences,
     private val currentUidProvider: () -> String?,
     baseUrl: String = DEFAULT_BASE_URL,
+    /**
+     * Fresh Firebase ID token for Bearer-authenticated bridge calls
+     * (MCP). Null provider / null token = those calls fail closed;
+     * the pairing-only calls never consult it. Never logged.
+     */
+    private val idTokenProvider: suspend () -> String? = { null },
+    /** HTTP client seam (tests inject a fake transport). */
+    private val httpClient: okhttp3.OkHttpClient = Http.standard,
 ) {
+
+    /** One MCP tool declaration as the site lists it (raw, untrusted). */
+    data class McpDeclaration(
+        val serverId: String,
+        val toolName: String,
+        val description: String?,
+        /** JSON Schema object text, or null when the site sent none. */
+        val schemaJson: String?,
+    )
+
+    /** MCP bridge failure with a showable, value-free message. */
+    class SiteMcpException(message: String, cause: Throwable? = null) :
+        IOException(message, cause)
     constructor(
         context: Context,
         baseUrl: String = DEFAULT_BASE_URL,
@@ -187,6 +210,7 @@ class SiteClient internal constructor(
                 .getOrNull()?.takeIf { it.isNotBlank() }
         },
         baseUrl,
+        idTokenProvider = { firebaseIdToken() },
     )
 
     private val base: String = baseUrl.trim().trimEnd('/')
@@ -755,6 +779,188 @@ class SiteClient internal constructor(
         }
     }
 
+
+    // -- MCP bridge (slice S7) --------------------------------------
+    //
+    // Contract with the site bridge endpoints:
+    //   GET  /api/mcp/tools  -> { tools: [{ server, tool,
+    //          description, inputSchema }] } (declarations /
+    //          serverId / toolName / parametersJsonSchema spellings
+    //          also accepted)
+    //   POST /api/mcp/call   { server, tool, arguments } ->
+    //          { result } or MCP content blocks { content: [...] }
+    // Both carry the account-scoped pairing header AND the Firebase
+    // ID token as Authorization: Bearer — pairing alone selects the
+    // slot, the Bearer proves the account; either missing fails
+    // closed locally, before any request leaves. The site re-checks
+    // owner/enabled/write gates at call time; nothing here trusts a
+    // declaration (chat/McpBridge classifies locally, fail-closed).
+    // A call is exactly ONE attempt: never auto-retried, because a
+    // write may already have landed when a failure surfaces.
+
+    /** Declarations for this account's enabled MCP servers. */
+    suspend fun mcpListTools(): List<McpDeclaration> =
+        withContext(Dispatchers.IO) {
+            val request = mcpRequestBuilder("/api/mcp/tools")
+                .get().build()
+            try {
+                executeJson(request) { _, json ->
+                    val raw = (json["tools"] as? List<*>)
+                        ?: (json["declarations"] as? List<*>)
+                        ?: emptyList<Any?>()
+                    raw.mapNotNull { parseMcpDeclaration(it) }
+                }
+            } catch (e: SiteException) {
+                throw SiteMcpException(
+                    e.message ?: "MCP list failed.", e,
+                )
+            }
+        }
+
+    /**
+     * Run one MCP tool via the site. [argumentsJson] is a JSON
+     * object text (validated by the engine against the declaration
+     * before dispatch). Returns result text (capped); throws
+     * [SiteMcpException] on any failure. Single attempt, no retry.
+     */
+    suspend fun mcpCallTool(
+        serverId: String,
+        toolName: String,
+        argumentsJson: String,
+    ): String = withContext(Dispatchers.IO) {
+        val args = runCatching { SiteJson.parseObject(argumentsJson) }
+            .getOrElse {
+                throw SiteMcpException(
+                    "MCP arguments were not a JSON object; " +
+                        "the call was NOT run.",
+                )
+            }
+        val body = SiteJson.stringify(
+            mapOf(
+                "server" to serverId,
+                "tool" to toolName,
+                "arguments" to args,
+            ),
+        )
+        val request = mcpRequestBuilder("/api/mcp/call")
+            .post(body.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        try {
+            executeJson(
+                request,
+                httpClient.newBuilder()
+                    .callTimeout(
+                        MCP_CALL_TIMEOUT_SECONDS,
+                        java.util.concurrent.TimeUnit.SECONDS,
+                    )
+                    .build(),
+            ) { _, json ->
+                if (json["isError"] == true) {
+                    throw SiteMcpException(
+                        sanitizeServerError(
+                            mcpResultText(json),
+                        ) ?: "The MCP tool reported an error.",
+                    )
+                }
+                mcpResultText(json)?.take(MAX_MCP_RESULT_CHARS)
+                    ?: throw SiteMcpException(
+                        "The site sent an empty MCP result.",
+                    )
+            }
+        } catch (e: SiteMcpException) {
+            throw e
+        } catch (e: SiteException) {
+            // Transport/HTTP failure after the POST may mean the
+            // tool already ran: say so, never claim it did not.
+            throw SiteMcpException(
+                (e.message ?: "MCP call failed.") +
+                    " The call may or may not have run on the " +
+                    "server; verify before retrying. It was not " +
+                    "retried automatically.",
+                e,
+            )
+        }
+    }
+
+    private suspend fun mcpRequestBuilder(
+        path: String,
+    ): Request.Builder {
+        val uid = currentUid() ?: throw SiteMcpException(
+            "Not signed in — MCP tools need your account.",
+        )
+        if (pairingIdFor(uid) == null) {
+            throw SiteMcpException(
+                "This device is not linked to the site yet — " +
+                    "sign in again to use MCP tools.",
+            )
+        }
+        val token = runCatching { idTokenProvider() }
+            .getOrNull()?.takeIf { it.isNotBlank() }
+            ?: throw SiteMcpException(
+                "Could not get a sign-in token for MCP; " +
+                    "sign in again.",
+            )
+        if (currentUid() != uid) {
+            throw SiteMcpException(
+                "The signed-in account changed — try again.",
+            )
+        }
+        return requestBuilder(path, uid)
+            .header("Authorization", "Bearer $token")
+    }
+
+    private fun parseMcpDeclaration(raw: Any?): McpDeclaration? {
+        @Suppress("UNCHECKED_CAST")
+        val obj = raw as? Map<String, Any?> ?: return null
+        var server = (obj["server"] as? String)
+            ?: (obj["serverId"] as? String)
+        var tool = (obj["tool"] as? String)
+            ?: (obj["toolName"] as? String)
+        if (server.isNullOrBlank() || tool.isNullOrBlank()) {
+            // Fallback: namespaced name mcp_<server>_<tool>. Server
+            // ids with '-' arrive sanitised ('sequential_thinking');
+            // chat/McpBridge's allowlist then simply will not match
+            // unless the site sends the explicit fields — fail
+            // closed rather than guessing the split.
+            val name = obj["name"] as? String ?: return null
+            if (!name.startsWith("mcp_")) return null
+            val rest = name.removePrefix("mcp_")
+            val split = rest.indexOf('_')
+            if (split <= 0 || split == rest.length - 1) return null
+            server = rest.substring(0, split)
+            tool = rest.substring(split + 1)
+        }
+        val schemaRaw = obj["inputSchema"]
+            ?: obj["parametersJsonSchema"] ?: obj["schema"]
+        val schemaJson = when (schemaRaw) {
+            null -> null
+            is String -> schemaRaw
+            is Map<*, *> -> SiteJson.stringify(schemaRaw)
+            else -> return null
+        }
+        return McpDeclaration(
+            serverId = server,
+            toolName = tool,
+            description = obj["description"] as? String,
+            schemaJson = schemaJson,
+        )
+    }
+
+    /** Result text from {result} or MCP {content:[{type,text}]}. */
+    private fun mcpResultText(json: Map<String, Any?>): String? {
+        (json["result"] as? String)?.let {
+            return it.takeIf { text -> text.isNotBlank() }
+        }
+        json["result"]?.let { return SiteJson.stringify(it) }
+        val content = json["content"] as? List<*> ?: return null
+        val texts = content.mapNotNull { block ->
+            @Suppress("UNCHECKED_CAST")
+            val obj = block as? Map<String, Any?> ?: return@mapNotNull null
+            (obj["text"] as? String)?.takeIf { it.isNotBlank() }
+        }
+        return texts.joinToString("\n").takeIf { it.isNotBlank() }
+    }
+
     // -- internals ---------------------------------------------------------
 
     /**
@@ -784,10 +990,11 @@ class SiteClient internal constructor(
      */
     private fun <T> executeJson(
         request: Request,
+        client: okhttp3.OkHttpClient = httpClient,
         map: (Response, Map<String, Any?>) -> T,
     ): T {
         val response = try {
-            Http.standard.newCall(request).execute()
+            client.newCall(request).execute()
         } catch (e: IOException) {
             throw SiteException(null, "Could not reach the server: ${e.message}", e)
         }
@@ -953,6 +1160,15 @@ class SiteClient internal constructor(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         private const val MAX_JSON_BYTES = 2L * 1024 * 1024
+        private const val MAX_MCP_RESULT_CHARS = 64 * 1024
+
+        /**
+         * MCP call client: bounded well under the engine's 90 s
+         * tool deadline so a hung site call surfaces as an honest
+         * timeout instead of an engine kill mid-flight. Derived
+         * from Http.standard (same dispatcher/interceptors).
+         */
+        private const val MCP_CALL_TIMEOUT_SECONDS = 75L
         private const val MAX_ERROR_BYTES = 64L * 1024
 
         /**
@@ -986,6 +1202,26 @@ class SiteClient internal constructor(
             val value = first.substringAfter('=').trim()
             return value.takeIf { PAIRING_ID_RE.matches(it) }
         }
+    }
+}
+
+/** Fresh Firebase ID token, or null signed out / on failure. */
+private suspend fun firebaseIdToken(): String? {
+    val user = runCatching {
+        FirebaseAuth.getInstance().currentUser
+    }.getOrNull() ?: return null
+    return suspendCancellableCoroutine { cont ->
+        user.getIdToken(false)
+            .addOnSuccessListener { result ->
+                if (cont.isActive) {
+                    cont.resume(
+                        result.token?.takeIf { it.isNotBlank() },
+                    )
+                }
+            }
+            .addOnFailureListener {
+                if (cont.isActive) cont.resume(null)
+            }
     }
 }
 

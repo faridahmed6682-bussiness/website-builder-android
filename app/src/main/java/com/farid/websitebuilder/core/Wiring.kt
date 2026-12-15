@@ -45,6 +45,8 @@ import com.farid.websitebuilder.chat.ExtraBuildTools
 import com.farid.websitebuilder.chat.GoogleToolHandler
 import com.farid.websitebuilder.chat.MemoryToolExecutor
 import com.farid.websitebuilder.chat.MemoryTools
+import com.farid.websitebuilder.chat.McpToolHandler
+import com.farid.websitebuilder.chat.SiteMcpToolHandler
 import com.farid.websitebuilder.chat.ProjectFiles
 import com.farid.websitebuilder.chat.ProjectVersions
 import com.farid.websitebuilder.chat.SearchMatch
@@ -1641,7 +1643,27 @@ object Wiring {
                 ProjectVersions.forSession(context, id)
             }.getOrNull()
         },
+        // Site MCP bridge (S7): shared handler so the declaration
+        // cache survives across turns; uid-keyed inside, so an
+        // account switch drops the previous account's tools.
+        mcp = mcpToolHandler(context),
     )
+
+    @Volatile
+    private var sharedMcpHandler: McpToolHandler? = null
+
+    /** One MCP bridge handler per process (declaration cache). */
+    fun mcpToolHandler(context: Context): McpToolHandler =
+        sharedMcpHandler ?: synchronized(this) {
+            sharedMcpHandler ?: SiteMcpToolHandler(
+                site = SiteClient(context.applicationContext),
+                currentUid = {
+                    runCatching {
+                        AuthManager.shared(context).currentUser()?.uid
+                    }.getOrNull()
+                },
+            ).also { sharedMcpHandler = it }
+        }
 
     @Volatile
     private var sharedMemoryTools: MemoryToolExecutor? = null

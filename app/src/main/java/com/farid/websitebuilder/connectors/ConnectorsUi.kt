@@ -40,6 +40,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
 import com.farid.websitebuilder.R
+import com.farid.websitebuilder.chat.McpBridgeStatus
+import com.farid.websitebuilder.core.Wiring
 import com.farid.websitebuilder.net.Http
 import okhttp3.Request
 import java.security.MessageDigest
@@ -148,6 +150,12 @@ fun createConnectorsView(
         ).show()
     }
 
+    // MCP status refreshes once per view creation (S7): the card
+    // below shows the last honest snapshot; refreshing re-renders
+    // with the fresh count/error. Guarded so render() itself can
+    // never loop the refresh.
+    var mcpRefreshStarted = false
+
     fun render() {
         // Pass-4 M7: a Client-ID change interrupted after save()
         // (rotation/process death) left a pending-disconnect
@@ -176,6 +184,36 @@ fun createConnectorsView(
         })
         for (def in Connectors.ALL) {
             list.addView(connectorCard(context, def, store, config, scope, ::render))
+        }
+        // MCP servers (S7): run on the SITE via its MCP bridge —
+        // labelled as such, never as on-device connectors. Status
+        // is the bridge's last honest snapshot (tool count or the
+        // plain-words reason there are none).
+        list.addView(TextView(context).apply {
+            text = "MCP সার্ভার (সাইটের মাধ্যমে)"
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(context, 16), 0, dp(context, 4))
+        })
+        list.addView(TextView(context).apply {
+            text = "GitHub, Supabase, Context7, Sequential Thinking, " +
+                "Stripe, Sentry, Search Console ও Railway MCP টুল " +
+                "সাইটে চলে; এই ফোন থেকে শুধু ডাকা হয়। চালু/বন্ধ ও " +
+                "চাবি সাইটের Keys → MCP Servers থেকে ঠিক করা যায়।\n" +
+                McpBridgeStatus.statusLineBn()
+            textSize = 13f
+            setPadding(0, dp(context, 4), 0, dp(context, 12))
+        })
+        if (!mcpRefreshStarted) {
+            mcpRefreshStarted = true
+            scope.launch {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        Wiring.mcpToolHandler(context).refresh()
+                    }
+                }
+                render()
+            }
         }
     }
 
