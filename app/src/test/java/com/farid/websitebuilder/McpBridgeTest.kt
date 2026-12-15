@@ -1025,6 +1025,15 @@ class McpBridgeTest {
             """{"q":01}""",
             """{"q":[1,]}""",
             """{"q":"unterminated}""",
+            // F7c: signed "hex" is not a unicode escape —
+            // toIntOrNull(16) alone accepts \u+123 / \u-123.
+            "{\"q\":\"\\u+123\"}",
+            "{\"q\":\"\\u-123\"}",
+            // F7c: overflow to Infinity must refuse, never
+            // re-stringify as a null argument.
+            """{"q":1e999}""",
+            """{"q":-1e999}""",
+            """{"q":[1e999]}""",
         )
         for (args in malformed) {
             try {
@@ -1043,11 +1052,15 @@ class McpBridgeTest {
         // Nothing was sent — in particular not with {} args.
         assertEquals(0, fake.requests.size)
         // Valid empty object and null-valued args still run.
+        // F7c controls: a real \uXXXX escape and the largest
+        // finite double are legitimate and must still run.
         val okFake = FakeSite(
             ArrayDeque(
                 listOf(
                     200 to """{"content":"ok"}""",
                     200 to """{"content":"ok2"}""",
+                    200 to """{"content":"ok3"}""",
+                    200 to """{"content":"ok4"}""",
                 ),
             ),
         )
@@ -1066,7 +1079,28 @@ class McpBridgeTest {
                 "github দেখাও", "uid-1",
             ),
         )
-        assertEquals(2, okFake.requests.size)
+        assertEquals(
+            "ok3",
+            okSite.mcpCallTool(
+                "mcp_github_list_issues",
+                "{\"q\":\"\\u0041\\u00e9\"}",
+                "github দেখাও", "uid-1",
+            ),
+        )
+        assertEquals(
+            "ok4",
+            okSite.mcpCallTool(
+                "mcp_github_list_issues",
+                """{"q":1.7976931348623157e308}""",
+                "github দেখাও", "uid-1",
+            ),
+        )
+        assertEquals(4, okFake.requests.size)
+        assertTrue(okFake.bodies[2].contains("\"q\":\"Aé\""))
+        assertTrue(
+            okFake.bodies[3]
+                .contains("\"q\":1.7976931348623157E308"),
+        )
         val sentArgs = Json.parseOrNull(okFake.bodies[1])!!
             .asObject()!!["args"]!!.asObject()!!
         assertTrue("q" in sentArgs.keys)

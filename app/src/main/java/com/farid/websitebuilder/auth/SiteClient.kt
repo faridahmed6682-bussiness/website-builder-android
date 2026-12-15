@@ -1609,6 +1609,19 @@ internal object SiteJson {
                             'u' -> {
                                 if (pos + 4 > text.length) return FAIL
                                 val hex = text.substring(pos, pos + 4)
+                                // Hex digits only, validated BEFORE
+                                // parsing: toIntOrNull(16) accepts a
+                                // leading sign, so "\u+123" and
+                                // "\u-123" would otherwise slip
+                                // through as valid escapes (F7c).
+                                if (hex.any {
+                                        it !in '0'..'9' &&
+                                            it !in 'a'..'f' &&
+                                            it !in 'A'..'F'
+                                    }
+                                ) {
+                                    return FAIL
+                                }
                                 val code = hex.toIntOrNull(16) ?: return FAIL
                                 out.append(code.toChar())
                                 pos += 4
@@ -1643,7 +1656,15 @@ internal object SiteJson {
             // no bare '.', no leading zeros, exponent needs digits.
             val raw = text.substring(start, pos)
             if (!JSON_NUMBER_RE.matches(raw)) return FAIL
-            return raw.toDoubleOrNull() ?: FAIL
+            val value = raw.toDoubleOrNull() ?: return FAIL
+            // Overflow (1e999) parses to Infinity, which
+            // stringify would silently re-emit as null — in the
+            // strict MCP-args path that changes the argument
+            // instead of refusing it (F7c). Reject non-finite
+            // only: legitimate large finite values (1e308, up
+            // to Double.MAX_VALUE) still pass.
+            if (!value.isFinite()) return FAIL
+            return value
         }
     }
 }
