@@ -1,13 +1,33 @@
 package com.farid.websitebuilder
 
+import com.farid.websitebuilder.chat.AgentEngine
+import com.farid.websitebuilder.chat.AgentEngineConfig
+import com.farid.websitebuilder.chat.ConfirmationOutcome
+import com.farid.websitebuilder.chat.DetailedConfirmationHandler
 import com.farid.websitebuilder.chat.ExtraBuildTools
 import com.farid.websitebuilder.chat.MemoryTools
 import com.farid.websitebuilder.chat.ProjectFileException
 import com.farid.websitebuilder.chat.ProjectFiles
+import com.farid.websitebuilder.chat.ToolConfirmationRequest
 import com.farid.websitebuilder.chat.ToolDefs
+import com.farid.websitebuilder.chat.TurnRequest
 import com.farid.websitebuilder.core.Json
+import com.farid.websitebuilder.core.ToolCallStatus
+import com.farid.websitebuilder.net.KeyEntry
+import com.farid.websitebuilder.net.KeySource
+import com.farid.websitebuilder.net.OpenAiCompatClient
+import com.farid.websitebuilder.net.Providers
+import com.farid.websitebuilder.net.Router
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
+import java.util.concurrent.ConcurrentLinkedQueue
+import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -140,34 +160,35 @@ class ConfirmationPolicyBengaliTest {
         }
     }
 
+    /** Read a main-source file (unit tests run from app/ or root). */
+    private fun source(relative: String): String {
+        var dir: File? = File("").absoluteFile
+        repeat(5) {
+            val current = dir ?: return@repeat
+            for (candidate in listOf(
+                File(
+                    current,
+                    "src/main/java/com/farid/websitebuilder/" +
+                        relative,
+                ),
+                File(
+                    current,
+                    "app/src/main/java/com/farid/" +
+                        "websitebuilder/" + relative,
+                ),
+            )) {
+                if (candidate.isFile) {
+                    return candidate.readText()
+                }
+            }
+            dir = current.parentFile
+        }
+        fail("$relative not found")
+        return ""
+    }
+
     @Test
     fun destructiveCardsAreBengaliInSource() {
-        fun source(relative: String): String {
-            var dir: File? = File("").absoluteFile
-            repeat(5) {
-                val current = dir ?: return@repeat
-                for (candidate in listOf(
-                    File(
-                        current,
-                        "src/main/java/com/farid/websitebuilder/" +
-                            relative,
-                    ),
-                    File(
-                        current,
-                        "app/src/main/java/com/farid/" +
-                            "websitebuilder/" + relative,
-                    ),
-                )) {
-                    if (candidate.isFile) {
-                        return candidate.readText()
-                    }
-                }
-                dir = current.parentFile
-            }
-            fail("$relative not found")
-            return ""
-        }
-
         val main = source("ui/MainActivity.kt")
         assertTrue(main.contains("ডিলিট করবেন?"))
         assertTrue(main.contains("হ্যাঁ, ডিলিট করুন"))
@@ -271,6 +292,328 @@ class ConfirmationPolicyBengaliTest {
         assertTrue(controller.contains("MAX_DOWNLOAD_BYTES"))
         assertTrue(
             controller.contains("needsPrivateAllowanceParts"),
+        )
+    }
+
+    // -- Card title / approve label for every carded type ---------------
+
+    @Test
+    fun cardTitleAndApproveLabelForEveryCardedType() {
+        // Pure pin of both card sites (in-app dialog in
+        // MainActivity, spoken-turn notification via Wiring):
+        // every tool that can card, its exact Bengali title and
+        // approve label. A new carded type must extend this table
+        // (and the carded-set pin above) deliberately.
+        val table = listOf(
+            Triple(
+                ToolDefs.DELETE_FILE,
+                "ডিলিট করবেন?", "হ্যাঁ, ডিলিট করুন",
+            ),
+            Triple(
+                ExtraBuildTools.DELETE_DIR,
+                "ডিলিট করবেন?", "হ্যাঁ, ডিলিট করুন",
+            ),
+            Triple(
+                ExtraBuildTools.MOVE_FILE,
+                "আগের ফাইলটি ডিলিট করে বদলে দেবেন?",
+                "হ্যাঁ, বদলে দিন",
+            ),
+            Triple(
+                MemoryTools.CANCEL_REMINDER,
+                "রিমাইন্ডার বাতিল করবেন?", "হ্যাঁ, বাতিল করুন",
+            ),
+            Triple(
+                ToolDefs.GITHUB_IMPORT,
+                "আগের ফাইল ডিলিট করে ইমপোর্ট করবেন?",
+                "হ্যাঁ, বদলে দিন",
+            ),
+            Triple(
+                ToolDefs.BROWSE_SCREENSHOT,
+                "আগের ফাইল ডিলিট করে স্ক্রিনশট বসাবেন?",
+                "হ্যাঁ, বদলে দিন",
+            ),
+        )
+        assertEquals(
+            setOf(
+                ToolDefs.DELETE_FILE,
+                ExtraBuildTools.DELETE_DIR,
+                ExtraBuildTools.MOVE_FILE,
+                MemoryTools.CANCEL_REMINDER,
+                ToolDefs.GITHUB_IMPORT,
+                ToolDefs.BROWSE_SCREENSHOT,
+            ),
+            table.map { it.first }.toSet(),
+        )
+        fun flat(text: String): String =
+            text.replace(Regex("\\s+"), " ")
+        val main = flat(source("ui/MainActivity.kt"))
+        val wiring = flat(source("core/Wiring.kt"))
+        for ((tool, title, approve) in table) {
+            assertTrue("$tool title in dialog", main.contains(title))
+            assertTrue("$tool title in notification", wiring.contains(title))
+            assertTrue("$tool label in dialog", main.contains(approve))
+            assertTrue(
+                "$tool label in notification",
+                wiring.contains(approve),
+            )
+        }
+        // Branch mapping, not just string presence: dialog site.
+        for (branch in listOf(
+            "setOf( \"delete_file\", \"delete_dir\", )",
+            "isDelete -> \"ডিলিট করবেন?\"",
+            "isMoveOverwrite -> " +
+                "\"আগের ফাইলটি ডিলিট করে বদলে দেবেন?\"",
+            "isCancelReminder -> \"রিমাইন্ডার বাতিল করবেন?\"",
+            "isImportOverwrite -> " +
+                "\"আগের ফাইল ডিলিট করে ইমপোর্ট করবেন?\"",
+            "isScreenshotOverwrite -> " +
+                "\"আগের ফাইল ডিলিট করে স্ক্রিনশট বসাবেন?\"",
+            "isMoveOverwrite || isImportOverwrite || " +
+                "isScreenshotOverwrite -> \"হ্যাঁ, বদলে দিন\"",
+            "isCancelReminder -> \"হ্যাঁ, বাতিল করুন\"",
+            "else -> \"হ্যাঁ, ডিলিট করুন\"",
+            ".setNegativeButton(\"না\")",
+        )) {
+            assertTrue(branch, main.contains(branch))
+        }
+        // Branch mapping: notification site (spoken turns).
+        for (branch in listOf(
+            "\"move_file\" -> " +
+                "\"আগের ফাইলটি ডিলিট করে বদলে দেবেন?\"",
+            "\"cancel_reminder\" -> \"রিমাইন্ডার বাতিল করবেন?\"",
+            "\"github_import\" -> " +
+                "\"আগের ফাইল ডিলিট করে ইমপোর্ট করবেন?\"",
+            "\"browse_screenshot\" -> " +
+                "\"আগের ফাইল ডিলিট করে স্ক্রিনশট বসাবেন?\"",
+            "else -> \"ডিলিট করবেন?\"",
+            "\"move_file\", \"github_import\", " +
+                "\"browse_screenshot\" -> \"হ্যাঁ, বদলে দিন\"",
+            "\"cancel_reminder\" -> \"হ্যাঁ, বাতিল করুন\"",
+            "else -> \"হ্যাঁ, ডিলিট করুন\"",
+            "denyLabel = \"না\"",
+        )) {
+            assertTrue(branch, wiring.contains(branch))
+        }
+        // Notification defaults agree with the delete row.
+        val notification = flat(
+            source("bg/ToolConfirmationNotification.kt"),
+        )
+        assertTrue(
+            notification.contains(
+                "approveLabel: String = \"হ্যাঁ, ডিলিট করুন\"",
+            ),
+        )
+        assertTrue(
+            notification.contains("denyLabel: String = \"না\""),
+        )
+    }
+
+    // -- Delete card end to end through a scripted engine ----------------
+
+    private fun sseText(content: String): String =
+        "data: " + Json.stringify(
+            mapOf(
+                "choices" to listOf(
+                    mapOf("delta" to mapOf("content" to content)),
+                ),
+            ),
+        ) + "\n\ndata: [DONE]\n\n"
+
+    private fun sseTool(
+        id: String,
+        name: String,
+        argumentsJson: String,
+    ): String = "data: " + Json.stringify(
+        mapOf(
+            "choices" to listOf(
+                mapOf(
+                    "delta" to mapOf(
+                        "tool_calls" to listOf(
+                            mapOf(
+                                "index" to 0,
+                                "id" to id,
+                                "type" to "function",
+                                "function" to mapOf(
+                                    "name" to name,
+                                    "arguments" to argumentsJson,
+                                ),
+                            ),
+                        ),
+                    ),
+                    "finish_reason" to "tool_calls",
+                ),
+            ),
+        ),
+    ) + "\n\ndata: [DONE]\n\n"
+
+    private fun scriptedRouter(
+        script: ConcurrentLinkedQueue<String>,
+    ): Router {
+        val http = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val next = script.poll()
+                    ?: throw IOException("unexpected request in test")
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("scripted")
+                    .body(
+                        next.toResponseBody(
+                            "text/event-stream".toMediaType(),
+                        ),
+                    )
+                    .build()
+            }
+            .build()
+        return Router(
+            keySource = KeySource { providerId ->
+                if (providerId == Providers.GEMINI.id) {
+                    listOf(KeyEntry(providerId, "fake-gemini-key"))
+                } else {
+                    emptyList()
+                }
+            },
+            clientFor = { provider ->
+                OpenAiCompatClient(provider, http, http)
+            },
+        )
+    }
+
+    private data class DeleteRun(
+        val fileExists: Boolean,
+        val status: ToolCallStatus,
+        val resultJson: String,
+        val requests: List<ToolConfirmationRequest>,
+    )
+
+    /**
+     * One scripted turn whose model calls delete_file on
+     * victim.txt. [outcome] is what the wired card handler
+     * answers; null wires no handler at all (background turn).
+     */
+    private fun runDeleteCard(
+        outcome: ConfirmationOutcome?,
+    ): DeleteRun {
+        val dir = Files.createTempDirectory("delete-card-e2e")
+            .toFile()
+        try {
+            File(dir, "victim.txt").writeText("keep or delete")
+            val script = ConcurrentLinkedQueue<String>()
+            script.add(
+                sseTool(
+                    "c1", ToolDefs.DELETE_FILE,
+                    "{\"path\":\"victim.txt\"}",
+                ),
+            )
+            script.add(sseText("done"))
+            val requests = mutableListOf<ToolConfirmationRequest>()
+            val engine = AgentEngine(
+                router = scriptedRouter(script),
+                files = ProjectFiles(dir),
+                config = AgentEngineConfig(allowKeyless = false),
+                confirmation = outcome?.let { answer ->
+                    object : DetailedConfirmationHandler {
+                        override suspend fun confirmDetailed(
+                            request: ToolConfirmationRequest,
+                        ): ConfirmationOutcome {
+                            requests.add(request)
+                            return answer
+                        }
+                    }
+                },
+            )
+            val result = runBlocking {
+                engine.runTurn(
+                    TurnRequest(
+                        sessionId = "s-delete-card",
+                        userText = "delete victim.txt",
+                        persist = false,
+                    ),
+                )
+            }
+            assertEquals("stop", result.finishReason)
+            assertTrue(script.isEmpty())
+            val call = result.toolCalls.single {
+                it.name == ToolDefs.DELETE_FILE
+            }
+            return DeleteRun(
+                fileExists = File(dir, "victim.txt").exists(),
+                status = call.status,
+                resultJson = call.resultJson.orEmpty(),
+                requests = requests.toList(),
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun deleteCardApproveDeclineUnavailableEndToEnd() {
+        // Approved on the card: the delete actually runs.
+        val approved = runDeleteCard(ConfirmationOutcome.APPROVED)
+        assertFalse(approved.fileExists)
+        assertEquals(ToolCallStatus.SUCCEEDED, approved.status)
+        assertEquals(1, approved.requests.size)
+        val request = approved.requests.single()
+        assertEquals(ToolDefs.DELETE_FILE, request.toolName)
+        assertEquals("s-delete-card", request.sessionId)
+        // The card detail the user reads is Bengali and names
+        // the file.
+        assertTrue(request.detail, request.detail.contains(
+            "এই ফাইলটি ডিলিট করা হবে",
+        ))
+        assertTrue(request.detail, request.detail.contains(
+            "victim.txt",
+        ))
+
+        // Declined on the card: file survives, model is told the
+        // user declined (and must not retry).
+        val declined = runDeleteCard(ConfirmationOutcome.DECLINED)
+        assertTrue(declined.fileExists)
+        assertEquals(ToolCallStatus.CANCELLED, declined.status)
+        assertEquals(1, declined.requests.size)
+        assertTrue(declined.resultJson, declined.resultJson.contains(
+            "user declined",
+        ))
+        assertFalse(declined.resultJson, declined.resultJson.contains(
+            "confirmation unavailable",
+        ))
+
+        // Card unavailable (app backgrounded): file survives and
+        // the model must NOT be told the user declined.
+        val unavailable = runDeleteCard(
+            ConfirmationOutcome.UNAVAILABLE,
+        )
+        assertTrue(unavailable.fileExists)
+        assertEquals(ToolCallStatus.CANCELLED, unavailable.status)
+        assertEquals(1, unavailable.requests.size)
+        assertTrue(
+            unavailable.resultJson,
+            unavailable.resultJson.contains(
+                "confirmation unavailable",
+            ),
+        )
+        assertTrue(
+            unavailable.resultJson,
+            unavailable.resultJson.contains("Nobody declined"),
+        )
+        assertFalse(
+            unavailable.resultJson,
+            unavailable.resultJson.contains("user declined"),
+        )
+
+        // No confirmer wired at all: same honest unavailable
+        // denial, never a silent delete.
+        val unwired = runDeleteCard(null)
+        assertTrue(unwired.fileExists)
+        assertEquals(ToolCallStatus.CANCELLED, unwired.status)
+        assertTrue(unwired.requests.isEmpty())
+        assertTrue(
+            unwired.resultJson,
+            unwired.resultJson.contains(
+                "confirmation unavailable",
+            ),
         )
     }
 }

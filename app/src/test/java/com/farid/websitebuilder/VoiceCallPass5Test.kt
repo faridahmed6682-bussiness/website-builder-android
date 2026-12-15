@@ -14,12 +14,14 @@ import com.farid.websitebuilder.bg.VoiceToolBridge
 import com.farid.websitebuilder.bg.VoiceTurnInput
 import com.farid.websitebuilder.bg.VoiceTurnResult
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
@@ -403,7 +405,14 @@ class VoiceCallPass5Test {
 
     @Test
     fun queueFullNoticeIsNotReplacedByStatus() {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        // Single-thread dispatcher: bridge jobs run in launch
+        // order, so the queue-full announcement reaches the speech
+        // mutex before the status job starts — deterministically,
+        // with no guessed sleep (the old 2 s + 2 s sleeps flaked
+        // whenever Dispatchers.Default reordered the two jobs).
+        val dispatcher = Executors.newSingleThreadExecutor()
+            .asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
         val speaker = FakeSpeaker().apply {
             gate = CompletableDeferred()
             gateNonCancellable = true
@@ -416,13 +425,12 @@ class VoiceCallPass5Test {
                 VoiceSubmitResult.QUEUE_FULL,
                 bridge.onFinalTranscript("আরও একটা কাজ"),
             )
-            // Let the queue-full announcement reach the speech mutex,
-            // then a status request arrives while it waits (M4).
-            // Pending state is bridge-private (no latch to await), so
-            // give the dispatcher a wide margin instead of 300ms.
-            Thread.sleep(2_000)
+            // A status request arrives while the notice waits
+            // behind the question (M4). Registration is
+            // synchronous in speakNow and the single-thread
+            // dispatcher runs the notice job first, so no sleep
+            // or latch is needed to order the two.
             bridge.onFinalTranscript("কী হচ্ছে")
-            Thread.sleep(2_000)
             speaker.gateNonCancellable = false
             speaker.gate?.complete(Unit)
             speaker.gate = null
@@ -442,6 +450,7 @@ class VoiceCallPass5Test {
         } finally {
             bridge.close()
             scope.cancel()
+            dispatcher.close()
         }
     }
 

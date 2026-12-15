@@ -112,7 +112,7 @@ class ExtraBuildToolsTest {
             ExtraBuildTools.allowedNames(AgentMode.CODER),
         )
         // Slice B: GENERAL is a full agent, same extra tools as
-        // CODER (confirmation policy below is unchanged).
+        // CODER (card policy below applies to both).
         val general = ExtraBuildTools.allowedNames(AgentMode.GENERAL)
         assertEquals(ExtraBuildTools.NAMES, general)
         assertTrue(ExtraBuildTools.MULTI_REPLACE in general)

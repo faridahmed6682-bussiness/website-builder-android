@@ -16,8 +16,8 @@ import org.junit.Test
  * Jina AI reader fallback for web_fetch: reader-URL building, the
  * SSRF/private-URL guards (identical to web_fetch — a refused URL
  * must never be handed to r.jina.ai), the optional Jina key provider
- * entry, and the unchanged confirmation policy (same tool, same
- * gate; the fallback is internal to web_fetch).
+ * entry, and the no-card policy for web_fetch (the fallback is
+ * internal to the same tool and never cards).
  */
 class JinaReaderTest {
 
@@ -146,10 +146,10 @@ class JinaReaderTest {
         assertEquals("jina_", KeyCodec.hintFor(KeyProvider.JINA, fakeKey))
     }
 
-    // -- Confirmation policy unchanged ----------------------------------
+    // -- No-card policy --------------------------------------------------
 
     @Test
-    fun webFetchConfirmationPolicyUnchangedByFallback() {
+    fun webFetchNeverCardsWithReaderFallback() {
         fun args(json: String) = Json.parse(json).asObject()!!
         // Ordinary page fetch: no confirmation, reader fallback or not.
         assertFalse(
