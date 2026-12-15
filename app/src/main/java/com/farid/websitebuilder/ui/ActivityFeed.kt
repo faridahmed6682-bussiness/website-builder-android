@@ -304,9 +304,15 @@ internal fun scrubActivityText(text: String): String {
     // Whole PEM blocks first: the base64 body lines match no
     // assignment or known-key shape on their own.
     out = PRIVATE_KEY_REGEX.replace(out, "•••")
-    // Bearer/Basic first: "Authorization: Bearer <token>" must lose
-    // the token, not just the word Bearer (the assignment value
-    // stops at the space and would leave the credential behind).
+    // Authorization scheme first, every scheme (shared rule,
+    // SecretShapes): "Authorization: Token <value>" must lose the
+    // value, not just the word Token (the assignment value stops
+    // at the space and would leave the credential behind). Keep
+    // the "Authorization: <scheme>" label, mask only the value.
+    out = SecretShapes.AUTHORIZATION_SCHEME.replace(out) { match ->
+        match.groupValues[1] + " •••"
+    }
+    // Bare Bearer/Basic with no Authorization label.
     out = BEARER_REGEX.replace(out) { match ->
         match.groupValues[1] + " •••"
     }
@@ -325,7 +331,11 @@ internal fun scrubActivityText(text: String): String {
         }
     }
     out = KNOWN_KEY_REGEX.replace(out, "•••")
-    // Gemini AQ.… + Jina jina_… (shared source, SecretShapes).
+    // Shared shapes (SecretShapes.ALL): the same union the
+    // engine/GitHub/memory redactors fence — sbp_/rnd_/ya29/
+    // sk_live/whsec/SG/telegram/slack/discord/dckr_pat/sq0atp/
+    // shpat/lin_api/AccountKey, AQ.…/jina_…, cookie headers —
+    // so the console scrub can never be narrower than they are.
     for (pattern in SecretShapes.ALL) {
         out = pattern.replace(out, "•••")
     }
@@ -354,10 +364,12 @@ private val SECRET_ASSIGNMENT_REGEX = Regex(
         "client[_-]?secret|private[_-]?key|authorization|cookie|" +
         "session(?:[_-]?id)?|credentials?)" +
         "\\b[\"']?\\s*[:=]\\s*)" +
-        // Negative lookahead: "Authorization: Bearer •••" was
-        // already masked above; matching "Bearer" as the value
-        // would double-mask it to "Authorization: ••• •••".
-        "(\"[^\"]*\"|'[^']*'|(?!(?:Bearer|Basic)\\s+•••)[^\\s,;}\\]]+)",
+        // Negative lookahead: "Authorization: Token •••" was
+        // already masked above; matching the scheme word as the
+        // value would double-mask it to "Authorization: ••• •••".
+        "(\"[^\"]*\"|'[^']*'|" +
+        "(?!(?:Bearer|Basic|Token|Digest|OAuth|ApiKey|API-Key|" +
+        "Hawk|Signature|Negotiate|NTLM)\\s+•••)[^\\s,;}\\]]+)",
 )
 private val KNOWN_KEY_REGEX = Regex(
     "\\b(AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9_-]{10,}|" +
