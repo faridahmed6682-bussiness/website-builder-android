@@ -242,7 +242,7 @@ class BrowserFragment : Fragment() {
                             (if (imported.domains.isEmpty()) {
                                 "."
                             } else {
-                                " for: ${cappedDomainList(imported.domains)}"
+                                " for: ${cappedDomainList(imported.domains, bengali = false)}"
                             }) +
                             if (imported.evictedCount > 0) {
                                 " ${imported.evictedCount} older saved sign-in(s) " +
@@ -267,10 +267,24 @@ class BrowserFragment : Fragment() {
             }
         }
 
-    private fun cappedDomainList(domains: List<String>): String {
+    /**
+     * Up to five domains, then a "+N more" tail in the caller's
+     * language: Bengali inside the Bengali destructive import card
+     * (default), English in the English success toast.
+     */
+    private fun cappedDomainList(
+        domains: List<String>,
+        bengali: Boolean = true,
+    ): String {
         val shown = domains.take(5).joinToString(", ")
         val extra = domains.size - 5
-        return if (extra > 0) "$shown এবং আরও $extraটি" else shown
+        return when {
+            extra <= 0 -> shown
+            // ${extra} braced: a bare $extraটি would lex ট into
+            // the template name (unresolved 'extraট').
+            bengali -> "$shown এবং আরও ${extra}টি"
+            else -> "$shown and $extra more"
+        }
     }
 
     /**
@@ -665,37 +679,66 @@ class BrowserFragment : Fragment() {
             ),
         )
 
-        // ---- takeover row: note + toggle + cookie import
-        val takeoverRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        // ---- takeover section: note stacked above toggle + cookie
+        // import. Stacked, not one row: at 360dp the three
+        // wrap_content buttons squeezed the weighted note into a
+        // narrow column. The note now gets the full width and the
+        // buttons share their own row equally (minWidth/padding
+        // shrunk so large font scales cannot clip them either).
+        val takeoverSection = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
         }
         takeoverNote = TextView(context).apply {
             text = NOTE_AGENT_DRIVING
         }
+        val buttonPadH = (8 * context.resources.displayMetrics.density).toInt()
         takeoverButton = Button(context).apply {
             text = "Take over"
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(buttonPadH, paddingTop, buttonPadH, paddingBottom)
             setOnClickListener { toggleTakeover() }
         }
         val cookiesButton = Button(context).apply {
             text = "Cookies"
             contentDescription = "Saved sign-ins: import cookies.txt or clear them"
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(buttonPadH, paddingTop, buttonPadH, paddingBottom)
             setOnClickListener { showCookiesMenu() }
         }
         val sitesButton = Button(context).apply {
             text = "Sites"
             contentDescription =
                 "Always-allowed sites and approvals history"
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(buttonPadH, paddingTop, buttonPadH, paddingBottom)
             setOnClickListener { showAllowedSitesMenu() }
         }
-        takeoverRow.addView(
+        val takeoverButtons = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val buttonParams = {
+            LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f,
+            )
+        }
+        takeoverButtons.addView(takeoverButton, buttonParams())
+        takeoverButtons.addView(sitesButton, buttonParams())
+        takeoverButtons.addView(cookiesButton, buttonParams())
+        takeoverSection.addView(
             takeoverNote,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
         )
-        takeoverRow.addView(takeoverButton)
-        takeoverRow.addView(sitesButton)
-        takeoverRow.addView(cookiesButton)
-        root.addView(takeoverRow)
+        takeoverSection.addView(takeoverButtons)
+        root.addView(takeoverSection)
         // Honest residual (audit M12): WebSocket/WebRTC traffic does not
         // pass the request gate, so a public page may still attempt
         // local-network connections the browser cannot see or block.

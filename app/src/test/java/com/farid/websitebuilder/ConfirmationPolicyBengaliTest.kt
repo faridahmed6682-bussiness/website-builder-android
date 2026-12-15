@@ -255,6 +255,12 @@ class ConfirmationPolicyBengaliTest {
         assertTrue(browser.contains("কুকি ইমপোর্ট করবেন?"))
         assertTrue(browser.contains("হ্যাঁ, ইমপোর্ট করুন"))
         assertFalse(browser.contains("Import cookies?"))
+        // The English import-success toast must not carry the
+        // Bengali "+N more" tail; the Bengali card keeps it.
+        assertTrue(
+            browser.contains("cappedDomainList(imported.domains, bengali = false)"),
+        )
+        assertTrue(browser.contains("and \$extra more"))
 
         // Deploy confirm replaces the branch tree; clear-hook
         // deletes the saved hook: both Bengali cards.
@@ -274,11 +280,21 @@ class ConfirmationPolicyBengaliTest {
         assertFalse(connectors.contains("Add workflow permission?"))
 
         val avatar = source("ui/AvatarView.kt")
+        // Nested reset confirmation deletes the chosen photo:
+        // destructive, so it stays Bengali.
         assertTrue(avatar.contains("ডিফল্ট ছবি ফিরিয়ে আনবেন?"))
         assertTrue(
             avatar.contains("হ্যাঁ, ডিলিট করে ফিরিয়ে আনুন"),
         )
-        assertFalse(avatar.contains("Restore default photo"))
+        // Parent dialog, description and toast are non-destructive
+        // chrome: English only.
+        assertTrue(avatar.contains("Assistant photo"))
+        assertTrue(avatar.contains("Choose a photo"))
+        assertTrue(avatar.contains("Restore default photo"))
+        assertTrue(avatar.contains("Default photo restored"))
+        assertFalse(avatar.contains("সহকারীর ছবি"))
+        assertFalse(avatar.contains("ছবি বেছে নিন"))
+        assertFalse(avatar.contains("ডিফল্ট ছবি ফিরিয়ে আনা হয়েছে"))
 
         // BrowserController: no confirm site or card string at
         // all. Downloads proceed (caps/validation refusals

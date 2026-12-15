@@ -41,10 +41,12 @@ import kotlin.math.sqrt
  *
  * UI strings are kept in this file (not res/values/strings.xml) so this
  * slice touches no shared resource file; move them to strings.xml during
- * integration if desired: avatar_title "সহকারীর ছবি",
- * avatar_pick "ছবি বেছে নিন", avatar_reset "ডিফল্ট ছবি ফিরিয়ে আনুন",
+ * integration if desired: avatar_title "Assistant photo",
+ * avatar_pick "Choose a photo", avatar_reset "Restore default photo",
  * avatar_saved "Assistant photo saved",
- * avatar_reset_done "ডিফল্ট ছবি ফিরিয়ে আনা হয়েছে".
+ * avatar_reset_done "Default photo restored".
+ * Chrome is English; only the nested reset-to-default confirmation
+ * (destructive: it deletes the chosen photo) stays Bengali.
  *
  * Integration hooks (header / working panel / notifications) are documented
  * in [AvatarStore]'s KDoc — this slice deliberately does not edit
@@ -114,7 +116,7 @@ class AvatarView @JvmOverloads constructor(
 
     init {
         if (contentDescription.isNullOrBlank()) {
-            contentDescription = "সহকারীর ছবি"
+            contentDescription = "Assistant photo"
         }
         // First frame: cached photo if we have it, default otherwise;
         // refresh() then loads from disk off the main thread if needed.
@@ -340,7 +342,7 @@ class AvatarView @JvmOverloads constructor(
 object AvatarUi {
 
     /**
-     * "সহকারীর ছবি" dialog: preview, [onPickRequested] for choosing a photo,
+     * "Assistant photo" dialog: preview, [onPickRequested] for choosing a photo,
      * reset-to-default when a custom photo exists, and close. After a reset,
      * [onChanged] fires so every visible [AvatarView] can [AvatarView.refresh].
      */
@@ -364,22 +366,24 @@ object AvatarUi {
             )
         }
         val hasCustom = AvatarStore.hasCustomAvatar(activity)
+        // Non-destructive parent dialog: English chrome. Only the
+        // nested reset confirmation below stays Bengali.
         val builder = AlertDialog.Builder(activity)
-            .setTitle("সহকারীর ছবি")
+            .setTitle("Assistant photo")
             .setView(container)
             .setMessage(
                 if (hasCustom) {
-                    "নতুন ছবি বেছে নিলে বর্তমান ছবিটি বদলে যাবে। " +
-                        "ছবিটি শুধু এই ফোনেই থাকবে।"
+                    "Choosing a new photo will replace the current one. " +
+                        "The photo stays only on this phone."
                 } else {
-                    "গ্যালারি থেকে একটি ছবি বেছে নিন। ছবিটি শুধু " +
-                        "এই ফোনেই থাকবে, কোনো অনুমতি লাগবে না।"
+                    "Choose a photo from the gallery. The photo stays " +
+                        "only on this phone; no permission is needed."
                 },
             )
-            .setPositiveButton("ছবি বেছে নিন") { _, _ -> onPickRequested() }
-            .setNegativeButton("বন্ধ করুন", null)
+            .setPositiveButton("Choose a photo") { _, _ -> onPickRequested() }
+            .setNegativeButton("Close", null)
         if (hasCustom) {
-            builder.setNeutralButton("ডিফল্ট ছবি ফিরিয়ে আনুন") { _, _ ->
+            builder.setNeutralButton("Restore default photo") { _, _ ->
                 // Destructive (deletes the chosen photo), so a
                 // Bengali card first (owner order).
                 val confirm = AlertDialog.Builder(activity)
@@ -392,7 +396,7 @@ object AvatarUi {
                         AvatarStore.clearAvatarAsync(activity) {
                             Toast.makeText(
                                 activity,
-                                "ডিফল্ট ছবি ফিরিয়ে আনা হয়েছে",
+                                "Default photo restored",
                                 Toast.LENGTH_SHORT,
                             ).show()
                             onChanged()
