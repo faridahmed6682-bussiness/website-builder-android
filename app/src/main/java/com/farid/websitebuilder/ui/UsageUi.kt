@@ -160,6 +160,16 @@ internal fun <T> usageRowsToShow(
 }
 
 /**
+ * Provider-reported remaining credit, or null when it cannot be
+ * shown honestly (slice M): NaN/Infinity/negative values from a
+ * corrupt health store or a misbehaving provider rendered as
+ * "$NaN" / "$-5.00" before. Zero is a real reported balance.
+ * Pure; unit-tested.
+ */
+internal fun sanitizeLimitRemainingUsd(value: Double?): Double? =
+    value?.takeIf { it.isFinite() && it >= 0.0 }
+
+/**
  * Pure aggregation over the existing stores' snapshots, mirroring
  * [KeyPool.acquire]/[KeyPool.hasUsable] budget semantics exactly so
  * the dashboard can never promise requests rotation would refuse:
@@ -187,7 +197,17 @@ internal fun buildUsageReport(
         // Group remaining is recomputed over keys that can still
         // spend today (see usageCountsTowardRemaining); the raw
         // groupUsage sum includes disabled/daily-parked keys.
-        val groups = KeyPoolRules.groupUsage(keys, nowMs).map { g ->
+        val groups = KeyPoolRules.groupUsage(keys, nowMs).map { raw ->
+            // Negative counts from a corrupt store must never render
+            // as negative usage (slice M).
+            val g = raw.copy(
+                keyCount = raw.keyCount.coerceAtLeast(0),
+                usableCount = raw.usableCount.coerceAtLeast(0),
+                disabledCount = raw.disabledCount.coerceAtLeast(0),
+                parkedCount = raw.parkedCount.coerceAtLeast(0),
+                usesToday = raw.usesToday.coerceAtLeast(0),
+                remainingToday = raw.remainingToday?.coerceAtLeast(0),
+            )
             if (provider != KeyProvider.GEMINI) {
                 g
             } else {
@@ -292,8 +312,9 @@ internal fun buildUsageReport(
                     status = status,
                     remainingRequests = remaining,
                     remainingScope = scopeByKeyId[status.key.id],
-                    limitRemainingUsd =
+                    limitRemainingUsd = sanitizeLimitRemainingUsd(
                         healthById[status.key.id]?.limitRemainingUsd,
+                    ),
                     health = healthById[status.key.id],
                     usableNow = status.isUsable(nowMs) &&
                         (remaining == null || remaining > 0),
@@ -322,7 +343,9 @@ internal fun buildUsageReport(
             .filter { it.remainingRequests == null }
             .map { it.provider },
         freeLanes = health.entries.filter { it.kind == HealthKind.LANE },
-        healthLastRunMs = maxOf(health.lastRunAtMs, health.checkedAtMs),
+        healthLastRunMs = maxOf(
+            health.lastRunAtMs, health.checkedAtMs,
+        ).coerceAtLeast(0L),
     )
 }
 
@@ -740,7 +763,7 @@ private class UsageDialog(private val context: Context) {
     }
 
     private fun fmt(value: Int): String =
-        String.format(Locale.US, "%,d", value)
+        String.format(Locale.US, "%,d", value.coerceAtLeast(0))
 
     private fun formatTime(ms: Long): String =
         SimpleDateFormat("dd MMM, HH:mm", Locale.US).format(Date(ms))

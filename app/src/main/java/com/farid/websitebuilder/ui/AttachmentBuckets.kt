@@ -57,6 +57,22 @@ internal class AttachmentBuckets<T> {
     }
 
     /**
+     * Remove by identity predicate (slice M): callers whose items are
+     * replaced in place (a chip whose thumbnail decoded later is a
+     * copy, not equal to the captured instance) must remove by their
+     * stable id, never by equality — equality removal silently
+     * missed and left a chip pointing at a deleted file. Returns
+     * how many items were removed; empty buckets are dropped.
+     */
+    fun removeWhere(chatId: String, predicate: (T) -> Boolean): Int {
+        val bucket = byChat[chatId] ?: return 0
+        val before = bucket.size
+        bucket.removeAll(predicate)
+        if (bucket.isEmpty()) byChat.remove(chatId)
+        return before - bucket.size
+    }
+
+    /**
      * Drop [chatId]'s whole bucket and return its items (empty when
      * the chat had nothing pending). The current pointer is untouched:
      * the caller switches to another chat right after a delete.

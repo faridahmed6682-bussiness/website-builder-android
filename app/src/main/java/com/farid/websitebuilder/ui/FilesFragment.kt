@@ -658,12 +658,22 @@ class FilesFragment : Fragment() {
             toast("The file has become too large and can't be saved.")
             return
         }
+        // Baseline the editor was opened against (slice M): if the
+        // agent rewrote the file on disk meanwhile, saving must not
+        // silently overwrite that newer version.
+        val baseline = originalContent
         saving = true
         btnSave?.isEnabled = false
         Thread {
+            var conflictDisk: String? = null
+            var conflict = false
             val ok = try {
-                writeAtomically(file, content)
+                writeAtomically(file, content, baseline)
                 true
+            } catch (e: SaveConflictException) {
+                conflict = true
+                conflictDisk = e.currentDisk
+                false
             } catch (_: Exception) {
                 false
             }
@@ -676,7 +686,20 @@ class FilesFragment : Fragment() {
                 // its baseline updated.
                 val stillOpen =
                     editingFile?.canonicalPath == file.canonicalPath
-                if (ok) {
+                if (conflict) {
+                    // Nothing was written; the draft stays on screen.
+                    // Re-baseline onto the disk version so a second,
+                    // deliberate Save tap is the overwrite decision.
+                    if (stillOpen && conflictDisk != null) {
+                        originalContent = conflictDisk
+                    }
+                    toast(
+                        "The file changed on disk while you were " +
+                            "editing — it was not saved. Tap Save " +
+                            "again to overwrite, or close to reload.",
+                    )
+                    rebuildRows()
+                } else if (ok) {
                     if (stillOpen) originalContent = content
                     // Pass-5 M5: only drop the stash when it still
                     // holds exactly what was saved. A newer draft
@@ -705,14 +728,24 @@ class FilesFragment : Fragment() {
         }.start()
     }
 
+    /** Disk no longer matches the editor baseline; nothing written. */
+    private class SaveConflictException(
+        val currentDisk: String?,
+    ) : Exception("save conflict")
+
     /**
      * Writes via a temp file in the same folder, then renames over
      * the CANONICAL target (pass-5 L3): saving a file reached
      * through a symlink must update the real file and keep the
      * link, not rename over the link itself and silently fork the
-     * content.
+     * content. Refuses (SaveConflictException) when the disk no
+     * longer matches [baseline], the content the editor opened.
      */
-    private fun writeAtomically(file: File, content: String) {
+    private fun writeAtomically(
+        file: File,
+        content: String,
+        baseline: String,
+    ) {
         val target = file.canonicalFile
         val parent = target.parentFile
             ?: throw IllegalStateException("no parent dir")
@@ -721,6 +754,17 @@ class FilesFragment : Fragment() {
         }
         if (isProtectedEnvFile(target)) {
             throw IllegalStateException("protected target")
+        }
+        // Conflict check (slice M): the file must still hold exactly
+        // what the editor opened. A deleted / non-UTF-8 / oversize
+        // disk version reads as null and also conflicts.
+        val currentDisk = if (target.isFile) {
+            readTextBounded(target)
+        } else {
+            null
+        }
+        if (filesSaveConflict(currentDisk, baseline)) {
+            throw SaveConflictException(currentDisk)
         }
         // createTempFile is O_EXCL: a predictable name could be
         // pre-planted as a symlink out of the project and writeText
@@ -732,6 +776,17 @@ class FilesFragment : Fragment() {
                 out.fd.sync()
             }
             if (target.canExecute()) temp.setExecutable(true, false)
+            // Re-check at the last moment: an agent write landing
+            // while the temp file was written still conflicts
+            // instead of being renamed over.
+            val diskNow = if (target.isFile) {
+                readTextBounded(target)
+            } else {
+                null
+            }
+            if (filesSaveConflict(diskNow, baseline)) {
+                throw SaveConflictException(diskNow)
+            }
             if (!temp.renameTo(target)) {
                 // Rename can fail on some filesystems; fall back to
                 // direct write — but only if the target still
@@ -1063,3 +1118,16 @@ internal fun stashAfterSave(
     if (draft == savedContent) return null
     return savedContent to draft
 }
+
+/**
+ * Save-conflict rule for the Files editor (slice M). Pure;
+ * unit-tested. [currentDisk] is the bounded strict-UTF-8 re-read
+ * of the file at save time (null when deleted / non-UTF-8 /
+ * oversize); [baseline] is the content the editor opened. Any
+ * difference means someone else (the agent) rewrote the file
+ * under the open editor and the save must not silently win.
+ */
+internal fun filesSaveConflict(
+    currentDisk: String?,
+    baseline: String,
+): Boolean = currentDisk != baseline

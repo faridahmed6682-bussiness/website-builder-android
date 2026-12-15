@@ -22,6 +22,8 @@ import com.farid.websitebuilder.R
 import com.farid.websitebuilder.core.Prefs
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.text.BreakIterator
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -122,6 +124,9 @@ object AvatarStore {
     private const val DIR_NAME = "avatar"
     private const val FILE_NAME = "agent_avatar.jpg"
     private const val TMP_NAME = "agent_avatar.jpg.tmp"
+    private const val IMPORT_TMP_NAME = "agent_avatar_import.tmp"
+    /** Single-copy cap: a picked "photo" larger than this is refused. */
+    private const val MAX_IMPORT_BYTES = 64L * 1024 * 1024
     private const val JPEG_QUALITY = 88
     private const val MIN_SIDE_PX = 48
     // Indic virama/halant code points that join the next consonant.
@@ -225,7 +230,16 @@ object AvatarStore {
      * the main thread. On any failure throws [AvatarImportException] with a
      * Bengali message and leaves the previous avatar untouched.
      */
-    fun importFromUri(context: Context, uri: Uri): ImportResult {
+    fun importFromUri(context: Context, uri: Uri): ImportResult =
+        // Whole import under the lock (slice M): previously only the
+        // rename/prefs/cache tail was locked, so two imports (or an
+        // import racing clearAvatar) shared one tmp file and could
+        // rename each other's bytes / resurrect a cleared avatar.
+        // Loads block for the decode of one <=512px image; that is
+        // the price of a consistent file+prefs+cache triple.
+        synchronized(lock) { importFromUriLocked(context, uri) }
+
+    private fun importFromUriLocked(context: Context, uri: Uri): ImportResult {
         val appContext = context.applicationContext
         val scheme = uri.scheme?.lowercase(Locale.ROOT)
         if (scheme != "content" && scheme != "file" && scheme != "android.resource") {
@@ -236,13 +250,54 @@ object AvatarStore {
             throw AvatarImportException("This isn't a photo — please choose a photo.")
         }
 
-        val orientation = readExifOrientation(appContext, uri)
+        // Single copy (slice M): the picked stream is read exactly
+        // once into a bounded private temp file; EXIF, bounds and
+        // decode all read that file. Opening the provider stream
+        // three times could see three different images (or fail on
+        // one-shot providers) and had no byte cap at all.
+        val dir = avatarDir(appContext)
+        if (!dir.exists() && !dir.mkdirs()) {
+            throw AvatarImportException("The photo couldn't be saved — please try again.")
+        }
+        val importTmp = File(dir, IMPORT_TMP_NAME)
+        try {
+            val copied = try {
+                val input = appContext.contentResolver.openInputStream(uri)
+                    ?: throw AvatarImportException(
+                        "The photo couldn't be opened — please choose another photo.",
+                    )
+                input.use { stream ->
+                    FileOutputStream(importTmp).use { out ->
+                        copyBounded(stream, out, MAX_IMPORT_BYTES)
+                    }
+                }
+            } catch (e: AvatarImportException) {
+                throw e
+            } catch (e: Exception) {
+                // SecurityException (grant revoked), FileNotFound, provider died…
+                throw AvatarImportException("The photo couldn't be opened — please choose another photo.")
+            }
+            if (copied == 0L) {
+                throw AvatarImportException("The photo couldn't be opened — please choose another photo.")
+            }
+            return importFromCopiedFile(appContext, importTmp, dir)
+        } finally {
+            runCatching { importTmp.delete() }
+        }
+    }
+
+    /** Decode/crop/write tail of an import; caller holds [lock]. */
+    private fun importFromCopiedFile(
+        appContext: Context,
+        source: File,
+        dir: File,
+    ): ImportResult {
+        val orientation = readExifOrientation(source)
         val decoded = try {
-            decodeSampled(appContext, uri)
+            decodeSampled(source)
         } catch (e: AvatarImportException) {
             throw e
         } catch (e: Exception) {
-            // SecurityException (grant revoked), FileNotFound, provider died…
             throw AvatarImportException("The photo couldn't be opened — please choose another photo.")
         }
         val upright = applyOrientation(decoded, orientation)
@@ -265,11 +320,6 @@ object AvatarStore {
             .filter { it !== flattened }
             .forEach { it.recycle() }
 
-        val dir = avatarDir(appContext)
-        if (!dir.exists() && !dir.mkdirs()) {
-            flattened.recycle()
-            throw AvatarImportException("The photo couldn't be saved — please try again.")
-        }
         val tmp = File(dir, TMP_NAME)
         val dest = File(dir, FILE_NAME)
         try {
@@ -286,6 +336,7 @@ object AvatarStore {
             if (check.outWidth <= 0 || check.outHeight <= 0 || tmp.length() == 0L) {
                 throw AvatarImportException("The photo couldn't be saved — please try again.")
             }
+            // Lock already held for the whole import (reentrant).
             synchronized(lock) {
                 // Same-directory rename replaces atomically on Android/Linux.
                 if (!tmp.renameTo(dest)) {
@@ -346,6 +397,7 @@ object AvatarStore {
             val existed = resolveAvatarFile(appContext) != null
             avatarFile(appContext).delete()
             File(avatarDir(appContext), TMP_NAME).delete()
+            File(avatarDir(appContext), IMPORT_TMP_NAME).delete()
             prefs(appContext).edit().remove(KEY_PATH).remove(KEY_UPDATED_AT).commit()
             cachedBitmap = null
             cachedKey = null
@@ -617,21 +669,42 @@ object AvatarStore {
 
     // ------------------------------------------------------------- internals
 
-    private fun readExifOrientation(context: Context, uri: Uri): Int = runCatching {
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            ExifInterface(input).getAttributeInt(
-                ExifInterface.TAG_ORIENTATION,
-                ExifInterface.ORIENTATION_NORMAL,
-            )
-        } ?: ExifInterface.ORIENTATION_NORMAL
+    private fun readExifOrientation(source: File): Int = runCatching {
+        ExifInterface(source.absolutePath).getAttributeInt(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.ORIENTATION_NORMAL,
+        )
     }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
 
-    private fun decodeSampled(context: Context, uri: Uri): Bitmap {
-        val resolver = context.contentResolver
+    /**
+     * Copy [input] to [output], refusing more than [maxBytes]
+     * (slice M). Returns bytes copied. Pure IO; unit-tested.
+     */
+    internal fun copyBounded(
+        input: InputStream,
+        output: OutputStream,
+        maxBytes: Long,
+    ): Long {
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        var total = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > maxBytes) {
+                throw AvatarImportException(
+                    "The photo is too large — please choose a smaller photo.",
+                )
+            }
+            output.write(buffer, 0, read)
+        }
+        output.flush()
+        return total
+    }
+
+    private fun decodeSampled(source: File): Bitmap {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { input ->
-            BitmapFactory.decodeStream(input, null, bounds)
-        } ?: throw AvatarImportException("The photo couldn't be opened — please choose another photo.")
+        BitmapFactory.decodeFile(source.absolutePath, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
             throw AvatarImportException(
                 "The photo couldn't be read — please choose another photo. (JPG/PNG photos work best.)",
@@ -651,9 +724,7 @@ object AvatarStore {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        val decoded = resolver.openInputStream(uri)?.use { input ->
-            BitmapFactory.decodeStream(input, null, options)
-        }
+        val decoded = BitmapFactory.decodeFile(source.absolutePath, options)
         return decoded ?: throw AvatarImportException(
             "The photo couldn't be read — please choose another photo. (JPG/PNG photos work best.)",
         )

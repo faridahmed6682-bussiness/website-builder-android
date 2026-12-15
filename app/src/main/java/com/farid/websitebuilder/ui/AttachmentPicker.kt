@@ -246,8 +246,9 @@ class AttachmentPicker(
             manifestWrittenSeqByChat[chatId] = seq
         }
         val inFlight = if (preparingChatId == chatId) preparingItems else emptyList()
+        val inFlightIds = inFlight.map { it.attachment.id }.toSet()
         buckets.discard(chatId)
-            .filter { it !in inFlight }
+            .filter { it.attachment.id !in inFlightIds }
             .forEach { safeDeletePending(it.file) }
         // Manifest + any unreferenced pending copies go too (the
         // workspace delete removes the whole dir; this covers the
@@ -286,12 +287,14 @@ class AttachmentPicker(
         for (attachment in attachments) {
             if (bucket.size >= MAX_ATTACHMENTS) break
             if (bucket.any { it.attachment.id == attachment.id }) continue
-            val file = File(attachment.uri)
+            val file = runCatching { File(attachment.uri).canonicalFile }
+                .getOrNull() ?: continue
             // Re-validate like a fresh pick: a persisted/future caller
             // must not smuggle a secret name, an oversize file, or a
-            // path outside our pending/project-attachments dirs (chip
-            // remove deletes this file).
-            if (!file.isFile || !isOwnedAttachmentPath(file)) continue
+            // path outside THIS chat's pending/project-attachments
+            // dirs (chip remove deletes this file, so another chat's
+            // file must never land in this bucket — slice M).
+            if (!file.isFile || !isOwnedByChat(chatId, file)) continue
             if (isBlockedName(attachment.name) ||
                 isBlockedName(file.name)
             ) {
@@ -308,7 +311,10 @@ class AttachmentPicker(
                 attachment.name.substringAfterLast('.', "").lowercase() in IMAGE_EXTENSIONS
             bucket.add(
                 Pending(
-                    attachment = attachment.copy(sizeBytes = size),
+                    attachment = attachment.copy(
+                        uri = file.absolutePath,
+                        sizeBytes = size,
+                    ),
                     file = file,
                     isImage = isImage,
                     thumbnail = null,
@@ -332,7 +338,9 @@ class AttachmentPicker(
                 if (thumbs.isEmpty()) return@launch
                 val live = buckets.forChat(chatId)
                 thumbs.forEach { (item, bitmap) ->
-                    val index = live.indexOf(item)
+                    val index = live.indexOfFirst {
+                        it.attachment.id == item.attachment.id
+                    }
                     if (index >= 0 && bitmap != null) {
                         live[index] = item.copy(thumbnail = bitmap)
                     }
@@ -426,7 +434,11 @@ class AttachmentPicker(
                     val storedPaths = stored.map { it.first.uri }.toSet()
                     snapshot.filter { it.file.absolutePath !in storedPaths }
                         .forEach { runCatching { it.file.delete() } }
-                    buckets.removeFrom(chatId, snapshot)
+                    val consumedIds =
+                        snapshot.map { it.attachment.id }.toSet()
+                    buckets.removeWhere(chatId) {
+                        it.attachment.id in consumedIds
+                    }
                     persistManifest(chatId)
                     renderChips()
                     onReady(promptNote(stored), displayNote(stored), stored.map { it.first })
@@ -763,7 +775,12 @@ class AttachmentPicker(
         }
         // Orphans (kill between copy and manifest write, stale temp
         // files): sweep only old ones, never a live import's file.
-        val referenced = valid.map { it.uri }.toSet()
+        // Every decoded entry, not only the capped valid set: a
+        // valid entry beyond the cap keeps its manifest entry for
+        // next launch, so its file must not be swept as an orphan.
+        val referenced = decoded.mapNotNull { entry ->
+            runCatching { File(entry.uri).canonicalPath }.getOrNull()
+        }.toSet()
         val cutoff = System.currentTimeMillis() - STALE_PENDING_MS
         dir.listFiles()?.forEach { file ->
             if (file.isFile && file.name != MANIFEST_NAME &&
@@ -971,7 +988,11 @@ class AttachmentPicker(
                     return@setOnClickListener
                 }
                 val chatId = buckets.currentChatId
-                buckets.removeFrom(chatId, listOf(item))
+                // By id, not equality: this chip's captured item may
+                // have been replaced by a thumbnail-bearing copy.
+                buckets.removeWhere(chatId) {
+                    it.attachment.id == item.attachment.id
+                }
                 safeDeletePending(item.file)
                 persistManifest(chatId)
                 renderChips()
@@ -1021,22 +1042,30 @@ class AttachmentPicker(
         }.getOrNull()
     }
 
-    /** True only for a workspace pending dir, the legacy pending
-     *  cache, or a project attachments/ dir. */
-    private fun isOwnedAttachmentPath(file: File): Boolean = runCatching {
-        val canonical = file.canonicalFile
-        val parent = canonical.parentFile ?: return@runCatching false
-        if (parent == legacyPendingDir().canonicalFile) {
-            return@runCatching true
-        }
-        if (parent.name == PENDING_DIR_NAME &&
-            parent.parentFile?.parentFile?.name == "chat-workspaces"
-        ) {
-            return@runCatching true
-        }
-        parent.name == "attachments" &&
-            canonical.path.contains(File.separator + "projects" + File.separator)
-    }.getOrDefault(false)
+    /**
+     * True only under the exact app-private roots (slice M): the
+     * legacy pending cache, `filesDir/chat-workspaces/<stem>/`
+     * `pending-attachments/`, or `filesDir/projects/<stem>/`
+     * `attachments/`. The old name/contains checks accepted any
+     * `projects/` or `chat-workspaces/` folder anywhere on disk,
+     * and chip-remove deletes the file.
+     */
+    private fun isOwnedAttachmentPath(file: File): Boolean =
+        isOwnedAttachmentPath(file, activity.filesDir, activity.cacheDir)
+
+    /** True only in [chatId]'s own pending or project-attachments dir. */
+    private fun isOwnedByChat(chatId: String, file: File): Boolean =
+        runCatching {
+            val store = ChatWorkspaceStore(activity.applicationContext)
+            val pending = File(
+                store.metaDir(chatId), PENDING_DIR_NAME,
+            ).canonicalFile
+            val projectAttachments = File(
+                store.projectDir(chatId), "attachments",
+            ).canonicalFile
+            val parent = file.canonicalFile.parentFile
+            parent == pending || parent == projectAttachments
+        }.getOrDefault(false)
 
     /** Delete only paths we own; anything else is left untouched. */
     private fun safeDeletePending(file: File) {
@@ -1075,7 +1104,14 @@ class AttachmentPicker(
             ),
         )
 
-        /** Parse a manifest; malformed input reads as no chips. */
+        /**
+         * Parse a manifest; malformed input reads as no chips.
+         * Deliberately NOT capped here (slice M): the cap applies
+         * after validation in readManifest/restorePending, or six
+         * invalid/tampered head entries would crowd out every
+         * valid chip behind them. The 64 KB manifest size cap
+         * bounds how many entries this can return.
+         */
         internal fun decodePendingManifest(
             json: String,
         ): List<Attachment> {
@@ -1099,7 +1135,7 @@ class AttachmentPicker(
                     sizeBytes = (map["sizeBytes"] as? Number)
                         ?.toLong() ?: 0L,
                 )
-            }.take(MAX_ATTACHMENTS)
+            }
         }
         private const val THUMB_PX = 96
         private const val THUMB_MAX_PX = 192
@@ -1131,6 +1167,37 @@ class AttachmentPicker(
             ".envrc", "envrc", "google-services.json", "wallet.dat",
             ".aws", "service-account.json",
         )
+
+        /**
+         * Exact-roots ownership (slice M, pure): [file]'s parent
+         * must be exactly `cacheDir/pending-attachments`,
+         * `filesDir/chat-workspaces/<stem>/pending-attachments`,
+         * or `filesDir/projects/<stem>/attachments` (canonical
+         * comparison, so symlinks out of those roots fail).
+         */
+        internal fun isOwnedAttachmentPath(
+            file: File,
+            filesDir: File,
+            cacheDir: File,
+        ): Boolean = runCatching {
+            val parent = file.canonicalFile.parentFile
+                ?: return@runCatching false
+            val files = filesDir.canonicalFile
+            if (parent == File(cacheDir.canonicalFile, PENDING_DIR_NAME)) {
+                return@runCatching true
+            }
+            val stem = parent.parentFile ?: return@runCatching false
+            val root = stem.parentFile ?: return@runCatching false
+            if (stem.name.isBlank() || stem.name == "." ||
+                stem.name == ".."
+            ) {
+                return@runCatching false
+            }
+            (parent.name == PENDING_DIR_NAME &&
+                root == File(files, "chat-workspaces")) ||
+                (parent.name == "attachments" &&
+                    root == File(files, "projects"))
+        }.getOrDefault(false)
 
         /**
          * One safe path segment: no separators, no leading dot (hidden /
