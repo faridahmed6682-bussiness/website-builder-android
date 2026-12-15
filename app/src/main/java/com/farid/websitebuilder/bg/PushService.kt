@@ -9,8 +9,8 @@ import com.google.firebase.messaging.RemoteMessage
  * Firebase Cloud Messaging entry point.
  *
  * - [onNewToken]: hands the token to [PushTokenRegistrar] (encrypted
- *   on-device store + Firestore `users/{uid}/devices` upload when signed
- *   in). The token is never logged.
+ *   on-device store + Firestore `nexus_users/{uid}/devices` upload
+ *   when signed in). The token is never logged.
  * - [onMessageReceived]: turns a push into a local notification on the
  *   `agent_done` channel (`agent_needs_input`, HIGH, for needs-input —
  *   BG-07; see [Notifications]), with deep-link
