@@ -521,18 +521,33 @@ class GitHubOAuth(
         // M5): a disconnect landing between the checks above and
         // this write makes the save refuse instead of resurrecting.
         // Granted scopes persist too (pass-4 M6); fine-grained PATs
-        // report none (unknown = empty).
+        // report none (unknown = empty). A pasted App user token
+        // (ghu_) gets the same installation check as the device
+        // flow: no installation saves unverified with the install
+        // reason instead of advertising tools that cannot work.
+        val appCredential = isGitHubAppCredential(token, emptyList())
+        val verifyError = if (appCredential) {
+            gitHubAppVerifyError(installationState(token))
+        } else {
+            null
+        }
         val saved = store.saveToken(
             connectorId = Connectors.GITHUB.id,
             token = token,
             accountLabel = user.login,
-            verified = true,
-            grantedScopes = user.oauthScopes ?: emptyList(),
+            verified = verifyError == null,
+            grantedScopes = user.oauthScopes
+                ?: if (appCredential) {
+                    listOf(APP_PERMISSION_MARKER)
+                } else {
+                    emptyList()
+                },
             // Pass-5 M1: pasting a workflow-scoped PAT is itself
             // the explicit opt-in (help text says so); scopes are
             // still displayed on the card.
             workflowOptIn = user.oauthScopes?.contains("workflow") == true,
             expectedGeneration = snapshotGeneration,
+            verifyErrorBn = verifyError,
         )
         if (!saved) throw superseded()
         _state.value = GitHubAuthState.Connected(user.login)
@@ -690,6 +705,31 @@ class GitHubOAuth(
             expectedRefreshToken = refreshToken,
         )
         if (!stored) throw superseded()
+        // The App may have been uninstalled since verification:
+        // a definitive no-installation answer downgrades to
+        // unverified (install reason, tools unadvertised) instead
+        // of refreshing into a verified-but-useless credential.
+        // UNKNOWN (transient) preserves the prior verified state,
+        // matching reverify's transient-failure rule; the
+        // generation captured here, before the network check,
+        // keeps a mid-check reconnect from being downgraded.
+        if (isGitHubAppCredential(
+                accessToken,
+                store.status(Connectors.GITHUB.id).grantedScopes,
+            )
+        ) {
+            val generationAfterStore =
+                store.generation(Connectors.GITHUB.id)
+            if (installationState(accessToken) ==
+                GitHubInstallationState.NOT_INSTALLED
+            ) {
+                store.markUnverified(
+                    Connectors.GITHUB.id,
+                    APP_NOT_INSTALLED_REASON,
+                    expectedGeneration = generationAfterStore,
+                )
+            }
+        }
         val status = store.status(Connectors.GITHUB.id)
         _state.value = GitHubAuthState.Connected(status.accountLabel)
         return status
@@ -699,9 +739,12 @@ class GitHubOAuth(
      * Re-verify a stored-but-unverified credential (pass-4 M7):
      * tools are not advertised while unverified, so there must be a
      * way back that does not require disconnecting. Refreshes first
-     * when expired-but-refreshable, then `GET /user`; success marks
-     * verified (with label + granted scopes), a definitive auth /
-     * scope failure marks unverified with the reason.
+     * when expired-but-refreshable, then `GET /user` (plus
+     * `GET /user/installations` for App credentials — authorized
+     * but not installed stays unverified with the install reason);
+     * success marks verified (with label + granted scopes), a
+     * definitive auth / scope / no-installation failure marks
+     * unverified with the reason.
      */
     suspend fun reverify(): ConnectorStatus {
         val before = store.status(Connectors.GITHUB.id)
@@ -753,11 +796,46 @@ class GitHubOAuth(
                     "Create a new token with repo permission and reconnect.",
             )
         }
+        // App credentials verify only with a real installation:
+        // /user alone proves authorization, not repo access. A
+        // definitive no-installation answer marks unverified with
+        // the install reason (tools stay unadvertised); a transient
+        // check failure leaves the prior state untouched, like a
+        // transient /user failure above.
+        val appCredential = isGitHubAppCredential(
+            token,
+            store.status(Connectors.GITHUB.id).grantedScopes,
+        )
+        if (appCredential) {
+            when (installationState(token)) {
+                GitHubInstallationState.INSTALLED -> Unit
+                GitHubInstallationState.NOT_INSTALLED -> {
+                    store.markUnverified(
+                        Connectors.GITHUB.id,
+                        APP_NOT_INSTALLED_REASON,
+                        expectedGeneration = generation,
+                    )
+                    throw fail(
+                        "app_not_installed",
+                        APP_NOT_INSTALLED_REASON + ".",
+                    )
+                }
+                GitHubInstallationState.UNKNOWN -> throw fail(
+                    "verify_failed",
+                    APP_INSTALL_CHECK_FAILED_REASON + ".",
+                )
+            }
+        }
         val marked = store.markVerified(
             Connectors.GITHUB.id,
             accountLabel = user.login,
             expectedGeneration = generation,
-            grantedScopes = user.oauthScopes,
+            grantedScopes = user.oauthScopes
+                ?: if (appCredential) {
+                    listOf(APP_PERMISSION_MARKER)
+                } else {
+                    null
+                },
         )
         if (!marked) throw superseded()
         _state.value = GitHubAuthState.Connected(user.login)
@@ -811,6 +889,29 @@ class GitHubOAuth(
         }
         if (user != null) requireRepoWriteScope(user.oauthScopes, generation)
         val login = user?.login
+        // App user tokens are issued on authorization alone: with
+        // no installation they read /user but no repository, so
+        // /user success must NOT verify them. Check
+        // /user/installations; no installation (or an unreadable
+        // answer) saves UNVERIFIED with the install reason — tools
+        // stay unadvertised and Install + Verify again completes
+        // the connection without redoing the device flow.
+        val appCredential = isGitHubAppCredential(
+            accessToken,
+            grantedScopes ?: emptyList(),
+        ) || device?.clientId?.let { isGitHubAppClientId(it) } == true
+        var verified = login != null
+        var verifyError: String? = if (verified) {
+            null
+        } else {
+            "Verification did not complete — tap Verify again"
+        }
+        if (verified && appCredential) {
+            verifyError = gitHubAppVerifyError(
+                installationState(accessToken),
+            )
+            verified = verifyError == null
+        }
         // Disconnect/new flow during verification wins (M2); the
         // store write itself is generation-conditional and atomic
         // (pass-4 M5), so a disconnect landing after these checks
@@ -823,14 +924,14 @@ class GitHubOAuth(
             connectorId = Connectors.GITHUB.id,
             token = accessToken,
             accountLabel = login,
-            verified = login != null,
+            verified = verified,
             expiresAtEpochMs = gitHubTokenExpiryEpochMs(
                 expiresInSec,
                 System.currentTimeMillis(),
             ),
             refreshToken = refreshToken?.takeIf { it.isNotBlank() },
             grantedScopes = grantedScopes ?: user?.oauthScopes
-                ?: if (isGitHubAppClientId(clientId() ?: "")) {
+                ?: if (appCredential) {
                     listOf(APP_PERMISSION_MARKER)
                 } else {
                     emptyList()
@@ -846,6 +947,7 @@ class GitHubOAuth(
                 (grantedScopes ?: user?.oauthScopes)
                     ?.contains("workflow") == true,
             expectedGeneration = device?.snapshotGeneration,
+            verifyErrorBn = verifyError,
         )
         if (!saved) throw superseded()
         _state.value = GitHubAuthState.Connected(login)
@@ -889,6 +991,24 @@ class GitHubOAuth(
             "superseded",
             "The connection attempt was cancelled.",
         )
+
+    /**
+     * Installation check for an App user token. Any failure to get
+     * a definitive answer (network, HTTP, malformed body) is
+     * [GitHubInstallationState.UNKNOWN], never "not installed" —
+     * callers decide fail-closed (initial connect: save unverified)
+     * vs preserve-prior-state (refresh/reverify transient failure).
+     */
+    private suspend fun installationState(
+        token: String,
+    ): GitHubInstallationState = try {
+        GitHubClient(tokenProvider = { token }, http = http)
+            .appInstallationState()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        GitHubInstallationState.UNKNOWN
+    }
 
     /** Block a credential GitHub says has no repo write scope (M1). */
     private fun requireRepoWriteScope(
@@ -1058,6 +1178,25 @@ class GitHubOAuth(
         /** Stored in grantedScopes for App tokens (no OAuth scopes). */
         const val APP_PERMISSION_MARKER = "nexus-agent-6682-app"
 
+        /** Nexus Agent 6682 GitHub App id / slug (install check). */
+        const val APP_ID = 5883196L
+        const val APP_SLUG = "nexus-agent-6682"
+
+        /**
+         * Card reason when the App was authorized but never
+         * installed: the credential is saved UNVERIFIED (tools not
+         * advertised) so installing + Verify again completes the
+         * connection without redoing the device flow.
+         */
+        const val APP_NOT_INSTALLED_REASON =
+            "Nexus Agent 6682 is not installed on your account/repositories " +
+                "yet — tap Install app, choose the repositories, then Verify again"
+
+        /** Card reason when the installation check itself failed. */
+        const val APP_INSTALL_CHECK_FAILED_REASON =
+            "Could not check whether Nexus Agent 6682 is installed — " +
+                "tap Verify again"
+
         const val DEVICE_CODE_URL = "https://github.com/login/device/code"
         const val TOKEN_URL = "https://github.com/login/oauth/access_token"
         const val DEFAULT_VERIFICATION_URI = "https://github.com/login/device"
@@ -1110,3 +1249,34 @@ class GitHubOAuth(
 /** GitHub App client ids start with `Iv`; OAuth Apps with `Ov`/hex. Pure. */
 internal fun isGitHubAppClientId(clientId: String): Boolean =
     clientId.startsWith("Iv1.") || clientId.startsWith("Iv23li")
+
+/**
+ * Is this stored credential a GitHub App user token, whose access
+ * depends on an app installation (so verification must check
+ * `/user/installations`)? Credential-based on purpose: the
+ * configured client id defaults to the Nexus Agent 6682 App even
+ * for PAT connections, and `/user/installations` only answers
+ * user-to-server tokens — asking it with a PAT would break PAT
+ * re-verification. Pure; unit-tested.
+ */
+internal fun isGitHubAppCredential(
+    token: String?,
+    grantedScopes: List<String>,
+): Boolean =
+    token?.startsWith("ghu_") == true ||
+        GitHubOAuth.APP_PERMISSION_MARKER in grantedScopes
+
+/**
+ * Unverified reason for an installation-check outcome, or null
+ * when installed (the only outcome that may verify an App
+ * credential). Pure; unit-tested.
+ */
+internal fun gitHubAppVerifyError(
+    state: GitHubInstallationState,
+): String? = when (state) {
+    GitHubInstallationState.INSTALLED -> null
+    GitHubInstallationState.NOT_INSTALLED ->
+        GitHubOAuth.APP_NOT_INSTALLED_REASON
+    GitHubInstallationState.UNKNOWN ->
+        GitHubOAuth.APP_INSTALL_CHECK_FAILED_REASON
+}

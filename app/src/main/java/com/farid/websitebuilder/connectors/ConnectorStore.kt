@@ -271,6 +271,11 @@ class ConnectorStore internal constructor(
         expectedGeneration: Long? = null,
         // Pass-5 M1 (GitHub): explicit workflow opt-in flag.
         workflowOptIn: Boolean = false,
+        // Why this credential is saved unverified (e.g. GitHub App
+        // authorized but not installed), shown on the card with the
+        // re-verify action; tools stay unadvertised while unverified.
+        // Ignored when [verified] is true.
+        verifyErrorBn: String? = null,
     ): Boolean = synchronized(credentialLock) {
         // Pass-4 M3: a callback that captured the generation before
         // its network exchange must not resurrect a connection the
@@ -320,7 +325,16 @@ class ConnectorStore internal constructor(
                 key(connectorId, SUFFIX_WORKFLOW_OPT_IN),
                 workflowOptIn && connectorId == Connectors.GITHUB.id,
             )
-            .remove(key(connectorId, SUFFIX_VERIFY_ERROR))
+            .apply {
+                if (!verified && !verifyErrorBn.isNullOrBlank()) {
+                    putString(
+                        key(connectorId, SUFFIX_VERIFY_ERROR),
+                        verifyErrorBn.take(500),
+                    )
+                } else {
+                    remove(key(connectorId, SUFFIX_VERIFY_ERROR))
+                }
+            }
             .apply {
                 if (!refreshToken.isNullOrBlank()) {
                     putString(key(connectorId, SUFFIX_REFRESH), refreshToken)

@@ -410,10 +410,17 @@ private fun connectorCard(
         // PAT), with re-verify offered below to learn them. Scope
         // strings are one-lined (pass-5 L2).
         card.addView(TextView(context).apply {
-            text = if (GitHubOAuth.APP_PERMISSION_MARKER in status.grantedScopes) {
+            text = if (GitHubOAuth.APP_PERMISSION_MARKER in status.grantedScopes &&
+                status.verified
+            ) {
                 "Permissions: Nexus Agent 6682 app installation. " +
                     "Creating new repos needs Repository creation: " +
                     "Read and write on the app."
+            } else if (GitHubOAuth.APP_PERMISSION_MARKER in status.grantedScopes) {
+                // Authorized but installation not verified (not
+                // installed yet, or the check failed): do not claim
+                // installation permissions the token may not have.
+                "Permissions: Nexus Agent 6682 app — installation not verified yet"
             } else if (status.grantedScopes.isEmpty()) {
                 "Permissions: unknown — verify again to check"
             } else {
@@ -825,6 +832,35 @@ private fun connectorCard(
  * device-flow Client ID present, scope not already granted.
  * Pure; unit-tested.
  */
+/**
+ * Install button inside the GitHub device-flow dialog: only for
+ * GitHub App clients, whose token needs an installation as well
+ * as approval (an OAuth App flow has nothing to install). Pure;
+ * unit-tested.
+ */
+internal fun gitHubDeviceInstallButtonVisible(
+    clientId: String?,
+): Boolean = clientId != null && isGitHubAppClientId(clientId)
+
+/**
+ * Toast after a GitHub connect completes. A credential saved
+ * unverified (App authorized but not installed, or verification
+ * incomplete) must not toast a plain "connected ✓": it names the
+ * reason and that tools stay disabled until Verify again passes.
+ * Pure; unit-tested.
+ */
+internal fun gitHubConnectedToast(status: ConnectorStatus): String {
+    val label = status.accountLabel
+        ?.let { " (" + oneLineGitHubText(it, 100) + ")" } ?: ""
+    if (status.verified) return "GitHub connected ✓" + label
+    val reason = status.verifyErrorBn
+        ?.let { oneLineGitHubText(it, 300) }
+        ?.takeIf { it.isNotBlank() }
+    return "GitHub connected" + label + ", but not verified yet" +
+        (reason?.let { " — " + it } ?: "") +
+        ". Agent tools stay disabled until verification passes."
+}
+
 internal fun workflowOptInVisible(
     isGitHub: Boolean,
     clientIdSet: Boolean,
@@ -1046,16 +1082,38 @@ private fun showGitHubDeviceFlow(
     }
     var verificationUrl: String? = null
     var userCode: String? = null
+    // App-client flows need an installation as well as approval:
+    // the Install button lives IN this dialog (opening it does not
+    // dismiss the dialog or cancel the poll), because approving
+    // without installing now lands unverified with the install
+    // reason instead of a working connection.
+    val appClient = gitHubDeviceInstallButtonVisible(
+        config.clientId(Connectors.GITHUB.id)
+            ?: GitHubOAuth.DEFAULT_CLIENT_ID,
+    )
     val container = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(context, 20), dp(context, 8), dp(context, 20), 0)
         addView(TextView(context).apply {
-            text = "First install Nexus Agent 6682 on your repositories " +
-                "(Install app button on the GitHub card). Then, when the " +
-                "GitHub page opens, enter this code and approve. " +
-                "Once you approve, the connection will complete here automatically."
+            text = if (appClient) {
+                "First install Nexus Agent 6682 on your repositories " +
+                    "(Install app button below). Then, when the " +
+                    "GitHub page opens, enter this code and approve. " +
+                    "Once you approve, the connection will complete here automatically."
+            } else {
+                "When the GitHub page opens, enter this code and approve. " +
+                    "Once you approve, the connection will complete here automatically."
+            }
             textSize = 13f
         })
+        if (appClient) {
+            addView(AppCompatButton(context).apply {
+                text = "Install app on repositories"
+                setOnClickListener {
+                    openUrl(context, GitHubOAuth.INSTALL_URL)
+                }
+            })
+        }
         addView(codeText)
         addView(AppCompatButton(context).apply {
             text = "Copy code"
@@ -1121,11 +1179,7 @@ private fun showGitHubDeviceFlow(
             val status = oauth.pollForToken(device)
             flowSettled = true
             dialog.dismiss()
-            toast(
-                context,
-                "GitHub connected ✓" +
-                    (status.accountLabel?.let { " (" + oneLineGitHubText(it, 100) + ")" } ?: ""),
-            )
+            toast(context, gitHubConnectedToast(status))
         } catch (e: CancellationException) {
             oauth.markCancelled()
             throw e
@@ -1400,11 +1454,7 @@ private fun showPatDialog(
                         // Verify before saving; a bad token is never stored.
                         val status = GitHubOAuth(context, store, config)
                             .connectWithPat(token)
-                        toast(
-                            context,
-                            "GitHub connected ✓" +
-                                (status.accountLabel?.let { " (" + oneLineGitHubText(it, 100) + ")" } ?: ""),
-                        )
+                        toast(context, gitHubConnectedToast(status))
                     } else if (ServiceConnectors.isService(def.id)) {
                         ServiceConnectorClient(context).verifyAndSave(def, token)
                         toast(context, "${def.name} connected \u2713")

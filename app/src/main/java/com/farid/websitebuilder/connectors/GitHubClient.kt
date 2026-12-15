@@ -44,6 +44,26 @@ data class GitHubUser(
     val oauthScopes: List<String>? = null,
 )
 
+/** One GitHub App installation accessible to a user access token. */
+data class GitHubAppInstallation(
+    val id: Long,
+    val appId: Long?,
+    val appSlug: String?,
+    val accountLogin: String?,
+    /** Suspended installations grant no access until unsuspended. */
+    val suspended: Boolean,
+)
+
+/**
+ * Whether the GitHub App behind a user access token (`ghu_`) is
+ * actually installed somewhere the user can reach. A user token is
+ * issued on authorization alone — without an installation it can
+ * read `/user` but no repository, so "connected + verified" must
+ * require [INSTALLED]. [UNKNOWN] (malformed/truncated answer) is
+ * never read as "not installed".
+ */
+enum class GitHubInstallationState { INSTALLED, NOT_INSTALLED, UNKNOWN }
+
 /** One page of a list endpoint plus whether more pages exist (M6). */
 data class GitHubPage<T>(
     val items: List<T>,
@@ -170,6 +190,76 @@ internal fun parseOAuthScopesHeader(
     return if (unknownScopes) null else emptyList()
 }
 
+/** Parsed `/user/installations` page; [malformed] = some entry unreadable. */
+internal data class GitHubInstallationsPage(
+    val totalCount: Int?,
+    val installations: List<GitHubAppInstallation>,
+    val malformed: Boolean,
+)
+
+/**
+ * Parse one `/user/installations` body. Null when the shape is not
+ * the documented `{total_count, installations:[…]}` object at all
+ * (unknown, never "no installation"). Entries that are not objects
+ * set [GitHubInstallationsPage.malformed] instead of being silently
+ * dropped — a dropped entry could be the one usable installation.
+ * Pure; unit-tested.
+ */
+internal fun parseGitHubInstallationsPage(
+    body: Any?,
+): GitHubInstallationsPage? {
+    val obj = body.asObjectOrNull() ?: return null
+    val raw = obj["installations"] as? List<*> ?: return null
+    var malformed = false
+    val installations = mutableListOf<GitHubAppInstallation>()
+    for (item in raw) {
+        val entry = item.asObjectOrNull()
+        if (entry == null) {
+            malformed = true
+            continue
+        }
+        val suspendedAt = entry["suspended_at"]
+        if (suspendedAt != null && suspendedAt !is String) {
+            malformed = true
+        }
+        installations += GitHubAppInstallation(
+            id = entry.long("id") ?: 0L,
+            appId = entry.long("app_id"),
+            appSlug = entry.str("app_slug")
+                ?.takeIf { it.isNotBlank() && it.length <= 100 },
+            accountLogin = entry.obj("account")?.str("login")
+                ?.takeIf { isValidGitHubLogin(it) },
+            suspended = (suspendedAt as? String)?.isNotBlank() == true,
+        )
+    }
+    return GitHubInstallationsPage(
+        totalCount = obj.long("total_count")?.toInt(),
+        installations = installations,
+        malformed = malformed,
+    )
+}
+
+/**
+ * Installation decision from the pages actually read. Pure;
+ * unit-tested. Only a complete, readable, empty-or-all-suspended
+ * answer is [GitHubInstallationState.NOT_INSTALLED]: malformed
+ * entries, unread pages, or a `total_count` claiming installations
+ * the list does not show are [GitHubInstallationState.UNKNOWN].
+ */
+internal fun gitHubInstallationState(
+    installations: List<GitHubAppInstallation>,
+    totalCount: Int?,
+    malformed: Boolean,
+    hasMorePages: Boolean,
+): GitHubInstallationState = when {
+    installations.any { !it.suspended } ->
+        GitHubInstallationState.INSTALLED
+    malformed || hasMorePages -> GitHubInstallationState.UNKNOWN
+    installations.isEmpty() && (totalCount ?: 0) > 0 ->
+        GitHubInstallationState.UNKNOWN
+    else -> GitHubInstallationState.NOT_INSTALLED
+}
+
 /** GitHub error body -> human detail, incl. the errors[] validation list. */
 internal fun gitHubErrorDetail(text: String): String? {
     val json = runCatching { MiniJson.parse(text).asObjectOrNull() }.getOrNull()
@@ -249,6 +339,53 @@ class GitHubClient(
                 token,
             ),
         )
+    }
+
+    /**
+     * GET /user/installations — installations of the GitHub App
+     * that issued this user access token which the user can reach
+     * (the endpoint is scoped to that app; it needs a user-to-server
+     * token, so callers must only ask for `ghu_` credentials).
+     * Follows pages until a usable (non-suspended) installation is
+     * found; a definitive empty/all-suspended answer is
+     * [GitHubInstallationState.NOT_INSTALLED], anything unreadable
+     * or cut short is [GitHubInstallationState.UNKNOWN]. HTTP and
+     * network failures throw [GitHubException] for the caller to
+     * classify (transient vs definitive).
+     */
+    suspend fun appInstallationState(): GitHubInstallationState {
+        val token = currentCoroutineContext()[GitHubCredentialPin]?.token
+            ?: tokenProvider()?.takeIf { it.isNotBlank() }
+            ?: throw GitHubException(401, "GitHub is not connected (no token stored)")
+        val seen = mutableListOf<GitHubAppInstallation>()
+        var malformed = false
+        var page = 1
+        while (page <= MAX_INSTALLATION_PAGES) {
+            val result = requestWithHeaders(
+                "GET",
+                "/user/installations?per_page=100&page=$page",
+                tokenOverride = token,
+            )
+            val parsed = parseGitHubInstallationsPage(result.body)
+                ?: return GitHubInstallationState.UNKNOWN
+            seen += parsed.installations
+            malformed = malformed || parsed.malformed
+            if (seen.any { !it.suspended }) {
+                return GitHubInstallationState.INSTALLED
+            }
+            if (!result.hasNextPage) {
+                return gitHubInstallationState(
+                    installations = seen,
+                    totalCount = parsed.totalCount,
+                    malformed = malformed,
+                    hasMorePages = false,
+                )
+            }
+            page++
+        }
+        // More pages exist beyond the cap and none seen so far was
+        // usable: absence is not proven.
+        return GitHubInstallationState.UNKNOWN
     }
 
     /** GET /user/repos — repos the token owner can access, newest first. */
@@ -683,6 +820,8 @@ class GitHubClient(
     }
 
     companion object {
+        /** 10 pages × 100 installations is far beyond any real user. */
+        private const val MAX_INSTALLATION_PAGES = 10
         private const val MAX_PUSH_FILES = 50
         private const val MAX_PUSH_CHARS = 512_000
         private val OWNER_OR_REPO = Regex("[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?")
