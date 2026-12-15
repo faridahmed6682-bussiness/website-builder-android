@@ -270,7 +270,7 @@ class BrowserFragment : Fragment() {
     private fun cappedDomainList(domains: List<String>): String {
         val shown = domains.take(5).joinToString(", ")
         val extra = domains.size - 5
-        return if (extra > 0) "$shown এবং আরও $extraটি" else shown
+        return if (extra > 0) "$shown এবং আরও ${extra}টি" else shown
     }
 
     /**
