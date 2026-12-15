@@ -13,8 +13,44 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.farid.websitebuilder.R
+
+/** What an explicit settings-row tap should do. Pure (JVM-tested). */
+enum class NotificationSettingsAction {
+    /** Granted + enabled: just recreate any deleted alert channels. */
+    ENSURE_CHANNELS,
+
+    /** Permission not granted yet: show the in-context request. */
+    REQUEST_PERMISSION,
+
+    /**
+     * Only system settings can fix it: permanently denied, or the
+     * permission is granted but notifications are switched OFF for
+     * the app in settings (areNotificationsEnabled false) — the
+     * runtime prompt can never re-enable that, and the old flow
+     * returned false having done nothing visible.
+     */
+    OPEN_SETTINGS,
+}
+
+/** Pure decision behind [NotificationPermission.requestForSettings]. */
+object NotificationSettingsDecision {
+    fun action(
+        permissionGranted: Boolean,
+        notificationsEnabled: Boolean,
+        permanentlyDenied: Boolean,
+    ): NotificationSettingsAction = when {
+        permissionGranted && notificationsEnabled ->
+            NotificationSettingsAction.ENSURE_CHANNELS
+        permissionGranted ->
+            // Granted but disabled in system settings.
+            NotificationSettingsAction.OPEN_SETTINGS
+        permanentlyDenied -> NotificationSettingsAction.OPEN_SETTINGS
+        else -> NotificationSettingsAction.REQUEST_PERMISSION
+    }
+}
 
 /**
  * POST_NOTIFICATIONS runtime-permission flow (API 33+).
@@ -156,18 +192,34 @@ object NotificationPermission {
         activity: Activity,
         launcher: ActivityResultLauncher<String>,
     ): Boolean {
-        if (!needsPermission(activity)) {
-            // P3-BG-09: permission is granted but the user may have
-            // deleted the alert channels in system settings; this
-            // explicit settings tap is the way back.
-            Notifications.ensureAlertChannels(activity)
-            return false
+        // Disabled-in-settings (permission granted, app toggle off)
+        // must land on the settings page too: needsPermission alone
+        // said "granted", so the tap silently did nothing while no
+        // notification could ever post.
+        val enabled = runCatching {
+            NotificationManagerCompat.from(activity)
+                .areNotificationsEnabled()
+        }.getOrDefault(true)
+        return when (NotificationSettingsDecision.action(
+            permissionGranted = !needsPermission(activity),
+            notificationsEnabled = enabled,
+            permanentlyDenied = isPermanentlyDenied(activity),
+        )) {
+            NotificationSettingsAction.ENSURE_CHANNELS -> {
+                // P3-BG-09: permission is granted but the user may
+                // have deleted the alert channels in system
+                // settings; this explicit settings tap is the way
+                // back.
+                Notifications.ensureAlertChannels(activity)
+                false
+            }
+            NotificationSettingsAction.OPEN_SETTINGS -> {
+                openNotificationSettings(activity)
+                true
+            }
+            NotificationSettingsAction.REQUEST_PERMISSION ->
+                requestInContext(activity, launcher)
         }
-        if (isPermanentlyDenied(activity)) {
-            openNotificationSettings(activity)
-            return true
-        }
-        return requestInContext(activity, launcher)
     }
 
     /** Open this app's system notification-settings page. */

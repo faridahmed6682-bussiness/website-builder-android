@@ -902,9 +902,16 @@ class LiveCallService : Service() {
         }
         modeSetByUs = false
         try {
-            // Needs MODIFY_AUDIO_SETTINGS in the manifest; harmless if absent.
-            manager.mode = AudioManager.MODE_IN_COMMUNICATION
-            modeSetByUs = true
+            // Only when safe vs GSM: overwriting MODE_IN_CALL /
+            // MODE_RINGTONE stomps a live/ringing telephony call.
+            // Unsafe: leave the mode (and modeSetByUs) alone — the
+            // focus request below is denied/delayed and the caller
+            // ends/suspends honestly; abandon restores nothing.
+            // Needs MODIFY_AUDIO_SETTINGS; harmless if absent.
+            if (VoiceCommands.shouldSetCommunicationMode(previousAudioMode)) {
+                manager.mode = AudioManager.MODE_IN_COMMUNICATION
+                modeSetByUs = true
+            }
         } catch (_: RuntimeException) {
             // Routing stays default; call still works on speaker/earpiece.
             // modeSetByUs stays false: abandon must not restore a
@@ -952,8 +959,7 @@ class LiveCallService : Service() {
         } catch (_: RuntimeException) {
             null
         }
-        return mode == AudioManager.MODE_IN_CALL ||
-            mode == AudioManager.MODE_RINGTONE
+        return mode != null && VoiceCommands.isTelephonyAudioMode(mode)
     }
 
     /** Suspend episodes inside the rapid-loss window (prunes old). */
@@ -1276,13 +1282,23 @@ class LiveCallService : Service() {
             // Already abandoned / service died; mode restore below
             // must still run.
         }
-        // Restore the mode iff WE set it, even if abandoning above
-        // threw or there was no request to abandon (mode was set
-        // before the initial request was built). Never stomp a mode
-        // we did not set.
-        if (restoreMode) {
+        // Restore the mode iff WE set it AND it is still the mode
+        // we set, even if abandoning above threw or there was no
+        // request to abandon (mode was set before the initial
+        // request was built). If a GSM call (MODE_IN_CALL /
+        // RINGTONE) or anyone else owns the mode now, restoring
+        // our stale previous value would stomp them — leave it.
+        if (restoreMode && manager != null) {
             try {
-                manager?.mode = previousAudioMode
+                val currentMode = manager.mode
+                if (VoiceCommands.shouldRestoreAudioMode(
+                        modeSetByUs = true,
+                        currentMode = currentMode,
+                        previousMode = previousAudioMode,
+                    )
+                ) {
+                    manager.mode = previousAudioMode
+                }
             } catch (_: RuntimeException) {
                 // See requestAudioFocus.
             }
