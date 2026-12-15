@@ -739,27 +739,34 @@ object Providers {
         // Negated open ("ব্রাউজার খুলো না", "don't open the browser")
         // is an instruction NOT to browse: the open verb alone used
         // to surface/navigate the browser anyway. Only the negator
-        // adjacent to the verb counts — "খোলো, না হলে…" still opens.
+        // near the verb counts, but adverbs may sit between them
+        // ("don't ever open…", "খুলো এখন না", "এখনই না খুলে…") —
+        // "খোলো, না হলে…" / "খোলো আর না হলে…" still opens.
         if (Regex(
                 // Bengali verb + না, every open/act/browse verb.
                 "(খোলো|খুলো|খুলুন|খুলবেন|খুলবে|ঢুকো|ঢোকো|যাও|যান|দেখো|" +
-                    "চেক(\\s*কর(ো|বেন|বে))?|পড়ো|" +
-                    "টাইপ(\\s*কর(ো|বেন|বে))?|স্ক্রল(\\s*কর(ো|বেন|বে))?|" +
-                    "কাজ\\s*কর(ো|বেন|বে)|ব্যবহার\\s*কর(ো|বেন|বে)|" +
-                    "চালু\\s*কর(ো|বেন|বে)|" +
-                    "ব্রাউজ(িং)?\\s*কর(ো|বেন|বে)|" +
-                    "ক্লিক(\\s*কর(ো|বেন|বে))?)" +
-                    "\\s*না($|[\\s,।.!?])|" +
+                    "চেক((?:\\s+(?:এখনই|এখন|আজকে|আজ))?\\s*কর(ো|বেন|বে))?|পড়ো|" +
+                    "টাইপ((?:\\s+(?:এখনই|এখন|আজকে|আজ))?\\s*কর(ো|বেন|বে))?|স্ক্রল((?:\\s+(?:এখনই|এখন|আজকে|আজ))?\\s*কর(ো|বেন|বে))?|" +
+                    "কাজ(?:\\s+(?:এখনই|এখন|আজকে|আজ))?\\s*কর(ো|বেন|বে)|ব্যবহার(?:\\s+(?:এখনই|এখন|আজকে|আজ))?\\s*কর(ো|বেন|বে)|" +
+                    "চালু(?:\\s+(?:এখনই|এখন|আজকে|আজ))?\\s*কর(ো|বেন|বে)|" +
+                    "ব্রাউজ(িং)?(?:\\s+(?:এখনই|এখন|আজকে|আজ))?\\s*কর(ো|বেন|বে)|" +
+                    "ক্লিক((?:\\s+(?:এখনই|এখন|আজকে|আজ))?\\s*কর(ো|বেন|বে))?)" +
+                    "(?:\\s+(?:এখনই|এখন|আজকে|আজ|কখনো|কখনও|ভুলেও))*\\s*না($|[\\s,।.!?])|" +
+                    "\\b(kholo|khulo|khulben|khulbe)" +
+                    "(?:\\s+(?:ekhon|aj|kokhono))*\\s+na($|[\\s,।.!?])|" +
                     // "ব্রাউজার ছাড়া…", "browser না খুলে…"
-                    "(ব্রাউজার|\\bbrowser\\b)\\s*(ছাড়া|না\\s+খুলে)|" +
+                    "(ব্রাউজার|\\bbrowser\\b)(?:\\s+(?:এখনই|এখন|আজকে|আজ|কখনো|কখনও|ভুলেও))*\\s*" +
+                    "(ছাড়া|না(?:\\s+(?:এখনই|এখন|আজকে|আজ|কখনো|কখনও|ভুলেও))*\\s+খুলে)|" +
                     "(ব্রাউজার|\\bbrowser\\b)[^।.!?]{0,16}" +
                     "(ব্যবহার|\\buse\\b)\\s*না\\s*করে|" +
                     "\\bno\\s+browser\\b|" +
                     "(\\bbrowse\\b|\\bbrowser\\s+use\\b|\\bopen\\b|ওপেন|" +
-                    "\\blogin\\b|লগইন|সার্চ)\\s*কর(ো|বেন|বে)\\s*না($|[\\s,।.!?])|" +
+                    "\\blogin\\b|লগইন|সার্চ)(?:\\s+(?:এখনই|এখন|আজকে|আজ))?\\s*কর(ো|বেন|বে)(?:\\s+(?:এখনই|এখন|আজকে|আজ|কখনো|কখনও|ভুলেও))*\\s*না($|[\\s,।.!?])|" +
                     "\\bwithout\\s+(the\\s+)?browser\\b|" +
-                    "\\bnot\\s+in\\s+(the\\s+)?browser\\b|" +
-                    "\\b(don't|do not|never|dont)\\s+" +
+                    "\\bnot\\s+(?:ever\\s+|really\\s+)?in\\s+(the\\s+)?browser\\b|" +
+                    "\\b(don't|do not|never|dont)" +
+                    "(?:\\s+(?:ever|please|just|really|actually|now|" +
+                    "again|directly|automatically|even|at\\s+all))*\\s+" +
                     "(open|launch|start|show|visit|navigate|browse|use|go|" +
                     "check|read|look|click|type|scroll|reload|login|search)\\b",
                 RegexOption.IGNORE_CASE,
@@ -845,8 +852,9 @@ object Providers {
         }
         // Mixed turn: a build/change ask rides along, so the
         // browser surfaces but tools must NOT narrow to browse_*.
-        val mixedWithWork = BUILD_CHANGE_RE.containsMatchIn(text) ||
-            text.split(Regex("\\s+")).size > 20
+        // Length alone is NOT mixed work: a long, detailed sole
+        // browser ask stays a restricted browser turn.
+        val mixedWithWork = BUILD_CHANGE_RE.containsMatchIn(text)
         if (mixedWithWork && !explicitBrowserAsk &&
             !namedDestinationAsk
         ) {

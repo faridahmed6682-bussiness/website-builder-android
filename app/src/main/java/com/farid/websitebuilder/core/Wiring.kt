@@ -1891,13 +1891,18 @@ object Wiring {
                             "browse_screenshot needs a project to " +
                                 "save into; none is wired here.",
                         )
+                    // Default is non-public: a signed-in page
+                    // capture must not land in served assets.
                     val path = args.optString("path")
                         .takeIf { it.isNotBlank() }
-                        ?: "public/browser-screenshot-" +
-                            System.currentTimeMillis() + ".png"
+                        ?: BrowserController.defaultScreenshotPath(
+                            System.currentTimeMillis(),
+                        )
                     require(path.lowercase().endsWith(".png")) {
                         "browse_screenshot path must end in .png."
                     }
+                    BrowserController.screenshotPathRefusal(path)
+                        ?.let { throw IllegalArgumentException(it) }
                     require(!ToolDefs.isSensitivePath(path)) {
                         "Refusing to save a screenshot over a " +
                             "sensitive path: $path"
