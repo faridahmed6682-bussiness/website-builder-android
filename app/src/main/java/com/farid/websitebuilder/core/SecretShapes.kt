@@ -77,9 +77,14 @@ internal object SecretShapes {
     // GitHubFence/MemoryTools lists that already fenced them.
     val SUPABASE_PAT: Regex = Regex("""\bsbp_[A-Za-z0-9_-]{16,}""")
     val RENDER_KEY: Regex = Regex("""\brnd_[A-Za-z0-9_-]{16,}""")
+    // No word boundary: glued-prefix tokens must still match,
+    // like GEMINI_AQ_KEY/JINA_KEY above.
     val GOOGLE_OAUTH_TOKEN: Regex = Regex(
-        """\bya29\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)*""",
+        """ya29\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)*""",
     )
+    val GOOGLE_OAUTH_ACCESS_TOKEN: Regex = GOOGLE_OAUTH_TOKEN
+    val GOOGLE_CLIENT_SECRET: Regex =
+        Regex("""GOCSPX-[A-Za-z0-9_-]{10,}""")
     val STRIPE_KEY: Regex = Regex("""\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}""")
     val STRIPE_WEBHOOK_SECRET: Regex = Regex("""\bwhsec_[A-Za-z0-9]{16,}""")
     val SENDGRID_KEY: Regex = Regex(
@@ -116,6 +121,7 @@ internal object SecretShapes {
         SUPABASE_PAT,
         RENDER_KEY,
         GOOGLE_OAUTH_TOKEN,
+        GOOGLE_CLIENT_SECRET,
         STRIPE_KEY,
         STRIPE_WEBHOOK_SECRET,
         SENDGRID_KEY,

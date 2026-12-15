@@ -261,6 +261,10 @@ class ProjectFilesBuildFixTest {
     private fun project(): ProjectFiles =
         ProjectFiles(File(tmp.root, "project"))
 
+    private fun symlink(link: File, target: File) {
+        Files.createSymbolicLink(link.toPath(), target.toPath())
+    }
+
     @Test
     fun `write through in-project symlink does not destroy target`() {
         val files = project()
