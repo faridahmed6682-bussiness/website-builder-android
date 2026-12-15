@@ -27,6 +27,9 @@ import java.io.OutputStream
 import java.text.BreakIterator
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -61,6 +64,13 @@ import kotlin.math.roundToInt
  * first use; its first call may decode the 512px JPEG (a few ms).
  * Bitmaps handed out here are owned by the cache — draw them, never
  * recycle or mutate them.
+ * Locking (wave-3 M): only the file-mutating operations (import,
+ * clear) take the import lock, so they can never rename over or
+ * resurrect each other. The bitmap/icon caches are lock-free
+ * ([AvatarCache]): [peekCachedBitmap] runs on the main thread for
+ * first-frame drawing and must never block behind a 64 MB import
+ * copy/decode; it returns the previous avatar (or null) while an
+ * import is in flight.
  *
  * ## Hook lines (do not edit those files from this slice — for the integrator)
  *
@@ -145,17 +155,20 @@ object AvatarStore {
         val sizeBytes: Long,
     )
 
-    private val lock = Any()
+    /**
+     * Serializes only the file-mutating operations (import, clear,
+     * corrupt-file self-heal). Never taken by cache reads: peek/load/
+     * notification-icon are lock-free (wave-3 M).
+     */
+    private val importLock = ReentrantLock()
     private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "avatar-io").apply { isDaemon = true }
     }
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
-    // Cache guarded by [lock]. Key = path|lastModified|length of the file.
-    private var cachedBitmap: Bitmap? = null
-    private var cachedKey: String? = null
-    private var cachedLargeIcon: Bitmap? = null
-    private var cachedLargeIconKey: String? = null
+    // Lock-free caches. Key = path|lastModified|length of the file.
+    private val bitmapCache = AvatarCache<Bitmap>()
+    private val largeIconCache = AvatarCache<Bitmap>()
 
     // ------------------------------------------------------------------ pick
 
@@ -230,14 +243,22 @@ object AvatarStore {
      * the main thread. On any failure throws [AvatarImportException] with a
      * Bengali message and leaves the previous avatar untouched.
      */
-    fun importFromUri(context: Context, uri: Uri): ImportResult =
-        // Whole import under the lock (slice M): previously only the
-        // rename/prefs/cache tail was locked, so two imports (or an
-        // import racing clearAvatar) shared one tmp file and could
-        // rename each other's bytes / resurrect a cleared avatar.
-        // Loads block for the decode of one <=512px image; that is
-        // the price of a consistent file+prefs+cache triple.
-        synchronized(lock) { importFromUriLocked(context, uri) }
+    fun importFromUri(context: Context, uri: Uri): ImportResult {
+        // Whole import under the import lock (slice M): previously
+        // only the rename/prefs/cache tail was locked, so two
+        // imports (or an import racing clearAvatar) shared one tmp
+        // file and could rename each other's bytes / resurrect a
+        // cleared avatar. The lock is import-only (wave-3 M):
+        // cache/peek reads stay lock-free and keep serving the
+        // previous avatar instead of blocking the main thread
+        // behind the copy/decode.
+        importLock.lock()
+        try {
+            return importFromUriLocked(context, uri)
+        } finally {
+            importLock.unlock()
+        }
+    }
 
     private fun importFromUriLocked(context: Context, uri: Uri): ImportResult {
         val appContext = context.applicationContext
@@ -286,7 +307,7 @@ object AvatarStore {
         }
     }
 
-    /** Decode/crop/write tail of an import; caller holds [lock]. */
+    /** Decode/crop/write tail of an import; caller holds [importLock]. */
     private fun importFromCopiedFile(
         appContext: Context,
         source: File,
@@ -336,26 +357,26 @@ object AvatarStore {
             if (check.outWidth <= 0 || check.outHeight <= 0 || tmp.length() == 0L) {
                 throw AvatarImportException("The photo couldn't be saved — please try again.")
             }
-            // Lock already held for the whole import (reentrant).
-            synchronized(lock) {
-                // Same-directory rename replaces atomically on Android/Linux.
-                if (!tmp.renameTo(dest)) {
-                    throw AvatarImportException("The photo couldn't be saved — please try again.")
-                }
-                // commit(), not apply(): we are on a background thread and
-                // the path must survive an immediate process kill.
-                prefs(appContext).edit()
-                    .putString(KEY_PATH, dest.absolutePath)
-                    .putLong(KEY_UPDATED_AT, System.currentTimeMillis())
-                    .commit()
-                cachedBitmap = flattened
-                cachedKey = cacheKey(dest)
-                cachedLargeIcon = null
-                cachedLargeIconKey = null
+            // Import lock already held for the whole import.
+            // Same-directory rename replaces atomically on Android/Linux.
+            if (!tmp.renameTo(dest)) {
+                throw AvatarImportException("The photo couldn't be saved — please try again.")
             }
+            // commit(), not apply(): we are on a background thread and
+            // the path must survive an immediate process kill.
+            prefs(appContext).edit()
+                .putString(KEY_PATH, dest.absolutePath)
+                .putLong(KEY_UPDATED_AT, System.currentTimeMillis())
+                .commit()
+            // Publish last, lock-free: until here peek either served
+            // the previous avatar or missed on the new file's key.
+            // publishNew bumps the generation so a load that started
+            // before the import cannot republish the old bitmap.
+            bitmapCache.publishNew(cacheKey(dest), flattened)
+            largeIconCache.invalidate()
         } catch (e: Exception) {
             tmp.delete()
-            if (cachedBitmap !== flattened) flattened.recycle()
+            if (bitmapCache.peekValue() !== flattened) flattened.recycle()
             if (e is AvatarImportException) throw e
             throw AvatarImportException("The photo couldn't be saved — please try again.")
         }
@@ -393,17 +414,24 @@ object AvatarStore {
     /** Blocking (disk + prefs commit): prefer [clearAvatarAsync] on UI. */
     fun clearAvatar(context: Context): Boolean {
         val appContext = context.applicationContext
-        synchronized(lock) {
+        // Import lock: a clear racing an import must not delete the
+        // tmp files mid-copy or be undone by the import's rename.
+        // Cache reads never take this lock (wave-3 M).
+        importLock.lock()
+        try {
             val existed = resolveAvatarFile(appContext) != null
+            // Invalidate first (generation bump): a load that started
+            // before the clear can no longer publish the cleared
+            // avatar back into the cache.
+            bitmapCache.invalidate()
+            largeIconCache.invalidate()
             avatarFile(appContext).delete()
             File(avatarDir(appContext), TMP_NAME).delete()
             File(avatarDir(appContext), IMPORT_TMP_NAME).delete()
             prefs(appContext).edit().remove(KEY_PATH).remove(KEY_UPDATED_AT).commit()
-            cachedBitmap = null
-            cachedKey = null
-            cachedLargeIcon = null
-            cachedLargeIconKey = null
             return existed
+        } finally {
+            importLock.unlock()
         }
     }
 
@@ -418,40 +446,60 @@ object AvatarStore {
      */
     fun loadCustomBitmap(context: Context): Bitmap? {
         val appContext = context.applicationContext
-        synchronized(lock) {
-            val file = resolveAvatarFile(appContext) ?: run {
-                cachedBitmap = null
-                cachedKey = null
-                return null
-            }
-            val key = cacheKey(file)
-            cachedBitmap?.takeIf { cachedKey == key && !it.isRecycled }?.let { return it }
-            val decoded = runCatching {
-                BitmapFactory.decodeFile(file.absolutePath)
-            }.getOrNull()
-            if (decoded == null) {
-                // Corrupt/truncated file: drop it so every surface falls
-                // back to the generated default instead of failing forever.
-                file.delete()
-                prefs(appContext).edit().remove(KEY_PATH).remove(KEY_UPDATED_AT).commit()
-                cachedBitmap = null
-                cachedKey = null
-                cachedLargeIcon = null
-                cachedLargeIconKey = null
-                return null
-            }
-            cachedBitmap = decoded
-            cachedKey = key
-            return decoded
+        // Lock-free (wave-3 M): decode outside the import lock. The
+        // generation captured here is checked at publish time, so
+        // an import/clear landing during the decode wins and this
+        // (now stale) bitmap is returned to the caller but never
+        // cached over the newer state.
+        val generation = bitmapCache.currentGeneration()
+        val file = resolveAvatarFile(appContext) ?: return null
+        val key = cacheKey(file)
+        bitmapCache.get(key)?.takeIf { !it.isRecycled }?.let { return it }
+        val decoded = runCatching {
+            BitmapFactory.decodeFile(file.absolutePath)
+        }.getOrNull()
+        if (decoded == null) {
+            healCorruptAvatar(appContext, file, key)
+            return null
+        }
+        bitmapCache.publish(key, decoded, generation)
+        return decoded
+    }
+
+    /**
+     * Corrupt/truncated stored file: drop it so every surface falls
+     * back to the generated default instead of failing forever.
+     * Deleting is a file mutation, so it re-validates under the
+     * import lock — but only via tryLock (wave-3 M): if an import
+     * or clear is in flight it owns the file state and this stale
+     * heal must neither block behind it nor delete the avatar it
+     * is installing. The key re-check inside the lock ensures the
+     * file that failed to decode is still the file on disk.
+     */
+    private fun healCorruptAvatar(appContext: Context, file: File, key: String) {
+        if (!importLock.tryLock()) return
+        try {
+            val current = resolveAvatarFile(appContext) ?: return
+            if (cacheKey(current) != key) return
+            file.delete()
+            prefs(appContext).edit().remove(KEY_PATH).remove(KEY_UPDATED_AT).commit()
+            bitmapCache.invalidate()
+            largeIconCache.invalidate()
+        } finally {
+            importLock.unlock()
         }
     }
 
-    /** Cached bitmap only, never decodes — for first-frame drawing. */
+    /**
+     * Cached bitmap only, never decodes — for first-frame drawing.
+     * Lock-free (wave-3 M): safe on the main thread even while an
+     * import is copying/decoding on the IO thread; during an import
+     * it serves the previous avatar, then misses (null) once the
+     * file is renamed until the new bitmap is published.
+     */
     fun peekCachedBitmap(context: Context): Bitmap? {
-        synchronized(lock) {
-            val file = resolveAvatarFile(context.applicationContext) ?: return null
-            return cachedBitmap?.takeIf { cachedKey == cacheKey(file) && !it.isRecycled }
-        }
+        val file = resolveAvatarFile(context.applicationContext) ?: return null
+        return bitmapCache.get(cacheKey(file))?.takeIf { !it.isRecycled }
     }
 
     /** [loadCustomBitmap] on the IO thread; [onLoaded] runs on the main thread. */
@@ -643,29 +691,30 @@ object AvatarStore {
     ): Bitmap {
         val appContext = context.applicationContext
         val displayName = name ?: assistantDisplayName(appContext)
+        // Resolve the file key BEFORE loading (wave-3 M): if an
+        // import lands during the load, the icon built here is
+        // labelled with the old file's key and the next call
+        // rebuilds — never the reverse (new label, stale icon).
+        // Lock-free throughout; concurrent builders may duplicate
+        // the crop, last publish wins.
+        val generation = largeIconCache.currentGeneration()
+        val fileKey = resolveAvatarFile(appContext)?.let { cacheKey(it) }
         val custom = loadCustomBitmap(appContext)
-        val key = "${custom?.let { cacheKeyOf(it) } ?: "default"}|$sizePx|$displayName"
-        synchronized(lock) {
-            cachedLargeIcon?.takeIf { cachedLargeIconKey == key && !it.isRecycled }
-                ?.let { return it }
-            val icon = if (custom != null) {
-                circularBitmap(custom, sizePx)
-            } else {
-                defaultBitmap(sizePx, displayName)
-            }
-            cachedLargeIcon = icon
-            cachedLargeIconKey = key
-            return icon
+        val key = "${if (custom != null) fileKey ?: "custom" else "default"}" +
+            "|$sizePx|$displayName"
+        largeIconCache.get(key)?.takeIf { !it.isRecycled }?.let { return it }
+        val icon = if (custom != null) {
+            circularBitmap(custom, sizePx)
+        } else {
+            defaultBitmap(sizePx, displayName)
         }
+        largeIconCache.publish(key, icon, generation)
+        return icon
     }
 
     /** Icon for `Person.Builder.setIcon(...)` in the live-call notification. */
     fun personIcon(context: Context, sizePx: Int = NOTIFICATION_ICON_PX): IconCompat =
         IconCompat.createWithBitmap(notificationLargeIcon(context, sizePx))
-
-    private fun cacheKeyOf(bitmap: Bitmap): String = synchronized(lock) {
-        if (bitmap === cachedBitmap) cachedKey ?: "custom" else "custom"
-    }
 
     // ------------------------------------------------------------- internals
 
@@ -785,4 +834,73 @@ object AvatarStore {
     /** dp → px helper shared with [AvatarView] (kept here to avoid a util file). */
     internal fun dp(context: Context, value: Float): Int =
         (value * context.resources.displayMetrics.density).roundToInt()
+}
+
+/**
+ * Lock-free single-entry cache with generation invalidation
+ * (wave-3 M). Readers ([get]/[peekValue]) never block, so the
+ * main-thread avatar peek cannot stall behind an import.
+ *
+ * Writers: [publishNew] (import) and [invalidate] (clear/heal)
+ * bump the generation; a plain [publish] (load/icon build) only
+ * lands when the generation it captured at start is still current.
+ * The generation is stored in the entry and re-checked on read,
+ * so even a publish that races an invalidate (checked, then the
+ * invalidate lands, then the entry is set) can never be served:
+ * its generation is stale. Key checking on read additionally
+ * means a torn/stale entry misses instead of serving the wrong
+ * avatar. Pure concurrency logic; unit-tested with a stand-in
+ * value type.
+ */
+internal class AvatarCache<T> {
+
+    private data class Entry<T>(
+        val key: String,
+        val value: T,
+        val generation: Long,
+    )
+
+    private val entry = AtomicReference<Entry<T>?>(null)
+    private val generation = AtomicLong(0L)
+
+    fun currentGeneration(): Long = generation.get()
+
+    /** Value for [key], or null on miss/stale generation. Lock-free. */
+    fun get(key: String): T? {
+        val current = entry.get() ?: return null
+        if (current.generation != generation.get() || current.key != key) {
+            return null
+        }
+        return current.value
+    }
+
+    /** Current value regardless of key, or null. Lock-free. */
+    fun peekValue(): T? {
+        val current = entry.get() ?: return null
+        if (current.generation != generation.get()) return null
+        return current.value
+    }
+
+    /**
+     * Publish a value loaded under [expectedGeneration]. Returns
+     * false (and the entry is never served) when an import/clear
+     * bumped the generation meanwhile.
+     */
+    fun publish(key: String, value: T, expectedGeneration: Long): Boolean {
+        if (expectedGeneration != generation.get()) return false
+        entry.set(Entry(key, value, expectedGeneration))
+        return expectedGeneration == generation.get()
+    }
+
+    /** Publish as the new current value, invalidating older loads. */
+    fun publishNew(key: String, value: T) {
+        val newGeneration = generation.incrementAndGet()
+        entry.set(Entry(key, value, newGeneration))
+    }
+
+    /** Drop the entry and invalidate every in-flight load publish. */
+    fun invalidate() {
+        generation.incrementAndGet()
+        entry.set(null)
+    }
 }

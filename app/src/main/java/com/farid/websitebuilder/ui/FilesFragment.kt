@@ -80,7 +80,14 @@ class FilesFragment : Fragment() {
     private val adapter = TreeAdapter()
 
     private var editingFile: File? = null
-    private var originalContent: String = ""
+    // Baseline the editor opened against. Null = no readable disk
+    // version is known (deleted / non-UTF-8 / oversize at the last
+    // conflict check, or a stashed draft whose baseline was dropped
+    // to cap memory): a save then conflicts against any readable
+    // disk content, but a still-missing disk version lets the
+    // deliberate second Save tap overwrite/recreate instead of
+    // conflicting forever (wave-3 M save trap).
+    private var originalContent: String? = null
     private var editorDraft: String? = null
     private var loadingEditor = false
     // True while a save write is in flight (pass-4 M6): typing
@@ -91,11 +98,14 @@ class FilesFragment : Fragment() {
     // can never overwrite a newer editor (or another chat's editor).
     private var loadGeneration = 0
     // Unsaved drafts stashed on chat switch, by canonical file path:
-    // path -> (content on disk when stashed, draft text).
+    // path -> (content on disk when stashed, or null when that
+    // baseline was dropped/unknown, draft text). The baseline is
+    // restored with the draft so a disk change made while stashed
+    // still conflicts on save instead of being silently overwritten.
     // LRU (access-ordered), capped in trimDraftStash: unbounded stash
     // retained tens of MB across chats on a 4GB phone.
     private val draftStash =
-        LinkedHashMap<String, Pair<String, String>>(16, 0.75f, true)
+        LinkedHashMap<String, Pair<String?, String>>(16, 0.75f, true)
     @Volatile
     private var treeGeneration = 0
     // Conflated single-thread tree walk (pass-3 M5): expand/collapse
@@ -142,7 +152,7 @@ class FilesFragment : Fragment() {
             savedInstanceState.getString(STATE_EDITING_PATH)?.let { path ->
                 editingFile = File(path)
                 editorDraft = savedInstanceState.getString(STATE_EDITOR_DRAFT)
-                originalContent = ""
+                originalContent = null
                 restoredEditorPending = true
             }
         }
@@ -196,7 +206,7 @@ class FilesFragment : Fragment() {
         } else editingFile?.let { file ->
             editorTitle?.text = relativePath(file)
             loadingEditor = true
-            editor?.setText(editorDraft ?: originalContent)
+            editor?.setText(editorDraft ?: originalContent ?: "")
             loadingEditor = false
             editorPanel?.visibility = View.VISIBLE
             listView?.visibility = View.GONE
@@ -590,13 +600,17 @@ class FilesFragment : Fragment() {
                 } else if (content == null) {
                     toast("Couldn't read the file (not UTF-8 text, or too large).")
                 } else {
-                    // A draft stashed on chat switch comes back; if the
-                    // file changed on disk meanwhile, the draft still
-                    // wins on screen and shows as unsaved vs new disk.
+                    // A draft stashed on chat switch comes back WITH
+                    // its stash-time baseline (wave-3 M): if the file
+                    // changed on disk meanwhile, the draft still wins
+                    // on screen, but saving conflicts against the new
+                    // disk version instead of silently overwriting a
+                    // change the user never saw.
                     val stashed = draftStash.remove(file.canonicalPath)
-                    val shown = restoreDraft ?: stashed?.second ?: content
+                    val (baseline, shown) =
+                        resolveEditorOpen(content, stashed, restoreDraft)
                     editingFile = file
-                    originalContent = content
+                    originalContent = baseline
                     editorDraft = null
                     loadingEditor = true
                     editor?.setText(shown)
@@ -617,30 +631,10 @@ class FilesFragment : Fragment() {
      * races a concurrent agent write, and lenient decoding would
      * silently mangle non-UTF-8 bytes that a later save then destroys.
      */
-    private fun readTextBounded(file: File): String? = try {
-        val bytes = file.inputStream().use { input ->
-            val buffer = ByteArray((MAX_EDIT_BYTES + 1).toInt())
-            var total = 0
-            while (total < buffer.size) {
-                val read = input.read(buffer, total, buffer.size - total)
-                if (read < 0) break
-                total += read
-            }
-            if (total > MAX_EDIT_BYTES) return null
-            buffer.copyOf(total)
-        }
-        if (bytes.contains(0.toByte())) {
-            null
-        } else {
-            Charsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(bytes))
-                .toString()
-        }
-    } catch (_: Exception) {
-        null
-    }
+    private fun readTextBounded(
+        file: File,
+        maxBytes: Long = MAX_EDIT_BYTES,
+    ): String? = readTextBoundedFile(file, maxBytes)
 
     private fun saveEditingFile() {
         if (saving) return
@@ -688,15 +682,26 @@ class FilesFragment : Fragment() {
                     editingFile?.canonicalPath == file.canonicalPath
                 if (conflict) {
                     // Nothing was written; the draft stays on screen.
-                    // Re-baseline onto the disk version so a second,
-                    // deliberate Save tap is the overwrite decision.
-                    if (stillOpen && conflictDisk != null) {
+                    // Re-baseline onto the disk version — including
+                    // null (deleted / non-UTF-8 / oversize) — so a
+                    // second, deliberate Save tap is the overwrite /
+                    // recreate decision instead of conflicting
+                    // forever against a baseline that no longer
+                    // exists on disk (wave-3 M save trap).
+                    if (stillOpen) {
                         originalContent = conflictDisk
                     }
                     toast(
-                        "The file changed on disk while you were " +
-                            "editing — it was not saved. Tap Save " +
-                            "again to overwrite, or close to reload.",
+                        if (conflictDisk == null) {
+                            "The file was deleted or became " +
+                                "unreadable on disk — it was not " +
+                                "saved. Tap Save again to recreate " +
+                                "it from your draft, or close."
+                        } else {
+                            "The file changed on disk while you were " +
+                                "editing — it was not saved. Tap Save " +
+                                "again to overwrite, or close to reload."
+                        },
                     )
                     rebuildRows()
                 } else if (ok) {
@@ -744,7 +749,7 @@ class FilesFragment : Fragment() {
     private fun writeAtomically(
         file: File,
         content: String,
-        baseline: String,
+        baseline: String?,
     ) {
         val target = file.canonicalFile
         val parent = target.parentFile
@@ -757,14 +762,40 @@ class FilesFragment : Fragment() {
         }
         // Conflict check (slice M): the file must still hold exactly
         // what the editor opened. A deleted / non-UTF-8 / oversize
-        // disk version reads as null and also conflicts.
+        // disk version reads as null and also conflicts — unless the
+        // baseline is already null (the user was told and tapped
+        // Save again), which is the overwrite/recreate decision.
+        // The read bound is MAX_SAVE_BYTES, not the smaller edit
+        // bound (wave-3 M): the editor may legitimately save a file
+        // grown past MAX_EDIT_BYTES up to MAX_SAVE_BYTES, and
+        // re-reading that saved file with the edit bound returned
+        // null, trapping every later save in a false conflict.
         val currentDisk = if (target.isFile) {
-            readTextBounded(target)
+            readTextBounded(target, MAX_SAVE_BYTES)
         } else {
             null
         }
         if (filesSaveConflict(currentDisk, baseline)) {
             throw SaveConflictException(currentDisk)
+        }
+        if (target.exists() && !target.isFile) {
+            // Replaced by a directory/other node: never delete it to
+            // recreate the file.
+            throw IllegalStateException("target is not a file")
+        }
+        if (!parent.isDirectory) {
+            // Second-tap recreate after the folder was deleted too.
+            // Parent/target canonical paths were checked inside the
+            // root above; re-check after creating so a swapped
+            // symlink component is never written through.
+            if (!parent.mkdirs() && !parent.isDirectory) {
+                throw IllegalStateException("no parent dir")
+            }
+            if (!isInsideRoot(parent) || !isInsideRoot(target) ||
+                isProtectedEnvFile(target)
+            ) {
+                throw IllegalStateException("outside project")
+            }
         }
         // createTempFile is O_EXCL: a predictable name could be
         // pre-planted as a symlink out of the project and writeText
@@ -780,7 +811,7 @@ class FilesFragment : Fragment() {
             // while the temp file was written still conflicts
             // instead of being renamed over.
             val diskNow = if (target.isFile) {
-                readTextBounded(target)
+                readTextBounded(target, MAX_SAVE_BYTES)
             } else {
                 null
             }
@@ -823,7 +854,7 @@ class FilesFragment : Fragment() {
     /** Cap stash at 5 entries / ~1M chars total, evicting oldest. */
     private fun trimDraftStash() {
         fun totalChars(): Int =
-            draftStash.values.sumOf { it.first.length + it.second.length }
+            draftStash.values.sumOf { (it.first?.length ?: 0) + it.second.length }
         while (draftStash.size > MAX_STASH_ENTRIES ||
             (draftStash.size > 1 && totalChars() > MAX_STASH_CHARS)
         ) {
@@ -831,10 +862,13 @@ class FilesFragment : Fragment() {
             draftStash.remove(eldest)
         }
         if (draftStash.size == 1 && totalChars() > MAX_STASH_CHARS) {
-            // One huge draft: keep the draft, drop the re-readable
-            // original copy to halve retention.
+            // One huge draft: keep the draft, drop the baseline copy
+            // to halve retention. Null (unknown), not "": restoring
+            // "" as the baseline would fake an empty-file baseline
+            // and misreport dirty/conflict state; null makes the
+            // first save after restore warn before overwriting.
             val key = draftStash.keys.first()
-            draftStash[key] = "" to draftStash.getValue(key).second
+            draftStash[key] = null to draftStash.getValue(key).second
         }
     }
 
@@ -844,7 +878,7 @@ class FilesFragment : Fragment() {
             editingFile?.let { draftStash.remove(it.canonicalPath) }
         }
         editingFile = null
-        originalContent = ""
+        originalContent = null
         editorDraft = null
         loadingEditor = true
         editor?.setText("")
@@ -1021,10 +1055,10 @@ class FilesFragment : Fragment() {
         private const val STATE_EDITOR_DRAFT = "state_editor_draft"
         private const val MAX_ROWS = 2000
         private const val MAX_DEPTH = 32
-        private const val MAX_EDIT_BYTES = 512L * 1024L
+        private const val MAX_EDIT_BYTES = FILES_MAX_EDIT_BYTES
         // Matches ProjectFiles.MAX_WRITE_BYTES so the editor cannot
         // save a file the agent's own tools would refuse to write.
-        private const val MAX_SAVE_BYTES = 2 * 1024 * 1024
+        private const val MAX_SAVE_BYTES = FILES_MAX_SAVE_BYTES
         private const val MAX_SAVED_DRAFT_CHARS = 30_000
         private const val MAX_STASH_ENTRIES = 5
         private const val MAX_STASH_CHARS = 1_000_000
@@ -1102,6 +1136,70 @@ internal fun filesProtectedName(rawName: String): Boolean {
 }
 
 /**
+ * Editor open bound: files larger than this are not opened for
+ * editing. Save bound is larger (matches
+ * ProjectFiles.MAX_WRITE_BYTES): an opened file may grow past the
+ * edit bound while editing and still save, so every save-time
+ * re-read must use the save bound or the just-saved file reads as
+ * null and traps later saves in a false conflict (wave-3 M).
+ */
+internal const val FILES_MAX_EDIT_BYTES = 512L * 1024L
+internal const val FILES_MAX_SAVE_BYTES = 2L * 1024 * 1024
+
+/**
+ * Bounded strict-UTF-8 file read (wave-3 M). Returns null when the
+ * file is missing/unreadable, larger than [maxBytes], contains a
+ * NUL byte, or is not strict UTF-8 — lenient decoding would
+ * silently mangle bytes that a later save then destroys. Pure IO;
+ * unit-tested.
+ */
+internal fun readTextBoundedFile(file: File, maxBytes: Long): String? = try {
+    val bytes = file.inputStream().use { input ->
+        val buffer = ByteArray((maxBytes + 1).toInt())
+        var total = 0
+        while (total < buffer.size) {
+            val read = input.read(buffer, total, buffer.size - total)
+            if (read < 0) break
+            total += read
+        }
+        if (total > maxBytes) return null
+        buffer.copyOf(total)
+    }
+    if (bytes.contains(0.toByte())) {
+        null
+    } else {
+        Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(bytes))
+            .toString()
+    }
+} catch (_: Exception) {
+    null
+}
+
+/**
+ * What the editor shows and what baseline it saves against when a
+ * file is opened (wave-3 M): returns (baseline, shownText). A
+ * stashed draft comes back with its stash-time baseline — not the
+ * current disk content — so if the agent rewrote the file while
+ * the draft was stashed, the first save conflicts and warns
+ * instead of silently overwriting the unseen change. A
+ * process-death [restoreDraft] has no known baseline and keeps the
+ * freshly read disk content as its baseline, as before. Pure;
+ * unit-tested.
+ */
+internal fun resolveEditorOpen(
+    diskContent: String,
+    stashed: Pair<String?, String>?,
+    restoreDraft: String?,
+): Pair<String?, String> = when {
+    restoreDraft != null -> diskContent to restoreDraft
+    stashed != null -> stashed.first to stashed.second
+    else -> diskContent to diskContent
+}
+
+/**
  * Draft-stash entry after a save completes (pass-5 M5). The stash
  * holds (baseline on disk when stashed, draft). Returns null when
  * there is nothing left to keep — no entry, or the draft is
@@ -1111,23 +1209,30 @@ internal fun filesProtectedName(rawName: String): Boolean {
  * unit-tested.
  */
 internal fun stashAfterSave(
-    entry: Pair<String, String>?,
+    entry: Pair<String?, String>?,
     savedContent: String,
-): Pair<String, String>? {
+): Pair<String?, String>? {
     val draft = entry?.second ?: return null
     if (draft == savedContent) return null
     return savedContent to draft
 }
 
 /**
- * Save-conflict rule for the Files editor (slice M). Pure;
- * unit-tested. [currentDisk] is the bounded strict-UTF-8 re-read
- * of the file at save time (null when deleted / non-UTF-8 /
- * oversize); [baseline] is the content the editor opened. Any
+ * Save-conflict rule for the Files editor (slice M, wave-3 M).
+ * Pure; unit-tested. [currentDisk] is the save-bound strict-UTF-8
+ * re-read of the file at save time (null when deleted / non-UTF-8
+ * / oversize); [baseline] is the content the editor opened, or
+ * null when no readable disk version is known (already warned
+ * once, or a restored stash whose baseline was dropped). Any
  * difference means someone else (the agent) rewrote the file
  * under the open editor and the save must not silently win.
+ * Null-vs-null is NOT a conflict: the file is still missing/
+ * unreadable exactly as the user was told, so the deliberate
+ * second Save tap overwrites/recreates instead of trapping.
+ * Readable-disk-vs-null-baseline IS a conflict: warn first, then
+ * the re-baselined second tap overwrites.
  */
 internal fun filesSaveConflict(
     currentDisk: String?,
-    baseline: String,
+    baseline: String?,
 ): Boolean = currentDisk != baseline
