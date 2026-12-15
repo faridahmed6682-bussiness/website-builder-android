@@ -1,5 +1,6 @@
 package com.farid.websitebuilder
 
+import com.farid.websitebuilder.core.Wiring
 import com.farid.websitebuilder.keys.AddKeyResult
 import com.farid.websitebuilder.keys.KeyCodec
 import com.farid.websitebuilder.keys.KeyPool
@@ -263,5 +264,52 @@ class KeyPoolGmailGroupsTest {
         assertEquals(999, gmail1.remainingToday)
         assertEquals(499, gmail2.remainingToday)
         assertEquals(2, gmail1.usableCount)
+    }
+
+    @Test
+    fun `keysFor keeps candidates past 500 group uses like usage`() {
+        val store = store()
+        // Same Gmail group under trim/case variants, plus a
+        // disabled neighbour: grouping is trim+lowercase and
+        // only enabled keys lend uses/size to the budget.
+        fun add(n: Int, group: String): String =
+            (store.addKey(geminiKey(n), group = group)
+                as AddKeyResult.Added).key.id
+        val first = add(1, " Gmail1@Example.com ")
+        val second = add(2, "gmail1@example.COM")
+        val spent = add(3, "gmail1@example.com")
+        val disabled = add(4, "GMAIL1@example.com")
+        assertTrue(store.setDisabled(disabled, true))
+        val poolPrefs = MemoryPrefs()
+        val now = System.currentTimeMillis()
+        val pool = KeyPool(store, { poolPrefs }, nowMs = { now })
+        val bucket = KeyPoolRules.pacificDayBucket(now)
+        // Enabled group: 400+200+500 = 1100 uses over 3 enabled
+        // keys -- past the old flat 500/group cap, inside the
+        // 3x500 budget acquire/Usage use. The disabled key's
+        // 900 uses lend nothing. `spent` sits at the per-key
+        // 500 cap, so only the other two stay candidates.
+        fun uses(id: String, count: Int) {
+            poolPrefs.edit()
+                .putString("s:$id", "$count|$bucket|0|0|NONE|0")
+                .commit()
+        }
+        uses(first, 400)
+        uses(second, 200)
+        uses(spent, 500)
+        uses(disabled, 900)
+
+        val candidates = Wiring.KeyPoolKeySource(store, pool)
+            .keysFor(KeyProvider.GEMINI.id)
+        assertEquals(
+            setOf(first, second),
+            candidates.map { it.id }.toSet(),
+        )
+
+        // Usage agrees: same usable count, and remaining is
+        // min(per-key remainders 100+300+0, 1500-1100 headroom).
+        val usage = pool.groupUsage(KeyProvider.GEMINI).single()
+        assertEquals(candidates.size, usage.usableCount)
+        assertEquals(400, usage.remainingToday)
     }
 }

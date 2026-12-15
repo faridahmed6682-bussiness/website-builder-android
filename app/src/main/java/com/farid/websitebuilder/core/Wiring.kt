@@ -68,6 +68,7 @@ import com.farid.websitebuilder.connectors.GoogleTools
 import com.farid.websitebuilder.connectors.ServiceConnectors
 import com.farid.websitebuilder.connectors.ServiceTools
 import com.farid.websitebuilder.keys.KeyCodec
+import com.farid.websitebuilder.keys.KeyLimitKind
 import com.farid.websitebuilder.keys.KeyPool
 import com.farid.websitebuilder.keys.KeyPoolRules
 import com.farid.websitebuilder.keys.KeyProvider
@@ -829,18 +830,45 @@ object Wiring {
                 cache.rememberSnapshot(provider, emptyList())
                 return emptyList()
             }
-            // Gemini budget is per Gmail/project group.
-            val groupUses: Map<String, Int> = if (provider == KeyProvider.GEMINI) {
-                statuses.groupBy { it.key.group.ifBlank { it.key.id } }
-                    .mapValues { (_, keys) -> keys.sumOf { it.usesToday } }
-            } else {
-                emptyMap()
-            }
+            // Gemini budget is per Gmail/project group: 500/day
+            // per enabled key/project, so a group of N enabled
+            // keys may spend geminiGroupBudget(N) in total (the
+            // same budget acquire leases against and Usage
+            // reports), and no single key more than 500/day.
+            // Grouping matches acquire/Usage exactly: labels
+            // trimmed + lowercased, an unlabelled key its own
+            // group of one, and disabled keys (store-disabled,
+            // pool DISABLED verdict, or corrupt state) lend
+            // neither uses nor size to the group.
+            val geminiGroups: Map<String, Pair<Int, Int>> =
+                if (provider == KeyProvider.GEMINI) {
+                    statuses.filter {
+                        !it.key.disabled && !it.corruptState &&
+                            it.limitKind != KeyLimitKind.DISABLED
+                    }
+                        .groupBy {
+                            it.key.group.trim().lowercase()
+                                .ifBlank { it.key.id }
+                        }
+                        .mapValues { (_, keys) ->
+                            keys.sumOf { it.usesToday } to keys.size
+                        }
+                } else {
+                    emptyMap()
+                }
             val usable = statuses.filter { status ->
+                val groupKey = status.key.group.trim().lowercase()
+                    .ifBlank { status.key.id }
+                val (groupUses, enabledGroupSize) =
+                    geminiGroups[groupKey] ?: (0 to 1)
                 status.isUsable(now) &&
                     (provider != KeyProvider.GEMINI ||
-                        (groupUses[status.key.group.ifBlank { status.key.id }] ?: 0) <
-                        KeyPoolRules.GEMINI_DAILY_BUDGET_PER_GROUP)
+                        (status.usesToday <
+                            KeyPoolRules.GEMINI_DAILY_BUDGET_PER_KEY &&
+                            groupUses <
+                            KeyPoolRules.geminiGroupBudget(
+                                enabledGroupSize,
+                            )))
             }
             if (usable.isEmpty()) {
                 cache.rememberSnapshot(provider, emptyList())
