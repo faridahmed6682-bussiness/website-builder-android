@@ -90,7 +90,8 @@ object BuildVerify {
 
     private const val MAX_FINDINGS_LISTED = 40
     private const val MAX_PER_FILE = 6
-    private const val MAX_READ_BYTES = 512L * 1024L
+    /** Shared with Wiring's staged-overlay forwarding cap. */
+    internal const val MAX_READ_BYTES = 512L * 1024L
     private const val MAX_TOTAL_BYTES = 8L * 1024L * 1024L
     private const val MAX_LIST_ENTRIES = 2_000
 
@@ -246,6 +247,15 @@ object BuildVerify {
          * Secret/skipped paths are dropped like on-disk ones.
          */
         overlayContents: Map<String, String> = emptyMap(),
+        /**
+         * Staged paths whose contents the caller could not
+         * forward (over the read cap): named, not read, so the
+         * check warns OVERLAY_NOT_CHECKED and drops the stale
+         * on-disk copy instead of passing it as the staged one.
+         * Dropping the path entirely (the old Wiring cap) made
+         * this warning unreachable from the slice tool.
+         */
+        overlayNotCheckedPaths: Set<String> = emptySet(),
     ): BuildReport {
         val listed = try {
             project.listWithTruncation(".", true, MAX_LIST_ENTRIES)
@@ -290,34 +300,45 @@ object BuildVerify {
             totalBytes += info.sizeBytes
         }
         val overlayWarnings = ArrayList<BuildFinding>()
+        val notChecked = LinkedHashSet<String>()
         for ((rawPath, text) in overlayContents) {
             val path = normalize(rawPath) ?: continue
             if (isSkipped(path) || ProjectFiles.isSecretPath(path)) continue
             if (text.toByteArray(Charsets.UTF_8).size >
                 MAX_READ_BYTES
             ) {
-                // Silently dropping an oversized staged file
-                // checked the STALE on-disk version (or nothing)
-                // and reported PASS for code never looked at.
-                // Warn, keep the path known so imports still
-                // resolve, and drop the stale contents.
-                contents.remove(path)
-                known.add(path)
-                overlayWarnings.add(
-                    BuildFinding(
-                        BuildSeverity.WARNING,
-                        "OVERLAY_NOT_CHECKED", path, null,
-                        "Staged $path is over " +
-                            "${MAX_READ_BYTES / 1024} KB, so its " +
-                            "staged contents were not checked.",
-                        "Split $path into smaller files so the " +
-                            "whole staged change fits the check.",
-                    ),
-                )
+                notChecked.add(path)
                 continue
             }
             contents[path] = text
             known.add(path)
+        }
+        for (rawPath in overlayNotCheckedPaths) {
+            val path = normalize(rawPath) ?: continue
+            if (isSkipped(path) || ProjectFiles.isSecretPath(path)) continue
+            notChecked.add(path)
+        }
+        for (path in notChecked) {
+            // Silently dropping an oversized staged file
+            // checked the STALE on-disk version (or nothing)
+            // and reported PASS for code never looked at.
+            // Warn, keep the path known so imports still
+            // resolve, and drop the stale contents. A path
+            // named here wins over any forwarded copy, and
+            // warns exactly once however it was reported.
+            contents.remove(path)
+            known.add(path)
+            overlayWarnings.add(
+                BuildFinding(
+                    BuildSeverity.WARNING,
+                    "OVERLAY_NOT_CHECKED", path, null,
+                    "Staged $path is over " +
+                        "${MAX_READ_BYTES / 1024} KB, so its " +
+                        "staged contents were not checked.",
+                    "Split $path into smaller files so the " +
+                        "whole staged change fits the check.",
+                ),
+            )
         }
         val base = verify(
             contents, known, consoleEntries, listed.truncated,
@@ -546,6 +567,23 @@ object BuildVerify {
         return line
     }
 
+    /**
+     * Live (not commented-out, not inside a string) import /
+     * require of the React Vite plugin. A raw-text regex also
+     * matched `// import react from '@vitejs/plugin-react'`,
+     * pinning a vanilla project as React after the plugin was
+     * deliberately disabled. [importsOf] masks comments and
+     * string/template contents before trusting a keyword, so
+     * reuse it (shared with BuildScaffold's disk-stack check).
+     */
+    internal fun hasLiveReactPluginImport(
+        path: String,
+        text: String,
+    ): Boolean = importsOf(path, text).any {
+        it.specifier == "@vitejs/plugin-react" ||
+            it.specifier == "@vitejs/plugin-react-swc"
+    }
+
     private fun detectKind(
         contents: Map<String, String>,
         known: Set<String>,
@@ -577,10 +615,7 @@ object BuildVerify {
             Regex(
                 """(^|/)vite\.config\.(js|ts|mjs|cjs|mts|cts)$""",
             ).containsMatchIn(path) &&
-                Regex(
-                    """(?:from|import|require\()\s*['"]""" +
-                        """@vitejs/plugin-react(?:-swc)?['"]""",
-                ).containsMatchIn(text)
+                hasLiveReactPluginImport(path, text)
         }
         if (vitePluginReact) return "react"
         // A standalone index.html is a plain site even when a
@@ -590,14 +625,14 @@ object BuildVerify {
         if ("index.html" in known) return "plain-html"
         // No entry document: an actual react dependency (parsed,
         // not a substring a script name could fake) is the only
-        // remaining React signal.
+        // remaining React signal. peerDependencies (the HOST
+        // provides react — a library/widget manifest) and
+        // optionalDependencies (may never install) are NOT a
+        // signal this project is a React app.
         val deps = HashSet<String>()
         val root = Json.parseOrNull(contents["package.json"])
             ?.asObject()
-        for (field in listOf(
-            "dependencies", "devDependencies", "peerDependencies",
-            "optionalDependencies",
-        )) {
+        for (field in listOf("dependencies", "devDependencies")) {
             root?.get(field)?.asObject()?.keys?.let { deps.addAll(it) }
         }
         if ("react" in deps || "react-dom" in deps) return "react"

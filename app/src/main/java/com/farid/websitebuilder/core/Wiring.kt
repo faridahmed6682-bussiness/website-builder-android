@@ -3723,6 +3723,44 @@ object Wiring {
         return false
     }
 
+    /**
+     * Staged writes for a slice run_check: (contents to overlay,
+     * oversized paths to name as not checked). An oversized
+     * staged file must be FORWARDED by path — dropping it here
+     * checked the stale on-disk copy and reported PASS, and
+     * BuildVerify's OVERLAY_NOT_CHECKED could never fire from
+     * this tool. Contents are never read past the cap.
+     */
+    internal fun stagedCheckOverlay(
+        staging: ProjectFiles?,
+        written: Collection<String>,
+    ): Pair<Map<String, String>, Set<String>> {
+        if (staging == null) return emptyMap<String, String>() to emptySet()
+        val overlay = LinkedHashMap<String, String>()
+        val notChecked = LinkedHashSet<String>()
+        for (path in written) {
+            val file = File(staging.root, path)
+            val canonical = runCatching {
+                file.canonicalFile
+            }.getOrNull() ?: continue
+            if (!canonical.path.startsWith(
+                    staging.root.path + File.separator,
+                ) || !canonical.isFile
+            ) {
+                continue
+            }
+            if (canonical.length() > BuildVerify.MAX_READ_BYTES) {
+                notChecked.add(path)
+                continue
+            }
+            val text = runCatching {
+                canonical.readBytes().toString(Charsets.UTF_8)
+            }.getOrNull() ?: continue
+            if ('\u0000' !in text) overlay[path] = text
+        }
+        return overlay to notChecked
+    }
+
     private suspend fun executeSliceTool(
         context: SliceContext,
         call: WireToolCall,
@@ -3951,28 +3989,11 @@ object Wiring {
                             "${BuildVerify.MAX_REPAIR_ROUNDS}.",
                     )
                 }
-                val overlay = if (staging == null) {
-                    emptyMap()
-                } else {
-                    written.mapNotNull { path ->
-                        val file = File(staging.root, path)
-                        val canonical = runCatching {
-                            file.canonicalFile
-                        }.getOrNull() ?: return@mapNotNull null
-                        if (!canonical.path.startsWith(
-                                staging.root.path + File.separator,
-                            ) || !canonical.isFile ||
-                            canonical.length() > 512L * 1024L
-                        ) {
-                            return@mapNotNull null
-                        }
-                        val text = runCatching {
-                            canonical.readBytes()
-                                .toString(Charsets.UTF_8)
-                        }.getOrNull() ?: return@mapNotNull null
-                        if ('\u0000' in text) null else path to text
-                    }.toMap()
-                }
+                // Oversized staged paths are forwarded by name
+                // so OVERLAY_NOT_CHECKED fires instead of a
+                // stale on-disk PASS (stagedCheckOverlay).
+                val (overlay, overlayNotChecked) =
+                    stagedCheckOverlay(staging, written)
                 AgentToolPolicy.redactSecrets(
                     BuildVerify.toolResult(
                         BuildVerify.verifyProject(
@@ -3981,6 +4002,7 @@ object Wiring {
                                 project.root.canonicalPath,
                             ),
                             overlayContents = overlay,
+                            overlayNotCheckedPaths = overlayNotChecked,
                         ),
                         round = round,
                         toolName = ToolDefs.RUN_CHECK,

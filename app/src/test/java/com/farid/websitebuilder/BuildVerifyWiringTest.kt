@@ -7,12 +7,14 @@ import com.farid.websitebuilder.agents.SliceSpec
 import com.farid.websitebuilder.chat.AgentEngine
 import com.farid.websitebuilder.chat.AgentEngineConfig
 import com.farid.websitebuilder.chat.AgentToolPolicy
+import com.farid.websitebuilder.chat.BuildVerify
 import com.farid.websitebuilder.chat.ProjectFiles
 import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.chat.TurnRequest
 import com.farid.websitebuilder.core.AgentMode
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.core.ToolCallStatus
+import com.farid.websitebuilder.core.Wiring
 import com.farid.websitebuilder.net.KeyEntry
 import com.farid.websitebuilder.net.KeySource
 import com.farid.websitebuilder.net.OpenAiCompatClient
@@ -619,5 +621,63 @@ class BuildVerifyWiringTest {
         } finally {
             dir2.deleteRecursively()
         }
+    }
+}
+
+/** Wave3 D: Wiring forwards oversized staged paths by name. */
+class BuildVerifyWiringWave3DTest {
+
+    @Test
+    fun oversizedStagedPathForwardedSoOverlayWarningFires() {
+        val stagingDir = Files.createTempDirectory("wba-stage-wave3d")
+            .toFile()
+        val projectDir = Files.createTempDirectory("wba-proj-wave3d")
+            .toFile()
+        try {
+            val staging = ProjectFiles(stagingDir)
+            staging.write("src/small.js", "console.log('new');\n")
+            staging.write("src/big.js", "x".repeat(600_000))
+            val (overlay, notChecked) = Wiring.stagedCheckOverlay(
+                staging,
+                setOf("src/small.js", "src/big.js", "src/gone.js"),
+            )
+            assertEquals(
+                mapOf("src/small.js" to "console.log('new');\n"),
+                overlay,
+            )
+            assertEquals(setOf("src/big.js"), notChecked)
+
+            // End to end: the forwarded path makes the warning
+            // fire instead of passing the stale on-disk copy.
+            val project = ProjectFiles(projectDir)
+            project.write(
+                "index.html",
+                "<!DOCTYPE html>\n<html><head><title>S</title>" +
+                    "</head><body><h1>Shop</h1></body></html>\n",
+            )
+            project.write("src/big.js", "console.log('stale');\n")
+            val report = BuildVerify.verifyProject(
+                project,
+                overlayContents = overlay,
+                overlayNotCheckedPaths = notChecked,
+            )
+            val warning = report.findings.firstOrNull {
+                it.code == "OVERLAY_NOT_CHECKED"
+            }
+            assertTrue(report.findings.toString(), warning != null)
+            assertEquals("src/big.js", warning!!.path)
+        } finally {
+            stagingDir.deleteRecursively()
+            projectDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun noStagingForwardsNothing() {
+        val (overlay, notChecked) = Wiring.stagedCheckOverlay(
+            null, setOf("src/big.js"),
+        )
+        assertTrue(overlay.isEmpty())
+        assertTrue(notChecked.isEmpty())
     }
 }

@@ -155,24 +155,27 @@ object BuildScaffold {
         // tsx/jsx entry or App, an actual react dependency
         // (parsed — a script named "react" is not a dep), or
         // the React plugin wired in a vite config.
+        // Live import only: a commented-out plugin import
+        // (plugin deliberately disabled) must not pin React —
+        // BuildVerify masks comments/strings for this check.
         val vitePluginReact = listOf(
             "vite.config.ts", "vite.config.js", "vite.config.mjs",
             "vite.config.cjs", "vite.config.mts", "vite.config.cts",
         ).any { path ->
             readRaw(files, path)?.let { text ->
-                Regex(
-                    """(?:from|import|require\()\s*['"]""" +
-                        """@vitejs/plugin-react(?:-swc)?['"]""",
-                ).containsMatchIn(text)
+                BuildVerify.hasLiveReactPluginImport(path, text)
             } == true
         }
         val reactDep = run {
             val root = Json.parseOrNull(
                 readRaw(files, "package.json"),
             ) as? JsonValue.Obj
+            // peerDependencies (host provides react: a
+            // library/widget manifest) and optionalDependencies
+            // (may never install) are not a React-app signal;
+            // counting them React-scaffolded over plain sites.
             listOf(
                 "dependencies", "devDependencies",
-                "peerDependencies", "optionalDependencies",
             ).any { field ->
                 val deps = root?.entries?.get(field)
                     as? JsonValue.Obj

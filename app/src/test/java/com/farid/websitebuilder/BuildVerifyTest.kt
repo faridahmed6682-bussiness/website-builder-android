@@ -915,3 +915,105 @@ class BuildVerifyAuditFixDTest {
         assertTrue(unresolved[1].message.contains("@forward"))
     }
 }
+
+/** Wave3 D: peer/optional signal, commented plugin, overlay paths. */
+class BuildVerifyWave3DTest {
+
+    @get:Rule
+    val tmp = TemporaryFolder()
+
+    @Test
+    fun `peer and optional react deps are not a react signal`() {
+        for (field in listOf("peerDependencies", "optionalDependencies")) {
+            val files = mapOf(
+                "package.json" to
+                    "{\"name\":\"widget\",\"$field\":" +
+                    "{\"react\":\"^19.0.0\",\"react-dom\":\"^19.0.0\"}}",
+                "src/main.js" to "console.log('hi');\n",
+            )
+            val report = BuildVerify.verify(files)
+            assertFalse(
+                "$field: ${report.findings}",
+                report.kind == "react",
+            )
+            assertFalse(
+                "$field: ${report.findings}",
+                report.findings.any {
+                    it.code == "DEPENDENCY_MISSING"
+                },
+            )
+        }
+        // Control: a real devDependency still signals React.
+        val dev = BuildVerify.verify(
+            mapOf(
+                "package.json" to
+                    "{\"devDependencies\":{\"react\":\"^19.0.0\"}}",
+                "src/main.js" to "console.log('hi');\n",
+            ),
+        )
+        assertEquals("react", dev.kind)
+    }
+
+    @Test
+    fun `commented or quoted plugin import is not react`() {
+        val base = mutableMapOf(
+            "index.html" to
+                "<!DOCTYPE html>\n<html><head><title>V</title>" +
+                "</head><body><div id=\"app\"></div>" +
+                "<script type=\"module\" src=\"/src/main.js\">" +
+                "</script></body></html>\n",
+            "package.json" to
+                "{\"name\":\"vanilla\",\"scripts\":" +
+                "{\"build\":\"vite build\"}," +
+                "\"devDependencies\":{\"vite\":\"^8.0.0\"}}",
+            "src/main.js" to "console.log('hi');\n",
+        )
+        val commented = base + (
+            "vite.config.js" to
+                "// import react from '@vitejs/plugin-react';\n" +
+                "/* import reactSwc from " +
+                "'@vitejs/plugin-react-swc'; */\n" +
+                "const note = \"import react from " +
+                "'@vitejs/plugin-react'\";\n" +
+                "import { defineConfig } from 'vite';\n" +
+                "export default defineConfig({});\n"
+            )
+        val report = BuildVerify.verify(commented)
+        assertEquals("plain-html", report.kind)
+        assertTrue(report.findings.toString(), report.ok)
+
+        // Control: the same import live IS a React signal.
+        val live = base + (
+            "vite.config.js" to
+                "import react from '@vitejs/plugin-react';\n" +
+                "export default { plugins: [react()] };\n"
+            )
+        assertEquals("react", BuildVerify.verify(live).kind)
+    }
+
+    @Test
+    fun `named oversized overlay path warns and drops stale copy`() {
+        val project = ProjectFiles(File(tmp.root, "project"))
+        project.write(
+            "index.html",
+            "<!DOCTYPE html>\n<html><head><title>S</title></head>" +
+                "<body><h1>Shop</h1></body></html>\n",
+        )
+        project.write("app.js", "console.log('stale');\n")
+        val report = BuildVerify.verifyProject(
+            project,
+            overlayContents = mapOf(
+                "app.js" to "x".repeat(600_000),
+            ),
+            overlayNotCheckedPaths = setOf("app.js", ".env"),
+        )
+        val warnings = report.findings.filter {
+            it.code == "OVERLAY_NOT_CHECKED"
+        }
+        // Exactly once (both reports dedupe); secret path never
+        // named; stale app.js not counted as checked.
+        assertEquals(report.findings.toString(), 1, warnings.size)
+        assertEquals("app.js", warnings[0].path)
+        assertEquals(1, report.filesChecked)
+    }
+}

@@ -791,3 +791,72 @@ class BuildScaffoldAuditFixDTest {
         )
     }
 }
+
+/** Wave3 D: peer/optional signal + commented plugin masking. */
+class BuildScaffoldWave3DTest {
+
+    private fun tempProject(): ProjectFiles {
+        val dir = Files.createTempDirectory("wba-scaffold-wave3d")
+            .toFile()
+        dir.deleteOnExit()
+        return ProjectFiles(dir)
+    }
+
+    @Test
+    fun `peer and optional react deps do not pin react`() {
+        for (field in listOf("peerDependencies", "optionalDependencies")) {
+            val withIndex = tempProject()
+            withIndex.write("index.html", "<html>mine</html>\n")
+            withIndex.write(
+                "package.json",
+                "{\"name\":\"widget\",\"$field\":" +
+                    "{\"react\":\"^19.0.0\"," +
+                    "\"react-dom\":\"^19.0.0\"}}",
+            )
+            assertEquals(
+                field,
+                BuildScaffold.BuildStack.HTML,
+                BuildScaffold.diskStack(withIndex),
+            )
+            // No index either: still no React pin.
+            val bare = tempProject()
+            bare.write(
+                "package.json",
+                "{\"name\":\"widget\",\"$field\":" +
+                    "{\"react\":\"^19.0.0\"}}",
+            )
+            assertNull(field, BuildScaffold.diskStack(bare))
+        }
+        // Control: devDependency react still pins React.
+        val dev = tempProject()
+        dev.write("index.html", "<html>mine</html>\n")
+        dev.write(
+            "package.json",
+            "{\"devDependencies\":{\"react\":\"^19.0.0\"}}",
+        )
+        assertEquals(
+            BuildScaffold.BuildStack.REACT,
+            BuildScaffold.diskStack(dev),
+        )
+    }
+
+    @Test
+    fun `commented plugin import does not pin react`() {
+        val files = tempProject()
+        files.write("index.html", "<html>mine</html>\n")
+        files.write(
+            "vite.config.js",
+            "// import react from '@vitejs/plugin-react';\n" +
+                "/* import reactSwc from " +
+                "'@vitejs/plugin-react-swc'; */\n" +
+                "const note = \"import react from " +
+                "'@vitejs/plugin-react'\";\n" +
+                "import { defineConfig } from 'vite';\n" +
+                "export default defineConfig({});\n",
+        )
+        assertEquals(
+            BuildScaffold.BuildStack.HTML,
+            BuildScaffold.diskStack(files),
+        )
+    }
+}
