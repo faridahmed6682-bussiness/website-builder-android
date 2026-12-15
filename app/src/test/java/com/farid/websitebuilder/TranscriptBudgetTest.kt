@@ -189,8 +189,22 @@ class TranscriptBudgetTest {
             "chat/ChatSync.kt",
         ).readText()
         assertTrue(source.contains(".limit((chunkCount + 1).toLong())"))
-        assertTrue(source.contains(".select(\"index\")"))
-        assertTrue(source.contains(".limit(window.toLong())"))
+        // Stale cleanup: bounded range queries (Android SDK has
+        // no Query.select projection), one batch at a time.
+        assertTrue(
+            source.contains(
+                ".whereGreaterThanOrEqualTo(\"index\", keepFrom)",
+            ),
+        )
+        assertTrue(
+            source.contains(
+                ".startAt(ChatSyncCodec.chunkId(keepFrom))",
+            ),
+        )
+        assertTrue(
+            source.contains(".limit(MAX_BATCH_WRITES.toLong())"),
+        )
+        assertTrue(!source.contains(".select(\"index\")"))
         assertTrue(source.contains("Semaphore(MAX_RESTORE_PARALLEL)"))
         assertTrue(!source.contains("collection(CHUNKS).get()"))
     }
