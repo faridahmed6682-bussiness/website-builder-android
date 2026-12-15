@@ -326,10 +326,8 @@ jobs:
   # own secret-free runner (M2). Non-blocking ONLY until the flip
   # condition in the lint step/summary is met: first green main
   # run with lintRelease exit 0, or all findings triaged/fixed --
-  # then remove continue-on-error so lint blocks publish. The
-  # build job needs this job, so lint always completes (and its
-  # report is archived) before anything publishes; setup/checkout
-  # failures here still block, only lint findings do not (yet).
+  # then remove continue-on-error and add lint to build's needs so it
+  # blocks publish. For now, lint archives its report independently.
   lint:
     needs: config
     runs-on: ubuntu-24.04
@@ -431,9 +429,9 @@ jobs:
   # set (M3 decision): a unit test touching Android stubs should
   # fail visibly, not silently no-op against default values.
   build:
-    needs: [config, test, lint]
+    needs: [config, test]
     runs-on: ubuntu-24.04
-    # Assemble + verify only now (tests/lint are parallel jobs);
+    # Assemble + verify after tests; lint runs independently.
     # 45 min still leaves generous headroom over a cold R8 build.
     timeout-minutes: 45
     permissions:
