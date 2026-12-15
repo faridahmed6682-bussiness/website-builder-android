@@ -165,6 +165,20 @@ class ExtraBuildToolsTest {
                         """"destination_path":"b.txt",""" +
                         """"overwrite":true}""",
                 ),
+                writeTargetExists = true,
+            ),
+        )
+        // Overwrite onto a missing destination deletes
+        // nothing: no card.
+        assertFalse(
+            ExtraBuildTools.requiresConfirmation(
+                ExtraBuildTools.MOVE_FILE,
+                args(
+                    """{"source_path":"a.txt",""" +
+                        """"destination_path":"b.txt",""" +
+                        """"overwrite":true}""",
+                ),
+                writeTargetExists = false,
             ),
         )
         // Move onto a secret-shaped destination without

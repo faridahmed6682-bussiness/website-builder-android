@@ -38,6 +38,9 @@ import com.farid.websitebuilder.skills.FrontendDesignGate
 import com.farid.websitebuilder.skills.SkillStore
 import com.farid.websitebuilder.skills.SkillTools
 import com.farid.websitebuilder.skills.SkillTriggers
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -1941,6 +1944,12 @@ class AgentEngine(
                         )
                         if (report.ok) {
                             failingVerifyRounds = 0
+                            AgentToolPolicy.clearVerifySignatures(
+                                callSignatureCounts,
+                            )
+                            AgentToolPolicy.clearVerifySignatures(
+                                failedSignatureCounts,
+                            )
                             val note = "\n\n[Auto " +
                                 report.summary(
                                     ToolDefs.VERIFY_BUILD,
@@ -2206,9 +2215,7 @@ class AgentEngine(
                         // this turn — report honestly instead.
                         if (failingVerifyRounds >=
                             BuildVerify.MAX_REPAIR_ROUNDS &&
-                            (call.name in ToolDefs.VERIFY_TOOLS ||
-                                call.name in PLAN_GATED_WRITE_TOOLS ||
-                                call.name == ToolDefs.DELEGATE_SLICES)
+                            isRepairCapBlocked(call.name)
                         ) {
                             recordBlocked(
                                 "ERROR: STOP: " +
@@ -2414,7 +2421,22 @@ class AgentEngine(
                             when {
                                 record.resultText.startsWith(
                                     "${call.name}: PASS",
-                                ) -> failingVerifyRounds = 0
+                                ) -> {
+                                    failingVerifyRounds = 0
+                                    // PASS clears the verify loop
+                                    // signatures: a later feature
+                                    // in this turn gets a fresh
+                                    // verify budget, not the
+                                    // spent one.
+                                    AgentToolPolicy
+                                        .clearVerifySignatures(
+                                            callSignatureCounts,
+                                        )
+                                    AgentToolPolicy
+                                        .clearVerifySignatures(
+                                            failedSignatureCounts,
+                                        )
+                                }
                                 record.resultText.startsWith(
                                     "${call.name}: FAIL",
                                 ) -> failingVerifyRounds++
@@ -2427,6 +2449,16 @@ class AgentEngine(
                             )
                         ) {
                             writesSinceVerify = true
+                            // A site mutation changes what a
+                            // verify would check, so identical
+                            // verify calls after it are a fresh
+                            // check, not a loop.
+                            AgentToolPolicy.clearVerifySignatures(
+                                callSignatureCounts,
+                            )
+                            AgentToolPolicy.clearVerifySignatures(
+                                failedSignatureCounts,
+                            )
                         }
                         if (consecutiveToolFailures >= 3 &&
                             !escalationNoted
@@ -2934,6 +2966,82 @@ class AgentEngine(
         val refundAttempt: Boolean = false,
     )
 
+    /**
+     * True when [name]/[args] would replace whatever sits at its
+     * destination: an explicit-path screenshot (always replaces),
+     * or a move/github_import with overwrite=true.
+     */
+    private fun isDestructiveOverwrite(
+        name: String,
+        args: JsonValue.Obj,
+    ): Boolean = when (ExtraBuildTools.canonical(name)) {
+        ToolDefs.BROWSE_SCREENSHOT ->
+            args.optString("path").isNotBlank()
+        ExtraBuildTools.MOVE_FILE, ToolDefs.GITHUB_IMPORT ->
+            args.optBoolean("overwrite", false)
+        else -> false
+    }
+
+    /**
+     * Probe the destination a destructive overwrite would hit.
+     * True only when something is actually there to lose: the
+     * move/screenshot/write target exists (a dangling symlink
+     * counts — replacing it deletes the link), or the import
+     * destination folder (project root when no path) exists and
+     * is non-empty. Fail closed (H1): a probe error classifies
+     * the call as an overwrite, never a create. Blocking IO —
+     * call on Dispatchers.IO.
+     */
+    private fun probeOverwriteTarget(
+        name: String,
+        args: JsonValue.Obj,
+    ): Boolean = when (ExtraBuildTools.canonical(name)) {
+        ToolDefs.WRITE_FILE -> runCatching {
+            files.exists(args.optString("path"))
+        }.getOrDefault(true)
+        ToolDefs.BROWSE_SCREENSHOT -> {
+            val path = args.optString("path")
+            if (path.isBlank()) {
+                false
+            } else {
+                runCatching { lexicalExists(path) }
+                    .getOrDefault(true)
+            }
+        }
+        ExtraBuildTools.MOVE_FILE -> {
+            val dest = args.optString("destination_path")
+            if (dest.isBlank()) {
+                false
+            } else {
+                runCatching { lexicalExists(dest) }
+                    .getOrDefault(true)
+            }
+        }
+        ToolDefs.GITHUB_IMPORT -> runCatching {
+            val dest = args.optString("path").trim().trim('/')
+            if (dest.isEmpty() || dest == ".") {
+                !files.root.listFiles().isNullOrEmpty()
+            } else {
+                val target = files.resolve(dest)
+                target.exists() &&
+                    (!target.isDirectory ||
+                        !target.listFiles().isNullOrEmpty())
+            }
+        }.getOrDefault(true)
+        else -> false
+    }
+
+    /** Existence incl. dangling symlinks, lexical + canonical. */
+    private fun lexicalExists(path: String): Boolean {
+        if (files.exists(path)) return true
+        val lexical = File(
+            files.root, path.trim().replace('\\', '/'),
+        )
+        return Files.exists(
+            lexical.toPath(), LinkOption.NOFOLLOW_LINKS,
+        )
+    }
+
     private suspend fun executeTool(
         request: TurnRequest,
         turnId: String,
@@ -3042,6 +3150,12 @@ class AgentEngine(
             if (call.name in ToolDefs.GITHUB_TOOLS) {
                 args.entries.keys.removeAll { it.startsWith("confirm_") }
             }
+            // Same discipline for the screenshot overwrite
+            // approval the engine injects at dispatch: a model
+            // must never self-approve replacing an existing file.
+            if (call.name == ToolDefs.BROWSE_SCREENSHOT) {
+                args.entries.remove(SCREENSHOT_OVERWRITE_APPROVED_ARG)
+            }
             AgentToolPolicy.validateArguments(call.name, args)?.let {
                 throw ProjectFileException(it)
             }
@@ -3089,20 +3203,20 @@ class AgentEngine(
             // timeout, dismissal or handler failure all deny, and
             // the denial is a normal tool result so pairing and
             // history stay intact. Read tools never reach here.
-            // Screenshot with an explicit path is a file write:
-            // probe it like write_file so replacing an existing
-            // file cards (a default timestamped path never does).
+            // Destructive-overwrite probe: screenshot with an
+            // explicit path, a move destination, and a
+            // github_import destination (folder, or the project
+            // root) are probed so the card fires ONLY when the
+            // destination exists / is non-empty — overwrite=true
+            // onto nothing deletes nothing and runs card-free.
             val writeTargetExists = if (
-                call.name == ToolDefs.WRITE_FILE ||
-                (call.name == ToolDefs.BROWSE_SCREENSHOT &&
-                    args.optString("path").isNotBlank())
+                ExtraBuildTools.canonical(call.name) in setOf(
+                    ToolDefs.WRITE_FILE, ToolDefs.BROWSE_SCREENSHOT,
+                    ExtraBuildTools.MOVE_FILE, ToolDefs.GITHUB_IMPORT,
+                )
             ) {
                 withContext(Dispatchers.IO) {
-                    // Fail closed (H1): a probe error classifies
-                    // the write as an overwrite, never a create.
-                    runCatching {
-                        files.exists(args.optString("path"))
-                    }.getOrDefault(true)
+                    probeOverwriteTarget(call.name, args)
                 }
             } else {
                 false
@@ -3114,21 +3228,24 @@ class AgentEngine(
             // refusals in ProjectFiles still apply at dispatch);
             // it only feeds the delete/move card detail and the
             // pre-authorisation bookkeeping below.
-            val lexicalTargetPaths: List<String> = when (call.name) {
-                ToolDefs.WRITE_FILE, ToolDefs.EDIT_FILE,
-                ToolDefs.DELETE_FILE,
-                ExtraBuildTools.MULTI_REPLACE,
-                ExtraBuildTools.DELETE_DIR,
-                -> listOf(args.optString("path"))
-                ExtraBuildTools.MOVE_FILE -> listOf(
-                    args.optString("source_path"),
-                    args.optString("destination_path"),
-                )
-                ExtraBuildTools.GENERATE_IMAGE ->
-                    listOf(args.optString("path"))
+            val lexicalTargetPaths: List<String> =
+                when (ExtraBuildTools.canonical(call.name)) {
+                    ToolDefs.WRITE_FILE, ToolDefs.EDIT_FILE,
+                    ToolDefs.DELETE_FILE,
+                    ExtraBuildTools.MULTI_REPLACE,
+                    ExtraBuildTools.DELETE_DIR,
+                    ToolDefs.GITHUB_IMPORT,
+                    -> listOf(args.optString("path"))
                         .filter { it.isNotBlank() }
-                else -> emptyList()
-            }
+                    ExtraBuildTools.MOVE_FILE -> listOf(
+                        args.optString("source_path"),
+                        args.optString("destination_path"),
+                    )
+                    ExtraBuildTools.GENERATE_IMAGE ->
+                        listOf(args.optString("path"))
+                            .filter { it.isNotBlank() }
+                    else -> emptyList()
+                }
             val canonicalTargetPaths: List<String?> =
                 if (lexicalTargetPaths.isEmpty()) {
                     emptyList()
@@ -3254,15 +3371,11 @@ class AgentEngine(
                 // probed before the card; if the target appeared
                 // during the wait, this is now an overwrite the
                 // user did not approve as such.
-                if ((call.name == ToolDefs.WRITE_FILE ||
-                        call.name == ToolDefs.BROWSE_SCREENSHOT) &&
-                    !writeTargetExists &&
-                    args.optString("path").isNotBlank()
+                if (!writeTargetExists &&
+                    isDestructiveOverwrite(call.name, args)
                 ) {
                     val nowExists = withContext(Dispatchers.IO) {
-                        runCatching {
-                            files.exists(args.optString("path"))
-                        }.getOrDefault(true)
+                        probeOverwriteTarget(call.name, args)
                     }
                     if (nowExists) {
                         declined = true
@@ -3278,6 +3391,33 @@ class AgentEngine(
                                 "the overwrite.",
                         )
                     }
+                }
+            }
+
+            // TOCTOU re-probe before the write (no-card path): a
+            // screenshot/move/import whose destination was absent
+            // (or empty) at probe time ran card-free; if the
+            // destination appeared since, replacing it was never
+            // approved — refuse and let the model re-issue so the
+            // card can fire. The screenshot sink re-probes again
+            // immediately before writeBytes (capture takes time).
+            if (!confirmationGranted && !writeTargetExists &&
+                isDestructiveOverwrite(call.name, args)
+            ) {
+                val nowExists = withContext(Dispatchers.IO) {
+                    probeOverwriteTarget(call.name, args)
+                }
+                if (nowExists) {
+                    // Nobody declined; refund so the re-issue is
+                    // not loop-blocked (pass-5 H1).
+                    refundAttempt = true
+                    throw ProjectFileException(
+                        "not run: ${call.name} was NOT run " +
+                            "because the destination appeared " +
+                            "after it was checked; re-issue it " +
+                            "so the user can approve the " +
+                            "overwrite.",
+                    )
                 }
             }
 
@@ -3516,8 +3656,24 @@ class AgentEngine(
         writeTargetExists: Boolean,
         canonicalTargetPath: String? = null,
     ): String {
+        // Aliased spellings (move) detail like the canonical tool.
+        @Suppress("NAME_SHADOWING")
+        val name = ExtraBuildTools.canonical(name)
         fun field(key: String, cap: Int = 200): String =
-            AgentToolPolicy.cardField(args.optString(key), cap)
+            AgentToolPolicy.cardField(
+                args.optString(key),
+                // Paths validate at 512 chars; the card must show
+                // the whole path being deleted/replaced, not a
+                // silently truncated prefix of it.
+                if (key in setOf(
+                        "path", "source_path", "destination_path",
+                    )
+                ) {
+                    512
+                } else {
+                    cap
+                },
+            )
         fun payloadInfo(key: String): String {
             val value = args.optString(key)
             return "${value.length} chars, sha256 " +
@@ -3533,7 +3689,7 @@ class AgentEngine(
             canonicalTargetPath != args.optString("path")
         ) {
             " (আসল জায়গা: " +
-                AgentToolPolicy.cardField(canonicalTargetPath, 200) + ")"
+                AgentToolPolicy.cardField(canonicalTargetPath, 512) + ")"
         } else {
             ""
         }
@@ -3657,8 +3813,9 @@ class AgentEngine(
                         .filter { it.isNotBlank() }
                         .joinToString("/")
                 }
-                // Only overwrite=true cards (destructive: same-
-                // path project files are deleted/replaced); the
+                // Only overwrite=true onto a non-empty
+                // destination cards (destructive: same-path
+                // project files are deleted/replaced); the
                 // detail is Bengali like every delete card.
                 "GitHub রিপো " + source +
                     field("ref", 120).takeIf { it.isNotBlank() }
@@ -3957,7 +4114,24 @@ class AgentEngine(
                 }
             }
         }
-        in ToolDefs.BROWSER_TOOLS -> browser?.execute(call.name, args)
+        in ToolDefs.BROWSER_TOOLS -> browser?.execute(
+            call.name,
+            if (call.name == ToolDefs.BROWSE_SCREENSHOT) {
+                // Engine-only approval stamp for the sink's
+                // before-write re-probe; the model-supplied key
+                // was stripped before validation.
+                JsonValue.Obj(
+                    LinkedHashMap(args.entries).apply {
+                        put(
+                            SCREENSHOT_OVERWRITE_APPROVED_ARG,
+                            JsonValue.Bool(confirmationGranted),
+                        )
+                    },
+                )
+            } else {
+                args
+            },
+        )
             ?: throw ProjectFileException(
                 "Browser is not available right now (no browser tab wired).",
             )
@@ -4837,6 +5011,15 @@ class AgentEngine(
         /** Stored tool name/id cap (pass-4 M3). */
         private const val MAX_STORED_NAME_CHARS = 128
         private const val MAX_BLOCKED_DUPLICATES = 2
+        /**
+         * Engine-injected screenshot arg (never model-supplied;
+         * stripped pre-validation): true only when the user
+         * approved replacing the existing screenshot target, so
+         * the sink can re-probe before writeBytes and refuse a
+         * target that appeared after the card decision.
+         */
+        const val SCREENSHOT_OVERWRITE_APPROVED_ARG: String =
+            "overwrite_approved"
         /** Blocked-only rounds before the turn stops itself. */
         private const val MAX_BLOCKED_ONLY_ROUNDS = 3
         private const val MAX_QUESTIONS_PER_TURN = 3
@@ -5319,48 +5502,98 @@ class AgentEngine(
         )
 
         private val SITE_FILE_EXTENSIONS: Set<String> = setOf(
-            "html", "htm", "css", "scss", "sass", "ts", "tsx",
-            "js", "jsx", "mjs", "cjs", "json", "svg",
+            "html", "htm", "css", "scss", "sass", "less", "styl",
+            "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs",
+            "vue", "svelte", "astro", "mdx", "ejs", "pug", "hbs",
+            "json", "svg", "xml", "toml", "yaml", "yml",
+            "webmanifest", "php",
+        )
+
+        /** Folders whose contents are site files whatever the ext. */
+        private val SITE_FOLDER_SEGMENTS: Set<String> = setOf(
+            "src", "public", "app", "components", "pages",
+            "assets", "styles", "static", "views", "templates",
+            "layouts",
+        )
+
+        /** Extensionless site/build files, by basename. */
+        private val SITE_FILE_BASENAMES: Set<String> = setOf(
+            "dockerfile", "makefile", "caddyfile", "_redirects",
+            "_headers",
         )
 
         /**
+         * Calls refused once the repair cap is spent: verify
+         * itself, every plan-gated write, coder delegation, and
+         * github_import — an import rewrites the project
+         * wholesale, so it must not evade the cap that blocks
+         * the equivalent write_file calls. Aliases canonicalise.
+         */
+        fun isRepairCapBlocked(name: String): Boolean {
+            val canonical = ExtraBuildTools.canonical(name)
+            return canonical in ToolDefs.VERIFY_TOOLS ||
+                canonical in PLAN_GATED_WRITE_TOOLS ||
+                canonical == ToolDefs.DELEGATE_SLICES ||
+                canonical == ToolDefs.GITHUB_IMPORT
+        }
+
+        /**
          * True when a succeeded [name] call mutated site files:
-         * any delegate_slices, or a file mutation whose target
-         * (path / source / destination, either spelling) is a
-         * site file or lives under src/ or public/. Pure; an
-         * unparseable argument blob counts as a mutation for
-         * delegate only (fail-safe: never invent a verify for a
-         * call we cannot read).
+         * any delegate_slices/github_import/delete_dir, a move
+         * of a folder (extensionless or slash-terminated target),
+         * or a file mutation whose target (path / source /
+         * destination, either spelling) is a site file
+         * (.vue/.svelte/.less/… included) or lives under a site
+         * folder (src/, public/, components/, … at any depth).
+         * Pure; an unparseable argument blob counts as a
+         * mutation for delegate/import/delete_dir only
+         * (fail-safe: never invent a verify for a call we
+         * cannot read). Aliases canonicalise first.
          */
         fun isSiteMutation(
             name: String,
             argumentsJson: String,
         ): Boolean {
-            if (name == ToolDefs.DELEGATE_SLICES) return true
+            val canonical = ExtraBuildTools.canonical(name)
+            if (canonical == ToolDefs.DELEGATE_SLICES) return true
             // An import rewrites the project wholesale; the
             // finish-time auto-verify must run on what landed,
             // whatever folder it landed in.
-            if (name == ToolDefs.GITHUB_IMPORT) return true
-            if (name !in SITE_MUTATION_TOOLS) return false
+            if (canonical == ToolDefs.GITHUB_IMPORT) return true
+            // Deleting a folder deletes whatever site files it
+            // held, whatever the folder was called.
+            if (canonical == ExtraBuildTools.DELETE_DIR) return true
+            if (canonical !in SITE_MUTATION_TOOLS) return false
             val args = Json.parseOrNull(argumentsJson)
                 ?.asObject() ?: return false
             val paths = listOf(
                 "path", "TargetFile", "source_path", "SourcePath",
                 "destination_path", "DestinationPath",
+                "DirectoryPath",
             ).map { args.optString(it) }.filter { it.isNotBlank() }
-            if (paths.isEmpty()) {
-                // delete_dir with no readable path: assume the
-                // project tree changed rather than skip the check.
-                return name == ExtraBuildTools.DELETE_DIR
-            }
+            if (paths.isEmpty()) return false
             return paths.any { raw ->
-                val path = raw.trim().replace('\\', '/')
-                    .removePrefix("./").lowercase()
-                val ext = path.substringAfterLast('.', "")
-                ext in SITE_FILE_EXTENSIONS ||
-                    path.startsWith("src/") ||
-                    path.startsWith("public/") ||
-                    path == "src" || path == "public"
+                val folderShaped = raw.trim()
+                    .replace('\\', '/').endsWith("/")
+                val path = AgentToolPolicy
+                    .canonicalLoopPath(raw).lowercase()
+                val segments = path.split('/')
+                    .filter { it.isNotEmpty() && it != ".." }
+                val base = segments.lastOrNull().orEmpty()
+                val ext = base.substringAfterLast('.', "")
+                    .takeIf { '.' in base && !base.startsWith(".") }
+                    .orEmpty()
+                // Moving/deleting a folder moves/deletes every
+                // site file in it.
+                ((canonical == ExtraBuildTools.MOVE_FILE ||
+                    canonical == ToolDefs.DELETE_FILE) &&
+                    (folderShaped || ext.isEmpty())) ||
+                    ext in SITE_FILE_EXTENSIONS ||
+                    base in SITE_FILE_BASENAMES ||
+                    segments.dropLast(1)
+                        .any { it in SITE_FOLDER_SEGMENTS } ||
+                    (segments.size == 1 &&
+                        base in SITE_FOLDER_SEGMENTS)
             }
         }
 
@@ -5752,20 +5985,86 @@ object AgentToolPolicy {
         }
     }
 
+    /** Hard ceiling for one card field (paths validate at 512). */
+    const val MAX_CARD_FIELD_CHARS: Int = 512
+
     /**
      * One confirmation-card field (pass-4 M1): secret-redacted,
      * control chars/newlines collapsed to spaces so model text
-     * cannot forge extra card lines, capped.
+     * cannot forge extra card lines, capped at [cap] (itself
+     * capped at [MAX_CARD_FIELD_CHARS]). Truncation is marked
+     * with an ellipsis inside the cap — a silently cut path
+     * must never read as the whole destination being approved.
      */
-    fun cardField(value: String, cap: Int = 200): String =
-        redactSecrets(value)
+    fun cardField(value: String, cap: Int = 200): String {
+        val limit = cap.coerceIn(1, MAX_CARD_FIELD_CHARS)
+        val cleaned = redactSecrets(value)
             .map { ch ->
                 if (ch.code < 0x20 || ch.code == 0x7f) ' ' else ch
             }
             .joinToString("")
             .replace(Regex("\\s+"), " ")
             .trim()
-            .take(cap)
+        if (cleaned.length <= limit) return cleaned
+        if (limit == 1) return "…"
+        return cleaned.take(limit - 1).trimEnd() + "…"
+    }
+
+    /**
+     * Lexically canonical project path for signatures/classifiers:
+     * backslashes, duplicate slashes, `.` segments and resolvable
+     * `..` segments collapse, a leading slash drops, and a
+     * trailing slash drops — so `./src//App.tsx`, `src/./App.tsx`
+     * and `src/sub/../App.tsx` are ONE path to the loop guard.
+     * Case is preserved (the filesystem is case-sensitive) and
+     * unresolvable leading `..` segments are kept, so an escape
+     * attempt never aliases an in-project path.
+     */
+    fun canonicalLoopPath(raw: String): String {
+        val segments = ArrayList<String>()
+        for (segment in raw.trim().replace('\\', '/').split('/')) {
+            when {
+                segment.isEmpty() || segment == "." -> Unit
+                segment == ".." -> {
+                    if (segments.isNotEmpty() &&
+                        segments.last() != ".."
+                    ) {
+                        segments.removeAt(segments.lastIndex)
+                    } else {
+                        segments.add(segment)
+                    }
+                }
+                else -> segments.add(segment)
+            }
+        }
+        return segments.joinToString("/")
+    }
+
+    /**
+     * Drop every verify_build/run_check loop signature from
+     * [counts] (keys are `name:hash`). Called on a verify PASS
+     * and on a site mutation: both change what the next verify
+     * would check, so its identical arguments are a fresh check
+     * with a fresh budget, not a loop.
+     */
+    fun clearVerifySignatures(counts: MutableMap<String, Int>) {
+        counts.keys.removeAll { key ->
+            ToolDefs.VERIFY_TOOLS.any { key.startsWith("$it:") }
+        }
+    }
+
+    /**
+     * Screenshot sink gate, re-probed immediately before the
+     * PNG write: writing over an existing file is allowed only
+     * when the user approved that overwrite on the card
+     * ([overwriteApproved], engine-injected). A target that
+     * appeared after the probe/card decision is never silently
+     * replaced.
+     */
+    fun screenshotWriteAllowed(
+        targetExistsNow: Boolean,
+        overwriteApproved: Boolean,
+    ): Boolean = !targetExistsNow || overwriteApproved
 
     /**
      * How much of the streamed-text [holdback] may emit now
@@ -6009,6 +6308,10 @@ object AgentToolPolicy {
                                 JsonValue.Str(
                                     value.value.trim().lowercase(),
                                 )
+                            value is JsonValue.Str && key == "path" ->
+                                JsonValue.Str(
+                                    canonicalLoopPath(value.value),
+                                )
                             else -> normalizeForLoop(value)
                         }
                     },
@@ -6044,6 +6347,7 @@ object AgentToolPolicy {
                                 (obj?.get("files")?.asArray()?.items
                                     ?: emptyList())
                                     .mapNotNull { it.asStringOrNull() }
+                                    .map { canonicalLoopPath(it) }
                                     .sorted()
                                     .map { JsonValue.Str(it) },
                             ),
@@ -6095,6 +6399,13 @@ object AgentToolPolicy {
         "content", "old_text", "new_text", "text", "body", "prompt",
     )
 
+    /** Path fields canonicalised lexically in loop signatures. */
+    private val PATH_LOOP_KEYS = setOf(
+        "path", "paths", "files", "source_path",
+        "destination_path", "TargetFile", "SourcePath",
+        "DestinationPath", "DirectoryPath", "FilePaths",
+    )
+
     private fun normalizeForLoop(
         value: JsonValue,
         key: String? = null,
@@ -6123,10 +6434,15 @@ object AgentToolPolicy {
         // spacing are different edits (pass-4 M2): payload text
         // signs verbatim, other strings whitespace-normalise.
         is JsonValue.Str -> JsonValue.Str(
-            if (key in PAYLOAD_LOOP_KEYS) {
-                value.value
-            } else {
-                value.value.trim().replace(Regex("\\s+"), " ")
+            when {
+                key in PAYLOAD_LOOP_KEYS -> value.value
+                // Path spelling jitter (./, //, sub/../, trailing
+                // slash, backslashes) must not mint a fresh
+                // signature for the same target.
+                key in PATH_LOOP_KEYS ->
+                    canonicalLoopPath(value.value)
+                else -> value.value.trim()
+                    .replace(Regex("\\s+"), " ")
             },
         )
         else -> value
@@ -6530,24 +6846,84 @@ object AgentToolPolicy {
                 }
             }
             ExtraBuildTools.PLAN -> {
+                // Schema + executor accept string steps AND
+                // object steps {text, status} (executor also
+                // title/step text aliases and status synonyms);
+                // the validator must accept exactly that shape,
+                // not refuse object steps the schema advertised.
                 val steps = args["steps"]?.asArray()?.items
-                    ?: return "Argument steps must be an array of strings."
+                    ?: return "Argument steps must be an array of " +
+                        "strings or {text, status} objects."
                 if (steps.isEmpty() ||
                     steps.size > ExtraBuildTools.MAX_PLAN_STEPS
                 ) {
                     return "Argument steps must contain 1-" +
                         "${ExtraBuildTools.MAX_PLAN_STEPS} steps."
                 }
-                if (steps.any {
-                        val text = it.asStringOrNull()
-                        text.isNullOrBlank() ||
-                            text.length >
-                            ExtraBuildTools.MAX_PLAN_STEP_CHARS
+                for ((index, item) in steps.withIndex()) {
+                    val text: String?
+                    when (item) {
+                        is JsonValue.Str -> text = item.value
+                        is JsonValue.Obj -> {
+                            for (key in item.entries.keys) {
+                                if (key !in setOf(
+                                        "text", "title", "step",
+                                        "status",
+                                    )
+                                ) {
+                                    return "Unknown argument " +
+                                        "'$key' in plan step " +
+                                        "${index + 1}. Allowed: " +
+                                        "status, text."
+                                }
+                            }
+                            text = listOf("text", "title", "step")
+                                .firstNotNullOfOrNull { key ->
+                                    item.entries[key]
+                                        ?.asStringOrNull()
+                                }
+                            if (text == null &&
+                                listOf("text", "title", "step").any {
+                                    item.entries.containsKey(it)
+                                }
+                            ) {
+                                return "Plan step ${index + 1} " +
+                                    "text must be a string."
+                            }
+                            val status = item.entries["status"]
+                            if (status != null) {
+                                val raw = status.asStringOrNull()
+                                    ?: return "Plan step " +
+                                        "${index + 1} status " +
+                                        "must be a string."
+                                if (raw.trim().lowercase() !in setOf(
+                                        "", "pending", "todo",
+                                        "in_progress", "in-progress",
+                                        "doing", "active",
+                                        "completed", "complete",
+                                        "done",
+                                    )
+                                ) {
+                                    return "Plan step " +
+                                        "${index + 1} status " +
+                                        "must be pending, " +
+                                        "in_progress or completed."
+                                }
+                            }
+                        }
+                        else -> return "Plan step ${index + 1} " +
+                            "must be a string or a " +
+                            "{text, status} object."
                     }
-                ) {
-                    return "Each plan step must be non-blank and " +
-                        "at most ${ExtraBuildTools.MAX_PLAN_STEP_CHARS} " +
-                        "chars."
+                    if (text.isNullOrBlank() ||
+                        text.trim().length >
+                        ExtraBuildTools.MAX_PLAN_STEP_CHARS
+                    ) {
+                        return "Each plan step must be non-blank " +
+                            "and at most " +
+                            "${ExtraBuildTools.MAX_PLAN_STEP_CHARS} " +
+                            "chars."
+                    }
                 }
             }
             ExtraBuildTools.GENERATE_IMAGE -> {

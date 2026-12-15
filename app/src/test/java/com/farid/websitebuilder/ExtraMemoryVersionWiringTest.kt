@@ -174,8 +174,11 @@ class ExtraMemoryVersionWiringTest {
 
     @Test
     fun noCardsExceptDeleteDestructive() {
+        // Worst case: the overwrite destination exists.
         fun confirm(name: String, json: String): Boolean =
-            ToolDefs.requiresConfirmation(name, args(json))
+            ToolDefs.requiresConfirmation(
+                name, args(json), writeTargetExists = true,
+            )
 
         // Build writes: no card, incl. build config + delegate.
         assertFalse(confirm(

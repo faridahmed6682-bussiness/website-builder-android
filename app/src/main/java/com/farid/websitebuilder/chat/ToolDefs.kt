@@ -607,9 +607,13 @@ object ToolDefs {
      * existing destination, the memory delete-type tool
      * (cancel_reminder, via [MemoryTools.requiresConfirmation]),
      * and the parity destructive overwrites: a github_import
-     * with overwrite=true (a foreign repo replacing existing
-     * project files) and a browse_screenshot replacing an
-     * existing file ([writeTargetExists], probed by the engine).
+     * with overwrite=true onto a destination that exists and is
+     * non-empty, a move_file with overwrite=true onto an
+     * existing destination, and a browse_screenshot replacing
+     * an existing file ([writeTargetExists], probed by the
+     * engine). An overwrite flag aimed at a destination that
+     * does not exist (or an empty import folder) deletes
+     * nothing, so it never cards.
      * Everything else runs straight through with no card: build
      * writes/edits (incl. secret-shaped or executable-config
      * paths), a sensitive import/screenshot destination alone,
@@ -636,11 +640,13 @@ object ToolDefs {
         // Site alias spellings card exactly like the canonical
         // names, so an aliased destructive call cannot slip past.
         ExtraBuildTools.MOVE_FILE, "move" ->
-            args.optBoolean("overwrite", false)
+            args.optBoolean("overwrite", false) && writeTargetExists
         // Destructive overwrites (parity): replacing existing
         // project files with a foreign repo, or an existing file
-        // with a screenshot, deletes what was there.
-        GITHUB_IMPORT -> args.optBoolean("overwrite", false)
+        // with a screenshot, deletes what was there. Only when
+        // the probed destination actually holds something.
+        GITHUB_IMPORT ->
+            args.optBoolean("overwrite", false) && writeTargetExists
         BROWSE_SCREENSHOT -> writeTargetExists
         in MEMORY_TOOLS -> MemoryTools.requiresConfirmation(name)
         else -> false
