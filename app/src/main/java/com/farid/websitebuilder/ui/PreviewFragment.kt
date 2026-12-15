@@ -26,6 +26,7 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import com.farid.websitebuilder.R
+import com.farid.websitebuilder.browser.BrowserController
 import com.farid.websitebuilder.chat.BuildVerify
 import com.farid.websitebuilder.core.Json
 import java.io.ByteArrayInputStream
@@ -529,7 +530,22 @@ class PreviewFragment : Fragment() {
                         } else if (!internetAllowed) {
                             true
                         } else if (!mainFrame) {
-                            false
+                            // Internet ON is not a LAN pass: a
+                            // subframe to a private/localhost or
+                            // nonstandard-port origin (or a host
+                            // already known to resolve non-global)
+                            // is refused here; unknown hosts are
+                            // resolved authoritatively in
+                            // shouldInterceptRequest, off the UI
+                            // thread, before the load proceeds.
+                            !PreviewFilePolicy
+                                .externalHttpsNavigationAllowed(
+                                    url.host, url.port,
+                                ) { host ->
+                                    BrowserController.cachedDnsVerdict(
+                                        host, 15_000L,
+                                    )
+                                }
                         } else if (!request.hasGesture()) {
                             true
                         } else {
@@ -606,8 +622,35 @@ class PreviewFragment : Fragment() {
                         )
                         PreviewFilePolicy.isPreviewHost(url.host) ->
                             blockedResponse()
-                        internetSnapshot -> null
-                        else -> blockedResponse()
+                        !internetSnapshot -> blockedResponse()
+                        // Internet ON: same private/nonstandard-
+                        // port/DNS gate as the in-app browser.
+                        // Generated JS must not fetch/POST/iframe
+                        // https://127.0.0.1, LAN hosts, single-
+                        // label names, public hosts on probing
+                        // ports, or names resolving non-global
+                        // (DNS rebinding); resolver failure fails
+                        // closed. TTLs mirror BrowserController
+                        // (15s main frame, 60s subresource).
+                        else -> {
+                            val mainFrame =
+                                request?.isForMainFrame == true
+                            val allowed = PreviewFilePolicy
+                                .externalHttpsAllowed(
+                                    url.host, url.port,
+                                ) { host ->
+                                    BrowserController.dnsVerdict(
+                                        host,
+                                        if (mainFrame) {
+                                            15_000L
+                                        } else {
+                                            60_000L
+                                        },
+                                        mainFrame,
+                                    )
+                                }
+                            if (allowed) null else blockedResponse()
+                        }
                     }
                     "data", "blob", "about" -> null
                     "file" -> {
@@ -1021,14 +1064,11 @@ class PreviewFragment : Fragment() {
         }
         val mime = PreviewReactPolicy.reservedAssetMime(name)
             ?: return blockedResponse()
-        val headers = if (internet) {
-            mapOf("Cache-Control" to "no-store")
-        } else {
-            mapOf(
-                "Cache-Control" to "no-store",
-                "Content-Security-Policy" to PreviewFilePolicy.OFFLINE_CSP,
-            )
-        }
+        val headers = mapOf(
+            "Cache-Control" to "no-store",
+            "Content-Security-Policy" to
+                PreviewFilePolicy.cspFor(internet),
+        )
         val body: ByteArray = when (name) {
             "host.html" -> BuildVerify.injectPreviewConsoleHook(
                 PreviewReactPolicy.hostHtml(),
@@ -1250,18 +1290,18 @@ class PreviewFragment : Fragment() {
             else -> "application/octet-stream"
         }
         // M1: shouldInterceptRequest never sees WebSocket/WebRTC, so
-        // "internet off" also needs a CSP on served documents (and on
-        // service-worker scripts, which get their own policy from
-        // their script response): connect-src 'self' refuses wss://
-        // and cross-origin fetch/XHR/EventSource at the engine level.
-        val headers = if (internet) {
-            mapOf("Cache-Control" to "no-store")
-        } else {
-            mapOf(
-                "Cache-Control" to "no-store",
-                "Content-Security-Policy" to PreviewFilePolicy.OFFLINE_CSP,
-            )
-        }
+        // served documents (and service-worker scripts, which get
+        // their own policy from their script response) always carry
+        // a CSP: offline connect-src 'self' refuses all cross-origin
+        // connect egress; online connect-src 'self' https: wss:
+        // still refuses cleartext ws:// (e.g. ws://127.0.0.1) at the
+        // engine level, while https fetch/XHR/EventSource is gated
+        // per-request in shouldInterceptRequest.
+        val headers = mapOf(
+            "Cache-Control" to "no-store",
+            "Content-Security-Policy" to
+                PreviewFilePolicy.cspFor(internet),
+        )
         return try {
             // HTML documents get the BuildVerify console-capture
             // hook as first head script (served copy only, never
@@ -1841,6 +1881,85 @@ internal object PreviewFilePolicy {
             // egress. Dedicated workers are collateral — preview
             // sites that need them can opt into internet.
             "object-src 'self' data: blob:; worker-src 'none'"
+
+    /**
+     * CSP served while internet is ON. WebSocket never reaches
+     * shouldInterceptRequest, so without this generated JS could
+     * open cleartext ws://127.0.0.1:<any port> (or any LAN host)
+     * despite the https gate: connect-src allows only 'self',
+     * https: and wss: — never ws:. https:/wss: to private hosts
+     * is still refused for fetch/XHR/EventSource/frames by the
+     * intercept gate below; wss: additionally needs a publicly
+     * trusted certificate for that host.
+     */
+    const val ONLINE_CSP: String =
+        "connect-src 'self' https: wss:"
+
+    /** CSP for served preview documents in either internet mode. */
+    fun cspFor(internetAllowed: Boolean): String =
+        if (internetAllowed) ONLINE_CSP else OFFLINE_CSP
+
+    /**
+     * Normalised external https host, or null when the browser's
+     * private/nonstandard-port gate refuses it outright: missing
+     * or percent-encoded host (Chromium decodes %31%32%37.0.0.1
+     * to 127.0.0.1), private/local/single-label host, or any
+     * explicit port other than 443.
+     */
+    private fun gatedExternalHttpsHost(
+        host: String?,
+        explicitPort: Int,
+    ): String? {
+        val h = host?.lowercase()
+            ?.takeIf { it.isNotEmpty() && '%' !in it }
+            ?: return null
+        if (BrowserController.needsPrivateAllowanceParts(
+                "https", h, explicitPort,
+            )
+        ) {
+            return null
+        }
+        return h
+    }
+
+    /**
+     * Authoritative internet-ON gate for a non-preview https
+     * request (subresource, fetch, form POST, subframe document,
+     * redirect hop — all reach shouldInterceptRequest). A public
+     * literal IP needs no DNS; a name must resolve all-global
+     * ([dnsVerdict] true) — non-global, mixed, or resolver
+     * failure (null) all fail closed, mirroring BrowserController.
+     */
+    fun externalHttpsAllowed(
+        host: String?,
+        explicitPort: Int,
+        dnsVerdict: (String) -> Boolean?,
+    ): Boolean {
+        val h = gatedExternalHttpsHost(host, explicitPort)
+            ?: return false
+        if (BrowserController.isLiteralIpHost(h)) return true
+        return dnsVerdict(h) == true
+    }
+
+    /**
+     * Synchronous subframe-navigation gate for
+     * shouldOverrideUrlLoading (UI thread — DNS must never block
+     * it): private/nonstandard-port hosts are refused at once, as
+     * is a host already cached as resolving non-global. An
+     * unknown host may start navigating only because
+     * [externalHttpsAllowed] re-checks it authoritatively in
+     * shouldInterceptRequest before any bytes load.
+     */
+    fun externalHttpsNavigationAllowed(
+        host: String?,
+        explicitPort: Int,
+        cachedDnsVerdict: (String) -> Boolean?,
+    ): Boolean {
+        val h = gatedExternalHttpsHost(host, explicitPort)
+            ?: return false
+        if (BrowserController.isLiteralIpHost(h)) return true
+        return cachedDnsVerdict(h) != false
+    }
 
     private val PREVIEW_HOST = Regex("""p\.preview[0-9a-f]{16}""")
     private val KEY_EXTENSIONS = setOf(
