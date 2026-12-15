@@ -250,42 +250,122 @@ data class DelegateResult(
     /** True when any slice call hit a trains-on-prompts lane: label the turn. */
     val trainsOnPrompts: Boolean get() = slices.any { it.trainsOnPrompts }
 
-    /** Compact JSON-shaped summary for the coordinator's tool result. */
+    /**
+     * Coordinator tool-result text, ordered so truncation can
+     * never hide the outcome: merge ledger first, then every
+     * slice header (status/files/error), and only then the
+     * summaries, sharing whatever of [COORDINATOR_TEXT_BUDGET_CHARS]
+     * the ledger+headers left over. A full batch is 6 slices x
+     * 4,000-char summaries, so summaries-first ordering under a
+     * generic tool cap cut the ledger off entirely and the
+     * coordinator never learned which files were held back.
+     * Oversize summaries are fair-share truncated with an
+     * explicit truncation marker, never silently dropped.
+     */
     fun toCoordinatorText(): String {
         if (rejected) {
             return "delegate_slices rejected (do the work serially or re-plan):\n" +
                 validationErrors.joinToString("\n") { "- $it" }
         }
-        val body = slices.joinToString("\n") { s ->
+        // Merge ledger first-class AND first: the coordinator
+        // must verify exactly the merged set and finish held-back
+        // files itself, never assume the whole batch landed.
+        val merged = slices.flatMap { it.filesMerged }.distinct()
+        val heldBack = slices.flatMap { it.filesHeldBack }.distinct()
+        val ledger = buildString {
+            if (merged.isNotEmpty() || heldBack.isNotEmpty()) {
+                append("Merged into workspace: $merged")
+            }
+            if (heldBack.isNotEmpty()) {
+                if (isNotEmpty()) append("\n")
+                append(
+                    "Held back (workspace changed underneath; finish " +
+                        "these yourself): $heldBack",
+                )
+            }
+            if (trainsOnPrompts) {
+                if (isNotEmpty()) append("\n")
+                append(
+                    "Note: at least one slice ran on a " +
+                        "trains-on-prompts lane.",
+                )
+            }
+        }
+        val headers = slices.joinToString("\n") { s ->
             buildString {
                 append("[${s.id}] ${s.role.id} ${s.status.name.lowercase()}")
                 append(" (${s.stopReason.name.lowercase()})")
                 if (s.filesMerged.isNotEmpty()) append(" merged=${s.filesMerged}")
                 else if (s.filesWritten.isNotEmpty()) append(" wrote=${s.filesWritten}")
                 if (s.filesHeldBack.isNotEmpty()) append(" held_back=${s.filesHeldBack}")
-                s.error?.let { append(" error=$it") }
-                if (s.summary.isNotBlank()) append("\n  ${s.summary.replace("\n", "\n  ")}")
+                // Bounded: an unbounded provider error must not
+                // push the summaries (or later headers) off-wire.
+                s.error?.let { append(" error=${it.take(500)}") }
             }
         }
-        // Merge ledger first-class in the tool result: the
-        // coordinator must verify exactly the merged set and finish
-        // held-back files itself, never assume the whole batch landed.
-        val merged = slices.flatMap { it.filesMerged }.distinct()
-        val heldBack = slices.flatMap { it.filesHeldBack }.distinct()
-        val mergeLine = when {
-            merged.isEmpty() && heldBack.isEmpty() -> ""
-            heldBack.isEmpty() -> "\nMerged into workspace: $merged"
-            else -> "\nMerged into workspace: $merged" +
-                "\nHeld back (workspace changed underneath; finish " +
-                "these yourself): $heldBack"
+        val head = listOf(ledger, headers)
+            .filter { it.isNotBlank() }
+            .joinToString("\n")
+        val entries = slices.filter { it.summary.isNotBlank() }
+        if (entries.isEmpty()) return head
+        val section = "\nSummaries:\n"
+        val prefixes = entries.map { "[${it.id}] " }
+        // Reserve the truncation marker for every entry up front
+        // so the budgeted total below is a hard bound, not a
+        // hope; unused reservation just leaves slack.
+        val markerReserve = entries.size * summaryTruncationMarker().length
+        var remaining = COORDINATOR_TEXT_BUDGET_CHARS -
+            head.length - section.length -
+            prefixes.sumOf { it.length + 1 } - markerReserve
+        if (remaining <= 0) {
+            return head +
+                "\nSummaries omitted: ledger/headers filled the " +
+                "coordinator budget."
         }
-        val withMerge = body + mergeLine
-        return if (trainsOnPrompts) {
-            withMerge +
-                "\nNote: at least one slice ran on a trains-on-prompts lane."
-        } else {
-            withMerge
+        // Fair-share (water-filling) allocation: short summaries
+        // keep their whole text and hand their unused share to
+        // the long ones, so no slice starves behind an earlier
+        // slice's 4,000 chars.
+        val allocations = IntArray(entries.size)
+        val pending = entries.indices.toMutableList()
+        while (remaining > 0 && pending.isNotEmpty()) {
+            val share = (remaining / pending.size).coerceAtLeast(1)
+            for (i in pending.toList()) {
+                if (remaining <= 0) break
+                val need = entries[i].summary.length - allocations[i]
+                val grant = minOf(need, share, remaining)
+                allocations[i] += grant
+                remaining -= grant
+                if (allocations[i] >= entries[i].summary.length) {
+                    pending.remove(i)
+                }
+            }
         }
+        val body = entries.indices.joinToString("\n") { i ->
+            val summary = entries[i].summary
+            buildString {
+                append(prefixes[i])
+                append(summary.take(allocations[i]))
+                if (allocations[i] < summary.length) {
+                    append(summaryTruncationMarker())
+                }
+            }
+        }
+        return head + section + body
+    }
+
+    private fun summaryTruncationMarker(): String =
+        "\n  …[summary truncated to fit the coordinator budget]"
+
+    companion object {
+        /**
+         * Hard budget for [toCoordinatorText]: 6 slices x 4,000
+         * summary chars (24,000) + 2,000 for the ledger/headers.
+         * AgentEngine.toolResultCap gives delegate_slices a
+         * 28,000 wire cap so this text (plus the wiring's
+         * staging line) reaches the coordinator whole.
+         */
+        const val COORDINATOR_TEXT_BUDGET_CHARS = 26_000
     }
 }
 

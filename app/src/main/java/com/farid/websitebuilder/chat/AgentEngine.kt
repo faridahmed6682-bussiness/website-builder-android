@@ -5268,11 +5268,20 @@ class AgentEngine(
          * follow. Stored/history copies keep their smaller caps;
          * only the live wire result is whole, and wire pruning
          * stubs it in later rounds like any large result.
+         *
+         * delegate_slices likewise: a full batch is 6 slices x
+         * 4,000-char summaries = 24,000 chars before the merge
+         * ledger and slice headers, so the generic 6k cap cut the
+         * result mid-summary and the coordinator never saw which
+         * files merged or were held back. 28k clears the 26k
+         * coordinator-text budget (DelegateResult) plus the
+         * staging-path line the wiring appends.
          */
         internal fun toolResultCap(toolName: String, configured: Int): Int =
             when (toolName) {
                 ToolDefs.READ_SKILL -> maxOf(configured, 33_000)
                 ToolDefs.LIST_SKILLS -> maxOf(configured, 8_000)
+                ToolDefs.DELEGATE_SLICES -> maxOf(configured, 28_000)
                 else -> configured
             }
 

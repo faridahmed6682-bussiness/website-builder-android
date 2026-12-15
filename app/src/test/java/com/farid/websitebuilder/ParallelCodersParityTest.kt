@@ -4,6 +4,7 @@ import com.farid.websitebuilder.agents.AgentRole
 import com.farid.websitebuilder.agents.DEFAULT_BATCH_TOKEN_BUDGET
 import com.farid.websitebuilder.agents.DelegateEventKind
 import com.farid.websitebuilder.agents.DelegateRequest
+import com.farid.websitebuilder.agents.DelegateResult
 import com.farid.websitebuilder.agents.MAX_ACCEPTANCE_CHARS
 import com.farid.websitebuilder.agents.MAX_ARCHITECTURE_CHARS
 import com.farid.websitebuilder.agents.MAX_DEPENDS_ON
@@ -18,13 +19,16 @@ import com.farid.websitebuilder.agents.MIN_SLICES
 import com.farid.websitebuilder.agents.MergeOutcome
 import com.farid.websitebuilder.agents.SliceMerger
 import com.farid.websitebuilder.agents.SliceOutcome
+import com.farid.websitebuilder.agents.SliceResult
 import com.farid.websitebuilder.agents.SliceRunner
 import com.farid.websitebuilder.agents.SliceSpec
 import com.farid.websitebuilder.agents.SliceStatus
+import com.farid.websitebuilder.agents.StopReason
 import com.farid.websitebuilder.agents.SubagentEngine
 import com.farid.websitebuilder.agents.isToolAllowed
 import com.farid.websitebuilder.agents.sliceTokenReservation
 import com.farid.websitebuilder.agents.validateDelegateRequest
+import com.farid.websitebuilder.chat.AgentEngine
 import com.farid.websitebuilder.chat.ToolDefs
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.core.JsonValue
@@ -372,6 +376,71 @@ class ParallelCodersParityTest {
             },
         )
         assertTrue(result.toCoordinatorText().contains("Held back"))
+    }
+
+    @Test
+    fun coordinatorTextKeepsLedgerVisibleForFullBatch() {
+        // NO-GO regression: 6 slices x 4,000-char summaries under
+        // the generic 6k tool cap truncated the result before
+        // the merge ledger, hiding held-back files.
+        fun batch(summaryChars: Int): DelegateResult =
+            DelegateResult(
+                slices = (1..6).map { i ->
+                    val tail = "-end-$i"
+                    SliceResult(
+                        id = "s$i",
+                        role = AgentRole.CODER,
+                        status = SliceStatus.DONE,
+                        stopReason = StopReason.COMPLETED,
+                        summary = "x".repeat(summaryChars - tail.length) + tail,
+                        filesWritten = listOf("src/f$i.ts"),
+                        filesMerged = if (i == 6) {
+                            emptyList()
+                        } else {
+                            listOf("src/f$i.ts")
+                        },
+                        filesHeldBack = if (i == 6) {
+                            listOf("src/held.ts")
+                        } else {
+                            emptyList()
+                        },
+                    )
+                },
+            )
+        val cap = AgentEngine.toolResultCap(ToolDefs.DELEGATE_SLICES, 6_000)
+        assertTrue("delegate cap $cap < 26k", cap >= 26_000)
+        val text = batch(4_000).toCoordinatorText()
+        assertTrue(text.length <= DelegateResult.COORDINATOR_TEXT_BUDGET_CHARS)
+        // Whole at the wire cap: no truncation note, ledger and
+        // every summary tail visible, ledger before summaries.
+        assertEquals(text, AgentEngine.truncateToolResult(text, cap))
+        assertTrue(text.contains("Held back"))
+        assertTrue(text.contains("src/held.ts"))
+        assertTrue(
+            text.indexOf("Held back") < text.indexOf("Summaries:"),
+        )
+        for (i in 1..6) {
+            assertTrue("slice $i header", text.contains("[s$i] coder done"))
+            assertTrue("slice $i summary tail", text.contains("-end-$i"))
+        }
+        // Oversize summaries share the leftover budget fairly:
+        // the total stays bounded and the ledger stays first.
+        val oversize = batch(8_000).toCoordinatorText()
+        assertTrue(
+            oversize.length <= DelegateResult.COORDINATOR_TEXT_BUDGET_CHARS,
+        )
+        assertTrue(oversize.contains("src/held.ts"))
+        assertTrue(
+            oversize.indexOf("Held back") <
+                oversize.indexOf("Summaries:"),
+        )
+        for (i in 1..6) {
+            assertTrue(
+                "slice $i summary start",
+                oversize.contains("[s$i] xxxx"),
+            )
+        }
+        assertTrue(oversize.contains("summary truncated"))
     }
 
     @Test
