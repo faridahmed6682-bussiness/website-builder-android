@@ -59,6 +59,7 @@ import com.farid.websitebuilder.chat.WorkspaceSubagent
 import com.farid.websitebuilder.connectors.GhImportFile
 import com.farid.websitebuilder.connectors.GitHubImportSink
 import com.farid.websitebuilder.connectors.GitHubToolExecutor
+import com.farid.websitebuilder.connectors.WhatsAppToolExecutor
 import com.farid.websitebuilder.connectors.envTemplateHasRealValues
 import com.farid.websitebuilder.connectors.isEnvTemplatePath
 import com.farid.websitebuilder.connectors.GoogleToolExecutor
@@ -158,6 +159,10 @@ import com.farid.websitebuilder.net.ToolCall as WireToolCall
  *  - github: `github_*` tools -> connectors/GitHubToolExecutor over the
  *    encrypted connector token (one-click device flow or PAT); offered
  *    only while connected, never to subagent slices;
+ *  - whatsapp: `whatsapp_*` tools -> connectors/WhatsAppToolExecutor
+ *    over the server's /api/whatsapp/… endpoints (Firebase Bearer +
+ *    pairing header); offered only while server-confirmed connected,
+ *    never to subagent slices, never a browser substitute;
  *  - question: `ask_question` records the pending question and returns
  *    null, so the turn ends `question_pending` and App/AgentWorkService
  *    surface it as the needs-input bubble + notification (A6 path).
@@ -1584,6 +1589,11 @@ object Wiring {
         // Google read tools, advertised only for connected
         // connectors (engine reads toolDefs() per turn).
         google = googleHandler(context),
+        // WhatsApp tools: advertised only while WhatsApp is
+        // server-confirmed connected for the signed-in account
+        // (engine checks isAvailable per turn; executor
+        // re-checks and fences reads at call time).
+        whatsapp = WhatsAppToolExecutor(context),
         // Bundled skills (slice H): read_skill/list_skills +
         // trigger injection + frontend-design gate.
         skillStore = SkillStore.fromContext(context),

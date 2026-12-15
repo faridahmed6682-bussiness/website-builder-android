@@ -18,6 +18,8 @@ import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.net.Http
 import com.google.firebase.auth.FirebaseAuth
 import java.io.IOException
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +27,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -41,6 +44,18 @@ import okhttp3.RequestBody.Companion.toRequestBody
  *   GET  /api/whatsapp/pairing/status
  *   POST /api/whatsapp/pairing/start       {"phone":"8801…"}
  *   POST /api/whatsapp/pairing/disconnect  {}
+ *
+ * EVERY /api/whatsapp/… call (pairing + the whatsapp_* tools in
+ * WhatsAppTools.kt) is authenticated the same way: the signed-in
+ * account's Firebase ID token as `Authorization: Bearer …` AND
+ * the site pairing id as `x-nexus-pairing`. Both, always — the
+ * Bearer token proves the Firebase account, the pairing id binds
+ * the call to this device's site session. Signed out, unpaired,
+ * or token-unavailable = no network call at all (fail closed),
+ * never an anonymous request the server might attribute to a
+ * shared slot. The token is fetched fresh per call, never
+ * logged/stored, and a 401 retries once with a force-refreshed
+ * token (cached near-expiry token, same uid only).
  *
  * Expected JSON (any of the alias fields is accepted):
  *   {"success":true,"state":"connected","phone":"8801…"}
@@ -346,11 +361,90 @@ class WhatsAppPairingStore(context: Context) {
 }
 
 /**
- * Pairing-endpoint client. Same origin + pairing header discipline as
- * [SiteClient]: the `x-nexus-pairing` header is attached only when a
- * Firebase user is signed in AND the stored pairing belongs to them.
+ * Auth headers for one /api/whatsapp/… call, or null when the
+ * call must not be made: BOTH the Firebase Bearer token and the
+ * site pairing id are required, and both must be header-safe
+ * (a whitespace/control-bearing value would be header injection
+ * or an OkHttp exception echoing the value). Pure; unit-tested.
  */
-class WhatsAppPairingClient(
+internal fun whatsAppAuthHeaders(
+    idToken: String?,
+    pairingId: String?,
+): Map<String, String>? {
+    val token = idToken?.trim().orEmpty()
+    val pairing = pairingId?.trim().orEmpty()
+    fun headerSafe(value: String): Boolean =
+        value.isNotEmpty() && value.length <= 8_192 &&
+            value.none { it.code < 0x21 || it.code == 0x7F }
+    if (!headerSafe(token) || token.length < 20 ||
+        !token.all { it.isLetterOrDigit() || it in "._~+/=-" }
+    ) {
+        return null
+    }
+    if (!headerSafe(pairing)) return null
+    return mapOf(
+        "Authorization" to "Bearer $token",
+        SiteClient.PAIRING_HEADER to pairing,
+    )
+}
+
+/**
+ * Fresh Firebase ID token for the signed-in user, or null when
+ * signed out / unavailable / the account switched while the
+ * token was being fetched (a token for account B must never
+ * ride with account A's pairing id). Never log the value.
+ */
+internal suspend fun whatsAppFirebaseIdToken(
+    forceRefresh: Boolean = false,
+): String? {
+    val user = runCatching {
+        FirebaseAuth.getInstance().currentUser
+    }.getOrNull() ?: return null
+    val uid = user.uid.takeIf { it.isNotBlank() } ?: return null
+    val token = try {
+        suspendCancellableCoroutine<String?> { cont ->
+            user.getIdToken(forceRefresh)
+                .addOnSuccessListener { result ->
+                    if (cont.isActive) cont.resume(result.token)
+                }
+                .addOnFailureListener { error ->
+                    if (cont.isActive) cont.resumeWithException(error)
+                }
+                .addOnCanceledListener {
+                    if (cont.isActive) cont.resume(null)
+                }
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null
+    }
+    if (whatsAppCurrentUid() != uid) return null
+    return token?.takeIf { it.isNotBlank() }
+}
+
+/** Plain-words failure of an authed /api/whatsapp/… call. */
+internal class WhatsAppServerException(message: String) :
+    Exception(message)
+
+/** One authed server reply: HTTP code + parsed JSON object. */
+internal data class WhatsAppServerReply(
+    val httpCode: Int,
+    val json: Map<String, Any?>?,
+)
+
+/**
+ * Shared authenticated transport for every /api/whatsapp/…
+ * endpoint (pairing + chats/messages/send). Same origin
+ * discipline as [SiteClient]; see [whatsAppAuthHeaders] for the
+ * both-headers-always rule. Throws [WhatsAppServerException]
+ * with a plain-words message when the call must not / could
+ * not be made; HTTP error replies are returned, not thrown, so
+ * callers can map 404 (endpoint absent) / 401 / not-connected
+ * honestly. [capturedUid] is the account the call was checked
+ * under; a switch mid-call discards the reply.
+ */
+internal class WhatsAppAuthedClient(
     private val context: Context,
     baseUrl: String = SiteClient.DEFAULT_BASE_URL,
 ) {
@@ -362,6 +456,133 @@ class WhatsAppPairingClient(
             "Site base URL must not contain a query or fragment"
         }
     }
+
+    suspend fun request(
+        method: String,
+        path: String,
+        jsonBody: String?,
+    ): WhatsAppServerReply {
+        val uid = whatsAppCurrentUid()
+        if (whatsAppSignInRequired(uid)) {
+            throw WhatsAppServerException(
+                "Sign in first, then connect WhatsApp.",
+            )
+        }
+        val pairingId = uid?.let {
+            runCatching { SiteClient(context).pairingIdFor(it) }
+                .getOrNull()
+        }
+        if (pairingId.isNullOrBlank()) {
+            throw WhatsAppServerException(
+                "Sign in to the site first, then connect WhatsApp.",
+            )
+        }
+        var reply = requestOnce(method, path, jsonBody, pairingId, uid)
+        if (reply.httpCode == 401) {
+            // Cached near-expiry ID token: one force-refreshed
+            // retry, same account only (AuthManager pattern).
+            // A 401 means the server did not process the call,
+            // so retrying a send cannot duplicate it.
+            if (whatsAppCurrentUid() == uid) {
+                reply = requestOnce(
+                    method, path, jsonBody, pairingId, uid,
+                    forceRefreshToken = true,
+                )
+            }
+        }
+        if (whatsAppCurrentUid() != uid) {
+            throw WhatsAppServerException(
+                "The signed-in account changed during the " +
+                    "WhatsApp request, so its result was " +
+                    "discarded. Try again.",
+            )
+        }
+        return reply
+    }
+
+    private suspend fun requestOnce(
+        method: String,
+        path: String,
+        jsonBody: String?,
+        pairingId: String,
+        uid: String?,
+        forceRefreshToken: Boolean = false,
+    ): WhatsAppServerReply {
+        val headers = whatsAppAuthHeaders(
+            whatsAppFirebaseIdToken(forceRefreshToken),
+            pairingId,
+        ) ?: throw WhatsAppServerException(
+            "Sign in first, then connect WhatsApp.",
+        )
+        if (whatsAppCurrentUid() != uid) {
+            throw WhatsAppServerException(
+                "The signed-in account changed during the " +
+                    "WhatsApp request, so its result was " +
+                    "discarded. Try again.",
+            )
+        }
+        return withContext(Dispatchers.IO) {
+            val builder = Request.Builder()
+                .url(base + path)
+                .header("Accept", "application/json")
+            for ((name, value) in headers) builder.header(name, value)
+            if (method == "POST") {
+                builder.post(
+                    (jsonBody ?: "{}").toRequestBody(JSON_MEDIA_TYPE),
+                )
+            }
+            try {
+                Http.standard.newCall(builder.build()).execute()
+                    .use { resp ->
+                        // Capped read, same guard as SiteClient.
+                        val text = runCatching {
+                            resp.peekBody(MAX_JSON_BYTES).string()
+                        }.getOrNull().orEmpty()
+                        WhatsAppServerReply(
+                            resp.code,
+                            Json.parseObjectOrNull(text),
+                        )
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                throw WhatsAppServerException(
+                    "Could not reach the server — check the " +
+                        "internet and try again.",
+                )
+            } catch (e: WhatsAppServerException) {
+                throw e
+            } catch (e: Exception) {
+                // A malformed reply/URL must surface as a plain
+                // failure, never crash the caller's coroutine.
+                // (No exception text: it can echo header values.)
+                throw WhatsAppServerException(
+                    "Could not reach WhatsApp on the server — " +
+                        "please try again.",
+                )
+            }
+        }
+    }
+
+    private companion object {
+        val JSON_MEDIA_TYPE =
+            "application/json; charset=utf-8".toMediaType()
+        const val MAX_JSON_BYTES = 512L * 1024
+    }
+}
+
+/**
+ * Pairing-endpoint client. Every call carries the Firebase
+ * Bearer token + site pairing header via [WhatsAppAuthedClient]
+ * — status included: pairing state is per-account, so a
+ * signed-out status probe would be meaningless (and must never
+ * read another account's session).
+ */
+class WhatsAppPairingClient(
+    context: Context,
+    baseUrl: String = SiteClient.DEFAULT_BASE_URL,
+) {
+    private val client = WhatsAppAuthedClient(context, baseUrl)
 
     suspend fun status(): WhatsAppPairingState =
         call("GET", "/api/whatsapp/pairing/status", null)
@@ -390,7 +611,6 @@ class WhatsAppPairingClient(
             "POST",
             "/api/whatsapp/pairing/start",
             Json.stringify(mapOf("phone" to phoneDigits)),
-            requireAuth = true,
         )
     }
 
@@ -405,7 +625,6 @@ class WhatsAppPairingClient(
         }
         return call(
             "POST", "/api/whatsapp/pairing/disconnect", "{}",
-            requireAuth = true,
         )
     }
 
@@ -413,59 +632,15 @@ class WhatsAppPairingClient(
         method: String,
         path: String,
         jsonBody: String?,
-        requireAuth: Boolean = false,
-    ): WhatsAppPairingState = withContext(Dispatchers.IO) {
-        val builder = Request.Builder()
-            .url(base + path)
-            .header("Accept", "application/json")
-        val uid = whatsAppCurrentUid()
-        val pairingId = uid?.let {
-            runCatching { SiteClient(context).pairingIdFor(it) }
-                .getOrNull()
-        }
-        // Slice I: start/disconnect need the pairing header that
-        // attributes the session to this account; without it the
-        // request would be anonymous even while signed in.
-        if (requireAuth && pairingId.isNullOrBlank()) {
-            return@withContext WhatsAppPairingState.Failed(
-                "Sign in first, then connect WhatsApp.",
-            )
-        }
-        pairingId?.let { builder.header(SiteClient.PAIRING_HEADER, it) }
-        if (method == "POST") {
-            builder.post(
-                (jsonBody ?: "{}").toRequestBody(JSON_MEDIA_TYPE),
-            )
-        }
-        try {
-            Http.standard.newCall(builder.build()).execute().use { resp ->
-                // Capped read, same guard as SiteClient (audit M8).
-                val text = runCatching {
-                    resp.peekBody(MAX_JSON_BYTES).string()
-                }.getOrNull().orEmpty()
-                parseWhatsAppPairingResponse(
-                    resp.code,
-                    Json.parseObjectOrNull(text),
-                )
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: IOException) {
-            WhatsAppPairingState.Failed(
-                "Could not reach the server — check the internet and try again.",
-            )
-        } catch (e: Exception) {
-            // A malformed reply/URL must surface as a plain failure,
-            // never crash the dialog's coroutine.
-            WhatsAppPairingState.Failed(
-                "Could not check WhatsApp pairing — please try again.",
-            )
-        }
-    }
-
-    private companion object {
-        val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        const val MAX_JSON_BYTES = 256L * 1024
+    ): WhatsAppPairingState = try {
+        val reply = client.request(method, path, jsonBody)
+        parseWhatsAppPairingResponse(reply.httpCode, reply.json)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: WhatsAppServerException) {
+        WhatsAppPairingState.Failed(
+            e.message ?: "Could not check WhatsApp pairing.",
+        )
     }
 }
 
