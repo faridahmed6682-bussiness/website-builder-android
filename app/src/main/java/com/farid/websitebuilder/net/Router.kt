@@ -1222,60 +1222,58 @@ class Router(
                                         usage = result.usage,
                                     )
                                 }
-                                recordSuccess(
-                                    stateId = stateId,
-                                    quotaId = quotaParkId(stateId, provider.id, model),
-                                    modelId = modelParkId(provider.id, model),
-                                    attemptStartMs = attemptStartMs,
-                                )
-                                recordUsageAttempt(
-                                    provider, model, key,
-                                    usage = result.usage,
-                                    success = true,
-                                    responseModel = result.model,
-                                )
                                 // X-Free-Lane credit: the server
                                 // walk may serve a different lane
                                 // than the requested free:<lane>.
-                                // Credit the served lane (clear a
-                                // park predating this attempt, label
-                                // the result with it) instead of
-                                // the requested one. Client already
-                                // validated the header against the
-                                // registry; trains labelling stays
+                                // Resolve the effective served lane
+                                // BEFORE recording success and
+                                // credit ONLY that lane: crediting
+                                // the requested lane first cleared
+                                // its park and stamped its
+                                // lastUsedMs for a turn it never
+                                // served. Client already validated
+                                // the header against the registry;
+                                // trains labelling stays
                                 // conservative (provider-level).
                                 val servedLane = result.servedLane
                                     ?.takeIf {
                                         provider.id ==
                                             Providers.SITE_FREE.id
                                     }
-                                if (servedLane != null &&
-                                    "free:$servedLane" != model
-                                ) {
-                                    val servedStateId =
+                                val effectiveModel = servedLane
+                                    ?.let { "free:$it" } ?: model
+                                val effectiveStateId =
+                                    if (effectiveModel != model) {
                                         laneStateId(
-                                            provider,
-                                            "free:$servedLane",
+                                            provider, effectiveModel,
                                         )
-                                    recordSuccess(
-                                        stateId = servedStateId,
-                                        quotaId = quotaParkId(
-                                            servedStateId,
-                                            provider.id,
-                                            "free:$servedLane",
-                                        ),
-                                        modelId = modelParkId(
-                                            provider.id,
-                                            "free:$servedLane",
-                                        ),
-                                        attemptStartMs = attemptStartMs,
-                                    )
-                                }
+                                    } else {
+                                        stateId
+                                    }
+                                recordSuccess(
+                                    stateId = effectiveStateId,
+                                    quotaId = quotaParkId(
+                                        effectiveStateId,
+                                        provider.id,
+                                        effectiveModel,
+                                    ),
+                                    modelId = modelParkId(
+                                        provider.id, effectiveModel,
+                                    ),
+                                    attemptStartMs = attemptStartMs,
+                                )
+                                // S10 usage, credited to the lane
+                                // that actually served (F6c).
+                                recordUsageAttempt(
+                                    provider, effectiveModel, key,
+                                    usage = result.usage,
+                                    success = true,
+                                    responseModel = result.model,
+                                )
                                 return RoutedResult(
                                     result = result,
                                     providerId = provider.id,
-                                    model = servedLane
-                                        ?.let { "free:$it" } ?: model,
+                                    model = effectiveModel,
                                     keyId = key?.id,
                                     attempts = attempts,
                                     usedKeylessLane = provider.keyless,

@@ -1,11 +1,14 @@
 package com.farid.websitebuilder
 
+import com.farid.websitebuilder.net.ApiException
 import com.farid.websitebuilder.net.ChatMessage
+import com.farid.websitebuilder.net.ChatRequest
 import com.farid.websitebuilder.net.CooldownStore
 import com.farid.websitebuilder.net.KeySource
 import com.farid.websitebuilder.net.ModelRef
 import com.farid.websitebuilder.net.NoProviderAvailableException
 import com.farid.websitebuilder.net.OpenAiCompatClient
+import com.farid.websitebuilder.net.ProviderConfig
 import com.farid.websitebuilder.net.Providers
 import com.farid.websitebuilder.net.Router
 import com.farid.websitebuilder.net.TaskClass
@@ -44,9 +47,12 @@ import org.junit.Test
  *    walk, and no tool-marker bare retry on upstream_bad_request
  *    even though its message names tool_choice;
  *  - error.code is retained on ApiException; X-Free-Lane/Model
- *    credit the served lane; lane priorities match the site
- *    registry (agnes 66/chat 106, kilo 63, tokenharbor 64,
- *    xkiro 65).
+ *    credit ONLY the served lane (requested lane park/lastUsed
+ *    untouched); error.code and X-Free-Model drop credential
+ *    echoes (key / anon key / pairing header value), overlong
+ *    and sentence-shaped values; lane priorities match the
+ *    site registry (agnes 66/chat 106, kilo 63, tokenharbor
+ *    64, xkiro 65).
  *
  * No network: scripted OkHttp interceptor, fake clock, no keys.
  * The pairing value below is an obvious test fixture.
@@ -120,7 +126,7 @@ class SiteFreeWireContractTest {
                     if (provider.id == Providers.SITE_FREE.id) {
                         provider.copy(
                             extraHeaders = provider.extraHeaders +
-                                ("x-nexus-pairing" to "test-pairing-id"),
+                                ("x-nexus-pairing" to PAIRING_ID),
                         )
                     } else {
                         provider
@@ -174,7 +180,7 @@ class SiteFreeWireContractTest {
                 "/api/free/chat/completions",
             request.url,
         )
-        assertEquals("test-pairing-id", request.pairing)
+        assertEquals(PAIRING_ID, request.pairing)
         assertTrue(request.body.contains("\"free:zai\""))
         // Site free-lane cap, not the client 131072 ceiling and
         // not the caller's 200000.
@@ -475,6 +481,56 @@ class SiteFreeWireContractTest {
     }
 
     @Test
+    fun xFreeLaneCreditsOnlyServedLaneNotRequested() {
+        val harness = Harness()
+        // Served lane: a park predating the attempt is cleared
+        // and lastUsedMs is stamped by the credit.
+        harness.cooldowns.entry("lane:site-free:agnes")
+            .cooldownUntilMs = NOW + HOUR
+        // Requested lane (free:zai): expired parks are sentinels
+        // (the candidate is still attempted because they have
+        // expired; lastUsedMs keeps prune from evicting them).
+        // Crediting the requested lane would clear all three to
+        // 0 and stamp lastUsedMs = NOW for a turn zai never
+        // served — none of that may happen.
+        val requestedIds = listOf(
+            "lane:site-free:zai",
+            "quota:lane:site-free:zai:site-free:free:zai",
+            "model:site-free:free:zai",
+        )
+        for (id in requestedIds) {
+            harness.cooldowns.entry(id).apply {
+                cooldownUntilMs = NOW - 1_000L
+                cooldownSetMs = NOW - 2_000L
+                lastUsedMs = NOW - HOUR
+            }
+        }
+        harness.transport.enqueue(
+            200, SSE_OK,
+            mapOf(
+                "X-Free-Lane" to "agnes",
+                "X-Free-Model" to "agnes-2.0-flash",
+            ),
+        )
+        val result = harness.chat()
+        assertEquals("free:agnes", result.model)
+        assertFalse(
+            harness.cooldowns.isParked("lane:site-free:agnes", NOW),
+        )
+        assertEquals(
+            NOW,
+            harness.cooldowns.entry("lane:site-free:agnes")
+                .lastUsedMs,
+        )
+        for (id in requestedIds) {
+            val entry = harness.cooldowns.entry(id)
+            assertEquals(id, NOW - 1_000L, entry.cooldownUntilMs)
+            assertEquals(id, NOW - 2_000L, entry.cooldownSetMs)
+            assertEquals(id, NOW - HOUR, entry.lastUsedMs)
+        }
+    }
+
+    @Test
     fun xFreeLaneUnknownHeaderIgnored() {
         val harness = Harness()
         harness.transport.enqueue(
@@ -483,6 +539,166 @@ class SiteFreeWireContractTest {
         val result = harness.chat()
         assertEquals("free:zai", result.model)
         assertEquals(null, result.result.servedLane)
+    }
+
+    /** Site-free provider as Wiring builds it: pairing header. */
+    private fun siteFreeProvider(
+        anonKey: String? = null,
+    ): ProviderConfig = Providers.SITE_FREE.copy(
+        extraHeaders = Providers.SITE_FREE.extraHeaders +
+            ("x-nexus-pairing" to PAIRING_ID),
+        anonKey = anonKey,
+    )
+
+    /** One direct client error carrying [code] as error.code. */
+    private fun directError(
+        provider: ProviderConfig,
+        apiKey: String?,
+        code: String,
+        message: String = "lane failed",
+    ): ApiException {
+        val transport = Transport()
+        transport.enqueue(
+            502,
+            """{"error":{"message":"$message","code":"$code"}}""",
+        )
+        val client = OpenAiCompatClient(
+            provider, transport.client, transport.client,
+        )
+        val model = if (provider.id == Providers.SITE_FREE.id) {
+            "free:zai"
+        } else {
+            "test-model"
+        }
+        return assertThrows(ApiException::class.java) {
+            runBlocking {
+                client.streamSuspend(
+                    ChatRequest(
+                        model = model,
+                        messages = listOf(ChatMessage.user("hi")),
+                    ),
+                    apiKey,
+                )
+            }
+        }
+    }
+
+    /** One direct site-free success carrying [header] as X-Free-Model. */
+    private fun directServedModel(
+        provider: ProviderConfig,
+        apiKey: String?,
+        header: String,
+    ): String? {
+        val transport = Transport()
+        transport.enqueue(
+            200, SSE_OK,
+            mapOf(
+                "X-Free-Lane" to "agnes",
+                "X-Free-Model" to header,
+            ),
+        )
+        val client = OpenAiCompatClient(
+            provider, transport.client, transport.client,
+        )
+        return runBlocking {
+            client.streamSuspend(
+                ChatRequest(
+                    model = "free:zai",
+                    messages = listOf(ChatMessage.user("hi")),
+                ),
+                apiKey,
+            )
+        }.servedModel
+    }
+
+    @Test
+    fun errorCodeDropsCredentialEchoesOverlongAndSentenceShapes() {
+        // Positive control: a real exhaustion code is retained.
+        assertEquals(
+            "upstream_error",
+            directError(siteFreeProvider(), null, "upstream_error")
+                .errorCode,
+        )
+        // Credential echoes are token-shaped and short, so only
+        // the credential check can drop them: own key, pairing
+        // header value (apiKey is null on keyless site-free),
+        // and anon key, exact and embedded.
+        val cases = listOf(
+            Triple(Providers.GEMINI, API_KEY, API_KEY),
+            Triple(Providers.GEMINI, API_KEY, "err_$API_KEY"),
+            Triple(siteFreeProvider(), null, PAIRING_ID),
+            Triple(siteFreeProvider(), null, "err-$PAIRING_ID"),
+            Triple(
+                siteFreeProvider(), null, PAIRING_ID.uppercase(),
+            ),
+            Triple(
+                siteFreeProvider(anonKey = ANON_KEY), null, ANON_KEY,
+            ),
+            // Overlong and sentence-shaped codes are dropped too.
+            Triple(siteFreeProvider(), null, "a".repeat(65)),
+            Triple(
+                siteFreeProvider(), null,
+                "The free lane is busy right now.",
+            ),
+            Triple(
+                siteFreeProvider(), null,
+                "rate limit exceeded, retry later!",
+            ),
+        )
+        for ((provider, apiKey, code) in cases) {
+            val e = directError(provider, apiKey, code)
+            assertEquals(code, null, e.errorCode)
+            assertFalse(code, e.body.contains(code))
+            assertFalse(code, (e.message ?: "").contains(code))
+        }
+        // A pairing echo in the message itself is scrubbed, while
+        // the legitimate code beside it is still retained.
+        val scrubbed = directError(
+            siteFreeProvider(), null, "upstream_error",
+            message = "pairing $PAIRING_ID rejected",
+        )
+        assertEquals("upstream_error", scrubbed.errorCode)
+        assertFalse(scrubbed.body.contains(PAIRING_ID))
+        assertFalse((scrubbed.message ?: "").contains(PAIRING_ID))
+    }
+
+    @Test
+    fun xFreeModelDropsCredentialEchoesOverlongAndSentenceShapes() {
+        // Positive control: a model-id-shaped header is retained.
+        assertEquals(
+            "meta-llama/llama-3.3-70b-instruct:free",
+            directServedModel(
+                siteFreeProvider(), null,
+                "meta-llama/llama-3.3-70b-instruct:free",
+            ),
+        )
+        val cases = listOf(
+            Triple(siteFreeProvider(), API_KEY, API_KEY),
+            Triple(
+                siteFreeProvider(), API_KEY, "model-$API_KEY-v1",
+            ),
+            Triple(siteFreeProvider(), null, PAIRING_ID),
+            Triple(
+                siteFreeProvider(), null, "model-$PAIRING_ID-v1",
+            ),
+            Triple(
+                siteFreeProvider(), null, PAIRING_ID.uppercase(),
+            ),
+            Triple(
+                siteFreeProvider(anonKey = ANON_KEY), null, ANON_KEY,
+            ),
+            Triple(siteFreeProvider(), null, "m".repeat(201)),
+            Triple(
+                siteFreeProvider(), null,
+                "The upstream model is busy right now.",
+            ),
+        )
+        for ((provider, apiKey, header) in cases) {
+            assertEquals(
+                header, null,
+                directServedModel(provider, apiKey, header),
+            )
+        }
     }
 
     @Test
@@ -519,6 +735,10 @@ class SiteFreeWireContractTest {
         val NOW: Long =
             Instant.parse("2026-12-15T12:00:00Z").toEpochMilli()
         const val HOUR = 60 * 60_000L
+        // Obvious test-fixture credentials, never real values.
+        const val PAIRING_ID = "test-pairing-id"
+        const val API_KEY = "test-api-key-123"
+        const val ANON_KEY = "test-anon-key-456"
         const val SSE_OK =
             "data: {\"choices\":[{\"delta\":" +
                 "{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"

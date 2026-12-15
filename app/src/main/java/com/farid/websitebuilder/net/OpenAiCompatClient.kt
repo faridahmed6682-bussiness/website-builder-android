@@ -272,7 +272,11 @@ data class ChatResult(
      * lane (label + success) instead of the requested one.
      */
     val servedLane: String? = null,
-    /** Site-free only: X-Free-Model (upstream model id), scrubbed. */
+    /**
+     * Site-free only: X-Free-Model (upstream model id), retained
+     * only when model-id-shaped and free of every credential this
+     * client presents (key, anon key, pairing header value).
+     */
     val servedModel: String? = null,
 )
 
@@ -291,7 +295,9 @@ class LocalKeyRefusalException(message: String) :
 
 /**
  * Provider/transport failure. [httpStatus] is null for network/timeout.
- * [body] is already scrubbed of the API key and truncated — safe to show.
+ * [body] is already scrubbed of every presented credential
+ * (key, anon key, pairing/extra-header values) and truncated
+ * — safe to show.
  */
 class ApiException(
     val providerId: String,
@@ -338,7 +344,10 @@ class ApiException(
      * upstream_bad_request decide Router's provider park — the
      * message alone cannot: a lane 429 and a post-walk 429 read
      * alike). Null when absent, non-string, or not token-shaped;
-     * never an echoed credential (dropped if it contains the key).
+     * never an echoed credential (dropped if it contains the
+     * key, the anon key, or any extra-header value — the
+     * site-free pairing credential rides in extraHeaders while
+     * Router passes a null key on keyless lanes).
      */
     val errorCode: String? = null,
 ) : Exception(
@@ -2003,7 +2012,40 @@ class OpenAiCompatClient(
         }
     }
 
-    /** X-Free-Model, site-free only, scrubbed + bounded. */
+    /**
+     * Every credential value this client may present: the
+     * caller's key (own-key lanes), [ProviderConfig.anonKey]
+     * (keyless lanes), and every extra-header value. The
+     * site-free pairing credential rides in extraHeaders
+     * (injected by Wiring) while Router passes a null key on
+     * keyless lanes, so checking the key alone let a pairing
+     * echo through `error.code` / X-Free-Model. Non-credential
+     * header values (OpenRouter referer/title) are treated the
+     * same: dropping/scrubbing a value that echoes one loses
+     * only a label, never a turn.
+     */
+    private fun credentialValues(apiKey: String?): List<String> =
+        (listOfNotNull(apiKey, provider.anonKey) +
+            provider.extraHeaders.values)
+            .filter { it.isNotBlank() }
+            .distinct()
+
+    private fun containsCredential(
+        text: String,
+        apiKey: String?,
+    ): Boolean = credentialValues(apiKey).any {
+        // Case-insensitive: the pairing id is hex, so an
+        // upper-cased echo is the same credential.
+        text.contains(it, ignoreCase = true)
+    }
+
+    /**
+     * X-Free-Model, site-free only: bounded, model-id-shaped
+     * (no whitespace/sentence punctuation), and dropped — not
+     * merely scrubbed to "***" — when it echoes any credential
+     * in [credentialValues] or scrubbing would change it
+     * (encoded echo, known key shape).
+     */
     private fun servedModelFrom(
         response: Response,
         apiKey: String?,
@@ -2011,16 +2053,23 @@ class OpenAiCompatClient(
         if (provider.id != Providers.SITE_FREE.id) return null
         val model = response.header("X-Free-Model")?.trim()
             ?.takeIf { it.isNotEmpty() && it.length <= 200 }
-            ?.takeIf { it.none { c -> c.isISOControl() } }
+            ?.takeIf {
+                it.all { c ->
+                    c.isLetterOrDigit() || c in "-._/:@+~"
+                }
+            }
             ?: return null
-        return scrub(model, apiKey).takeIf { it.isNotBlank() }
+        if (containsCredential(model, apiKey)) return null
+        return model.takeIf { scrub(it, apiKey) == it }
     }
 
     /**
      * Retained `error.code`: short token-shaped strings only
      * (letters/digits/underscore/dot/dash). Anything else — a
-     * sentence, a nested shape, an echoed key — is dropped, so
-     * the code is always safe to compare and to show.
+     * sentence, an overlong string, a nested shape, an echoed
+     * credential (key, anon key, or pairing/extra-header
+     * value) — is dropped, so the code is always safe to
+     * compare and to show.
      */
     private fun errorCodeFrom(
         errMap: Map<*, *>?,
@@ -2035,9 +2084,7 @@ class OpenAiCompatClient(
         if (!code.all { it.isLetterOrDigit() || it in "_.-" }) {
             return null
         }
-        if (!apiKey.isNullOrBlank() && code.contains(apiKey)) {
-            return null
-        }
+        if (containsCredential(code, apiKey)) return null
         return code
     }
 
@@ -2301,17 +2348,20 @@ class OpenAiCompatClient(
 
     private fun scrub(text: String, apiKey: String?): String {
         var out = text
-        if (!apiKey.isNullOrBlank()) {
-            out = out.replace(apiKey, "***")
+        // Scrub every presented credential, not just the key:
+        // on keyless lanes the pairing/anon credential is the
+        // secret and apiKey is null (see credentialValues).
+        for (credential in credentialValues(apiKey)) {
+            out = out.replace(credential, "***")
             // Pass-4 L3: JSON-escaped / URL-encoded echoes of the
             // same key must not survive scrubbing.
-            val jsonEscaped = MiniJson.stringify(apiKey)
+            val jsonEscaped = MiniJson.stringify(credential)
                 .removeSurrounding("\"", "\"")
-            if (jsonEscaped != apiKey) {
+            if (jsonEscaped != credential) {
                 out = out.replace(jsonEscaped, "***")
             }
-            val urlEncoded = URLEncoder.encode(apiKey, "UTF-8")
-            if (urlEncoded != apiKey) {
+            val urlEncoded = URLEncoder.encode(credential, "UTF-8")
+            if (urlEncoded != credential) {
                 out = out.replace(urlEncoded, "***")
                 out = out.replace(urlEncoded.replace("+", "%20"), "***")
                 // Pass-5 L7: lowercase %xx hex echoes.
@@ -2327,7 +2377,7 @@ class OpenAiCompatClient(
             }
             for (hexFormat in listOf("\\u%04x", "\\u%04X")) {
                 val unicodeEscaped = buildString {
-                    for (c in apiKey) {
+                    for (c in credential) {
                         if (c.isLetterOrDigit() || c in "._~-") {
                             append(c)
                         } else {
@@ -2335,7 +2385,7 @@ class OpenAiCompatClient(
                         }
                     }
                 }
-                if (unicodeEscaped != apiKey) {
+                if (unicodeEscaped != credential) {
                     out = out.replace(unicodeEscaped, "***")
                 }
             }
