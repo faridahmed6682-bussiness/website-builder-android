@@ -1917,7 +1917,36 @@ object Wiring {
                             ) { "Screenshot PNG encoding failed." }
                             out.toByteArray()
                         }
+                        // TOCTOU re-probe immediately before the
+                        // write: capture/encode took time, and a
+                        // target that appeared after the engine's
+                        // probe/card decision must not be silently
+                        // replaced. Only an approved overwrite
+                        // (engine-injected flag; the model cannot
+                        // set it) may replace an existing file.
+                        val overwriteApproved = args.optBoolean(
+                            AgentEngine
+                                .SCREENSHOT_OVERWRITE_APPROVED_ARG,
+                            false,
+                        )
                         val info = withContext(Dispatchers.IO) {
+                            check(
+                                AgentToolPolicy
+                                    .screenshotWriteAllowed(
+                                        targetExistsNow =
+                                            project.exists(path),
+                                        overwriteApproved =
+                                            overwriteApproved,
+                                    ),
+                            ) {
+                                "Screenshot NOT saved: $path " +
+                                    "appeared after it was " +
+                                    "checked, so replacing it " +
+                                    "was never approved. " +
+                                    "Re-issue browse_screenshot " +
+                                    "so the user can approve " +
+                                    "the overwrite."
+                            }
                             project.writeBytes(path, bytes)
                         }
                         "Screenshot saved to ${info.path} " +

@@ -85,7 +85,8 @@ class ConfirmationPolicyBengaliTest {
                 ),
             ),
         )
-        // Site alias spellings card exactly like canonical names.
+        // Site alias spellings card exactly like canonical
+        // names — onto an existing destination only.
         assertTrue(
             ToolDefs.requiresConfirmation(
                 "move",
@@ -94,6 +95,18 @@ class ConfirmationPolicyBengaliTest {
                         """"destination_path":"b.txt",""" +
                         """"overwrite":true}""",
                 ),
+                writeTargetExists = true,
+            ),
+        )
+        assertFalse(
+            ToolDefs.requiresConfirmation(
+                "move",
+                args(
+                    """{"source_path":"a.txt",""" +
+                        """"destination_path":"b.txt",""" +
+                        """"overwrite":true}""",
+                ),
+                writeTargetExists = false,
             ),
         )
         assertFalse(

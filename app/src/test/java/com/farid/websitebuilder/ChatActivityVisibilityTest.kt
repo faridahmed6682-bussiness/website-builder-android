@@ -166,8 +166,9 @@ class ChatActivityVisibilityTest {
         }
         assertTrue(ToolDefs.isSecretPath(".env"))
         assertTrue(ToolDefs.isSecretPath("keys/id_ed25519"))
-        // Move that overwrites cards (destructive); image
-        // generation onto a sensitive path does not.
+        // Move that overwrites an existing destination cards
+        // (destructive); image generation onto a sensitive
+        // path does not.
         assertTrue(
             ToolDefs.requiresConfirmation(
                 "move_file",
@@ -176,6 +177,7 @@ class ChatActivityVisibilityTest {
                         """"destination_path":"src/b.tsx",""" +
                         """"overwrite":true}""",
                 ),
+                writeTargetExists = true,
             ),
         )
         assertFalse(

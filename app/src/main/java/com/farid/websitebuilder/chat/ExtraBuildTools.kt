@@ -277,7 +277,10 @@ object ExtraBuildTools {
      * Confirmation policy (mirrored in ToolDefs.requiresConfirmation;
      * owner order: NO confirmation cards except delete/destructive).
      * Only delete_dir and a move_file that overwrites an existing
-     * destination card. multi_replace (incl. secret/executable
+     * destination card ([writeTargetExists] is the engine's probe
+     * of the destination; overwrite=true onto a missing
+     * destination deletes nothing and never cards). multi_replace
+     * (incl. secret/executable
      * paths) and generate_image (incl. overwrite, gated
      * destination, long prompt after a private read) run straight
      * through; the executor's secret-path refusals stay intact.
@@ -287,11 +290,13 @@ object ExtraBuildTools {
     fun requiresConfirmation(
         name: String,
         args: JsonValue.Obj,
+        writeTargetExists: Boolean = false,
         privateDataRead: Boolean = false,
         outboundCharsBefore: Int = 0,
     ): Boolean = when (canonical(name)) {
         DELETE_DIR -> true
-        MOVE_FILE -> args.optBoolean("overwrite", false)
+        MOVE_FILE ->
+            args.optBoolean("overwrite", false) && writeTargetExists
         else -> false
     }
 

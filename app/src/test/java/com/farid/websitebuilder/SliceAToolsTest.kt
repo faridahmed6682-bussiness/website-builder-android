@@ -560,11 +560,20 @@ class SliceAToolsTest {
             ),
         )
         // Overwriting existing project files with a foreign
-        // repo: card first.
+        // repo: card first — only onto a destination that
+        // exists and is non-empty (engine probe).
         assertTrue(
             ToolDefs.requiresConfirmation(
                 ToolDefs.GITHUB_IMPORT,
                 args("""{"repoUrl":"o/r","overwrite":true}"""),
+                writeTargetExists = true,
+            ),
+        )
+        assertFalse(
+            ToolDefs.requiresConfirmation(
+                ToolDefs.GITHUB_IMPORT,
+                args("""{"repoUrl":"o/r","overwrite":true}"""),
+                writeTargetExists = false,
             ),
         )
         // Sensitive/executable destination alone: no card
