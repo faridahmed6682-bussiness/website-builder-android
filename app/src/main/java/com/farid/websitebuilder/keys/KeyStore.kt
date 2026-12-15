@@ -399,7 +399,6 @@ private fun putPrefsValue(
         is Boolean -> editor.putBoolean(name, value)
         else -> Unit // unknown type: never written by this app
     }
-    return runCatching { editor.commit() }.getOrDefault(false)
 }
 
 /**
@@ -485,16 +484,30 @@ internal class MemoryPrefs : SharedPreferences {
 
     override fun getAll(): Map<String, *> =
         migratedTo?.all ?: synchronized(map) { HashMap(map) }
-    override fun getString(key: String, defValue: String?): String? =
-        migratedTo?.getString(key, defValue)
-            ?: synchronized(map) { map[key] as? String ?: defValue }
-    override fun getStringSet(key: String, defValues: Set<String>?): Set<String>? =
-        migratedTo?.getStringSet(key, defValues)
-            ?: synchronized(map) {
+    // Nullable getters must branch on migratedTo itself, not Elvis
+    // on the result: once migrated, a null from the ESP (key absent
+    // or removed there) is the answer — Elvis would fall through to
+    // the stale pre-migration map and resurrect the deleted value.
+    override fun getString(key: String, defValue: String?): String? {
+        val target = migratedTo
+        return if (target != null) {
+            target.getString(key, defValue)
+        } else {
+            synchronized(map) { map[key] as? String ?: defValue }
+        }
+    }
+    override fun getStringSet(key: String, defValues: Set<String>?): Set<String>? {
+        val target = migratedTo
+        return if (target != null) {
+            target.getStringSet(key, defValues)
+        } else {
+            synchronized(map) {
                 @Suppress("UNCHECKED_CAST")
                 (map[key] as? Set<String>)?.let { HashSet(it) }
                     ?: defValues
             }
+        }
+    }
     override fun getInt(key: String, defValue: Int): Int =
         migratedTo?.getInt(key, defValue)
             ?: synchronized(map) { map[key] as? Int ?: defValue }
@@ -555,7 +568,8 @@ internal class MemoryPrefs : SharedPreferences {
         override fun remove(key: String): SharedPreferences.Editor =
             apply { pending[key] = null }
         override fun clear(): SharedPreferences.Editor = apply { clearAll = true }
-        override fun commit(): Boolean {
+        override fun commit(): Boolean = applyInternal(commit = true)
+        override fun apply() {
             applyInternal(commit = false)
         }
 
@@ -568,10 +582,6 @@ internal class MemoryPrefs : SharedPreferences {
          * the lock (a listener may write back in here).
          */
         private fun applyInternal(commit: Boolean): Boolean {
-            apply()
-            return true
-        }
-        override fun apply() {
             val changed: List<String>
             synchronized(migrationLock) {
                 val target = migratedTo
@@ -585,11 +595,27 @@ internal class MemoryPrefs : SharedPreferences {
                         runCatching { editor.commit() }
                             .getOrDefault(false)
                     } else {
-                        map[key] = value
-                        deleted -= key
+                        editor.apply()
+                        true
                     }
                 }
-                changed = pending.keys.toList()
+                synchronized(map) {
+                    if (clearAll) {
+                        map.clear()
+                        deleted.clear()
+                        clearedAll = true
+                    }
+                    for ((key, value) in pending) {
+                        if (value == null) {
+                            map.remove(key)
+                            deleted += key
+                        } else {
+                            map[key] = value
+                            deleted -= key
+                        }
+                    }
+                    changed = pending.keys.toList()
+                }
             }
             val snapshot = synchronized(listeners) { listeners.toList() }
             for (listener in snapshot) {
@@ -597,6 +623,7 @@ internal class MemoryPrefs : SharedPreferences {
                     listener.onSharedPreferenceChanged(this@MemoryPrefs, key)
                 }
             }
+            return true
         }
     }
 }

@@ -574,20 +574,21 @@ class GeminiLiveClient(
         lease: LiveKeyLease,
     ): LiveConnectOutcome {
         val done = CompletableDeferred<Pair<LiveConnectOutcome, Int>>()
-        val req = Request.Builder()
-            .url(WS_URL)
-            .header("x-goog-api-key", lease.value)
-            .build()
-        val socket = http.newWebSocket(req, object : WebSocketListener() {
         // New generation (H2): every callback from earlier attempts
         // is stale from here on and can neither claim the slot nor
         // clear this attempt's claim.
         val (generation, evicted) = socketClaim.beginAttempt()
         evicted?.let { runCatching { it.cancel() } }
+        val req = Request.Builder()
+            .url(WS_URL)
+            .header("x-goog-api-key", lease.value)
+            .build()
+        val socket = http.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                // A timed-out attempt's late onOpen must not clobber
-                // a newer attempt's socket (or resurrect itself after
-                // its setup already failed/timed out).
+                // Atomic claim for THIS generation (H2): a timed-out
+                // attempt's late onOpen fails the generation check
+                // instead of resurrecting its dead socket over (or
+                // ahead of) a newer attempt's claim.
                 if (done.isCompleted) return
                 if (!socketClaim.claim(webSocket, generation)) return
                 if (!webSocket.send(GeminiLiveProtocol.setupJson(model))) {
