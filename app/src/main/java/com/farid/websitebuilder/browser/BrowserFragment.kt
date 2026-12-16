@@ -676,6 +676,8 @@ class BrowserFragment : Fragment() {
         }
         backButton = Button(context).apply {
             text = "‹"
+            minWidth = 0
+            minimumWidth = 0
             contentDescription = "Back"
             setOnClickListener {
                 if (controller?.closeTopPopup() != true) {
@@ -686,11 +688,15 @@ class BrowserFragment : Fragment() {
         }
         forwardButton = Button(context).apply {
             text = "›"
+            minWidth = 0
+            minimumWidth = 0
             contentDescription = "Forward"
             setOnClickListener { controller?.forwardUser(); refreshNavButtons() }
         }
         val reloadButton = Button(context).apply {
             text = "↻"
+            minWidth = 0
+            minimumWidth = 0
             contentDescription = "Reload"
             setOnClickListener { controller?.reloadUser() }
         }
@@ -712,6 +718,8 @@ class BrowserFragment : Fragment() {
         }
         val goButton = Button(context).apply {
             text = "Go"
+            minWidth = 0
+            minimumWidth = 0
             setOnClickListener { goToAddress() }
         }
         toolbar.addView(backButton)
@@ -964,6 +972,7 @@ class BrowserFragment : Fragment() {
         }
         popupLabel = TextView(context).apply {
             text = "Sign-in window"
+            setTextColor(android.graphics.Color.WHITE)
             isSingleLine = true
             ellipsize = android.text.TextUtils.TruncateAt.END
         }

@@ -1,7 +1,6 @@
 package com.farid.websitebuilder.chat
 
 import com.farid.websitebuilder.core.Json
-import com.farid.websitebuilder.core.JsonValue
 import java.io.File
 
 /**

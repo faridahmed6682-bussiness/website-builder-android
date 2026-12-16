@@ -54,7 +54,7 @@
         android:dataExtractionRules="@xml/data_extraction_rules"
         tools:targetApi="34">
 
-        <!-- AdMob app id (test id until real one is set via ADMOB_APP_ID). -->
+        <!-- AdMob app id: real in release, Google test id in debug. -->
         <meta-data
             android:name="com.google.android.gms.ads.APPLICATION_ID"
             android:value="${admobAppId}" />

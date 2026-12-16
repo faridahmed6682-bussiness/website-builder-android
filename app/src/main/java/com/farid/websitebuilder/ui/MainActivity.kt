@@ -27,7 +27,6 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.EditText
 import android.widget.ListView
 import android.widget.TextView
@@ -713,8 +712,8 @@ class MainActivity : AppCompatActivity() {
         lastNightMode = resources.configuration.uiMode and
             Configuration.UI_MODE_NIGHT_MASK
         setContentView(R.layout.activity_main)
-        // AdMob banner below composer + interstitial preload (test ids
-        // until real AdMob app/units exist; see ads/AdManager.kt).
+        // AdMob banner below composer + interstitial preload (real IDs
+        // in release, Google test IDs in debug; see ads/AdManager.kt).
         AdManager.init(this, findViewById(R.id.adContainer))
 
         drawer = findViewById(R.id.drawerLayout)
@@ -1082,7 +1081,7 @@ class MainActivity : AppCompatActivity() {
                 runCatching { latch.await(2, TimeUnit.SECONDS) }
             }
             commit -> task()
-            else -> persistScope.launch { task() }
+            else -> persistScope.launch { runCatching { task() } }
         }
     }
 
@@ -2674,6 +2673,7 @@ class MainActivity : AppCompatActivity() {
             "Theme (light / dark)",
             "Notification permission",
             "App settings (phone)",
+            "Ad privacy options",
             "Pre-approve file edits (next message) — " +
                 if (currentSessionId in approveEditsNextTurn) {
                     "On"
@@ -2712,7 +2712,8 @@ class MainActivity : AppCompatActivity() {
                             )
                         )
                     }.onFailure { toast("Couldn't open Settings") }
-                    10 -> toggleApproveEdits()
+                    10 -> AdManager.showPrivacyOptions(this)
+                    11 -> toggleApproveEdits()
                 }
             }
             .setNegativeButton(R.string.cancel, null)
@@ -4958,7 +4959,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showTab(position: Int) {
-        if (position != currentTab) AdManager.onTabSwitch(this)
+        if (position != currentTab && position != TAB_KEYS &&
+            position != TAB_CONNECTORS) AdManager.onTabSwitch(this)
         if (position != TAB_BROWSER) browserAutoSurfaced = false
         val previousTab = currentTab
         currentTab = position
@@ -5000,6 +5002,11 @@ class MainActivity : AppCompatActivity() {
         val chatOnly = if (position == TAB_CHAT) View.VISIBLE else View.GONE
         findViewById<View>(R.id.modeScroll).visibility = chatOnly
         findViewById<View>(R.id.composerRow).visibility = chatOnly
+        // No ads next to API-key / connector entry screens.
+        AdManager.setBannerAllowed(
+            findViewById(R.id.adContainer),
+            position != TAB_KEYS && position != TAB_CONNECTORS,
+        )
         // Attachment chips belong to the composer: chat tab only, and
         // only while something is actually attached (picker decides).
         attachmentPicker?.setChatVisible(position == TAB_CHAT)
@@ -5110,14 +5117,12 @@ class MainActivity : AppCompatActivity() {
                 placeholderId = R.id.tvKeysPlaceholder,
                 candidates = listOf(
                     "com.farid.websitebuilder.keys.KeysFragment",
-                    "com.farid.websitebuilder.ui.KeysFragment",
                 ),
             )
             TAB_CONNECTORS -> hostReflective(
                 containerId = R.id.containerConnectors,
                 placeholderId = R.id.tvConnectorsPlaceholder,
                 candidates = listOf(
-                    "com.farid.websitebuilder.ui.ConnectorsFragment",
                     "com.farid.websitebuilder.connectors.ConnectorsFragment",
                 ),
             )

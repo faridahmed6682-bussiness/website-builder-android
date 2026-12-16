@@ -2,7 +2,6 @@ package com.farid.websitebuilder.browser
 
 import android.annotation.SuppressLint
 import android.content.ContentValues
-import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.Uri

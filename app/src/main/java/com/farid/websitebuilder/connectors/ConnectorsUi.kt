@@ -33,7 +33,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -83,7 +82,7 @@ class ConnectorsFragment : Fragment() {
     ): View {
         store = ConnectorStore(requireContext())
         config = ConnectorConfig(requireContext())
-        return createConnectorsView(requireContext(), store, config, lifecycleScope)
+        return createConnectorsView(requireContext(), store, config, viewLifecycleOwner.lifecycleScope)
     }
 
     override fun onDestroyView() {

@@ -14,7 +14,6 @@ import com.google.android.gms.ads.LoadAdError
 import com.google.android.gms.ads.MobileAds
 import com.google.android.gms.ads.interstitial.InterstitialAd
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
-import com.google.android.ump.ConsentInformation
 import com.google.android.ump.ConsentRequestParameters
 import com.google.android.ump.UserMessagingPlatform
 
@@ -33,19 +32,24 @@ object AdManager {
     private var interstitial: InterstitialAd? = null
     private var lastInterstitialMs = 0L
     private var tabSwitches = 0
+    private var bannerRetries = 0
+    private var bannerLoaded = false
 
     fun init(activity: Activity, container: FrameLayout) {
         if (initialized) { attachBanner(activity, container); return }
         val params = ConsentRequestParameters.Builder().build()
         val consent = UserMessagingPlatform.getConsentInformation(activity)
         consent.requestConsentInfoUpdate(activity, params, {
+            if (activity.isFinishing || activity.isDestroyed) return@requestConsentInfoUpdate
             UserMessagingPlatform.loadAndShowConsentFormIfRequired(activity) {
-                if (consent.canRequestAds()) start(activity, container)
+                if (!activity.isFinishing && !activity.isDestroyed &&
+                    consent.canRequestAds()) start(activity, container)
             }
         }, {
             // Consent lookup failed (offline etc.): only start if a
             // previous session already granted consent.
-            if (consent.canRequestAds()) start(activity, container)
+            if (!activity.isFinishing && !activity.isDestroyed &&
+                consent.canRequestAds()) start(activity, container)
         })
         if (consent.canRequestAds()) start(activity, container)
     }
@@ -53,21 +57,42 @@ object AdManager {
     private fun start(activity: Activity, container: FrameLayout) {
         if (initialized) { attachBanner(activity, container); return }
         initialized = true
+        // Warm-up: no interstitial in the first 5 minutes after start.
+        lastInterstitialMs = System.currentTimeMillis()
         MobileAds.initialize(activity) {
+            if (activity.isFinishing || activity.isDestroyed) return@initialize
             attachBanner(activity, container)
             loadInterstitial(activity)
         }
     }
 
     private fun attachBanner(activity: Activity, container: FrameLayout) {
-        if (banner?.parent === container) return
+        if (activity.isFinishing || activity.isDestroyed) return
+        if (banner?.parent === container && banner?.context === activity) return
+        if (banner != null && banner?.context !== activity) {
+            banner?.destroy(); banner = null; bannerRetries = 0
+        }
         val adView = banner ?: AdView(activity).apply {
             adUnitId = BuildConfig.ADMOB_BANNER_UNIT_ID
             setAdSize(AdSize.BANNER)
             adListener = object : AdListener() {
-                override fun onAdLoaded() { container.visibility = View.VISIBLE }
+                override fun onAdLoaded() {
+                    bannerRetries = 0
+                    bannerLoaded = true
+                    container.visibility = View.VISIBLE
+                }
                 override fun onAdFailedToLoad(error: LoadAdError) {
-                    container.visibility = View.INVISIBLE
+                    bannerLoaded = false
+                    // No dead 50dp strip when there is no fill.
+                    container.visibility = View.GONE
+                    if (bannerRetries < 3) {
+                        bannerRetries++
+                        container.postDelayed({
+                            if (banner?.parent === container) {
+                                banner?.loadAd(AdRequest.Builder().build())
+                            }
+                        }, 30_000L)
+                    }
                 }
             }
         }
@@ -91,6 +116,7 @@ object AdManager {
 
     /** Natural break only: every 6th tab switch, max once per 5 minutes. */
     fun onTabSwitch(activity: Activity) {
+        if (activity.isFinishing || activity.isDestroyed) return
         tabSwitches++
         val now = System.currentTimeMillis()
         val ad = interstitial ?: return
@@ -105,7 +131,26 @@ object AdManager {
         ad.show(activity)
     }
 
+    /** Show/hide the loaded banner (hidden on Keys/Connectors). */
+    fun setBannerAllowed(container: FrameLayout, allowed: Boolean) {
+        container.visibility =
+            if (allowed && bannerLoaded) View.VISIBLE else View.GONE
+    }
+
+    /** UMP privacy-options entry point (Settings). */
+    fun showPrivacyOptions(activity: Activity) {
+        UserMessagingPlatform.showPrivacyOptionsForm(activity) { }
+    }
+
     fun pause() = banner?.pause()
     fun resume() = banner?.resume()
-    fun destroy() { banner?.destroy(); banner = null }
+    fun destroy() {
+        banner?.destroy(); banner = null
+        interstitial = null
+        initialized = false
+        tabSwitches = 0
+        lastInterstitialMs = 0L
+        bannerRetries = 0
+        bannerLoaded = false
+    }
 }

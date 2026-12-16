@@ -134,7 +134,7 @@ class KeysFragment : Fragment() {
         container: ViewGroup?,
         savedInstanceState: Bundle?,
     ): View {
-        val root = KeysPanel(requireContext(), lifecycleScope).root
+        val root = KeysPanel(requireContext(), viewLifecycleOwner.lifecycleScope).root
         panelRoot = root
         // Tab hosts toggle container visibility (GONE/VISIBLE)
         // without pausing/hiding this fragment, so resume/pause
@@ -236,7 +236,7 @@ class KeysDialogFragment : DialogFragment() {
         inflater: LayoutInflater,
         container: ViewGroup?,
         savedInstanceState: Bundle?,
-    ): View = KeysPanel(requireContext(), lifecycleScope).root
+    ): View = KeysPanel(requireContext(), viewLifecycleOwner.lifecycleScope).root
 
     override fun onStart() {
         super.onStart()
