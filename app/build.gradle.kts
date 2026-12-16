@@ -226,8 +226,8 @@ android {
         // [a-z0-9.-] + the fixed suffix, so quoting is safe.
         // AdMob IDs (public, not secret). All-or-none: either all
         // three env IDs are set and well-formed for publisher
-        // pub-9495063386887262, or Google's official TEST ids are
-        // used (until the app + ad units are created in AdMob).
+        // pub-9495063386887262, or the owner's real AdMob ids below
+        // are used.
         // Partial/malformed fails the build instead of silently
         // mixing real + test ids (no-fill nobody would notice).
         val admobEnv = listOf("ADMOB_APP_ID", "ADMOB_BANNER_UNIT_ID",
@@ -235,9 +235,9 @@ android {
             .map { System.getenv(it)?.trim()?.takeIf { v -> v.isNotEmpty() } }
         val admobIds = when {
             admobEnv.all { it == null } -> listOf(
-                "ca-app-pub-3940256099942544~3347511713",
-                "ca-app-pub-3940256099942544/6300978111",
-                "ca-app-pub-3940256099942544/1033173712")
+                "ca-app-pub-9495063386887262~1046628286",
+                "ca-app-pub-9495063386887262/4542874375",
+                "ca-app-pub-9495063386887262/5420987568")
             admobEnv.all { it != null } -> {
                 val (appId, bannerId, interstitialId) =
                     admobEnv.filterNotNull()

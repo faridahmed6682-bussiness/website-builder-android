@@ -22,9 +22,9 @@ import com.google.android.ump.UserMessagingPlatform
  * AdMob banner + interstitial.
  *
  * IDs come from BuildConfig (env ADMOB_APP_ID / ADMOB_BANNER_UNIT_ID /
- * ADMOB_INTERSTITIAL_UNIT_ID at build time). Until the owner creates the
- * app + ad units in AdMob, Google's official TEST ids are used, so no
- * real ads / revenue yet and no invalid-traffic risk from self-clicks.
+ * ADMOB_INTERSTITIAL_UNIT_ID at build time), defaulting to the owner's
+ * real AdMob app + ad units. Owner must register his own phone as a
+ * test device in AdMob and never click his own ads.
  * Publisher: pub-9495063386887262 (see public/app-ads.txt).
  */
 object AdManager {
