@@ -18,3 +18,7 @@
 }
 
 -dontwarn org.jetbrains.**
+
+# play-services-ads 23.6 references API 35 LoudnessCodecController;
+# compileSdk is 34, and the SDK guards the call by SDK_INT at runtime.
+-dontwarn android.media.LoudnessCodecController**
