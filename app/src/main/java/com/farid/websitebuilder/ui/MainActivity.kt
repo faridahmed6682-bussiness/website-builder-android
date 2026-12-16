@@ -46,6 +46,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.farid.websitebuilder.R
+import com.farid.websitebuilder.ads.AdManager
 import com.farid.websitebuilder.auth.SiteClient
 import com.farid.websitebuilder.bg.AgentWorkService
 import com.farid.websitebuilder.bg.LiveCallService
@@ -712,6 +713,9 @@ class MainActivity : AppCompatActivity() {
         lastNightMode = resources.configuration.uiMode and
             Configuration.UI_MODE_NIGHT_MASK
         setContentView(R.layout.activity_main)
+        // AdMob banner below composer + interstitial preload (test ids
+        // until real AdMob app/units exist; see ads/AdManager.kt).
+        AdManager.init(this, findViewById(R.id.adContainer))
 
         drawer = findViewById(R.id.drawerLayout)
         tabLayout = findViewById(R.id.tabLayout)
@@ -1427,6 +1431,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        AdManager.resume()
         // Auth may have completed while this instance was stopped /
         // a previous instance was destroyed: re-key the browser and
         // re-filter the drawer for the account now signed in.
@@ -1499,6 +1504,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        AdManager.pause()
         // No longer watching the chat: done/failed alerts post again.
         Notifications.foregroundChatId = null
         // Unsent composer text survives process death, bound to its
@@ -1513,6 +1519,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        AdManager.destroy()
         // No dialog may outlive the activity (recreate leak).
         openDialogs.forEach { runCatching { it.dismiss() } }
         openDialogs.clear()
@@ -4951,6 +4958,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showTab(position: Int) {
+        if (position != currentTab) AdManager.onTabSwitch(this)
         if (position != TAB_BROWSER) browserAutoSurfaced = false
         val previousTab = currentTab
         currentTab = position

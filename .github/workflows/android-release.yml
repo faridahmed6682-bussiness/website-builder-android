@@ -129,6 +129,9 @@ jobs:
       - name: Check pinned-release configuration
         env:
           GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
+          ADMOB_APP_ID: ${{ vars.ADMOB_APP_ID }}
+          ADMOB_BANNER_UNIT_ID: ${{ vars.ADMOB_BANNER_UNIT_ID }}
+          ADMOB_INTERSTITIAL_UNIT_ID: ${{ vars.ADMOB_INTERSTITIAL_UNIT_ID }}
           EXPECTED_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
         run: |
           set -euo pipefail
@@ -232,6 +235,9 @@ jobs:
       - name: Unit tests (${{ matrix.variant }} variant)
         env:
           GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
+          ADMOB_APP_ID: ${{ vars.ADMOB_APP_ID }}
+          ADMOB_BANNER_UNIT_ID: ${{ vars.ADMOB_BANNER_UNIT_ID }}
+          ADMOB_INTERSTITIAL_UNIT_ID: ${{ vars.ADMOB_INTERSTITIAL_UNIT_ID }}
           VARIANT: ${{ matrix.variant }}
         run: |
           set +e
@@ -354,6 +360,9 @@ jobs:
         continue-on-error: true
         env:
           GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
+          ADMOB_APP_ID: ${{ vars.ADMOB_APP_ID }}
+          ADMOB_BANNER_UNIT_ID: ${{ vars.ADMOB_BANNER_UNIT_ID }}
+          ADMOB_INTERSTITIAL_UNIT_ID: ${{ vars.ADMOB_INTERSTITIAL_UNIT_ID }}
         run: |
           set +e
           esc() { printf '%s' "$1" | sed 's/%/%25/g; s/\r/%0D/g'; }
@@ -544,6 +553,9 @@ jobs:
       - name: Build release APK
         env:
           GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
+          ADMOB_APP_ID: ${{ vars.ADMOB_APP_ID }}
+          ADMOB_BANNER_UNIT_ID: ${{ vars.ADMOB_BANNER_UNIT_ID }}
+          ADMOB_INTERSTITIAL_UNIT_ID: ${{ vars.ADMOB_INTERSTITIAL_UNIT_ID }}
           ANDROID_KEYSTORE_PASSWORD: ${{ (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
           ANDROID_KEY_ALIAS: ${{ (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') && secrets.ANDROID_KEY_ALIAS || '' }}
           ANDROID_KEY_PASSWORD: ${{ (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') && secrets.ANDROID_KEY_PASSWORD || '' }}
@@ -854,6 +866,8 @@ jobs:
               "com.google.android.providers.gsf.permission.READ_GSERVICES",
               # androidx.core dynamic-receiver guard (app-defined).
               "com.farid.websitebuilder.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+              # AdMob (play-services-ads): advertising ID for ads.
+              "com.google.android.gms.permission.AD_ID",
           }
           for perm in sorted(permissions - allowed_perms):
               errors.append(f"permission {perm} is not in the packaged-manifest allowlist (new library permission? review, then allowlist it in the workflow verifier)")

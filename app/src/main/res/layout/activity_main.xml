@@ -575,6 +575,15 @@
                 android:text="@string/send"
                 android:textSize="14sp" />
         </LinearLayout>
+
+        <!-- AdMob banner (gone until an ad loads; below composer so it
+             never covers chat or typing). -->
+        <FrameLayout
+            android:id="@+id/adContainer"
+            android:layout_width="match_parent"
+            android:layout_height="50dp"
+            android:gravity="center"
+            android:visibility="invisible" />
     </LinearLayout>
 
     <!-- Drawer: session list -->

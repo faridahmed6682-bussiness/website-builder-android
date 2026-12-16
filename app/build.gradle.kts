@@ -224,6 +224,42 @@ android {
         // which case the paste path is the only one, as before.
         // googleOAuthClientId is validated above to
         // [a-z0-9.-] + the fixed suffix, so quoting is safe.
+        // AdMob IDs (public, not secret). All-or-none: either all
+        // three env IDs are set and well-formed for publisher
+        // pub-9495063386887262, or Google's official TEST ids are
+        // used (until the app + ad units are created in AdMob).
+        // Partial/malformed fails the build instead of silently
+        // mixing real + test ids (no-fill nobody would notice).
+        val admobEnv = listOf("ADMOB_APP_ID", "ADMOB_BANNER_UNIT_ID",
+            "ADMOB_INTERSTITIAL_UNIT_ID")
+            .map { System.getenv(it)?.trim()?.takeIf { v -> v.isNotEmpty() } }
+        val admobIds = when {
+            admobEnv.all { it == null } -> listOf(
+                "ca-app-pub-3940256099942544~3347511713",
+                "ca-app-pub-3940256099942544/6300978111",
+                "ca-app-pub-3940256099942544/1033173712")
+            admobEnv.all { it != null } -> {
+                val (appId, bannerId, interstitialId) =
+                    admobEnv.filterNotNull()
+                val pub = "ca-app-pub-9495063386887262"
+                require(appId.startsWith("$pub~") &&
+                    bannerId.startsWith("$pub/") &&
+                    interstitialId.startsWith("$pub/")) {
+                    "ADMOB_* ids must belong to publisher " +
+                        "pub-9495063386887262 (app id with ~, units with /)"
+                }
+                admobEnv.filterNotNull()
+            }
+            else -> error(
+                "ADMOB_APP_ID, ADMOB_BANNER_UNIT_ID and " +
+                    "ADMOB_INTERSTITIAL_UNIT_ID must be set together " +
+                    "or not at all")
+        }
+        manifestPlaceholders["admobAppId"] = admobIds[0]
+        buildConfigField("String", "ADMOB_BANNER_UNIT_ID",
+            "\"" + admobIds[1] + "\"")
+        buildConfigField("String", "ADMOB_INTERSTITIAL_UNIT_ID",
+            "\"" + admobIds[2] + "\"")
         buildConfigField(
             "String",
             "GOOGLE_OAUTH_CLIENT_ID",
@@ -339,6 +375,10 @@ dependencies {
     implementation("com.google.firebase:firebase-firestore-ktx")
     implementation("com.google.firebase:firebase-messaging-ktx")
     implementation("com.google.android.gms:play-services-auth:21.2.0")
+    // AdMob (banner + interstitial + UMP consent). 23.x is the last
+    // line compatible with compileSdk 34.
+    implementation("com.google.android.gms:play-services-ads:23.6.0")
+    implementation("com.google.android.ump:user-messaging-platform:3.0.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
