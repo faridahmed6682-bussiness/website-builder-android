@@ -336,6 +336,39 @@ class BrowserController(initialWebView: WebView) {
         private set
 
     /**
+     * True only when restoring saved sign-ins FAILED (jar clear
+     * unconfirmed), as opposed to still pending. Waiters fail fast
+     * with an honest message instead of polling to the timeout;
+     * browsing stays paused either way until a successful restore.
+     */
+    @Volatile private var sessionRestoreFailed: Boolean = false
+
+    fun setSessionRestoreFailed(failed: Boolean) {
+        sessionRestoreFailed = failed
+    }
+
+    /**
+     * Fragment hook: re-run a FAILED sign-in restore once, on
+     * behalf of a waiting agent/user navigation, so browsing
+     * recovers without the user having to tap Go. Returns true
+     * when the session is ready afterwards. The fragment owns
+     * the vault/generation; the controller only asks.
+     */
+    @Volatile var onRestoreRetryRequested: (suspend () -> Boolean)? = null
+
+    /**
+     * True while the fragment session is CLOSED (account-switch
+     * prepare / view destroyed): waiters fail fast instead of
+     * polling to the timeout and then executing in a resumed
+     * session. Cleared when the fragment leaves CLOSED.
+     */
+    @Volatile private var sessionClosed: Boolean = false
+
+    fun setSessionClosed(closed: Boolean) {
+        sessionClosed = closed
+    }
+
+    /**
      * Bumped whenever the session closes/reopens or the tab is
      * blanked. Page-triggered prompts (download/file-chooser/JS
      * dialog) capture it at request time and re-check after every
@@ -346,6 +379,7 @@ class BrowserController(initialWebView: WebView) {
     private val sessionEpoch = AtomicLong(0)
 
     fun setSessionReady(ready: Boolean) {
+        if (ready) sessionRestoreFailed = false
         if (sessionReady != ready) {
             sessionReady = ready
             sessionEpoch.incrementAndGet()
@@ -2001,6 +2035,85 @@ class BrowserController(initialWebView: WebView) {
     }
 
     /**
+     * Waits (bounded) for saved sign-ins to finish restoring.
+     *
+     * The agent commonly calls browse_navigate in the same moment
+     * the browser tab is first surfaced, i.e. while the fragment is
+     * still restoring cookies into the jar. Refusing instantly
+     * ("still being restored") made every such first navigation
+     * fail even though restore finishes moments later, so wait for
+     * it here — before the action mutex, so restore and user
+     * navigation are never blocked by the wait. A FAILED restore
+     * (or a destroyed tab) fails fast; a restore that outlasts
+     * [SESSION_RESTORE_WAIT_MS] fails with the same honest error
+     * as before. [chargeAction] still re-checks [sessionReady]
+     * under the mutex, so no page can load with the previous
+     * account's cookies if the session closes during the wait.
+     */
+    private suspend fun awaitSessionReady(forUser: Boolean = false): BrowserError? {
+        if (sessionReady) return null
+        val deadline = System.currentTimeMillis() + SESSION_RESTORE_WAIT_MS
+        var retried = false
+        while (true) {
+            when (
+                sessionWaitDecision(
+                    ready = sessionReady,
+                    failed = sessionRestoreFailed,
+                    destroyed = destroyed || sessionClosed,
+                    timedOut = System.currentTimeMillis() >= deadline,
+                )
+            ) {
+                SessionWaitDecision.READY -> return null
+                SessionWaitDecision.FAILED -> {
+                    // One automatic restore retry: a transient
+                    // jar-clear/inject timeout must not pause
+                    // browsing until the user taps Go.
+                    val retry = onRestoreRetryRequested
+                    if (!retried && retry != null && !destroyed &&
+                        !sessionClosed
+                    ) {
+                        retried = true
+                        val recovered = try {
+                            retry()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            false
+                        }
+                        if (recovered && sessionReady) return null
+                        // No deadline reset: total wait stays capped
+                        // by SESSION_RESTORE_WAIT_MS from the start.
+                        continue
+                    }
+                    return BrowserError.PageError(
+                        if (forUser) {
+                            "Saved sign-ins could not be restored safely, " +
+                                "so the browser is paused. Tap Go to retry."
+                        } else {
+                            "Saved sign-ins could not be restored safely, so " +
+                                "the browser is paused. Ask the user to tap Go " +
+                                "in the Browser tab to retry the restore."
+                        }
+                    )
+                }
+                SessionWaitDecision.CLOSED -> return BrowserError.PageError(
+                    "Browser tab is closed."
+                )
+                SessionWaitDecision.TIMED_OUT -> return BrowserError.PageError(
+                    if (forUser) {
+                        "Saved sign-ins are still being restored; " +
+                            "wait a moment and try again."
+                    } else {
+                        "Saved sign-ins are still being restored; agent " +
+                            "actions wait until that finishes."
+                    }
+                )
+                SessionWaitDecision.WAIT -> delay(SESSION_RESTORE_POLL_MS)
+            }
+        }
+    }
+
+    /**
      * Runs one agent action with the WebView kept awake for its whole
      * duration: if the tab/activity is hidden (fragment onPause), the
      * pause is deferred until the last in-flight action finishes, and an
@@ -2008,6 +2121,7 @@ class BrowserController(initialWebView: WebView) {
      * instead of evaluating against a frozen page.
      */
     private suspend fun <T> trackedAgentAction(block: suspend () -> T): T {
+        awaitSessionReady()?.let { throw it }
         // Bounded queue: parallel callers cannot pile up unboundedly and
         // then run minutes later in a changed context. Allowances are
         // NOT cleared here: a paused/budget-exhausted attempt that does
@@ -2230,13 +2344,10 @@ class BrowserController(initialWebView: WebView) {
 
     /** User-typed navigation from the address bar: no budget, LAN allowed. */
     suspend fun navigateUser(rawUrl: String): Result<String?> {
-        if (!sessionReady) {
-            return Result.failure(
-                BrowserError.PageError(
-                    "Saved sign-ins are still being restored; wait a moment and try again."
-                )
-            )
-        }
+        // Same bounded restore wait as agent actions: typing an
+        // address right after opening the tab must not bounce off
+        // a restore that finishes moments later.
+        awaitSessionReady(forUser = true)?.let { return Result.failure(it) }
         // Serialised with agent actions: user and agent navigations must
         // not interleave loads or complete each other's waiters.
         return try {
@@ -3668,6 +3779,10 @@ class BrowserController(initialWebView: WebView) {
         const val MAX_DOWNLOAD_BYTES = 100L * 1024 * 1024
         private const val PENDING_ALLOWANCE_TTL_MS = 35_000L
         private const val ACTION_MUTEX_TIMEOUT_MS = 150_000L
+        // How long an agent/user navigation waits for saved
+        // sign-ins to finish restoring before failing honestly.
+        internal const val SESSION_RESTORE_WAIT_MS = 20_000L
+        private const val SESSION_RESTORE_POLL_MS = 100L
         private const val USER_NAV_MUTEX_TIMEOUT_MS = 150_000L
         private const val MAX_TYPE_CHARS = 10_000
         private const val MAX_CONCURRENT_DOWNLOADS = 2
@@ -3739,6 +3854,30 @@ class BrowserController(initialWebView: WebView) {
             destroyed: Boolean,
         ): Boolean =
             capturedEpoch == currentEpoch && sessionReady && !destroyed
+
+        /** What a session-restore waiter should do next. */
+        internal enum class SessionWaitDecision {
+            READY, FAILED, CLOSED, TIMED_OUT, WAIT,
+        }
+
+        /**
+         * Pure: restore-wait decision. A closed/destroyed tab
+         * wins over everything; ready beats failed/timed-out (a
+         * restore that just completed is not a failure); a failed
+         * restore fails fast instead of polling to the deadline.
+         */
+        internal fun sessionWaitDecision(
+            ready: Boolean,
+            failed: Boolean,
+            destroyed: Boolean,
+            timedOut: Boolean,
+        ): SessionWaitDecision = when {
+            destroyed -> SessionWaitDecision.CLOSED
+            ready -> SessionWaitDecision.READY
+            failed -> SessionWaitDecision.FAILED
+            timedOut -> SessionWaitDecision.TIMED_OUT
+            else -> SessionWaitDecision.WAIT
+        }
 
         /** Pure: auto-reload after a renderer crash? (audit M2) */
         internal fun shouldReloadAfterCrash(

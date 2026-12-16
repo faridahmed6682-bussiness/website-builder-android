@@ -102,6 +102,52 @@ class BrowserFragment : Fragment() {
     // reload it instead of leaving a blank tab (audit L3).
     @Volatile private var preparedPageUrl: String? = null
     private val dialogMutex = Mutex()
+    // Serialises restore retries (agent wait + user Go can race).
+    private val restoreMutex = Mutex()
+
+    /**
+     * Re-runs the sign-in restore for this generation. Used by
+     * the Go button after a failed restore and by a waiting
+     * agent navigation (via the controller hook), so a transient
+     * restore failure recovers without user action. Never
+     * navigates itself; callers proceed only on true.
+     */
+    @Volatile private var lastRestoreRetryAtMs: Long = 0L
+
+    private suspend fun retryRestore(): Boolean = restoreMutex.withLock {
+        when (restoreState) {
+            RestoreState.READY -> return@withLock true
+            // Only a FAILED restore is retried here: PENDING means
+            // the initial/resume restore is already running and a
+            // second concurrent restore would race its state writes.
+            RestoreState.CLOSED, RestoreState.PENDING ->
+                return@withLock false
+            RestoreState.FAILED -> Unit
+        }
+        // Cooldown: parallel waiters must not each run a full
+        // jar clear+inject cycle back to back.
+        val now = System.currentTimeMillis()
+        if (now - lastRestoreRetryAtMs < RESTORE_RETRY_COOLDOWN_MS) {
+            return@withLock false
+        }
+        lastRestoreRetryAtMs = now
+        val generation = sessionGeneration
+        setRestoreState(RestoreState.PENDING)
+        val restored = withContext(Dispatchers.IO) {
+            runCatching { vault?.restore(generation) }.getOrNull()
+        }
+        if (generation != sessionGeneration ||
+            restoreState == RestoreState.CLOSED
+        ) {
+            return@withLock false
+        }
+        if (restored == null || restored < 0) {
+            setRestoreState(RestoreState.FAILED)
+            return@withLock false
+        }
+        setRestoreState(RestoreState.READY)
+        true
+    }
 
     private enum class RestoreState { PENDING, READY, FAILED, CLOSED }
 
@@ -122,6 +168,8 @@ class BrowserFragment : Fragment() {
     private fun setRestoreState(state: RestoreState) {
         restoreState = state
         controller?.setSessionReady(state == RestoreState.READY)
+        controller?.setSessionRestoreFailed(state == RestoreState.FAILED)
+        controller?.setSessionClosed(state == RestoreState.CLOSED)
         val callback = onSessionReadyChanged ?: return
         val ready = state == RestoreState.READY
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -791,6 +839,7 @@ class BrowserFragment : Fragment() {
         webView = page
         val ctrl = BrowserController(page)
         controller = ctrl
+        ctrl.onRestoreRetryRequested = { retryRestore() }
         ctrl.onUrlChanged = { url ->
             if (url != null && addressBar?.hasFocus() != true) {
                 addressBar?.setText(url)
@@ -1188,15 +1237,10 @@ class BrowserFragment : Fragment() {
         viewLifecycleOwner.lifecycleScope.launch {
             if (restoreState == RestoreState.FAILED) {
                 // Retry restore first; never navigate on a failed clear.
-                val generation = sessionGeneration
-                val restored = withContext(Dispatchers.IO) {
-                    runCatching { vault?.restore(generation) }.getOrNull()
-                }
-                if (restored == null || restored < 0) {
+                if (!retryRestore()) {
                     toast("Saved sign-ins still cannot be restored safely.")
                     return@launch
                 }
-                setRestoreState(RestoreState.READY)
             }
             ctrl.navigateUser(input).onFailure { e -> toast(e.message ?: "Could not open that address.") }
         }
@@ -1618,6 +1662,7 @@ class BrowserFragment : Fragment() {
         // Detach before destroy: WebView.destroy() on an attached view
         // leaves the parent holding a dead child.
         webView?.let { page -> (page.parent as? ViewGroup)?.removeView(page) }
+        controller?.onRestoreRetryRequested = null
         controller?.destroy()
         controller = null
         webView = null
@@ -1652,6 +1697,8 @@ class BrowserFragment : Fragment() {
         /** Survives fragment/activity death for switch sequencing. */
         private val PROCESS_SCOPE =
             CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        private const val RESTORE_RETRY_COOLDOWN_MS = 30_000L
 
         /**
          * Clear persistent WebView storage without a live tab (sign-out
