@@ -868,6 +868,11 @@ jobs:
               "com.farid.websitebuilder.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
               # AdMob (play-services-ads): advertising ID for ads.
               "com.google.android.gms.permission.AD_ID",
+              # AdMob SDK: Privacy Sandbox ad services (topics/
+              # attribution/ad-id), contributed by play-services-ads.
+              "android.permission.ACCESS_ADSERVICES_TOPICS",
+              "android.permission.ACCESS_ADSERVICES_ATTRIBUTION",
+              "android.permission.ACCESS_ADSERVICES_AD_ID",
           }
           for perm in sorted(permissions - allowed_perms):
               errors.append(f"permission {perm} is not in the packaged-manifest allowlist (new library permission? review, then allowlist it in the workflow verifier)")
