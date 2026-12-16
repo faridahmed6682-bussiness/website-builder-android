@@ -613,15 +613,15 @@ jobs:
             mib=$(awk -v b="$bytes" 'BEGIN { printf "%.2f", b / 1048576 }')
             echo "| website-builder-release.apk | $bytes | $mib |"
             echo ""
-            echo "Size gate (L): warn above 7 MiB, fail above 8 MiB (8388608 bytes)."
+            echo "Size gate (L): warn above 9 MiB, fail above 10 MiB (10485760 bytes; raised for AdMob SDK, CI #101 APK was 9049120 bytes)."
             echo "ABI: arm64-v8a (64-bit ARM) only."
             echo "Commit: $GITHUB_SHA"
           } | tee APK_SIZES.txt >> "$GITHUB_STEP_SUMMARY"
           cat APK_SIZES.txt
           bytes=$(stat -c %s website-builder-release.apk)
-          if [ "$bytes" -gt 8388608 ]; then
-            echo "::error title=APK size::Release APK is $bytes bytes, above the 8 MiB (8388608 byte) limit. Refusing to publish; trim dependencies/resources or raise the gate deliberately in the workflow."
-            { echo "## ❌ FAILED: job build — step Collect release APK"; echo '````'; echo "APK size $bytes bytes exceeds 8 MiB limit (8388608)."; echo '````'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$bytes" -gt 10485760 ]; then
+            echo "::error title=APK size::Release APK is $bytes bytes, above the 10 MiB (10485760 byte) limit. Refusing to publish; trim dependencies/resources or raise the gate deliberately in the workflow."
+            { echo "## ❌ FAILED: job build — step Collect release APK"; echo '````'; echo "APK size $bytes bytes exceeds 10 MiB limit (10485760)."; echo '````'; } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           elif [ "$bytes" -gt 7340032 ]; then
             echo "::warning title=APK size::Release APK is $bytes bytes, above 7 MiB and approaching the 8 MiB fail gate."
@@ -1085,8 +1085,8 @@ jobs:
             [ -s "$asset" ] || { echo "::error title=Publish::Publish bundle is missing $asset; refusing to publish."; exit 1; }
           done
           apk_bytes=$(stat -c %s dist/website-builder-release.apk)
-          if [ "$apk_bytes" -gt 8388608 ]; then
-            echo "::error title=APK size::Publish bundle APK is $apk_bytes bytes, above the 8 MiB (8388608 byte) limit. Refusing to publish."
+          if [ "$apk_bytes" -gt 10485760 ]; then
+            echo "::error title=APK size::Publish bundle APK is $apk_bytes bytes, above the 10 MiB (10485760 byte) limit. Refusing to publish."
             exit 1
           fi
           # M1: bind the bundle's claims to the APK itself before
