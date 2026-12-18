@@ -34,6 +34,12 @@ object AdManager {
     private var tabSwitches = 0
     private var bannerRetries = 0
     private var bannerLoaded = false
+    // Stored, not just applied: an async load completing after the
+    // user moved to Keys/Connectors must not re-show the banner.
+    private var bannerAllowed = true
+    private var bannerContainer: FrameLayout? = null
+    private var lastInterstitialAttemptMs = 0L
+    private var lastBannerAttemptMs = 0L
 
     fun init(activity: Activity, container: FrameLayout) {
         if (initialized) { attachBanner(activity, container); return }
@@ -68,6 +74,7 @@ object AdManager {
 
     private fun attachBanner(activity: Activity, container: FrameLayout) {
         if (activity.isFinishing || activity.isDestroyed) return
+        bannerContainer = container
         if (banner?.parent === container && banner?.context === activity) return
         if (banner != null && banner?.context !== activity) {
             banner?.destroy(); banner = null; bannerRetries = 0
@@ -79,16 +86,19 @@ object AdManager {
                 override fun onAdLoaded() {
                     bannerRetries = 0
                     bannerLoaded = true
-                    container.visibility = View.VISIBLE
+                    bannerContainer?.visibility =
+                        if (bannerAllowed) View.VISIBLE else View.GONE
                 }
                 override fun onAdFailedToLoad(error: LoadAdError) {
                     bannerLoaded = false
                     // No dead 50dp strip when there is no fill.
-                    container.visibility = View.GONE
+                    bannerContainer?.visibility = View.GONE
                     if (bannerRetries < 3) {
                         bannerRetries++
                         container.postDelayed({
                             if (banner?.parent === container) {
+                                lastBannerAttemptMs =
+                                    System.currentTimeMillis()
                                 banner?.loadAd(AdRequest.Builder().build())
                             }
                         }, 30_000L)
@@ -100,10 +110,13 @@ object AdManager {
         (adView.parent as? android.view.ViewGroup)?.removeView(adView)
         container.removeAllViews()
         container.addView(adView)
+        lastBannerAttemptMs = System.currentTimeMillis()
         adView.loadAd(AdRequest.Builder().build())
     }
 
     private fun loadInterstitial(activity: Activity) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        lastInterstitialAttemptMs = System.currentTimeMillis()
         InterstitialAd.load(
             activity, BuildConfig.ADMOB_INTERSTITIAL_UNIT_ID,
             AdRequest.Builder().build(),
@@ -119,6 +132,13 @@ object AdManager {
         if (activity.isFinishing || activity.isDestroyed) return
         tabSwitches++
         val now = System.currentTimeMillis()
+        // A failed first load (offline launch) must not kill
+        // interstitials for the whole session: retry on a natural
+        // break, at most once a minute.
+        if (interstitial == null && initialized &&
+            now - lastInterstitialAttemptMs > 60_000L) {
+            loadInterstitial(activity)
+        }
         val ad = interstitial ?: return
         if (tabSwitches % 6 != 0 || now - lastInterstitialMs < 5 * 60_000L) return
         lastInterstitialMs = now
@@ -133,6 +153,8 @@ object AdManager {
 
     /** Show/hide the loaded banner (hidden on Keys/Connectors). */
     fun setBannerAllowed(container: FrameLayout, allowed: Boolean) {
+        bannerAllowed = allowed
+        bannerContainer = container
         container.visibility =
             if (allowed && bannerLoaded) View.VISIBLE else View.GONE
     }
@@ -143,7 +165,19 @@ object AdManager {
     }
 
     fun pause() = banner?.pause()
-    fun resume() = banner?.resume()
+    fun resume() {
+        banner?.resume()
+        // Banner retries cap at 3x30s; without this a no-fill /
+        // offline launch leaves no banner for the whole session.
+        // On return to the app, one fresh attempt per minute.
+        val now = System.currentTimeMillis()
+        if (initialized && !bannerLoaded &&
+            now - lastBannerAttemptMs > 60_000L) {
+            bannerRetries = 0
+            lastBannerAttemptMs = now
+            banner?.loadAd(AdRequest.Builder().build())
+        }
+    }
     fun destroy() {
         banner?.destroy(); banner = null
         interstitial = null
@@ -152,5 +186,9 @@ object AdManager {
         lastInterstitialMs = 0L
         bannerRetries = 0
         bannerLoaded = false
+        bannerAllowed = true
+        bannerContainer = null
+        lastInterstitialAttemptMs = 0L
+        lastBannerAttemptMs = 0L
     }
 }

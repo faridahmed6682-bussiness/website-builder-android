@@ -114,7 +114,8 @@ class BrowserFragment : Fragment() {
      */
     @Volatile private var lastRestoreRetryAtMs: Long = 0L
 
-    private suspend fun retryRestore(): Boolean = restoreMutex.withLock {
+    private suspend fun retryRestore(force: Boolean = false): Boolean =
+        restoreMutex.withLock {
         when (restoreState) {
             RestoreState.READY -> return@withLock true
             // Only a FAILED restore is retried here: PENDING means
@@ -127,7 +128,11 @@ class BrowserFragment : Fragment() {
         // Cooldown: parallel waiters must not each run a full
         // jar clear+inject cycle back to back.
         val now = System.currentTimeMillis()
-        if (now - lastRestoreRetryAtMs < RESTORE_RETRY_COOLDOWN_MS) {
+        // The user's own Go tap bypasses the cooldown: it is the
+        // recovery the error message instructs, and the mutex
+        // above still serialises concurrent retries.
+        if (!force &&
+            now - lastRestoreRetryAtMs < RESTORE_RETRY_COOLDOWN_MS) {
             return@withLock false
         }
         lastRestoreRetryAtMs = now
@@ -1246,7 +1251,7 @@ class BrowserFragment : Fragment() {
         viewLifecycleOwner.lifecycleScope.launch {
             if (restoreState == RestoreState.FAILED) {
                 // Retry restore first; never navigate on a failed clear.
-                if (!retryRestore()) {
+                if (!retryRestore(force = true)) {
                     toast("Saved sign-ins still cannot be restored safely.")
                     return@launch
                 }

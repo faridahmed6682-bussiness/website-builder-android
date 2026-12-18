@@ -232,6 +232,14 @@ jobs:
         with:
           gradle-version: '8.11.1'
           cache-read-only: true
+      # Debug APK must assemble on a fresh clone (built-in debug
+      # signing); CI previously never assembled debug, hiding a
+      # missing-custom-keystore failure.
+      - name: Assemble debug APK
+        if: matrix.variant == 'Debug'
+        run: |
+          set -o pipefail
+          gradle ":app:assembleDebug" --stacktrace 2>&1 | tee /tmp/gradle-assemble-debug.log
       - name: Unit tests (${{ matrix.variant }} variant)
         env:
           GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
@@ -739,6 +747,7 @@ jobs:
               exit 1
             fi
             grep -q 'string/google_app_id' /tmp/resources.txt || { echo "::error title=Firebase::google_app_id resource missing from the pinned release APK. Refusing to publish."; exit 1; }
+            grep -q 'string/default_web_client_id' /tmp/resources.txt || { echo "::error title=Firebase::default_web_client_id resource missing (shrunk?) from the pinned release APK; Google sign-in would break. Refusing to publish."; exit 1; }
           fi
           # M6: assert components/permissions/FGS types in the
           # PACKAGED manifest (what actually ships, library

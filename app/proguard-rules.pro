@@ -22,3 +22,11 @@
 # play-services-ads 23.6 references API 35 LoudnessCodecController;
 # compileSdk is 34, and the SDK guards the call by SDK_INT at runtime.
 -dontwarn android.media.LoudnessCodecController**
+
+# SubagentEngine reads the trains-on-prompts privacy label reflectively
+# (getMethod("getTrainsOnPrompts")) to avoid an agents->net dependency.
+# Without this, R8 renames the getter in release and the label silently
+# reads false; unit tests run unminified and cannot catch it.
+-keepclassmembers class * extends java.lang.Exception {
+    boolean getTrainsOnPrompts();
+}

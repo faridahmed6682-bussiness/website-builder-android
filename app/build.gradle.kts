@@ -268,12 +268,9 @@ android {
     }
 
     signingConfigs {
-        create("debugConfig") {
-            storeFile = file("${rootDir}/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
-        }
+        // No custom debug keystore: it was gitignored/absent, so
+        // assembleDebug failed on a fresh clone. The built-in
+        // "debug" config auto-creates ~/.android/debug.keystore.
         if (hasPinnedSigning) {
             create("pinned") {
                 storeFile = file(pinnedKeystorePath!!)
@@ -287,7 +284,7 @@ android {
 
     buildTypes {
         debug {
-            signingConfig = signingConfigs.getByName("debugConfig")
+            signingConfig = signingConfigs.getByName("debug")
             // Google test ad IDs in debug: never serve/click real ads
             // while testing. Release keeps the owner's real IDs.
             manifestPlaceholders["admobAppId"] =

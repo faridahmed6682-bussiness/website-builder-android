@@ -1728,7 +1728,11 @@ class BrowserController(initialWebView: WebView) {
         val context = webView.context
         var mediaUri: Uri? = null
         var file: File? = null
-        val output: OutputStream = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        // If opening the stream throws after the MediaStore row
+        // (or pre-Q file) exists, delete it: an invisible pending
+        // Downloads entry must not be orphaned.
+        val output: OutputStream = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, fileName)
                 if (!mimeType.isNullOrBlank()) put(MediaStore.Downloads.MIME_TYPE, mimeType)
@@ -1760,6 +1764,13 @@ class BrowserController(initialWebView: WebView) {
             }
             file = candidate
             FileOutputStream(candidate)
+            }
+        } catch (e: Exception) {
+            mediaUri?.let {
+                runCatching { context.contentResolver.delete(it, null, null) }
+            }
+            file?.let { runCatching { it.delete() } }
+            throw e
         }
         try {
             var total = 0L

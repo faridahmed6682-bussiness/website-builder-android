@@ -112,7 +112,7 @@ class PreviewFilePolicyTest {
         // ws://127.0.0.1:<port>: WebSocket bypasses
         // shouldInterceptRequest, so connect-src is the lever.
         assertEquals(
-            "connect-src 'self' https: wss:",
+            "connect-src 'self' https: wss:; worker-src 'none'",
             PreviewFilePolicy.ONLINE_CSP,
         )
         assertFalse(PreviewFilePolicy.ONLINE_CSP.contains(" ws:"))

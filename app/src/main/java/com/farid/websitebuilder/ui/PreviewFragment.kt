@@ -2112,7 +2112,7 @@ internal object PreviewFilePolicy {
             // registered while offline could synthesize responses
             // with no CSP header at all, restoring WebSocket
             // egress. Dedicated workers are collateral — preview
-            // sites that need them can opt into internet.
+            // sites never get workers in either mode (ONLINE_CSP too).
             "object-src 'self' data: blob:; worker-src 'none'"
 
     /**
@@ -2126,7 +2126,12 @@ internal object PreviewFilePolicy {
      * trusted certificate for that host.
      */
     const val ONLINE_CSP: String =
-        "connect-src 'self' https: wss:"
+        // worker-src 'none' in both modes: a service worker
+        // registered while online would survive the internet-OFF
+        // toggle if its clear failed, then serve CSP-less cached
+        // pages with WebSocket egress. Preview sites never need
+        // a service worker (dedicated workers are collateral).
+        "connect-src 'self' https: wss:; worker-src 'none'"
 
     /** CSP for served preview documents in either internet mode. */
     fun cspFor(internetAllowed: Boolean): String =

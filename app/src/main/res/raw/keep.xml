@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- AuthManager resolves default_web_client_id by name only
+     (resources.getIdentifier); without this, resource shrinking
+     can strip it from the release APK and Google sign-in would
+     report NotConfigured while unit tests stay green. -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@string/default_web_client_id" />
