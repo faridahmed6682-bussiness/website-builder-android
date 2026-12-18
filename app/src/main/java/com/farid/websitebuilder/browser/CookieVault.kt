@@ -1665,7 +1665,9 @@ class CookieVault(context: Context, private val uid: String) {
                 // Beyond the vault's expiry bound the row would be
                 // stored/injected once then dropped on next load;
                 // refuse it at parse so preview counts stay honest.
-                if (expires < 0 || expires > MAX_EXPIRY_EPOCH_SEC) continue
+                // Negative expiry is preserved here by design:
+                // distinctLive filters it as expired at import.
+                if (expires > MAX_EXPIRY_EPOCH_SEC) continue
                 out.add(
                     VaultCookie(
                         domain = domain,
