@@ -954,11 +954,13 @@ class App : Application() {
         // here used to escape to the bridge with no spoken error and
         // no chat bubble, unlike every other live-turn failure.
         var engine: AgentEngine? = null
+        var liveTurnId: String? = null
         try {
             val liveEngine = newEngine(
                 sessionId, mode, spoken = true, userText = spoken,
             )
             engine = liveEngine
+            liveTurnId = liveClientTurnId(sessionId, spoken)
             registerActiveEngine(sessionId, liveEngine, EngineKind.LIVE)
             val result = liveEngine.runTurn(
                 TurnRequest(
@@ -969,7 +971,7 @@ class App : Application() {
                     // Spoken turn: destructive/external actions keep
                     // their confirmation gate (no screen review).
                     spoken = true,
-                    clientTurnId = liveClientTurnId(sessionId, spoken),
+                    clientTurnId = liveTurnId,
                     preAuthorizedProjectEdits =
                         consumeLivePreAuthorizedEdits(sessionId),
                     // Same honest capability notes as a typed turn
@@ -1023,6 +1025,12 @@ class App : Application() {
             if (!isError && result.pendingQuestion == null) {
                 runCatching { chatSync.clearCheckpoint(sessionId) }
             }
+            if (isError) {
+                // Terminal error/incomplete: a retry of the same
+                // utterance must run fresh, not replay the stored
+                // failure for the rest of the 90s dedupe window.
+                clearLiveTurnDedupe(sessionId, spoken, liveTurnId)
+            }
             val replyText = result.pendingQuestion
                 ?: result.text.ifBlank {
                     "দুঃখিত, উত্তর পাওয়া যায়নি। আবার বলুন।"
@@ -1044,8 +1052,10 @@ class App : Application() {
                 pendingOptions = result.pendingOptions,
             )
         } catch (e: CancellationException) {
+            clearLiveTurnDedupe(sessionId, spoken, liveTurnId)
             throw e
         } catch (e: Exception) {
+            clearLiveTurnDedupe(sessionId, spoken, liveTurnId)
             val message = "দুঃখিত, কাজটি হয়নি। আবার বলুন।"
             pendingLiveReplyMeta.offer(LiveReplyMeta(
                 sessionId = sessionId,
@@ -1439,6 +1449,32 @@ class App : Application() {
                 lastLiveTurnId = fresh
                 lastLiveTurnAtMs = now
                 fresh
+            }
+        }
+
+        /**
+         * Drop the live-turn dedupe record after a terminal
+         * error/incomplete/cancel, so an immediate retry of the
+         * same utterance gets a fresh turn id instead of the
+         * stored failure. Only the exact record this turn created
+         * is cleared; a newer turn's record is never touched.
+         * Successful turns keep the 90s idempotency window.
+         */
+        internal fun clearLiveTurnDedupe(
+            sessionId: String,
+            spoken: String,
+            turnId: String?,
+        ) {
+            if (turnId == null) return
+            synchronized(liveTurnLock) {
+                val key = sessionId + "\n" + spoken.trim()
+                if (lastLiveTurnKey == key &&
+                    lastLiveTurnId == turnId
+                ) {
+                    lastLiveTurnKey = null
+                    lastLiveTurnId = null
+                    lastLiveTurnAtMs = 0L
+                }
             }
         }
 

@@ -21,6 +21,7 @@ import android.widget.Button
 import android.widget.ImageButton
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
@@ -81,7 +82,7 @@ class CallPanel private constructor(
         activity.getSystemService(AudioManager::class.java)
 
     private var headerButton: ImageButton? = null
-    private lateinit var overlay: LinearLayout
+    private lateinit var overlay: ScrollView
     private lateinit var ring: View
     private lateinit var avatarView: AvatarView
     private lateinit var nameText: TextView
@@ -198,7 +199,13 @@ class CallPanel private constructor(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP,
-            ).apply { topMargin = dp(104) },
+            ).apply {
+                topMargin = dp(104)
+                // Cap to the available screen height: in landscape
+                // the sheet scrolls instead of pushing the
+                // mute/speaker/end-call row off-screen.
+                bottomMargin = dp(8)
+            },
         )
         activity.onBackPressedDispatcher.addCallback(activity, backCallback)
         ContextCompat.registerReceiver(
@@ -360,7 +367,7 @@ class CallPanel private constructor(
         headerButton = button
     }
 
-    private fun buildOverlay(): LinearLayout {
+    private fun buildOverlay(): ScrollView {
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -536,7 +543,19 @@ class CallPanel private constructor(
         controls.addView(speaker.third, LinearLayout.LayoutParams(0, wrap(), 1f))
         controls.addView(end.third, LinearLayout.LayoutParams(0, wrap(), 1f))
         root.addView(controls, matchWrap())
-        return root
+        // Scrollable sheet: capped by the install layout params
+        // (top + bottom margins), so every row stays reachable
+        // in landscape / with the keyboard up.
+        return ScrollView(activity).apply {
+            isFillViewport = false
+            addView(
+                root,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
     }
 
     /** Round button with a label below it. */

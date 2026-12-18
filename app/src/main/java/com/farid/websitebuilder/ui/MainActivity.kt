@@ -792,6 +792,9 @@ class MainActivity : AppCompatActivity() {
         // controller must exist before the first turn, not only after
         // the user happens to open the tab.
         hostTabFragment(TAB_BROWSER)
+        // Eager host runs after setupTabs' first showTab, so seed
+        // the visibility hook for the tab actually showing.
+        browserFragment?.setBrowserVisible(currentTab == TAB_BROWSER)
         // OAuth deep link only on a fresh launch: on recreation the same
         // intent returns, but its code/state are already consumed.
         handleLaunchIntent(intent, freshLaunch = savedInstanceState == null)
@@ -2477,6 +2480,12 @@ class MainActivity : AppCompatActivity() {
             object : DrawerLayout.SimpleDrawerListener() {
                 override fun onDrawerOpened(drawerView: android.view.View) {
                     sideMenu?.refresh()
+                }
+
+                override fun onDrawerClosed(drawerView: android.view.View) {
+                    // Keyboard must not linger over the chat/drawer
+                    // transition; composer focus goes with it.
+                    hideComposerKeyboard()
                 }
             }
         )
@@ -4958,6 +4967,16 @@ class MainActivity : AppCompatActivity() {
         refreshBrowserCard()
     }
 
+    /** Hide the IME and drop composer focus (tab/drawer leave). */
+    private fun hideComposerKeyboard() {
+        if (!::etComposer.isInitialized) return
+        etComposer.clearFocus()
+        val imm = getSystemService(
+            android.view.inputmethod.InputMethodManager::class.java,
+        )
+        imm?.hideSoftInputFromWindow(etComposer.windowToken, 0)
+    }
+
     private fun showTab(position: Int) {
         if (position != currentTab && position != TAB_KEYS &&
             position != TAB_CONNECTORS) AdManager.onTabSwitch(this)
@@ -5022,6 +5041,13 @@ class MainActivity : AppCompatActivity() {
             }
         // A hidden preview must not keep running generated JS.
         previewFragment?.setPreviewVisible(position == TAB_PREVIEW)
+        // Same for the browser: pause page + popups off-tab,
+        // resume on return (after hosting, so a first-select
+        // fragment exists to receive it).
+        browserFragment?.setBrowserVisible(position == TAB_BROWSER)
+        // Leaving Chat: keyboard + composer focus must not linger
+        // over the next tab.
+        if (position != TAB_CHAT) hideComposerKeyboard()
         publishForegroundChat()
     }
 
@@ -5265,6 +5291,9 @@ class MainActivity : AppCompatActivity() {
                     fragment.controller?.let {
                         registerBrowserController(it, fragment)
                     }
+                    fragment.setBrowserVisible(
+                        currentTab == TAB_BROWSER,
+                    )
                 }
             }
         }

@@ -497,6 +497,9 @@ class BrowserController(initialWebView: WebView) {
 
     /** At most [MAX_CONCURRENT_DOWNLOADS] approved downloads at once. */
     private val downloadSlots = Semaphore(MAX_CONCURRENT_DOWNLOADS)
+
+    /** Per-origin cooldown + per-session aggregate download cap. */
+    private val downloadGuard = DownloadGuard()
     private val activeDownloadConnections: MutableSet<HttpURLConnection> =
         Collections.synchronizedSet(mutableSetOf())
 
@@ -1146,6 +1149,15 @@ class BrowserController(initialWebView: WebView) {
     fun closePopup(popup: WebView) {
         if (!popupWindows.remove(popup)) return
         onPopupWindowsChanged?.invoke(popupWindows.toList())
+        // Harvest sign-in cookies before destroy: a login that
+        // finished and closed itself (window.close) may never
+        // have fired onPageFinished for its final page. The
+        // fragment's harvest guards (session ready / not
+        // suppressed during account switch) still apply.
+        val popupUrl = runCatching { popup.url }.getOrNull()
+        if (!popupUrl.isNullOrBlank() && popupUrl != "about:blank") {
+            runCatching { onPopupPageFinished?.invoke(popupUrl) }
+        }
         runCatching { popup.stopLoading() }
         runCatching { popup.webViewClient = WebViewClient() }
         runCatching { popup.webChromeClient = null }
@@ -1555,6 +1567,20 @@ class BrowserController(initialWebView: WebView) {
                 onError?.invoke(
                     "Download refused: $MAX_CONCURRENT_DOWNLOADS downloads already in progress."
                 )
+                return@launch
+            }
+            // Anti-abuse guard, charged only once a slot is held
+            // (a slot-refused attempt must not burn the budget):
+            // max 20 downloads per browser session (epoch), and
+            // at least 5s between downloads from one origin.
+            val guardRefusal = downloadGuard.tryAcquire(
+                originKey = origin?.display() ?: host,
+                epoch = epoch,
+                nowMs = System.currentTimeMillis(),
+            )
+            if (guardRefusal != null) {
+                downloadSlots.release()
+                onError?.invoke(guardRefusal)
                 return@launch
             }
             onError?.invoke("Downloading “$fileName”…")
@@ -3351,18 +3377,24 @@ class BrowserController(initialWebView: WebView) {
      */
     fun onHidden() {
         hidden = true
-        if (activeAgentActions.get() == 0 && !destroyed) {
-            // WebView methods are main-thread only (audit H1); a
-            // lifecycle caller is already there, any other is posted.
-            if (Looper.myLooper() == Looper.getMainLooper()) {
+        if (destroyed) return
+        // Popup/login windows pause at once even when an agent
+        // action defers the main tab's pause: a hidden login
+        // page must not keep timers/JS running. WebView methods
+        // are main-thread only (audit H1); off-main callers post.
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            popupWindows.forEach { runCatching { it.onPause() } }
+            if (activeAgentActions.get() == 0) {
                 runCatching { webView.onPause() }
-            } else {
-                // Handler, not view.post: a detached view's post
-                // queue may never run.
-                Handler(Looper.getMainLooper()).post {
-                    if (activeAgentActions.get() == 0 && !destroyed) {
-                        runCatching { webView.onPause() }
-                    }
+            }
+        } else {
+            // Handler, not view.post: a detached view's post
+            // queue may never run.
+            Handler(Looper.getMainLooper()).post {
+                if (destroyed || !hidden) return@post
+                popupWindows.forEach { runCatching { it.onPause() } }
+                if (activeAgentActions.get() == 0) {
+                    runCatching { webView.onPause() }
                 }
             }
         }
@@ -3373,9 +3405,15 @@ class BrowserController(initialWebView: WebView) {
         if (!destroyed) {
             if (Looper.myLooper() == Looper.getMainLooper()) {
                 runCatching { webView.onResume() }
+                popupWindows.forEach { runCatching { it.onResume() } }
             } else {
                 Handler(Looper.getMainLooper()).post {
-                    if (!destroyed && !hidden) runCatching { webView.onResume() }
+                    if (!destroyed && !hidden) {
+                        runCatching { webView.onResume() }
+                        popupWindows.forEach {
+                            runCatching { it.onResume() }
+                        }
+                    }
                 }
             }
         }
@@ -3800,6 +3838,54 @@ class BrowserController(initialWebView: WebView) {
         private const val DNS_RESOLVE_TIMEOUT_MS = 3_000L
         private const val DNS_MAIN_FRAME_TTL_MS = 15_000L
 
+        /**
+         * Download anti-abuse guard: at most
+         * [MAX_DOWNLOADS_PER_SESSION] downloads per browser
+         * session (account epoch; counters reset when the epoch
+         * changes) and at least [DOWNLOAD_ORIGIN_COOLDOWN_MS]
+         * between downloads from the same origin. Pure logic
+         * (clock injected); unit-tested. Returns a refusal
+         * message, or null when the download may proceed (and
+         * is charged).
+         */
+        internal class DownloadGuard {
+            private var epoch: Long = Long.MIN_VALUE
+            private var total: Int = 0
+            private val lastByOrigin = HashMap<String, Long>()
+
+            @Synchronized
+            fun tryAcquire(
+                originKey: String,
+                epoch: Long,
+                nowMs: Long,
+            ): String? {
+                if (epoch != this.epoch) {
+                    this.epoch = epoch
+                    total = 0
+                    lastByOrigin.clear()
+                }
+                if (total >= MAX_DOWNLOADS_PER_SESSION) {
+                    return "Download refused: " +
+                        "$MAX_DOWNLOADS_PER_SESSION downloads " +
+                        "already this session."
+                }
+                val last = lastByOrigin[originKey]
+                if (last != null &&
+                    nowMs - last in 0 until DOWNLOAD_ORIGIN_COOLDOWN_MS
+                ) {
+                    return "Download refused: too soon after the " +
+                        "last download from this site; wait a " +
+                        "few seconds and try again."
+                }
+                total++
+                lastByOrigin[originKey] = nowMs
+                return null
+            }
+        }
+
+        internal const val MAX_DOWNLOADS_PER_SESSION = 20
+        internal const val DOWNLOAD_ORIGIN_COOLDOWN_MS = 5_000L
+
         /** Exact scheme+host+port origin an allowance is bound to. */
         internal data class Origin(val scheme: String, val host: String, val port: Int) {
             fun display(): String {
@@ -4164,11 +4250,31 @@ class BrowserController(initialWebView: WebView) {
             // wearing a PDF name, whatever the final suffix says.
             val segments = fileName.lowercase().split('.').drop(1)
             if (segments.any { it in executableExts }) return true
-            val mime = mimeType?.lowercase().orEmpty()
-            return mime == "application/vnd.android.package-archive" ||
-                mime == "application/x-msdownload" ||
-                mime == "application/x-executable" ||
-                mime == "application/x-sh"
+            // Renamed active content: an innocent filename must
+            // not smuggle a page/script/archive past the extension
+            // list above — the MIME type refuses on its own.
+            val mime = mimeType?.substringBefore(';')?.trim()
+                ?.lowercase().orEmpty()
+            return mime in setOf(
+                "application/vnd.android.package-archive",
+                "application/x-msdownload",
+                "application/x-executable",
+                "application/x-sh",
+                "text/x-sh",
+                "application/x-shellscript",
+                "text/html",
+                "text/x-html",
+                "application/xhtml+xml",
+                "image/svg+xml",
+                "text/javascript",
+                "application/javascript",
+                "application/x-javascript",
+                "text/x-javascript",
+                "text/ecmascript",
+                "application/ecmascript",
+                "application/hta",
+                "application/java-archive",
+            )
         }
 
 
@@ -4715,6 +4821,13 @@ class BrowserController(initialWebView: WebView) {
                         java.util.concurrent.TimeUnit.MILLISECONDS,
                     )
                 } catch (e: Exception) {
+                    // Timed out joining: drop the entry so the next
+                    // caller starts a fresh lookup instead of
+                    // joining a future that may never complete
+                    // (stuck pool). The shared task, if it ever
+                    // runs, still caches its verdict; its own
+                    // remove(key, future) then no-ops.
+                    dnsInFlight.remove(key, existing)
                     null
                 }
             }
@@ -4744,6 +4857,7 @@ class BrowserController(initialWebView: WebView) {
                     java.util.concurrent.TimeUnit.MILLISECONDS,
                 )
             } catch (e: Exception) {
+                dnsInFlight.remove(key, mine)
                 null
             }
         }

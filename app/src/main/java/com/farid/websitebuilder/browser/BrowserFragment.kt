@@ -87,6 +87,9 @@ class BrowserFragment : Fragment() {
     // and a superseded fragment's harvest/clear is dropped by the vault.
     private var sessionGeneration: Long = -1L
 
+    /** Host tab currently showing this fragment (showTab hook). */
+    @Volatile private var tabVisible: Boolean = false
+
     @Volatile private var restoreState: RestoreState = RestoreState.PENDING
     @Volatile private var harvestSuppressed: Boolean = false
     @Volatile private var clearBlankSeen: Boolean = false
@@ -1614,6 +1617,22 @@ class BrowserFragment : Fragment() {
         return true
     }
 
+    /**
+     * Host tab visibility (mirror PreviewFragment.setPreviewVisible):
+     * leaving the Browser tab pauses the page + popups and harvests
+     * sign-in cookies; entering resumes. The fragment itself stays
+     * resumed while another tab shows, so onPause alone never fired.
+     */
+    fun setBrowserVisible(visible: Boolean) {
+        tabVisible = visible
+        if (visible) {
+            controller?.onShown()
+        } else {
+            harvestCurrentPage(controller?.currentUrl)
+            controller?.onHidden()
+        }
+    }
+
     override fun onPause() {
         super.onPause()
         harvestCurrentPage(controller?.currentUrl)
@@ -1622,7 +1641,9 @@ class BrowserFragment : Fragment() {
 
     override fun onResume() {
         super.onResume()
-        controller?.onShown()
+        // Only resume when the Browser tab is the shown one;
+        // returning to the app on another tab must not wake it.
+        if (tabVisible) controller?.onShown()
     }
 
     override fun onDestroyView() {

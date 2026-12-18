@@ -3759,7 +3759,17 @@ object Wiring {
                 .map { it.id }
                 .filter { it.isNotBlank() }
                 .toMutableSet()
-            val normalizedCalls = routed.result.toolCalls.mapIndexed { index, rawCall ->
+            // Cap per round like the main engine (16): truncate
+            // BEFORE normalise/echo so an unbounded tool_calls
+            // array is never echoed/persisted call-by-call. The
+            // excess is named in a system note after the batch
+            // (main-engine pattern); it was never echoed, so no
+            // tool result is owed for it.
+            val excessCalls = routed.result.toolCalls
+                .drop(MAX_SLICE_TOOL_CALLS_PER_ROUND)
+            val cappedCalls = routed.result.toolCalls
+                .take(MAX_SLICE_TOOL_CALLS_PER_ROUND)
+            val normalizedCalls = cappedCalls.mapIndexed { index, rawCall ->
                 // Site aliases canonicalise before echo + dispatch,
                 // exactly like the main engine.
                 val call = rawCall.copy(
@@ -3819,6 +3829,18 @@ object Wiring {
                                 SLICE_TOOL_RESULT_CHARS
                             },
                         ),
+                    ),
+                )
+            }
+            if (excessCalls.isNotEmpty()) {
+                wire.add(
+                    WireMessage.user(
+                        "[System note: ${excessCalls.size} excess " +
+                            "tool call(s) in your last reply were " +
+                            "dropped (max " +
+                            "$MAX_SLICE_TOOL_CALLS_PER_ROUND per " +
+                            "reply) and not run. Re-issue any " +
+                            "still needed.]",
                     ),
                 )
             }
@@ -4862,6 +4884,9 @@ object Wiring {
     // Matches the web_fetch schema's url maxLength (ToolDefs).
     private const val MAX_FETCH_URL_CHARS = 2_048
     private const val SLICE_TOOL_RESULT_CHARS = 16_000
+    // Same per-round cap as the main engine's default
+    // (AgentEngineConfig.maxToolCallsPerRound).
+    internal const val MAX_SLICE_TOOL_CALLS_PER_ROUND = 16
     private const val SLICE_STATE_LINGER_MS = 60_000L
     private const val SLICE_PERSIST_DEBOUNCE_MS = 500L
     private const val SLICE_IDLE_DEADLINE_MS = 180_000L

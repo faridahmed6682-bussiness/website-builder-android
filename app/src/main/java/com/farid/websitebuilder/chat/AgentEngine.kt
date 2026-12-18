@@ -4789,8 +4789,16 @@ class AgentEngine(
             // which already labels itself not-a-bundler-build.
             val workerHandler = workerVerify
             val worker = if (report.ok && workerHandler != null) {
-                runCatching { workerHandler.verify(files.root) }
-                    .getOrNull()
+                // Cancellation must propagate (mirror runAutoVerify):
+                // swallowing it here turned a user Stop into a
+                // static-only PASS and kept the turn running.
+                try {
+                    workerHandler.verify(files.root)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    null
+                }
             } else {
                 null
             }

@@ -308,6 +308,7 @@ jobs:
           overwrite: true
           path: |
             /tmp/gradle-test.log
+            /tmp/gradle-assemble-debug.log
             app/build/test-results/test${{ matrix.variant }}UnitTest/*.xml
           if-no-files-found: ignore
           retention-days: 3
@@ -318,7 +319,7 @@ jobs:
             echo "## ❌ FAILED: job test (see step above for the failing step)"
             echo ""
             echo "Commit: $GITHUB_SHA · Run: $GITHUB_RUN_NUMBER"
-            for log in /tmp/gradle-test.log; do
+            for log in /tmp/gradle-test.log /tmp/gradle-assemble-debug.log; do
               if [ -f "$log" ]; then
                 echo ""
                 echo "### Exact error lines from $log"
