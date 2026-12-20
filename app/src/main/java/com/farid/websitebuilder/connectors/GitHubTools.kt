@@ -94,6 +94,7 @@ class GitHubToolExecutor(
     private val client: GitHubClient = GitHubClient(store),
     private val oauth: GitHubOAuth? = null,
     private val importSink: GitHubImportSink? = null,
+    private val pollIntervalMs: Long = GitHubWork.DEFAULT_WAIT_POLL_INTERVAL_MS,
 ) : GitHubToolHandler {
 
     constructor(
@@ -954,6 +955,9 @@ class GitHubToolExecutor(
                                     append(" branch=")
                                         .append(oneLineGitHubText(it, 200))
                                 }
+                                run.headSha?.takeIf { it.isNotBlank() }?.let {
+                                    append(" sha=").append(gitHubShortSha(it))
+                                }
                                 run.event?.let {
                                     append(" event=")
                                         .append(oneLineGitHubText(it, 100))
@@ -976,92 +980,124 @@ class GitHubToolExecutor(
                 val runId = args["run_id"]?.asLongOrNull()?.takeIf { it > 0L }
                     ?: throw IllegalArgumentException("github_actions_logs requires a positive run_id.")
                 val requestedJobId = args["job_id"]?.asLongOrNull()?.takeIf { it > 0L }
-                val jobs = work.listRunJobs(owner, repo, runId)
-                if (jobs.isEmpty() && requestedJobId == null) {
-                    "No jobs found for Actions run $runId in $owner/$repo."
+                formatRunDiagnostics(work, owner, repo, runId, requestedJobId)
+            }
+
+            ToolDefs.GITHUB_ACTIONS_WAIT_AND_LOGS -> {
+                val owner = args.requireString("owner")
+                val repo = args.requireString("repo")
+                val branch = args.optStringOrNull("branch")
+                val headSha = args.optStringOrNull("head_sha")
+                val runId = args["run_id"]?.asLongOrNull()?.takeIf { it > 0L }
+                val requestedJobId = args["job_id"]?.asLongOrNull()?.takeIf { it > 0L }
+                val timeoutSeconds = args.optInt(
+                    "timeout_seconds",
+                    GitHubWork.DEFAULT_WAIT_TIMEOUT_SECONDS,
+                ).coerceIn(
+                    GitHubWork.MIN_WAIT_TIMEOUT_SECONDS,
+                    GitHubWork.MAX_WAIT_TIMEOUT_SECONDS,
+                )
+                val wait = work.waitForActionsRun(
+                    owner = owner,
+                    repo = repo,
+                    branch = branch,
+                    headSha = headSha,
+                    runId = runId,
+                    timeoutSeconds = timeoutSeconds,
+                    pollIntervalMs = pollIntervalMs,
+                )
+                val run = wait.run
+                if (run == null) {
+                    "CI NO_RUN — No GitHub Actions workflow run found in $owner/$repo" +
+                        (branch?.let { " on branch ${oneLineGitHubText(it, 120)}" } ?: "") +
+                        (headSha?.let { " for sha=${oneLineGitHubText(it, 40)}" } ?: "") +
+                        (runId?.let { " for run_id=$it" } ?: "") +
+                        " after ${wait.elapsedMs / 1000}s (${wait.polls} polls). " +
+                        "Verify a workflow file exists under .github/workflows/ " +
+                        "(or create one with github_setup_ci_workflow) and that the push landed."
                 } else {
-                    val targetJob = if (requestedJobId != null) {
-                        jobs.firstOrNull { it.id == requestedJobId }
-                    } else {
-                        jobs.firstOrNull {
-                            it.conclusion in setOf("failure", "timed_out", "action_required")
-                        } ?: jobs.firstOrNull()
+                    val runMeta = buildString {
+                        append("run_id=").append(run.id)
+                        append(" #").append(run.runNumber)
+                        append(" [").append(oneLineGitHubText(run.status ?: "?", 40))
+                        append('/').append(oneLineGitHubText(run.conclusion ?: "pending", 40))
+                        append(']')
+                        run.branch?.let {
+                            append(" branch=").append(oneLineGitHubText(it, 120))
+                        }
+                        run.headSha?.takeIf { it.isNotBlank() }?.let {
+                            append(" sha=").append(gitHubShortSha(it))
+                        }
+                        safeGitHubUrl(run.htmlUrl)?.let { append(' ').append(it) }
                     }
-                    val targetJobId = requestedJobId ?: targetJob?.id
-                    val annotations = if (targetJobId != null) {
-                        try {
-                            work.listCheckRunAnnotations(owner, repo, targetJobId)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            emptyList()
-                        }
-                    } else {
-                        emptyList()
-                    }
-                    val logExcerpt = if (targetJobId != null) {
-                        try {
-                            work.getJobLogsExcerpt(owner, repo, targetJobId)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            "(Could not fetch job log: ${oneLineGitHubText(e.message ?: "error", 200)})"
-                        }
-                    } else {
-                        null
-                    }
-                    val body = buildString {
-                        appendLine("Run $runId jobs (${jobs.size}):")
-                        for (job in jobs.take(15)) {
-                            append("- job_id=").append(job.id)
-                            append(' ').append(oneLineGitHubText(job.name, 120))
-                            append(" [").append(oneLineGitHubText(job.status ?: "?", 40))
-                            job.conclusion?.let {
-                                append('/').append(oneLineGitHubText(it, 40))
-                            }
-                            append(']')
-                            if (job.failedSteps.isNotEmpty()) {
-                                append(" failed_steps=").append(
-                                    job.failedSteps.joinToString(", ") {
-                                        oneLineGitHubText(it, 80)
-                                    },
-                                )
-                            }
-                            safeGitHubUrl(job.htmlUrl)?.let { append(' ').append(it) }
-                            appendLine()
-                        }
-                        if (annotations.isNotEmpty()) {
-                            appendLine()
-                            appendLine("Check annotations (${annotations.size}):")
-                            for (ann in annotations.take(20)) {
-                                append("- ")
-                                ann.level?.let {
-                                    append('[').append(oneLineGitHubText(it, 20)).append("] ")
-                                }
-                                ann.path?.let {
-                                    append(oneLineGitHubText(it, 200))
-                                    ann.startLine?.let { line -> append(':').append(line) }
-                                    append(' ')
-                                }
-                                ann.title?.takeIf { it.isNotBlank() }?.let {
-                                    append(oneLineGitHubText(it, 120)).append(": ")
-                                }
-                                ann.message?.let { append(oneLineGitHubText(it, 300)) }
-                                appendLine()
-                            }
-                        }
-                        if (targetJobId != null) {
-                            appendLine()
-                            appendLine("Log excerpt for job_id=$targetJobId:")
-                            append(logExcerpt?.ifBlank { "(empty job log)" } ?: "(no log)")
-                        }
-                    }
-                    fenceUntrusted(
-                        "actions logs for $owner/$repo run=$runId",
-                        body,
-                        maxChars = 10_000,
+                    val runTitle = oneLineGitHubText(
+                        run.displayTitle ?: run.name ?: "workflow",
+                        160,
                     )
+                    when {
+                        wait.timedOut ->
+                            "CI PENDING — $runMeta ($runTitle). Still running after " +
+                                "${wait.elapsedMs / 1000}s (${wait.polls} polls). " +
+                                "Call github_actions_wait_and_logs with run_id=${run.id} to continue waiting."
+                        run.isSuccess ->
+                            "CI PASSED — $runMeta ($runTitle) completed in " +
+                                "${wait.elapsedMs / 1000}s (${wait.polls} polls)."
+                        else ->
+                            "CI FAIL — $runMeta ($runTitle) completed in " +
+                                "${wait.elapsedMs / 1000}s (${wait.polls} polls).\n" +
+                                formatRunDiagnostics(work, owner, repo, run.id, requestedJobId)
+                    }
                 }
+            }
+
+            ToolDefs.GITHUB_SETUP_CI_WORKFLOW -> {
+                val owner = args.requireString("owner")
+                val repo = args.requireString("repo")
+                val rawPath = args.optStringOrNull("path")?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: GitHubWork.DEFAULT_CI_WORKFLOW_PATH
+                val safePath = rawPath.trimStart('/')
+                require(
+                    '\\' !in safePath && ".." !in safePath.split('/') &&
+                        GitHubWork.WORKFLOW_FILE_PATH_RE.matches(safePath),
+                ) {
+                    "Workflow path must be a single .yml/.yaml file under .github/workflows/."
+                }
+                requireOwnedOrConfirmed(owner, args, "setting up a CI workflow")
+                val nodeVersion = args.optStringOrNull("node_version") ?: "20"
+                val packageManager = args.optStringOrNull("package_manager") ?: "npm"
+                val runTypecheck = args["run_typecheck"]?.asBooleanOrNull() ?: true
+                val runLint = args["run_lint"]?.asBooleanOrNull() ?: false
+                val yaml = GitHubWork.buildWebCiWorkflowYaml(
+                    nodeVersion = nodeVersion,
+                    packageManager = packageManager,
+                    runTypecheck = runTypecheck,
+                    runLint = runLint,
+                )
+                val branch = args.optStringOrNull("branch")
+                val message = "ci: add GitHub Actions build workflow ($safePath)"
+                val written = work.writeFile(
+                    owner = owner,
+                    repo = repo,
+                    path = safePath,
+                    contentText = yaml,
+                    message = message,
+                    branch = branch,
+                    confirmDefaultBranch =
+                        args.optBoolean(GitHubConfirmationFlags.DEFAULT_BRANCH),
+                    confirmExecutableConfig =
+                        args.optBoolean(GitHubConfirmationFlags.EXECUTABLE_CONFIG),
+                )
+                "Wrote CI workflow ${oneLineGitHubText(written.path, 200)} " +
+                    "in ${oneLineGitHubText("$owner/$repo", 200)}" +
+                    (branch?.let { " on branch ${oneLineGitHubText(it, 200)}" }
+                        ?: " on the default branch") +
+                    (written.commitSha?.let {
+                        " (commit ${gitHubShortSha(it)})"
+                    } ?: "") +
+                    " [node=$nodeVersion, pm=$packageManager, typecheck=$runTypecheck, lint=$runLint]." +
+                    (safeGitHubUrl(written.htmlUrl)?.let { " $it" } ?: "") +
+                    " Push changes and call github_actions_wait_and_logs to verify the build."
             }
 
             ToolDefs.GITHUB_LIST_RELEASES -> {
@@ -1287,6 +1323,100 @@ class GitHubToolExecutor(
             )
         }
 
+    private suspend fun formatRunDiagnostics(
+        work: GitHubWork,
+        owner: String,
+        repo: String,
+        runId: Long,
+        requestedJobId: Long?,
+    ): String {
+        val jobs = work.listRunJobs(owner, repo, runId)
+        if (jobs.isEmpty() && requestedJobId == null) {
+            return "No jobs found for Actions run $runId in $owner/$repo."
+        }
+        val targetJob = if (requestedJobId != null) {
+            jobs.firstOrNull { it.id == requestedJobId }
+        } else {
+            jobs.firstOrNull {
+                it.conclusion in setOf("failure", "timed_out", "action_required")
+            } ?: jobs.firstOrNull()
+        }
+        val targetJobId = requestedJobId ?: targetJob?.id
+        val annotations = if (targetJobId != null) {
+            try {
+                work.listCheckRunAnnotations(owner, repo, targetJobId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+        val logExcerpt = if (targetJobId != null) {
+            try {
+                work.getJobLogsExcerpt(owner, repo, targetJobId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                "(Could not fetch job log: ${oneLineGitHubText(e.message ?: "error", 200)})"
+            }
+        } else {
+            null
+        }
+        val body = buildString {
+            appendLine("Run $runId jobs (${jobs.size}):")
+            for (job in jobs.take(15)) {
+                append("- job_id=").append(job.id)
+                append(' ').append(oneLineGitHubText(job.name, 120))
+                append(" [").append(oneLineGitHubText(job.status ?: "?", 40))
+                job.conclusion?.let {
+                    append('/').append(oneLineGitHubText(it, 40))
+                }
+                append(']')
+                if (job.failedSteps.isNotEmpty()) {
+                    append(" failed_steps=").append(
+                        job.failedSteps.joinToString(", ") {
+                            oneLineGitHubText(it, 80)
+                        },
+                    )
+                }
+                safeGitHubUrl(job.htmlUrl)?.let { append(' ').append(it) }
+                appendLine()
+            }
+            if (annotations.isNotEmpty()) {
+                appendLine()
+                appendLine("Check annotations (${annotations.size}):")
+                for (ann in annotations.take(20)) {
+                    append("- ")
+                    ann.level?.let {
+                        append('[').append(oneLineGitHubText(it, 20)).append("] ")
+                    }
+                    ann.path?.let {
+                        append(oneLineGitHubText(it, 200))
+                        ann.startLine?.let { line -> append(':').append(line) }
+                        append(' ')
+                    }
+                    ann.title?.takeIf { it.isNotBlank() }?.let {
+                        append(oneLineGitHubText(it, 120)).append(": ")
+                    }
+                    ann.message?.let { append(oneLineGitHubText(it, 300)) }
+                    appendLine()
+                }
+            }
+            if (targetJobId != null) {
+                appendLine()
+                appendLine("Log excerpt for job_id=$targetJobId:")
+                append(logExcerpt?.ifBlank { "(empty job log)" } ?: "(no log)")
+            }
+        }
+        return fenceUntrusted(
+            "actions logs for $owner/$repo run=$runId",
+            body,
+            maxChars = 10_000,
+        )
+    }
+
     private fun JsonValue.Obj.requireString(key: String): String =
         this[key]?.asStringOrNull()?.takeIf { it.isNotBlank() }
             ?: throw IllegalArgumentException("Missing required string argument: $key")
@@ -1312,6 +1442,7 @@ class GitHubToolExecutor(
         val MUTATING_TOOLS: Set<String> = setOf(
             ToolDefs.GITHUB_CREATE_REPO,
             ToolDefs.GITHUB_WRITE_FILE,
+            ToolDefs.GITHUB_SETUP_CI_WORKFLOW,
             ToolDefs.GITHUB_CREATE_BRANCH,
             ToolDefs.GITHUB_PUSH_FILES,
             ToolDefs.GITHUB_CREATE_ISSUE,

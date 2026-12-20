@@ -852,16 +852,13 @@ class PreviewFragment : Fragment() {
                                 PreviewReactPolicy.RESERVED_PREFIX,
                             ) != true
                         ) {
-                            val escaped = firstError
-                                .substringAfter(':').trim().take(300)
-                                .replace("\\", "\\\\")
-                                .replace("'", "\\'")
-                                .replace("\n", " ")
-                                .replace("\r", " ")
+                            val jsMessage = Json.stringify(
+                                "Preview error: " +
+                                    firstError.substringAfter(':').trim().take(300),
+                            )
                             view?.evaluateJavascript(
                                 "window.__wbShowPreviewError&&" +
-                                    "window.__wbShowPreviewError(" +
-                                    "'Preview error: $escaped')",
+                                    "window.__wbShowPreviewError($jsMessage)",
                                 null,
                             )
                         }

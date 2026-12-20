@@ -38,6 +38,7 @@ object AdManager {
     // user moved to Keys/Connectors must not re-show the banner.
     private var bannerAllowed = true
     private var bannerContainer: FrameLayout? = null
+    private var bannerRetryRunnable: Runnable? = null
     private var lastInterstitialAttemptMs = 0L
     private var lastBannerAttemptMs = 0L
 
@@ -86,6 +87,7 @@ object AdManager {
                 override fun onAdLoaded() {
                     bannerRetries = 0
                     bannerLoaded = true
+                    cancelBannerRetry()
                     bannerContainer?.visibility =
                         if (bannerAllowed) View.VISIBLE else View.GONE
                 }
@@ -95,13 +97,18 @@ object AdManager {
                     bannerContainer?.visibility = View.GONE
                     if (bannerRetries < 3) {
                         bannerRetries++
-                        container.postDelayed({
-                            if (banner?.parent === container) {
+                        cancelBannerRetry()
+                        val target = container
+                        val retry = Runnable {
+                            bannerRetryRunnable = null
+                            if (initialized && banner?.parent === target) {
                                 lastBannerAttemptMs =
                                     System.currentTimeMillis()
                                 banner?.loadAd(AdRequest.Builder().build())
                             }
-                        }, 30_000L)
+                        }
+                        bannerRetryRunnable = retry
+                        target.postDelayed(retry, 30_000L)
                     }
                 }
             }
@@ -143,10 +150,14 @@ object AdManager {
         if (tabSwitches % 6 != 0 || now - lastInterstitialMs < 5 * 60_000L) return
         lastInterstitialMs = now
         interstitial = null
+        val activityRef = java.lang.ref.WeakReference(activity)
         ad.fullScreenContentCallback = object : FullScreenContentCallback() {
-            override fun onAdDismissedFullScreenContent() = loadInterstitial(activity)
-            override fun onAdFailedToShowFullScreenContent(error: AdError) =
-                loadInterstitial(activity)
+            override fun onAdDismissedFullScreenContent() {
+                activityRef.get()?.let { if (initialized) loadInterstitial(it) }
+            }
+            override fun onAdFailedToShowFullScreenContent(error: AdError) {
+                activityRef.get()?.let { if (initialized) loadInterstitial(it) }
+            }
         }
         ad.show(activity)
     }
@@ -178,8 +189,16 @@ object AdManager {
             banner?.loadAd(AdRequest.Builder().build())
         }
     }
+    private fun cancelBannerRetry() {
+        bannerRetryRunnable?.let { retry ->
+            bannerContainer?.removeCallbacks(retry)
+        }
+        bannerRetryRunnable = null
+    }
     fun destroy() {
+        cancelBannerRetry()
         banner?.destroy(); banner = null
+        interstitial?.fullScreenContentCallback = null
         interstitial = null
         initialized = false
         tabSwitches = 0

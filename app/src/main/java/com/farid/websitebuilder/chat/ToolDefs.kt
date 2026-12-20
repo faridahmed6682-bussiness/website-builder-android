@@ -81,6 +81,8 @@ object ToolDefs {
     const val GITHUB_CREATE_DRAFT_PR = "github_create_draft_pull_request"
     const val GITHUB_ACTIONS_RUNS = "github_actions_runs"
     const val GITHUB_ACTIONS_LOGS = "github_actions_logs"
+    const val GITHUB_ACTIONS_WAIT_AND_LOGS = "github_actions_wait_and_logs"
+    const val GITHUB_SETUP_CI_WORKFLOW = "github_setup_ci_workflow"
     const val GITHUB_LIST_RELEASES = "github_list_releases"
     const val GITHUB_CODE_SEARCH = "github_code_search"
     // Site name: creates a release (no asset upload in the app).
@@ -174,7 +176,9 @@ object ToolDefs {
         GITHUB_WRITE_FILE, GITHUB_CREATE_BRANCH, GITHUB_PUSH_FILES,
         GITHUB_LIST_ISSUES, GITHUB_CREATE_ISSUE, GITHUB_COMMENT_ISSUE,
         GITHUB_LIST_PULL_REQUESTS, GITHUB_CREATE_DRAFT_PR,
-        GITHUB_ACTIONS_RUNS, GITHUB_ACTIONS_LOGS, GITHUB_LIST_RELEASES,
+        GITHUB_ACTIONS_RUNS, GITHUB_ACTIONS_LOGS,
+        GITHUB_ACTIONS_WAIT_AND_LOGS, GITHUB_SETUP_CI_WORKFLOW,
+        GITHUB_LIST_RELEASES,
         GITHUB_CODE_SEARCH, GITHUB_RELEASE, GITHUB_IMPORT,
     )
 
@@ -277,6 +281,7 @@ object ToolDefs {
     val GITHUB_READ_TOOLS: Set<String> = setOf(
         GITHUB_LIST_REPOS, GITHUB_READ_FILE, GITHUB_LIST_ISSUES,
         GITHUB_LIST_PULL_REQUESTS, GITHUB_ACTIONS_RUNS, GITHUB_ACTIONS_LOGS,
+        GITHUB_ACTIONS_WAIT_AND_LOGS,
         GITHUB_LIST_RELEASES, GITHUB_CODE_SEARCH,
     )
 
@@ -787,6 +792,13 @@ object ToolDefs {
         GITHUB_CREATE_DRAFT_PR to setOf("owner", "repo", "title", "head", "base", "body"),
         GITHUB_ACTIONS_RUNS to setOf("owner", "repo", "branch", "status", "per_page"),
         GITHUB_ACTIONS_LOGS to setOf("owner", "repo", "run_id", "job_id"),
+        GITHUB_ACTIONS_WAIT_AND_LOGS to setOf(
+            "owner", "repo", "branch", "head_sha", "run_id", "job_id", "timeout_seconds",
+        ),
+        GITHUB_SETUP_CI_WORKFLOW to setOf(
+            "owner", "repo", "branch", "path", "node_version",
+            "package_manager", "run_typecheck", "run_lint",
+        ),
         GITHUB_LIST_RELEASES to setOf("owner", "repo", "per_page"),
         GITHUB_CODE_SEARCH to setOf("query", "repo", "per_page"),
         GITHUB_RELEASE to setOf(
@@ -1424,6 +1436,38 @@ object ToolDefs {
                 "job_id" to int("Optional job ID; defaults to the first failed job.", 1),
             ),
             required = listOf("owner", "repo", "run_id"),
+        ),
+        tool(
+            GITHUB_ACTIONS_WAIT_AND_LOGS,
+            "Wait for a GitHub Actions CI run to finish (polling up to timeout_seconds, max 180s) " +
+                "and return CI PASSED, CI PENDING, CI NO_RUN, or CI FAIL with failed steps, check annotations, " +
+                "and redacted error log excerpt. Use after pushing code changes to run a real build/typecheck loop. Read-only.",
+            props(
+                "owner" to str("Repo owner login.", 100),
+                "repo" to str("Repo name.", 100),
+                "branch" to str("Optional branch filter to match the latest run.", 255),
+                "head_sha" to str("Optional 7-40 char commit SHA prefix to match the exact pushed commit.", 64),
+                "run_id" to int("Optional specific workflow run ID to poll.", 1),
+                "job_id" to int("Optional job ID for logs on failure; defaults to first failed job.", 1),
+                "timeout_seconds" to int("How long to poll before returning CI PENDING (5-180). Default 90.", 5, 180),
+            ),
+            required = listOf("owner", "repo"),
+        ),
+        tool(
+            GITHUB_SETUP_CI_WORKFLOW,
+            "Create or update a minimal-permission Node/web CI workflow under .github/workflows/ " +
+                "(install, optional tsc typecheck, optional lint, and build) so pushes run real CI checks.",
+            props(
+                "owner" to str("Repo owner login.", 100),
+                "repo" to str("Repo name.", 100),
+                "branch" to str("Target branch. Default: repo default branch.", 255),
+                "path" to str("Workflow file path under .github/workflows/. Default: .github/workflows/ci.yml.", 200),
+                "node_version" to str("Node.js version like '20' or '22'. Default: '20'.", 16),
+                "package_manager" to str("One of: npm, pnpm, yarn, bun. Default: 'npm'.", 16),
+                "run_typecheck" to bool("Run TypeScript typecheck (tsc --noEmit) when available. Default: true."),
+                "run_lint" to bool("Run package lint script when available. Default: false."),
+            ),
+            required = listOf("owner", "repo"),
         ),
         tool(
             GITHUB_LIST_RELEASES,

@@ -17,6 +17,7 @@ import okhttp3.Request
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 
@@ -110,6 +111,13 @@ data class GhActionsRun(
     val isFinished: Boolean get() = status == "completed"
     val isSuccess: Boolean get() = conclusion == "success"
 }
+
+data class GhActionsWaitResult(
+    val run: GhActionsRun?,
+    val timedOut: Boolean,
+    val polls: Int,
+    val elapsedMs: Long,
+)
 
 data class GhActionsJob(
     val id: Long,
@@ -912,6 +920,94 @@ class GitHubWork(
         )
     }
 
+    /** GET /repos/{owner}/{repo}/actions/runs/{run_id} */
+    suspend fun getActionsRun(
+        owner: String,
+        repo: String,
+        runId: Long,
+    ): GhActionsRun? {
+        require(runId > 0L) { "run_id must be positive" }
+        val result = requestWithHeaders(
+            "GET",
+            "${repoPath(owner, repo)}/actions/runs/$runId",
+        )
+        return parseRun(result.body.asObjectOrNull())
+    }
+
+    /**
+     * Poll GitHub Actions until the matching run completes or
+     * [timeoutSeconds] elapses. Uses coroutine [delay] so cancellation
+     * stops polling immediately.
+     */
+    suspend fun waitForActionsRun(
+        owner: String,
+        repo: String,
+        branch: String? = null,
+        headSha: String? = null,
+        runId: Long? = null,
+        timeoutSeconds: Int = DEFAULT_WAIT_TIMEOUT_SECONDS,
+        pollIntervalMs: Long = DEFAULT_WAIT_POLL_INTERVAL_MS,
+        clockMs: () -> Long = { System.currentTimeMillis() },
+    ): GhActionsWaitResult {
+        if (runId != null) require(runId > 0L) { "run_id must be positive" }
+        val cleanBranch = branch?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanBranch != null) requireValidGitRefName(cleanBranch)
+        val cleanSha = headSha?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (cleanSha != null) {
+            require(SHA_PREFIX_RE.matches(cleanSha)) {
+                "head_sha must be 7 to 40 lowercase hex characters."
+            }
+        }
+        val clampedTimeoutMs = timeoutSeconds
+            .coerceIn(MIN_WAIT_TIMEOUT_SECONDS, MAX_WAIT_TIMEOUT_SECONDS) * 1_000L
+        val safePollMs = pollIntervalMs.coerceIn(0L, 30_000L)
+        val startMs = clockMs()
+        val deadlineMs = startMs + clampedTimeoutMs
+        var polls = 0
+        var lastRun: GhActionsRun? = null
+        while (true) {
+            polls++
+            val matched = if (runId != null) {
+                getActionsRun(owner, repo, runId)
+            } else {
+                val runs = listActionsRunsPage(
+                    owner = owner,
+                    repo = repo,
+                    branch = cleanBranch,
+                    perPage = 20,
+                ).items
+                if (cleanSha != null) {
+                    runs.firstOrNull {
+                        it.headSha?.lowercase()?.startsWith(cleanSha) == true
+                    }
+                } else {
+                    runs.firstOrNull()
+                }
+            }
+            if (matched != null) {
+                lastRun = matched
+                if (matched.isFinished) {
+                    return GhActionsWaitResult(
+                        run = matched,
+                        timedOut = false,
+                        polls = polls,
+                        elapsedMs = (clockMs() - startMs).coerceAtLeast(0L),
+                    )
+                }
+            }
+            val remainingMs = deadlineMs - clockMs()
+            if (remainingMs <= 0L) {
+                return GhActionsWaitResult(
+                    run = lastRun,
+                    timedOut = true,
+                    polls = polls,
+                    elapsedMs = (clockMs() - startMs).coerceAtLeast(0L),
+                )
+            }
+            delay(minOf(safePollMs, remainingMs))
+        }
+    }
+
     /** GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs */
     suspend fun listRunJobs(
         owner: String,
@@ -1521,17 +1617,137 @@ class GitHubWork(
         const val MAX_ZIPBALL_BYTES = 25 * 1024 * 1024
         private const val MAX_ISSUE_PAGES = 5
         private const val MAX_PAGE = 1_000_000
+        const val MIN_WAIT_TIMEOUT_SECONDS = 5
+        const val MAX_WAIT_TIMEOUT_SECONDS = 180
+        const val DEFAULT_WAIT_TIMEOUT_SECONDS = 90
+        const val DEFAULT_WAIT_POLL_INTERVAL_MS = 5_000L
+        const val DEFAULT_CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
         private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
         private val FAILED_CONCLUSIONS = setOf("failure", "timed_out", "action_required")
         private val OWNER_OR_REPO = Regex("[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?")
         private val REPO = Regex("\\.?[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?")
         private val REPO_NAME = Regex("[A-Za-z0-9_.-]{1,100}")
         private val VALID_STATES = setOf("open", "closed", "all")
+        private val SHA_PREFIX_RE = Regex("^[0-9a-f]{7,40}$")
+        private val NODE_VERSION_RE = Regex("""^(1[89]|2[0-9])(\.[0-9]+){0,2}$""")
+        val WORKFLOW_FILE_PATH_RE = Regex("""^\.github/workflows/[A-Za-z0-9._-]+\.(yml|yaml)$""")
         private val ANSI_RE = Regex("""\u001B\[[0-9;?]*[ -/]*[@-~]""")
         private val ERROR_LINE_RE = Regex(
             """##\[error\]|error\s+TS\d+|SyntaxError|TypeError|ReferenceError|\bERR!|\bFAIL\b|\bERROR\b|\bException\b|Build failed|exit code""",
             RegexOption.IGNORE_CASE,
         )
+
+        /**
+         * Generate a minimal-permission Node/web CI workflow YAML that runs
+         * install, optional TypeScript typecheck, optional lint, and build.
+         */
+        fun buildWebCiWorkflowYaml(
+            nodeVersion: String = "20",
+            packageManager: String = "npm",
+            runTypecheck: Boolean = true,
+            runLint: Boolean = false,
+        ): String {
+            val cleanNode = nodeVersion.trim().ifEmpty { "20" }
+            require(NODE_VERSION_RE.matches(cleanNode)) {
+                "node_version must be a supported Node version like '20' or '22'."
+            }
+            val pm = packageManager.trim().lowercase().ifEmpty { "npm" }
+            val supportedManagers = setOf("npm", "pnpm", "yarn", "bun")
+            require(pm in supportedManagers) {
+                "package_manager must be one of: npm, pnpm, yarn, bun."
+            }
+            val setupRuntimeBlock = when (pm) {
+                "pnpm" -> """
+                      - uses: pnpm/action-setup@v4
+                        with:
+                          version: 9
+                      - uses: actions/setup-node@v4
+                        with:
+                          node-version: "$cleanNode"
+                          cache: pnpm
+                """.trimIndent()
+                "yarn" -> """
+                      - uses: actions/setup-node@v4
+                        with:
+                          node-version: "$cleanNode"
+                          cache: yarn
+                """.trimIndent()
+                "bun" -> """
+                      - uses: oven-sh/setup-bun@v2
+                """.trimIndent()
+                else -> """
+                      - uses: actions/setup-node@v4
+                        with:
+                          node-version: "$cleanNode"
+                          cache: npm
+                """.trimIndent()
+            }
+            val installCommand = when (pm) {
+                "pnpm" -> "if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else pnpm install; fi"
+                "yarn" -> "if [ -f yarn.lock ]; then yarn install --frozen-lockfile; else yarn install; fi"
+                "bun" -> "if [ -f bun.lockb ] || [ -f bun.lock ]; then bun install --frozen-lockfile; else bun install; fi"
+                else -> "if [ -f package-lock.json ]; then npm ci; else npm install; fi"
+            }
+            val runScriptPrefix = when (pm) {
+                "bun" -> "bun run"
+                "pnpm" -> "pnpm run"
+                "yarn" -> "yarn run"
+                else -> "npm run"
+            }
+            return buildString {
+                appendLine("name: CI")
+                appendLine()
+                appendLine("on:")
+                appendLine("  push:")
+                appendLine("  pull_request:")
+                appendLine()
+                appendLine("permissions:")
+                appendLine("  contents: read")
+                appendLine()
+                appendLine("concurrency:")
+                appendLine("  group: ci-${'$'}{{ github.workflow }}-${'$'}{{ github.ref }}")
+                appendLine("  cancel-in-progress: true")
+                appendLine()
+                appendLine("jobs:")
+                appendLine("  build:")
+                appendLine("    runs-on: ubuntu-latest")
+                appendLine("    timeout-minutes: 15")
+                appendLine("    steps:")
+                appendLine("      - uses: actions/checkout@v4")
+                for (line in setupRuntimeBlock.lines()) {
+                    append("      ").appendLine(line)
+                }
+                appendLine("      - name: Install dependencies")
+                appendLine("        run: $installCommand")
+                if (runTypecheck) {
+                    appendLine("      - name: Typecheck")
+                    appendLine("        run: |")
+                    appendLine("          if [ -x ./node_modules/.bin/tsc ] && [ -f tsconfig.json ]; then")
+                    appendLine("            ./node_modules/.bin/tsc --noEmit")
+                    appendLine("          elif node -e \"const p=require('./package.json'); process.exit(p.scripts?.typecheck ? 0 : 1)\"; then")
+                    appendLine("            $runScriptPrefix typecheck")
+                    appendLine("          else")
+                    appendLine("            echo \"No tsconfig.json or typecheck script found; skipping.\"")
+                    appendLine("          fi")
+                }
+                if (runLint) {
+                    appendLine("      - name: Lint")
+                    appendLine("        run: |")
+                    appendLine("          if node -e \"const p=require('./package.json'); process.exit(p.scripts?.lint ? 0 : 1)\"; then")
+                    appendLine("            $runScriptPrefix lint")
+                    appendLine("          else")
+                    appendLine("            echo \"No lint script found; skipping.\"")
+                    appendLine("          fi")
+                }
+                appendLine("      - name: Build")
+                appendLine("        run: |")
+                appendLine("          if node -e \"const p=require('./package.json'); process.exit(p.scripts?.build ? 0 : 1)\"; then")
+                appendLine("            $runScriptPrefix build")
+                appendLine("          else")
+                appendLine("            echo \"No build script found; skipping.\"")
+                appendLine("          fi")
+            }
+        }
 
         private fun readLogBodyCapped(response: okhttp3.Response): String {
             val stream = response.body?.byteStream() ?: return ""

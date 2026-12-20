@@ -632,8 +632,8 @@ jobs:
             echo "::error title=APK size::Release APK is $bytes bytes, above the 10 MiB (10485760 byte) limit. Refusing to publish; trim dependencies/resources or raise the gate deliberately in the workflow."
             { echo "## ❌ FAILED: job build — step Collect release APK"; echo '````'; echo "APK size $bytes bytes exceeds 10 MiB limit (10485760)."; echo '````'; } >> "$GITHUB_STEP_SUMMARY"
             exit 1
-          elif [ "$bytes" -gt 7340032 ]; then
-            echo "::warning title=APK size::Release APK is $bytes bytes, above 7 MiB and approaching the 8 MiB fail gate."
+          elif [ "$bytes" -gt 9437184 ]; then
+            echo "::warning title=APK size::Release APK is $bytes bytes, above 9 MiB and approaching the 10 MiB fail gate."
           fi
 
       # Fail-closed verification: every tool's exit status is

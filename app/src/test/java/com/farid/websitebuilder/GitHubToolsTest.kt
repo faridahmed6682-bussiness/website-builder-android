@@ -1058,6 +1058,8 @@ class GitHubToolWiringTest {
                 "github_create_draft_pull_request",
                 "github_actions_runs",
                 "github_actions_logs",
+                "github_actions_wait_and_logs",
+                "github_setup_ci_workflow",
                 "github_list_releases",
                 "github_code_search",
                 "github_release",
