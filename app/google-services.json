@@ -1,0 +1,63 @@
+{
+  "project_info": {
+    "project_number": "483332758741",
+    "project_id": "nexus-ai-9df20",
+    "storage_bucket": "nexus-ai-9df20.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:483332758741:android:bf95228a282ceea7aed65c",
+        "android_client_info": {
+          "package_name": "com.farid.websitebuilder"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "483332758741-0ls76abi37reo7lufb0rrvpv9a2e6e9k.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.farid.websitebuilder",
+            "certificate_hash": "f4fe9112d9d2bb194850e829dfbc6403500865ae"
+          }
+        },
+        {
+          "client_id": "483332758741-bdn6r6ldlaqe7btesrq7jvau90najqsd.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.farid.websitebuilder",
+            "certificate_hash": "ad78b1ad698e1ea704ff676115d1b92b4f439ed1"
+          }
+        },
+        {
+          "client_id": "483332758741-kbc489ac4kad7ro6tfso54076i7s37e1.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.farid.websitebuilder",
+            "certificate_hash": "4a61b82c7aa764a7d28ac7c5d61c459210fa5488"
+          }
+        },
+        {
+          "client_id": "483332758741-v19vi9btqq918p8g8kpoch2la9dfd6q6.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyA-QZQFi8c-GowGkggBkRu7-HZB1AWjfV0"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "483332758741-v19vi9btqq918p8g8kpoch2la9dfd6q6.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
