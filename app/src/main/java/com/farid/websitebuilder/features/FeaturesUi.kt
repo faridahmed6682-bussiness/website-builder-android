@@ -2319,6 +2319,8 @@ private class AccountsDialog(
     private var corrupt = false
     private var apiKeyAvailable: Boolean? = null
     private var activeFilter: String = "All"
+    private var profileSizesBytes: Map<String, Long> = emptyMap()
+    private var orphanProfiles: List<String> = emptyList()
 
     private lateinit var currentLabel: TextView
     private lateinit var routeLabel: TextView
@@ -2482,6 +2484,7 @@ private class AccountsDialog(
         reload()
         recordCurrentAccount()
         render()
+        refreshStorageStats()
         // API-key availability decrypts key metadata: off main.
         scope.launch {
             val available = withContext(Dispatchers.IO) {
@@ -2491,6 +2494,35 @@ private class AccountsDialog(
             }
             apiKeyAvailable = available
             if (activityAlive(activity)) renderRoute()
+        }
+    }
+
+    private fun refreshStorageStats() {
+        val current = registry ?: return
+        val providerSessions = current.listSorted().filterNot {
+            MultiAccountPresets.isAppGoogleSession(it)
+        }
+        val knownNames = providerSessions
+            .map { MultiAccountPresets.profileNameFor(it) }
+            .toSet()
+        // ProfileStore API must be queried on Main thread.
+        orphanProfiles = if (multiProfileSupported) {
+            runCatching { WebViewProfiles.findOrphanProfiles(knownNames) }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        val appCtx = activity.applicationContext
+        scope.launch {
+            val sizes = withContext(Dispatchers.IO) {
+                buildMap<String, Long> {
+                    for (session in providerSessions) {
+                        val name = MultiAccountPresets.profileNameFor(session)
+                        put(session.id, WebViewProfiles.estimateProfileBytes(appCtx, name))
+                    }
+                }
+            }
+            profileSizesBytes = sizes
+            if (activityAlive(activity)) render()
         }
     }
 
@@ -2678,6 +2710,27 @@ private class AccountsDialog(
             }
         }
 
+        if (orphanProfiles.isNotEmpty()) {
+            val orphans = orphanProfiles.toList()
+            listRoot.addView(
+                ui.pillSecondaryButton("Clean unused profiles (${orphans.size})") {
+                    ui.confirmDialog(
+                        title = "Clean unused profiles?",
+                        message = "Delete ${orphans.size} leftover WebView profile folder(s) " +
+                            "that are no longer linked to any saved account?",
+                        confirmText = "Clean",
+                    ) {
+                        var removed = 0
+                        for (name in orphans) {
+                            if (WebViewProfiles.deleteProfile(name)) removed++
+                        }
+                        toast(activity, "Cleaned $removed unused profile(s).")
+                        refreshStorageStats()
+                    }
+                },
+                ui.matchWrap(topDp = 8),
+            )
+        }
         listRoot.addView(
             ui.label(
                 "AI Provider Profiles (${providerSessions.size})",
@@ -2789,6 +2842,11 @@ private class AccountsDialog(
             detail.append(
                 if (multiProfileSupported) " · Isolated profile" else " · Shared fallback",
             )
+            profileSizesBytes[session.id]?.let { bytes ->
+                if (bytes > 0L) {
+                    detail.append(" · ").append(WebViewProfiles.formatBytes(bytes))
+                }
+            }
         }
         if (session.purpose.isNotBlank()) {
             detail.append("\n").append(session.purpose)
@@ -2867,6 +2925,35 @@ private class AccountsDialog(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
             ),
         )
+        if (!isAppGoogle && multiProfileSupported) {
+            row2.addView(
+                ui.button("Clear data") {
+                    val profileName = MultiAccountPresets.profileNameFor(session)
+                    ui.confirmDialog(
+                        title = "Clear profile data?",
+                        message = "Clear cookies and storage for \"${session.label}\" only? " +
+                            "You will need to sign in again inside this account tab.",
+                        confirmText = "Clear",
+                    ) {
+                        scope.launch {
+                            val ok = withContext(Dispatchers.IO) {
+                                WebViewProfiles.clearProfileDataBlocking(profileName)
+                            }
+                            if (activityAlive(activity)) {
+                                toast(
+                                    activity,
+                                    if (ok) "Cleared data for ${session.label}." else "Could not clear profile data.",
+                                )
+                                refreshStorageStats()
+                            }
+                        }
+                    }
+                },
+                LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+                ).apply { setMargins(ui.dp(6), 0, 0, 0) },
+            )
+        }
         row2.addView(
             ui.button("Delete") {
                 val msg = if (isAppGoogle) {
@@ -2892,13 +2979,14 @@ private class AccountsDialog(
                             }
                         } else {
                             onDeleteSessionProfile?.invoke(session)
+                            refreshStorageStats()
                         }
                     }
                 }
             },
             LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
-            ).apply { setMargins(ui.dp(8), 0, 0, 0) },
+            ).apply { setMargins(ui.dp(6), 0, 0, 0) },
         )
         card.addView(row2, ui.matchWrap(topDp = 6))
         return card

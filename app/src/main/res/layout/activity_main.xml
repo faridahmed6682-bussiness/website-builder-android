@@ -146,28 +146,7 @@
             android:layout_height="wrap_content"
             android:visibility="gone" />
 
-        <!-- Primary 3-tab floating pill bar: Chat | Preview | Browser only -->
-        <com.google.android.material.tabs.TabLayout
-            android:id="@+id/tabLayout"
-            android:layout_width="match_parent"
-            android:layout_height="48dp"
-            android:layout_marginStart="12dp"
-            android:layout_marginEnd="12dp"
-            android:layout_marginTop="4dp"
-            android:layout_marginBottom="6dp"
-            android:background="@drawable/bg_bottom_nav_glass"
-            android:elevation="4dp"
-            android:padding="4dp"
-            app:tabGravity="fill"
-            app:tabIndicator="@drawable/bg_bottom_nav_active_pill"
-            app:tabIndicatorColor="@color/nav_glass_active_bg"
-            app:tabIndicatorFullWidth="true"
-            app:tabIndicatorGravity="stretch"
-            app:tabIndicatorHeight="40dp"
-            app:tabMode="fixed"
-            app:tabRippleColor="@color/ripple"
-            app:tabSelectedTextColor="@color/nav_glass_active_fg"
-            app:tabTextColor="@color/nav_glass_inactive_fg" />
+        <!-- Bottom navigation bar lives below the composer (AI Studio layout) -->
 
         <!-- Settings sub-page header (shown only for API keys / Connectors) -->
         <LinearLayout
@@ -603,16 +582,13 @@
             android:layout_height="1dp"
             android:background="@color/divider" />
 
-        <!-- Mode picker (chat tab only) -->
+        <!-- Hidden legacy mode chip container (selection now lives inside btnModePicker) -->
         <HorizontalScrollView
             android:id="@+id/modeScroll"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:paddingStart="12dp"
-            android:paddingEnd="12dp"
-            android:paddingTop="8dp"
-            android:paddingBottom="4dp"
-            android:scrollbars="none">
+            android:scrollbars="none"
+            android:visibility="gone">
 
             <LinearLayout
                 android:id="@+id/modeRow"
@@ -691,7 +667,7 @@
                 android:orientation="horizontal" />
         </HorizontalScrollView>
 
-        <!-- Composer: spacious two-tier card (full-width input above clean action bar) -->
+        <!-- Composer: unified Google AI Studio rounded card -->
         <LinearLayout
             android:id="@+id/composerRow"
             android:layout_width="match_parent"
@@ -700,78 +676,141 @@
             android:orientation="vertical"
             android:paddingStart="12dp"
             android:paddingEnd="12dp"
-            android:paddingTop="4dp"
-            android:paddingBottom="10dp">
-
-            <EditText
-                android:id="@+id/etComposer"
-                android:freezesText="false"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:background="@drawable/bg_composer_input"
-                android:gravity="center_vertical"
-                android:hint="@string/composer_hint"
-                android:inputType="textMultiLine|textCapSentences"
-                android:fontFamily="sans-serif"
-                android:includeFontPadding="true"
-                android:lineSpacingMultiplier="1.3"
-                android:maxLines="5"
-                android:minHeight="@dimen/composer_min_height"
-                android:paddingStart="18dp"
-                android:paddingEnd="18dp"
-                android:paddingTop="12dp"
-                android:paddingBottom="12dp"
-                android:textColor="@color/text_primary"
-                android:textColorHint="@color/text_hint"
-                android:textSize="@dimen/composer_text_size" />
+            android:paddingTop="6dp"
+            android:paddingBottom="8dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
+                android:background="@drawable/bg_composer_card"
+                android:orientation="vertical"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:paddingTop="6dp"
+                android:paddingBottom="8dp">
 
-                <Button
-                    android:id="@+id/btnAttach"
-                    style="@style/Widget.WebsiteBuilder.Button.Icon"
-                    android:layout_width="48dp"
-                    android:layout_height="48dp"
-                    android:contentDescription="@string/attach_file"
-                    android:minWidth="0dp"
-                    app:cornerRadius="999dp"
-                    app:icon="@drawable/ic_add" />
+                <EditText
+                    android:id="@+id/etComposer"
+                    android:freezesText="false"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:background="@android:color/transparent"
+                    android:gravity="top|start"
+                    android:hint="@string/composer_hint_aistudio"
+                    android:inputType="textMultiLine|textCapSentences"
+                    android:fontFamily="sans-serif"
+                    android:includeFontPadding="true"
+                    android:lineSpacingMultiplier="1.3"
+                    android:maxLines="5"
+                    android:minHeight="@dimen/composer_min_height"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:paddingTop="8dp"
+                    android:paddingBottom="4dp"
+                    android:textColor="@color/text_primary"
+                    android:textColorHint="@color/text_hint"
+                    android:textSize="@dimen/composer_text_size" />
 
-                <Button
-                    android:id="@+id/btnMic"
-                    style="@style/Widget.WebsiteBuilder.Button.Icon"
-                    android:layout_width="48dp"
-                    android:layout_height="48dp"
-                    android:layout_marginStart="8dp"
-                    android:contentDescription="@string/voice_input"
-                    android:minWidth="0dp"
-                    app:cornerRadius="999dp"
-                    app:icon="@drawable/ic_mic" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
 
-                <View
-                    android:layout_width="0dp"
-                    android:layout_height="1dp"
-                    android:layout_weight="1" />
+                    <Button
+                        android:id="@+id/btnAttach"
+                        style="@style/Widget.WebsiteBuilder.Button.Icon"
+                        android:layout_width="48dp"
+                        android:layout_height="48dp"
+                        android:contentDescription="@string/attach_file"
+                        android:minWidth="0dp"
+                        app:cornerRadius="999dp"
+                        app:icon="@drawable/ic_add" />
 
-                <Button
-                    android:id="@+id/btnSend"
-                    style="@style/Widget.WebsiteBuilder.Button.PillPrimary"
-                    android:layout_width="wrap_content"
-                    android:layout_height="48dp"
-                    android:minWidth="88dp"
-                    android:ellipsize="end"
-                    android:maxLines="1"
-                    android:text="@string/send"
-                    android:textSize="14sp" />
+                    <View
+                        android:layout_width="0dp"
+                        android:layout_height="1dp"
+                        android:layout_weight="1" />
+
+                    <LinearLayout
+                        android:id="@+id/btnModePicker"
+                        android:layout_width="wrap_content"
+                        android:layout_height="48dp"
+                        android:layout_marginEnd="6dp"
+                        android:background="@drawable/bg_mode_picker_pill"
+                        android:clickable="true"
+                        android:contentDescription="@string/mode_picker_cd"
+                        android:focusable="true"
+                        android:gravity="center_vertical"
+                        android:minWidth="48dp"
+                        android:orientation="horizontal"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="8dp">
+
+                        <TextView
+                            android:id="@+id/tvModePickerLabel"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:ellipsize="end"
+                            android:maxLines="1"
+                            android:text="@string/mode_default_short"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="13sp"
+                            android:textStyle="bold" />
+
+                        <ImageView
+                            android:layout_width="18dp"
+                            android:layout_height="18dp"
+                            android:layout_marginStart="2dp"
+                            android:importantForAccessibility="no"
+                            android:src="@drawable/ic_expand_more"
+                            app:tint="@color/text_secondary" />
+                    </LinearLayout>
+
+                    <Button
+                        android:id="@+id/btnMic"
+                        style="@style/Widget.WebsiteBuilder.Button.Icon"
+                        android:layout_width="48dp"
+                        android:layout_height="48dp"
+                        android:layout_marginEnd="6dp"
+                        android:contentDescription="@string/voice_input"
+                        android:minWidth="0dp"
+                        app:cornerRadius="999dp"
+                        app:icon="@drawable/ic_mic" />
+
+                    <ImageButton
+                        android:id="@+id/btnSend"
+                        android:layout_width="48dp"
+                        android:layout_height="48dp"
+                        android:background="@drawable/bg_circle_send_idle"
+                        android:contentDescription="@string/send"
+                        android:padding="13dp"
+                        android:scaleType="centerInside"
+                        android:src="@drawable/ic_send"
+                        app:tint="#FFFFFF" />
+                </LinearLayout>
             </LinearLayout>
         </LinearLayout>
 
-        <!-- AdMob banner (gone until an ad loads; below composer so it
+        <!-- Primary 3-icon bottom navigation bar (AI Studio style: Chat | Preview | Browser) -->
+        <com.google.android.material.tabs.TabLayout
+            android:id="@+id/tabLayout"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:background="@drawable/bg_bottom_nav_bar"
+            app:tabGravity="fill"
+            app:tabIconTint="@color/nav_tab_tint"
+            app:tabIndicatorColor="@color/primary"
+            app:tabIndicatorFullWidth="true"
+            app:tabIndicatorGravity="top"
+            app:tabIndicatorHeight="2dp"
+            app:tabMode="fixed"
+            app:tabRippleColor="@color/ripple"
+            app:tabSelectedTextColor="@color/primary"
+            app:tabTextColor="@color/text_secondary" />
+
+        <!-- AdMob banner (gone until an ad loads; below navigation bar so it
              never covers chat or typing). -->
         <FrameLayout
             android:id="@+id/adContainer"

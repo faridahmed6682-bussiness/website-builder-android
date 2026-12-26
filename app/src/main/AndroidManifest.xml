@@ -21,6 +21,8 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Resume scheduled/background agent work after a reboot. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Optional BiometricPrompt unlock for the in-app Privacy Lock. -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
 
     <!-- Voice input / live call are optional: without this, RECORD_AUDIO
          implies a required microphone and devices without one cannot

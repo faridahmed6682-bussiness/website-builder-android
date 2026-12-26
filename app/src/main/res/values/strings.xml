@@ -254,5 +254,14 @@
     <string name="starter_portfolio_prompt">Build a clean developer portfolio website with projects grid, about section, skills badges, and contact form.</string>
     <string name="starter_shop_prompt">Build a minimal responsive online shop with product cards, category filter pills, and interactive shopping cart drawer.</string>
     <string name="settings_back_to_chat">Back to app</string>
+    <string name="mode_default_short">Default</string>
+    <string name="mode_picker_cd">Select assistant mode</string>
+    <string name="composer_hint_aistudio">Make changes, add features, ask anything…</string>
+    <string name="preview_console">Console</string>
+    <string name="preview_console_cd">Open preview console log</string>
+    <string name="preview_export_cd">Export project ZIP</string>
+    <string name="privacy_lock">Privacy Lock</string>
+    <string name="encrypted_backup">Encrypted backup</string>
+    <string name="queued">Queued</string>
 
 </resources>

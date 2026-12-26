@@ -23,9 +23,15 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.ImageButton
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.view.Gravity
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import com.farid.websitebuilder.R
@@ -66,6 +72,8 @@ class PreviewFragment : Fragment() {
     private var btnPhone: Button? = null
     private var btnDesktop: Button? = null
     private var btnPreviewFixTop: Button? = null
+    private var btnPreviewConsole: ImageButton? = null
+    private var btnPreviewExport: ImageButton? = null
     private var errorBanner: LinearLayout? = null
     private var tvErrorSummary: TextView? = null
     private var btnPreviewFix: Button? = null
@@ -86,6 +94,9 @@ class PreviewFragment : Fragment() {
      * instance that first created it).
      */
     var onFixRequested: ((String) -> Unit)? = null
+
+    /** One-tap ZIP export hook wired by MainActivity.showProjectExport(). */
+    var onExportRequested: (() -> Unit)? = null
 
     // Signature of the error set the user dismissed; the bar stays
     // hidden for exactly that set and returns for any new error.
@@ -169,6 +180,8 @@ class PreviewFragment : Fragment() {
         btnPhone = view.findViewById(R.id.btnPhone)
         btnDesktop = view.findViewById(R.id.btnDesktop)
         btnPreviewFixTop = view.findViewById(R.id.btnPreviewFixTop)
+        btnPreviewConsole = view.findViewById(R.id.btnPreviewConsole)
+        btnPreviewExport = view.findViewById(R.id.btnPreviewExport)
         errorBanner = view.findViewById(R.id.llPreviewErrorBanner)
         tvErrorSummary = view.findViewById(R.id.tvPreviewErrorSummary)
         btnPreviewFix = view.findViewById(R.id.btnPreviewFix)
@@ -208,6 +221,15 @@ class PreviewFragment : Fragment() {
             // Manual reload also retries a failed SW clear.
             previewHost()?.let { swClearSuppressedHosts.remove(it) }
             loadPreview()
+        }
+        btnPreviewConsole?.setOnClickListener { showConsoleLogDialog() }
+        btnPreviewExport?.setOnClickListener {
+            val hook = onExportRequested
+            if (hook != null) {
+                hook()
+            } else {
+                toast("Open a project chat to export ZIP.")
+            }
         }
         btnPreviewFixTop?.setOnClickListener { triggerFixWithAssistant() }
         btnPreviewFix?.setOnClickListener { triggerFixWithAssistant() }
@@ -254,6 +276,8 @@ class PreviewFragment : Fragment() {
         btnPhone = null
         btnDesktop = null
         btnPreviewFixTop = null
+        btnPreviewConsole = null
+        btnPreviewExport = null
         errorBanner = null
         tvErrorSummary = null
         btnPreviewFix = null
@@ -1658,6 +1682,20 @@ class PreviewFragment : Fragment() {
     private fun refreshFixBar() {
         val bar = errorBar ?: return
         val errors = currentFixErrors()
+        val ctx = context
+        if (ctx != null) {
+            val consoleColor = if (errors.isNotEmpty()) {
+                ContextCompat.getColor(ctx, R.color.quick_privacy_icon)
+            } else {
+                ContextCompat.getColor(ctx, R.color.text_secondary)
+            }
+            btnPreviewConsole?.setColorFilter(consoleColor)
+            btnPreviewConsole?.contentDescription = if (errors.isNotEmpty()) {
+                "Open preview console log (${errors.size} errors)"
+            } else {
+                getString(R.string.preview_console_cd)
+            }
+        }
         val show = errors.isNotEmpty() &&
             fixSignature(errors) != dismissedFixSignature
         bar.visibility = if (show) View.VISIBLE else View.GONE
@@ -1666,6 +1704,182 @@ class PreviewFragment : Fragment() {
                 "Preview error: " + errors.last()
             tvPreviewError?.contentDescription = tvPreviewError?.text
         }
+    }
+
+    /**
+     * Dark monospace Console Log sheet backed by PreviewConsoleLog.
+     * Supports Copy, Clear, and one-tap Fix with Assistant.
+     */
+    private fun showConsoleLogDialog() {
+        val ctx = context ?: return
+        val act = activity ?: return
+        fun dp(value: Int): Int =
+            (value * ctx.resources.displayMetrics.density).toInt()
+        fun color(resId: Int): Int = ContextCompat.getColor(ctx, resId)
+
+        val key = projectKey()
+        val entries = PreviewConsoleLog.recent(100)
+            .filter { key == null || it.projectKey == key }
+        val errorCount = entries.count { it.level == "error" }
+
+        val root = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(14))
+        }
+        lateinit var dialog: AlertDialog
+
+        val header = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(
+            TextView(ctx).apply {
+                text = "Console Log"
+                textSize = 19f
+                setTextColor(color(R.color.text_primary))
+                setTypeface(typeface, Typeface.BOLD)
+            },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        header.addView(
+            TextView(ctx).apply {
+                text = if (errorCount > 0) "$errorCount errors" else "${entries.size} lines"
+                textSize = 11f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(
+                    color(if (errorCount > 0) R.color.quick_privacy_icon else R.color.badge_unlimited_text),
+                )
+                background = ContextCompat.getDrawable(
+                    ctx,
+                    if (errorCount > 0) R.drawable.bg_icon_box_privacy else R.drawable.bg_badge_unlimited,
+                )
+                setPadding(dp(10), dp(3), dp(10), dp(3))
+            },
+        )
+        root.addView(header)
+
+        val logBox = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        if (entries.isEmpty()) {
+            logBox.addView(
+                TextView(ctx).apply {
+                    text = "No console messages yet. Reload the preview to capture logs."
+                    textSize = 12f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(color(R.color.text_secondary))
+                },
+            )
+        } else {
+            for (entry in entries) {
+                val lineColor = when (entry.level) {
+                    "error" -> color(R.color.quick_privacy_icon)
+                    "warn" -> color(R.color.quick_prompts_icon)
+                    else -> color(R.color.text_primary)
+                }
+                logBox.addView(
+                    TextView(ctx).apply {
+                        text = entry.format()
+                        textSize = 11.5f
+                        typeface = Typeface.MONOSPACE
+                        setTextColor(lineColor)
+                        setTextIsSelectable(true)
+                        setPadding(0, dp(3), 0, dp(3))
+                    },
+                )
+            }
+        }
+
+        val scrollWrap = ScrollView(ctx).apply {
+            background = ContextCompat.getDrawable(ctx, R.drawable.bg_card_inner)
+            addView(logBox)
+        }
+        root.addView(
+            scrollWrap,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(260),
+            ).apply { topMargin = dp(12) },
+        )
+
+        val actionsRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        fun actionPill(label: String, primary: Boolean, onClick: () -> Unit): TextView =
+            TextView(ctx).apply {
+                text = label
+                textSize = 13f
+                setTextColor(
+                    color(if (primary) R.color.pill_primary_text else R.color.pill_secondary_text),
+                )
+                setTypeface(typeface, Typeface.BOLD)
+                background = ContextCompat.getDrawable(
+                    ctx,
+                    if (primary) R.drawable.bg_pill_primary else R.drawable.bg_pill_secondary,
+                )
+                gravity = Gravity.CENTER
+                minHeight = dp(48)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onClick() }
+            }
+
+        actionsRow.addView(
+            actionPill("Copy", primary = false) {
+                val text = entries.joinToString("\n") { it.format() }
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("Preview console log", text))
+                toast(if (text.isBlank()) "Nothing to copy." else "Console log copied.")
+            },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(4)
+            },
+        )
+        actionsRow.addView(
+            actionPill("Clear", primary = false) {
+                PreviewConsoleLog.beginLoad(key)
+                if (key == null) PreviewConsoleLog.clear()
+                refreshFixBar()
+                dialog.dismiss()
+                toast("Console cleared.")
+            },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(4)
+                marginEnd = if (errorCount > 0) dp(4) else 0
+            },
+        )
+        if (errorCount > 0) {
+            actionsRow.addView(
+                actionPill("Fix", primary = true) {
+                    dialog.dismiss()
+                    requestFix()
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(4)
+                },
+            )
+        }
+        root.addView(
+            actionsRow,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(12) },
+        )
+
+        root.addView(
+            actionPill(getString(R.string.close), primary = false) { dialog.dismiss() },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) },
+        )
+
+        dialog = AlertDialog.Builder(act).setView(root).create()
+        dialog.window?.setBackgroundDrawableResource(R.drawable.bg_dialog_surface)
+        dialog.show()
     }
 
     /** Fix tap: build the untrusted-wrapped prompt from the

@@ -19,6 +19,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -164,6 +165,8 @@ data class SideMenuCallbacks(
     val onOpenNotes: (() -> Unit)? = null,
     /** Open Encrypted backup (features/FeaturesUi dialog). */
     val onOpenBackup: (() -> Unit)? = null,
+    /** Open Biometric/PIN Privacy Lock dialog. */
+    val onOpenPrivacyLock: (() -> Unit)? = null,
     /** Open Accounts (features/FeaturesUi dialog). */
     val onOpenAccounts: (() -> Unit)? = null,
     /** Open Theme picker (Light / Dark / System). */
@@ -854,7 +857,7 @@ class SideMenuView(
         // ---- Quick Action Grid (2x3 tiles, #161B22 card + #232A34 border,
         // 12dp tinted icon boxes per palette spec) ------------------------
         fun quickActionTile(
-            glyph: String,
+            iconRes: Int,
             iconColorRes: Int,
             iconBoxRes: Int,
             title: String,
@@ -880,13 +883,19 @@ class SideMenuView(
                     }
                 }
             }
-            val iconBox = TextView(context).apply {
-                text = glyph
-                textSize = 15f
+            val iconBox = LinearLayout(context).apply {
                 gravity = Gravity.CENTER
-                setTextColor(ContextCompat.getColor(context, iconColorRes))
                 background = ContextCompat.getDrawable(context, iconBoxRes)
             }
+            iconBox.addView(
+                ImageView(context).apply {
+                    setImageResource(iconRes)
+                    setColorFilter(ContextCompat.getColor(context, iconColorRes))
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                },
+                LayoutParams(dp(19), dp(19)),
+            )
             tile.addView(iconBox, LayoutParams(dp(34), dp(34)))
             tile.addView(
                 label(title, 12f, COLOR_TEXT_PRIMARY, bold = true).apply {
@@ -924,46 +933,46 @@ class SideMenuView(
         }
 
         accountsRow = quickActionTile(
-            glyph = "👥",
+            iconRes = R.drawable.ic_accounts,
             iconColorRes = R.color.quick_accounts_icon,
             iconBoxRes = R.drawable.bg_icon_box_accounts,
             title = "Accounts",
             hook = callbacks.onOpenAccounts,
         )
         notesRow = quickActionTile(
-            glyph = "📝",
+            iconRes = R.drawable.ic_prompts,
             iconColorRes = R.color.quick_prompts_icon,
             iconBoxRes = R.drawable.bg_icon_box_prompts,
             title = "Prompts",
             hook = callbacks.onOpenNotes,
         )
         broadcastRow = quickActionTile(
-            glyph = "📣",
+            iconRes = R.drawable.ic_broadcast,
             iconColorRes = R.color.quick_broadcast_icon,
             iconBoxRes = R.drawable.bg_icon_box_broadcast,
             title = "Broadcast",
             hook = callbacks.onOpenBroadcast,
         )
         compareRow = quickActionTile(
-            glyph = "⇄",
+            iconRes = R.drawable.ic_compare,
             iconColorRes = R.color.quick_compare_icon,
             iconBoxRes = R.drawable.bg_icon_box_compare,
             title = "Compare",
             hook = callbacks.onOpenBroadcast,
         )
         themesRow = quickActionTile(
-            glyph = "◐",
+            iconRes = R.drawable.ic_theme,
             iconColorRes = R.color.quick_themes_icon,
             iconBoxRes = R.drawable.bg_icon_box_themes,
             title = "Themes",
             hook = callbacks.onOpenTheme ?: callbacks.onSettings,
         )
         backupRow = quickActionTile(
-            glyph = "🔒",
+            iconRes = R.drawable.ic_lock,
             iconColorRes = R.color.quick_privacy_icon,
             iconBoxRes = R.drawable.bg_icon_box_privacy,
             title = "Privacy Lock",
-            hook = callbacks.onOpenBackup,
+            hook = callbacks.onOpenPrivacyLock ?: callbacks.onOpenBackup,
         )
         quickRow(accountsRow!!, notesRow!!)
         quickRow(broadcastRow!!, compareRow!!)
@@ -1014,7 +1023,14 @@ class SideMenuView(
                 }
             }
         }
-        settingsRow.addView(label("⚙", 19f, COLOR_TEXT_SECONDARY))
+        settingsRow.addView(
+            ImageView(context).apply {
+                setImageResource(R.drawable.ic_settings)
+                setColorFilter(COLOR_TEXT_SECONDARY)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            },
+            LayoutParams(dp(20), dp(20)),
+        )
         settingsRow.addView(
             label("Settings", 14f, COLOR_TEXT_PRIMARY).apply {
                 setPaddingRelative(dp(8), 0, 0, 0)

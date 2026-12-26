@@ -1,5 +1,6 @@
 package com.farid.websitebuilder.browser
 
+import android.content.Context
 import android.webkit.CookieManager
 import android.webkit.WebStorage
 import android.webkit.WebView
@@ -7,6 +8,8 @@ import androidx.webkit.Profile
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import java.io.File
+import java.util.Locale
 
 /**
  * Helper around AndroidX WebKit's Multi-Profile API ([ProfileStore],
@@ -158,5 +161,76 @@ object WebViewProfiles {
             false
         }
         return storageCleared && cookiesCleared
+    }
+
+    /**
+     * Returns non-default profile names present on disk that are not in
+     * [knownProfileNames]. Must be called on the UI thread (ProfileStore).
+     */
+    fun findOrphanProfiles(knownProfileNames: Set<String>): List<String> =
+        listProfileNames().filterNot { it in knownProfileNames }
+
+    /**
+     * Best-effort disk usage estimate (bytes) for an isolated WebView
+     * profile directory under the app sandbox. Safe to call on Dispatchers.IO.
+     */
+    fun estimateProfileBytes(context: Context, profileName: String?): Long {
+        val safeName = sanitizeProfileName(profileName) ?: return 0L
+        val appDataDir = runCatching { File(context.applicationInfo.dataDir) }.getOrNull()
+            ?: return 0L
+        val webViewRoot = File(appDataDir, "app_webview")
+        if (!webViewRoot.isDirectory) return 0L
+        val candidates = listOf(
+            File(webViewRoot, "WebViewProfile_$safeName"),
+            File(webViewRoot, "Profile_$safeName"),
+            File(webViewRoot, safeName),
+        ).filter { it.isDirectory }
+        val matchDirs = if (candidates.isNotEmpty()) {
+            candidates
+        } else {
+            webViewRoot.listFiles().orEmpty().filter { dir ->
+                dir.isDirectory && dir.name.contains(safeName, ignoreCase = false)
+            }
+        }
+        var total = 0L
+        for (dir in matchDirs) {
+            total += directoryBytesBounded(dir)
+        }
+        return total
+    }
+
+    private fun directoryBytesBounded(root: File, maxFiles: Int = 2_000): Long {
+        var total = 0L
+        var visited = 0
+        val stack = ArrayDeque<File>()
+        stack.addLast(root)
+        while (stack.isNotEmpty() && visited < maxFiles) {
+            val current = stack.removeLast()
+            val children = runCatching { current.listFiles() }.getOrNull() ?: continue
+            for (child in children) {
+                if (visited >= maxFiles) break
+                visited++
+                if (child.isDirectory) {
+                    stack.addLast(child)
+                } else {
+                    total += runCatching { child.length() }.getOrDefault(0L)
+                }
+            }
+        }
+        return total
+    }
+
+    /** Human-readable storage string (e.g. "0 B", "14.2 KB", "1.8 MB"). */
+    fun formatBytes(bytes: Long): String {
+        val safe = bytes.coerceAtLeast(0L)
+        return when {
+            safe < 1_024L -> "$safe B"
+            safe < 1_024L * 1_024L ->
+                String.format(Locale.US, "%.1f KB", safe / 1_024.0)
+            safe < 1_024L * 1_024L * 1_024L ->
+                String.format(Locale.US, "%.1f MB", safe / (1_024.0 * 1_024.0))
+            else ->
+                String.format(Locale.US, "%.2f GB", safe / (1_024.0 * 1_024.0 * 1_024.0))
+        }
     }
 }

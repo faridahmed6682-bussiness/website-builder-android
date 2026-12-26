@@ -13,6 +13,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import com.farid.websitebuilder.BuildConfig
 import com.farid.websitebuilder.R
 
 /**
@@ -21,6 +22,7 @@ import com.farid.websitebuilder.R
  */
 data class SettingsActions(
     val preApproveEditsOn: Boolean,
+    val privacyLockEnabled: Boolean = false,
     val onApiKeys: () -> Unit,
     val onConnectors: () -> Unit,
     val onAssistantPicture: () -> Unit,
@@ -35,15 +37,16 @@ data class SettingsActions(
     val onTogglePreApproveEdits: () -> Unit,
     val onBroadcast: () -> Unit,
     val onNotes: () -> Unit,
+    val onPrivacyLock: () -> Unit,
     val onBackup: () -> Unit,
     val onAccounts: () -> Unit,
 )
 
 /**
- * Styled card-based Settings dialog using the exact dark palette tokens
- * (#0B0F14 background, #161B22 outer card, #1D242E group cards, #252C36
- * borders, #3B82F6 royal blue primary, #10B981 emerald badge, and 12dp
- * tinted quick-action icon boxes).
+ * Styled card-based Settings sheet using Material vector icons and the
+ * dark palette tokens (#0B0F14 background, #161B22 outer card, #1D242E
+ * group cards, #252C36 borders, #3B82F6 royal blue primary, #10B981
+ * emerald badge, and 12dp tinted quick-action icon boxes).
  */
 object SettingsDialogUi {
 
@@ -52,6 +55,23 @@ object SettingsDialogUi {
             (value * activity.resources.displayMetrics.density).toInt()
 
         fun color(resId: Int): Int = ContextCompat.getColor(activity, resId)
+
+        fun iconBox(iconRes: Int, iconColorRes: Int, iconBoxRes: Int): View {
+            val wrap = LinearLayout(activity).apply {
+                gravity = Gravity.CENTER
+                background = ContextCompat.getDrawable(activity, iconBoxRes)
+            }
+            wrap.addView(
+                ImageView(activity).apply {
+                    setImageResource(iconRes)
+                    setColorFilter(color(iconColorRes))
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                },
+                LinearLayout.LayoutParams(dp(19), dp(19)),
+            )
+            return wrap
+        }
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -116,7 +136,8 @@ object SettingsDialogUi {
             body.addView(
                 TextView(activity).apply {
                     this.text = text
-                    textSize = 12f
+                    textSize = 11f
+                    letterSpacing = 0.06f
                     setTextColor(color(R.color.text_secondary))
                     setTypeface(typeface, Typeface.BOLD)
                 },
@@ -132,7 +153,7 @@ object SettingsDialogUi {
         }
 
         fun quickTile(
-            glyph: String,
+            iconRes: Int,
             iconColorRes: Int,
             iconBoxRes: Int,
             label: String,
@@ -152,14 +173,10 @@ object SettingsDialogUi {
                     onClick()
                 }
             }
-            val iconBox = TextView(activity).apply {
-                text = glyph
-                textSize = 15f
-                gravity = Gravity.CENTER
-                setTextColor(color(iconColorRes))
-                background = ContextCompat.getDrawable(activity, iconBoxRes)
-            }
-            tile.addView(iconBox, LinearLayout.LayoutParams(dp(34), dp(34)))
+            tile.addView(
+                iconBox(iconRes, iconColorRes, iconBoxRes),
+                LinearLayout.LayoutParams(dp(34), dp(34)),
+            )
             tile.addView(
                 TextView(activity).apply {
                     text = label
@@ -201,18 +218,18 @@ object SettingsDialogUi {
             )
         }
 
-        // Quick Actions 2x3 grid matching exact MusePrime hex tokens
+        // Quick Actions 2x3 grid with Material vector icons
         quickRow(
-            quickTile("👥", R.color.quick_accounts_icon, R.drawable.bg_icon_box_accounts, "Accounts", actions.onAccounts),
-            quickTile("📝", R.color.quick_prompts_icon, R.drawable.bg_icon_box_prompts, "Prompts", actions.onNotes),
+            quickTile(R.drawable.ic_accounts, R.color.quick_accounts_icon, R.drawable.bg_icon_box_accounts, "Accounts", actions.onAccounts),
+            quickTile(R.drawable.ic_prompts, R.color.quick_prompts_icon, R.drawable.bg_icon_box_prompts, "Prompts", actions.onNotes),
         )
         quickRow(
-            quickTile("📣", R.color.quick_broadcast_icon, R.drawable.bg_icon_box_broadcast, "Broadcast", actions.onBroadcast),
-            quickTile("⇄", R.color.quick_compare_icon, R.drawable.bg_icon_box_compare, "Compare", actions.onBroadcast),
+            quickTile(R.drawable.ic_broadcast, R.color.quick_broadcast_icon, R.drawable.bg_icon_box_broadcast, "Broadcast", actions.onBroadcast),
+            quickTile(R.drawable.ic_compare, R.color.quick_compare_icon, R.drawable.bg_icon_box_compare, "Compare", actions.onBroadcast),
         )
         quickRow(
-            quickTile("◐", R.color.quick_themes_icon, R.drawable.bg_icon_box_themes, "Themes", actions.onTheme),
-            quickTile("🔒", R.color.quick_privacy_icon, R.drawable.bg_icon_box_privacy, "Privacy Lock", actions.onBackup),
+            quickTile(R.drawable.ic_theme, R.color.quick_themes_icon, R.drawable.bg_icon_box_themes, "Themes", actions.onTheme),
+            quickTile(R.drawable.ic_lock, R.color.quick_privacy_icon, R.drawable.bg_icon_box_privacy, activity.getString(R.string.privacy_lock), actions.onPrivacyLock),
         )
 
         fun groupCard(vararg rows: View) {
@@ -241,7 +258,7 @@ object SettingsDialogUi {
         }
 
         fun settingRow(
-            glyph: String,
+            iconRes: Int,
             iconColorRes: Int,
             iconBoxRes: Int,
             title: String,
@@ -263,14 +280,10 @@ object SettingsDialogUi {
                     onClick()
                 }
             }
-            val iconBox = TextView(activity).apply {
-                text = glyph
-                textSize = 15f
-                gravity = Gravity.CENTER
-                setTextColor(color(iconColorRes))
-                background = ContextCompat.getDrawable(activity, iconBoxRes)
-            }
-            row.addView(iconBox, LinearLayout.LayoutParams(dp(34), dp(34)))
+            row.addView(
+                iconBox(iconRes, iconColorRes, iconBoxRes),
+                LinearLayout.LayoutParams(dp(34), dp(34)),
+            )
 
             val labels = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -290,7 +303,7 @@ object SettingsDialogUi {
                     text = subtitle
                     textSize = 12f
                     setTextColor(color(R.color.text_secondary))
-                    maxLines = 1
+                    maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
                 },
             )
@@ -320,20 +333,31 @@ object SettingsDialogUi {
                 )
             } else {
                 row.addView(
-                    TextView(activity).apply {
-                        text = "›"
-                        textSize = 20f
-                        setTextColor(color(R.color.text_secondary))
+                    ImageView(activity).apply {
+                        setImageResource(R.drawable.ic_chevron_right)
+                        setColorFilter(color(R.color.text_secondary))
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                     },
+                    LinearLayout.LayoutParams(dp(18), dp(18)),
                 )
             }
             return row
         }
 
+        val googleOAuthId = BuildConfig.GOOGLE_OAUTH_CLIENT_ID.trim()
+        val googleOAuthReady = googleOAuthId.isNotEmpty() &&
+            !googleOAuthId.contains("placeholder", ignoreCase = true) &&
+            !googleOAuthId.startsWith("REPLACE", ignoreCase = true)
+        val connectorsSubtitle = if (googleOAuthReady) {
+            "GitHub, Gmail, Calendar & Drive"
+        } else {
+            "GitHub ready · Google OAuth not configured in this build"
+        }
+
         sectionHeader("AI & CONNECTIONS")
         groupCard(
             settingRow(
-                "🔑",
+                R.drawable.ic_key,
                 R.color.quick_accounts_icon,
                 R.drawable.bg_icon_box_accounts,
                 "API keys",
@@ -341,15 +365,17 @@ object SettingsDialogUi {
                 onClick = actions.onApiKeys,
             ),
             settingRow(
-                "🔌",
+                R.drawable.ic_connector,
                 R.color.quick_broadcast_icon,
                 R.drawable.bg_icon_box_broadcast,
                 "Connectors",
-                "GitHub, Gmail, Calendar & Drive",
+                connectorsSubtitle,
+                badgeText = if (googleOAuthReady) null else "INFO",
+                badgeActive = false,
                 onClick = actions.onConnectors,
             ),
             settingRow(
-                "⚡",
+                R.drawable.ic_bolt,
                 R.color.quick_prompts_icon,
                 R.drawable.bg_icon_box_prompts,
                 "Free model lanes",
@@ -357,7 +383,7 @@ object SettingsDialogUi {
                 onClick = actions.onFreeModelLanes,
             ),
             settingRow(
-                "🩺",
+                R.drawable.ic_health,
                 R.color.quick_compare_icon,
                 R.drawable.bg_icon_box_compare,
                 "API health check",
@@ -369,7 +395,7 @@ object SettingsDialogUi {
         sectionHeader("ASSISTANT & SAFETY")
         groupCard(
             settingRow(
-                "🖼",
+                R.drawable.ic_accounts,
                 R.color.quick_accounts_icon,
                 R.drawable.bg_icon_box_accounts,
                 "Assistant picture",
@@ -377,7 +403,7 @@ object SettingsDialogUi {
                 onClick = actions.onAssistantPicture,
             ),
             settingRow(
-                "✨",
+                R.drawable.ic_sparkle,
                 R.color.quick_broadcast_icon,
                 R.drawable.bg_icon_box_broadcast,
                 "Name & identity",
@@ -385,7 +411,7 @@ object SettingsDialogUi {
                 onClick = actions.onAssistantIdentity,
             ),
             settingRow(
-                "🛡",
+                R.drawable.ic_shield,
                 R.color.quick_compare_icon,
                 R.drawable.bg_icon_box_compare,
                 "Permissions",
@@ -393,7 +419,7 @@ object SettingsDialogUi {
                 onClick = actions.onPermissions,
             ),
             settingRow(
-                "✓",
+                R.drawable.ic_check_circle,
                 if (actions.preApproveEditsOn) R.color.quick_prompts_icon else R.color.quick_privacy_icon,
                 if (actions.preApproveEditsOn) R.drawable.bg_icon_box_prompts else R.drawable.bg_icon_box_privacy,
                 "Pre-approve file edits",
@@ -407,7 +433,25 @@ object SettingsDialogUi {
         sectionHeader("DEVICE & PRIVACY")
         groupCard(
             settingRow(
-                "🔔",
+                R.drawable.ic_lock,
+                R.color.quick_privacy_icon,
+                R.drawable.bg_icon_box_privacy,
+                activity.getString(R.string.privacy_lock),
+                "PIN and biometric app lock",
+                badgeText = if (actions.privacyLockEnabled) "ON" else "OFF",
+                badgeActive = actions.privacyLockEnabled,
+                onClick = actions.onPrivacyLock,
+            ),
+            settingRow(
+                R.drawable.ic_download,
+                R.color.quick_accounts_icon,
+                R.drawable.bg_icon_box_accounts,
+                activity.getString(R.string.encrypted_backup),
+                "Export or restore encrypted backup",
+                onClick = actions.onBackup,
+            ),
+            settingRow(
+                R.drawable.ic_bell,
                 R.color.quick_prompts_icon,
                 R.drawable.bg_icon_box_prompts,
                 "Notification permission",
@@ -415,7 +459,7 @@ object SettingsDialogUi {
                 onClick = actions.onNotifications,
             ),
             settingRow(
-                "⚙",
+                R.drawable.ic_settings,
                 R.color.quick_themes_icon,
                 R.drawable.bg_icon_box_themes,
                 "App settings (phone)",
@@ -423,7 +467,7 @@ object SettingsDialogUi {
                 onClick = actions.onAppSettings,
             ),
             settingRow(
-                "🛡",
+                R.drawable.ic_shield,
                 R.color.quick_privacy_icon,
                 R.drawable.bg_icon_box_privacy,
                 "Ad privacy options",
@@ -445,7 +489,6 @@ object SettingsDialogUi {
             ),
         )
 
-        // Bottom pill Close button (replaces ugly uppercase CANCEL)
         val closeButton = TextView(activity).apply {
             text = activity.getString(R.string.close)
             textSize = 14f

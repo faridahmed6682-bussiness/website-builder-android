@@ -29,6 +29,7 @@ import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.EditText
 import android.widget.ListView
+import android.widget.PopupMenu
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -260,7 +261,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rvChat: RecyclerView
     private lateinit var emptyChat: View
     private lateinit var etComposer: EditText
-    private lateinit var btnSend: Button
+    private lateinit var btnSend: ImageButton
     private var lastPreviewSubTab: Int = TAB_PREVIEW
     private var syncingTabBar: Boolean = false
     private var previewFilesHeader: View? = null
@@ -1552,6 +1553,7 @@ class MainActivity : AppCompatActivity() {
         // tick is running again even if it self-stopped pre-STARTED.
         startBrowserCardRefresh()
         publishForegroundChat()
+        PrivacyLock.promptUnlockIfLocked(this)
     }
 
     /**
@@ -1592,6 +1594,7 @@ class MainActivity : AppCompatActivity() {
             persistDrafts()
             Prefs.get(this).unsentDraft = ""
         }
+        PrivacyLock.onAppPaused()
         super.onPause()
     }
 
@@ -2450,12 +2453,30 @@ class MainActivity : AppCompatActivity() {
                 currentRunning || currentQueued || otherRunning
         }
         if (::btnSend.isInitialized) {
-            btnSend.text = when {
-                currentRunning -> getString(R.string.stop)
-                currentQueued -> "Queued"
-                else -> getString(R.string.send)
+            when {
+                currentRunning -> {
+                    btnSend.setBackgroundResource(R.drawable.bg_circle_send_stop)
+                    btnSend.setImageResource(R.drawable.ic_stop)
+                    btnSend.setColorFilter(
+                        ContextCompat.getColor(this, R.color.background),
+                    )
+                    btnSend.contentDescription = getString(R.string.stop)
+                }
+                currentQueued -> {
+                    btnSend.setBackgroundResource(R.drawable.bg_pill_secondary)
+                    btnSend.setImageResource(R.drawable.ic_stop)
+                    btnSend.setColorFilter(
+                        ContextCompat.getColor(this, R.color.text_primary),
+                    )
+                    btnSend.contentDescription = getString(R.string.queued)
+                }
+                else -> {
+                    btnSend.setBackgroundResource(R.drawable.bg_circle_send_idle)
+                    btnSend.setImageResource(R.drawable.ic_send)
+                    btnSend.setColorFilter(android.graphics.Color.WHITE)
+                    btnSend.contentDescription = getString(R.string.send)
+                }
             }
-            btnSend.contentDescription = btnSend.text
         }
         if (::chatAdapter.isInitialized) {
             // In-chat working chip follows the open chat only;
@@ -2615,6 +2636,14 @@ class MainActivity : AppCompatActivity() {
                 onOpenBackup = {
                     drawer.closeDrawer(Gravity.START)
                     showFeaturesBackup()
+                },
+                onOpenPrivacyLock = {
+                    drawer.closeDrawer(Gravity.START)
+                    trackDialog(
+                        PrivacyLock.showSettingsDialog(this@MainActivity) {
+                            showFeaturesBackup()
+                        },
+                    )
                 },
                 onOpenAccounts = {
                     drawer.closeDrawer(Gravity.START)
@@ -2960,6 +2989,7 @@ class MainActivity : AppCompatActivity() {
                 this,
                 SettingsActions(
                     preApproveEditsOn = currentSessionId in approveEditsNextTurn,
+                    privacyLockEnabled = PrivacyLock.isEnabled(this),
                     onApiKeys = { navigateToPage(TAB_KEYS) },
                     onConnectors = { navigateToPage(TAB_CONNECTORS) },
                     onAssistantPicture = { avatarPicker.showDialog() },
@@ -2995,6 +3025,13 @@ class MainActivity : AppCompatActivity() {
                     onTogglePreApproveEdits = { toggleApproveEdits() },
                     onBroadcast = { FeaturesUi.showBroadcast(this) },
                     onNotes = { FeaturesUi.showNotes(this) },
+                    onPrivacyLock = {
+                        trackDialog(
+                            PrivacyLock.showSettingsDialog(this) {
+                                showFeaturesBackup()
+                            },
+                        )
+                    },
                     onBackup = { showFeaturesBackup() },
                     onAccounts = { showFeaturesAccounts() },
                 ),
@@ -3053,6 +3090,9 @@ class MainActivity : AppCompatActivity() {
         fragment.onFixRequested = { prompt ->
             navigateToPage(TAB_CHAT)
             sendUserText(prompt)
+        }
+        fragment.onExportRequested = {
+            showProjectExport()
         }
     }
 
@@ -5116,12 +5156,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupTabs() {
-        val titles = listOf(
-            getString(R.string.nav_chat),
-            getString(R.string.nav_preview),
-            getString(R.string.nav_browser),
+        val items = listOf(
+            R.drawable.ic_nav_chat to getString(R.string.nav_chat),
+            R.drawable.ic_nav_preview to getString(R.string.nav_preview),
+            R.drawable.ic_nav_browser to getString(R.string.nav_browser),
         )
-        titles.forEach { title -> tabLayout.addTab(tabLayout.newTab().setText(title)) }
+        items.forEach { (iconRes, label) ->
+            tabLayout.addTab(
+                tabLayout.newTab()
+                    .setIcon(iconRes)
+                    .setContentDescription(label),
+            )
+        }
         tabLayout.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
             override fun onTabSelected(tab: TabLayout.Tab) {
                 if (!syncingTabBar) showTab(pageForTabBarPosition(tab.position))
@@ -5379,7 +5425,7 @@ class MainActivity : AppCompatActivity() {
             updatePreviewFilesToggle(position)
         }
         val chatOnly = if (position == TAB_CHAT) View.VISIBLE else View.GONE
-        findViewById<View>(R.id.modeScroll).visibility = chatOnly
+        findViewById<View>(R.id.modeScroll)?.visibility = View.GONE
         findViewById<View>(R.id.composerRow).visibility = chatOnly
         // No ads next to API-key / connector entry screens.
         AdManager.setBannerAllowed(
@@ -5839,62 +5885,69 @@ class MainActivity : AppCompatActivity() {
     private fun setupModes() {
         currentMode = modeBySession[currentSessionId] ?: MODE_CODER
         syncAgentModePref()
-        val buttons = listOf(
+        val btnModePicker = findViewById<View>(R.id.btnModePicker)
+        val tvModePickerLabel = findViewById<TextView>(R.id.tvModePickerLabel)
+        val buttons = listOfNotNull(
             findViewById<Button>(R.id.btnModeCoder),
             findViewById<Button>(R.id.btnModeGeneral),
             findViewById<Button>(R.id.btnModeImage),
             findViewById<Button>(R.id.btnModeSearch),
         )
+        fun modeLabel(mode: String): String = when (mode) {
+            MODE_CODER -> getString(R.string.mode_default_short)
+            MODE_GENERAL -> getString(R.string.mode_general)
+            MODE_IMAGE -> getString(R.string.mode_image)
+            MODE_SEARCH -> getString(R.string.mode_search)
+            else -> getString(R.string.mode_default_short)
+        }
         fun paint() {
             buttons.forEach { button ->
                 val selected = button.tag == currentMode
-                // Never dim with alpha: 0.55 alpha dropped unselected
-                // text below AA in both palettes. Selected/unselected
-                // are distinct background+text pairs instead, each
-                // pinned to a container colour (see ModeChip style).
                 button.alpha = 1f
                 button.isSelected = selected
-                button.contentDescription =
-                    button.text.toString() +
-                        if (selected) " (selected)" else ""
-                button.backgroundTintList =
-                    android.content.res.ColorStateList.valueOf(
-                        ContextCompat.getColor(
-                            this@MainActivity,
-                            if (selected) R.color.primary_container
-                            else R.color.surface_container,
-                        )
-                    )
-                button.setTextColor(
-                    ContextCompat.getColor(
-                        this@MainActivity,
-                        if (selected) R.color.on_primary_container
-                        else R.color.text_secondary,
-                    )
-                )
-                button.setTypeface(
-                    null,
-                    if (selected) android.graphics.Typeface.BOLD
-                    else android.graphics.Typeface.NORMAL
-                )
             }
+            val label = modeLabel(currentMode)
+            tvModePickerLabel?.text = label
+            btnModePicker?.contentDescription = "Mode: $label. Tap to change"
             etComposer.hint = getString(
                 when (currentMode) {
                     MODE_IMAGE -> R.string.composer_hint_image
                     MODE_SEARCH -> R.string.composer_hint_search
-                    else -> R.string.composer_hint
+                    else -> R.string.composer_hint_aistudio
                 }
             )
         }
+        fun applyMode(mode: String) {
+            currentMode = mode
+            if (currentSessionId.isNotBlank()) {
+                modeBySession[currentSessionId] = currentMode
+                persistModes()
+            }
+            syncAgentModePref()
+            paint()
+        }
+        btnModePicker?.setOnClickListener { anchor ->
+            val popup = PopupMenu(this@MainActivity, anchor)
+            val entries = listOf(
+                MODE_CODER to getString(R.string.mode_coder),
+                MODE_GENERAL to getString(R.string.mode_general),
+                MODE_IMAGE to getString(R.string.mode_image),
+                MODE_SEARCH to getString(R.string.mode_search),
+            )
+            entries.forEachIndexed { idx, (_, title) ->
+                popup.menu.add(0, idx, idx, title)
+            }
+            popup.setOnMenuItemClickListener { item ->
+                entries.getOrNull(item.itemId)?.let { (mode, _) ->
+                    applyMode(mode)
+                }
+                true
+            }
+            popup.show()
+        }
         buttons.forEach { button ->
             button.setOnClickListener {
-                currentMode = button.tag as String
-                if (currentSessionId.isNotBlank()) {
-                    modeBySession[currentSessionId] = currentMode
-                    persistModes()
-                }
-                syncAgentModePref()
-                paint()
+                applyMode(button.tag as String)
             }
         }
         paintModes = { paint() }
