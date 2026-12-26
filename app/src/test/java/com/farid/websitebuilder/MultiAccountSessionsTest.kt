@@ -600,7 +600,7 @@ class MultiAccountSessionsTest {
         }
         try {
             MultiAccountCodec.encode(
-                (1..9).map { session("s$it") },
+                (1..MultiAccountRegistry.MAX_ACCOUNTS + 1).map { session("s$it") },
                 null,
             )
             fail("cap overflow must be rejected")
@@ -619,7 +619,7 @@ class MultiAccountSessionsTest {
     fun registryConstructorRejectsDuplicatesCapAndMissingActive() {
         val bad = listOf<() -> MultiAccountRegistry>(
             { MultiAccountRegistry(listOf(session("a"), session("a"))) },
-            { MultiAccountRegistry((1..9).map { session("s$it") }) },
+            { MultiAccountRegistry((1..MultiAccountRegistry.MAX_ACCOUNTS + 1).map { session("s$it") }) },
             { MultiAccountRegistry(listOf(session("a")), initialActiveId = "nope") },
         )
         for (make in bad) {
