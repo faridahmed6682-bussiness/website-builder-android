@@ -887,6 +887,9 @@ jobs:
               "com.farid.websitebuilder.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
               # AdMob (play-services-ads): advertising ID for ads.
               "com.google.android.gms.permission.AD_ID",
+              # Our own manifest: optional BiometricPrompt unlock
+              # for the in-app Privacy Lock (ui/PrivacyLock.kt).
+              "android.permission.USE_BIOMETRIC",
               # AdMob SDK: Privacy Sandbox ad services (topics/
               # attribution/ad-id), contributed by play-services-ads.
               "android.permission.ACCESS_ADSERVICES_TOPICS",
