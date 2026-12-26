@@ -63,6 +63,8 @@ import com.farid.websitebuilder.net.RenderWake
 import com.farid.websitebuilder.net.RenderWakeState
 import com.farid.websitebuilder.bg.PendingTurnStore
 import com.farid.websitebuilder.browser.BrowserFragment
+import com.farid.websitebuilder.browser.CookieVault
+import com.farid.websitebuilder.browser.WebViewProfiles
 import com.farid.websitebuilder.chat.ChatSync
 import com.farid.websitebuilder.chat.ChatSyncOutcome
 import com.farid.websitebuilder.chat.ChatWorkspaceStore
@@ -86,7 +88,9 @@ import com.farid.websitebuilder.core.MessageRole
 import com.farid.websitebuilder.core.Prefs
 import com.farid.websitebuilder.core.Session
 import com.farid.websitebuilder.core.Wiring
+import com.farid.websitebuilder.features.AccountSession
 import com.farid.websitebuilder.features.FeaturesUi
+import com.farid.websitebuilder.features.MultiAccountPresets
 import com.farid.websitebuilder.keys.KeyStore
 import com.farid.websitebuilder.keys.KeysUi
 import com.google.android.material.tabs.TabLayout
@@ -257,6 +261,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var emptyChat: View
     private lateinit var etComposer: EditText
     private lateinit var btnSend: Button
+    private var lastPreviewSubTab: Int = TAB_PREVIEW
+    private var syncingTabBar: Boolean = false
+    private var previewFilesHeader: View? = null
+    private var btnPreviewModePreview: TextView? = null
+    private var btnPreviewModeFiles: TextView? = null
+    private var settingsSubpageHeader: View? = null
+    private var tvSettingsSubpageTitle: TextView? = null
     private lateinit var tvStatus: TextView
     private lateinit var tvTitle: TextView
     private lateinit var tvModel: TextView
@@ -497,6 +508,9 @@ class MainActivity : AppCompatActivity() {
 
     /** Uid the hosted browser fragment's cookie vault is keyed by. */
     private var browserUid: String = "local"
+    private var browserSessionId: String? = null
+    private var browserProfileName: String? = null
+    private var browserProfileOwnerUid: String? = null
     private var registeredBrowserController:
         com.farid.websitebuilder.browser.BrowserController? = null
 
@@ -764,6 +778,28 @@ class MainActivity : AppCompatActivity() {
         tvStatus = findViewById(R.id.tvStatus)
         tvTitle = findViewById(R.id.tvTitle)
         tvModel = findViewById(R.id.tvModel)
+        findViewById<ImageButton>(R.id.btnSettingsTop)?.setOnClickListener {
+            showSettingsDialog()
+        }
+        previewFilesHeader = findViewById(R.id.previewFilesHeader)
+        btnPreviewModePreview = findViewById(R.id.btnPreviewModePreview)
+        btnPreviewModeFiles = findViewById(R.id.btnPreviewModeFiles)
+        btnPreviewModePreview?.setOnClickListener {
+            lastPreviewSubTab = TAB_PREVIEW
+            showTab(TAB_PREVIEW)
+        }
+        btnPreviewModeFiles?.setOnClickListener {
+            lastPreviewSubTab = TAB_FILES
+            showTab(TAB_FILES)
+        }
+        settingsSubpageHeader = findViewById(R.id.settingsSubpageHeader)
+        tvSettingsSubpageTitle = findViewById(R.id.tvSettingsSubpageTitle)
+        findViewById<ImageButton>(R.id.btnSettingsSubpageBack)?.setOnClickListener {
+            navigateToPage(TAB_CHAT)
+        }
+        bindStarterPromptPill(R.id.btnStarterLanding, R.string.starter_landing_prompt)
+        bindStarterPromptPill(R.id.btnStarterPortfolio, R.string.starter_portfolio_prompt)
+        bindStarterPromptPill(R.id.btnStarterShop, R.string.starter_shop_prompt)
         tvModel.setOnClickListener { showModelSelector() }
         // The status line is a tap target for the is-working
         // panel (full detail), like the header/bubble avatars;
@@ -2537,12 +2573,12 @@ class MainActivity : AppCompatActivity() {
                 },
                 onOpenConnectors = {
                     drawer.closeDrawer(Gravity.START)
-                    tabLayout.getTabAt(TAB_CONNECTORS)?.select()
+                    navigateToPage(TAB_CONNECTORS)
                 },
                 onOpenChat = { session ->
                     ensureUiSession(session)
                     selectSession(session.id, closeDrawer = true)
-                    tabLayout.getTabAt(TAB_CHAT)?.select()
+                    navigateToPage(TAB_CHAT)
                 },
                 onNewChat = { space -> newSession(space) },
                 // Channels → WhatsApp: one-click pairing dialog
@@ -2583,6 +2619,10 @@ class MainActivity : AppCompatActivity() {
                 onOpenAccounts = {
                     drawer.closeDrawer(Gravity.START)
                     showFeaturesAccounts()
+                },
+                onOpenTheme = {
+                    drawer.closeDrawer(Gravity.START)
+                    showThemeDialog()
                 },
                 onDeleteChat = { session, onOutcome ->
                     deleteSession(session.id, onOutcome)
@@ -2718,15 +2758,162 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Accounts dialog: manual switch hands off to the existing
-     * sign-out / Google account-picker flows — never automatic.
+     * Accounts dialog: one-tap switching for isolated AI provider WebView
+     * profiles, plus manual sign-out / account-picker flow for the app's own
+     * Google identity — never automatic rotation.
      */
     private fun showFeaturesAccounts() {
         FeaturesUi.showAccounts(
             this,
             onSignOut = { startSignOut() },
             onSignIn = { startSignIn() },
+            onOpenSession = { session -> openProviderBrowserSession(session) },
+            onDeleteSessionProfile = { session -> deleteProviderBrowserProfile(session) },
+            activeBrowserSessionId = browserSessionId,
         )
+    }
+
+    /**
+     * One-tap switch to a provider account's isolated WebView profile and
+     * preset URL. Rehosts BrowserFragment without wiping other profiles or
+     * PreviewFragment storage.
+     */
+    private fun openProviderBrowserSession(session: AccountSession) {
+        if (browserSessionId == session.id && browserFragment != null) {
+            navigateToPage(TAB_BROWSER)
+            return
+        }
+        val profileName = MultiAccountPresets.profileNameFor(session)
+        val vaultUid = MultiAccountPresets.vaultUidForProfile(profileName)
+        val startUrl = MultiAccountPresets.startUrlFor(session.provider)
+        val ownerUid = currentUid()
+        browserSessionId = session.id
+        browserProfileName = profileName
+        browserProfileOwnerUid = ownerUid
+        browserUid = vaultUid
+        browserRehostInFlight = true
+        val generation = ++browserRehostGeneration
+        registeredBrowserController?.let { Wiring.unregisterBrowser(it) }
+        registeredBrowserController = null
+        navigateToPage(TAB_BROWSER)
+        appScope.launch {
+            browserRehostMutex.withLock {
+                val oldFragment = browserFragment
+                if (oldFragment != null) {
+                    runCatching { oldFragment.prepareForAccountSwitch() }
+                }
+                withContext(Dispatchers.Main) {
+                    if (generation == browserRehostGeneration) {
+                        browserRehostInFlight = false
+                    }
+                    if (isDestroyed ||
+                        generation != browserRehostGeneration ||
+                        browserUid != vaultUid
+                    ) {
+                        return@withContext
+                    }
+                    val fragment = BrowserFragment.newInstance(
+                        uid = vaultUid,
+                        startUrl = startUrl,
+                        profileName = profileName,
+                        accountLabel = session.label,
+                        providerName = session.provider,
+                    )
+                    fragment.onSwitchAccountsRequested = { showFeaturesAccounts() }
+                    browserFragment = fragment
+                    hostedTabs.add(TAB_BROWSER)
+                    findViewById<View>(R.id.tvBrowserPlaceholder).visibility =
+                        View.GONE
+                    supportFragmentManager.beginTransaction()
+                        .replace(R.id.containerBrowser, fragment)
+                        .commitNowAllowingStateLoss()
+                    observeBrowserController(fragment)
+                    fragment.controller?.let {
+                        registerBrowserController(it, fragment)
+                    }
+                    fragment.setBrowserVisible(currentTab == TAB_BROWSER)
+                }
+            }
+        }
+    }
+
+    /**
+     * Deletes a provider session's isolated WebView profile data and its
+     * per-profile encrypted cookie vault. If that profile is currently open,
+     * rehosts the Browser tab back to the default app uid first so Chromium
+     * permits profile deletion cleanly.
+     */
+    private fun deleteProviderBrowserProfile(session: AccountSession) {
+        val profileName = MultiAccountPresets.profileNameFor(session)
+        val vaultUid = MultiAccountPresets.vaultUidForProfile(profileName)
+        val appContext = applicationContext
+        val wasOpen = browserSessionId == session.id || browserProfileName == profileName
+        if (wasOpen) {
+            browserSessionId = null
+            browserProfileName = null
+            browserProfileOwnerUid = null
+            val fallbackUid = currentUid()
+            browserUid = fallbackUid
+            browserRehostInFlight = true
+            val generation = ++browserRehostGeneration
+            registeredBrowserController?.let { Wiring.unregisterBrowser(it) }
+            registeredBrowserController = null
+            appScope.launch {
+                browserRehostMutex.withLock {
+                    val oldFragment = browserFragment
+                    if (oldFragment != null) {
+                        runCatching { oldFragment.prepareForAccountSwitch() }
+                    }
+                    withContext(Dispatchers.Main) {
+                        if (generation == browserRehostGeneration) {
+                            browserRehostInFlight = false
+                        }
+                        if (!isDestroyed &&
+                            generation == browserRehostGeneration &&
+                            oldFragment != null
+                        ) {
+                            val replacement = BrowserFragment.newInstance(uid = fallbackUid)
+                            replacement.onSwitchAccountsRequested = { showFeaturesAccounts() }
+                            browserFragment = replacement
+                            hostedTabs.add(TAB_BROWSER)
+                            supportFragmentManager.beginTransaction()
+                                .replace(R.id.containerBrowser, replacement)
+                                .commitNowAllowingStateLoss()
+                            observeBrowserController(replacement)
+                            replacement.controller?.let {
+                                registerBrowserController(it, replacement)
+                            }
+                            replacement.setBrowserVisible(currentTab == TAB_BROWSER)
+                        }
+                        runCatching { WebViewProfiles.deleteProfile(profileName) }
+                    }
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            val isolated = WebViewProfiles.isIsolatedProfile(profileName)
+                            CookieVault(
+                                appContext,
+                                vaultUid,
+                                if (isolated) profileName else null,
+                            ).clear()
+                        }
+                    }
+                }
+            }
+        } else {
+            appScope.launch(Dispatchers.IO) {
+                runCatching {
+                    val isolated = WebViewProfiles.isIsolatedProfile(profileName)
+                    CookieVault(
+                        appContext,
+                        vaultUid,
+                        if (isolated) profileName else null,
+                    ).clear()
+                }
+                withContext(Dispatchers.Main) {
+                    runCatching { WebViewProfiles.deleteProfile(profileName) }
+                }
+            }
+        }
     }
 
     private fun launchBackupCreate(fileName: String) {
@@ -2768,73 +2955,51 @@ class MainActivity : AppCompatActivity() {
      * offer every real settings surface and route to it.
      */
     private fun showSettingsDialog() {
-        val entries = arrayOf(
-            "API keys",
-            "Connectors",
-            "Change assistant picture",
-            "Assistant name & identity",
-            "Permissions",
-            "Free model lanes",
-            "API health check",
-            "Theme (light / dark)",
-            "Notification permission",
-            "App settings (phone)",
-            "Ad privacy options",
-            "Pre-approve file edits (next message) — " +
-                if (currentSessionId in approveEditsNextTurn) {
-                    "On"
-                } else {
-                    "Off"
-                },
-            // Feature dialogs (features/FeaturesUi), appended so
-            // existing indices stay stable.
-            "Broadcast compare",
-            "Notes",
-            "Encrypted backup",
-            "Accounts",
-        )
-        trackDialog(AlertDialog.Builder(this)
-            .setTitle("Settings")
-            .setItems(entries) { _, which ->
-                when (which) {
-                    0 -> tabLayout.getTabAt(TAB_KEYS)?.select()
-                    1 -> tabLayout.getTabAt(TAB_CONNECTORS)?.select()
-                    2 -> avatarPicker.showDialog()
-                    3 -> showWorkingPanel(WorkingTab.IDENTITY)
-                    4 -> showWorkingPanel(WorkingTab.PERMISSIONS)
-                    5 -> showFreeLanesDialog()
-                    6 -> runCatching {
-                        HealthUi.showDialog(supportFragmentManager)
-                    }.onFailure { toast("Couldn't open the health check") }
-                    7 -> showThemeDialog()
-                    8 -> {
-                        val shown = NotificationPermission
-                            .requestForSettings(
-                                this, notificationPermissionLauncher,
-                            )
+        trackDialog(
+            SettingsDialogUi.show(
+                this,
+                SettingsActions(
+                    preApproveEditsOn = currentSessionId in approveEditsNextTurn,
+                    onApiKeys = { navigateToPage(TAB_KEYS) },
+                    onConnectors = { navigateToPage(TAB_CONNECTORS) },
+                    onAssistantPicture = { avatarPicker.showDialog() },
+                    onAssistantIdentity = { showWorkingPanel(WorkingTab.IDENTITY) },
+                    onPermissions = { showWorkingPanel(WorkingTab.PERMISSIONS) },
+                    onFreeModelLanes = { showFreeLanesDialog() },
+                    onApiHealthCheck = {
+                        runCatching {
+                            HealthUi.showDialog(supportFragmentManager)
+                        }.onFailure { toast("Couldn't open the health check") }
+                    },
+                    onTheme = { showThemeDialog() },
+                    onNotifications = {
+                        val shown = NotificationPermission.requestForSettings(
+                            this,
+                            notificationPermissionLauncher,
+                        )
                         if (!shown) {
                             toast("Notification permission is already on.")
                         }
-                    }
-                    9 -> runCatching {
-                        startActivity(
-                            Intent(
-                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                Uri.fromParts("package", packageName, null),
+                    },
+                    onAppSettings = {
+                        runCatching {
+                            startActivity(
+                                Intent(
+                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.fromParts("package", packageName, null),
+                                ),
                             )
-                        )
-                    }.onFailure { toast("Couldn't open Settings") }
-                    10 -> AdManager.showPrivacyOptions(this)
-                    11 -> toggleApproveEdits()
-                    12 -> FeaturesUi.showBroadcast(this)
-                    13 -> FeaturesUi.showNotes(this)
-                    14 -> showFeaturesBackup()
-                    15 -> showFeaturesAccounts()
-                }
-            }
-            .setNegativeButton(R.string.cancel, null)
-            .show())
-
+                        }.onFailure { toast("Couldn't open Settings") }
+                    },
+                    onAdPrivacy = { AdManager.showPrivacyOptions(this) },
+                    onTogglePreApproveEdits = { toggleApproveEdits() },
+                    onBroadcast = { FeaturesUi.showBroadcast(this) },
+                    onNotes = { FeaturesUi.showNotes(this) },
+                    onBackup = { showFeaturesBackup() },
+                    onAccounts = { showFeaturesAccounts() },
+                ),
+            ),
+        )
     }
 
     /**
@@ -2886,7 +3051,7 @@ class MainActivity : AppCompatActivity() {
      */
     private fun wirePreviewFix(fragment: PreviewFragment) {
         fragment.onFixRequested = { prompt ->
-            tabLayout.getTabAt(TAB_CHAT)?.select()
+            navigateToPage(TAB_CHAT)
             sendUserText(prompt)
         }
     }
@@ -3523,7 +3688,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 },
                 onOpenBrowserTab = {
-                    tabLayout.getTabAt(TAB_BROWSER)?.select()
+                    navigateToPage(TAB_BROWSER)
                 },
                 cookieVaultUid = currentUid(),
                 onSessionClick = { sessionId ->
@@ -3531,7 +3696,7 @@ class MainActivity : AppCompatActivity() {
                         .firstOrNull { it.id == sessionId }
                     if (stored != null) ensureUiSession(stored)
                     selectSession(sessionId, closeDrawer = true)
-                    tabLayout.getTabAt(TAB_CHAT)?.select()
+                    navigateToPage(TAB_CHAT)
                 },
             ),
             initialTab = initialTab,
@@ -3949,7 +4114,7 @@ class MainActivity : AppCompatActivity() {
         saveSessions()
         refreshDrawerEmpty()
         selectSession(session.id, closeDrawer = true)
-        tabLayout.getTabAt(TAB_CHAT)?.select()
+        navigateToPage(TAB_CHAT)
         // Compose: land ready to type (focus + keyboard).
         etComposer.requestFocus()
         val imm = getSystemService(
@@ -4883,26 +5048,98 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ ট্যাব
 
+    private fun bindStarterPromptPill(viewId: Int, promptResId: Int) {
+        findViewById<View>(viewId)?.setOnClickListener {
+            etComposer.setText(getString(promptResId))
+            etComposer.setSelection(etComposer.text.length)
+            etComposer.requestFocus()
+        }
+    }
+
+    private fun pageForTabBarPosition(tabPos: Int): Int = when (tabPos) {
+        1 -> lastPreviewSubTab
+        2 -> TAB_BROWSER
+        else -> TAB_CHAT
+    }
+
+    private fun tabBarPositionFor(page: Int): Int? = when (page) {
+        TAB_CHAT -> 0
+        TAB_PREVIEW, TAB_FILES -> 1
+        TAB_BROWSER -> 2
+        else -> null
+    }
+
+    private fun navigateToPage(page: Int) {
+        if (page == TAB_PREVIEW || page == TAB_FILES) {
+            lastPreviewSubTab = page
+        }
+        val barPos = tabBarPositionFor(page)
+        if (barPos != null && ::tabLayout.isInitialized) {
+            val tab = tabLayout.getTabAt(barPos)
+            if (tab != null) {
+                if (tabLayout.selectedTabPosition != barPos) {
+                    syncingTabBar = true
+                    tab.select()
+                    syncingTabBar = false
+                }
+                showTab(page)
+                return
+            }
+        }
+        showTab(page)
+    }
+
+    private fun updatePreviewFilesToggle(selectedPage: Int) {
+        val showFiles = selectedPage == TAB_FILES
+        btnPreviewModePreview?.apply {
+            setBackgroundResource(
+                if (!showFiles) R.drawable.bg_pill_primary else android.R.color.transparent,
+            )
+            setTextColor(
+                ContextCompat.getColor(
+                    context,
+                    if (!showFiles) R.color.pill_primary_text else R.color.text_secondary,
+                ),
+            )
+        }
+        btnPreviewModeFiles?.apply {
+            setBackgroundResource(
+                if (showFiles) R.drawable.bg_pill_primary else android.R.color.transparent,
+            )
+            setTextColor(
+                ContextCompat.getColor(
+                    context,
+                    if (showFiles) R.color.pill_primary_text else R.color.text_secondary,
+                ),
+            )
+        }
+    }
+
     private fun setupTabs() {
         val titles = listOf(
             getString(R.string.nav_chat),
             getString(R.string.nav_preview),
-            getString(R.string.nav_artifacts),
             getString(R.string.nav_browser),
-            "Keys",
-            "Connectors",
         )
         titles.forEach { title -> tabLayout.addTab(tabLayout.newTab().setText(title)) }
         tabLayout.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
-            override fun onTabSelected(tab: TabLayout.Tab) = showTab(tab.position)
+            override fun onTabSelected(tab: TabLayout.Tab) {
+                if (!syncingTabBar) showTab(pageForTabBarPosition(tab.position))
+            }
             override fun onTabUnselected(tab: TabLayout.Tab) = Unit
-            // Reselecting the open tab refreshes it (preview/files
-            // re-read from disk via hostTabFragment).
-            override fun onTabReselected(tab: TabLayout.Tab) = showTab(tab.position)
+            override fun onTabReselected(tab: TabLayout.Tab) {
+                if (!syncingTabBar) showTab(pageForTabBarPosition(tab.position))
+            }
         })
-        // Restored tab (recreation) or last-open tab (fresh launch),
-        // set in onCreate before setupTabs.
-        tabLayout.getTabAt(currentTab)?.select()
+        if (currentTab == TAB_PREVIEW || currentTab == TAB_FILES) {
+            lastPreviewSubTab = currentTab
+        }
+        val initialBarPos = tabBarPositionFor(currentTab)
+        if (initialBarPos != null) {
+            syncingTabBar = true
+            tabLayout.getTabAt(initialBarPos)?.select()
+            syncingTabBar = false
+        }
         if (lastShownTab != currentTab) showTab(currentTab)
     }
 
@@ -4956,10 +5193,8 @@ class MainActivity : AppCompatActivity() {
                 // returns to the chat the card was tapped from;
                 // showTab keeps it for TAB_BROWSER and clears it
                 // on any manual move off that tab.
-                val tab = tabLayout.getTabAt(TAB_BROWSER)
-                    ?: return@setOnClickListener
                 browserAutoSurfaced = true
-                tab.select()
+                navigateToPage(TAB_BROWSER)
             }
         btnBrowserCardTakeOver?.setOnClickListener {
             toggleBrowserCardTakeover()
@@ -5125,6 +5360,24 @@ class MainActivity : AppCompatActivity() {
         } else {
             stopBrowserCardRefresh()
         }
+        val isSettingsPage = position == TAB_KEYS || position == TAB_CONNECTORS
+        val isPreviewFamily = position == TAB_PREVIEW || position == TAB_FILES
+        if (isPreviewFamily) {
+            lastPreviewSubTab = position
+        }
+        tabLayout.visibility = if (isSettingsPage) View.GONE else View.VISIBLE
+        settingsSubpageHeader?.visibility = if (isSettingsPage) View.VISIBLE else View.GONE
+        if (isSettingsPage) {
+            tvSettingsSubpageTitle?.text = when (position) {
+                TAB_KEYS -> getString(R.string.keys_title)
+                TAB_CONNECTORS -> getString(R.string.nav_connectors)
+                else -> getString(R.string.settings)
+            }
+        }
+        previewFilesHeader?.visibility = if (isPreviewFamily) View.VISIBLE else View.GONE
+        if (isPreviewFamily) {
+            updatePreviewFilesToggle(position)
+        }
         val chatOnly = if (position == TAB_CHAT) View.VISIBLE else View.GONE
         findViewById<View>(R.id.modeScroll).visibility = chatOnly
         findViewById<View>(R.id.composerRow).visibility = chatOnly
@@ -5232,7 +5485,11 @@ class MainActivity : AppCompatActivity() {
                 // Cookie vault keyed by the signed-in uid, never a
                 // shared hardcoded "local" for every account.
                 browserUid = currentUid()
+                browserSessionId = null
+                browserProfileName = null
+                browserProfileOwnerUid = null
                 val fragment = BrowserFragment.newInstance(uid = browserUid)
+                fragment.onSwitchAccountsRequested = { showFeaturesAccounts() }
                 browserFragment = fragment
                 supportFragmentManager.beginTransaction()
                     .replace(R.id.containerBrowser, fragment)
@@ -5280,7 +5537,12 @@ class MainActivity : AppCompatActivity() {
         val fragmentUid = fragment.arguments
             ?.getString(BrowserFragment.ARG_UID)
             ?.takeIf { it.isNotBlank() } ?: "local"
-        if (fragmentUid != currentUid() || fragmentUid != browserUid) {
+        val ownerMatches = if (browserProfileName != null) {
+            browserProfileOwnerUid == currentUid()
+        } else {
+            fragmentUid == currentUid()
+        }
+        if (!ownerMatches || fragmentUid != browserUid) {
             return
         }
         if (registeredBrowserController === controller) return
@@ -5313,11 +5575,19 @@ class MainActivity : AppCompatActivity() {
      *  harvest against the new account's restore. */
     private fun rehostBrowserIfUidChanged() {
         val uid = currentUid()
-        if (uid == browserUid && browserFragment != null &&
+        val sameOwner = if (browserProfileName != null) {
+            browserProfileOwnerUid == uid
+        } else {
+            uid == browserUid
+        }
+        if (sameOwner && browserFragment != null &&
             !browserRehostInFlight
         ) {
             return
         }
+        browserSessionId = null
+        browserProfileName = null
+        browserProfileOwnerUid = null
         browserUid = uid
         browserRehostInFlight = true
         // Uid-token guard: a second switch during prepare bumps the
@@ -5389,6 +5659,7 @@ class MainActivity : AppCompatActivity() {
                     // the tab host creates it under browserUid.
                     if (oldFragment == null) return@withContext
                     val fragment = BrowserFragment.newInstance(uid = uid)
+                    fragment.onSwitchAccountsRequested = { showFeaturesAccounts() }
                     browserFragment = fragment
                     hostedTabs.add(TAB_BROWSER)
                     supportFragmentManager.beginTransaction()
@@ -5447,6 +5718,17 @@ class MainActivity : AppCompatActivity() {
                     browserUid = fragment.arguments
                         ?.getString(BrowserFragment.ARG_UID)
                         ?.takeIf { it.isNotBlank() } ?: "local"
+                    browserProfileName = fragment.arguments
+                        ?.getString(BrowserFragment.ARG_PROFILE_NAME)
+                        ?.takeIf { it.isNotBlank() }
+                    if (browserProfileName != null) {
+                        browserProfileOwnerUid = currentUid()
+                        browserSessionId = FeaturesUi.findSessionIdByProfile(
+                            this,
+                            browserProfileName!!,
+                        )
+                    }
+                    fragment.onSwitchAccountsRequested = { showFeaturesAccounts() }
                     findViewById<View>(R.id.tvBrowserPlaceholder).visibility =
                         View.GONE
                     observeBrowserController(fragment)
@@ -5457,7 +5739,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun attachPreviewFixListener(fragment: PreviewFragment) {
         fragment.onFixWithAssistantListener = { promptText, imageDataUrl ->
-            tabLayout.getTabAt(TAB_CHAT)?.select()
+            navigateToPage(TAB_CHAT)
             val images = listOfNotNull(imageDataUrl)
             val note = if (images.isNotEmpty()) {
                 "\n\n🖼 Preview screenshot & logs attached"
@@ -5487,12 +5769,12 @@ class MainActivity : AppCompatActivity() {
                         currentTab == TAB_BROWSER &&
                             browserAutoSurfaced -> {
                             browserAutoSurfaced = false
-                            tabLayout.getTabAt(TAB_CHAT)?.select()
+                            navigateToPage(TAB_CHAT)
                         }
                         currentTab == TAB_BROWSER &&
                             browserFragment?.handleBackPressed() == true -> Unit
                         currentTab != TAB_CHAT ->
-                            tabLayout.getTabAt(TAB_CHAT)?.select()
+                            navigateToPage(TAB_CHAT)
                         else -> {
                             isEnabled = false
                             onBackPressedDispatcher.onBackPressed()
@@ -6373,7 +6655,7 @@ class MainActivity : AppCompatActivity() {
         // সরাসরি ConnectorOAuth-এ দিই — cold start-এও কাজ করে।
         val data = intent.data
         if (freshLaunch && data != null && isConnectorOAuthRedirect(data)) {
-            tabLayout.getTabAt(TAB_CONNECTORS)?.select()
+            navigateToPage(TAB_CONNECTORS)
             intent.data = null
             // Process scope: activity death mid-exchange must not
             // cancel after the auth code was consumed.
@@ -6466,12 +6748,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
         when (openTab) {
-            "preview" -> tabLayout.getTabAt(TAB_PREVIEW)?.select()
-            "files" -> tabLayout.getTabAt(TAB_FILES)?.select()
-            "browser" -> tabLayout.getTabAt(TAB_BROWSER)?.select()
-            "keys" -> tabLayout.getTabAt(TAB_KEYS)?.select()
-            "connectors" -> tabLayout.getTabAt(TAB_CONNECTORS)?.select()
-            "chat" -> tabLayout.getTabAt(TAB_CHAT)?.select()
+            "preview" -> navigateToPage(TAB_PREVIEW)
+            "files" -> navigateToPage(TAB_FILES)
+            "browser" -> navigateToPage(TAB_BROWSER)
+            "keys" -> navigateToPage(TAB_KEYS)
+            "connectors" -> navigateToPage(TAB_CONNECTORS)
+            "chat" -> navigateToPage(TAB_CHAT)
         }
         if (openCall) {
             // Notification tap during a live call: bring the full call

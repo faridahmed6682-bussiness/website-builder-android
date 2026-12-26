@@ -254,7 +254,172 @@ class MultiAccountRegistry(
     }
 
     companion object {
-        const val MAX_ACCOUNTS = 8
+        const val MAX_ACCOUNTS = 32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Provider presets (UI + isolated WebView profile mapping; no quota rotation)
+// ---------------------------------------------------------------------------
+
+/**
+ * Built-in AI web service preset for provider-wise multi-account login.
+ * Each account created from a preset opens in its own isolated WebView
+ * profile ([MultiAccountPresets.profileNameFor]) at [startUrl].
+ *
+ * [usesGoogleSso] marks services where users commonly hit Google's WebView
+ * `disallowed_useragent` block and may prefer importing `cookies.txt` into
+ * that account's own profile.
+ */
+data class ProviderPreset(
+    val id: String,
+    val displayName: String,
+    val startUrl: String,
+    val usesGoogleSso: Boolean = false,
+)
+
+object MultiAccountPresets {
+    const val PROFILE_PREFIX = "acct_"
+    const val APP_GOOGLE_PROVIDER = "Google"
+    const val APP_GOOGLE_PURPOSE = "Current signed-in account"
+
+    val MUSE = ProviderPreset(
+        id = "muse",
+        displayName = "Muse",
+        startUrl = "https://muse.ai",
+        usesGoogleSso = false,
+    )
+    val CHATGPT = ProviderPreset(
+        id = "chatgpt",
+        displayName = "ChatGPT",
+        startUrl = "https://chatgpt.com",
+        usesGoogleSso = true,
+    )
+    val CLAUDE = ProviderPreset(
+        id = "claude",
+        displayName = "Claude",
+        startUrl = "https://claude.ai",
+        usesGoogleSso = true,
+    )
+    val GEMINI = ProviderPreset(
+        id = "gemini",
+        displayName = "Gemini",
+        startUrl = "https://gemini.google.com",
+        usesGoogleSso = true,
+    )
+    val DEEPSEEK = ProviderPreset(
+        id = "deepseek",
+        displayName = "DeepSeek",
+        startUrl = "https://chat.deepseek.com",
+        usesGoogleSso = true,
+    )
+    val GROK = ProviderPreset(
+        id = "grok",
+        displayName = "Grok",
+        startUrl = "https://grok.com",
+        usesGoogleSso = true,
+    )
+    val PERPLEXITY = ProviderPreset(
+        id = "perplexity",
+        displayName = "Perplexity",
+        startUrl = "https://www.perplexity.ai",
+        usesGoogleSso = true,
+    )
+
+    val all: List<ProviderPreset> = listOf(
+        MUSE,
+        CHATGPT,
+        CLAUDE,
+        GEMINI,
+        DEEPSEEK,
+        GROK,
+        PERPLEXITY,
+    )
+
+    fun findById(id: String?): ProviderPreset? {
+        val needle = id?.trim()?.lowercase().orEmpty()
+        if (needle.isEmpty()) return null
+        return all.firstOrNull { it.id == needle }
+    }
+
+    fun findByProvider(provider: String?): ProviderPreset? {
+        val needle = MultiAccountValidation.normalizeProvider(provider.orEmpty()).lowercase()
+        if (needle.isEmpty()) return null
+        return all.firstOrNull {
+            it.id == needle || it.displayName.lowercase() == needle
+        }
+    }
+
+    fun startUrlFor(provider: String?): String? =
+        findByProvider(provider)?.startUrl
+
+    /**
+     * True when [session] represents the app's own Firebase/Google identity
+     * row rather than an isolated AI-web-provider browser session.
+     */
+    fun isAppGoogleSession(session: AccountSession): Boolean =
+        session.provider.equals(APP_GOOGLE_PROVIDER, ignoreCase = true) &&
+            findByProvider(session.provider) == null
+
+    /**
+     * Deterministic, ASCII-safe, non-default Chromium WebView profile name
+     * for [session]. Guaranteed unique per [AccountSession.id].
+     */
+    fun profileNameFor(session: AccountSession): String =
+        profileNameForId(session.id)
+
+    fun profileNameForId(sessionId: String): String {
+        val cleaned = sessionId.trim().replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .trimStart('.', '-', '_')
+            .ifEmpty { "session" }
+        val maxBody = 64 - PROFILE_PREFIX.length
+        return PROFILE_PREFIX + cleaned.take(maxBody)
+    }
+
+    /**
+     * Unique [CookieVault] key for an isolated browser profile session.
+     * Prefixed with `profile:` so it never collides with a Firebase uid.
+     */
+    fun vaultUidForProfile(profileName: String): String =
+        "profile:$profileName"
+
+    /**
+     * Groups sessions in preset order (Muse -> ChatGPT -> Claude -> Gemini ->
+     * DeepSeek -> Grok -> Perplexity), followed by custom providers, then
+     * the app's own Google identity rows.
+     */
+    fun sortForDisplay(sessions: List<AccountSession>): List<AccountSession> =
+        sessions.sortedWith(
+            compareBy<AccountSession>(
+                { displayRank(it) },
+                { it.provider.lowercase() },
+            )
+                .thenByDescending { it.lastUsedAt }
+                .thenBy { it.label.lowercase() }
+                .thenBy { it.id }
+        )
+
+    private fun displayRank(session: AccountSession): Int {
+        val presetIdx = all.indexOfFirst {
+            it.id == session.provider.lowercase() ||
+                it.displayName.equals(session.provider, ignoreCase = true)
+        }
+        return when {
+            presetIdx >= 0 -> presetIdx
+            isAppGoogleSession(session) -> all.size + 2
+            else -> all.size + 1
+        }
+    }
+
+    /** Generates a clean default label like "ChatGPT #2" for a preset. */
+    fun nextPresetLabel(
+        preset: ProviderPreset,
+        existingSessions: List<AccountSession>,
+    ): String {
+        val count = existingSessions.count {
+            findByProvider(it.provider)?.id == preset.id
+        }
+        return if (count == 0) preset.displayName else "${preset.displayName} #${count + 1}"
     }
 }
 

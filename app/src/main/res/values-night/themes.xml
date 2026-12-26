@@ -44,6 +44,28 @@
         <item name="android:textColorHint">@color/text_hint</item>
         <item name="android:textColorLink">@color/primary</item>
         <item name="android:fontFamily">sans-serif</item>
+        <item name="android:alertDialogTheme">@style/ThemeOverlay.WebsiteBuilder.Dialog</item>
+        <item name="alertDialogTheme">@style/ThemeOverlay.WebsiteBuilder.Dialog</item>
+        <item name="materialAlertDialogTheme">@style/ThemeOverlay.WebsiteBuilder.Dialog</item>
+    </style>
+
+    <style name="ThemeOverlay.WebsiteBuilder.Dialog" parent="Theme.Material3.Dark.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/bg_dialog_surface</item>
+        <item name="android:colorBackground">@color/card_surface</item>
+        <item name="colorSurface">@color/card_surface</item>
+        <item name="colorPrimary">@color/primary</item>
+        <item name="colorAccent">@color/primary</item>
+        <item name="android:textColorPrimary">@color/text_primary</item>
+        <item name="android:textColorSecondary">@color/text_secondary</item>
+        <item name="android:textColorAlertDialogListItem">@color/text_primary</item>
+        <item name="android:colorControlActivated">@color/primary</item>
+        <item name="android:backgroundDimAmount">0.68</item>
+        <item name="android:buttonBarPositiveButtonStyle">@style/Widget.WebsiteBuilder.DialogButton.Positive</item>
+        <item name="android:buttonBarNegativeButtonStyle">@style/Widget.WebsiteBuilder.DialogButton.Negative</item>
+        <item name="android:buttonBarNeutralButtonStyle">@style/Widget.WebsiteBuilder.DialogButton.Neutral</item>
+        <item name="buttonBarPositiveButtonStyle">@style/Widget.WebsiteBuilder.DialogButton.Positive</item>
+        <item name="buttonBarNegativeButtonStyle">@style/Widget.WebsiteBuilder.DialogButton.Negative</item>
+        <item name="buttonBarNeutralButtonStyle">@style/Widget.WebsiteBuilder.DialogButton.Neutral</item>
     </style>
 
 </resources>

@@ -61,7 +61,20 @@ import javax.crypto.spec.GCMParameterSpec
  *
  * Methods do file/crypto work: call them off the main thread.
  */
-class CookieVault(context: Context, private val uid: String) {
+class CookieVault(
+    context: Context,
+    private val uid: String,
+    private val profileName: String? = null,
+) {
+
+    /** True when backed by a dedicated Chromium multi-profile CookieManager. */
+    val isIsolatedProfile: Boolean = WebViewProfiles.isIsolatedProfile(profileName)
+
+    private val localGeneration = AtomicLong(0)
+    @Volatile private var localReadyGeneration: Long = -1L
+
+    private fun cookieManager(): CookieManager =
+        WebViewProfiles.cookieManagerFor(if (isIsolatedProfile) profileName else null)
 
     /**
      * One cookie. [value] is a secret: it exists in memory only between
@@ -148,28 +161,52 @@ class CookieVault(context: Context, private val uid: String) {
     // on the normal path.
 
     /** Claim jar ownership for a new tab/session; returns its generation. */
-    fun beginSession(): Long = synchronized(SESSION_LOCK) {
-        // Generation/owner/ready move as one transition: an interleaved
-        // endSession from the previous fragment must not null the new
-        // owner or bump past the new generation (audit L1).
-        val generation = JAR_GENERATION.incrementAndGet()
-        JAR_OWNER_HASH = uidHash()
-        JAR_READY_GENERATION = -1L
-        generation
+    fun beginSession(): Long {
+        if (isIsolatedProfile) {
+            val generation = localGeneration.incrementAndGet()
+            localReadyGeneration = -1L
+            return generation
+        }
+        return synchronized(SESSION_LOCK) {
+            // Generation/owner/ready move as one transition: an interleaved
+            // endSession from the previous fragment must not null the new
+            // owner or bump past the new generation (audit L1).
+            val generation = JAR_GENERATION.incrementAndGet()
+            JAR_OWNER_HASH = uidHash()
+            JAR_READY_GENERATION = -1L
+            generation
+        }
     }
 
-    fun isCurrentSession(generation: Long): Boolean = synchronized(SESSION_LOCK) {
-        generation == JAR_GENERATION.get() && JAR_OWNER_HASH == uidHash()
+    fun isCurrentSession(generation: Long): Boolean {
+        if (isIsolatedProfile) return generation == localGeneration.get()
+        return synchronized(SESSION_LOCK) {
+            generation == JAR_GENERATION.get() && JAR_OWNER_HASH == uidHash()
+        }
     }
 
-    fun isSessionReady(generation: Long): Boolean = synchronized(SESSION_LOCK) {
-        generation == JAR_GENERATION.get() && JAR_OWNER_HASH == uidHash() &&
-            JAR_READY_GENERATION == generation
+    fun isSessionReady(generation: Long): Boolean {
+        if (isIsolatedProfile) {
+            return generation == localGeneration.get() &&
+                localReadyGeneration == generation
+        }
+        return synchronized(SESSION_LOCK) {
+            generation == JAR_GENERATION.get() && JAR_OWNER_HASH == uidHash() &&
+                JAR_READY_GENERATION == generation
+        }
     }
 
     /** Atomically mark [generation] ready iff it is still current. */
-    private fun markSessionReady(generation: Long): Boolean =
-        synchronized(SESSION_LOCK) {
+    private fun markSessionReady(generation: Long): Boolean {
+        if (isIsolatedProfile) {
+            return if (generation == localGeneration.get()) {
+                localReadyGeneration = generation
+                true
+            } else {
+                false
+            }
+        }
+        return synchronized(SESSION_LOCK) {
             if (generation == JAR_GENERATION.get() &&
                 JAR_OWNER_HASH == uidHash()
             ) {
@@ -179,10 +216,17 @@ class CookieVault(context: Context, private val uid: String) {
                 false
             }
         }
+    }
 
     /** Clear the ready flag for [generation] (or this uid's jar when
      *  [generation] is null) after an unconfirmed injection. */
     private fun markJarNotReady(generation: Long?) {
+        if (isIsolatedProfile) {
+            if (generation == null || localReadyGeneration == generation) {
+                localReadyGeneration = -1L
+            }
+            return
+        }
         synchronized(SESSION_LOCK) {
             if (generation != null) {
                 if (JAR_READY_GENERATION == generation) {
@@ -200,6 +244,13 @@ class CookieVault(context: Context, private val uid: String) {
      * the jar now and must not be disturbed.
      */
     fun endSession(generation: Long) {
+        if (isIsolatedProfile) {
+            if (generation == localGeneration.get()) {
+                localReadyGeneration = -1L
+                localGeneration.incrementAndGet()
+            }
+            return
+        }
         synchronized(SESSION_LOCK) {
             if (generation == JAR_GENERATION.get() &&
                 JAR_OWNER_HASH == uidHash()
@@ -241,7 +292,7 @@ class CookieVault(context: Context, private val uid: String) {
         // landing mid-read tagged the next account's jar with this
         // generation. Either movement drops the capture.
         val versionBefore = vaultVersion()
-        val manager = CookieManager.getInstance()
+        val manager = cookieManager()
         val headers = urls.associateWith { url -> runCatching { manager.getCookie(url) }.getOrNull() }
         if (!isSessionReady(generation)) return null
         if (vaultVersion() != versionBefore) return null
@@ -486,6 +537,13 @@ class CookieVault(context: Context, private val uid: String) {
      */
     fun restore(generation: Long? = null): Int {
         if (generation != null && !isCurrentSession(generation)) return -1
+        if (isIsolatedProfile) {
+            // Native Chromium multi-profile storage already isolates and
+            // persists cookies, localStorage, IndexedDB, and cache for this
+            // exact account. Never clear it on open/switch; simply mark ready.
+            if (generation != null && !markSessionReady(generation)) return -1
+            return 0
+        }
         val nowSec = System.currentTimeMillis() / 1000
         // Clear + inject under the same lock harvest uses: a concurrent
         // harvest must not read the just-cleared jar and authoritatively
@@ -575,7 +633,7 @@ class CookieVault(context: Context, private val uid: String) {
      * Blocking: call off the main thread.
      */
     fun inject(cookies: List<VaultCookie>): Boolean {
-        val manager = CookieManager.getInstance()
+        val manager = cookieManager()
         manager.setAcceptCookie(true)
         val valid = cookies.filter {
             isValidCookie(it.domain, it.path, it.name, it.value)
@@ -640,7 +698,7 @@ class CookieVault(context: Context, private val uid: String) {
             // version first, re-check after the jar read, so a
             // clear/import mid-read cannot be resurrected.
             val versionBefore = vaultVersion()
-            val manager = CookieManager.getInstance()
+            val manager = cookieManager()
             val headers = urls.associateWith { url ->
                 runCatching { manager.getCookie(url) }.getOrNull()
             }
@@ -706,7 +764,7 @@ class CookieVault(context: Context, private val uid: String) {
             }
             LAST_MERGED_HARVEST[urlKey] = capture.sequence
         }
-        runCatching { CookieManager.getInstance().flush() }
+        runCatching { cookieManager().flush() }
         return seen
     }
 
@@ -720,7 +778,17 @@ class CookieVault(context: Context, private val uid: String) {
      */
     fun clearRuntimeJarIfCurrent(generation: Long): Boolean =
         synchronized(lock) {
-            if (!shouldClearJarFor(generation, JAR_GENERATION.get()) ||
+            if (isIsolatedProfile) {
+                if (!isCurrentSession(generation)) {
+                    false
+                } else {
+                    val cleared = clearRuntimeJarBlocking()
+                    if (cleared && localReadyGeneration == generation) {
+                        localReadyGeneration = -1L
+                    }
+                    cleared
+                }
+            } else if (!shouldClearJarFor(generation, JAR_GENERATION.get()) ||
                 !isCurrentSession(generation)
             ) {
                 false
@@ -817,6 +885,13 @@ class CookieVault(context: Context, private val uid: String) {
             // which is what protects the values.
         }
         when {
+            isIsolatedProfile -> {
+                val cleared = clearRuntimeJarBlocking()
+                if (cleared) {
+                    localReadyGeneration = -1L
+                }
+                cleared
+            }
             shouldClearJarOnVaultClear(
                 generation, JAR_GENERATION.get(), JAR_OWNER_HASH, uidHash(),
             ) -> {
@@ -844,7 +919,7 @@ class CookieVault(context: Context, private val uid: String) {
 
     /** Sign the WebView out of everything without touching the vault. */
     fun clearRuntimeJar(onDone: (() -> Unit)? = null) {
-        val manager = CookieManager.getInstance()
+        val manager = cookieManager()
         manager.removeAllCookies { onDone?.invoke() }
         manager.flush()
     }

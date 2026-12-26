@@ -363,10 +363,11 @@ dependencies {
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("androidx.drawerlayout:drawerlayout:1.2.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
-    // lifecycle-service and androidx.webkit removed: no LifecycleService and
-    // no androidx.webkit usage anywhere (WebView/CookieManager are framework
-    // android.webkit). R8 stripped them from release anyway; this also
-    // shrinks debug APKs and the dependency graph.
+    // Multi-profile WebView isolation (ProfileStore + WebViewCompat.setProfile)
+    // for provider-wise multi-account sessions. Uses the cached 1.11.0-alpha02
+    // artifact compatible with compileSdk 34.
+    implementation("androidx.webkit:webkit:1.11.0-alpha02")
+    // lifecycle-service removed: no LifecycleService usage anywhere.
     implementation("androidx.work:work-runtime-ktx:2.9.1")
     // S9: Custom Tabs for the OAuth sign-in launch only
     // (ConnectorsUi ConnectorOAuth.launch). Browsers without a

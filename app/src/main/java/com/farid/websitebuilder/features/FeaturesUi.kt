@@ -13,7 +13,10 @@ import android.os.Build
 import android.provider.MediaStore
 import android.text.Editable
 import android.text.InputType
+import android.text.SpannableString
+import android.text.Spanned
 import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -21,6 +24,7 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -28,6 +32,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.farid.websitebuilder.R
+import com.farid.websitebuilder.browser.WebViewProfiles
 import com.farid.websitebuilder.chat.ChatSync
 import com.farid.websitebuilder.chat.SessionStore
 import com.farid.websitebuilder.core.App
@@ -145,19 +150,43 @@ object FeaturesUi {
     }
 
     /**
-     * Manual account switch hooks: [onSignOut] runs the existing
-     * sign-out flow, [onSignIn] opens the existing Google account
-     * picker. This dialog never switches an account by itself.
+     * Manual account switch hooks:
+     * - [onSignOut] / [onSignIn] handle the app's own Google identity.
+     * - [onOpenSession] performs a one-tap switch to a provider account's
+     *   isolated WebView profile + preset URL.
+     * - [onDeleteSessionProfile] cleans up that session's isolated WebView
+     *   profile and per-profile cookie vault when the user deletes it.
+     * This dialog never rotates or switches accounts automatically.
      */
     fun showAccounts(
         activity: Activity,
         onSignOut: () -> Unit,
         onSignIn: () -> Unit,
+        onOpenSession: ((AccountSession) -> Unit)? = null,
+        onDeleteSessionProfile: ((AccountSession) -> Unit)? = null,
+        activeBrowserSessionId: String? = null,
     ) {
         if (!activityAlive(activity)) return
-        runCatching { AccountsDialog(activity, onSignOut, onSignIn).show() }
-            .onFailure { toast(activity, "Accounts could not be opened.") }
+        runCatching {
+            AccountsDialog(
+                activity = activity,
+                onSignOut = onSignOut,
+                onSignIn = onSignIn,
+                onOpenSession = onOpenSession,
+                onDeleteSessionProfile = onDeleteSessionProfile,
+                activeBrowserSessionId = activeBrowserSessionId,
+            ).show()
+        }.onFailure { toast(activity, "Accounts could not be opened.") }
     }
+
+    /** Resolves a saved provider session id from its deterministic WebView profile name. */
+    fun findSessionIdByProfile(context: Context, profileName: String): String? =
+        runCatching {
+            FeatureStores.loadRegistry(context)
+                ?.listSorted()
+                ?.firstOrNull { MultiAccountPresets.profileNameFor(it) == profileName }
+                ?.id
+        }.getOrNull()
 
     /** SAF create-document result for a pending backup export. */
     fun handleExportUri(activity: Activity, uri: Uri?) {
@@ -268,6 +297,7 @@ private object FeatureStores {
     private const val NOTES_PREFS = "features_notes"
     private const val ACCOUNTS_PREFS = "features_accounts"
     private const val KEY_REGISTRY = "registry_v1"
+    private const val KEY_GOOGLE_OWNER_PREFIX = "google_owner_session_"
 
     // Must stay in sync with ui/SpaceStore's private constants:
     // backup restore merges into the same stored spaces value.
@@ -332,6 +362,37 @@ private object FeatureStores {
             .edit()
             .remove(KEY_REGISTRY)
             .commit()
+
+    /**
+     * Stable owner-hash -> AccountSession.id mapping for the app's own
+     * Firebase/Google identity rows. Prevents duplicate rows after rename
+     * and prevents two emails with the same masked prefix from colliding.
+     */
+    fun googleSessionIdForOwner(context: Context, ownerHash: String): String? =
+        context.applicationContext
+            .getSharedPreferences(ACCOUNTS_PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_GOOGLE_OWNER_PREFIX + ownerHash, null)
+            ?.takeIf { it.isNotBlank() }
+
+    fun bindGoogleOwnerToSession(
+        context: Context,
+        ownerHash: String,
+        sessionId: String,
+    ) {
+        context.applicationContext
+            .getSharedPreferences(ACCOUNTS_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_GOOGLE_OWNER_PREFIX + ownerHash, sessionId)
+            .apply()
+    }
+
+    fun clearGoogleOwnerBinding(context: Context, ownerHash: String) {
+        context.applicationContext
+            .getSharedPreferences(ACCOUNTS_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_GOOGLE_OWNER_PREFIX + ownerHash)
+            .apply()
+    }
 }
 
 // ---------------------------------------------------------------- helpers
@@ -381,18 +442,104 @@ private class Ui(private val activity: Activity) {
         orientation = LinearLayout.VERTICAL
         background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(12).toFloat()
-            setColor(surfaceContainer)
+            cornerRadius = dp(16).toFloat()
+            setColor(color(R.color.card_surface))
+            setStroke(dp(1), color(R.color.card_border))
         }
+        setPadding(dp(12), dp(12), dp(12), dp(12))
+        layoutParams = matchWrap(topDp)
+    }
+
+    fun innerCard(topDp: Int = 6): LinearLayout = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        background = ContextCompat.getDrawable(activity, R.drawable.bg_card_inner)
         setPadding(dp(12), dp(10), dp(12), dp(10))
         layoutParams = matchWrap(topDp)
     }
+
+    fun badgeUnlimited(text: String): TextView = TextView(activity).apply {
+        this.text = text
+        textSize = 12f
+        setTextColor(color(R.color.badge_unlimited_text))
+        setTypeface(typeface, Typeface.BOLD)
+        background = ContextCompat.getDrawable(activity, R.drawable.bg_badge_unlimited)
+        setPadding(dp(12), dp(4), dp(12), dp(4))
+        gravity = Gravity.CENTER_VERTICAL
+        maxLines = 1
+    }
+
+    fun pillPrimaryButton(text: String, onClick: () -> Unit): TextView =
+        TextView(activity).apply {
+            this.text = text
+            textSize = 14f
+            setTextColor(color(R.color.pill_primary_text))
+            setTypeface(typeface, Typeface.BOLD)
+            background = ContextCompat.getDrawable(activity, R.drawable.bg_pill_primary)
+            gravity = Gravity.CENTER
+            minHeight = dp(48)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            isClickable = true
+            isFocusable = true
+            maxLines = 1
+            setOnClickListener { onClick() }
+        }
+
+    fun pillSecondaryButton(
+        labelText: String,
+        count: Int? = null,
+        onClick: () -> Unit,
+    ): TextView = TextView(activity).apply {
+        text = if (count != null) {
+            val full = "$labelText $count"
+            SpannableString(full).apply {
+                setSpan(
+                    ForegroundColorSpan(color(R.color.pill_secondary_count)),
+                    labelText.length + 1,
+                    full.length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+            }
+        } else {
+            labelText
+        }
+        textSize = 13f
+        setTextColor(color(R.color.pill_secondary_text))
+        setTypeface(typeface, Typeface.NORMAL)
+        background = ContextCompat.getDrawable(activity, R.drawable.bg_pill_secondary)
+        gravity = Gravity.CENTER
+        minHeight = dp(48)
+        setPadding(dp(14), dp(6), dp(14), dp(6))
+        isClickable = true
+        isFocusable = true
+        maxLines = 1
+        setOnClickListener { onClick() }
+    }
+
+    fun textLinkButton(text: String, onClick: () -> Unit): TextView =
+        TextView(activity).apply {
+            this.text = text
+            textSize = 13f
+            setTextColor(color(R.color.text_link))
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            minHeight = dp(48)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            isClickable = true
+            isFocusable = true
+            maxLines = 1
+            setOnClickListener { onClick() }
+        }
 
     fun button(text: String, onClick: () -> Unit): Button =
         Button(activity).apply {
             this.text = text
             isAllCaps = false
-            textSize = 14f
+            textSize = 13f
+            setTextColor(color(R.color.pill_secondary_text))
+            setTypeface(typeface, Typeface.BOLD)
+            background = ContextCompat.getDrawable(activity, R.drawable.bg_pill_secondary)
+            backgroundTintList = null
+            setPadding(dp(14), dp(8), dp(14), dp(8))
             minHeight = dp(48)
             setOnClickListener { onClick() }
         }
@@ -2146,62 +2293,186 @@ private class BackupDialog(
 // -------------------------------------------------------------- accounts
 
 /**
- * Accounts: metadata registry of the user's own account sessions
- * (label/provider/purpose/limit state — never a credential).
- * Switching is manual only: this dialog records the choice, then
- * hands off to the existing sign-out + Google account picker.
- * Nothing here auto-switches accounts or proxies traffic; a
- * limited active account falls back to the user's own API key,
- * then a free lane, then stops and asks ([decideRoute]).
+ * Accounts: provider-wise multi-account sessions with isolated WebView
+ * profiles (Muse, ChatGPT, Claude, Gemini, DeepSeek, Grok, Perplexity, plus
+ * custom services) and one-tap manual switching.
+ *
+ * Hard guarantees preserved:
+ * - Zero credentials/cookies/tokens are stored inside [AccountSession].
+ * - Zero automatic quota rotation or proxy routing: switching is always an
+ *   explicit tap, and a limited active account falls back only to the user's
+ *   own API key, then free lane, then stop-and-ask ([decideRoute]).
  */
 private class AccountsDialog(
     private val activity: Activity,
     private val onSignOut: () -> Unit,
     private val onSignIn: () -> Unit,
+    private val onOpenSession: ((AccountSession) -> Unit)?,
+    private val onDeleteSessionProfile: ((AccountSession) -> Unit)?,
+    private val activeBrowserSessionId: String?,
 ) {
 
     private val ui = Ui(activity)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val multiProfileSupported = WebViewProfiles.isMultiProfileSupported()
     private var registry: MultiAccountRegistry? = null
     private var corrupt = false
     private var apiKeyAvailable: Boolean? = null
+    private var activeFilter: String = "All"
 
     private lateinit var currentLabel: TextView
     private lateinit var routeLabel: TextView
+    private lateinit var filterRow: LinearLayout
     private lateinit var listRoot: LinearLayout
     private var dialog: AlertDialog? = null
 
     fun show() {
         val content = ui.contentRoot()
-        content.addView(
+        content.setBackgroundColor(ui.color(R.color.background))
+
+        // Inner status card (#1D242E + #252C36 border) with ∞ Unlimited emerald badge.
+        val statusCard = ui.innerCard(topDp = 0)
+        val badgeRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        badgeRow.addView(
+            ui.badgeUnlimited("∞ Unlimited").apply {
+                contentDescription = "Unlimited isolated sessions badge"
+            },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { rightMargin = ui.dp(8) },
+        )
+        val isolationStatus = if (multiProfileSupported) {
+            "Isolated profiles: ON"
+        } else {
+            "Shared fallback mode"
+        }
+        badgeRow.addView(
             ui.label(
-                "এখানে শুধু অ্যাকাউন্টের নামের তালিকা থাকে — কোনো " +
-                    "password, token বা cookie থাকে না। অ্যাকাউন্ট " +
-                    "বদলাতে হলে নিজে sign out করে Google-এর তালিকা " +
-                    "থেকে অ্যাকাউন্ট বেছে নিতে হবে; অ্যাপ নিজে থেকে " +
-                    "কখনো অন্য অ্যাকাউন্টে যাবে না। কোনো অ্যাকাউন্টের " +
-                    "limit শেষ হলে আপনার নিজের API key, তারপর free " +
-                    "lane ব্যবহার হবে।",
-                13f,
+                isolationStatus,
+                12f,
+                if (multiProfileSupported) ui.success else ui.warning,
+                bold = true,
+            ),
+        )
+        statusCard.addView(badgeRow, ui.matchWrap())
+        statusCard.addView(
+            ui.label(
+                "প্রতিটি provider account আলাদা WebView profile-এ logged-in " +
+                    "থাকে — এক tap-এ switch করা যাবে। এখানে কোনো password বা " +
+                    "token রাখা হয় না। অ্যাপ নিজে থেকে কখনো quota ঘোরায় না।",
+                12f,
                 ui.textSecondary,
             ),
-            ui.matchWrap(),
+            ui.matchWrap(topDp = 6),
         )
-        currentLabel = ui.label("", 14f, ui.textPrimary, bold = true)
-        content.addView(currentLabel, ui.matchWrap(topDp = 12))
-        routeLabel = ui.label("", 13f, ui.textSecondary)
-        content.addView(routeLabel, ui.matchWrap(topDp = 4))
+        currentLabel = ui.label("", 13f, ui.textPrimary, bold = true)
+        statusCard.addView(currentLabel, ui.matchWrap(topDp = 8))
+        routeLabel = ui.label("", 12f, ui.textSecondary)
+        statusCard.addView(routeLabel, ui.matchWrap(topDp = 3))
+        content.addView(statusCard)
+
+        // Primary CTA pill row (+ Add Account) + transparent text link (+ Custom Site).
+        val ctaRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        ctaRow.addView(
+            ui.pillPrimaryButton("+ Add Account") {
+                addDialog(MultiAccountPresets.all.firstOrNull())
+            }.apply {
+                contentDescription = "Add Account"
+            },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { rightMargin = ui.dp(8) },
+        )
+        ctaRow.addView(
+            ui.textLinkButton("+ Custom Site") { addDialog(null) }.apply {
+                contentDescription = "Add custom site account"
+            },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        content.addView(ctaRow, ui.matchWrap(topDp = 12))
+
+        // Filter pills row (All N, Work N, Personal N, Research N, provider counts).
+        filterRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         content.addView(
-            ui.button("Add account to list") { addDialog() },
-            ui.matchWrap(topDp = 10),
+            HorizontalScrollView(activity).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(filterRow)
+            },
+            ui.matchWrap(topDp = 8),
         )
+
+        // Quick-add provider preset pills header + Manage all → link.
+        val presetHeader = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        presetHeader.addView(
+            ui.label(
+                "Add AI Preset",
+                13f,
+                ui.textPrimary,
+                bold = true,
+            ),
+            LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f,
+            ),
+        )
+        presetHeader.addView(
+            ui.textLinkButton("Manage all →") {
+                activeFilter = "All"
+                render()
+            }.apply {
+                contentDescription = "Show all accounts"
+            },
+        )
+        content.addView(presetHeader, ui.matchWrap(topDp = 10))
+
+        val presetRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        for (preset in MultiAccountPresets.all) {
+            presetRow.addView(
+                ui.pillSecondaryButton("+ ${preset.displayName}") { addDialog(preset) }.apply {
+                    contentDescription = "Add ${preset.displayName} account"
+                },
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { setMargins(0, 0, ui.dp(6), 0) },
+            )
+        }
+        content.addView(
+            HorizontalScrollView(activity).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(presetRow)
+            },
+            ui.matchWrap(topDp = 4),
+        )
+
         listRoot = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
         }
-        content.addView(listRoot, ui.matchWrap())
+        content.addView(listRoot, ui.matchWrap(topDp = 6))
 
         val shown = AlertDialog.Builder(activity)
-            .setTitle("Accounts")
+            .setTitle("Accounts & Profiles")
             .setView(ui.rootScroll(content))
             .setNegativeButton("Close", null)
             .show()
@@ -2233,7 +2504,10 @@ private class AccountsDialog(
         WorkingPanel.auth(activity).currentUser()
     }.getOrNull()
 
-    /** Masked label for the signed-in account, or null signed out. */
+    private fun currentOwnerHash(): String? =
+        ChatSync.currentOwnerHashOrNull()?.takeIf { it.isNotBlank() }
+
+    /** Masked label for the signed-in Google app account, or null signed out. */
     private fun currentMaskedLabel(): String? {
         val user = currentUser() ?: return null
         val email = user.email?.trim().orEmpty()
@@ -2245,20 +2519,26 @@ private class AccountsDialog(
     }
 
     /**
-     * Record the account that is actually signed in (masked
-     * label only) and mark its row active. This records reality;
-     * it never changes which account is signed in.
+     * Records the app's currently signed-in Firebase/Google account using a
+     * stable owner hash binding (never masked email matching), so renames
+     * do not create duplicates and similar emails do not collide.
+     *
+     * Never steals [MultiAccountRegistry.activeId] away from an active
+     * provider browser session.
      */
     private fun recordCurrentAccount() {
         val current = registry ?: return
         val label = currentMaskedLabel() ?: return
+        val ownerHash = currentOwnerHash() ?: return
         val now = System.currentTimeMillis()
-        val existing = current.listSorted()
-            .firstOrNull { it.label == label }
+        val mappedId = FeatureStores.googleSessionIdForOwner(activity, ownerHash)
+        val existingByOwner = mappedId?.let { current.get(it) }
+            ?.takeIf { MultiAccountPresets.isAppGoogleSession(it) }
+
         var changed = false
-        if (existing != null) {
-            if (current.activeId != existing.id) {
-                current.switchManually(existing.id, now)
+        if (existingByOwner != null) {
+            if (current.activeId == null) {
+                current.switchManually(existingByOwner.id, now)
                 changed = true
             }
         } else if (current.size < MultiAccountRegistry.MAX_ACCOUNTS) {
@@ -2266,12 +2546,15 @@ private class AccountsDialog(
             val result = current.createAndAdd(
                 id = id,
                 label = label,
-                provider = "Google",
-                purpose = "Current signed-in account",
+                provider = MultiAccountPresets.APP_GOOGLE_PROVIDER,
+                purpose = MultiAccountPresets.APP_GOOGLE_PURPOSE,
                 now = now,
             )
             if (result == AddSessionResult.ADDED) {
-                current.switchManually(id, now)
+                FeatureStores.bindGoogleOwnerToSession(activity, ownerHash, id)
+                if (current.activeId == null) {
+                    current.switchManually(id, now)
+                }
                 changed = true
             }
         }
@@ -2282,19 +2565,18 @@ private class AccountsDialog(
         if (!::listRoot.isInitialized) return
         val label = currentMaskedLabel()
         currentLabel.text = if (label != null) {
-            "Signed in: $label"
+            "App Google sign-in: $label"
         } else {
-            "Not signed in"
+            "App Google sign-in: Not signed in"
         }
         renderRoute()
         listRoot.removeAllViews()
         if (corrupt) {
             listRoot.addView(
                 ui.label(
-                    "Saved account list could not be read, so " +
-                        "nothing was overwritten. You can start " +
-                        "fresh below (the unreadable data is " +
-                        "deleted), or close and keep it.",
+                    "Saved account list could not be read, so nothing was " +
+                        "overwritten. You can start fresh below (the " +
+                        "unreadable data is deleted), or close and keep it.",
                     13f,
                     ui.error,
                 ),
@@ -2304,9 +2586,9 @@ private class AccountsDialog(
                 ui.button("Start fresh (delete unreadable data)") {
                     ui.confirmDialog(
                         title = "Start fresh?",
-                        message = "The unreadable account list " +
-                            "will be deleted. This cannot be " +
-                            "undone. No account is signed out.",
+                        message = "The unreadable account list will be " +
+                            "deleted. This cannot be undone. No account " +
+                            "is signed out.",
                         confirmText = "Delete and start fresh",
                     ) {
                         if (FeatureStores.resetRegistry(activity)) {
@@ -2323,21 +2605,121 @@ private class AccountsDialog(
             return
         }
         val current = registry ?: MultiAccountRegistry()
-        if (current.size == 0) {
+        val ordered = MultiAccountPresets.sortForDisplay(current.listSorted())
+        val allProviderSessions = ordered.filterNot {
+            MultiAccountPresets.isAppGoogleSession(it)
+        }
+        val googleSessions = ordered.filter {
+            MultiAccountPresets.isAppGoogleSession(it)
+        }
+        val now = System.currentTimeMillis()
+
+        // Render interactive filter pills (All, Work, Personal, Research, providers).
+        if (::filterRow.isInitialized) {
+            filterRow.removeAllViews()
+            val workCount = allProviderSessions.count {
+                it.purpose.contains("work", ignoreCase = true) ||
+                    it.label.contains("work", ignoreCase = true)
+            }
+            val personalCount = allProviderSessions.count {
+                it.purpose.contains("personal", ignoreCase = true) ||
+                    it.label.contains("personal", ignoreCase = true)
+            }
+            val researchCount = allProviderSessions.count {
+                it.purpose.contains("research", ignoreCase = true) ||
+                    it.label.contains("research", ignoreCase = true)
+            }
+            val filters = mutableListOf(
+                "All" to allProviderSessions.size,
+                "Work" to workCount,
+                "Personal" to personalCount,
+                "Research" to researchCount,
+            )
+            for (preset in MultiAccountPresets.all) {
+                val pCount = allProviderSessions.count {
+                    it.provider.equals(preset.displayName, ignoreCase = true)
+                }
+                if (pCount > 0) {
+                    filters.add(preset.displayName to pCount)
+                }
+            }
+            for ((name, count) in filters) {
+                val selected = activeFilter.equals(name, ignoreCase = true)
+                val chip = if (selected) {
+                    ui.pillPrimaryButton("$name $count") {
+                        activeFilter = name
+                        render()
+                    }
+                } else {
+                    ui.pillSecondaryButton(name, count) {
+                        activeFilter = name
+                        render()
+                    }
+                }
+                chip.contentDescription = "Filter $name accounts ($count)"
+                filterRow.addView(
+                    chip,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { rightMargin = ui.dp(6) },
+                )
+            }
+        }
+
+        val providerSessions = when (activeFilter) {
+            "All" -> allProviderSessions
+            "Work", "Personal", "Research" -> allProviderSessions.filter {
+                it.purpose.contains(activeFilter, ignoreCase = true) ||
+                    it.label.contains(activeFilter, ignoreCase = true)
+            }
+            else -> allProviderSessions.filter {
+                it.provider.equals(activeFilter, ignoreCase = true)
+            }
+        }
+
+        listRoot.addView(
+            ui.label(
+                "AI Provider Profiles (${providerSessions.size})",
+                13f,
+                ui.primary,
+                bold = true,
+            ),
+            ui.matchWrap(topDp = 10),
+        )
+        if (providerSessions.isEmpty()) {
             listRoot.addView(
                 ui.label(
-                    "No accounts in the list yet. Sign in, or add " +
-                        "one with the button above.",
+                    if (activeFilter == "All") {
+                        "উপরের Muse, ChatGPT, Claude, Gemini, DeepSeek, Grok " +
+                            "বা Perplexity preset-এ tap করে account যোগ করুন।"
+                    } else {
+                        "\"$activeFilter\" ফিল্টারে কোনো account নেই।"
+                    },
                     13f,
                     ui.textSecondary,
                 ),
-                ui.matchWrap(topDp = 10),
+                ui.matchWrap(topDp = 4),
             )
-            return
+        } else {
+            for (session in providerSessions) {
+                listRoot.addView(sessionCard(session, now, isAppGoogle = false))
+            }
         }
-        val now = System.currentTimeMillis()
-        for (session in current.listSorted()) {
-            listRoot.addView(sessionCard(session, now))
+
+        if (googleSessions.isNotEmpty() || currentUser() != null) {
+            listRoot.addView(
+                ui.label(
+                    "App Google Account",
+                    13f,
+                    ui.primary,
+                    bold = true,
+                ),
+                ui.matchWrap(topDp = 14),
+            )
+            for (session in googleSessions) {
+                listRoot.addView(sessionCard(session, now, isAppGoogle = true))
+            }
         }
     }
 
@@ -2360,7 +2742,7 @@ private class AccountsDialog(
                 freeLaneAvailable = true,
                 now = System.currentTimeMillis(),
             )
-            "Route now: ${decision.route.name}\n" +
+            "Fallback route: ${decision.route.name}\n" +
                 decision.explanationBn
         }
     }
@@ -2368,23 +2750,48 @@ private class AccountsDialog(
     private fun sessionCard(
         session: AccountSession,
         now: Long,
+        isAppGoogle: Boolean,
     ): LinearLayout {
         val current = registry ?: MultiAccountRegistry()
-        val isActive = current.activeId == session.id
+        val preset = MultiAccountPresets.findByProvider(session.provider)
+        val ownerHash = currentOwnerHash()
+        val currentGoogleSessionId = ownerHash?.let {
+            FeatureStores.googleSessionIdForOwner(activity, it)
+        }
+        val isActive = if (isAppGoogle) {
+            currentGoogleSessionId == session.id
+        } else {
+            activeBrowserSessionId == session.id || current.activeId == session.id
+        }
         val limit = effectiveLimitState(session, now)
         val card = ui.card()
+        val badge = when {
+            isAppGoogle && isActive -> "  ·  Signed in"
+            !isAppGoogle && activeBrowserSessionId == session.id -> "  ·  Open"
+            !isAppGoogle && isActive -> "  ·  Active"
+            else -> ""
+        }
         card.addView(
             ui.label(
-                session.label + if (isActive) "  ·  Active" else "",
+                session.label + badge,
                 15f,
-                ui.textPrimary,
+                if (isActive) ui.primary else ui.textPrimary,
                 bold = true,
             ),
         )
         val detail = StringBuilder()
         detail.append(session.provider)
+        if (!isAppGoogle) {
+            preset?.startUrl?.let { url ->
+                val host = url.removePrefix("https://").removePrefix("http://")
+                detail.append(" · ").append(host)
+            }
+            detail.append(
+                if (multiProfileSupported) " · Isolated profile" else " · Shared fallback",
+            )
+        }
         if (session.purpose.isNotBlank()) {
-            detail.append(" · ").append(session.purpose)
+            detail.append("\n").append(session.purpose)
         }
         detail.append("\nLimit: ").append(
             when (limit) {
@@ -2393,28 +2800,49 @@ private class AccountsDialog(
                 LimitState.UNKNOWN -> "unknown"
             },
         )
-        detail.append("\nLast used: ").append(formatDate(session.lastUsedAt))
+        detail.append(" · Last used: ").append(formatDate(session.lastUsedAt))
         card.addView(
             ui.label(detail.toString(), 12f, ui.textSecondary),
             ui.matchWrap(topDp = 3),
         )
+        if (!isAppGoogle && preset?.usesGoogleSso == true) {
+            card.addView(
+                ui.label(
+                    "Tip: Google login WebView-এ block হলে Browser-এর Cookies " +
+                        "button থেকে cookies.txt import করুন।",
+                    11f,
+                    ui.textSecondary,
+                ),
+                ui.matchWrap(topDp = 2),
+            )
+        }
 
         val row1 = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val primaryLabel = when {
+            isAppGoogle -> "Switch app account"
+            activeBrowserSessionId == session.id -> "Open tab"
+            else -> "Open (1-tap)"
         }
         row1.addView(
-            ui.button("Switch manually") { switchFlow(session) },
+            ui.pillPrimaryButton(primaryLabel) {
+                if (isAppGoogle) {
+                    googleSwitchFlow(session)
+                } else {
+                    openProviderSession(session)
+                }
+            }.apply {
+                contentDescription = "$primaryLabel ${session.label}"
+            },
             LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
             ),
         )
         row1.addView(
-            ui.button(
-                if (limit == LimitState.LIMIT_REACHED) {
-                    "Mark OK"
-                } else {
-                    "Mark limit reached"
-                },
+            ui.pillSecondaryButton(
+                if (limit == LimitState.LIMIT_REACHED) "Mark OK" else "Limit hit",
             ) {
                 mutate { reg ->
                     if (limit == LimitState.LIMIT_REACHED) {
@@ -2428,7 +2856,7 @@ private class AccountsDialog(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
             ).apply { setMargins(ui.dp(8), 0, 0, 0) },
         )
-        card.addView(row1, ui.matchWrap(topDp = 8))
+        card.addView(row1, ui.matchWrap(topDp = 10))
 
         val row2 = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2441,15 +2869,31 @@ private class AccountsDialog(
         )
         row2.addView(
             ui.button("Delete") {
+                val msg = if (isAppGoogle) {
+                    "\"${session.label}\" will be removed from this list only. " +
+                        "The Google account itself is not deleted or signed out."
+                } else {
+                    "\"${session.label}\" and its isolated WebView profile data " +
+                        "(cookies, localStorage, sign-ins for this account only) " +
+                        "will be removed. Other accounts are not affected."
+                }
                 ui.confirmDialog(
-                    title = "Delete from list?",
-                    message = "\"${session.label}\" will be " +
-                        "removed from this list only. The " +
-                        "account itself is not deleted or " +
-                        "signed out.",
+                    title = if (isAppGoogle) "Delete from list?" else "Delete account profile?",
+                    message = msg,
                     confirmText = "Delete",
                 ) {
-                    mutate { it.remove(session.id) }
+                    val deleted = mutate { it.remove(session.id) }
+                    if (deleted) {
+                        if (isAppGoogle) {
+                            currentOwnerHash()?.let { owner ->
+                                if (FeatureStores.googleSessionIdForOwner(activity, owner) == session.id) {
+                                    FeatureStores.clearGoogleOwnerBinding(activity, owner)
+                                }
+                            }
+                        } else {
+                            onDeleteSessionProfile?.invoke(session)
+                        }
+                    }
                 }
             },
             LinearLayout.LayoutParams(
@@ -2477,36 +2921,46 @@ private class AccountsDialog(
     }
 
     /**
-     * Manual switch: record the chosen row, then hand off to the
-     * existing auth flow — sign out first (when signed in), then
-     * the user picks the account in Google's picker themselves.
+     * One-tap manual switch to a provider account's isolated WebView profile.
+     * Records [MultiAccountRegistry.switchManually] explicitly because the
+     * user tapped this exact account card.
      */
-    private fun switchFlow(session: AccountSession) {
+    private fun openProviderSession(session: AccountSession) {
+        val saved = mutate {
+            it.switchManually(session.id, System.currentTimeMillis())
+        }
+        if (!saved) return
+        val opener = onOpenSession
+        if (opener == null) {
+            toast(activity, "Browser profile switching is not wired here.")
+            return
+        }
+        dialog?.dismiss()
+        opener(session)
+    }
+
+    /**
+     * Manual switch for the app's own Firebase/Google identity. Does NOT
+     * mutate activeId before the real sign-in finishes — recordCurrentAccount()
+     * updates the binding once Firebase confirms the new user.
+     */
+    private fun googleSwitchFlow(session: AccountSession) {
         val signedIn = currentUser() != null
         val steps = if (signedIn) {
             "1. Tap \"Sign out now\" below.\n" +
-                "2. Then open Accounts again (or the identity " +
-                "panel) and tap sign in.\n" +
-                "3. In Google's list, choose \"${session.label}\" " +
-                "yourself.\n\n" +
-                "The app never switches accounts by itself."
+                "2. Open Accounts again and tap sign in.\n" +
+                "3. Choose \"${session.label}\" in Google's account picker.\n\n" +
+                "Your AI provider WebView profiles stay logged in."
         } else {
             "Tap \"Open account picker\" below, then choose " +
-                "\"${session.label}\" yourself in Google's list.\n\n" +
-                "The app never switches accounts by itself."
+                "\"${session.label}\" in Google's account picker."
         }
         val confirm = AlertDialog.Builder(activity)
-            .setTitle("Switch account manually")
+            .setTitle("Switch app Google account")
             .setMessage(steps)
             .setPositiveButton(
                 if (signedIn) "Sign out now" else "Open account picker",
             ) { _, _ ->
-                mutate {
-                    it.switchManually(
-                        session.id,
-                        System.currentTimeMillis(),
-                    )
-                }
                 dialog?.dismiss()
                 if (signedIn) onSignOut() else onSignIn()
             }
@@ -2515,44 +2969,79 @@ private class AccountsDialog(
         FeaturesUi.track(confirm)
     }
 
-    private fun addDialog() {
+    private fun addDialog(preset: ProviderPreset?) {
         if (corrupt) {
             toast(activity, "Account list is unreadable; nothing changed.")
             return
         }
+        val existingList = registry?.listSorted().orEmpty()
         val content = ui.contentRoot()
         content.addView(
             ui.label(
-                "শুধু নাম লিখুন — password বা কোনো গোপন তথ্য " +
-                    "কখনো লিখবেন না।",
+                "শুধু লেবেল লিখুন — password বা কোনো গোপন তথ্য " +
+                    "কখনো লিখবেন না। Login সরাসরি সেই account-এর আলাদা " +
+                    "WebView profile-এ হবে।",
                 13f,
                 ui.warning,
             ),
             ui.matchWrap(),
         )
-        val labelInput = ui.edit("Label (e.g. Shop account)")
-        val providerInput = ui.edit("Provider (e.g. Google)").apply {
-            setText("Google")
+        if (preset != null) {
+            content.addView(
+                ui.label(
+                    "Preset URL: ${preset.startUrl}",
+                    12f,
+                    ui.primary,
+                    bold = true,
+                ),
+                ui.matchWrap(topDp = 6),
+            )
+            if (preset.usesGoogleSso) {
+                content.addView(
+                    ui.label(
+                        "Note: Google login WebView-এ block হলে Browser-এর " +
+                            "Cookies → Import cookies.txt ব্যবহার করুন।",
+                        12f,
+                        ui.textSecondary,
+                    ),
+                    ui.matchWrap(topDp = 2),
+                )
+            }
         }
-        val purposeInput = ui.edit("Purpose (optional)")
+        val defaultLabel = preset?.let {
+            MultiAccountPresets.nextPresetLabel(it, existingList)
+        }.orEmpty()
+        val labelInput = ui.edit("Label (e.g. Work / Personal)").apply {
+            if (defaultLabel.isNotBlank()) setText(defaultLabel)
+        }
+        val providerInput = ui.edit("Provider (e.g. ChatGPT, Claude, Muse)").apply {
+            setText(preset?.displayName ?: "")
+        }
+        val purposeInput = ui.edit("Purpose (optional, e.g. Work, Personal)")
         content.addView(labelInput, ui.matchWrap(topDp = 10))
         content.addView(providerInput, ui.matchWrap(topDp = 8))
         content.addView(purposeInput, ui.matchWrap(topDp = 8))
+        val title = if (preset != null) {
+            "Add ${preset.displayName} account"
+        } else {
+            "Add custom account"
+        }
+        val positiveText = if (onOpenSession != null) "Add & Open" else "Add"
         val dialog = AlertDialog.Builder(activity)
-            .setTitle("Add account to list")
+            .setTitle(title)
             .setView(ui.rootScroll(content))
-            .setPositiveButton("Add", null)
+            .setPositiveButton(positiveText, null)
             .setNegativeButton("Cancel", null)
             .show()
         FeaturesUi.track(dialog)
         dialog.getButton(AlertDialog.BUTTON_POSITIVE)
             ?.setOnClickListener {
                 val now = System.currentTimeMillis()
+                val newId = "acct-" + UUID.randomUUID().toString().take(12)
                 var result: AddSessionResult? = null
                 val saved = mutate { reg ->
                     result = reg.createAndAdd(
-                        id = "acct-" +
-                            UUID.randomUUID().toString().take(12),
+                        id = newId,
                         label = labelInput.text.toString(),
                         provider = providerInput.text.toString(),
                         purpose = purposeInput.text.toString(),
@@ -2560,11 +3049,19 @@ private class AccountsDialog(
                     )
                 }
                 when (result) {
-                    AddSessionResult.ADDED -> if (saved) dialog.dismiss()
+                    AddSessionResult.ADDED -> if (saved) {
+                        dialog.dismiss()
+                        val created = registry?.get(newId)
+                        if (created != null &&
+                            !MultiAccountPresets.isAppGoogleSession(created) &&
+                            onOpenSession != null
+                        ) {
+                            openProviderSession(created)
+                        }
+                    }
                     AddSessionResult.ACCOUNT_CAP_REACHED -> toast(
                         activity,
-                        "List is full (max " +
-                            "${MultiAccountRegistry.MAX_ACCOUNTS}).",
+                        "List is full (max ${MultiAccountRegistry.MAX_ACCOUNTS}).",
                     )
                     else -> toast(
                         activity,

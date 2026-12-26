@@ -135,7 +135,19 @@ import kotlinx.coroutines.withTimeoutOrNull
  *
  * All WebView work happens on the main thread; suspend functions switch to it.
  */
-class BrowserController(initialWebView: WebView) {
+class BrowserController(
+    initialWebView: WebView,
+    private val profileName: String? = null,
+) {
+
+    /** True when backed by a dedicated Chromium multi-profile partition. */
+    val isIsolatedProfile: Boolean = WebViewProfiles.isIsolatedProfile(profileName)
+
+    private fun cookieManager(): CookieManager =
+        WebViewProfiles.cookieManagerFor(if (isIsolatedProfile) profileName else null)
+
+    private fun webStorage(): WebStorage =
+        WebViewProfiles.webStorageFor(if (isIsolatedProfile) profileName else null)
 
     /** Current tab view; replaced in place if the render process dies. */
     var webView: WebView = initialWebView
@@ -645,7 +657,7 @@ class BrowserController(initialWebView: WebView) {
 
     private fun configureWebView() {
         applySettings(webView)
-        CookieManager.getInstance().setAcceptCookie(true)
+        cookieManager().setAcceptCookie(true)
         applyThirdPartyCookies()
         webView.webChromeClient = makeChromeClient(isPopup = false)
         webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, contentLength ->
@@ -1018,7 +1030,9 @@ class BrowserController(initialWebView: WebView) {
                 }
                 lastMainFrameError = msg
                 resumeWaiters(null)
-                val fresh = WebView(view.context)
+                val fresh = WebView(view.context).also {
+                    WebViewProfiles.applyProfile(it, profileName)
+                }
                 val parent = view.parent as? ViewGroup
                 if (parent != null) {
                     val index = parent.indexOfChild(view)
@@ -1084,7 +1098,7 @@ class BrowserController(initialWebView: WebView) {
         // Default off: first-party sign-in still works, but embedded
         // trackers/iframes get no cookie jar (audit A5). Only the
         // user's explicit opt-in turns them on, for main + popups.
-        val manager = CookieManager.getInstance()
+        val manager = cookieManager()
         runCatching {
             manager.setAcceptThirdPartyCookies(webView, thirdPartyCookies)
         }
@@ -1127,7 +1141,9 @@ class BrowserController(initialWebView: WebView) {
         }
         val transport = resultMsg?.obj as? WebView.WebViewTransport
             ?: return false
-        val popup = WebView(view.context)
+        val popup = WebView(view.context).also {
+            WebViewProfiles.applyProfile(it, profileName)
+        }
         applySettings(popup)
         popup.webViewClient = makePopupClient()
         popup.webChromeClient = makeChromeClient(isPopup = true)
@@ -1552,7 +1568,7 @@ class BrowserController(initialWebView: WebView) {
             // host-scoped); downloadInApp strips them on any cross-host
             // redirect and never sends them over cleartext unless the
             // hop is the exact user-opened origin.
-            val cookie = CookieManager.getInstance().getCookie(url)
+            val cookie = cookieManager().getCookie(url)
             val referer = webView.url?.takeIf { originOfUrl(it)?.host == host }
             if (!sessionEpochCurrent(epoch)) {
                 // Switch landed between the epoch check above and the
@@ -3500,7 +3516,7 @@ class BrowserController(initialWebView: WebView) {
         runCatching { webView.clearCache(true) }
         runCatching { webView.clearHistory() }
         runCatching { webView.clearFormData() }
-        runCatching { WebStorage.getInstance().deleteAllData() }
+        runCatching { webStorage().deleteAllData() }
         cachedUrl = "about:blank"
         cachedTitle = null
         cachedCanGoBack = false

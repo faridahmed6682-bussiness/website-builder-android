@@ -79,7 +79,14 @@ class BrowserFragment : Fragment() {
     private var approvalsHistory: ApprovalsHistory? = null
     private var rootLayout: LinearLayout? = null
     private var uid: String = "local"
+    private var profileName: String? = null
+    private var accountLabel: String? = null
+    private var providerName: String? = null
+    private var isolatedProfile: Boolean = false
     private var activeDialog: AlertDialog? = null
+
+    /** Optional host hook to open the Accounts dialog in one tap. */
+    var onSwitchAccountsRequested: (() -> Unit)? = null
 
     // ---- cookie-jar session sequencing (audit H1/H2)
     // This fragment claims a jar generation at view creation; restore
@@ -478,24 +485,27 @@ class BrowserFragment : Fragment() {
         } else {
             null
         }
-        // Main thread: close the session, stop the live page and
-        // wipe persistent storage before the jar clear, so page
-        // timers cannot re-set either. Guarded so a view failure
-        // here can never skip the jar clear that follows.
+        // Main thread: close the session. For a shared default jar, stop
+        // the live page and wipe persistent storage before clearing the jar;
+        // for a real isolated Chromium profile, preserve its cookies,
+        // localStorage, IndexedDB, and cache so one-tap switching keeps
+        // every account logged in simultaneously.
         try {
             withContext(Dispatchers.Main) {
                 setRestoreState(RestoreState.CLOSED)
-                val ctrl = controller
-                if (ctrl != null) {
-                    ctrl.clearBrowsingData()
-                } else if (currentVault == null || generation < 0 ||
-                    currentVault.isCurrentSession(generation)
-                ) {
-                    // No live WebView (tab never opened / view destroyed):
-                    // persistent storage still exists in the shared profile.
-                    // Guarded by generation: a superseded fragment must not
-                    // wipe the next account's storage.
-                    context?.let { clearProfileStorage(it) }
+                if (!isolatedProfile) {
+                    val ctrl = controller
+                    if (ctrl != null) {
+                        ctrl.clearBrowsingData()
+                    } else if (currentVault == null || generation < 0 ||
+                        currentVault.isCurrentSession(generation)
+                    ) {
+                        // No live WebView (tab never opened / view destroyed):
+                        // persistent storage still exists in the shared profile.
+                        // Guarded by generation: a superseded fragment must not
+                        // wipe the next account's storage.
+                        context?.let { clearProfileStorage(it) }
+                    }
                 }
             }
         } catch (e: CancellationException) {
@@ -508,6 +518,12 @@ class BrowserFragment : Fragment() {
         val cleared = withContext(Dispatchers.IO) {
             if (capture != null && currentVault != null) {
                 runCatching { currentVault.harvestCapture(capture) }
+            }
+            if (isolatedProfile) {
+                if (currentVault != null && generation >= 0) {
+                    currentVault.endSession(generation)
+                }
+                return@withContext true
             }
             val jarCleared = if (currentVault != null && generation >= 0) {
                 runCatching { currentVault.clearRuntimeJarIfCurrent(generation) }
@@ -653,12 +669,17 @@ class BrowserFragment : Fragment() {
     ): View {
         val context = requireContext()
         uid = arguments?.getString(ARG_UID)?.takeIf { it.isNotBlank() } ?: "local"
-        vault = CookieVault(context, uid)
+        profileName = arguments?.getString(ARG_PROFILE_NAME)
+            ?.let { WebViewProfiles.sanitizeProfileName(it) }
+        accountLabel = arguments?.getString(ARG_ACCOUNT_LABEL)?.takeIf { it.isNotBlank() }
+        providerName = arguments?.getString(ARG_PROVIDER_NAME)?.takeIf { it.isNotBlank() }
+        isolatedProfile = WebViewProfiles.isIsolatedProfile(profileName)
+        vault = CookieVault(context, uid, if (isolatedProfile) profileName else null)
         allowedSites = AllowedSites(context, uid)
         approvalsHistory = ApprovalsHistory(context, uid)
         // Claim jar ownership before anything can navigate/harvest.
-        // A previous fragment for another account is superseded here:
-        // its pending harvest/clear will be dropped by the vault.
+        // For an isolated Chromium profile, this tracks a local generation
+        // only and never interferes with any other account's profile.
         sessionGeneration = vault!!.beginSession()
         switchPrepared = false
         prepareResult = null
@@ -674,6 +695,76 @@ class BrowserFragment : Fragment() {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+
+        // ---- active account / WebView profile bar (one-tap switch)
+        if (profileName != null || !accountLabel.isNullOrBlank()) {
+            val density = context.resources.displayMetrics.density
+            val padH = (10 * density).toInt()
+            val padV = (4 * density).toInt()
+            val profileBar = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(padH, padV, padH, padV)
+                setBackgroundColor(android.graphics.Color.argb(0x18, 0x25, 0x63, 0xEB))
+            }
+            val titleText = buildString {
+                if (!providerName.isNullOrBlank()) {
+                    append(providerName)
+                    if (!accountLabel.isNullOrBlank()) append(" · ")
+                }
+                if (!accountLabel.isNullOrBlank()) {
+                    append(accountLabel)
+                } else {
+                    append(profileName ?: "Account")
+                }
+            }
+            val modeBadge = if (isolatedProfile) {
+                "Isolated profile"
+            } else {
+                "Shared fallback (older WebView)"
+            }
+            val infoCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            infoCol.addView(
+                TextView(context).apply {
+                    text = titleText
+                    textSize = 13f
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    isSingleLine = true
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                },
+            )
+            infoCol.addView(
+                TextView(context).apply {
+                    text = modeBadge
+                    textSize = 11f
+                    isSingleLine = true
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                },
+            )
+            profileBar.addView(
+                infoCol,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            profileBar.addView(
+                Button(context).apply {
+                    text = "Switch"
+                    isAllCaps = false
+                    minHeight = (48 * density).toInt()
+                    minWidth = (48 * density).toInt()
+                    contentDescription = "Switch account profile"
+                    setOnClickListener { onSwitchAccountsRequested?.invoke() }
+                },
+            )
+            root.addView(
+                profileBar,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
             )
         }
 
@@ -851,9 +942,12 @@ class BrowserFragment : Fragment() {
         )
 
         // ---- the page itself
-        val page = WebView(context)
+        val page = WebView(context).also {
+            // Bind to the dedicated Chromium profile BEFORE any other call.
+            WebViewProfiles.applyProfile(it, if (isolatedProfile) profileName else null)
+        }
         webView = page
-        val ctrl = BrowserController(page)
+        val ctrl = BrowserController(page, if (isolatedProfile) profileName else null)
         controller = ctrl
         ctrl.onRestoreRetryRequested = { retryRestore() }
         ctrl.onUrlChanged = { url ->
@@ -1670,13 +1764,13 @@ class BrowserFragment : Fragment() {
             } else {
                 null
             }
-            if (currentVault != null && generation >= 0 &&
+            if (!isolatedProfile &&
+                currentVault != null && generation >= 0 &&
                 currentVault.isCurrentSession(generation)
             ) {
-                // Serialised with any in-flight restore on the vault
-                // lock (an unserialised removeAllCookies could confirm
-                // before a restore inject lands after it); the next
-                // restore also clears first and fails closed.
+                // Shared default jar only: clear so the next tab/preview
+                // cannot use these session cookies. Isolated Chromium
+                // profiles keep their own cookies/storage intact.
                 PROCESS_SCOPE.launch(Dispatchers.IO) {
                     runCatching {
                         currentVault.clearRuntimeJarIfCurrent(generation)
@@ -1792,6 +1886,9 @@ class BrowserFragment : Fragment() {
 
         const val ARG_UID = "uid"
         const val ARG_START_URL = "startUrl"
+        const val ARG_PROFILE_NAME = "profileName"
+        const val ARG_ACCOUNT_LABEL = "accountLabel"
+        const val ARG_PROVIDER_NAME = "providerName"
 
         private const val PREFS_TAKEOVER = "browser_takeover"
         private const val KEY_PAUSED_PREFIX = "paused_"
@@ -1805,11 +1902,20 @@ class BrowserFragment : Fragment() {
             "You are driving. The agent is paused and will not click or type " +
                 "until you tap “Give back”."
 
-        fun newInstance(uid: String, startUrl: String? = null): BrowserFragment =
+        fun newInstance(
+            uid: String,
+            startUrl: String? = null,
+            profileName: String? = null,
+            accountLabel: String? = null,
+            providerName: String? = null,
+        ): BrowserFragment =
             BrowserFragment().apply {
                 arguments = Bundle().apply {
                     putString(ARG_UID, uid)
                     if (startUrl != null) putString(ARG_START_URL, startUrl)
+                    if (profileName != null) putString(ARG_PROFILE_NAME, profileName)
+                    if (accountLabel != null) putString(ARG_ACCOUNT_LABEL, accountLabel)
+                    if (providerName != null) putString(ARG_PROVIDER_NAME, providerName)
                 }
             }
     }

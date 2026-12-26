@@ -43,6 +43,9 @@
         <item name="android:textColorHint">@color/text_hint</item>
         <item name="android:textColorLink">@color/primary</item>
         <item name="android:fontFamily">sans-serif</item>
+        <item name="android:alertDialogTheme">@style/ThemeOverlay.WebsiteBuilder.Dialog</item>
+        <item name="alertDialogTheme">@style/ThemeOverlay.WebsiteBuilder.Dialog</item>
+        <item name="materialAlertDialogTheme">@style/ThemeOverlay.WebsiteBuilder.Dialog</item>
     </style>
 
     <!-- Text styles: body 14sp, caption floor 11sp (never below). Chat
@@ -110,7 +113,7 @@
         <item name="android:textAllCaps">false</item>
         <item name="android:textStyle">bold</item>
         <item name="android:minHeight">48dp</item>
-        <item name="cornerRadius">12dp</item>
+        <item name="cornerRadius">999dp</item>
     </style>
 
     <style name="Widget.WebsiteBuilder.Button.Tonal" parent="Widget.Material3.Button.TonalButton">
@@ -121,7 +124,7 @@
         <item name="iconTint">@color/btn_tonal_text_selector</item>
         <item name="android:textAllCaps">false</item>
         <item name="android:minHeight">48dp</item>
-        <item name="cornerRadius">12dp</item>
+        <item name="cornerRadius">999dp</item>
     </style>
 
     <style name="Widget.WebsiteBuilder.Button.ModeChip" parent="Widget.Material3.Button.TonalButton">
@@ -134,7 +137,7 @@
         <item name="android:minHeight">48dp</item>
         <item name="android:paddingStart">14dp</item>
         <item name="android:paddingEnd">14dp</item>
-        <item name="cornerRadius">24dp</item>
+        <item name="cornerRadius">999dp</item>
     </style>
 
     <!-- Icon-only square (48dp in layouts): glyph comes from
@@ -164,7 +167,7 @@
         <item name="android:textAllCaps">false</item>
         <item name="android:textStyle">bold</item>
         <item name="android:minHeight">48dp</item>
-        <item name="cornerRadius">12dp</item>
+        <item name="cornerRadius">999dp</item>
     </style>
 
     <style name="Widget.WebsiteBuilder.Button.DangerTonal" parent="Widget.Material3.Button.TonalButton">
@@ -175,7 +178,115 @@
         <item name="iconTint">@color/btn_danger_tonal_text_selector</item>
         <item name="android:textAllCaps">false</item>
         <item name="android:minHeight">48dp</item>
-        <item name="cornerRadius">12dp</item>
+        <item name="cornerRadius">999dp</item>
+    </style>
+
+    <!-- Primary pill action button (+ Add AI, + Add Account, active filter pill) -->
+    <style name="Widget.WebsiteBuilder.Button.PillPrimary" parent="Widget.Material3.Button">
+        <item name="backgroundTint">@color/pill_primary_bg</item>
+        <item name="android:textColor">@color/pill_primary_text</item>
+        <item name="iconTint">@color/pill_primary_text</item>
+        <item name="rippleColor">@color/btn_primary_ripple</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="android:paddingStart">16dp</item>
+        <item name="android:paddingEnd">16dp</item>
+        <item name="cornerRadius">999dp</item>
+    </style>
+
+    <!-- Secondary / inactive filter pill (Work 0, Personal 3, Muse 1, ChatGPT 2) -->
+    <style name="Widget.WebsiteBuilder.Button.PillSecondary" parent="Widget.Material3.Button.OutlinedButton">
+        <item name="backgroundTint">@color/pill_secondary_bg</item>
+        <item name="strokeColor">@color/pill_secondary_border</item>
+        <item name="strokeWidth">1dp</item>
+        <item name="android:textColor">@color/pill_secondary_text</item>
+        <item name="iconTint">@color/pill_secondary_text</item>
+        <item name="rippleColor">@color/ripple</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="android:paddingStart">14dp</item>
+        <item name="android:paddingEnd">14dp</item>
+        <item name="cornerRadius">999dp</item>
+    </style>
+
+    <!-- Transparent text link button (Manage all ->, + Custom Site) -->
+    <style name="Widget.WebsiteBuilder.Button.TextLink" parent="Widget.Material3.Button.TextButton">
+        <item name="android:textColor">@color/text_link</item>
+        <item name="iconTint">@color/text_link</item>
+        <item name="rippleColor">@color/ripple</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="android:paddingStart">10dp</item>
+        <item name="android:paddingEnd">10dp</item>
+    </style>
+
+    <!-- Unlimited / status emerald badge text style -->
+    <style name="TextAppearance.WebsiteBuilder.BadgeUnlimited" parent="TextAppearance.Material3.LabelMedium">
+        <item name="android:textColor">@color/badge_unlimited_text</item>
+        <item name="android:textSize">12sp</item>
+        <item name="android:textStyle">bold</item>
+    </style>
+
+    <!-- Global AlertDialog / MaterialAlertDialog theme overlay (light twin; dark twin lives in values-night/themes.xml) -->
+    <style name="ThemeOverlay.WebsiteBuilder.Dialog" parent="Theme.Material3.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/bg_dialog_surface</item>
+        <item name="android:colorBackground">@color/card_surface</item>
+        <item name="colorSurface">@color/card_surface</item>
+        <item name="colorPrimary">@color/primary</item>
+        <item name="colorAccent">@color/primary</item>
+        <item name="android:textColorPrimary">@color/text_primary</item>
+        <item name="android:textColorSecondary">@color/text_secondary</item>
+        <item name="android:textColorAlertDialogListItem">@color/text_primary</item>
+        <item name="android:colorControlActivated">@color/primary</item>
+        <item name="android:backgroundDimAmount">0.5</item>
+        <item name="android:buttonBarPositiveButtonStyle">@style/Widget.WebsiteBuilder.DialogButton.Positive</item>
+        <item name="android:buttonBarNegativeButtonStyle">@style/Widget.WebsiteBuilder.DialogButton.Negative</item>
+        <item name="android:buttonBarNeutralButtonStyle">@style/Widget.WebsiteBuilder.DialogButton.Neutral</item>
+        <item name="buttonBarPositiveButtonStyle">@style/Widget.WebsiteBuilder.DialogButton.Positive</item>
+        <item name="buttonBarNegativeButtonStyle">@style/Widget.WebsiteBuilder.DialogButton.Negative</item>
+        <item name="buttonBarNeutralButtonStyle">@style/Widget.WebsiteBuilder.DialogButton.Neutral</item>
+    </style>
+
+    <style name="Widget.WebsiteBuilder.DialogButton.Positive" parent="Widget.Material3.Button">
+        <item name="android:background">@drawable/bg_pill_primary</item>
+        <item name="backgroundTint">@null</item>
+        <item name="android:textColor">@color/pill_primary_text</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="android:minWidth">72dp</item>
+        <item name="android:paddingStart">18dp</item>
+        <item name="android:paddingEnd">18dp</item>
+        <item name="android:layout_marginStart">8dp</item>
+    </style>
+
+    <style name="Widget.WebsiteBuilder.DialogButton.Negative" parent="Widget.Material3.Button.TextButton">
+        <item name="android:background">@drawable/bg_pill_secondary</item>
+        <item name="backgroundTint">@null</item>
+        <item name="android:textColor">@color/pill_secondary_text</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="android:minWidth">72dp</item>
+        <item name="android:paddingStart">16dp</item>
+        <item name="android:paddingEnd">16dp</item>
+    </style>
+
+    <style name="Widget.WebsiteBuilder.DialogButton.Neutral" parent="Widget.Material3.Button.TextButton">
+        <item name="android:textColor">@color/text_link</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="android:paddingStart">12dp</item>
+        <item name="android:paddingEnd">12dp</item>
     </style>
 
 </resources>

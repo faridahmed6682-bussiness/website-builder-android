@@ -246,4 +246,13 @@
     <string name="tool_icon_pending" translatable="false">…</string>
     <string name="call_timer_zero" translatable="false">00:00</string>
 
+    <!-- Empty-state quick starter prompt pills -->
+    <string name="starter_landing">Landing page</string>
+    <string name="starter_portfolio">Portfolio</string>
+    <string name="starter_shop">Online shop</string>
+    <string name="starter_landing_prompt">Build a modern dark-mode SaaS landing page with hero section, feature cards, pricing table, and responsive navigation.</string>
+    <string name="starter_portfolio_prompt">Build a clean developer portfolio website with projects grid, about section, skills badges, and contact form.</string>
+    <string name="starter_shop_prompt">Build a minimal responsive online shop with product cards, category filter pills, and interactive shopping cart drawer.</string>
+    <string name="settings_back_to_chat">Back to app</string>
+
 </resources>

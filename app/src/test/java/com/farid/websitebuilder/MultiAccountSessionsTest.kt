@@ -4,6 +4,7 @@ import com.farid.websitebuilder.features.AccountSession
 import com.farid.websitebuilder.features.AddSessionResult
 import com.farid.websitebuilder.features.LimitState
 import com.farid.websitebuilder.features.MultiAccountCodec
+import com.farid.websitebuilder.features.MultiAccountPresets
 import com.farid.websitebuilder.features.MultiAccountRegistry
 import com.farid.websitebuilder.features.MultiAccountValidation
 import com.farid.websitebuilder.features.RenameSessionResult
@@ -512,7 +513,7 @@ class MultiAccountSessionsTest {
             good.replaceFirst("MAS1", "MAS2"),
             good.replace("count=1", "count=2"),
             good.replace("count=1", "count=-1"),
-            good.replace("count=1", "count=9"),
+            good.replace("count=1", "count=${MultiAccountRegistry.MAX_ACCOUNTS + 1}"),
             good + "\nextra-line",
             good.replace("active=a", "active=missing"),
             good.replace("\tOK\t", "\tSLEEPING\t"),
@@ -574,9 +575,10 @@ class MultiAccountSessionsTest {
         assertNull(
             MultiAccountCodec.decode("MAS1\nactive=\ncount=2\n$line\n$line")
         )
-        // Nine accounts exceed the cap even in stored form.
-        val nine = (1..9).joinToString("\n") { "s$it\tlabel\texample\t\t1000\t1000\tOK\t" }
-        assertNull(MultiAccountCodec.decode("MAS1\nactive=\ncount=9\n$nine"))
+        // Exceeding the account cap even in stored form is rejected.
+        val overCapCount = MultiAccountRegistry.MAX_ACCOUNTS + 1
+        val overCap = (1..overCapCount).joinToString("\n") { "s$it\tlabel\texample\t\t1000\t1000\tOK\t" }
+        assertNull(MultiAccountCodec.decode("MAS1\nactive=\ncount=$overCapCount\n$overCap"))
         // Invalid label inside stored form (blank after unescape).
         val blankLabel = "MAS1\nactive=\ncount=1\n" +
             "a\t\texample\t\t1000\t1000\tOK\t"
@@ -593,7 +595,7 @@ class MultiAccountSessionsTest {
         }
         try {
             MultiAccountCodec.encode(
-                (1..9).map { session("s$it") },
+                (1..(MultiAccountRegistry.MAX_ACCOUNTS + 1)).map { session("s$it") },
                 null,
             )
             fail("cap overflow must be rejected")
@@ -612,7 +614,7 @@ class MultiAccountSessionsTest {
     fun registryConstructorRejectsDuplicatesCapAndMissingActive() {
         val bad = listOf<() -> MultiAccountRegistry>(
             { MultiAccountRegistry(listOf(session("a"), session("a"))) },
-            { MultiAccountRegistry((1..9).map { session("s$it") }) },
+            { MultiAccountRegistry((1..(MultiAccountRegistry.MAX_ACCOUNTS + 1)).map { session("s$it") }) },
             { MultiAccountRegistry(listOf(session("a")), initialActiveId = "nope") },
         )
         for (make in bad) {
@@ -623,5 +625,64 @@ class MultiAccountSessionsTest {
                 // expected
             }
         }
+    }
+
+    // -- provider presets & isolated profile names ----------------------------
+
+    @Test
+    fun allSevenProviderPresetsExistWithHttpsUrls() {
+        val ids = MultiAccountPresets.all.map { it.id }
+        assertEquals(
+            listOf("muse", "chatgpt", "claude", "gemini", "deepseek", "grok", "perplexity"),
+            ids,
+        )
+        for (preset in MultiAccountPresets.all) {
+            assertTrue("${preset.id} must use https", preset.startUrl.startsWith("https://"))
+            assertEquals(preset, MultiAccountPresets.findByProvider(preset.displayName))
+            assertEquals(preset, MultiAccountPresets.findByProvider(preset.id.uppercase()))
+            assertEquals(preset.startUrl, MultiAccountPresets.startUrlFor(preset.displayName))
+        }
+        assertNull(MultiAccountPresets.findByProvider("Google"))
+        assertNull(MultiAccountPresets.startUrlFor("UnknownService"))
+    }
+
+    @Test
+    fun profileNamesAreDeterministicSafeAndUnique() {
+        val s1 = session("acct-1234", provider = "ChatGPT")
+        val s2 = session("acct-5678", provider = "ChatGPT")
+        val p1 = MultiAccountPresets.profileNameFor(s1)
+        val p2 = MultiAccountPresets.profileNameFor(s2)
+        assertTrue(p1 != p2)
+        assertTrue(p1.startsWith(MultiAccountPresets.PROFILE_PREFIX))
+        assertTrue(p1 != "Default")
+        assertTrue(p1.length <= 64)
+        assertTrue(p1.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]*")))
+        assertEquals("profile:$p1", MultiAccountPresets.vaultUidForProfile(p1))
+    }
+
+    @Test
+    fun appGoogleSessionDetectionAndSorting() {
+        val google = session("g1", label = "fa***@gmail.com", provider = "Google")
+        val muse = session("m1", label = "Muse", provider = "Muse")
+        val perplexity = session("p1", label = "Perplexity", provider = "Perplexity")
+        val custom = session("c1", label = "Custom", provider = "MyAI")
+        assertTrue(MultiAccountPresets.isAppGoogleSession(google))
+        assertFalse(MultiAccountPresets.isAppGoogleSession(muse))
+        assertFalse(MultiAccountPresets.isAppGoogleSession(custom))
+        assertEquals(
+            listOf("m1", "p1", "c1", "g1"),
+            MultiAccountPresets.sortForDisplay(listOf(google, custom, perplexity, muse)).map { it.id },
+        )
+    }
+
+    @Test
+    fun nextPresetLabelNumbersAdditionalAccounts() {
+        val first = MultiAccountPresets.nextPresetLabel(MultiAccountPresets.CHATGPT, emptyList())
+        assertEquals("ChatGPT", first)
+        val second = MultiAccountPresets.nextPresetLabel(
+            MultiAccountPresets.CHATGPT,
+            listOf(session("c1", label = "ChatGPT", provider = "ChatGPT")),
+        )
+        assertEquals("ChatGPT #2", second)
     }
 }

@@ -166,6 +166,8 @@ data class SideMenuCallbacks(
     val onOpenBackup: (() -> Unit)? = null,
     /** Open Accounts (features/FeaturesUi dialog). */
     val onOpenAccounts: (() -> Unit)? = null,
+    /** Open Theme picker (Light / Dark / System). */
+    val onOpenTheme: (() -> Unit)? = null,
     /** A space row was tapped (selection + chat filter already applied). */
     val onOpenSpace: ((SideMenuSpace) -> Unit)? = null,
     /** A space was just created via the dialog (already persisted+selected). */
@@ -653,9 +655,11 @@ class SideMenuView(
     private var usageRow: View? = null
     private var projectRow: View? = null
     private var broadcastRow: View? = null
+    private var compareRow: View? = null
     private var notesRow: View? = null
     private var backupRow: View? = null
     private var accountsRow: View? = null
+    private var themesRow: View? = null
 
     init {
         orientation = VERTICAL
@@ -847,69 +851,123 @@ class SideMenuView(
                 .apply { setMargins(dp(8), dp(2), dp(8), dp(2)) },
         )
 
-        // ---- Feature rows (pinned under Project) -----------------------
-        // Broadcast compare / Notes / Encrypted backup / Accounts
-        // (features/FeaturesUi dialogs, wired by MainActivity; no
-        // extra tab). Unwired hosts get an honest toast, like
-        // the Project row above.
-        fun featureRow(
+        // ---- Quick Action Grid (2x3 tiles, #161B22 card + #232A34 border,
+        // 12dp tinted icon boxes per palette spec) ------------------------
+        fun quickActionTile(
             glyph: String,
-            tileColor: Int,
+            iconColorRes: Int,
+            iconBoxRes: Int,
             title: String,
-            subtitle: String,
             hook: (() -> Unit)?,
         ): View {
-            val row = actionRow(
-                glyph = glyph,
-                glyphBackground = rounded(tileColor, 10),
-                title = title,
-                subtitle = subtitle,
-                trailing = "›",
-                selected = false,
-            ) {
-                if (hook != null) {
-                    hook()
-                } else {
-                    toast("$title is not linked to this menu yet.")
+            val tile = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = ContextCompat.getDrawable(
+                    context,
+                    R.drawable.bg_quick_action_tile,
+                )
+                isClickable = true
+                isFocusable = true
+                minimumHeight = dp(52)
+                setPaddingRelative(dp(10), dp(8), dp(8), dp(8))
+                contentDescription = title
+                setOnClickListener {
+                    if (hook != null) {
+                        hook()
+                    } else {
+                        toast("$title is not linked to this menu yet.")
+                    }
                 }
             }
+            val iconBox = TextView(context).apply {
+                text = glyph
+                textSize = 15f
+                gravity = Gravity.CENTER
+                setTextColor(ContextCompat.getColor(context, iconColorRes))
+                background = ContextCompat.getDrawable(context, iconBoxRes)
+            }
+            tile.addView(iconBox, LayoutParams(dp(34), dp(34)))
+            tile.addView(
+                label(title, 12f, COLOR_TEXT_PRIMARY, bold = true).apply {
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                },
+                LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(8)
+                },
+            )
+            return tile
+        }
+
+        fun quickRow(left: View, right: View) {
+            val row = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                setPaddingRelative(dp(8), dp(3), dp(8), dp(3))
+            }
+            row.addView(
+                left,
+                LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(4)
+                },
+            )
+            row.addView(
+                right,
+                LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(4)
+                },
+            )
             addView(
                 row,
-                LayoutParams(
-                    LayoutParams.MATCH_PARENT,
-                    LayoutParams.WRAP_CONTENT,
-                ).apply { setMargins(dp(8), dp(2), dp(8), dp(2)) },
+                LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
             )
-            return row
         }
-        broadcastRow = featureRow(
-            glyph = "📣",
-            tileColor = COLOR_TERTIARY_CONTAINER,
-            title = "Broadcast",
-            subtitle = "Ask 2–4 models, compare answers",
-            hook = callbacks.onOpenBroadcast,
-        )
-        notesRow = featureRow(
-            glyph = "📝",
-            tileColor = COLOR_PRIMARY_CONTAINER,
-            title = "Notes",
-            subtitle = "Your notes, search and pin",
-            hook = callbacks.onOpenNotes,
-        )
-        backupRow = featureRow(
-            glyph = "🔐",
-            tileColor = COLOR_TERTIARY_CONTAINER,
-            title = "Backup",
-            subtitle = "Encrypted backup file",
-            hook = callbacks.onOpenBackup,
-        )
-        accountsRow = featureRow(
+
+        accountsRow = quickActionTile(
             glyph = "👥",
-            tileColor = COLOR_PRIMARY_CONTAINER,
+            iconColorRes = R.color.quick_accounts_icon,
+            iconBoxRes = R.drawable.bg_icon_box_accounts,
             title = "Accounts",
-            subtitle = "Switch account manually",
             hook = callbacks.onOpenAccounts,
         )
+        notesRow = quickActionTile(
+            glyph = "📝",
+            iconColorRes = R.color.quick_prompts_icon,
+            iconBoxRes = R.drawable.bg_icon_box_prompts,
+            title = "Prompts",
+            hook = callbacks.onOpenNotes,
+        )
+        broadcastRow = quickActionTile(
+            glyph = "📣",
+            iconColorRes = R.color.quick_broadcast_icon,
+            iconBoxRes = R.drawable.bg_icon_box_broadcast,
+            title = "Broadcast",
+            hook = callbacks.onOpenBroadcast,
+        )
+        compareRow = quickActionTile(
+            glyph = "⇄",
+            iconColorRes = R.color.quick_compare_icon,
+            iconBoxRes = R.drawable.bg_icon_box_compare,
+            title = "Compare",
+            hook = callbacks.onOpenBroadcast,
+        )
+        themesRow = quickActionTile(
+            glyph = "◐",
+            iconColorRes = R.color.quick_themes_icon,
+            iconBoxRes = R.drawable.bg_icon_box_themes,
+            title = "Themes",
+            hook = callbacks.onOpenTheme ?: callbacks.onSettings,
+        )
+        backupRow = quickActionTile(
+            glyph = "🔒",
+            iconColorRes = R.color.quick_privacy_icon,
+            iconBoxRes = R.drawable.bg_icon_box_privacy,
+            title = "Privacy Lock",
+            hook = callbacks.onOpenBackup,
+        )
+        quickRow(accountsRow!!, notesRow!!)
+        quickRow(broadcastRow!!, compareRow!!)
+        quickRow(themesRow!!, backupRow!!)
 
         // ---- Scrolling sections ----------------------------------------
         scrollContent = LinearLayout(context).apply {
@@ -1259,10 +1317,16 @@ class SideMenuView(
         }
         broadcastRow?.visibility = if (
             !searching || keywordMatches(
-                listOf(
-                    "broadcast", "compare", "model", "models",
-                    "তুলনা", "মডেল",
-                ),
+                listOf("broadcast", "model", "models", "মডেল"),
+            )
+        ) {
+            VISIBLE
+        } else {
+            GONE
+        }
+        compareRow?.visibility = if (
+            !searching || keywordMatches(
+                listOf("compare", "তুলনা"),
             )
         ) {
             VISIBLE
@@ -1271,7 +1335,16 @@ class SideMenuView(
         }
         notesRow?.visibility = if (
             !searching || keywordMatches(
-                listOf("notes", "note", "নোট"),
+                listOf("notes", "note", "prompts", "prompt", "নোট"),
+            )
+        ) {
+            VISIBLE
+        } else {
+            GONE
+        }
+        themesRow?.visibility = if (
+            !searching || keywordMatches(
+                listOf("theme", "themes", "dark", "light", "থিম"),
             )
         ) {
             VISIBLE
@@ -1282,7 +1355,7 @@ class SideMenuView(
             !searching || keywordMatches(
                 listOf(
                     "backup", "encrypted", "restore", "export",
-                    "ব্যাকআপ",
+                    "privacy", "lock", "ব্যাকআপ",
                 ),
             )
         ) {

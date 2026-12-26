@@ -5,115 +5,99 @@
      outline meets >= 3:1 for UI boundaries. -->
 <resources>
 
-    <!-- Brand: indigo primary, teal secondary, emerald tertiary (live/ok) -->
-    <color name="primary">#A5B4FC</color>
-    <color name="on_primary">#1E1B4B</color>
-    <color name="primary_container">#4338CA</color>
-    <color name="on_primary_container">#E0E7FF</color>
-    <color name="primary_fixed">#E0E7FF</color>
-    <color name="primary_fixed_dim">#C7D2FE</color>
-    <color name="on_primary_fixed">#1E1B4B</color>
-    <color name="on_primary_fixed_variant">#3730A3</color>
-    <color name="secondary">#5EEAD4</color>
-    <color name="on_secondary">#042F2E</color>
-    <color name="secondary_container">#134E4A</color>
-    <color name="on_secondary_container">#CCFBF1</color>
-    <color name="secondary_fixed">#CCFBF1</color>
-    <color name="secondary_fixed_dim">#99F6E4</color>
-    <color name="on_secondary_fixed">#042F2E</color>
-    <color name="on_secondary_fixed_variant">#115E59</color>
-    <color name="tertiary">#34D399</color>
+    <!-- Brand: royal blue primary (#3B82F6), emerald secondary/success (#10B981) -->
+    <color name="primary">#3B82F6</color>
+    <color name="on_primary">#FFFFFF</color>
+    <color name="primary_container">#1D3557</color>
+    <color name="on_primary_container">#DBEAFE</color>
+    <color name="primary_fixed">#DBEAFE</color>
+    <color name="primary_fixed_dim">#93C5FD</color>
+    <color name="on_primary_fixed">#172554</color>
+    <color name="on_primary_fixed_variant">#1D4ED8</color>
+    <color name="secondary">#10B981</color>
+    <color name="on_secondary">#022C22</color>
+    <color name="secondary_container">#0D2B22</color>
+    <color name="on_secondary_container">#10B981</color>
+    <color name="secondary_fixed">#D1FAE5</color>
+    <color name="secondary_fixed_dim">#6EE7B7</color>
+    <color name="on_secondary_fixed">#022C22</color>
+    <color name="on_secondary_fixed_variant">#065F46</color>
+    <color name="tertiary">#10B981</color>
     <color name="on_tertiary">#022C22</color>
-    <color name="tertiary_container">#064E3B</color>
-    <color name="on_tertiary_container">#D1FAE5</color>
+    <color name="tertiary_container">#0D2B22</color>
+    <color name="on_tertiary_container">#10B981</color>
     <color name="tertiary_fixed">#D1FAE5</color>
-    <color name="tertiary_fixed_dim">#A7F3D0</color>
+    <color name="tertiary_fixed_dim">#6EE7B7</color>
     <color name="on_tertiary_fixed">#022C22</color>
     <color name="on_tertiary_fixed_variant">#065F46</color>
-    <!-- Surfaces: slate-charcoal neutrals, one step per container level -->
-    <color name="background">#0A0F1A</color>
-    <color name="on_background">#E6EBF5</color>
-    <color name="surface">#0F172A</color>
-    <color name="on_surface">#E6EBF5</color>
-    <color name="surface_dim">#0A0F1A</color>
-    <color name="surface_bright">#2A3B57</color>
-    <color name="surface_container_lowest">#070C15</color>
-    <color name="surface_container_low">#121E33</color>
-    <color name="surface_container">#182740</color>
-    <color name="surface_container_high">#21334F</color>
-    <color name="surface_container_highest">#2A3B57</color>
-    <color name="surface_variant">#21334F</color>
-    <color name="on_surface_variant">#A8B6CC</color>
-    <color name="surface_tint">#A5B4FC</color>
-    <color name="inverse_surface">#E6EBF5</color>
-    <color name="inverse_on_surface">#182740</color>
-    <color name="inverse_primary">#4338CA</color>
-    <color name="outline">#64748B</color>
-    <color name="outline_variant">#33465F</color>
-    <!-- Status: text-safe in both modes (warning darkened in light for AA on cards) -->
-    <color name="error">#FB7185</color>
-    <color name="on_error">#4C0519</color>
-    <color name="error_container">#881337</color>
+    <!-- Surfaces: deep dark navy / charcoal (#0B0F14) and dark slate cards (#161B22, #1D242E) -->
+    <color name="background">#0B0F14</color>
+    <color name="on_background">#F3F4F6</color>
+    <color name="surface">#161B22</color>
+    <color name="on_surface">#F3F4F6</color>
+    <color name="surface_dim">#0B0F14</color>
+    <color name="surface_bright">#252C36</color>
+    <color name="surface_container_lowest">#0B0F14</color>
+    <color name="surface_container_low">#161B22</color>
+    <color name="surface_container">#1D242E</color>
+    <color name="surface_container_high">#232A34</color>
+    <color name="surface_container_highest">#2A323D</color>
+    <color name="surface_variant">#1D242E</color>
+    <color name="on_surface_variant">#8B949E</color>
+    <color name="surface_tint">#3B82F6</color>
+    <color name="inverse_surface">#F3F4F6</color>
+    <color name="inverse_on_surface">#161B22</color>
+    <color name="inverse_primary">#2563EB</color>
+    <color name="outline">#2A323D</color>
+    <color name="outline_variant">#252C36</color>
+    <!-- Status -->
+    <color name="error">#F43F5E</color>
+    <color name="on_error">#FFFFFF</color>
+    <color name="error_container">#3B121D</color>
     <color name="on_error_container">#FFE4E6</color>
-    <color name="success">#34D399</color>
+    <color name="success">#10B981</color>
     <color name="on_success">#022C22</color>
-    <color name="success_container">#064E3B</color>
-    <color name="on_success_container">#D1FAE5</color>
-    <color name="warning">#FBBF24</color>
+    <color name="success_container">#0D2B22</color>
+    <color name="on_success_container">#10B981</color>
+    <color name="warning">#F59E0B</color>
     <color name="on_warning">#451A03</color>
-    <color name="warning_container">#78350F</color>
-    <color name="on_warning_container">#FEF3C7</color>
-    <color name="info">#38BDF8</color>
+    <color name="warning_container">#3B2A0C</color>
+    <color name="on_warning_container">#FDE68A</color>
+    <color name="info">#06B6D4</color>
     <color name="on_info">#082F49</color>
-    <color name="info_container">#0C4A6E</color>
-    <color name="on_info_container">#E0F2FE</color>
-    <!-- Chat bubbles + call panel (panel itself uses surface_container).
-         Dark equivalents of the light-grey / light-purple pair:
-         assistant slate-grey, user deep purple, both light text.
-         Contrast: assistant 13.35:1, user 9.64:1 (AA). -->
+    <color name="info_container">#0B2B36</color>
+    <color name="on_info_container">#CFFAFE</color>
+    <!-- Chat bubbles + call panel (pinned by ChatReadabilityUiTest) -->
     <color name="bubble_user">#3B3478</color>
     <color name="bubble_user_text">#EEF2FF</color>
     <color name="bubble_assistant">#1E293B</color>
     <color name="bubble_assistant_text">#F1F5F9</color>
     <color name="bubble_error">#4C0519</color>
     <color name="bubble_error_text">#FFE4E6</color>
-    <color name="call_panel">#182740</color>
-    <color name="on_call_panel">#E6EBF5</color>
+    <color name="call_panel">#1D242E</color>
+    <color name="on_call_panel">#F3F4F6</color>
     <!-- Text + misc -->
-    <color name="text_primary">#E6EBF5</color>
-    <color name="text_secondary">#A8B6CC</color>
-    <color name="text_hint">#9FB0C6</color>
-    <color name="divider">#26364E</color>
-    <color name="scrim">#A60A0F1A</color>
-    <color name="ripple">#33A5B4FC</color>
+    <color name="text_primary">#F3F4F6</color>
+    <color name="text_secondary">#8B949E</color>
+    <color name="text_hint">#8B949E</color>
+    <color name="divider">#252C36</color>
+    <color name="scrim">#A60B0F14</color>
+    <color name="ripple">#263B82F6</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
     <color name="transparent">#00000000</color>
 
-    <!-- Button types: one distinct colour family per type, wired in
-         values/themes.xml (Widget.WebsiteBuilder.Button.*) and the
-         state selectors in res/color/. Aliases point at the palette
-         token above so light/dark can never drift apart; only
-         pressed/stroke/ripple shades are literal per mode.
-         Primary (Send/Save/New chat): indigo filled.
-         Tonal (Reload/Refresh/Mute): teal container.
-         Mode chip: neutral grey pill, indigo when selected
-           (selected pair = primary_container/on_primary_container,
-           which MainActivity/PreviewFragment paint directly).
-         Icon (+/mic): surface fill, outline stroke, indigo glyph.
-         Danger (End/Delete/Stop): rose filled; DangerTonal = rose
-           container. Every text pair >= 4.5:1, every stroke >= 3:1
-           against the surface it sits on, in both modes. -->
+    <!-- Button types -->
     <color name="btn_primary_bg">@color/primary</color>
     <color name="btn_primary_text">@color/on_primary</color>
     <color name="btn_tonal_bg">@color/secondary_container</color>
     <color name="btn_tonal_text">@color/on_secondary_container</color>
-    <color name="btn_chip_bg">@color/surface_container</color>
-    <color name="btn_chip_text">@color/text_secondary</color>
-    <color name="btn_chip_selected_bg">@color/primary_container</color>
-    <color name="btn_chip_selected_text">@color/on_primary_container</color>
-    <color name="btn_chip_stroke">@color/outline</color>
-    <color name="btn_chip_selected_stroke">@color/primary</color>
+    <color name="btn_chip_bg">#1C2128</color>
+    <color name="btn_chip_text">#C9D1D9</color>
+    <color name="btn_chip_selected_bg">#3B82F6</color>
+    <color name="btn_chip_selected_text">#FFFFFF</color>
+    <color name="btn_chip_stroke">#2A323D</color>
+    <color name="btn_chip_selected_stroke">#3B82F6</color>
     <color name="btn_icon_bg">@color/surface</color>
     <color name="btn_icon_tint">@color/primary</color>
     <color name="btn_icon_stroke">@color/outline</color>
@@ -123,11 +107,47 @@
     <color name="btn_danger_tonal_text">@color/on_error_container</color>
     <color name="btn_disabled_bg">@color/surface_container_highest</color>
     <color name="btn_disabled_text">@color/text_secondary</color>
-    <color name="btn_primary_pressed">#C7D2FE</color>
-    <color name="btn_tonal_stroke">#3D9990</color>
-    <color name="btn_danger_pressed">#FDA4AF</color>
-    <color name="btn_primary_ripple">#3D1E1B4B</color>
-    <color name="btn_danger_ripple">#3D4C0519</color>
+    <color name="btn_primary_pressed">#2563EB</color>
+    <color name="btn_tonal_stroke">#10B981</color>
+    <color name="btn_danger_pressed">#E11D48</color>
+    <color name="btn_primary_ripple">#3DFFFFFF</color>
+    <color name="btn_danger_ripple">#3DFFFFFF</color>
+
+    <!-- Design system: Pills, Badges, Cards, Quick Action Tiles & Glass Nav -->
+    <color name="pill_primary_bg">#3B82F6</color>
+    <color name="pill_primary_text">#FFFFFF</color>
+    <color name="pill_primary_pressed">#2563EB</color>
+    <color name="pill_secondary_bg">#1C2128</color>
+    <color name="pill_secondary_border">#2A323D</color>
+    <color name="pill_secondary_text">#C9D1D9</color>
+    <color name="pill_secondary_count">#8B949E</color>
+    <color name="badge_unlimited_bg">#0D2B22</color>
+    <color name="badge_unlimited_text">#10B981</color>
+    <color name="text_link">#3B82F6</color>
+    <color name="card_surface">#161B22</color>
+    <color name="card_inner_surface">#1D242E</color>
+    <color name="card_border">#252C36</color>
+    <color name="tile_border">#232A34</color>
+    <!-- Quick action icon boxes (15% opacity tint; 8% white for Themes) -->
+    <color name="quick_accounts_icon">#3B82F6</color>
+    <color name="quick_accounts_bg">#263B82F6</color>
+    <color name="quick_prompts_icon">#10B981</color>
+    <color name="quick_prompts_bg">#2610B981</color>
+    <color name="quick_broadcast_icon">#06B6D4</color>
+    <color name="quick_broadcast_bg">#2606B6D4</color>
+    <color name="quick_compare_icon">#F59E0B</color>
+    <color name="quick_compare_bg">#26F59E0B</color>
+    <color name="quick_themes_icon">#D1D5DB</color>
+    <color name="quick_themes_bg">#14FFFFFF</color>
+    <color name="quick_privacy_icon">#F43F5E</color>
+    <color name="quick_privacy_bg">#26F43F5E</color>
+    <!-- Floating glassmorphism bottom navigation bar -->
+    <color name="nav_glass_bg">#E61A2230</color>
+    <color name="nav_glass_border">#1AFFFFFF</color>
+    <color name="nav_glass_active_bg">#40FFFFFF</color>
+    <color name="nav_glass_active_fg">#3B82F6</color>
+    <color name="nav_glass_inactive_fg">#9CA3AF</color>
+
     <!-- Launcher icon: identical in both modes (icon must not flip at night) -->
     <color name="ic_launcher_background">#0B1120</color>
     <color name="ic_launcher_foreground">#E0E7FF</color>
