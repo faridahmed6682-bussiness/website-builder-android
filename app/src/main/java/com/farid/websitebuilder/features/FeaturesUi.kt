@@ -87,10 +87,14 @@ import kotlinx.coroutines.withTimeoutOrNull
  *   notes/spaces/account-registry only — chats are
  *   never overwritten (tombstone/owner risk), settings metadata
  *   and chat titles ride along for reference only.
- * - Accounts is a metadata registry only: no credential is stored,
- *   switching is always manual (sign out + Google account picker),
- *   and a limit falls back to the user's own API key / free lane
- *   per [decideRoute] — never to another account automatically.
+ * - Accounts is a metadata registry only: no credential is stored.
+ *   Provider sessions (Muse/ChatGPT/Claude/...) log in on the
+ *   provider's own site inside an isolated WebView profile per
+ *   account ([ProviderLoginActivity]); the app's own Google
+ *   account still switches manually (sign out + Google picker).
+ *   No cookie import/export, no automatic rotation: a limit
+ *   falls back to the user's own API key / free lane per
+ *   [decideRoute] — never to another account automatically.
  *
  * English UI chrome (owner order, strings.xml); Bengali is used
  * for explanatory text. Programmatic Views, 360px-safe.
@@ -1145,7 +1149,7 @@ private class NotesDialog(private val activity: Activity) {
                 ),
             )
             row.addView(
-                ui.button("Delete") {
+                ui.button("মুছুন") {
                     ui.confirmDialog(
                         title = "Delete note?",
                         message = "This note will be deleted. " +
@@ -2146,13 +2150,19 @@ private class BackupDialog(
 // -------------------------------------------------------------- accounts
 
 /**
- * Accounts: metadata registry of the user's own account sessions
- * (label/provider/purpose/limit state — never a credential).
- * Switching is manual only: this dialog records the choice, then
- * hands off to the existing sign-out + Google account picker.
- * Nothing here auto-switches accounts or proxies traffic; a
- * limited active account falls back to the user's own API key,
- * then a free lane, then stops and asks ([decideRoute]).
+ * Accounts: provider-wise login sessions plus the app's own
+ * Google account.
+ *
+ * Provider presets (Muse/ChatGPT/Claude/Gemini/DeepSeek/Grok/
+ * Perplexity/Kimi) each create a session whose login lives on
+ * the provider's own site in an isolated WebView profile
+ * ([ProviderLoginActivity]) — several accounts of the same
+ * provider stay logged in side by side, opened by manual tap.
+ * This dialog stores metadata only (label/provider/purpose/
+ * limit state — never a credential, never a cookie). Nothing
+ * auto-switches or rotates accounts; a limited active account
+ * falls back to the user's own API key, then a free lane, then
+ * stops and asks ([decideRoute]).
  */
 private class AccountsDialog(
     private val activity: Activity,
@@ -2175,11 +2185,12 @@ private class AccountsDialog(
         val content = ui.contentRoot()
         content.addView(
             ui.label(
-                "এখানে শুধু অ্যাকাউন্টের নামের তালিকা থাকে — কোনো " +
-                    "password, token বা cookie থাকে না। অ্যাকাউন্ট " +
-                    "বদলাতে হলে নিজে sign out করে Google-এর তালিকা " +
-                    "থেকে অ্যাকাউন্ট বেছে নিতে হবে; অ্যাপ নিজে থেকে " +
-                    "কখনো অন্য অ্যাকাউন্টে যাবে না। কোনো অ্যাকাউন্টের " +
+                "Provider বেছে login করুন — প্রতিটি account-এর login " +
+                    "আলাদা জায়গায় থাকবে, একই provider-এর একাধিক " +
+                    "account-ও একসঙ্গে login থাকবে। Password আপনি " +
+                    "provider-এর নিজের page-এই দেবেন; app কোনো " +
+                    "password, token বা cookie রাখে না, cookie আনা-নেওয়াও " +
+                    "হয় না। অ্যাপ নিজে থেকে কখনো অন্য account-এ যাবে না; " +
                     "limit শেষ হলে আপনার নিজের API key, তারপর free " +
                     "lane ব্যবহার হবে।",
                 13f,
@@ -2187,6 +2198,35 @@ private class AccountsDialog(
             ),
             ui.matchWrap(),
         )
+        content.addView(
+            ui.label(
+                "Provider login যোগ করুন",
+                14f,
+                ui.textPrimary,
+                bold = true,
+            ),
+            ui.matchWrap(topDp = 12),
+        )
+        // Two preset buttons per row, 360px-safe.
+        var presetRow = LinearLayout(activity)
+        for ((index, preset) in ProviderPresets.ALL.withIndex()) {
+            if (index % 2 == 0) {
+                presetRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                }
+                content.addView(presetRow, ui.matchWrap(topDp = 6))
+            }
+            presetRow.addView(
+                ui.button(preset.displayName) {
+                    addProviderDialog(preset)
+                },
+                LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+                ).apply {
+                    if (index % 2 == 1) setMargins(ui.dp(8), 0, 0, 0)
+                },
+            )
+        }
         currentLabel = ui.label("", 14f, ui.textPrimary, bold = true)
         content.addView(currentLabel, ui.matchWrap(topDp = 12))
         routeLabel = ui.label("", 13f, ui.textSecondary)
@@ -2336,7 +2376,27 @@ private class AccountsDialog(
             return
         }
         val now = System.currentTimeMillis()
-        for (session in current.listSorted()) {
+        // Group by provider so each provider's accounts sit together.
+        var lastProvider: String? = null
+        for (session in current.listSorted()
+            .sortedWith(
+                compareBy<AccountSession> { it.provider.lowercase() }
+                    .thenByDescending { it.lastUsedAt }
+                    .thenBy { it.label.lowercase() },
+            )
+        ) {
+            if (session.provider != lastProvider) {
+                lastProvider = session.provider
+                listRoot.addView(
+                    ui.label(
+                        session.provider,
+                        14f,
+                        ui.textPrimary,
+                        bold = true,
+                    ),
+                    ui.matchWrap(topDp = 12),
+                )
+            }
             listRoot.addView(sessionCard(session, now))
         }
     }
@@ -2399,11 +2459,18 @@ private class AccountsDialog(
             ui.matchWrap(topDp = 3),
         )
 
+        val preset = ProviderPresets.forProvider(session.provider)
         val row1 = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
         }
         row1.addView(
-            ui.button("Switch manually") { switchFlow(session) },
+            if (preset != null) {
+                ui.button("খুলুন / Login") {
+                    openProviderSession(session, preset)
+                }
+            } else {
+                ui.button("Switch manually") { switchFlow(session) }
+            },
             LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
             ),
@@ -2440,16 +2507,30 @@ private class AccountsDialog(
             ),
         )
         row2.addView(
-            ui.button("Delete") {
+            ui.button("মুছুন") {
                 ui.confirmDialog(
-                    title = "Delete from list?",
-                    message = "\"${session.label}\" will be " +
-                        "removed from this list only. The " +
-                        "account itself is not deleted or " +
-                        "signed out.",
-                    confirmText = "Delete",
+                    title = "মুছে ফেলবেন?",
+                    message = "\"${session.label}\" তালিকা থেকে মুছে " +
+                        "যাবে, আর এই app-এ রাখা এর login/session " +
+                        "তথ্যও মুছে যাবে। Account নিজে মুছবে না।",
+                    confirmText = "মুছুন",
                 ) {
-                    mutate { it.remove(session.id) }
+                    // Delete the isolated profile first; only then
+                    // the metadata row. If deletion fails, keep the
+                    // row so the user can retry — never orphan a
+                    // login with no UI path to delete it.
+                    val deleted = preset == null ||
+                        ProviderLoginActivity
+                            .deleteProfileForSession(session.id)
+                    if (deleted) {
+                        mutate { it.remove(session.id) }
+                    } else {
+                        toast(
+                            activity,
+                            "Login তথ্য মোছা যায়নি, তাই তালিকায় " +
+                                "রাখা হলো। আবার চেষ্টা করুন।",
+                        )
+                    }
                 }
             },
             LinearLayout.LayoutParams(
@@ -2474,6 +2555,165 @@ private class AccountsDialog(
         }
         render()
         return true
+    }
+
+    /**
+     * Opaque owner scope for profile names: a short hash of the
+     * signed-in uid (never the uid/email itself), or "local" when
+     * signed out. A different app account therefore gets different
+     * WebView profiles and cannot open this account's logins.
+     */
+    private fun ownerScope(): String {
+        val uid = currentUser()?.uid?.trim().orEmpty()
+        if (uid.isEmpty()) return "local"
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(uid.toByteArray(Charsets.UTF_8))
+        return digest.take(6).joinToString("") { "%02x".format(it) }
+    }
+
+    /** Opens one provider session's isolated login window (manual). */
+    private fun openProviderSession(
+        session: AccountSession,
+        preset: ProviderPreset,
+    ) {
+        val scope = ProviderPresets.ownerScopeOf(session.id)
+        if (scope == null || scope != ownerScope()) {
+            toast(
+                activity,
+                "এই account অন্য app account-এর — সেটিতে sign in " +
+                    "করে খুলুন।",
+            )
+            return
+        }
+        mutate {
+            it.switchManually(session.id, System.currentTimeMillis())
+        }
+        runCatching {
+            activity.startActivity(
+                Intent(activity, ProviderLoginActivity::class.java)
+                    .putExtra(
+                        ProviderLoginActivity.EXTRA_SESSION_ID,
+                        session.id,
+                    )
+                    .putExtra(
+                        ProviderLoginActivity.EXTRA_LABEL,
+                        session.label,
+                    )
+                    .putExtra(
+                        ProviderLoginActivity.EXTRA_PROVIDER_ID,
+                        preset.id,
+                    )
+            )
+        }.onFailure { toast(activity, "Login window খোলা যায়নি।") }
+    }
+
+    /**
+     * Add one provider account: label + purpose only, then open
+     * its isolated login window so the user logs in on the
+     * provider's own page. No password is asked for here.
+     */
+    private fun addProviderDialog(preset: ProviderPreset) {
+        if (corrupt) {
+            toast(activity, "Account list is unreadable; nothing changed.")
+            return
+        }
+        if (preset.webViewLoginBlocked) {
+            // No row is created for a login that cannot happen here.
+            val dialog = AlertDialog.Builder(activity)
+                .setTitle(preset.displayName)
+                .setMessage(preset.noteBn ?: "")
+                .setPositiveButton("Browser-এ খুলুন") { _, _ ->
+                    runCatching {
+                        activity.startActivity(
+                            Intent(
+                                Intent.ACTION_VIEW,
+                                Uri.parse(preset.startUrl),
+                            ),
+                        )
+                    }
+                }
+                .setNegativeButton("বাতিল", null)
+                .show()
+            FeaturesUi.track(dialog)
+            return
+        }
+        if (!ProviderLoginActivity.multiProfileSupported()) {
+            toast(
+                activity,
+                "এই ফোনের WebView আলাদা account-এর login আলাদা " +
+                    "রাখতে পারে না, তাই এখানে login যোগ করা হয়নি।",
+            )
+            return
+        }
+        if (currentUser() == null) {
+            toast(
+                activity,
+                "আগে app-এ sign in করুন, তারপর provider login " +
+                    "যোগ করুন।",
+            )
+            return
+        }
+        val content = ui.contentRoot()
+        content.addView(
+            ui.label(
+                "${preset.displayName} account যোগ হচ্ছে। শুধু নাম " +
+                    "লিখুন — password এখানে নয়, পরের page-এ " +
+                    "${preset.displayName}-এর নিজের site-এ দেবেন।" +
+                    (preset.noteBn?.let { "\n\n$it" } ?: ""),
+                13f,
+                ui.warning,
+            ),
+            ui.matchWrap(),
+        )
+        val labelInput = ui.edit("Label (e.g. ${preset.displayName} 1)")
+            .apply { setText(preset.displayName) }
+        val purposeInput = ui.edit("Purpose (optional)")
+        content.addView(labelInput, ui.matchWrap(topDp = 10))
+        content.addView(purposeInput, ui.matchWrap(topDp = 8))
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle("${preset.displayName} account")
+            .setView(ui.rootScroll(content))
+            .setPositiveButton("যোগ করে login খুলুন", null)
+            .setNegativeButton("বাতিল", null)
+            .show()
+        FeaturesUi.track(dialog)
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            ?.setOnClickListener {
+                val now = System.currentTimeMillis()
+                // Owner scope embedded in the id: profile names
+                // hash the full id, so logins stay with this app
+                // account even after sign-out/sign-in cycles.
+                val id = "acct-" + ownerScope() + "-" +
+                    UUID.randomUUID().toString().replace("-", "").take(12)
+                var result: AddSessionResult? = null
+                val saved = mutate { reg ->
+                    result = reg.createAndAdd(
+                        id = id,
+                        label = labelInput.text.toString(),
+                        provider = preset.displayName,
+                        purpose = purposeInput.text.toString(),
+                        now = now,
+                    )
+                }
+                when (result) {
+                    AddSessionResult.ADDED -> if (saved) {
+                        dialog.dismiss()
+                        val session = registry?.get(id)
+                        if (session != null) {
+                            openProviderSession(session, preset)
+                        }
+                    }
+                    AddSessionResult.ACCOUNT_CAP_REACHED -> toast(
+                        activity,
+                        "List is full (max " +
+                            "${MultiAccountRegistry.MAX_ACCOUNTS}).",
+                    )
+                    else -> toast(
+                        activity,
+                        "নামটা ঠিক করে লিখুন — খালি বা বেশি লম্বা হবে না।",
+                    )
+                }
+            }
     }
 
     /**
