@@ -574,9 +574,16 @@ class MultiAccountSessionsTest {
         assertNull(
             MultiAccountCodec.decode("MAS1\nactive=\ncount=2\n$line\n$line")
         )
-        // Nine accounts exceed the cap even in stored form.
-        val nine = (1..9).joinToString("\n") { "s$it\tlabel\texample\t\t1000\t1000\tOK\t" }
-        assertNull(MultiAccountCodec.decode("MAS1\nactive=\ncount=9\n$nine"))
+        // Over-cap accounts are rejected even in stored form.
+        val overCap = MultiAccountRegistry.MAX_ACCOUNTS + 1
+        val many = (1..overCap).joinToString("\n") {
+            "s$it\tlabel\texample\t\t1000\t1000\tOK\t"
+        }
+        assertNull(
+            MultiAccountCodec.decode(
+                "MAS1\nactive=\ncount=$overCap\n$many",
+            ),
+        )
         // Invalid label inside stored form (blank after unescape).
         val blankLabel = "MAS1\nactive=\ncount=1\n" +
             "a\t\texample\t\t1000\t1000\tOK\t"
