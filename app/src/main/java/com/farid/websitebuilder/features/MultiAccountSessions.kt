@@ -254,9 +254,7 @@ class MultiAccountRegistry(
     }
 
     companion object {
-        // 24: several accounts per provider across 8 presets, while
-        // still bounding on-disk WebView profile growth.
-        const val MAX_ACCOUNTS = 24
+        const val MAX_ACCOUNTS = 8
     }
 }
 

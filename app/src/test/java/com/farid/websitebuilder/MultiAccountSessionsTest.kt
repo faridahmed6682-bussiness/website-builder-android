@@ -574,16 +574,9 @@ class MultiAccountSessionsTest {
         assertNull(
             MultiAccountCodec.decode("MAS1\nactive=\ncount=2\n$line\n$line")
         )
-        // Over-cap accounts are rejected even in stored form.
-        val overCap = MultiAccountRegistry.MAX_ACCOUNTS + 1
-        val many = (1..overCap).joinToString("\n") {
-            "s$it\tlabel\texample\t\t1000\t1000\tOK\t"
-        }
-        assertNull(
-            MultiAccountCodec.decode(
-                "MAS1\nactive=\ncount=$overCap\n$many",
-            ),
-        )
+        // Nine accounts exceed the cap even in stored form.
+        val nine = (1..9).joinToString("\n") { "s$it\tlabel\texample\t\t1000\t1000\tOK\t" }
+        assertNull(MultiAccountCodec.decode("MAS1\nactive=\ncount=9\n$nine"))
         // Invalid label inside stored form (blank after unescape).
         val blankLabel = "MAS1\nactive=\ncount=1\n" +
             "a\t\texample\t\t1000\t1000\tOK\t"
@@ -600,7 +593,7 @@ class MultiAccountSessionsTest {
         }
         try {
             MultiAccountCodec.encode(
-                (1..MultiAccountRegistry.MAX_ACCOUNTS + 1).map { session("s$it") },
+                (1..9).map { session("s$it") },
                 null,
             )
             fail("cap overflow must be rejected")
@@ -619,7 +612,7 @@ class MultiAccountSessionsTest {
     fun registryConstructorRejectsDuplicatesCapAndMissingActive() {
         val bad = listOf<() -> MultiAccountRegistry>(
             { MultiAccountRegistry(listOf(session("a"), session("a"))) },
-            { MultiAccountRegistry((1..MultiAccountRegistry.MAX_ACCOUNTS + 1).map { session("s$it") }) },
+            { MultiAccountRegistry((1..9).map { session("s$it") }) },
             { MultiAccountRegistry(listOf(session("a")), initialActiveId = "nope") },
         )
         for (make in bad) {

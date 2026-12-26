@@ -268,9 +268,12 @@ android {
     }
 
     signingConfigs {
-        // No custom debug keystore: it was gitignored/absent, so
-        // assembleDebug failed on a fresh clone. The built-in
-        // "debug" config auto-creates ~/.android/debug.keystore.
+        create("debugConfig") {
+            storeFile = file("${rootDir}/debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
         if (hasPinnedSigning) {
             create("pinned") {
                 storeFile = file(pinnedKeystorePath!!)
@@ -284,7 +287,7 @@ android {
 
     buildTypes {
         debug {
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("debugConfig")
             // Google test ad IDs in debug: never serve/click real ads
             // while testing. Release keeps the owner's real IDs.
             manifestPlaceholders["admobAppId"] =
@@ -360,18 +363,16 @@ dependencies {
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("androidx.drawerlayout:drawerlayout:1.2.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
-    // lifecycle-service removed: no LifecycleService usage anywhere.
-    // androidx.webkit is used only for provider login profiles
-    // (features/ProviderLoginActivity).
+    // lifecycle-service and androidx.webkit removed: no LifecycleService and
+    // no androidx.webkit usage anywhere (WebView/CookieManager are framework
+    // android.webkit). R8 stripped them from release anyway; this also
+    // shrinks debug APKs and the dependency graph.
     implementation("androidx.work:work-runtime-ktx:2.9.1")
     // S9: Custom Tabs for the OAuth sign-in launch only
     // (ConnectorsUi ConnectorOAuth.launch). Browsers without a
     // Custom Tabs provider fall back to a plain ACTION_VIEW by
     // the library itself; the redirect handling is unchanged.
     implementation("androidx.browser:browser:1.7.0")
-    // Provider-wise login sessions: isolated WebView profile per
-    // account (ProfileStore / MULTI_PROFILE). No cookie import.
-    implementation("androidx.webkit:webkit:1.12.1")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
