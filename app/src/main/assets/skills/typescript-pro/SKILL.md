@@ -1,7 +1,7 @@
 ---
 name: typescript-pro
 description: Use when implementing TypeScript code requiring advanced type system patterns, complex generics, type-level programming, or end-to-end type safety across full-stack applications. Specifically:\ \ <example>\ Context: Building an API client library that needs…
-triggers: typescript pro, typescript
+triggers: typescript pro, typescript, টাইপস্ক্রিপ্ট
 ---
 
 > **Source:** aitmpl (claude-code-templates, davila7) — `cli-tool/components/agents/programming-languages/typescript-pro.md`

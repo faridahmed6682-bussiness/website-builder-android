@@ -1,7 +1,7 @@
 ---
 name: kotlin-android
 description: Build Android apps with Kotlin: Compose UI, coroutines, architecture components, and Gradle. Use for modern native Android development.
-triggers: kotlin android, kotlin, android
+triggers: kotlin android, kotlin, android, কোটলিন, অ্যান্ড্রয়েড
 ---
 
 > **Source:** ssrjkk/agent-skills — `.claude/skills/mobile/kotlin-android/SKILL.md`

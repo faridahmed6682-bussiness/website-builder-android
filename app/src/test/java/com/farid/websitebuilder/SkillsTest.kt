@@ -149,8 +149,9 @@ class SkillsTest {
         // gemini-live-api-dev, gemini-api-cli,
         // gemini-omni-flash-api), ids unique: 675 = the website's
         // 670 registry skills + the app-only core `security`
-        // + the 4 Gemini skills.
-        assertEquals(675, metas.size)
+        // + the 4 Gemini skills + 3 local script-free playbooks
+        // (form-filler, ocr-pro, social-media-manager).
+        assertEquals(678, metas.size)
         for (geminiId in listOf(
             "gemini-api-dev", "gemini-live-api-dev",
             "gemini-api-cli", "gemini-omni-flash-api",

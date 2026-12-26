@@ -1,7 +1,7 @@
 ---
 name: github-actions
 description: Automate CI/CD with GitHub Actions: workflows, jobs, matrices, caching, artifacts, and reusable workflows. Use for build, test, and deploy pipelines.
-triggers: github actions, github, actions, ci/cd
+triggers: github actions, github, actions, ci/cd, গিটহাব অ্যাকশন, সিআই/সিডি, ওয়ার্কফ্লো
 ---
 
 > **Source:** ssrjkk/agent-skills — `.claude/skills/devops/github-actions/SKILL.md`

@@ -1,7 +1,7 @@
 ---
 name: api-integration-specialist
 description: Expert in integrating third-party APIs with proper authentication, error handling, rate limiting, and retry logic. Use when integrating REST APIs, GraphQL endpoints, webhooks, or external services. Specializes in OAuth flows, API key management…
-triggers: api integration specialist, integration, rest, graphql, oauth
+triggers: api integration specialist, integration, rest, graphql, oauth, এপিআই, ওঅথ, ওয়েবহুক, ইন্টিগ্রেশন
 ---
 
 > **Source:** aitmpl (claude-code-templates, davila7) — `cli-tool/components/skills/development/api-integration-specialist/SKILL.md`

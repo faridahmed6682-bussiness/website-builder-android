@@ -1,7 +1,7 @@
 ---
 name: agent-evaluation
 description: Testing and benchmarking LLM agents including behavioral testing, capability assessment, reliability metrics, and production monitoring—where even top agents achieve less than 50% on real-world benchmarks Use when: agent testing, agent evaluation, benchmark…
-triggers: agent evaluation, evaluation, llm
+triggers: agent evaluation, evaluation, llm, এজেন্ট মূল্যায়ন, এজেন্ট টেস্ট, বেঞ্চমার্ক
 ---
 
 > **Source:** aitmpl (claude-code-templates, davila7) — `cli-tool/components/skills/ai-research/agent-evaluation/SKILL.md`

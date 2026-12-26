@@ -1,7 +1,7 @@
 ---
 name: image-generation
 description: Visual asset strategy: choosing between generate_image, inline SVGs, and verified static assets.
-triggers: image, illustration, banner, avatar, logo, icon, generate_image
+triggers: image, illustration, banner, avatar, logo, icon, generate_image, ছবি, ইমেজ, ব্যানার, লোগো
 ---
 
 # Image Generation & Asset Strategy Skill

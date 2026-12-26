@@ -1,7 +1,7 @@
 ---
 name: ai-agents-architect
 description: Expert in designing and building autonomous AI agents. Masters tool use, memory systems, planning strategies, and multi-agent orchestration. Use when: build agent, AI agent, autonomous agent, tool use, function calling.
-triggers: ai agents architect
+triggers: ai agents architect, ai agent, autonomous agent, এআই এজেন্ট, এজেন্ট আর্কিটেক্ট
 ---
 
 > **Source:** aitmpl (claude-code-templates, davila7) — `cli-tool/components/skills/ai-research/ai-agents-architect/SKILL.md`
