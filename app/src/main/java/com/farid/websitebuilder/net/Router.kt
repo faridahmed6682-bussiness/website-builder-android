@@ -594,6 +594,14 @@ class Router(
      * default) when reasoning is not shown to the user, so a
      * reasoning-only reply falls back instead of being treated as
      * visible partial output. Pass a callback only when it renders.
+     *
+     * [explicitOnly] (broadcast/compare): the candidate list is the
+     * gated [explicit] pin ONLY — no fallback chain behind it, so a
+     * comparison answer really came from the chosen provider/model
+     * (key rotation WITHIN that provider/model still applies; a
+     * gated-out or missing pin yields no candidates and the call
+     * fails honestly instead of silently landing elsewhere).
+     * Default false: every existing caller keeps pin-as-preference.
      */
     suspend fun chat(
         task: TaskClass,
@@ -623,6 +631,10 @@ class Router(
         // total as a hard cap; no-total callers keep the legacy
         // extension against the task default.
         allowFirstByteExtension: Boolean = false,
+        // Broadcast/compare strict pin (see KDoc): candidate list
+        // is the explicit pin only. Named-arg callers only past
+        // this point, so inserting here breaks no call site.
+        explicitOnly: Boolean = false,
         onDelta: (String) -> Unit = {},
         onReasoningDelta: ((String) -> Unit)? = null,
         // Pass-5 integration (agents M-1): third arg is the lane's
@@ -668,7 +680,9 @@ class Router(
         fun hasKeys(providerId: String): Boolean =
             hasKeysCache.getOrPut(providerId) { keySource.hasKeys(providerId) }
 
-        val candidates = buildCandidates(task, explicit, preferFree, allowKeyless) {
+        val candidates = buildCandidates(
+            task, explicit, preferFree, allowKeyless, explicitOnly,
+        ) {
             hasKeys(it)
         }
         var attempts = 0
@@ -1810,6 +1824,7 @@ class Router(
         explicit: ModelRef?,
         preferFree: Boolean,
         allowKeyless: Boolean,
+        explicitOnly: Boolean = false,
         hasKeys: (String) -> Boolean,
     ): List<ModelRef> {
         val own = Providers.chainFor(task).filter { hasKeys(it.providerId) }
@@ -1857,10 +1872,15 @@ class Router(
                 !ModelCatalog.isLiveModelId(ref.model) &&
                 Providers.isFreeModel(ref.providerId, ref.model)
         }
-        val withExplicit = if (gatedExplicit != null) {
-            listOf(gatedExplicit) + ordered
-        } else {
-            ordered
+        val withExplicit = when {
+            // Broadcast/compare strict pin: the gated pin is the
+            // ONLY candidate. A gated-out/missing pin means zero
+            // candidates (honest failure), never the fallback
+            // chain — the comparison must not label another
+            // lane's answer as the chosen target's.
+            explicitOnly -> listOfNotNull(gatedExplicit)
+            gatedExplicit != null -> listOf(gatedExplicit) + ordered
+            else -> ordered
         }
         // Pass-4 L4: normalize Gemini ids so google/gemini-x and
         // gemini-x are ONE candidate with one park identity.

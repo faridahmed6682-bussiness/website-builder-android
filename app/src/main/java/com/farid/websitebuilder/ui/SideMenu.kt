@@ -158,6 +158,14 @@ data class SideMenuCallbacks(
      * GitHub Pages / Render deploy). Null = row says so honestly.
      */
     val onOpenProject: (() -> Unit)? = null,
+    /** Open Broadcast compare (features/FeaturesUi dialog). */
+    val onOpenBroadcast: (() -> Unit)? = null,
+    /** Open Notes (features/FeaturesUi dialog). */
+    val onOpenNotes: (() -> Unit)? = null,
+    /** Open Encrypted backup (features/FeaturesUi dialog). */
+    val onOpenBackup: (() -> Unit)? = null,
+    /** Open Accounts (features/FeaturesUi dialog). */
+    val onOpenAccounts: (() -> Unit)? = null,
     /** A space row was tapped (selection + chat filter already applied). */
     val onOpenSpace: ((SideMenuSpace) -> Unit)? = null,
     /** A space was just created via the dialog (already persisted+selected). */
@@ -644,6 +652,10 @@ class SideMenuView(
     private var connectorsRow: View? = null
     private var usageRow: View? = null
     private var projectRow: View? = null
+    private var broadcastRow: View? = null
+    private var notesRow: View? = null
+    private var backupRow: View? = null
+    private var accountsRow: View? = null
 
     init {
         orientation = VERTICAL
@@ -833,6 +845,70 @@ class SideMenuView(
             project,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
                 .apply { setMargins(dp(8), dp(2), dp(8), dp(2)) },
+        )
+
+        // ---- Feature rows (pinned under Project) -----------------------
+        // Broadcast compare / Notes / Encrypted backup / Accounts
+        // (features/FeaturesUi dialogs, wired by MainActivity; no
+        // extra tab). Unwired hosts get an honest toast, like
+        // the Project row above.
+        fun featureRow(
+            glyph: String,
+            tileColor: Int,
+            title: String,
+            subtitle: String,
+            hook: (() -> Unit)?,
+        ): View {
+            val row = actionRow(
+                glyph = glyph,
+                glyphBackground = rounded(tileColor, 10),
+                title = title,
+                subtitle = subtitle,
+                trailing = "›",
+                selected = false,
+            ) {
+                if (hook != null) {
+                    hook()
+                } else {
+                    toast("$title is not linked to this menu yet.")
+                }
+            }
+            addView(
+                row,
+                LayoutParams(
+                    LayoutParams.MATCH_PARENT,
+                    LayoutParams.WRAP_CONTENT,
+                ).apply { setMargins(dp(8), dp(2), dp(8), dp(2)) },
+            )
+            return row
+        }
+        broadcastRow = featureRow(
+            glyph = "📣",
+            tileColor = COLOR_TERTIARY_CONTAINER,
+            title = "Broadcast",
+            subtitle = "Ask 2–4 models, compare answers",
+            hook = callbacks.onOpenBroadcast,
+        )
+        notesRow = featureRow(
+            glyph = "📝",
+            tileColor = COLOR_PRIMARY_CONTAINER,
+            title = "Notes",
+            subtitle = "Your notes, search and pin",
+            hook = callbacks.onOpenNotes,
+        )
+        backupRow = featureRow(
+            glyph = "🔐",
+            tileColor = COLOR_TERTIARY_CONTAINER,
+            title = "Backup",
+            subtitle = "Encrypted backup file",
+            hook = callbacks.onOpenBackup,
+        )
+        accountsRow = featureRow(
+            glyph = "👥",
+            tileColor = COLOR_PRIMARY_CONTAINER,
+            title = "Accounts",
+            subtitle = "Switch account manually",
+            hook = callbacks.onOpenAccounts,
         )
 
         // ---- Scrolling sections ----------------------------------------
@@ -1174,6 +1250,51 @@ class SideMenuView(
                 listOf(
                     "project", "export", "zip", "version",
                     "snapshot", "deploy", "প্রজেক্ট", "জিপ",
+                ),
+            )
+        ) {
+            VISIBLE
+        } else {
+            GONE
+        }
+        broadcastRow?.visibility = if (
+            !searching || keywordMatches(
+                listOf(
+                    "broadcast", "compare", "model", "models",
+                    "তুলনা", "মডেল",
+                ),
+            )
+        ) {
+            VISIBLE
+        } else {
+            GONE
+        }
+        notesRow?.visibility = if (
+            !searching || keywordMatches(
+                listOf("notes", "note", "নোট"),
+            )
+        ) {
+            VISIBLE
+        } else {
+            GONE
+        }
+        backupRow?.visibility = if (
+            !searching || keywordMatches(
+                listOf(
+                    "backup", "encrypted", "restore", "export",
+                    "ব্যাকআপ",
+                ),
+            )
+        ) {
+            VISIBLE
+        } else {
+            GONE
+        }
+        accountsRow?.visibility = if (
+            !searching || keywordMatches(
+                listOf(
+                    "accounts", "account", "switch", "sign in",
+                    "অ্যাকাউন্ট",
                 ),
             )
         ) {

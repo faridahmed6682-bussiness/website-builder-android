@@ -37,8 +37,11 @@ import com.farid.websitebuilder.chat.TurnRequest
 import com.farid.websitebuilder.keys.KeyPool
 import com.farid.websitebuilder.keys.KeyProvider
 import com.farid.websitebuilder.keys.KeyStore
+import com.farid.websitebuilder.net.ChatMessage
 import com.farid.websitebuilder.net.ModelCatalog
+import com.farid.websitebuilder.net.ModelRef
 import com.farid.websitebuilder.net.Providers
+import com.farid.websitebuilder.net.RoutedResult
 import com.farid.websitebuilder.net.Router
 import com.farid.websitebuilder.net.TaskClass
 import com.farid.websitebuilder.skills.SkillStore
@@ -1559,6 +1562,49 @@ class App : Application() {
             if (::instance.isInitialized) {
                 runCatching { instance.router.clearDisabledOnly(keyId) }
             }
+        }
+
+        /**
+         * Broadcast/compare send (features/FeaturesUi): ONE
+         * text-only prompt to ONE explicitly chosen target via
+         * the shared Router singleton — never AgentEngine, no
+         * tools, no chat history, no files. [Router.chat] runs
+         * with `explicitOnly = true`, so the candidate list is
+         * the chosen pin alone and nothing in this app falls
+         * back to another lane or account. Key rotation within
+         * that same provider/model still applies (bounded by
+         * [maxAttempts]).
+         *
+         * One exception the caller must surface honestly: a
+         * site-free pin (`free:<lane>`) is served by the site
+         * server, which may answer from a different upstream
+         * lane than the one requested. The returned
+         * [RoutedResult] provider/model is the lane that
+         * ACTUALLY answered — label answers from that, never
+         * from the requested pin alone.
+         */
+        suspend fun broadcastChat(
+            prompt: String,
+            target: ModelRef,
+            deadlineMs: Long = 75_000L,
+            maxAttempts: Int = 8,
+        ): RoutedResult {
+            check(::instance.isInitialized) {
+                "App is not ready yet — try again in a moment."
+            }
+            val budgetMs = deadlineMs.coerceIn(5_000L, 90_000L)
+            return instance.router.chat(
+                task = TaskClass.CHAT,
+                messages = listOf(ChatMessage.user(prompt)),
+                tools = emptyList(),
+                explicit = target,
+                preferFree = false,
+                allowKeyless = true,
+                maxAttempts = maxAttempts.coerceIn(1, 16),
+                totalDeadlineMs = budgetMs,
+                idleDeadlineMs = budgetMs,
+                explicitOnly = true,
+            )
         }
 
         /**

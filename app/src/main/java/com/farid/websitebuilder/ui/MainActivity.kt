@@ -86,6 +86,7 @@ import com.farid.websitebuilder.core.MessageRole
 import com.farid.websitebuilder.core.Prefs
 import com.farid.websitebuilder.core.Session
 import com.farid.websitebuilder.core.Wiring
+import com.farid.websitebuilder.features.FeaturesUi
 import com.farid.websitebuilder.keys.KeyStore
 import com.farid.websitebuilder.keys.KeysUi
 import com.google.android.material.tabs.TabLayout
@@ -282,6 +283,10 @@ class MainActivity : AppCompatActivity() {
         // belonged to the previous account; spaces themselves are
         // owner-scoped in SpaceStore and reload on its refresh.
         sideMenu?.resetForAccountChange()
+        // Feature dialogs hold the previous account's notes /
+        // registry view and any running broadcast: drop them.
+        // Owner-scoped stores re-read under the new account.
+        FeaturesUi.onAccountChanged()
     }
 
     // Field, so the photo-picker launcher registers before STARTED.
@@ -294,6 +299,40 @@ class MainActivity : AppCompatActivity() {
     private val signInLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result -> onSignInResult(result.data) }
+
+    // Encrypted-backup SAF pickers (features/FeaturesUi). Fields,
+    // so the launchers register before STARTED. Explicit
+    // ACTION_CREATE_DOCUMENT / ACTION_OPEN_DOCUMENT intents are
+    // built in launchBackupCreate/launchBackupOpen below.
+    private val backupCreateLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        FeaturesUi.handleExportUri(
+            this,
+            if (result.resultCode == Activity.RESULT_OK) {
+                result.data?.data
+            } else {
+                null
+            },
+        )
+    }
+
+    private val backupOpenLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        FeaturesUi.handleImportUri(
+            this,
+            if (result.resultCode == Activity.RESULT_OK) {
+                result.data?.data
+            } else {
+                null
+            },
+            launchCreateDocument = { fileName ->
+                launchBackupCreate(fileName)
+            },
+            launchOpenDocument = { launchBackupOpen() },
+        )
+    }
 
     /** Unsent composer text per chat session: in-memory cache only.
      *  The single durable store is the chat workspace via
@@ -2527,6 +2566,24 @@ class MainActivity : AppCompatActivity() {
                     drawer.closeDrawer(Gravity.START)
                     showProjectExport()
                 },
+                // Feature dialogs (features/FeaturesUi): pinned
+                // rows under Project, no extra tab.
+                onOpenBroadcast = {
+                    drawer.closeDrawer(Gravity.START)
+                    FeaturesUi.showBroadcast(this@MainActivity)
+                },
+                onOpenNotes = {
+                    drawer.closeDrawer(Gravity.START)
+                    FeaturesUi.showNotes(this@MainActivity)
+                },
+                onOpenBackup = {
+                    drawer.closeDrawer(Gravity.START)
+                    showFeaturesBackup()
+                },
+                onOpenAccounts = {
+                    drawer.closeDrawer(Gravity.START)
+                    showFeaturesAccounts()
+                },
                 onDeleteChat = { session, onOutcome ->
                     deleteSession(session.id, onOutcome)
                 },
@@ -2649,6 +2706,46 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    /** Encrypted backup dialog with this activity's SAF launchers. */
+    private fun showFeaturesBackup() {
+        FeaturesUi.showBackup(
+            this,
+            launchCreateDocument = { fileName ->
+                launchBackupCreate(fileName)
+            },
+            launchOpenDocument = { launchBackupOpen() },
+        )
+    }
+
+    /**
+     * Accounts dialog: manual switch hands off to the existing
+     * sign-out / Google account-picker flows — never automatic.
+     */
+    private fun showFeaturesAccounts() {
+        FeaturesUi.showAccounts(
+            this,
+            onSignOut = { startSignOut() },
+            onSignIn = { startSignIn() },
+        )
+    }
+
+    private fun launchBackupCreate(fileName: String) {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/octet-stream"
+            putExtra(Intent.EXTRA_TITLE, fileName)
+        }
+        backupCreateLauncher.launch(intent)
+    }
+
+    private fun launchBackupOpen() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        backupOpenLauncher.launch(intent)
+    }
+
     @Deprecated("ProjectExportUi Save-ZIP picker result")
     override fun onActivityResult(
         requestCode: Int,
@@ -2689,6 +2786,12 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     "Off"
                 },
+            // Feature dialogs (features/FeaturesUi), appended so
+            // existing indices stay stable.
+            "Broadcast compare",
+            "Notes",
+            "Encrypted backup",
+            "Accounts",
         )
         trackDialog(AlertDialog.Builder(this)
             .setTitle("Settings")
@@ -2723,6 +2826,10 @@ class MainActivity : AppCompatActivity() {
                     }.onFailure { toast("Couldn't open Settings") }
                     10 -> AdManager.showPrivacyOptions(this)
                     11 -> toggleApproveEdits()
+                    12 -> FeaturesUi.showBroadcast(this)
+                    13 -> FeaturesUi.showNotes(this)
+                    14 -> showFeaturesBackup()
+                    15 -> showFeaturesAccounts()
                 }
             }
             .setNegativeButton(R.string.cancel, null)

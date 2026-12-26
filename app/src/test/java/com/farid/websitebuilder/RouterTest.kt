@@ -186,6 +186,7 @@ private class Harness(
         reasoningEffort: String? = null,
         onDelta: (String) -> Unit = {},
         onReasoningDelta: ((String) -> Unit)? = null,
+        explicitOnly: Boolean = false,
     ): RoutedResult = runBlocking {
         router.chat(
             task = task,
@@ -199,6 +200,7 @@ private class Harness(
             idleDeadlineMs = idleDeadlineMs,
             totalDeadlineMs = totalDeadlineMs,
             reasoningEffort = reasoningEffort,
+            explicitOnly = explicitOnly,
             onDelta = onDelta,
             onReasoningDelta = onReasoningDelta,
         )
@@ -4211,5 +4213,181 @@ class RouterRoutingFixTest {
                 "model:gemini:gemini-3.5-flash-lite", NOW,
             ),
         )
+    }
+}
+
+// ------------------------------------------------- explicitOnly strict pin
+
+class RouterExplicitOnlyTest {
+
+    @Test
+    fun `strict pin failure never falls back to another provider or model`() {
+        // Broadcast/compare: the answer must come from the pinned
+        // provider/model or fail honestly. Groq keys and keyless
+        // lanes are configured as fallback bait; the pinned model
+        // is not the chain head, so other Gemini models are bait
+        // too. Key rotation WITHIN the pin still applies: key 1's
+        // 401 walks to key 2 on the same pinned model, then the
+        // 500 exhausts the turn — exactly the two pinned requests.
+        val harness = Harness(
+            mapOf(
+                Providers.GEMINI.id to listOf(geminiKey(1), geminiKey(2)),
+                Providers.GROQ.id to listOf(key(Providers.GROQ.id, "fake-groq-key-1")),
+            ),
+        )
+        harness.transport.enqueue(401, errorJson("invalid api key"))
+        harness.transport.enqueue(500, errorJson("boom"))
+        // Bait: a fallback would consume this and succeed.
+        harness.transport.enqueue(200, sseReply("fallback bait"))
+
+        val e = assertThrows(NoProviderAvailableException::class.java) {
+            harness.chat(
+                explicit = ModelRef(Providers.GEMINI.id, "gemini-3.1-flash-lite"),
+                explicitOnly = true,
+                allowKeyless = true,
+            )
+        }
+
+        assertEquals(2, e.attempts)
+        assertEquals(500, e.lastError?.httpStatus)
+        assertEquals(2, harness.transport.requests.size)
+        assertEquals(
+            listOf("Bearer fake-gemini-key-1", "Bearer fake-gemini-key-2"),
+            harness.transport.requests.map { it.authorization },
+        )
+        for (request in harness.transport.requests) {
+            assertTrue(
+                request.url.contains("generativelanguage.googleapis.com"),
+            )
+            assertTrue(request.body.contains("gemini-3.1-flash-lite"))
+            assertFalse(request.body.contains("gemini-3.5-flash-lite"))
+            assertFalse(request.url.contains("api.groq.com"))
+            assertFalse(request.url.contains("onrender.com/api/free"))
+        }
+    }
+
+    @Test
+    fun `strict pin success serves exactly the pinned model`() {
+        val harness = Harness(
+            mapOf(
+                Providers.GEMINI.id to listOf(geminiKey(1)),
+                Providers.GROQ.id to listOf(key(Providers.GROQ.id, "fake-groq-key-1")),
+            ),
+        )
+        harness.transport.enqueue(200, sseReply("pinned answer"))
+
+        val result = harness.chat(
+            explicit = ModelRef(Providers.GROQ.id, "openai/gpt-oss-20b"),
+            explicitOnly = true,
+            allowKeyless = true,
+        )
+
+        assertEquals("pinned answer", result.result.content)
+        assertEquals(Providers.GROQ.id, result.providerId)
+        assertEquals("openai/gpt-oss-20b", result.model)
+        assertEquals(1, result.attempts)
+        assertEquals(1, harness.transport.requests.size)
+        assertTrue(
+            harness.transport.requests.single().url.contains("api.groq.com"),
+        )
+    }
+
+    @Test
+    fun `default explicit pin still falls back when it fails`() {
+        // explicitOnly defaults to false: the pin is a preference,
+        // tried first, and the normal chain serves behind it.
+        val harness = Harness(
+            mapOf(
+                Providers.GEMINI.id to listOf(geminiKey(1)),
+                Providers.GROQ.id to listOf(key(Providers.GROQ.id, "fake-groq-key-1")),
+            ),
+        )
+        harness.transport.enqueue(500, errorJson("groq boom"))
+        harness.transport.enqueue(200, sseReply("gemini answer"))
+
+        val result = harness.chat(
+            explicit = ModelRef(Providers.GROQ.id, "openai/gpt-oss-20b"),
+            explicitOnly = false,
+        )
+
+        assertEquals("gemini answer", result.result.content)
+        assertEquals(Providers.GEMINI.id, result.providerId)
+        assertEquals(2, result.attempts)
+        assertEquals(2, harness.transport.requests.size)
+        assertTrue(harness.transport.requests[0].url.contains("api.groq.com"))
+        assertTrue(
+            harness.transport.requests[0].body.contains("openai/gpt-oss-20b"),
+        )
+        assertTrue(
+            harness.transport.requests[1].url
+                .contains("generativelanguage.googleapis.com"),
+        )
+    }
+
+    @Test
+    fun `gated-out strict pin makes zero requests`() {
+        // Every gate that drops an explicit pin must, under
+        // explicitOnly, fail with no candidates — never fall
+        // through to the chain behind it. Each harness is armed
+        // with a success bait a fallback would consume.
+        val geminiKeys = mapOf(Providers.GEMINI.id to listOf(geminiKey(1)))
+        val cases: List<Pair<Harness, () -> RoutedResult>> = listOf(
+            // Paid model on a free-only gate.
+            Harness(geminiKeys).let { harness ->
+                harness.transport.enqueue(200, sseReply("bait"))
+                harness to {
+                    harness.chat(
+                        explicit = ModelRef(
+                            Providers.GEMINI.id,
+                            "gemini-3.1-pro-preview",
+                        ),
+                        explicitOnly = true,
+                        allowKeyless = false,
+                    )
+                }
+            },
+            // Keyless lane while keyless is disallowed.
+            Harness(geminiKeys).let { harness ->
+                harness.transport.enqueue(200, sseReply("bait"))
+                harness to {
+                    harness.chat(
+                        explicit = ModelRef(Providers.KILO.id, "kilo-auto/free"),
+                        explicitOnly = true,
+                        allowKeyless = false,
+                    )
+                }
+            },
+            // Unknown provider.
+            Harness(geminiKeys).let { harness ->
+                harness.transport.enqueue(200, sseReply("bait"))
+                harness to {
+                    harness.chat(
+                        explicit = ModelRef("no-such-provider", "m"),
+                        explicitOnly = true,
+                        allowKeyless = true,
+                    )
+                }
+            },
+            // No pin at all.
+            Harness(geminiKeys).let { harness ->
+                harness.transport.enqueue(200, sseReply("bait"))
+                harness to {
+                    harness.chat(
+                        explicit = null,
+                        explicitOnly = true,
+                        allowKeyless = true,
+                    )
+                }
+            },
+        )
+
+        for ((harness, call) in cases) {
+            val e = assertThrows(NoProviderAvailableException::class.java) {
+                call()
+            }
+            assertEquals(0, e.attempts)
+            assertNull(e.lastError)
+            assertTrue(harness.transport.requests.isEmpty())
+        }
     }
 }
