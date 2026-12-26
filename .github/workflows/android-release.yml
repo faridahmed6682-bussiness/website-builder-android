@@ -238,7 +238,16 @@ jobs:
       - name: Assemble debug APK
         if: matrix.variant == 'Debug'
         run: |
-          set -o pipefail
+          set -euo pipefail
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
           gradle ":app:assembleDebug" --stacktrace 2>&1 | tee /tmp/gradle-assemble-debug.log
       - name: Unit tests (${{ matrix.variant }} variant)
         env:

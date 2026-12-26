@@ -3057,7 +3057,7 @@ private class AccountsDialog(
         FeaturesUi.track(confirm)
     }
 
-    private fun addDialog(preset: ProviderPreset?) {
+    private fun addDialog(preset: MultiAccountProviderPreset?) {
         if (corrupt) {
             toast(activity, "Account list is unreadable; nothing changed.")
             return

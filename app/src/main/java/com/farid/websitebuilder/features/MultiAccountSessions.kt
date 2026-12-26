@@ -271,7 +271,7 @@ class MultiAccountRegistry(
  * `disallowed_useragent` block and may prefer importing `cookies.txt` into
  * that account's own profile.
  */
-data class ProviderPreset(
+data class MultiAccountProviderPreset(
     val id: String,
     val displayName: String,
     val startUrl: String,
@@ -283,50 +283,50 @@ object MultiAccountPresets {
     const val APP_GOOGLE_PROVIDER = "Google"
     const val APP_GOOGLE_PURPOSE = "Current signed-in account"
 
-    val MUSE = ProviderPreset(
+    val MUSE = MultiAccountProviderPreset(
         id = "muse",
         displayName = "Muse",
         startUrl = "https://muse.ai",
         usesGoogleSso = false,
     )
-    val CHATGPT = ProviderPreset(
+    val CHATGPT = MultiAccountProviderPreset(
         id = "chatgpt",
         displayName = "ChatGPT",
         startUrl = "https://chatgpt.com",
         usesGoogleSso = true,
     )
-    val CLAUDE = ProviderPreset(
+    val CLAUDE = MultiAccountProviderPreset(
         id = "claude",
         displayName = "Claude",
         startUrl = "https://claude.ai",
         usesGoogleSso = true,
     )
-    val GEMINI = ProviderPreset(
+    val GEMINI = MultiAccountProviderPreset(
         id = "gemini",
         displayName = "Gemini",
         startUrl = "https://gemini.google.com",
         usesGoogleSso = true,
     )
-    val DEEPSEEK = ProviderPreset(
+    val DEEPSEEK = MultiAccountProviderPreset(
         id = "deepseek",
         displayName = "DeepSeek",
         startUrl = "https://chat.deepseek.com",
         usesGoogleSso = true,
     )
-    val GROK = ProviderPreset(
+    val GROK = MultiAccountProviderPreset(
         id = "grok",
         displayName = "Grok",
         startUrl = "https://grok.com",
         usesGoogleSso = true,
     )
-    val PERPLEXITY = ProviderPreset(
+    val PERPLEXITY = MultiAccountProviderPreset(
         id = "perplexity",
         displayName = "Perplexity",
         startUrl = "https://www.perplexity.ai",
         usesGoogleSso = true,
     )
 
-    val all: List<ProviderPreset> = listOf(
+    val all: List<MultiAccountProviderPreset> = listOf(
         MUSE,
         CHATGPT,
         CLAUDE,
@@ -336,13 +336,13 @@ object MultiAccountPresets {
         PERPLEXITY,
     )
 
-    fun findById(id: String?): ProviderPreset? {
+    fun findById(id: String?): MultiAccountProviderPreset? {
         val needle = id?.trim()?.lowercase().orEmpty()
         if (needle.isEmpty()) return null
         return all.firstOrNull { it.id == needle }
     }
 
-    fun findByProvider(provider: String?): ProviderPreset? {
+    fun findByProvider(provider: String?): MultiAccountProviderPreset? {
         val needle = MultiAccountValidation.normalizeProvider(provider.orEmpty()).lowercase()
         if (needle.isEmpty()) return null
         return all.firstOrNull {
@@ -413,7 +413,7 @@ object MultiAccountPresets {
 
     /** Generates a clean default label like "ChatGPT #2" for a preset. */
     fun nextPresetLabel(
-        preset: ProviderPreset,
+        preset: MultiAccountProviderPreset,
         existingSessions: List<AccountSession>,
     ): String {
         val count = existingSessions.count {
