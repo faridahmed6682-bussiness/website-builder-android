@@ -74,6 +74,7 @@ import com.farid.websitebuilder.chat.ProjectVersions
 import com.farid.websitebuilder.chat.SessionStore
 import com.farid.websitebuilder.chat.ConfirmationOutcome
 import com.farid.websitebuilder.chat.DetailedConfirmationHandler
+import com.farid.websitebuilder.chat.McpApprovalLabels
 import com.farid.websitebuilder.chat.ToolConfirmationRequest
 import com.farid.websitebuilder.connectors.ConnectorConfig
 import com.farid.websitebuilder.connectors.ConnectorOAuth
@@ -3528,9 +3529,17 @@ class MainActivity : AppCompatActivity() {
                         "\n\nনা বললে এটি করা হবে না।",
                     )
                 }
+                // MCP merge/deploy/SQL/payment is not a delete:
+                // generic Bengali approval wording for those
+                // (detected from tool name + detail), exact
+                // delete wording only for real deletes.
+                val mcpTitle = McpApprovalLabels.title(
+                    request.toolName, request.detail,
+                )
                 val dialog = AlertDialog.Builder(this@MainActivity)
                     .setTitle(
                         when {
+                            mcpTitle != null -> mcpTitle
                             isDelete -> "ডিলিট করবেন?"
                             isMoveOverwrite ->
                                 "আগের ফাইলটি ডিলিট করে বদলে দেবেন?"
@@ -3540,16 +3549,18 @@ class MainActivity : AppCompatActivity() {
                                 "আগের ফাইল ডিলিট করে ইমপোর্ট করবেন?"
                             isScreenshotOverwrite ->
                                 "আগের ফাইল ডিলিট করে স্ক্রিনশট বসাবেন?"
-                            else -> "ডিলিট করবেন?"
+                            else -> "এই কাজটি করতে অনুমতি দেবেন?"
                         },
                     )
                     .setMessage(message)
                     .setPositiveButton(
                         when {
+                            mcpTitle != null -> "হ্যাঁ, অনুমতি দিলাম"
                             isMoveOverwrite || isImportOverwrite ||
                                 isScreenshotOverwrite -> "হ্যাঁ, বদলে দিন"
                             isCancelReminder -> "হ্যাঁ, বাতিল করুন"
-                            else -> "হ্যাঁ, ডিলিট করুন"
+                            isDelete -> "হ্যাঁ, ডিলিট করুন"
+                            else -> "হ্যাঁ, অনুমতি দিলাম"
                         },
                     ) { _, _ ->
                         // Re-check at approval time, not just show

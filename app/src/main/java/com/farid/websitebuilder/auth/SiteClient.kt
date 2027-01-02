@@ -11,6 +11,7 @@ import com.google.firebase.auth.FirebaseAuth
 import com.farid.websitebuilder.net.Http
 import com.farid.websitebuilder.net.readSseEvents
 import java.io.IOException
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
@@ -200,6 +201,22 @@ class SiteClient internal constructor(
         val description: String?,
         /** JSON Schema object text, or null when the site sent none. */
         val schemaJson: String?,
+    )
+
+    /**
+     * One pending MCP control request awaiting the owner's
+     * approve/deny on the site backend (GET
+     * /api/mcp/control/pending). [preview] is server text for
+     * display only, capped at parse time; [expiresAt] is the
+     * server's expiry stamp verbatim (ISO text or epoch), or
+     * null when the server sent none. Approving is always an
+     * explicit user tap — nothing here auto-decides.
+     */
+    data class McpControlRequest(
+        val requestId: String,
+        val name: String,
+        val preview: String,
+        val expiresAt: String?,
     )
 
     /** One file shipped to the worker build verify. */
@@ -801,8 +818,14 @@ class SiteClient internal constructor(
     //     -> 200 { tools: FunctionDeclaration[] }
     //        ({ name, description?, parametersJsonSchema,
     //           responseJsonSchema? })
-    //   POST /api/mcp/tools/call  { name, args, userMessage }
+    //   POST /api/mcp/tools/call
+    //     { name, args, userMessage, requestId }
     //     -> 200 { content, structuredContent? } | { error }
+    //   GET  /api/mcp/control/pending
+    //     -> 200 { requests: [{ requestId, name, preview,
+    //          expiresAt }] }
+    //   POST /api/mcp/control/decide { requestId, decision }
+    //     decision is "approve" or "deny" (owner tap only)
     // [userMessage] is the user's ORIGINAL words for the turn,
     // verbatim — never a model paraphrase, never truncated here
     // (the site 413s over MAX_MCP_USER_MESSAGE_CHARS rather than
@@ -911,6 +934,11 @@ class SiteClient internal constructor(
                 "name" to name,
                 "args" to args,
                 "userMessage" to userMessage,
+                // Fresh UUID per attempt: the site can bind a
+                // pending control/approval request to exactly
+                // this call and dedupe a repeated delivery.
+                // Never reused across calls, never a secret.
+                "requestId" to UUID.randomUUID().toString(),
             ),
         )
         val request = mcpRequestBuilder(
@@ -941,6 +969,161 @@ class SiteClient internal constructor(
                 e,
             )
         }
+    }
+
+    /**
+     * Pending MCP control requests for [expectedUid] (GET
+     * /api/mcp/control/pending): calls the site is holding for
+     * the owner's explicit approve/deny. Same account pinning
+     * as every MCP call (pairing + Firebase Bearer, asserted
+     * before and after the token fetch); signed out / account
+     * switched / unlinked fails closed locally. A malformed
+     * entry is dropped — it can never be approved unseen —
+     * and a non-empty list with NO readable entry is an
+     * unreadable-list error, never a silent "nothing pending".
+     */
+    suspend fun mcpControlPending(
+        expectedUid: String,
+    ): List<McpControlRequest> = withContext(Dispatchers.IO) {
+        val request = mcpRequestBuilder(
+            "/api/mcp/control/pending", expectedUid,
+        ).get().build()
+        try {
+            executeJson(request) { _, json ->
+                val raw = json["requests"] as? List<*>
+                    ?: throw SiteMcpException(
+                        "The site sent an unreadable MCP " +
+                            "pending list.",
+                    )
+                val capped = raw.take(MAX_MCP_CONTROL_REQUESTS)
+                val parsed = capped
+                    .mapNotNull { parseMcpControlRequest(it) }
+                if (capped.isNotEmpty() && parsed.isEmpty()) {
+                    throw SiteMcpException(
+                        "The site sent an unreadable MCP " +
+                            "pending list.",
+                    )
+                }
+                parsed
+            }
+        } catch (e: SiteMcpException) {
+            throw e
+        } catch (e: SiteException) {
+            throw SiteMcpException(
+                e.message ?: "MCP pending list failed.", e,
+            )
+        }
+    }
+
+    /**
+     * Decide one pending MCP control request (POST
+     * /api/mcp/control/decide { requestId, decision }, decision
+     * "approve" when [approve] else "deny"). Owner-tap only:
+     * callers must never invoke this from a model turn. Single
+     * attempt, never auto-retried — a lost reply may mean the
+     * decision already landed, so the caller re-reads the
+     * pending list instead of re-deciding blind. A malformed
+     * [requestId] refuses locally, before any request leaves.
+     */
+    suspend fun mcpControlDecide(
+        requestId: String,
+        approve: Boolean,
+        expectedUid: String,
+    ): Unit = withContext(Dispatchers.IO) {
+        if (!MCP_CONTROL_REQUEST_ID_RE.matches(requestId)) {
+            throw SiteMcpException(
+                "That MCP request id is not one the site " +
+                    "issued; no decision was sent.",
+            )
+        }
+        val body = SiteJson.stringify(
+            mapOf(
+                "requestId" to requestId,
+                "decision" to if (approve) "approve" else "deny",
+            ),
+        )
+        val request = mcpRequestBuilder(
+            "/api/mcp/control/decide", expectedUid,
+        )
+            .post(body.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        try {
+            executeJson(request) { _, json ->
+                // 200 { error } is a refusal, not a decision.
+                (json["error"] as? String)?.let { error ->
+                    throw SiteMcpException(
+                        sanitizeServerError(error)
+                            ?: "The site refused the decision.",
+                    )
+                }
+                if (json.containsKey("error")) {
+                    throw SiteMcpException(
+                        "The site refused the decision.",
+                    )
+                }
+                Unit
+            }
+        } catch (e: SiteMcpException) {
+            throw e
+        } catch (e: SiteException) {
+            throw SiteMcpException(
+                (e.message ?: "MCP decision failed.") +
+                    " The decision may or may not have " +
+                    "reached the server; check the pending " +
+                    "list before deciding again. It was not " +
+                    "retried automatically.",
+                e,
+            )
+        }
+    }
+
+    /** One pending-control entry, strict; null = unreadable. */
+    private fun parseMcpControlRequest(
+        raw: Any?,
+    ): McpControlRequest? {
+        @Suppress("UNCHECKED_CAST")
+        val obj = raw as? Map<String, Any?> ?: return null
+        val requestId = (obj["requestId"] as? String)
+            ?.takeIf { MCP_CONTROL_REQUEST_ID_RE.matches(it) }
+            ?: return null
+        val name = (obj["name"] as? String)
+            ?.takeIf {
+                it.isNotBlank() &&
+                    it.length <= MAX_MCP_TOOL_NAME_CHARS
+            }
+            ?: return null
+        // Preview is display text: absent reads as empty, a
+        // non-string is unreadable (never stringified blind).
+        // A blank-preview entry is KEPT, not dropped, so the
+        // owner can still deny it; ConnectorsUi disables and
+        // refuses approve for it (nothing was shown).
+        val preview = when (val value = obj["preview"]) {
+            null -> ""
+            is String ->
+                if (value.length <= MAX_MCP_CONTROL_PREVIEW_CHARS) {
+                    value
+                } else {
+                    // Never truncate silently: the approver must
+                    // know part of the payload is unseen.
+                    value.take(MAX_MCP_CONTROL_PREVIEW_CHARS) +
+                        "\n… (আরও আছে, পুরোটা দেখানো যায়নি — " +
+                        "নিশ্চিত না হলে অনুমতি দেবেন না)"
+                }
+            else -> return null
+        }
+        val expiresAt = when (val value = obj["expiresAt"]) {
+            null -> null
+            is String -> value.take(MAX_MCP_CONTROL_EXPIRY_CHARS)
+                .takeIf { it.isNotBlank() }
+            is Number -> value.toString()
+            else -> return null
+        }
+        return McpControlRequest(
+            requestId = requestId,
+            name = name,
+            preview = preview,
+            expiresAt = expiresAt,
+        )
     }
 
     /**
@@ -1360,6 +1543,30 @@ class SiteClient internal constructor(
 
         /** Raw declarations read per list: site cap parity. */
         private const val MAX_MCP_DECLARATIONS = 120
+
+        /** Pending control requests read per list. */
+        private const val MAX_MCP_CONTROL_REQUESTS = 50
+
+        /**
+         * Display cap for a pending request's preview. Deliberately
+         * large: the approver must see the FULL payload before
+         * deciding — a small cap silently hid the tail of a call
+         * (the part that can differ from its innocent-looking
+         * head). The UI shows it in a scrollable area; anything
+         * beyond even this cap is marked, never silently cut.
+         */
+        private const val MAX_MCP_CONTROL_PREVIEW_CHARS = 100_000
+
+        /** Display cap for a pending request's expiry stamp. */
+        private const val MAX_MCP_CONTROL_EXPIRY_CHARS = 64
+
+        /**
+         * Control request id shape: the UUID this client sends
+         * on a call (or a server id of the same safe alphabet).
+         * Anything else is never sent back as a decision.
+         */
+        private val MCP_CONTROL_REQUEST_ID_RE =
+            Regex("^[A-Za-z0-9._:-]{1,128}$")
 
         /** The only keys an S3 FunctionDeclaration may carry. */
         private val MCP_DECLARATION_KEYS = setOf(

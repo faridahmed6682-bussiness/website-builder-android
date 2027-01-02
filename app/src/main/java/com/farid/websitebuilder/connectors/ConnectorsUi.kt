@@ -14,6 +14,7 @@ import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -39,6 +40,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
 import com.farid.websitebuilder.R
+import com.farid.websitebuilder.auth.AuthManager
+import com.farid.websitebuilder.auth.SiteClient
 import com.farid.websitebuilder.chat.McpBridgeStatus
 import com.farid.websitebuilder.core.Wiring
 import com.farid.websitebuilder.net.Http
@@ -46,6 +49,10 @@ import okhttp3.Request
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.security.SecureRandom
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
 import java.util.Base64
 
 /**
@@ -155,6 +162,24 @@ fun createConnectorsView(
     // never loop the refresh.
     var mcpRefreshStarted = false
 
+    // MCP control (pending approvals): state lives outside
+    // render() so a status re-render never loses the list or
+    // re-enables a button mid-decision. Null list = not loaded
+    // yet; [mcpPendingUid] pins the list to the account it was
+    // fetched for — an account switch clears it, so one
+    // account's pending previews are never shown to (or decided
+    // by) another. Decisions are owner taps only, one at a
+    // time, never auto-retried.
+    var mcpPending: List<SiteClient.McpControlRequest>? = null
+    var mcpPendingUid: String? = null
+    var mcpPendingError: String? = null
+    var mcpControlBusy = false
+    var mcpPendingStarted = false
+
+    fun mcpCurrentUid(): String? = runCatching {
+        AuthManager.shared(context).currentUser()?.uid
+    }.getOrNull()?.takeIf { it.isNotBlank() }
+
     fun render() {
         // Pass-4 M7: a Client-ID change interrupted after save()
         // (rotation/process death) left a pending-disconnect
@@ -203,6 +228,299 @@ fun createConnectorsView(
             textSize = 13f
             setPadding(0, dp(context, 4), 0, dp(context, 12))
         })
+        // Pending MCP approvals (control): calls the site is
+        // holding for the owner's explicit অনুমতি/না. Loaded
+        // once per view creation; the refresh button re-reads.
+        // Fail-closed: signed out, an unreadable reply, or a
+        // failed decision shows an honest Bengali error and
+        // approves nothing.
+        val pendingUidNow = mcpCurrentUid()
+        if (mcpPendingUid != null && mcpPendingUid != pendingUidNow) {
+            mcpPending = null
+            mcpPendingUid = null
+            mcpPendingError = null
+            mcpPendingStarted = false
+        }
+        fun loadMcpPending() {
+            if (mcpControlBusy) return
+            val uid = mcpCurrentUid()
+            if (uid == null) {
+                mcpPending = null
+                mcpPendingUid = null
+                mcpPendingError =
+                    "সাইন ইন করা নেই — অনুমতির তালিকা আনা যাবে না।"
+                render()
+                return
+            }
+            mcpControlBusy = true
+            render()
+            scope.launch {
+                try {
+                    val fetched = withContext(Dispatchers.IO) {
+                        SiteClient(context.applicationContext)
+                            .mcpControlPending(uid)
+                    }
+                    // Account switched mid-fetch: drop the old
+                    // account's list instead of showing it.
+                    if (mcpCurrentUid() == uid) {
+                        mcpPending = fetched
+                        mcpPendingUid = uid
+                        mcpPendingError = null
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (mcpCurrentUid() == uid) {
+                        mcpPendingError =
+                            "অনুমতির তালিকা আনা যায়নি: " +
+                                (e.message ?: "অজানা সমস্যা")
+                    }
+                } finally {
+                    mcpControlBusy = false
+                    render()
+                }
+            }
+        }
+        fun decideMcpPending(
+            request: SiteClient.McpControlRequest,
+            approve: Boolean,
+        ) {
+            if (mcpControlBusy) return
+            val uid = mcpCurrentUid()
+            if (uid == null || uid != mcpPendingUid) {
+                mcpPending = null
+                mcpPendingUid = null
+                mcpPendingError =
+                    "অ্যাকাউন্ট বদলে গেছে — সিদ্ধান্ত পাঠানো হয়নি।"
+                render()
+                return
+            }
+            // Fail-closed approve guard, re-checked at tap time
+            // (expiry may pass while the list is on screen): a
+            // blank preview or a past/unreadable expiry can
+            // never be approved. Deny stays allowed so the
+            // owner can always refuse such a request.
+            if (approve) {
+                val blockReason =
+                    mcpControlApproveBlockReasonBn(
+                        request, System.currentTimeMillis(),
+                    )
+                if (blockReason != null) {
+                    mcpPendingError = blockReason
+                    render()
+                    return
+                }
+            }
+            mcpControlBusy = true
+            render()
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        SiteClient(context.applicationContext)
+                            .mcpControlDecide(
+                                request.requestId, approve, uid,
+                            )
+                    }
+                    if (mcpCurrentUid() == uid) {
+                        mcpPending = mcpPending.orEmpty()
+                            .filter {
+                                it.requestId != request.requestId
+                            }
+                        mcpPendingError = null
+                    }
+                    toast(
+                        context,
+                        if (approve) {
+                            "অনুমতি দেওয়া হয়েছে।"
+                        } else {
+                            "না বলা হয়েছে — কাজটি করা হবে না।"
+                        },
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // Never auto-retry a decision: it may have
+                    // landed. Keep the row and tell the owner
+                    // to refresh before deciding again.
+                    if (mcpCurrentUid() == uid) {
+                        mcpPendingError =
+                            "সিদ্ধান্ত পাঠানো যায়নি: " +
+                                (e.message ?: "অজানা সমস্যা") +
+                                " আবার দেখুন চেপে তালিকা যাচাই করুন।"
+                    }
+                } finally {
+                    mcpControlBusy = false
+                    render()
+                }
+            }
+        }
+        list.addView(TextView(context).apply {
+            text = "অনুমতির অপেক্ষায় MCP কাজ"
+            textSize = 15f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(context, 4), 0, dp(context, 4))
+        })
+        val pendingError = mcpPendingError
+        val pendingList = mcpPending
+        list.addView(TextView(context).apply {
+            text = when {
+                mcpControlBusy -> "আনা হচ্ছে…"
+                pendingError != null -> pendingError
+                pendingList == null -> "এখনো আনা হয়নি।"
+                pendingList.isEmpty() ->
+                    "অনুমতির অপেক্ষায় কোনো MCP কাজ নেই।"
+                else -> pendingList.size.toString() +
+                    "টি কাজ আপনার সিদ্ধান্তের অপেক্ষায়। " +
+                    "নিশ্চিত হলেই অনুমতি দিন।"
+            }
+            textSize = 13f
+            setPadding(0, dp(context, 2), 0, dp(context, 8))
+        })
+        if (pendingList != null) {
+            for (request in pendingList) {
+                val nowMs = System.currentTimeMillis()
+                val approveBlockReason =
+                    mcpControlApproveBlockReasonBn(request, nowMs)
+                val expiryMs =
+                    mcpControlExpiryEpochMs(request.expiresAt)
+                list.addView(TextView(context).apply {
+                    text = request.name
+                    textSize = 13f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setPadding(0, dp(context, 6), 0, dp(context, 2))
+                })
+                if (request.preview.isNotBlank()) {
+                    // Full payload, never silently truncated: no
+                    // maxLines/ellipsize, and a long preview gets
+                    // its own bounded scrollable area (scrollbar
+                    // always visible) so the whole text is
+                    // reachable without pushing the decision
+                    // buttons off-screen. Short previews wrap.
+                    val previewLong = request.preview.length > 600 ||
+                        request.preview.count { it == '\n' } > 8
+                    if (previewLong) {
+                        list.addView(TextView(context).apply {
+                            text = "পুরো বিবরণ (স্ক্রল করে শেষ পর্যন্ত দেখুন):"
+                            textSize = 12f
+                            setPadding(0, 0, 0, dp(context, 2))
+                        })
+                    }
+                    val previewText = TextView(context).apply {
+                        text = request.preview
+                        textSize = 13f
+                        maxLines = Int.MAX_VALUE
+                        ellipsize = null
+                        setTextIsSelectable(true)
+                        setPadding(
+                            dp(context, 8), dp(context, 6),
+                            dp(context, 8), dp(context, 6),
+                        )
+                    }
+                    list.addView(ScrollView(context).apply {
+                        isVerticalScrollBarEnabled = true
+                        isScrollbarFadingEnabled = false
+                        isNestedScrollingEnabled = true
+                        // Inner scroll must win over the outer
+                        // page ScrollView while touching it.
+                        setOnTouchListener { view, event ->
+                            when (event.actionMasked) {
+                                MotionEvent.ACTION_DOWN,
+                                MotionEvent.ACTION_MOVE ->
+                                    view.parent
+                                        ?.requestDisallowInterceptTouchEvent(
+                                            true,
+                                        )
+                                MotionEvent.ACTION_UP,
+                                MotionEvent.ACTION_CANCEL ->
+                                    view.parent
+                                        ?.requestDisallowInterceptTouchEvent(
+                                            false,
+                                        )
+                            }
+                            false
+                        }
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            if (previewLong) {
+                                dp(context, 240)
+                            } else {
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            },
+                        ).apply { bottomMargin = dp(context, 4) }
+                        addView(previewText)
+                    })
+                } else {
+                    // No preview = nothing was shown to approve:
+                    // say so plainly; approve is disabled below
+                    // and refused in decideMcpPending, deny
+                    // remains available.
+                    list.addView(TextView(context).apply {
+                        text = "বিবরণ নেই — না দেখে অনুমতি " +
+                            "দেওয়া যাবে না। শুধু ‘না’ বলা যাবে।"
+                        textSize = 13f
+                        setPadding(0, 0, 0, dp(context, 4))
+                    })
+                }
+                request.expiresAt?.let { expiresAt ->
+                    list.addView(TextView(context).apply {
+                        text = when {
+                            expiryMs != null && expiryMs <= nowMs ->
+                                "মেয়াদ শেষ হয়ে গেছে: $expiresAt" +
+                                    " — অনুমতি দেওয়া যাবে না।" +
+                                    " শুধু ‘না’ বলা যাবে।"
+                            expiryMs == null ->
+                                "মেয়াদ শেষ: $expiresAt" +
+                                    " (সময় বোঝা যায়নি —" +
+                                    " অনুমতি দেওয়া যাবে না।)"
+                            else -> "মেয়াদ শেষ: $expiresAt"
+                        }
+                        textSize = 13f
+                        setPadding(0, 0, 0, dp(context, 4))
+                    })
+                }
+                val row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                }
+                row.addView(AppCompatButton(context).apply {
+                    text = "অনুমতি দিলাম"
+                    // Blank preview / expired / unreadable
+                    // expiry: approve disabled (decide also
+                    // refuses); the deny button stays enabled.
+                    isEnabled = !mcpControlBusy &&
+                        approveBlockReason == null
+                    layoutParams = LinearLayout.LayoutParams(
+                        0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        1f,
+                    )
+                    setOnClickListener {
+                        decideMcpPending(request, approve = true)
+                    }
+                })
+                row.addView(AppCompatButton(context).apply {
+                    text = "না"
+                    isEnabled = !mcpControlBusy
+                    layoutParams = LinearLayout.LayoutParams(
+                        0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        1f,
+                    )
+                    setOnClickListener {
+                        decideMcpPending(request, approve = false)
+                    }
+                })
+                list.addView(row)
+            }
+        }
+        list.addView(AppCompatButton(context).apply {
+            text = "আবার দেখুন"
+            isEnabled = !mcpControlBusy
+            setOnClickListener { loadMcpPending() }
+        })
+        if (!mcpPendingStarted) {
+            mcpPendingStarted = true
+            loadMcpPending()
+        }
         if (!mcpRefreshStarted) {
             mcpRefreshStarted = true
             scope.launch {
@@ -242,6 +560,68 @@ fun createConnectorsView(
         }
     })
     return scroll
+}
+
+/**
+ * Expiry stamp of a pending MCP control request as epoch ms,
+ * or null when the server sent none or the stamp cannot be
+ * read. Accepts the site shapes: ISO instant/offset text, a
+ * naive ISO date-time (read as UTC — the fail-closed side),
+ * and epoch seconds or milliseconds (numeric text, including
+ * a JSON number stringified by SiteClient). Pure;
+ * unit-tested.
+ */
+internal fun mcpControlExpiryEpochMs(expiresAt: String?): Long? {
+    val raw = expiresAt?.trim()?.takeIf { it.isNotEmpty() }
+        ?: return null
+    raw.toDoubleOrNull()?.let { epoch ->
+        if (!epoch.isFinite()) return null
+        // Seconds vs milliseconds: epoch seconds stay below
+        // 1e11 until the year 5138; milliseconds are ~1.7e12.
+        val ms = if (kotlin.math.abs(epoch) < 100_000_000_000.0) {
+            epoch * 1_000.0
+        } else {
+            epoch
+        }
+        return ms.toLong()
+    }
+    runCatching { Instant.parse(raw).toEpochMilli() }
+        .getOrNull()?.let { return it }
+    runCatching { OffsetDateTime.parse(raw).toInstant() }
+        .getOrNull()?.let { return it.toEpochMilli() }
+    return runCatching {
+        LocalDateTime.parse(raw.replace(' ', 'T'))
+            .toInstant(ZoneOffset.UTC).toEpochMilli()
+    }.getOrNull()
+}
+
+/**
+ * Why approving [request] must be refused at [nowMs], in
+ * Bengali, or null when approval may proceed. Fail-closed: a
+ * blank preview (nothing shown to approve), an expiry already
+ * past, or an expiry stamp that cannot be read all block
+ * approval. Deny is never blocked by this — the caller only
+ * consults it for approve, so such a request can always be
+ * refused. Pure; unit-tested.
+ */
+internal fun mcpControlApproveBlockReasonBn(
+    request: SiteClient.McpControlRequest,
+    nowMs: Long,
+): String? {
+    if (request.preview.isBlank()) {
+        return "বিবরণ নেই — না দেখে অনুমতি দেওয়া যাবে না। " +
+            "শুধু ‘না’ বলা যাবে।"
+    }
+    val expiresAt = request.expiresAt
+    if (expiresAt.isNullOrBlank()) return null
+    val expiryMs = mcpControlExpiryEpochMs(expiresAt)
+        ?: return "মেয়াদের সময় বোঝা যায়নি — অনুমতি " +
+            "দেওয়া যাবে না। শুধু ‘না’ বলা যাবে।"
+    if (expiryMs <= nowMs) {
+        return "মেয়াদ শেষ — অনুমতি দেওয়া যাবে না। " +
+            "শুধু ‘না’ বলা যাবে।"
+    }
+    return null
 }
 
 // Pass-5 L5: in-flight state keyed by connector id OUTSIDE the

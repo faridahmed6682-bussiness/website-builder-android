@@ -1054,3 +1054,47 @@ object McpCardDetail {
         }
     }
 }
+
+/**
+ * Bengali approval-card labels for destructive MCP / payment
+ * actions. A merge, deploy, SQL run or Stripe transfer is NOT a
+ * delete, so the generic delete title/button must never label
+ * it: the user approves what the card actually says. Returns
+ * null for non-MCP, non-payment tools so callers keep their
+ * exact delete/move/cancel wording. Detection reads the tool
+ * name AND the (secret-redacted) detail text, because some
+ * paths surface only the detail (server id + tool name in
+ * [McpCardDetail.detail]).
+ */
+object McpApprovalLabels {
+
+    private val PAYMENT_KEYWORDS = listOf(
+        "stripe", "payment", "transfer_money", "setup_recipient",
+        "convert_currency", "পেমেন্ট", "টাকা পাঠা", "টাকা পাঠানো",
+    )
+
+    private fun isMcp(toolName: String, detail: String): Boolean =
+        toolName.startsWith("mcp_") || detail.contains("MCP")
+
+    private fun isPayment(toolName: String, detail: String): Boolean {
+        val haystack = (toolName + "\n" + detail).lowercase()
+        return PAYMENT_KEYWORDS.any { it in haystack }
+    }
+
+    /** Card title, or null when this is not MCP/payment. */
+    fun title(toolName: String, detail: String): String? = when {
+        isPayment(toolName, detail) ->
+            "পেমেন্ট/টাকা-সংক্রান্ত কাজে অনুমতি দেবেন?"
+        isMcp(toolName, detail) ->
+            "এই MCP কাজটি করতে অনুমতি দেবেন?"
+        else -> null
+    }
+
+    /** Approve-button label, or null when not MCP/payment. */
+    fun approveLabel(toolName: String, detail: String): String? =
+        if (title(toolName, detail) != null) {
+            "হ্যাঁ, অনুমতি দিলাম"
+        } else {
+            null
+        }
+}

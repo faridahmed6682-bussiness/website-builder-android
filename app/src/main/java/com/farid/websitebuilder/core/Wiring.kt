@@ -45,6 +45,7 @@ import com.farid.websitebuilder.chat.ExtraBuildTools
 import com.farid.websitebuilder.chat.GoogleToolHandler
 import com.farid.websitebuilder.chat.MemoryToolExecutor
 import com.farid.websitebuilder.chat.MemoryTools
+import com.farid.websitebuilder.chat.McpApprovalLabels
 import com.farid.websitebuilder.chat.McpToolHandler
 import com.farid.websitebuilder.chat.SiteMcpToolHandler
 import com.farid.websitebuilder.chat.ProjectFiles
@@ -1565,7 +1566,13 @@ object Wiring {
                     ToolConfirmationNotification.confirm(
                         context = context,
                         chatId = request.sessionId,
-                        title = when (request.toolName) {
+                        // MCP merge/deploy/SQL/payment is not
+                        // a delete: generic Bengali approval
+                        // wording (tool name + detail), exact
+                        // delete wording only for real deletes.
+                        title = McpApprovalLabels.title(
+                            request.toolName, request.detail,
+                        ) ?: when (request.toolName) {
                             "move_file" ->
                                 "আগের ফাইলটি ডিলিট করে বদলে দেবেন?"
                             "cancel_reminder" ->
@@ -1574,14 +1581,21 @@ object Wiring {
                                 "আগের ফাইল ডিলিট করে ইমপোর্ট করবেন?"
                             "browse_screenshot" ->
                                 "আগের ফাইল ডিলিট করে স্ক্রিনশট বসাবেন?"
-                            else -> "ডিলিট করবেন?"
+                            "delete_file", "delete_dir" ->
+                                "ডিলিট করবেন?"
+                            else -> "এই কাজটি করতে অনুমতি দেবেন?"
                         },
                         body = body,
-                        approveLabel = when (request.toolName) {
+                        approveLabel = McpApprovalLabels
+                            .approveLabel(
+                                request.toolName, request.detail,
+                            ) ?: when (request.toolName) {
                             "move_file", "github_import",
                             "browse_screenshot" -> "হ্যাঁ, বদলে দিন"
                             "cancel_reminder" -> "হ্যাঁ, বাতিল করুন"
-                            else -> "হ্যাঁ, ডিলিট করুন"
+                            "delete_file", "delete_dir" ->
+                                "হ্যাঁ, ডিলিট করুন"
+                            else -> "হ্যাঁ, অনুমতি দিলাম"
                         },
                         denyLabel = "না",
                     )

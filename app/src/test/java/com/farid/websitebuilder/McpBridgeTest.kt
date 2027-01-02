@@ -5,6 +5,7 @@ import com.farid.websitebuilder.browser.UntrustedWebFence
 import com.farid.websitebuilder.chat.AgentToolPolicy
 import com.farid.websitebuilder.chat.AgentEngine
 import com.farid.websitebuilder.chat.McpBridgeStatus
+import com.farid.websitebuilder.chat.McpApprovalLabels
 import com.farid.websitebuilder.chat.McpCardDetail
 import com.farid.websitebuilder.chat.McpClassification
 import com.farid.websitebuilder.chat.McpDeclarations
@@ -14,6 +15,7 @@ import com.farid.websitebuilder.chat.TurnRequest
 import com.farid.websitebuilder.chat.originalUserText
 import com.farid.websitebuilder.chat.SiteMcpToolHandler
 import com.farid.websitebuilder.chat.ToolDefs
+import com.farid.websitebuilder.connectors.mcpControlApproveBlockReasonBn
 import com.farid.websitebuilder.core.AgentMode
 import com.farid.websitebuilder.core.Json
 import com.farid.websitebuilder.keys.MemoryPrefs
@@ -31,7 +33,7 @@ import org.junit.Test
 /**
  * Slice S7 app MCP bridge, aligned to the site S3 contract:
  * POST /api/mcp/tools/list {userMessage} -> FunctionDeclarations,
- * POST /api/mcp/tools/call {name,args,userMessage} ->
+ * POST /api/mcp/tools/call {name,args,userMessage,requestId} ->
  * {content}|{error}; reverse-allowlist declaration mapping,
  * original-words threading, snapshot cache, caps, never-advertised
  * fork/Sentry writes, card truncation note, fence stored cap,
@@ -546,7 +548,8 @@ class McpBridgeTest {
                 fake.requests[1].url.encodedPath,
             )
             // Exact S3 bodies: list {userMessage}; call
-            // {name,args,userMessage} — original words verbatim.
+            // {name,args,userMessage,requestId} — original
+            // words verbatim, requestId a fresh UUID.
             val listBody = Json.parseOrNull(fake.bodies[0])!!
                 .asObject()!!
             assertEquals(setOf("userMessage"), listBody.keys)
@@ -557,7 +560,12 @@ class McpBridgeTest {
             val callBody = Json.parseOrNull(fake.bodies[1])!!
                 .asObject()!!
             assertEquals(
-                setOf("name", "args", "userMessage"), callBody.keys,
+                setOf("name", "args", "userMessage", "requestId"),
+                callBody.keys,
+            )
+            // requestId is a real UUID (parse throws otherwise).
+            java.util.UUID.fromString(
+                callBody["requestId"]!!.asStringOrNull(),
             )
             assertEquals(
                 "mcp_github_list_issues",
@@ -1317,4 +1325,260 @@ class McpBridgeTest {
         assertTrue("q" in sentArgs.keys)
         assertTrue(sentArgs["q"]!!.asStringOrNull() == null)
     }
+    @Test
+    fun approvalLabelsAreGenericForMcpAndPayment() {
+        // Merge/deploy/SQL via MCP: never labelled a delete.
+        for (tool in listOf(
+            "mcp_github_merge_pull_request",
+            "mcp_railway_deploy",
+            "mcp_supabase_execute_sql",
+        )) {
+            val title = McpApprovalLabels.title(
+                tool, "এই ধ্বংসাত্মক MCP কাজটি করা হবে",
+            )
+            assertEquals(
+                "এই MCP কাজটি করতে অনুমতি দেবেন?", title,
+            )
+            assertEquals(
+                "হ্যাঁ, অনুমতি দিলাম",
+                McpApprovalLabels.approveLabel(tool, "MCP"),
+            )
+        }
+        // Payment keywords in the detail win over generic MCP.
+        assertEquals(
+            "পেমেন্ট/টাকা-সংক্রান্ত কাজে অনুমতি দেবেন?",
+            McpApprovalLabels.title(
+                "mcp_stripe_transfer_money",
+                "stripe সার্ভারের transfer_money টুল",
+            ),
+        )
+        assertEquals(
+            "পেমেন্ট/টাকা-সংক্রান্ত কাজে অনুমতি দেবেন?",
+            McpApprovalLabels.title(
+                "some_tool", "পেমেন্ট পাঠানো হবে",
+            ),
+        )
+        // Real deletes keep their exact wording (null here).
+        assertNull(
+            McpApprovalLabels.title(
+                "delete_file", "ফাইল ডিলিট হবে",
+            ),
+        )
+        assertNull(
+            McpApprovalLabels.approveLabel("move_file", "বদল"),
+        )
+    }
+
+    @Test
+    fun controlPendingAndDecideUseSiteContract() = runBlocking {
+        val fake = FakeSite(
+            ArrayDeque(
+                listOf(
+                    200 to """{"requests":[{"requestId":"11111111-2222-3333-4444-555555555555","name":"mcp_github_merge_pull_request","preview":"merge PR #7","expiresAt":"2027-01-02T14:00:00Z"},{"requestId":"bad id!","name":"x","preview":"dropped"},{"name":"no-id"}]}""",
+                    200 to """{"ok":true}""",
+                    200 to """{"ok":true}""",
+                ),
+            ),
+        )
+        val site = siteClient(fake)
+        val pending = site.mcpControlPending("uid-1")
+        // Malformed entries are dropped, never approvable.
+        assertEquals(1, pending.size)
+        assertEquals(
+            "11111111-2222-3333-4444-555555555555",
+            pending[0].requestId,
+        )
+        assertEquals(
+            "mcp_github_merge_pull_request", pending[0].name,
+        )
+        assertEquals("merge PR #7", pending[0].preview)
+        assertEquals("2027-01-02T14:00:00Z", pending[0].expiresAt)
+        assertEquals("GET", fake.requests[0].method)
+        assertEquals(
+            "/api/mcp/control/pending",
+            fake.requests[0].url.encodedPath,
+        )
+        site.mcpControlDecide(pending[0].requestId, true, "uid-1")
+        site.mcpControlDecide(pending[0].requestId, false, "uid-1")
+        assertEquals("POST", fake.requests[1].method)
+        assertEquals(
+            "/api/mcp/control/decide",
+            fake.requests[1].url.encodedPath,
+        )
+        val approveBody = Json.parseOrNull(fake.bodies[1])!!
+            .asObject()!!
+        assertEquals(
+            setOf("requestId", "decision"), approveBody.keys,
+        )
+        assertEquals(
+            "approve",
+            approveBody["decision"]!!.asStringOrNull(),
+        )
+        val denyBody = Json.parseOrNull(fake.bodies[2])!!
+            .asObject()!!
+        assertEquals(
+            "deny", denyBody["decision"]!!.asStringOrNull(),
+        )
+    }
+
+    @Test
+    fun controlPreviewKeepsFullPayloadUpToCap() = runBlocking {
+        // The approver must see the full payload: a preview far
+        // beyond the old 1,000-char cap is kept whole (cap is
+        // 100,000), and one beyond the cap is marked as cut,
+        // never silently truncated.
+        val full = "x".repeat(50_000) + "TAIL"
+        val overCap = "y".repeat(100_001)
+        val fake = FakeSite(
+            ArrayDeque(
+                listOf(
+                    200 to """{"requests":[{"requestId":"req-full","name":"mcp_x","preview":"$full"},{"requestId":"req-over","name":"mcp_y","preview":"$overCap"}]}""",
+                ),
+            ),
+        )
+        val pending = siteClient(fake).mcpControlPending("uid-1")
+        assertEquals(2, pending.size)
+        assertEquals(full, pending[0].preview)
+        assertTrue(pending[1].preview.startsWith("y".repeat(100_000)))
+        assertTrue(pending[1].preview.contains("পুরোটা দেখানো যায়নি"))
+    }
+
+    @Test
+    fun controlFailsClosed() = runBlocking {
+        // Unreadable pending shape: error, never "none pending".
+        val badFake = FakeSite(
+            ArrayDeque(
+                listOf(
+                    200 to """{"requests":[{"nope":1}]}""",
+                    200 to """{"error":"refused"}""",
+                ),
+            ),
+        )
+        val badSite = siteClient(badFake)
+        try {
+            badSite.mcpControlPending("uid-1")
+            fail("expected unreadable pending refusal")
+        } catch (e: SiteClient.SiteMcpException) {
+            assertTrue(e.message!!.contains("unreadable"))
+        }
+        // 200 {error} on decide is a refusal, not a decision.
+        try {
+            badSite.mcpControlDecide(
+                "11111111-2222-3333-4444-555555555555",
+                true, "uid-1",
+            )
+            fail("expected decide refusal")
+        } catch (e: SiteClient.SiteMcpException) {
+            assertTrue(e.message!!.contains("refused"))
+        }
+        // Malformed requestId refuses locally: nothing sent.
+        val fake = FakeSite(ArrayDeque())
+        try {
+            siteClient(fake).mcpControlDecide(
+                "bad id!", true, "uid-1",
+            )
+            fail("expected malformed id refusal")
+        } catch (e: SiteClient.SiteMcpException) {
+            assertTrue(e.message!!.contains("no decision"))
+        }
+        assertEquals(0, fake.requests.size)
+        // Account mismatch refuses before any request leaves.
+        try {
+            siteClient(fake).mcpControlPending("other-uid")
+            fail("expected account refusal")
+        } catch (e: SiteClient.SiteMcpException) {
+            assertTrue(e.message!!.contains("account changed"))
+        }
+        assertEquals(0, fake.requests.size)
+    }
+
+    @Test
+    fun controlApproveBlockedForBlankPreviewOrExpiry() {
+        // Fail-closed approve guard: blank preview, past
+        // expiry (ISO, epoch seconds, epoch ms) and an
+        // unreadable expiry all block approval; the guard is
+        // approve-only, so deny remains possible.
+        val nowMs = 1_800_000_000_000L
+        fun request(
+            preview: String,
+            expiresAt: String?,
+        ) = SiteClient.McpControlRequest(
+            "req-1", "mcp_x", preview, expiresAt,
+        )
+        assertTrue(
+            mcpControlApproveBlockReasonBn(
+                request("", null), nowMs,
+            )!!.contains("বিবরণ নেই"),
+        )
+        assertTrue(
+            mcpControlApproveBlockReasonBn(
+                request("  \n ", null), nowMs,
+            )!!.contains("বিবরণ নেই"),
+        )
+        for (past in listOf(
+            "2020-01-01T00:00:00Z",
+            "2020-01-01T06:00:00+06:00",
+            "1577836800",
+            "1577836800000",
+            "not-a-time",
+        )) {
+            val reason = mcpControlApproveBlockReasonBn(
+                request("merge PR #7", past), nowMs,
+            )
+            assertTrue(
+                "expiry $past must block approve",
+                reason != null,
+            )
+        }
+        assertTrue(
+            mcpControlApproveBlockReasonBn(
+                request("merge PR #7", "2020-01-01T00:00:00Z"),
+                nowMs,
+            )!!.contains("মেয়াদ শেষ"),
+        )
+        // Future expiry and no expiry may be approved.
+        assertNull(
+            mcpControlApproveBlockReasonBn(
+                request("merge PR #7", "2030-01-01T00:00:00Z"),
+                nowMs,
+            ),
+        )
+        assertNull(
+            mcpControlApproveBlockReasonBn(
+                request("merge PR #7", "1893456000000"), nowMs,
+            ),
+        )
+        assertNull(
+            mcpControlApproveBlockReasonBn(
+                request("merge PR #7", null), nowMs,
+            ),
+        )
+    }
+
+    @Test
+    fun controlBlankPreviewKeptSoOwnerCanDeny() = runBlocking {
+        // A blank/absent preview is not dropped at parse time:
+        // the row stays listed so the owner can deny it, even
+        // though approve is blocked for it.
+        val fake = FakeSite(
+            ArrayDeque(
+                listOf(
+                    200 to """{"requests":[{"requestId":"req-blank","name":"mcp_x","preview":""},{"requestId":"req-none","name":"mcp_y"}]}""",
+                    200 to """{"ok":true}""",
+                ),
+            ),
+        )
+        val site = siteClient(fake)
+        val pending = site.mcpControlPending("uid-1")
+        assertEquals(2, pending.size)
+        assertEquals("", pending[0].preview)
+        assertEquals("", pending[1].preview)
+        site.mcpControlDecide(pending[0].requestId, false, "uid-1")
+        val denyBody = Json.parseOrNull(fake.bodies[1])!!
+            .asObject()!!
+        assertEquals(
+            "deny", denyBody["decision"]!!.asStringOrNull(),
+        )
+    }
+
 }

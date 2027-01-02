@@ -58,7 +58,9 @@ object ToolConfirmationNotification {
         title: String,
         body: String,
         // Owner order: delete/destructive cards are in Bengali.
-        approveLabel: String = "হ্যাঁ, ডিলিট করুন",
+        // Generic default: a merge/deploy/payment must never
+        // inherit a delete label by omission.
+        approveLabel: String = "হ্যাঁ, অনুমতি দিলাম",
         denyLabel: String = "না",
     ): Outcome {
         val appContext = context.applicationContext
