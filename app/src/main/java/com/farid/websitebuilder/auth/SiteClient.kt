@@ -977,10 +977,11 @@ class SiteClient internal constructor(
      * the owner's explicit approve/deny. Same account pinning
      * as every MCP call (pairing + Firebase Bearer, asserted
      * before and after the token fetch); signed out / account
-     * switched / unlinked fails closed locally. A malformed
-     * entry is dropped — it can never be approved unseen —
-     * and a non-empty list with NO readable entry is an
-     * unreadable-list error, never a silent "nothing pending".
+     * switched / unlinked fails closed locally. The whole
+     * list fails closed as unreadable when it holds more
+     * than [MAX_MCP_CONTROL_REQUESTS] entries or ANY entry
+     * is malformed — never a silent partial list that hides
+     * a pending request from the owner.
      */
     suspend fun mcpControlPending(
         expectedUid: String,
@@ -995,10 +996,15 @@ class SiteClient internal constructor(
                         "The site sent an unreadable MCP " +
                             "pending list.",
                     )
-                val capped = raw.take(MAX_MCP_CONTROL_REQUESTS)
-                val parsed = capped
+                if (raw.size > MAX_MCP_CONTROL_REQUESTS) {
+                    throw SiteMcpException(
+                        "The site sent an unreadable MCP " +
+                            "pending list.",
+                    )
+                }
+                val parsed = raw
                     .mapNotNull { parseMcpControlRequest(it) }
-                if (capped.isNotEmpty() && parsed.isEmpty()) {
+                if (parsed.size != raw.size) {
                     throw SiteMcpException(
                         "The site sent an unreadable MCP " +
                             "pending list.",

@@ -1375,14 +1375,23 @@ class McpBridgeTest {
             ArrayDeque(
                 listOf(
                     200 to """{"requests":[{"requestId":"11111111-2222-3333-4444-555555555555","name":"mcp_github_merge_pull_request","preview":"merge PR #7","expiresAt":"2027-01-02T14:00:00Z"},{"requestId":"bad id!","name":"x","preview":"dropped"},{"name":"no-id"}]}""",
+                    200 to """{"requests":[{"requestId":"11111111-2222-3333-4444-555555555555","name":"mcp_github_merge_pull_request","preview":"merge PR #7","expiresAt":"2027-01-02T14:00:00Z"}]}""",
                     200 to """{"ok":true}""",
                     200 to """{"ok":true}""",
                 ),
             ),
         )
         val site = siteClient(fake)
+        // Any malformed entry fails the WHOLE list as
+        // unreadable — no silent partial list hiding the
+        // malformed (still pending) requests.
+        try {
+            site.mcpControlPending("uid-1")
+            fail("expected unreadable pending refusal")
+        } catch (e: SiteClient.SiteMcpException) {
+            assertTrue(e.message!!.contains("unreadable"))
+        }
         val pending = site.mcpControlPending("uid-1")
-        // Malformed entries are dropped, never approvable.
         assertEquals(1, pending.size)
         assertEquals(
             "11111111-2222-3333-4444-555555555555",
@@ -1400,12 +1409,12 @@ class McpBridgeTest {
         )
         site.mcpControlDecide(pending[0].requestId, true, "uid-1")
         site.mcpControlDecide(pending[0].requestId, false, "uid-1")
-        assertEquals("POST", fake.requests[1].method)
+        assertEquals("POST", fake.requests[2].method)
         assertEquals(
             "/api/mcp/control/decide",
-            fake.requests[1].url.encodedPath,
+            fake.requests[2].url.encodedPath,
         )
-        val approveBody = Json.parseOrNull(fake.bodies[1])!!
+        val approveBody = Json.parseOrNull(fake.bodies[2])!!
             .asObject()!!
         assertEquals(
             setOf("requestId", "decision"), approveBody.keys,
@@ -1414,7 +1423,7 @@ class McpBridgeTest {
             "approve",
             approveBody["decision"]!!.asStringOrNull(),
         )
-        val denyBody = Json.parseOrNull(fake.bodies[2])!!
+        val denyBody = Json.parseOrNull(fake.bodies[3])!!
             .asObject()!!
         assertEquals(
             "deny", denyBody["decision"]!!.asStringOrNull(),
@@ -1446,10 +1455,16 @@ class McpBridgeTest {
     @Test
     fun controlFailsClosed() = runBlocking {
         // Unreadable pending shape: error, never "none pending".
+        // Over the 50-entry cap the WHOLE list is unreadable
+        // too — never a silently truncated partial list.
+        val oversized = (1..51).joinToString(",") {
+            """{"requestId":"req-$it","name":"mcp_x","preview":"p"}"""
+        }
         val badFake = FakeSite(
             ArrayDeque(
                 listOf(
                     200 to """{"requests":[{"nope":1}]}""",
+                    200 to """{"requests":[$oversized]}""",
                     200 to """{"error":"refused"}""",
                 ),
             ),
@@ -1458,6 +1473,12 @@ class McpBridgeTest {
         try {
             badSite.mcpControlPending("uid-1")
             fail("expected unreadable pending refusal")
+        } catch (e: SiteClient.SiteMcpException) {
+            assertTrue(e.message!!.contains("unreadable"))
+        }
+        try {
+            badSite.mcpControlPending("uid-1")
+            fail("expected oversized pending refusal")
         } catch (e: SiteClient.SiteMcpException) {
             assertTrue(e.message!!.contains("unreadable"))
         }
